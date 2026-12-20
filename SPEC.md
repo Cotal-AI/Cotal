@@ -8828,29 +8828,35 @@ server named `cotal` or `cotal-…`.
 
 **Claude Code saved servers.** A Claude Code seat Cotal launches keeps its saved servers in a file in
 its own store, which goes when the seat is retired; removing it is best effort, and a new spawn of the
-same name is a new seat with an empty file. Claude Code never reads that file. Each launch takes the
-file's lock, checks the folders above it (each a real folder this user owns that no group or other
+same name is a new seat with an empty file. Claude Code never reads that file. Each launch reads the
+consent once and uses that one value both for what it passes and for the agent's own consent. It takes
+the file's lock, checks the folders above it (each a real folder this user owns that no group or other
 user can write; the seat's own folder is 0700) and the file (a regular file this user owns, 0600, one
 link, at most 256 KiB), and checks each entry against the rules of a create now: the consent, the
-name, the definition rules, `http` only to this computer, and each variable it names being in the
-approved `spawn.env` and in Claude Code's environment under that spelling. It writes the entries that
-pass to a private launch copy, and `--mcp-config` names that copy, before the operator's own configs.
-An entry named like a server the launch passes itself is left out, so an operator's server always
-wins; Claude Code 2.1.327 was seen to take the later file on an overlap, but the exclusion is the
-guarantee. One failing entry never stops the launch. A file or folder that fails its checks gives no
-copy, and is never repaired: the computer's user removes it. Claude Code's managed MCP policy is the
-harness's own and can refuse or filter the copy; Cotal does not override it.
+create schema, the name, the definition rules, `http` only to this computer, and each variable it
+names being in the approved `spawn.env` and in Claude Code's environment under that spelling. It
+writes the entries that pass to a private launch copy, and `--mcp-config` names that copy, before the
+operator's own configs. An entry named like a server the launch passes itself is left out, so an
+operator's server always wins; Claude Code 2.1.327 was seen to take the later file on an overlap, but
+the exclusion is the guarantee. Each entry is judged on its own: one that is malformed, or that makes
+a check fail, is left out and never stops the launch or its siblings. A file or folder that fails its
+checks gives no copy, and is never repaired: the computer's user removes it. Claude Code's managed MCP
+policy is the harness's own and can refuse or filter the copy; Cotal does not override it.
 
-The MCP view lists each entry of the file as a saved row, loaded or not, with its status: passed at
-the next start if it still passes the checks, passed at this start, or not passed and why. A saved
-replace or remove names a saved row, never a live one, and the row's id binds the file's digest,
-so a row read before the file changed is `stale`. A saved create is offered only while the
-seat reads Claude Code's complete live list; it refuses a name the file, that list or the launch holds,
-and a session create refuses a name the file holds. A write over 256 KiB is refused `full`. `durable:
-proved` means the entry was read back from the checked file after a flushed rename; it does not prove
-that Claude Code loads the server or that it connects. A seat launched with exclusive MCP, a
-`--strict-mcp-config` passthrough included, has no file. Saved servers are not offered on Windows.
-A `stdio` server runs as the computer account with the seat's environment, which holds more than
+A seat with a file always offers the MCP view, and lists each entry of the file as a saved row,
+whether or not Claude Code gives a live list, with its status: passed at the next start if it still
+passes the checks, passed at this start, or not passed and why. An entry whose name or value Cotal
+cannot read shows a fixed title and reason, never its name, and can still be removed. A live row
+counts as this seat's saved copy only in the scope Claude Code reports for a `--mcp-config` server
+(`dynamic`); a row of that name in any other scope is another server, which may be the one running. A
+saved replace or remove names a saved row, never a live one, and the row's id binds the file's digest,
+so a row read before the file changed is `stale`. A saved create is offered only while the seat's last
+read of Claude Code's live list was complete; it refuses a name the file, that list or the launch
+holds, and a session create refuses a name the file holds. A write over 256 KiB is refused `full`.
+`durable: proved` means the entry was read back from the checked file after a flushed rename; it does
+not prove that Claude Code loads the server or that it connects. A seat launched with exclusive MCP, a
+`--strict-mcp-config` passthrough included, has no file. Saved servers are not offered on Windows. A
+`stdio` server runs as the computer account with the seat's environment, which holds more than
 `spawn.env`; the variable check is not secret isolation, and Claude Code's own settings can set the
 same variable.
 

@@ -16,8 +16,11 @@ import { mcpInventory } from "../src/structured-native.js";
 import { SEAT_MCP_FILE_MAX_BYTES, readSeatMcp, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
 import { SEAT_MCP_EXCLUSIVE_ENV, SEAT_MCP_FILE_ENV, seatMcpAbsence, seatMcpFromEnv, seatMcpLaunch } from "../src/seat-mcp-launch.js";
 import { savedMcpRows, type SavedServer } from "../src/seat-mcp-rows.js";
+import { storedEntryVerdict } from "../src/claude-mcp-config.js";
+import { interactiveNative } from "../src/interactive-native.js";
+import { interactiveSeatConsent } from "../src/seat-consent.js";
 import { claudeConnector } from "../src/extension.js";
-import { discardLaunchArtifacts } from "@cotal-ai/core";
+import { LAUNCH_MATERIAL_ENV, discardLaunchArtifacts } from "@cotal-ai/core";
 
 const { check, finish } = createSuite();
 const CANARY = "canary-7f3c1e9a-not-a-secret";
@@ -453,6 +456,113 @@ console.log("\nclaude launch copy");
   const cells = s.d.cells();
   check("with an incomplete live list a saved create is not offered and is refused, while saved remove stays offered",
     r === "locked" && cells.templates.every((t) => t.persistence.length === 0) && cells.changes.find((c) => c.op === "remove")!.persistence.some((p) => p.value === "saved"), r);
+}
+
+console.log("\nclaude stored entries, scopes and views");
+{
+  // P2: the create schema judges a stored entry too.
+  const s = fileSeat();
+  const atLimit = "c".repeat(1024), over = "c".repeat(1025);
+  writeSeatMcp(s.path, "atlimit", { type: "stdio", command: atLimit, args: [] }, hooksFor());
+  writeSeatMcp(s.path, "toolong", { type: "stdio", command: over, args: [] }, hooksFor());
+  const artifacts: string[] = [];
+  const launch = seatMcpLaunch({ workspaceRoot: s.root, lifecycleUid: UID, envAllow: [], childEnv: {}, exclusive: false, consent: true, operator: ["cotal"] }, artifacts)!;
+  const report = seatMcpFromEnv({ ...launch.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID })!.report!;
+  check("a stored stdio command over the create schema's length limit is left out under rules (control: one at the limit passes)",
+    (report.entries.toolong as { left?: string }).left === "rules" && "passed" in report.entries.atlimit!, report.entries);
+  discardLaunchArtifacts(artifacts);
+}
+{
+  // P3: only the launch copy's own scope counts as the saved copy.
+  const s = fileSeat();
+  await s.d.apply(savedCreate("mine"));
+  const relaunch = s.launched();
+  const env = { ...relaunch.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID };
+  const saved = seatMcpFromEnv(env)!;
+  const salt = Buffer.alloc(32, 3);
+  const run = async (scope: string) => {
+    const live: LiveServer[] = [{ name: "mine", scope, status: "connected" }];
+    const ids = new Map<string, SavedServer>();
+    const rows = savedMcpRows(saved, live, salt, ids);
+    const d = claudeMcp({ row: () => undefined, savedRow: (id) => ids.get(id), live: async () => live, saved });
+    const id = rows.find((r) => r.title === "mine")!.id;
+    return { r: await refusal(d.apply(savedCreate("mine", id, open, { transport: "stdio", command: `v-${scope}` }))), text: rows.find((r) => r.title === "mine")!.description };
+  };
+  const sdk = await run("sdk");
+  const own = await run("dynamic");
+  check("a same-name live row in scope sdk refuses the saved replace and the row says another server may be running (control: the copy's own dynamic row allows it)",
+    sdk.r === "stale-replace" && /another source/.test(sdk.text!) && own.r === "ok", { sdk, own });
+  discardLaunchArtifacts(s.artifacts);
+}
+{
+  // P4 and X1: one bad entry costs only itself; __proto__ is an own key.
+  const s = fileSeat();
+  writeSeatMcp(s.path, "good", { type: "stdio", command: "srv", args: [] }, hooksFor());
+  const raw = JSON.parse(readFileSync(s.path, "utf8")) as { mcpServers: Record<string, unknown> };
+  const text = JSON.stringify({ mcpServers: { ...raw.mcpServers, "bad value": 7 } }).replace('"mcpServers":{', '"mcpServers":{"__proto__":{"type":"stdio","command":"x","args":[]},');
+  writeFileSync(s.path, text);
+  const artifacts: string[] = [];
+  const launch = seatMcpLaunch({ workspaceRoot: s.root, lifecycleUid: UID, envAllow: [], childEnv: {}, exclusive: false, consent: true, operator: ["cotal"] }, artifacts)!;
+  const copy = launch.args.length ? Object.keys(JSON.parse(readFileSync(launch.args[1]!, "utf8")).mcpServers).join() : "";
+  const report = seatMcpFromEnv({ ...launch.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID })!.report!;
+  const ids = new Map<string, SavedServer>();
+  const rows = savedMcpRows({ path: s.path, report }, [], Buffer.alloc(32, 4), ids);
+  const bad = rows.find((r) => r.title === "unreadable saved server" && [...ids.entries()].some(([id, v]) => id === r.id && v.name === "bad value"))!;
+  const d = claudeMcp({ row: () => undefined, savedRow: (id) => ids.get(id), live: async () => [], saved: { path: s.path, refs: new Set(), report } });
+  const removed = await d.apply(savedRemove(bad.id));
+  check("a file with one non-object value and one valid entry passes the valid one, and shows the bad one under a safe title, removable",
+    copy === "good" && (report.entries["bad value"] as { left?: string }).left === "rules" && removed.durable === "proved"
+    && !Object.hasOwn(readSeatMcp(s.path).servers, "bad value") && !JSON.stringify(rows).includes("bad value"), { copy, removed });
+  check("an entry named __proto__ is an own row of the report, left out under rules, beside the valid entry",
+    Object.hasOwn(report.entries, "__proto__") && (Object.getOwnPropertyDescriptor(report.entries, "__proto__")!.value as { left?: string }).left === "rules"
+    && "passed" in report.entries.good! && Object.keys(report.entries).sort().join() === "__proto__,bad value,good", Object.keys(report.entries));
+  const cyclic: Record<string, unknown> = { type: "stdio" };
+  cyclic.self = cyclic;
+  check("a stored value that makes canonicalization throw gives rules, not a throw", storedEntryVerdict("loop", cyclic, new Set()) === "rules");
+  discardLaunchArtifacts(artifacts);
+}
+{
+  // P5: saved rows without a live list, and completeness from every read.
+  const s = fileSeat();
+  await s.d.apply(savedCreate("kept"));
+  let servers: { name: string; scope: string; state: "connected" }[] | undefined;
+  let serversComplete: true | undefined;
+  const feed = {
+    unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
+    request: async (a: { op: string; id?: string }) => ({ id: a.id, op: "policy", effective: {}, rules: [], hooks: [], session: "s",
+      ...(servers ? { servers } : {}), ...(serversComplete ? { serversComplete } : {}) }),
+  };
+  const native = interactiveNative(() => feed as never, undefined, s.saved);
+  let notified = 0;
+  native.watchNative?.(() => { notified++; });
+  await new Promise((r) => setTimeout(r, 20));
+  const page = await native.read({ kind: "mcp", limit: 20 });
+  const keptRow = page.items.find((r) => r.title === "kept");
+  const d = claudeMcp({ row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: native.mcpComplete, saved: s.saved });
+  const removed = keptRow ? await d.apply(savedRemove(keptRow.id)) : undefined;
+  check("with policy but no server list, the MCP view is offered, its saved rows show and a saved remove works",
+    native.kinds.has("mcp") && removed?.durable === "proved" && !("kept" in held(s.path)), { kinds: [...native.kinds], removed });
+  servers = [{ name: "x", scope: "user", state: "connected" }];
+  await native.read({ kind: "mcp", limit: 20 });
+  const lockedBefore = d.cells().templates.every((t) => t.persistence.length === 0);
+  serversComplete = true;
+  await native.read({ kind: "mcp", limit: 20 });
+  const openAfter = d.cells().templates.some((t) => t.persistence.some((p) => p.value === "saved"));
+  check("after an incomplete list, a view read that gets a complete one unlocks saved create", lockedBefore && openAfter, { lockedBefore, openAfter });
+  const plainNative = interactiveNative(() => ({ ...feed, request: async (a: { op: string; id?: string }) => ({ id: a.id, op: "policy", effective: {}, rules: [], hooks: [], session: "s" }) }) as never);
+  plainNative.watchNative?.(() => {});
+  await new Promise((r) => setTimeout(r, 20));
+  check("(control) with no seat file and no server list the MCP view is not offered", !plainNative.kinds.has("mcp"), [...plainNative.kinds]);
+  void notified;
+}
+{
+  // Z1 for the interactive worker: only a Cotal launch reads the consent.
+  const launched = { [LAUNCH_MATERIAL_ENV]: "/tmp/m.json", COTAL_CONTROL_SOCKET: "/tmp/c.sock" };
+  check("a link and a hand-configured interactive seat with COTAL_MCP_FROM_CLOUD=1 are off (control: a launched seat with 1 is allowed, with 0 off)",
+    interactiveSeatConsent({ COTAL_LINK: "cotal://t@127.0.0.1:4222/s", COTAL_MCP_FROM_CLOUD: "1" }) === "off"
+    && interactiveSeatConsent({ COTAL_NAME: "hand", COTAL_SERVERS: "nats://127.0.0.1:4222", COTAL_MCP_FROM_CLOUD: "1" }) === "off"
+    && interactiveSeatConsent({ ...launched, COTAL_LINK: "cotal://t@127.0.0.1:4222/s", COTAL_MCP_FROM_CLOUD: "1" }) === "off"
+    && interactiveSeatConsent({ ...launched, COTAL_MCP_FROM_CLOUD: "1" }) === "allowed" && interactiveSeatConsent({ ...launched, COTAL_MCP_FROM_CLOUD: "0" }) === "off");
 }
 
 console.log("\nclaude exclusive launch");
