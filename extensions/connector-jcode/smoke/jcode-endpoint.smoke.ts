@@ -1709,11 +1709,13 @@ console.log("a same-daemon recovery watches before it attaches (AG4)");
 /** A bridge on a real socket, read by the SDK's own decoder: it answers hello and attach_session, and
  *  answers every cancel not_queued. `sameRead` writes its frames with the `attached` reply, in one write;
  *  `beforeReply` writes its frames ahead of the reply in that same write. `status` is the attach's snapshot.
- *  `sent` lists the content of each `send_message` it reads, which it never answers. */
-async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, unknown>[], beforeReply?: Record<string, unknown> | Record<string, unknown>[], status = "busy") {
+ *  `sent` lists the content of each `send_message` it reads, which it never answers. `failFirstAttach`
+ *  answers the first attach with an `error` after `beforeReply`, and later attaches as usual. */
+async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, unknown>[], beforeReply?: Record<string, unknown> | Record<string, unknown>[], status = "busy", failFirstAttach = false) {
   const dir = mkdtempSync(join(tmpdir(), "jcode-endpoint-"));
   const path = join(dir, "api.sock");
   const sent: string[] = [];
+  let attaches = 0;
   let conn: Socket | undefined;
   const send = (...frames: Record<string, unknown>[]) => conn?.write(frames.map((f) => `${JSON.stringify({ v: 1, ...f })}\n`).join(""));
   const server = createServer((socket) => {
@@ -1726,8 +1728,10 @@ async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, un
         buffer = buffer.slice(at + 1);
         if (frame.req === "send_message") sent.push(frame.content ?? "");
         else if (frame.req === "hello") send({ reply_to: frame.id, ev: "hello_ok", version: 1, server: "fake-bridge", capabilities: ["soft_interrupt_ids"] });
+        else if (frame.req === "attach_session" && failFirstAttach && attaches++ === 0)
+          send(...[beforeReply ?? []].flat(), { reply_to: frame.id, ev: "error", code: "internal", message: "attach failed" });
         else if (frame.req === "attach_session")
-          send(...[beforeReply ?? []].flat(), { reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status } }, ...[sameRead ?? []].flat());
+          send(...[failFirstAttach ? [] : beforeReply ?? []].flat(), { reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status } }, ...[sameRead ?? []].flat());
         else if (frame.req === "cancel_soft_interrupts") send({ reply_to: frame.id, ev: "soft_interrupts_cancelled", cancelled: [], not_queued: frame.client_ids ?? [] });
       }
     });
@@ -1772,11 +1776,13 @@ for (const sessionId of ["", "session_other"]) {
   const replacement = s.hostState.client as unknown as JcodeClient;
   check(`control: the recovery attached a replacement connection (pre-reply injection, session_id ${JSON.stringify(sessionId)})`,
     replacement !== (s.client as unknown) && !s.hostState.reconnecting);
+  if (sessionId === "")
+    check("a pre-reply injection with session_id \"\" is this host's: consumed and released unacked at the reply",
+      s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), { acked: s.acked, released: s.releasedKeys });
   bridge.send({ ev: "turn_done", session_id: SESSION, success: true });
   await tick(20);
   if (sessionId === "")
-    check("a pre-reply injection with session_id \"\" joins that turn and is acked once at its clean terminal",
-      s.acked.filter((k) => k === "P").length === 1 && !s.client.sent.some((x) => x.content.includes("P")), { acked: s.acked, released: s.releasedKeys });
+    check("and a later clean turn_done does not ack it", !s.acked.includes("P"), { acked: s.acked, released: s.releasedKeys });
   else check("control: a pre-reply injection naming another session is ignored, so the delivery is not acked",
     !s.acked.includes("P"), { acked: s.acked, released: s.releasedKeys });
   s.stop();
@@ -1784,50 +1790,44 @@ for (const sessionId of ["", "session_other"]) {
   bridge.close();
 }
 
-console.log("a pickup before the attach reply is settled by the attach result (AO2)");
+console.log("a pickup before the attach reply is released unacked at the reply, whatever the snapshot (AO2)");
 for (const c of [
-  { status: "idle", end: undefined, acked: false, name: "an idle reply: the pickup's turn ended unseen, so it is released unacked at recovery" },
-  { status: "processing", end: true, acked: true, name: "a processing reply, then a clean turn_done: acked once" },
-  { status: "processing", end: false, acked: false, name: "a processing reply, then a failed turn: released unacked" },
+  { status: "idle", failAttach: false, name: "an idle reply: released unacked at the reply" },
+  { status: "processing", failAttach: false, name: "a processing reply: released unacked at the reply, joining no turn" },
+  { status: "processing", failAttach: true, name: "a failed attach: released unacked at the failure" },
 ]) {
   const s = await handedSeat();
   const id = [...s.client.queuedSteers.keys()][0]!;
-  const bridge = await fakeBridge(undefined, { ev: "soft_interrupt_injected", session_id: "", client_ids: [id], point: "D" }, c.status);
+  const bridge = await fakeBridge(undefined, { ev: "soft_interrupt_injected", session_id: "", client_ids: [id], point: "D" }, c.status, c.failAttach);
   s.hostState.instance = { socketPath: bridge.path } as never;
   s.hostState.replyLost!(s.hostState.client!);
-  await tick(150);
+  // A failed attach is retried after the recovery's 1 s pause, on a new connection to the same bridge.
+  await tick(c.failAttach ? 1_300 : 150);
   const replacement = s.hostState.client as unknown as JcodeClient;
-  check(`control: the recovery attached a replacement connection (${c.status} reply, pre-reply pickup)`,
+  check(`control: the recovery attached a replacement connection (${c.failAttach ? "failed attach, then " : ""}${c.status} reply, pre-reply pickup)`,
     replacement !== (s.client as unknown) && !s.hostState.reconnecting && s.named("P"));
-  if (c.end === undefined) {
-    check(c.name, s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.hostState.native.ids.includes("P"), { acked: s.acked, released: s.releasedKeys, native: s.hostState.native.ids });
-    check("and it is redriven on the idle seat", s.hostState.driving, { driving: s.hostState.driving });
-    // The redriven run's send is never answered here, so its own settlement cannot run in this cell.
-    bridge.send({ ev: "session_status", session_id: SESSION, status: "busy" }, { ev: "turn_done", session_id: SESSION, success: true });
-    await tick(20);
-    check("and a later clean terminal does not ack it from the native ledger", !s.hostState.native.ids.includes("P") && !s.acked.includes("P"), { acked: s.acked });
-  } else {
-    bridge.send({ ev: "turn_done", session_id: SESSION, success: c.end });
-    await tick(20);
-    check(c.name, c.acked ? s.acked.filter((k) => k === "P").length === 1 : !s.acked.includes("P") && s.releasedKeys.includes("P"), { acked: s.acked, released: s.releasedKeys });
-  }
+  check(c.name, s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.hostState.native.ids.includes("P"), { acked: s.acked, released: s.releasedKeys, native: s.hostState.native.ids });
+  if (c.status === "idle") check("and it is redriven on the idle seat", s.hostState.driving, { driving: s.hostState.driving });
+  // A redriven run's send is never answered here, so its own settlement cannot run in this cell.
+  bridge.send({ ev: "session_status", session_id: SESSION, status: "busy" }, { ev: "turn_done", session_id: SESSION, success: true });
+  await tick(20);
+  check(`${c.name}: and a later clean turn_done does not ack it`, !s.hostState.native.ids.includes("P") && !s.acked.includes("P"), { acked: s.acked });
   s.stop();
   await replacement.close();
   bridge.close();
 }
 
-console.log("a native failure seen while a pickup is held releases it at the attach reply (AP1)");
+console.log("a pickup held with a native error before the attach reply is released unacked at the reply (AP1)");
 for (const c of [
-  { status: "processing", error: {}, acked: false, name: "an unsolicited error, then a processing reply: released unacked at the reply" },
-  { status: "idle", error: {}, acked: false, name: "an unsolicited error, then an idle reply: released unacked at the reply" },
-  { status: "processing", error: { reply_to: 9999 }, acked: true, name: "control: a correlated error reply does not end the held pickup, so its turn's clean end acks it once" },
+  { status: "processing", name: "an unsolicited error, then a processing reply: released unacked at the reply" },
+  { status: "idle", name: "an unsolicited error, then an idle reply: released unacked at the reply" },
 ]) {
   const s = await handedSeat();
   const id = [...s.client.queuedSteers.keys()][0]!;
   // As Jcode 1.11.8 forwards a failed turn's error before the attach: no session_id.
   const bridge = await fakeBridge(undefined, [
     { ev: "soft_interrupt_injected", session_id: "", client_ids: [id], point: "D" },
-    { ev: "error", code: "internal", message: "provider failed", ...c.error },
+    { ev: "error", code: "internal", message: "provider failed" },
   ], c.status);
   s.hostState.instance = { socketPath: bridge.path } as never;
   s.hostState.replyLost!(s.hostState.client!);
@@ -1835,12 +1835,11 @@ for (const c of [
   const replacement = s.hostState.client as unknown as JcodeClient;
   check(`control: the recovery attached a replacement connection (${c.status} reply, pre-reply pickup and error)`,
     replacement !== (s.client as unknown) && !s.hostState.reconnecting && s.named("P"));
-  if (!c.acked) check(`${c.name}`, s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.hostState.native.ids.includes("P"),
+  check(c.name, s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.hostState.native.ids.includes("P"),
     { acked: s.acked, released: s.releasedKeys, native: s.hostState.native.ids });
   bridge.send({ ev: "session_status", session_id: SESSION, status: "busy" }, { ev: "turn_done", session_id: SESSION, success: true });
   await tick(20);
-  if (c.acked) check(c.name, s.acked.filter((k) => k === "P").length === 1, { acked: s.acked, released: s.releasedKeys });
-  else check(`${c.status} reply: and a later clean turn_done does not ack it`, !s.acked.includes("P"), { acked: s.acked });
+  check(`${c.name}: and a later clean turn_done does not ack it`, !s.acked.includes("P"), { acked: s.acked });
   s.stop();
   await replacement.close();
   bridge.close();

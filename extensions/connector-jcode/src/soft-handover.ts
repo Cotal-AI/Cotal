@@ -44,9 +44,8 @@ export class SoftHandovers {
   private hostTaken = new Set<string>();
   /** The ids of cancels not answered yet. */
   private readonly asked = new Set<string>();
-  /** Deliveries an injection named before a replacement's attach reply, while one is awaited, and
-   *  whether a native turn's end or failure was seen after it. */
-  private beforeAttach?: { h: Handover; point: unknown; ended?: true }[];
+  /** Deliveries an injection named before a replacement's attach reply, while one is awaited. */
+  private beforeAttach?: Handover[];
   constructor(private readonly host: Ledgers) {}
 
   /** A `soft_interrupt` under `id` carries `keys`, reserved until `release`. */
@@ -82,7 +81,7 @@ export class SoftHandovers {
       this.open.delete(id);
       this.asked.delete(id);
       h.dispose?.();
-      if (this.beforeAttach) this.beforeAttach.push({ h, point });
+      if (this.beforeAttach) this.beforeAttach.push(h);
       else this.join(h, point);
     }
   }
@@ -101,28 +100,14 @@ export class SoftHandovers {
     this.beforeAttach = [];
   }
 
-  /** A native turn's terminal or failure was read while the attach reply is awaited: every delivery
-   *  held so far may have been in that turn, which did not end clean, so none can be acked. */
-  nativeEnded(): void {
-    for (const held of this.beforeAttach ?? []) held.ended = true;
-  }
-
-  /** The attach reply was read, before any frame after it, with the session's `status`; `undefined`
-   *  when the attach failed. A held delivery a native end or failure was read after is released
-   *  unacked and redriven, whatever the snapshot. Otherwise an `idle` snapshot means the turn that
-   *  took it ended unseen, so it is released the same way, whatever activity follows the reply, and
-   *  a `processing` snapshot keeps it with the running turn, whose end settles it.
-   *  Known limit: the injection frame carries no turn identity. Before the attach reply Jcode drops a
-   *  clean `done` and a `turn_stopped`, but forwards a failed turn's unsolicited `error`. So on
-   *  `processing` the limit covers a pickup whose turn ended with a clean `done` before the reply, or
-   *  still runs: the running turn's end settles it. */
-  attachReplied(status: string | undefined): void {
+  /** The attach reply was read, before any frame after it, or the attach failed. Every held delivery
+   *  is released unacked and redriven, whatever the snapshot; none joins a turn.
+   *  Known limit: a delivery Jcode picked up before the reattach reply is offered again, because the
+   *  bridge reports neither that turn's stop nor its end before the attach. */
+  attachReplied(): void {
     const held = this.beforeAttach ?? [];
     this.beforeAttach = undefined;
-    for (const { h, point, ended } of held) {
-      if (ended || status === undefined || status === "idle") h.release();
-      else this.join(h, point);
-    }
+    for (const h of held) h.release();
   }
 
   /** A terminal frame arrived. Jcode names a drained interrupt before the terminal of the turn that

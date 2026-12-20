@@ -31,13 +31,13 @@ const endingLineOf = (lastTurnError: string | undefined, reason: string, recover
  *  applied a native busy or idle change from a frame read after the `attached` reply, which the SDK
  *  can deliver in the same read before this await resumes. The snapshot supersedes what a frame
  *  before the reply set, so that frame's native turn is cleared at the reply: a phase after it then
- *  counts as newer activity. Deliveries an injection named before the reply are settled by its
- *  snapshot, before any later frame, and released when the attach fails. */
+ *  counts as newer activity. Deliveries an injection named before the reply are released at the
+ *  reply, before any later frame, or when the attach fails. */
 async function attachWithin(client: JcodeClient, hostState: HostTurnState, handovers: SoftHandovers, deadline: number): Promise<{ status: string; newer: boolean }> {
   let atReply: number | undefined;
   handovers.attaching();
-  const disarm = onAttachReply(client, (frame) => {
-    handovers.attachReplied(frame.ev === "attached" ? (frame as { session?: { status?: string } }).session?.status : undefined);
+  const disarm = onAttachReply(client, () => {
+    handovers.attachReplied();
     atReply = hostState.nativeStateChanges ?? 0;
     hostState.nativeTurn = false;
   });
@@ -49,11 +49,11 @@ async function attachWithin(client: JcodeClient, hostState: HostTurnState, hando
         timer = setTimeout(() => reject(new Error("jcode connector: recovery attach exceeded its bounded window")), Math.max(1, deadline - Date.now()));
       }),
     ]);
-    handovers.attachReplied(attached.status);
+    handovers.attachReplied();
     return { status: attached.status, newer: atReply !== undefined && (hostState.nativeStateChanges ?? 0) !== atReply };
   } finally {
     disarm();
-    handovers.attachReplied(undefined);
+    handovers.attachReplied();
     if (timer !== undefined) clearTimeout(timer);
   }
 }
