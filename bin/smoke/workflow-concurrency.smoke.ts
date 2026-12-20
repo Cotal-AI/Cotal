@@ -109,7 +109,9 @@ const { check, finish, passed, failed } = createSuite();
 // total counts it.
 // agents-server-canary.yml (#13127) starts on a dispatch only and declares no group, so only the
 // total counts it.
-const EXPECTED_WORKFLOWS = 29;
+// linux-repository-refresh.yml (#13353) starts on a schedule or a dispatch only. Its one job declares
+// a group that queues, and it is not push-to-main startable, so only the total counts it.
+const EXPECTED_WORKFLOWS = 30;
 const EXPECTED_PUSH_TO_MAIN = 9;
 /** Of those, the ones that declare a concurrency group and therefore CAN evict. Every push-to-main
  *  workflow but `windows-identity.yml` and `remotion.yml` carries one: `docs.yml` and `mutation-reproof.yml` were groupless until 2026-09-10,
