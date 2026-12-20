@@ -156,7 +156,25 @@ let sessionModel = initialSessionModel;
 let sessionEffort;
 let serviceTier = null;
 const extraCapabilities = (process.env.FAKE_JCODE_CAPABILITIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-const bridgeCapabilities = [...new Set(["sessions", "streaming", ...extraCapabilities])];
+// Every served Jcode release advertises soft_interrupt_ids. FAKE_JCODE_NO_SOFT_INTERRUPT_IDS=1 is a
+// bridge without it, which a host must not hand a running turn anything.
+const bridgeCapabilities = [...new Set(["sessions", "streaming", ...(process.env.FAKE_JCODE_NO_SOFT_INTERRUPT_IDS === "1" ? [] : ["soft_interrupt_ids"]), ...extraCapabilities])];
+/** Soft interrupts this daemon queued and no turn has taken yet, by client id. As the real daemon,
+ *  each is named in `soft_interrupt_injected` when a turn takes it: at `turn_start` when it started
+ *  the turn, at `D` inside a running one. FAKE_JCODE_STEER_STAY_QUEUED leaves the words whose content
+ *  contains it queued, so a turn's end cancels them; FAKE_JCODE_STEER_DROPPED drops them, so the
+ *  cancel answers not_queued and no turn names them. */
+const queuedSteers = new Map();
+const steerMatches = (knob, content) => Boolean(process.env[knob]) && String(content).includes(process.env[knob]);
+const injectQueuedSteers = (event, sessionId, point) => {
+  const ids = [...queuedSteers.entries()]
+    .filter(([, s]) => !steerMatches("FAKE_JCODE_STEER_STAY_QUEUED", s.content) && !steerMatches("FAKE_JCODE_STEER_DROPPED", s.content))
+    .map(([id]) => id);
+  if (!ids.length) return;
+  for (const id of ids) queuedSteers.delete(id);
+  log({ ev: "steer_injected", point, client_ids: ids });
+  event({ ev: "soft_interrupt_injected", session_id: sessionId, client_ids: ids, point });
+};
 const emitMcpReady = (event, sessionId) => {
   if (!bridgeCapabilities.includes("mcp_ready") || process.env.FAKE_JCODE_WITHHOLD_MCP_READY === "1") return;
   const failed = (process.env.FAKE_JCODE_MCP_FAILED ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -246,6 +264,18 @@ const persistSession = (sessionId, workingDir) => {
 // busy can be QUEUED and replayed later against its own connection, which is what the real server
 // does. Writes its events to the socket that submitted it rather than to whichever connection
 // happens to be current.
+/** A soft interrupt the daemon took under `client_id`. While a turn runs it waits to be injected; on
+ *  an idle session the daemon starts a turn for it and names it at `turn_start`. */
+function recordSteer(frame, event) {
+  if (typeof frame.client_id !== "string" || !bridgeCapabilities.includes("soft_interrupt_ids")) return;
+  queuedSteers.set(frame.client_id, { content: frame.content });
+  if (turnBusy || steerMatches("FAKE_JCODE_STEER_STAY_QUEUED", frame.content) || steerMatches("FAKE_JCODE_STEER_DROPPED", frame.content)) return;
+  queuedSteers.delete(frame.client_id);
+  log({ ev: "steer_injected", point: "turn_start", client_ids: [frame.client_id] });
+  event({ ev: "soft_interrupt_injected", session_id: frame.session_id, client_ids: [frame.client_id], point: "turn_start" });
+  event({ ev: "turn_done", session_id: frame.session_id });
+}
+
 function runTurn(frame, socket) {
   const event = (body) => socket.write(JSON.stringify({ v: 1, ...body }) + "\n");
   // A turn that is actually EXECUTED, as distinct from a frame that merely arrived. Every frame is
@@ -314,6 +344,7 @@ function runTurn(frame, socket) {
         return;
       }
       log({ ev: "turn_hold_released", content: frame.content });
+      injectQueuedSteers(event, frame.session_id, "D");
       event({ ev: "text_delta", session_id: frame.session_id, text: "fake reply" });
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
@@ -385,6 +416,7 @@ function runTurn(frame, socket) {
         String(frame.content ?? "").includes(process.env.FAKE_JCODE_FOLD_ON_CONTENT) ||
         JSON.stringify(frame).includes(process.env.FAKE_JCODE_FOLD_ON_CONTENT));
     const completeTurn = () => {
+      injectQueuedSteers(event, frame.session_id, "D");
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
       turnBusy = false;
@@ -612,7 +644,16 @@ const server = createServer((socket) => {
             release.unref();
           } else {
             reply({ ev: "ok" });
+            recordSteer(frame, event);
           }
+          break;
+        }
+        case "cancel_soft_interrupts": {
+          const ids = Array.isArray(frame.client_ids) ? frame.client_ids : [];
+          const cancelled = ids.filter((id) => queuedSteers.has(id) && !steerMatches("FAKE_JCODE_STEER_DROPPED", queuedSteers.get(id).content));
+          for (const id of ids) queuedSteers.delete(id);
+          log({ ev: "steer_cancel", client_ids: ids, cancelled });
+          reply({ ev: "soft_interrupts_cancelled", cancelled, not_queued: ids.filter((id) => !cancelled.includes(id)) });
           break;
         }
         case "runtime_command": {
