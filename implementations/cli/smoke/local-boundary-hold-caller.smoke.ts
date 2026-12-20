@@ -56,14 +56,17 @@ import {
 import { emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   acquireMaintenanceLock,
+  authDir,
   BOUNDARY_HOLD_LOG,
   createBoundaryHoldLoop,
   createManagerInstanceIdentity,
   DELIVERY_PROCESS,
   isMaintenanceError,
+  loadSpaceAuth,
   localProcessPath,
   maintenanceLockHolder,
   MANAGER_DELIVERY_AWARE_MARKER,
+  MANAGER_LOGFILE,
   MANAGER_PIDFILE,
   putSpaceAuth,
   recordMesh,
@@ -1045,6 +1048,136 @@ function livePidAlive(pid: number | undefined): boolean {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
+interface LiveControllerStackFixture {
+  readonly ws: string;
+  readonly cotalHome: string;
+  readonly server: string;
+  readonly deliveryPid: number;
+  readonly prepareCalls: () => number;
+  readonly close: () => Promise<void>;
+}
+
+/**
+ * The INVERTED fixture, for the live cell only: the real CLI owns the stack, so the delivery daemon
+ * is a real recorded daemon rather than something the suite has to fake.
+ *
+ * {@link openLiveLegacyStack} builds its own broker and space auth outside the service controller,
+ * which is why no real-CLI delivery start can attach to it: `cotal deliver` resolves the recorded
+ * mesh target and refuses a space whose stack is not up, and `cotal up --no-manager` would start a
+ * second broker on the fixture's port. Here `up --no-manager` starts the broker and the delivery
+ * daemon and attempts no Manager, and the stand-in source Manager then registers against that
+ * broker with the auth `up` wrote. Nothing in shipped source changes.
+ *
+ * The other cells keep {@link openLiveLegacyStack}: they are about the caller's own sequencing,
+ * pinning and lift, which do not read the delivery daemon at all, and that fixture is the one their
+ * assertions were written against.
+ */
+async function openLiveControllerStack(
+  root: string,
+  label: string,
+  space: string,
+  seats: readonly (LocalLegacyCutoverSeat & { status: "idle" | "running" })[],
+  distCli: string,
+  sharedXdgHome: string,
+): Promise<LiveControllerStackFixture> {
+  const ws = join(root, label, "ws");
+  const cotalHome = join(root, label, "home");
+  mkdirSync(ws, { recursive: true, mode: 0o700 });
+  mkdirSync(cotalHome, { recursive: true, mode: 0o700 });
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const env = sandboxedCliEnv(cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" });
+  const cli = async (args: string[], timeoutMs = 180_000) =>
+    await runCliAsync([distCli, ...args], { cwd: ws, env, timeoutMs });
+  const tail = (r: { stdout: string; stderr: string }) => `${r.stdout}\n${r.stderr}`.trim().replace(/\s+/g, " ").slice(-220);
+
+  let nc: NatsConnection | undefined;
+  let serveHandle: EpServeHandle | undefined;
+  let standin: ChildProcess | undefined;
+  const cleanup = async (): Promise<void> => {
+    try { await serveHandle?.stop(); } catch { /* ignore */ }
+    try { await nc?.close(); } catch { /* ignore */ }
+    if (standin) await killAndAwaitExit(standin, "SIGTERM", 3_000).catch(() => {});
+    await cli(["down", "--yes", "--space", space], 120_000).catch(() => undefined);
+  };
+
+  try {
+    const created = await cli(["space", "create", space]);
+    if (created.status !== 0) throw new Error(`space-create-refused:${tail(created)}`);
+    const up = await cli(["up", "-d", "--no-manager", "--server", server, "--space", space]);
+    if (up.status !== 0) throw new Error(`no-manager-up-refused:${tail(up)}`);
+    const deliveryPid = livePidOf(ws, "delivery");
+    if (deliveryPid === undefined || !livePidAlive(deliveryPid)) throw new Error(`no-manager-up-recorded-no-delivery:${tail(up)}`);
+
+    const prevHome = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = cotalHome;
+    let auth: SpaceAuth | undefined;
+    try { auth = loadSpaceAuth(authDir(ws), space); }
+    finally {
+      if (prevHome === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = prevHome;
+    }
+    if (!auth) throw new Error("space-auth-written-by-up-not-readable");
+
+    const adminKey = createUser();
+    const adminJwt = await encodeUser(
+      "cutover-controller-fixture-admin",
+      fromPublic(adminKey.getPublicKey()),
+      fromPublic(auth.account.pub),
+      { pub: { allow: [">"] }, sub: { allow: [">"] } },
+      { signer: fromSeed(new TextEncoder().encode(auth.account.signingSeed)), exp: Math.floor(Date.now() / 1000) + 600 },
+    );
+    const adminCredsBytes = fmtCreds(adminJwt, adminKey);
+    nc = await connect({ servers: server, authenticator: credsAuthenticator(adminCredsBytes), maxReconnectAttempts: 0 });
+    const jsm = await jetstreamManager(nc);
+    const kvm = new Kvm(nc);
+    // `up` created the space's streams and the endpoint buckets already; these calls add only what
+    // this fixture's fictional seats need, and each tolerates what is there.
+    await createEndpointStreams(jsm, kvm, space).catch(() => undefined);
+    for (const seat of seats) {
+      const t = deprovisionTargetPrincipal({ principal: seat.principal, lifecycleUid: seat.lifecycleUid });
+      await jsm.consumers.add(dmStream(space), { durable_name: dmDurable(t.owner, t.actor, t.lifecycleUid), ack_policy: "explicit" as never }).catch(() => undefined);
+      await jsm.consumers.add(dlvStream(space), { durable_name: dlvDurable(t.owner, t.actor, t.lifecycleUid), ack_policy: "explicit" as never }).catch(() => undefined);
+    }
+
+    // Claim the record FIRST and register whatever it holds: `up` may already own an identity for
+    // this root, and claiming adopts the stored one, so minting before the claim would register a
+    // serve family the cut never looks for.
+    const prevHome2 = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = cotalHome;
+    let claimed: { instanceId: string; serveIdentity: { id: string; seed: string } };
+    try {
+      claimed = createManagerInstanceIdentity(ws, space, () => ({ instanceId: mintLifecycleUid(), serveIdentity: newIdentity() }));
+    } finally {
+      if (prevHome2 === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = prevHome2;
+    }
+    const instanceId = claimed.instanceId;
+    const registered = await registerStandinManagerEndpoint(nc, kvm, space, instanceId, principalKey(DEV_OWNER, claimed.serveIdentity.id).key, seats);
+    serveHandle = registered.serveHandle;
+
+    const prevHome3 = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = cotalHome;
+    try {
+      standin = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", distCli, "__daemon-manager", "--space", space, "--server", server], { cwd: ws, stdio: "ignore" });
+      if (!standin.pid) throw new Error("standin-no-pid");
+      standin.once("exit", () => { void serveHandle?.stop().catch(() => {}); });
+      writePidPair(localProcessPath(MANAGER_PIDFILE, { root: ws, space }), standin.pid);
+      // The record's sibling: this stand-in stands in for a Manager of this build, which does not
+      // host Plane 3. Without it the daemon's preflight would read the record as a pre-delivery-aware
+      // Manager, which is a refusal the product keeps and not this cell's subject.
+      writeFileSync(localProcessPath(MANAGER_DELIVERY_AWARE_MARKER, { root: ws, space }), String(standin.pid), { mode: 0o600 });
+    } finally {
+      if (prevHome3 === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = prevHome3;
+    }
+
+    return { ws, cotalHome, server, deliveryPid, prepareCalls: registered.prepareCalls, close: cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
 /** The cell the no-op fence fakes could never fail: a REAL broker, a REAL delivery daemon and a
  *  REAL replacement Manager, cut by the REAL `cotal update`. Before the fix the updater stopped
  *  the daemon, started the Manager into a `ctl.delivery-admin` rail with no responder, gave up on
@@ -1055,40 +1188,20 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
   const distCli = join(repoRoot, "bin", "dist", "cotal.js");
   const { seat } = makeWorkspace(root, "cell24-live-seat");
-  const live = await openLiveLegacyStack(root, "cell24-live-delivery", "cut_live_dlv", [{ ...seat, status: "idle" }], distCli);
+  let live: LiveControllerStackFixture;
+  try {
+    live = await openLiveControllerStack(root, "cell24-live-delivery", "cut_live_dlv", [{ ...seat, status: "idle" }], distCli, sharedXdgHome);
+  } catch (error) {
+    noteNotReached(name, `controller-stack-fixture:${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+  const beforePid = live.deliveryPid;
   const prevHome = process.env.COTAL_HOME;
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const prevCwd = process.cwd();
-  let beforePid: number | undefined;
-  let daemon: ChildProcess | undefined;
   try {
     process.env.COTAL_HOME = live.cotalHome;
     process.env.XDG_CONFIG_HOME = sharedXdgHome;
-    process.chdir(live.ws);
-    // The fixture writes the stand-in's manager record itself, so it owes the sibling the record
-    // implies: this stand-in stands in for a Manager of this build, which does not host Plane 3.
-    // Without the marker the daemon's preflight reads the record as a pre-delivery-aware Manager
-    // and refuses to start beside it, which is the refusal property 1 keeps and not this cell.
-    writeFileSync(localProcessPath(MANAGER_DELIVERY_AWARE_MARKER, { root: live.ws, space: "cut_live_dlv" }), String(live.standinPid), { mode: 0o600 });
-    process.chdir(prevCwd);
-    // A REAL CLI process, the way a user's daemon runs: `deliver` records its own pidfile, so the
-    // cut's fence finds a recorded daemon to stop. Started in-process it cannot be: `ensureDelivery`
-    // refuses to re-exec the smoke runner as `cotal`, which is the self-exec guard, not this cell's
-    // subject. `--dev-mint` is the command's own standalone-run flag.
-    daemon = spawn(
-      process.execPath,
-      [distCli, "deliver", "--space", "cut_live_dlv", "--server", live.server, "--root", live.ws, "--dev-mint"],
-      { cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_SKIP_CONNECTOR_SEED: "1" }), stdio: "ignore" },
-    );
-    for (let i = 0; i < 300 && beforePid === undefined; i++) {
-      const pid = livePidOf(live.ws, "delivery");
-      if (pid !== undefined && livePidAlive(pid)) beforePid = pid;
-      else await new Promise((done) => setTimeout(done, 100));
-    }
-    if (beforePid === undefined) {
-      noteNotReached(name, "delivery-daemon-wrote-no-record-before-the-cut");
-      return;
-    }
     // THE CONTROL, inside the cell: the responder is observed answering BEFORE the cut, so
     // "answers after" cannot pass on a daemon that was never the one under test.
     const statusBefore = await runCliAsync([distCli, "status", "--space", "cut_live_dlv"], {
@@ -1115,7 +1228,7 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     const afterPid = livePidOf(live.ws, "delivery");
     const deliveryAlive = livePidAlive(afterPid);
     const deliveryReplaced = afterPid !== undefined && afterPid !== beforePid;
-    const noStayLine = !output.includes(legacyStayLine("cut_live_dlv", "0.205.1")) && !output.includes("stays on");
+    const noStayLine = !output.includes("stays on");
     const noOldManagerRefusal = !output.includes("an old Plane-3-hosting manager is still live");
     const statusAfter = await runCliAsync([distCli, "status", "--space", "cut_live_dlv"], {
       cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome), timeoutMs: 60_000,
@@ -1123,11 +1236,20 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     const afterText = `${statusAfter.stdout}\n${statusAfter.stderr}`;
     const boundAfter = afterText.includes("Delivery responder") && !afterText.includes("NOT BOUND");
     // The defect's exact signature in the replacement Manager's own log. Its absence is the
-    // ordering claim on real processes: the daemon answered when the Manager registered.
-    const managerLogs = join(live.cotalHome, "services");
-    const railMissed = existsSync(managerLogs) && readdirSync(managerLogs, { recursive: true })
-      .some((entry) => typeof entry === "string" && entry.endsWith(".log") &&
-        readFileSync(join(managerLogs, entry), "utf8").includes("ctl.delivery-admin rail did not answer"));
+    // ordering claim on real processes: the daemon answered when the Manager registered. Both
+    // writers are read, because a stack whose manager is not a controller instance logs to the
+    // root's own manager logfile and a controller instance logs under the services tree.
+    const managerLogfile = localProcessPath(MANAGER_LOGFILE, { root: live.ws, space: "cut_live_dlv" });
+    const servicesDir = join(live.cotalHome, "services");
+    const logFiles = [
+      ...(existsSync(managerLogfile) ? [managerLogfile] : []),
+      ...(existsSync(servicesDir)
+        ? readdirSync(servicesDir, { recursive: true })
+          .filter((entry): entry is string => typeof entry === "string" && entry.endsWith(".log"))
+          .map((entry) => join(servicesDir, entry))
+        : []),
+    ];
+    const railMissed = logFiles.some((path) => readFileSync(path, "utf8").includes("ctl.delivery-admin rail did not answer"));
 
     process.env.COTAL_HOME = live.cotalHome;
     let managerVersion = "";
@@ -1139,21 +1261,19 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     const cliVersion = JSON.parse(readFileSync(join(repoRoot, "bin", "package.json"), "utf8")).version as string;
     const managerServing = managerVersion === cliVersion;
 
-    const ok = cliRun.status === 0 && deliveryAlive && deliveryReplaced && boundAfter && !railMissed &&
-      noStayLine && noOldManagerRefusal && managerServing;
+    // A scan of zero files cannot report an absence, so the count is part of the verdict.
+    const ok = cliRun.status === 0 && deliveryAlive && deliveryReplaced && boundAfter &&
+      logFiles.length > 0 && !railMissed && noStayLine && noOldManagerRefusal && managerServing;
     record(
       name,
       ok,
-      `rc=${String(cliRun.status)} deliveryBefore=${String(beforePid)} boundBefore=${boundBefore} deliveryAfter=${String(afterPid)} alive=${deliveryAlive} replaced=${deliveryReplaced} boundAfter=${boundAfter} railMissed=${railMissed} noStay=${noStayLine} noRefusal=${noOldManagerRefusal} managerVersion=${managerVersion || "none"} cliVersion=${cliVersion}`,
+      `rc=${String(cliRun.status)} deliveryBefore=${String(beforePid)} boundBefore=${boundBefore} deliveryAfter=${String(afterPid)} alive=${deliveryAlive} replaced=${deliveryReplaced} boundAfter=${boundAfter} logs=${logFiles.length} railMissed=${railMissed} noStay=${noStayLine} noRefusal=${noOldManagerRefusal} managerVersion=${managerVersion || "none"} cliVersion=${cliVersion}`,
     );
   } finally {
     process.chdir(prevCwd);
     process.env.COTAL_HOME = live.cotalHome;
-    try { await stopLocalProcess(DELIVERY_PROCESS, { root: live.ws, space: "cut_live_dlv" }); } catch { /* already gone */ }
     try { await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space: "cut_live_dlv" }); } catch { /* already gone */ }
-    // The daemon the cut replaced is gone with its record; this one is the process the cell
-    // started, which the cut may have left running or stopped.
-    if (daemon) await killAndAwaitExit(daemon, "SIGTERM", 5_000).catch(() => {});
+    try { await stopLocalProcess(DELIVERY_PROCESS, { root: live.ws, space: "cut_live_dlv" }); } catch { /* already gone */ }
     if (prevHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = prevHome;
     if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
