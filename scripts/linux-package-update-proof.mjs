@@ -200,6 +200,7 @@ async function move(route, call, say, context = {}) {
   // The CLI exits non-zero for a run that started and failed, so a unit run seen during its call also counts as started.
   const userCall = asUser.exit === 0 || (route === 'cli' && watch.seen()) ? 'started' : 'refused';
   say(`user call: ${userCall}`);
+  if (route === 'app') say(`app start as the user: exit ${asUser.timeout ? 'unread' : exitWord(asUser)}`);
   if (route === 'cli') say(`cli as the user: ${cliResult(asUser, context.versions)}`);
   const asRoot = userCall === 'started' ? undefined : await start(true);
   if (route === 'cli' && asRoot) say(`cli as root: ${cliResult(asRoot, context.versions)}`);
@@ -238,13 +239,17 @@ const cliSentences = [
 ];
 
 /** The CLI's exit and its printed result line as closed words; its text never leaves the runner. */
+const exitWord = result => Number.isSafeInteger(result.exit) ? result.exit : 'unread';
+
 function cliResult(result, versions) {
   if (result.timeout) return 'exit unread, said unread';
   const lines = result.stdout.split('\n').map(text => text.trim()).filter(Boolean);
+  const errors = (result.stderr ?? '').split('\n').map(text => text.trim()).filter(Boolean);
   const match = lines.length === 1 ? cliSentences.map(([pattern, word]) => [pattern.exec(lines[0]), word]).find(([found]) => found) : undefined;
   const value = match?.[0][1];
   const mark = value === undefined ? '' : value === versions.source ? ' N' : value === versions.target ? ' N+1' : ' other';
-  return `exit ${Number.isSafeInteger(result.exit) ? result.exit : 'unread'}, said ${match ? `${match[1]}${mark}` : lines.length === 0 ? 'nothing' : 'other'}`;
+  // The counts say whether "nothing" means no output at all, or output that is not one known sentence.
+  return `exit ${exitWord(result)}, said ${match ? `${match[1]}${mark}` : lines.length === 0 ? 'nothing' : 'other'}; stdout ${lines.length} lines, stderr ${errors.length} lines`;
 }
 
 /** Count the fixed lines per unit. A unit whose read failed is left out and named, never counted as zero. */
