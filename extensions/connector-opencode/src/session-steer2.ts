@@ -150,8 +150,10 @@ export class IdleGate {
       void this.end();
     } else if (raised) void this.show("idle");
   }
-  /** A submitted prompt started: its own end is the boundary now, so a deferred end is dropped. */
+  /** A submitted prompt started: its own end is the boundary now, so a deferred end is dropped, and
+   *  so are the prompts waiting for it, since that execution's end drives what waits. */
   executionStarted(): void {
+    if (this.deferred) this.waiters.clear();
     this.deferred = false;
   }
   /** A submitted prompt was abandoned before it started, its turns already released: a deferred end
@@ -183,15 +185,17 @@ export class IdleGate {
       if (this.deferred) return;
       const waiting = [...this.waiters];
       this.waiters.clear();
-      for (const w of waiting) w();
+      if (!this.gone) for (const w of waiting) w();
     });
     return this.ending;
   }
   /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
    *  publishes nothing. A turn end it already deferred is a real one: it goes out now, as a turn end,
-   *  before the seat's `offline`, which stays last. */
+   *  before the seat's `offline`, which stays last. The prompts waiting for it are dropped unrun: none
+   *  is posted into a deleted session. */
   sessionGone(): Promise<void> {
     this.gone = true;
+    this.waiters.clear();
     const deferred = this.deferred;
     this.deferred = this.raised = false;
     return deferred ? this.end() : Promise.resolve();
