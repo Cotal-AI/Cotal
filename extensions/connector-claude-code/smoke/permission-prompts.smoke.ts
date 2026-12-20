@@ -30,6 +30,7 @@ import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/sr
 import { createClaudeHandle } from "../src/hooks.js";
 import { createClaudePrompts, launchedSessionHooks, type HookConsumer } from "../src/prompts.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
+import { planKept, type HookRecord } from "./_plan-evidence.js";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 
 const { check, finish } = createSuite();
@@ -569,6 +570,28 @@ for (const [label, input] of [["no plan", {}], ["an empty plan", { plan: "  " }]
   await flush();
   check(`ExitPlanMode with ${label}: {} at once and no card, so Claude's dialog asks it`,
     isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("ExitPlanMode")), { out: h.output, warnings: w.moduleWarnings });
+}
+
+// ---- the live suite's evidence that Claude stayed in plan mode -------------------------------------
+// The live suite runs only with a real Claude; its predicate is checked here on synthetic hook records.
+console.log("\nthe keep-planning evidence predicate");
+{
+  const rec = (seq: number, hook_event_name: string, permission_mode?: string, agent_id?: string): HookRecord =>
+    ({ seq, event: { hook_event_name, ...(permission_mode !== undefined ? { permission_mode } : {}), ...(agent_id !== undefined ? { agent_id } : {}) } });
+  const answered = 10;
+  const cases: [string, HookRecord[], boolean][] = [
+    ["a plan-mode Notification before the answer, and nothing after it, fails", [rec(5, "PermissionRequest", "plan"), rec(8, "Notification", "plan")], false],
+    ["a plan-mode Notification before the answer, and a Stop after it with no mode, fails", [rec(8, "Notification", "plan"), rec(12, "Stop")], false],
+    ["a Stop after the answer that names plan passes", [rec(8, "Notification", "default"), rec(12, "Stop", "plan")], true],
+    ["a later main-session UserPromptSubmit that names plan passes", [rec(14, "UserPromptSubmit", "plan")], true],
+    ["a post-answer plan only from a subagent fails", [rec(12, "SubagentStop", "plan", "agent-1")], false],
+    ["any post-answer non-plan mode fails, even beside a plan Stop", [rec(12, "Stop", "plan"), rec(13, "PreToolUse", "acceptEdits")], false],
+    ["a pre-answer non-plan mode does not count against a post-answer plan Stop", [rec(9, "Notification", "default"), rec(12, "Stop", "plan")], true],
+  ];
+  for (const [label, records, ok] of cases) {
+    const got = planKept(records, answered);
+    check(`planKept: ${label}`, got.ok === ok, got);
+  }
 }
 
 // ---- what stays with the terminal ---------------------------------------------------------------

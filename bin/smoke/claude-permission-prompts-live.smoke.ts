@@ -59,6 +59,7 @@ import {
 import { calloutPermissions, createCalloutAuth, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
 import { claudeConnector } from "@cotal-ai/connector-claude-code";
 import { SMOKE_BROKER_TOKEN, createSuite, freePort, killAndAwaitExit, skipSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { planKept } from "../../extensions/connector-claude-code/smoke/_plan-evidence.js";
 
 const WT = resolve(import.meta.dirname, "..", "..");
 const PLUGIN_ROOT = join(WT, "extensions", "connector-claude-code");
@@ -970,6 +971,8 @@ const cases: Case[] = [
       } else {
         const refused = await answer(s, opened.p, "keep-planning");
         check(`${name}: keep planning with no note is refused and the card stays open`, !refused.ok && refused.error.code === "bad-request" && isOpen(await stateOf(s, opened.p.id)), refused);
+        // Only hook inputs that arrive after this answer is sent count as evidence of the mode.
+        const answeredAt = runSeq;
         const r = await answer(s, opened.p, "keep-planning", "Add a step that checks the file exists. Do not run anything yet.");
         check(`${name}: keep planning with a note is sent, delivered`, isSent(replyState(r), "keep-planning", "delivered"), r);
         await until(() => hook?.ended, 10_000);
@@ -977,13 +980,13 @@ const cases: Case[] = [
           decisionOf(hook)?.behavior === "deny" && decisionOf(hook)?.message === "Add a step that checks the file exists. Do not run anything yet.", hook?.ended);
         check(`${name}: the turn ends`, (await idle(s, 60_000)) === true, s.screen());
         s.snap("after keep planning");
-        // Evidence of its own: at least one later hook input names a mode, within its bound, and every
-        // one that does names plan. No later mode at all is a failure, not a pass.
-        const later = () => runs.filter((x) => x.actor === s.actor && x.seq > (hook?.seq ?? Infinity) && typeof x.event.permission_mode === "string");
-        const seen = await until(() => later().length > 0, 30_000, 250);
-        check(`${name}: a later hook input names Claude's permission mode within 30 s`, seen === true, { modes: later().map((x) => x.event.permission_mode) });
-        check(`${name}: Claude stays in plan mode: at least one later hook input names plan, and none names another mode`,
-          later().some((x) => x.event.permission_mode === "plan") && later().every((x) => x.event.permission_mode === "plan"), { modes: later().map((x) => x.event.permission_mode) });
+        // Evidence of its own, after the answer: the turn's Stop or a later main-session input names plan,
+        // and no input after the answer names another mode (planKept, checked offline in the connector smoke).
+        const mine = () => runs.filter((x) => x.actor === s.actor);
+        await until(() => planKept(mine(), answeredAt).ok, 30_000, 250);
+        const kept = planKept(mine(), answeredAt);
+        check(`${name}: Claude stays in plan mode: after the answer, a main-session hook input names plan within 30 s, and none names another mode`,
+          kept.ok, { why: kept.ok ? undefined : kept.why, modes: mine().filter((x) => x.seq > answeredAt).map((x) => [x.event.hook_event_name, x.event.permission_mode]) });
         // Every Bash card the session ever opened after the plan, not only the ones open now.
         const asked = hooksOf(s, "PermissionRequest").filter((x) => x.seq > (hook?.seq ?? Infinity) && x.event.tool_name === "Bash"
           && JSON.stringify(x.event.tool_input ?? "").includes(`touch ${f}`));
