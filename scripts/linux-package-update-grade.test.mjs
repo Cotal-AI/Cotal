@@ -325,6 +325,51 @@ test('what crashed the seat reads as closed words from its record', async () => 
   ]) assert.equal(seatFaults(raw).crash, crash, label);
 });
 
+// The crash also names its cause's class and the first stack frame inside core or @nats-io, as "<package> <file>:<line>", where
+// the file is one those packages ship. No path, no message, and no frame from anywhere else.
+test('the crash names its cause class and its first frame in core or @nats-io, from closed sets', async () => {
+  const { seatFaults } = await grade();
+  const crash = extra => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, ...extra } })).crash;
+  assert.equal(crash({ cause: 'TimeoutError', frame: { pkg: 'nats-core', file: 'request.js', line: 115 } }),
+    'unhandledRejection RequestError / code none / cause TimeoutError / at nats-core request.js:115');
+  assert.equal(crash({ cause: 'NoResponders', frame: { pkg: 'core', file: 'endpoint-presence.js', line: 444 } }),
+    'unhandledRejection RequestError / code none / cause NoResponders / at core endpoint-presence.js:444');
+  assert.equal(crash({ cause: null, frame: null }), 'unhandledRejection RequestError / code none / cause none / at none');
+  for (const [label, extra, tail] of [
+    ['a cause outside the set', { cause: 'u_secret', frame: null }, ' / cause other / at none'],
+    ['a file the package does not ship', { cause: null, frame: { pkg: 'nats-core', file: 'evil.js', line: 1 } }, ' / cause none / at other'],
+    ['a package outside the set', { cause: null, frame: { pkg: 'home', file: 'request.js', line: 1 } }, ' / cause none / at other'],
+    ['a path in the file', { cause: null, frame: { pkg: 'core', file: '/home/runner/x/endpoint.js', line: 1 } }, ' / cause none / at other'],
+    ['a line that is not a line', { cause: null, frame: { pkg: 'core', file: 'endpoint.js', line: '1; rm' } }, ' / cause none / at other'],
+  ]) assert.equal(crash(extra), `unhandledRejection RequestError / code none${tail}`, label);
+  assert.equal(crash({}), 'unhandledRejection RequestError / code none', 'an older record without these fields reads as before');
+});
+
+test('the frame allowlist is built from the files the packages ship', async () => {
+  const { seatFrameFiles } = await grade();
+  const { readdirSync } = await import('node:fs');
+  const shipped = dir => readdirSync(new URL(dir, import.meta.url)).filter(name => name.endsWith('.js')).sort();
+  assert.deepEqual([...seatFrameFiles.core].sort(), shipped('../packages/core/dist/'));
+  for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node'])
+    assert.deepEqual([...seatFrameFiles[pkg]].sort(), shipped(`../packages/core/node_modules/@nats-io/${pkg}/lib/`), pkg);
+});
+
+test('the seat records the frame from its own stack, without the path or the message', async () => {
+  const { seatCrashFrame } = await grade();
+  const core = '/home/runner/work/Cotal/Cotal/packages/core/dist/';
+  const nats = '/home/runner/work/Cotal/Cotal/node_modules/.pnpm/@nats-io+nats-core@3.4.0/node_modules/@nats-io/nats-core/lib/';
+  const stack = [
+    'RequestError: secret message u_abc',
+    '    at /tmp/cotal-update-proof-x/connector/seat.mjs:1:900',
+    `    at RequestImpl.resolver (${nats}request.js:115:27)`,
+    `    at async Presence.writePresence (file://${core}endpoint-presence.js:444:5)`,
+  ].join('\n');
+  assert.deepEqual(seatCrashFrame(stack), { pkg: 'nats-core', file: 'request.js', line: 115 });
+  assert.deepEqual(seatCrashFrame(`E\n    at x (file://${core}endpoint-presence.js:444:5)`), { pkg: 'core', file: 'endpoint-presence.js', line: 444 });
+  assert.equal(seatCrashFrame('E\n    at /tmp/seat.mjs:1:1'), null);
+  assert.equal(seatCrashFrame(undefined), null);
+});
+
 test('the errors the seat endpoint emitted are counted by closed class, the rest as other', async () => {
   const { seatFaults } = await grade();
   assert.equal(seatFaults(seatRecord({})).emitted, 'none');
