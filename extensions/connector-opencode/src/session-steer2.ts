@@ -90,16 +90,27 @@ export interface SessionSteer2 {
   event(ev: OpenCode2Event): void;
   /** The owned session may have attached or gone. */
   changed(): void;
+  /** The adopted session cannot be shown to be alive: the steer refuses, and its holds end as at a deletion. */
+  sessionUnverified(): void;
   /** How many sends hold the seat busy now. */
   inFlight(): number;
   /** Resolves true once no send holds the seat busy, or false when `ms` passes first. */
   settled(ms: number): Promise<boolean>;
 }
 
+/** Where the seat's execution stands: submitted and not started yet, running, or none. */
+export type ExecutionState = "submitted" | "running" | undefined;
+
+/** Whether an execution owns the seat's presence. Only a running one does: a submitted prompt has
+ *  published nothing yet. The steer's indicator is raised and restored by this one rule. */
+export const ownsPresence = (execution: ExecutionState): boolean => execution === "running";
+
 /** The seat's presence while session steers may be in flight. A steer's own indicator is presence
- *  only (`working` on an idle seat, and `idle` again after it), and never a turn boundary, so it ends
- *  no workflow turn. A turn end that came while a send was in flight is still a turn end: it goes out,
- *  as one, when the last send settles. */
+ *  only (`working` on a seat no execution owns, and `idle` again after it), and never a turn
+ *  boundary, so it ends no workflow turn. A turn end that came while a send was in flight is still a
+ *  turn end. It goes out once the last send settles with no execution. While a later prompt is only
+ *  submitted it waits: that prompt starting drops it, since its own end is then the boundary, and
+ *  the submission being abandoned publishes it. */
 export class IdleGate {
   /** This gate raised `working` for a send, and owes the seat its `idle` back. */
   private raised = false;
@@ -114,9 +125,9 @@ export class IdleGate {
     /** A presence-only write, which is no turn boundary. */
     private readonly show: (status: "working" | "idle") => Promise<void>,
   ) {}
-  /** A send was written. `running` says a turn runs and owns presence, `waiting` included. */
-  acquired(running: boolean): void {
-    if (running || this.gone || this.raised) return;
+  /** A send was written. */
+  acquired(execution: ExecutionState): void {
+    if (ownsPresence(execution) || this.gone || this.raised) return;
     this.raised = true;
     void this.show("working");
   }
@@ -125,14 +136,30 @@ export class IdleGate {
     if (this.inFlight() > 0) this.deferred = true;
     else await this.turnEnd();
   }
-  /** A send settled. `running` says a turn runs, which publishes its own end. */
-  settled(running: boolean): void {
+  /** A send settled. */
+  settled(execution: ExecutionState): void {
     if (this.inFlight() > 0 || this.gone) return;
-    const { deferred, raised } = this;
-    this.deferred = this.raised = false;
-    if (running) return;
-    if (deferred) void this.turnEnd();
-    else if (raised) void this.show("idle");
+    const raised = this.raised;
+    this.raised = false;
+    if (ownsPresence(execution)) {
+      this.deferred = false;
+      return;
+    }
+    if (this.deferred && execution === undefined) {
+      this.deferred = false;
+      void this.turnEnd();
+    } else if (raised) void this.show("idle");
+  }
+  /** A submitted prompt started: its own end is the boundary now, so a deferred end is dropped. */
+  executionStarted(): void {
+    this.deferred = false;
+  }
+  /** A submitted prompt was abandoned before it started, its turns already released: a deferred end
+   *  goes out now if no send holds it. */
+  submissionAbandoned(): void {
+    if (!this.deferred || this.gone || this.inFlight() > 0) return;
+    this.deferred = false;
+    void this.turnEnd();
   }
   /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
    *  publishes nothing. A turn end it already deferred is a real one: it goes out now, as a turn end,
@@ -143,6 +170,54 @@ export class IdleGate {
     this.deferred = this.raised = false;
     return deferred ? this.turnEnd() : Promise.resolve();
   }
+}
+
+/** What managed adoption learns about the root it adopts: deleted before adoption, not provably
+ *  alive because the record overflowed, or nothing known against it. */
+export type RootStatus = "deleted" | "unverified" | "alive";
+
+/** Every session deletion seen before the seat's managed adoption, whatever the provisional binding
+ *  holds, so the root it then adopts is known to be gone. Bounded: once an id is dropped the record is
+ *  marked overflowed, and adoption fails closed. Only adoption reads and clears it, and it records
+ *  nothing after. */
+export class UnboundDeletions {
+  private readonly ids: string[] = [];
+  private overflowed = false;
+  private closed = false;
+  seen(id: string): void {
+    if (this.closed || this.ids.includes(id)) return;
+    this.ids.push(id);
+    if (this.ids.length > 16) {
+      this.ids.shift();
+      this.overflowed = true;
+    }
+  }
+  /** The seat adopted `id`. The record is cleared and stops recording. */
+  adopted(id: string): RootStatus {
+    const status: RootStatus = this.ids.includes(id) ? "deleted" : this.overflowed ? "unverified" : "alive";
+    this.ids.length = 0;
+    this.overflowed = false;
+    this.closed = true;
+    return status;
+  }
+}
+
+/** Apply what managed adoption learned about its root: a deleted root is replayed to the steer as a
+ *  deletion, an unverifiable one is refused with its own reason and logged, and either goes offline. */
+export function applyRootStatus(
+  root: RootStatus,
+  sessionID: string,
+  steer: Pick<SessionSteer2, "event" | "sessionUnverified">,
+  offline: () => void,
+  log: (msg: string) => void,
+): void {
+  if (root === "alive") return;
+  if (root === "deleted") steer.event({ type: "session.deleted", data: { sessionID } } as OpenCode2Event);
+  else {
+    log("the session deletion record overflowed before adoption, so the adopted session's status could not be verified");
+    steer.sessionUnverified();
+  }
+  offline();
 }
 
 /** How long a stop waits for session-steer posts already sent: a graceful stop is killed after the
@@ -161,12 +236,20 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
   const settledWaiters = new Set<() => void>();
   let notify = (): void => {};
   let deleted: string | undefined;
+  let unverified: string | undefined;
   const unsupported = (): string | undefined => {
     if (!release) return `session-steer serves published OpenCode releases 2.1.2 to 2.6.5, and this seat runs ${deps.version?.trim() || "an unknown version"}`;
     const session = deps.session();
     if (!session) return "the OpenCode session is not attached yet";
     if (session === deleted) return "the OpenCode session was deleted";
+    if (session === unverified) return "the OpenCode session's status could not be verified";
     return undefined;
+  };
+  /** The session is gone or unverifiable: its holds end without restoring presence. */
+  const endHolds = (id: string): void => {
+    void deps.deleted?.();
+    for (const h of [...held]) if (h.session === id) h.release();
+    notify();
   };
   const admitted = (messageId: string, session: unknown, item: AdmittedItem | undefined): void => {
     const w = waiting.get(messageId);
@@ -208,9 +291,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
           deleted = id;
           // A deleted session ends its holds: the probe, the pass-through id and the hook count. Its
           // `offline` decides presence, so the release restores nothing.
-          void deps.deleted?.();
-          for (const h of [...held]) if (h.session === id) h.release();
-          notify();
+          endHolds(id);
         }
         return;
       }
@@ -219,6 +300,12 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
       if (typeof d.inboxID === "string") admitted(d.inboxID, d.sessionID, d.item as AdmittedItem | undefined);
     },
     changed: () => notify(),
+    sessionUnverified() {
+      const id = deps.session();
+      if (!id) return;
+      unverified = id;
+      endHolds(id);
+    },
     inFlight: () => held.size,
     settled: (ms) => {
       if (held.size === 0) return Promise.resolve(true);
