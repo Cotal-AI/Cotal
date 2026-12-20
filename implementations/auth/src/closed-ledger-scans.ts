@@ -6,8 +6,8 @@
  * so a caller never reports a census it did not complete.
  */
 import {
-  EpEnvelopeError, assertLifecycleToken, canonicalJson, credRowKey, decodeRecordJson, isLinkOperationId, parseNativeUidCustody, readRecordLeader,
-  uidReservationKey, type NativeUidCustody,
+  EpEnvelopeError, assertLifecycleToken, canonicalJson, credRowKey, decodeRecordJson, isLinkOperationId, parseNativeUidCustody, parseSourceMember,
+  readRecordLeader, uidReservationKey, type NativeUidCustody,
 } from "@cotal-ai/core";
 import { parseLedgerEntries, type EnumeratedRow } from "./credential-ledger.js";
 import { linkTarget, parseLinkJournal, type LinkJournal } from "./agent-link-rows.js";
@@ -25,8 +25,8 @@ export interface EnumeratedCustodyRow {
 /**
  * Every live `cred.` row of the space, sorted by the UID reservation that names its lifecycle. A
  * service reservation yields a `custody` row. An ordinary reservation yields a `roots` row when the
- * lineage is exactly `["root"]`, and a `descendants` row for the handle and session credentials
- * derived from the lifecycle.
+ * lineage is exactly `["root"]`, and a `descendants` row when it is a duplicate-free handle chain or
+ * one session. Any other lineage refuses.
  */
 export interface RootRows {
   roots: EnumeratedRow[];
@@ -127,7 +127,17 @@ function plainRow(entry: RawScanEntry): EnumeratedRow {
   }
 }
 
-const isRootChain = (chain: string[]): boolean => chain.length === 1 && chain[0] === "root";
+/**
+ * The lineage shapes SPEC 13.1 allows: exactly `["root"]`, a duplicate-free chain of handles alone, or
+ * one session. The row parser checks each member and not the shape, so every other mix refuses here.
+ */
+function lineageOf(key: string, chain: string[]): "root" | "descendant" {
+  const kinds = chain.map(member => parseSourceMember(member).kind);
+  if (kinds.length === 1 && kinds[0] === "root") return "root";
+  const handles = kinds.every(kind => kind === "handle") && new Set(chain).size === chain.length;
+  if (handles || (kinds.length === 1 && kinds[0] === "session")) return "descendant";
+  return refuse(`the root row ${key} carries the sourceChain ${JSON.stringify(chain)}, which is none of ["root"], a duplicate-free handle chain or ["session.<sessionId>"] (SPEC 13.1)`);
+}
 
 /** Files one live row under the kind its UID reservation fixes. */
 async function sortRow(reg: LifecycleRegistry, entry: RawScanEntry, reservationOf: ReturnType<typeof reservationReader>, out: RootRows): Promise<void> {
@@ -140,7 +150,7 @@ async function sortRow(reg: LifecycleRegistry, entry: RawScanEntry, reservationO
   }
   if (carriesCustody(value)) return refuse(`the row ${entry.key} carries serviceCustody but lifecycle ${lifecycleUid} has no service reservation`);
   const parsed = plainRow(entry);
-  (isRootChain(parsed.row.sourceChain) ? out.roots : out.descendants).push(parsed);
+  (lineageOf(entry.key, parsed.row.sourceChain) === "root" ? out.roots : out.descendants).push(parsed);
 }
 
 /** Every live credential row of the space, whichever lifecycle index does or does not name it. */
