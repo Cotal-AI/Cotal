@@ -64,6 +64,8 @@ interface Entry {
   toolCallId: string;
   consentIds: Set<string>;
   startedAt: number;
+  /** Set by {@link ToolResultJournal.abandon}. The entry then holds nothing and answers `missing`. */
+  abandoned: boolean;
   result?: { content: string; truncated: boolean; byteCount: number; error: boolean; capturedAt: number };
 }
 
@@ -131,7 +133,7 @@ export class ToolResultJournal {
     if (ids.size === 0) return false;
     const k = key(o.threadId, o.toolCallId);
     if (this.#entries.has(k)) return false;
-    this.#entries.set(k, { threadId: o.threadId, toolCallId: o.toolCallId, consentIds: ids, startedAt: this.#now() });
+    this.#entries.set(k, { threadId: o.threadId, toolCallId: o.toolCallId, consentIds: ids, startedAt: this.#now(), abandoned: false });
     // Oldest-first eviction. Map preserves insertion order, and entries are inserted at START, so
     // the first key is the oldest START. Bounding by START rather than by capture keeps a long-
     // running call from being evicted by younger calls that finished before it.
@@ -143,11 +145,38 @@ export class ToolResultJournal {
     return true;
   }
 
-  /** Record the result of a started call. Never creates an entry (§13.19.2). */
+  /**
+   * Abandon the entry for one call: from here on the journal holds nothing for it and every reader
+   * gets `missing`. Answers whether there was an entry to abandon.
+   *
+   * The writer that opened an entry and then has nothing to store calls this. Without it the entry
+   * stays at `pending` for its whole retention, telling every eligible holder that a result is
+   * still coming for a call that is over.
+   *
+   * The key stays behind as a spent marker, and marking rather than deleting is what makes the
+   * abandonment final: {@link start} refuses a call this map already holds a key for, so an
+   * abandoned call cannot be opened a second time and given a fresh audience, and {@link capture}
+   * refuses a result for it. The marker carries no audience and no result, and it is bounded and
+   * retained exactly like the entry it replaces, so it costs no bound of its own.
+   *
+   * One thread and one call, and no general delete: these entries are a consented holder's only
+   * record of these results, so the caller that may end one is the caller that opened it.
+   */
+  abandon(o: { threadId: string; toolCallId: string }): boolean {
+    const entry = this.#entries.get(key(o.threadId, o.toolCallId));
+    if (entry === undefined || entry.abandoned) return false;
+    entry.abandoned = true;
+    entry.consentIds.clear();
+    delete entry.result;
+    return true;
+  }
+
+  /** Record the result of a started call. Never creates an entry (§13.19.2), and never revives an
+   *  abandoned one. */
   capture(o: ToolResultCapture): ToolResultCaptureOutcome {
     this.#purge();
     const entry = this.#entries.get(key(o.threadId, o.toolCallId));
-    if (entry === undefined) return "no-entry";
+    if (entry === undefined || entry.abandoned) return "no-entry";
     if (entry.result !== undefined) return "already-captured";
     const { kept, truncated, byteCount } = cutToBytes(o.content, this.#maxContentBytes);
     entry.result = { content: kept, truncated, byteCount, error: o.error, capturedAt: this.#now() };
@@ -176,14 +205,19 @@ export class ToolResultJournal {
    * active, unexpired and unrevoked for that holder — this type does not know holders and must not
    * guess at one. Eligibility is set intersection and nothing else.
    *
-   * `not-shared` and `missing` are deliberately distinct: `missing` says no such call was recorded,
-   * `not-shared` says it was and this holder is not in its audience. Collapsing them would be
-   * friendlier to a caller and would also tell an unconsented reader which tool calls exist.
+   * `not-shared` and `missing` are deliberately distinct: `missing` says the journal holds no
+   * record of this call, `not-shared` says it holds one and this holder is not in its audience.
+   * Collapsing them would be friendlier to a caller and would also tell an unconsented reader which
+   * tool calls exist.
    */
   read(o: { threadId: string; toolCallId: string; consentIds: readonly string[] }): ToolResultAnswer {
     const k = key(o.threadId, o.toolCallId);
     const entry = this.#entries.get(k);
     if (entry === undefined) return { state: "missing" };
+    // An abandoned entry holds nothing, so it answers `missing` like any other call the journal has
+    // no record of. It is answered before the audience is consulted, because its audience is empty
+    // and `not-shared` would tell a reader outside it that this call exists.
+    if (entry.abandoned) return { state: "missing" };
     if (this.#expired(entry)) {
       this.#entries.delete(k);
       return { state: "expired" };

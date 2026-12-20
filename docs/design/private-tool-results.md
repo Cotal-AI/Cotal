@@ -13,7 +13,10 @@ journal, `extensions/connector-core/src/tool-result-journal.ts` (#4838), and `qu
 emitter now records the results of `cotal_describe` and `cotal_invoke` into that journal
 (`extensions/connector-core/src/tool-result-recorder.ts`), from the frontier a consent is placed at.
 Recording is off unless a host switches it on, and the Claude Code transcript path and the OpenCode
-1.x and 2.x paths switch it on. Nothing reads an entry back, and no component serves private tool
+1.x and 2.x paths switch it on. It reads a call's endpoint, instance and operation out of the
+arguments under the same bounds the tool's own schema puts on them, and a call it cannot record
+leaves the journal holding nothing for that call, so every reader of it gets `missing` rather than
+`pending`. Nothing reads an entry back, and no component serves private tool
 results. Acceptance does not enable it: every owner in section 9 must land
 and qualify their part, and section 11's activation gates remain binding.
 [Embedding](../embedding-reference.mdx#private-tool-results) lists the shipped exports.

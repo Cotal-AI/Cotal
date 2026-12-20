@@ -33,6 +33,7 @@
  * package and the viewer is outside this repo.
  */
 import {
+  assertLifecycleToken,
   TOOL_RESULT_MAX_CONTENT_BYTES,
   TOOL_RESULT_MAX_ENTRIES,
   type ToolResultAnswer,
@@ -60,7 +61,8 @@ const RECORDED: ReadonlyMap<string, boolean> = new Map([
 export const TOOL_RESULT_ARGS_MAX_BYTES = 4 * TOOL_RESULT_MAX_CONTENT_BYTES;
 
 /**
- * Why a call an entry was opened for ended with nothing stored.
+ * Why a call an entry was opened for ended with nothing stored. Every one of them also ends the
+ * entry, so the call reads `missing` rather than `pending` from the drop onwards.
  *
  * Closed, and deliberately coarse: each one is a COUNT of calls and a fixed string, never the call,
  * its tool, its endpoint or a byte of its arguments or result. A drop is interesting as a rate, and
@@ -97,13 +99,33 @@ interface PendingCall {
 
 const byteLength = (text: string): number => new TextEncoder().encode(text).length;
 
+/** The lengths the two tools' own schemas bound `endpoint` and `command` to (`tool-specs.ts`). */
+const ENDPOINT_MAX_LENGTH = 200;
+const COMMAND_MAX_LENGTH = 128;
+
+/** Whether `instance` is a value the tools' `instance` argument accepts. It is optional there, so
+ *  an absent one is legal; a present one is a lifecycle token, checked by the same function the
+ *  argument's own validator calls. */
+function isInstance(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    assertLifecycleToken(value, "instance");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * The call's coordinates as its ARGUMENTS name them, or `undefined` when the arguments do not parse
- * as a JSON object or name no endpoint.
+ * The call's coordinates as its ARGUMENTS name them, or `undefined` when they are not arguments the
+ * tool itself would have taken.
  *
- * The field names are the two tools' own (`tool-specs.ts`): `endpoint`, the optional `instance` the
- * caller pinned, and `command` for `cotal_invoke`. A call whose coordinates cannot be read is a call
- * whose entry would say where it went by guessing, so it records nothing at all.
+ * The field names and their bounds are the two tools' own (`tool-specs.ts`): a required `endpoint`,
+ * an optional `instance` the caller pinned, and a required `command` for `cotal_invoke`. Reading
+ * one more loosely than the tool reads it is how an entry ends up labelled with something no call
+ * carried: a `cotal_invoke` with no command would take the null operation that marks a
+ * `cotal_describe`, so the entry would name the wrong tool. A call whose coordinates cannot be read
+ * is a call whose entry would say where it went by guessing, so it records nothing at all.
  */
 function coordinatesIn(args: string, operation: boolean): Omit<ToolResultEnvelope, "result" | "resultBytes" | "resultTruncated"> | undefined {
   let parsed: unknown;
@@ -114,11 +136,14 @@ function coordinatesIn(args: string, operation: boolean): Omit<ToolResultEnvelop
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
   const o = parsed as Record<string, unknown>;
-  if (typeof o.endpoint !== "string" || o.endpoint.length === 0) return undefined;
+  const { endpoint, instance, command } = o;
+  if (typeof endpoint !== "string" || endpoint.length === 0 || endpoint.length > ENDPOINT_MAX_LENGTH) return undefined;
+  if (instance !== undefined && !isInstance(instance)) return undefined;
+  if (operation && (typeof command !== "string" || command.length === 0 || command.length > COMMAND_MAX_LENGTH)) return undefined;
   return {
-    endpoint: o.endpoint,
-    instance: typeof o.instance === "string" ? o.instance : null,
-    operation: operation && typeof o.command === "string" ? o.command : null,
+    endpoint,
+    instance: isInstance(instance) ? instance : null,
+    operation: operation ? (command as string) : null,
   };
 }
 
@@ -235,18 +260,33 @@ export class ToolResultRecorder {
     return Object.freeze({ ...this.#drops });
   }
 
+  /**
+   * Count a call whose entry was opened and whose result is not stored, and end that entry.
+   *
+   * The two happen together, and that is the rule: an entry left behind by a dropped call sits at
+   * `pending` for its whole retention, so an eligible holder is told a result is still coming for a
+   * call that is over. After this, every reader of that call gets `missing`, which is what the
+   * journal can honestly say about a call it holds nothing for.
+   */
+  #drop(toolCallId: string, reason: ToolResultDropReason): void {
+    this.#drops[reason] += 1;
+    this.#journal.abandon({ threadId: this.#threadId, toolCallId });
+  }
+
   #apply(event: AguiEvent, eligible: () => readonly string[]): void {
     if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) {
       const operation = RECORDED.get(bareCotalToolName(event.toolCallName));
       if (operation === undefined) return;
       // An entry the journal refused has no audience, so there is nothing to carry arguments for.
+      // It refuses a call id it already holds, which is also what keeps a repeated START from
+      // reopening a call this recorder dropped: the drop left a spent marker under that key.
       if (!this.#journal.start({ threadId: this.#threadId, toolCallId: event.toolCallId, consentIds: eligible() })) return;
       this.#pending.set(event.toolCallId, { operation, args: "", argBytes: 0 });
       while (this.#pending.size > TOOL_RESULT_MAX_ENTRIES) {
         const oldest = this.#pending.keys().next();
         if (oldest.done === true) break;
         this.#pending.delete(oldest.value);
-        this.#drops["pending-evicted"] += 1;
+        this.#drop(oldest.value, "pending-evicted");
       }
       return;
     }
@@ -258,7 +298,7 @@ export class ToolResultRecorder {
       call.argBytes += byteLength(event.delta);
       if (call.argBytes > this.#maxArgBytes) {
         this.#pending.delete(event.toolCallId);
-        this.#drops["arguments-too-large"] += 1;
+        this.#drop(event.toolCallId, "arguments-too-large");
         return;
       }
       call.args += event.delta;
@@ -272,14 +312,14 @@ export class ToolResultRecorder {
     this.#pending.delete(event.toolCallId);
     const coordinates = coordinatesIn(call.args, call.operation);
     if (!coordinates) {
-      this.#drops["coordinates-unreadable"] += 1;
+      this.#drop(event.toolCallId, "coordinates-unreadable");
       return;
     }
     // Shortened to the journal's own bound, so `capture` stores the document whole and reports it
     // untruncated: the answer's truncated flag belongs to the document, which is never cut.
     const content = toolResultEnvelope(coordinates, event.content, this.#journal.maxContentBytes);
     if (content === undefined) {
-      this.#drops["envelope-too-large"] += 1;
+      this.#drop(event.toolCallId, "envelope-too-large");
       return;
     }
     // The outcome is read, not assumed. `no-entry` means the journal's own bounds took the entry
@@ -293,6 +333,12 @@ export class ToolResultRecorder {
       content,
       error: (event as { cotal?: { isError?: boolean } }).cotal?.isError === true,
     });
+    // Counted, and nothing is abandoned: the entry being gone IS this refusal, so there is nothing
+    // left to mark and the reader already gets `missing`. This is the one drop that leaves no
+    // marker, so a repeated START here can open a fresh entry, as it can for any call the journal's
+    // bounds have taken. The journal's other refusal, a result already stored, cannot arrive here:
+    // the line above removed the call from `#pending`, so a second RESULT for it returns earlier.
+    // Abandoning on that outcome would delete a stored result, which this type must never do.
     if (outcome !== "captured") this.#drops["capture-refused"] += 1;
   }
 

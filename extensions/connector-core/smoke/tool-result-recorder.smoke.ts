@@ -30,7 +30,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   eventChannel, EpEnvelopeError, parseToolResultEnvelope, TOOL_RESULT_MAX_CONTENT_BYTES,
-  TOOL_RESULT_MAX_ENTRIES, type Part, type ToolResultEnvelope,
+  TOOL_RESULT_MAX_ENTRIES, type Part, type ToolResultAnswer, type ToolResultEnvelope,
 } from "@cotal-ai/core";
 import { memorySubjectFrontier, type MemorySubjectFrontier } from "@cotal-ai/smoke-kit";
 import {
@@ -70,6 +70,10 @@ const SPACE = "main";
 const THREAD = "thread-1";
 const CONSENT = "consent-a";
 eventChannel(PRINCIPAL);
+/** A consent the entries below were never opened for: the reader outside every audience. */
+const OUTSIDER = "consent-z";
+/** An instance argument in the grammar the tool's own `instance` accepts, `[a-z0-9]{26,32}`. */
+const INSTANCE = "01hzzzinstance0000000000001";
 
 /** Placed ONLY in a call's arguments. Its appearance in any entry is the §13.19.5 leak. */
 const MARK_ARGS = "SYNTHETIC-PLACEHOLDER-13-19-ARGUMENT-MARK-NOT-A-SECRET";
@@ -212,11 +216,11 @@ const COORDINATES = JSON.stringify({ endpoint: "com.example.orders", command: "l
  * them needs no pump, no WAL and no frontier: the eligible set is handed in directly. `args` is the
  * raw ARGS delta, so a cell can hand over text that does not parse.
  */
-const recordOne = (journal: ToolResultJournal, id: string, result: string, args: string = COORDINATES) => {
+const recordOne = (journal: ToolResultJournal, id: string, result: string, args: string = COORDINATES, tool: string = INVOKE) => {
   const recorder = new ToolResultRecorder({ threadId: THREAD, journal });
   recorder.observe(
     [
-      toolCallStart({ toolCallId: id, toolCallName: INVOKE, timestamp: 2 }),
+      toolCallStart({ toolCallId: id, toolCallName: tool, timestamp: 2 }),
       toolCallArgs({ toolCallId: id, delta: args, timestamp: 3 }),
       toolCallEnd({ toolCallId: id, timestamp: 4 }),
       toolCallResult({ messageId: `${id}#m`, toolCallId: id, content: result, timestamp: 5 }),
@@ -332,9 +336,9 @@ try {
     await em.pump();
     const bad = em.readToolResult({ threadId: THREAD, toolCallId: "t-bad", consentIds: [CONSENT] });
     const noEndpoint = em.readToolResult({ threadId: THREAD, toolCallId: "t-noep", consentIds: [CONSENT] });
-    c("1.4 arguments that do not parse record no result", bad.state === "pending" && !("content" in bad), bad);
+    c("1.4 arguments that do not parse record no result", bad.state === "missing" && !("content" in bad), bad);
     c("1.4 the unparsed arguments reached no entry", !JSON.stringify(bad).includes(MARK_RESULT));
-    c("1.4 arguments naming no endpoint record no result", noEndpoint.state === "pending" && !("content" in noEndpoint), noEndpoint);
+    c("1.4 arguments naming no endpoint record no result", noEndpoint.state === "missing" && !("content" in noEndpoint), noEndpoint);
     c("1.4 the endpointless call's result reached no entry", !JSON.stringify(noEndpoint).includes(MARK_RESULT));
 
     // CONTROL: well-formed arguments in the SAME run of the same emitter do record.
@@ -667,7 +671,7 @@ try {
     c("2.5 the shipped bound is four times the content bound", TOOL_RESULT_ARGS_MAX_BYTES === ARGS_BOUND, TOOL_RESULT_ARGS_MAX_BYTES);
     await em.pump();
     const big = em.readToolResult({ threadId: THREAD, toolCallId: "t-over", consentIds: [CONSENT] });
-    c("2.5 an argument stream past the bound records no result", big.state === "pending" && !("content" in big), big.state);
+    c("2.5 an argument stream past the bound records no result", big.state === "missing" && !("content" in big), big.state);
     c("2.5 none of its arguments reached an entry", !JSON.stringify(big).includes("xxxx"));
 
     // CONTROL: a large argument stream inside the bound records.
@@ -746,8 +750,8 @@ try {
     const emptyDocument = JSON.stringify({ endpoint: "com.example.orders", instance: null, operation: "list", result: "", resultBytes: bytes(wide), resultTruncated: true });
     const tiny = bytes(emptyDocument) - 1;
     const { recorder, answer } = recordOne(new ToolResultJournal({ maxContentBytes: tiny }), "t-41", wide);
-    c("4 a bound too small for any document stores nothing", answer.state === "pending" && !("content" in answer), answer.state);
-    c("4 the holder is left with the state a call with no result gives, pending", answer.state === "pending", answer.state);
+    c("4 a bound too small for any document stores nothing", answer.state === "missing" && !("content" in answer), answer.state);
+    c("4 the holder is left with the state a call the journal holds nothing for gives, missing", answer.state === "missing", answer.state);
     c("4 the drop is counted as envelope-too-large", recorder.drops["envelope-too-large"] === 1, recorder.drops);
     c("4 and no other reason was counted", otherDrops(recorder, "envelope-too-large") === 0, recorder.drops);
     c("4 the counts are a frozen copy a caller cannot edit", Object.isFrozen(recorder.drops) && recorder.drops !== recorder.drops);
@@ -912,6 +916,208 @@ try {
     writeFileSync(src, "");
     const wal = await EventWal.open(join(d, "wal.json"), { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
     const source = new JsonlFileSource<ClaudeEntry>(src);
+  // ── 5 THE COORDINATES ARE THE ONES THE TOOL ITSELF WOULD TAKE ─────────────────────────────────
+  // The three coordinates are read out of a call the harness already ran, so each one is read under
+  // the bound the tool's own schema puts on it (`extensions/connector-core/src/tool-specs.ts`:
+  // `endpoint` at :420 and :453, `instance` at :199, `command` at :455). A value the tool would have
+  // refused names no call that happened, and an entry built from one says where a result came from
+  // by guessing. A `cotal_invoke` with no command is the sharpest case: core's envelope gives a null
+  // operation to a `cotal_describe`, so recording it files the call under the other tool.
+  {
+    const refuse = (id: string, o: Record<string, unknown>, tool: string = INVOKE) =>
+      recordOne(new ToolResultJournal(), id, "ok", JSON.stringify(o), tool);
+    const refused: [string, Record<string, unknown>][] = [
+      ["an invoke with no command", { endpoint: "com.example.orders" }],
+      ["an invoke whose command is empty", { endpoint: "com.example.orders", command: "" }],
+      ["an invoke whose command is past the tool's 128", { endpoint: "com.example.orders", command: "c".repeat(129) }],
+      ["an invoke whose command is a number", { endpoint: "com.example.orders", command: 7 }],
+      ["a numeric instance", { endpoint: "com.example.orders", command: "list", instance: 42 }],
+      ["a null instance", { endpoint: "com.example.orders", command: "list", instance: null }],
+      ["an instance outside the tool's token grammar", { endpoint: "com.example.orders", command: "list", instance: "not-a-token" }],
+      ["a numeric endpoint", { endpoint: 42, command: "list" }],
+      ["an endpoint past the tool's 200", { endpoint: "e".repeat(201), command: "list" }],
+      ["an empty endpoint", { endpoint: "", command: "list" }],
+      ["no endpoint at all", { command: "list" }],
+    ];
+    refused.forEach(([what, o], i) => {
+      const r = refuse(`t-5${i}`, o);
+      c(`5 ${what} records nothing`, r.answer.state === "missing", r.answer.state);
+      c(`5 ${what} is counted as coordinates-unreadable`, r.recorder.drops["coordinates-unreadable"] === 1, r.recorder.drops);
+      c(`5 ${what} counts no other reason`, otherDrops(r.recorder, "coordinates-unreadable") === 0, r.recorder.drops);
+    });
+
+    // CONTROLS: everything the tool itself would take is taken, including both edges of the two
+    // length bounds and the absent `instance` its schema marks optional.
+    const taken = (id: string, o: Record<string, unknown>, tool: string = INVOKE) => {
+      const r = refuse(id, o, tool);
+      return { ...r, envelope: envelopeOf(r.answer) };
+    };
+    const whole = taken("t-5a", { endpoint: "com.example.orders", instance: INSTANCE, command: "list" });
+    c("5 CONTROL a complete invoke is recorded", whole.answer.state === "available", whole.answer.state);
+    c("5 CONTROL with the endpoint, instance and operation it named", whole.envelope?.endpoint === "com.example.orders" && whole.envelope.instance === INSTANCE && whole.envelope.operation === "list", whole.envelope);
+    const noInstance = taken("t-5b", { endpoint: "com.example.orders", command: "list" });
+    c("5 CONTROL an invoke with no instance is legal and recorded", noInstance.answer.state === "available", noInstance.answer.state);
+    c("5 CONTROL its instance is null", noInstance.envelope?.instance === null, noInstance.envelope?.instance);
+    const describe = taken("t-5c", { endpoint: "com.example.orders" }, DESCRIBE);
+    c("5 CONTROL a describe needs no command", describe.answer.state === "available", describe.answer.state);
+    c("5 CONTROL and its operation is null", describe.envelope?.operation === null, describe.envelope?.operation);
+    const describeCommand = taken("t-5d", { endpoint: "com.example.orders", command: "list" }, DESCRIBE);
+    c("5 CONTROL a describe carrying a command argument keeps a null operation", describeCommand.envelope?.operation === null, describeCommand.envelope?.operation);
+    const edges = taken("t-5e", { endpoint: "e".repeat(200), command: "c".repeat(128) });
+    c("5 CONTROL the longest endpoint and command the tool takes are recorded", edges.answer.state === "available", edges.answer.state);
+    c("5 CONTROL no drop is counted for any of them", TOOL_RESULT_DROP_REASONS.every((reason) => edges.recorder.drops[reason] === 0 && whole.recorder.drops[reason] === 0 && describe.recorder.drops[reason] === 0), { edges: edges.recorder.drops, whole: whole.recorder.drops });
+
+    // ONE cell carrying its own control: the well-formed call beside the three the tool itself
+    // would refuse. A recorder that recorded nothing, and a reader that answered `missing` to
+    // everything, each fail it on the first clause.
+    const sound = taken("t-5f", { endpoint: "com.example.orders", command: "list" });
+    const broken = [
+      ["command missing", { endpoint: "com.example.orders" }],
+      ["command not a string", { endpoint: "com.example.orders", command: 7 }],
+      ["endpoint not a string", { endpoint: 7, command: "list" }],
+    ] as const;
+    const refusals = broken.map(([what, o], i) => {
+      const r = refuse(`t-5g${i}`, o);
+      return { what, state: r.answer.state, envelope: envelopeOf(r.answer), unreadable: r.recorder.drops["coordinates-unreadable"], others: otherDrops(r.recorder, "coordinates-unreadable") };
+    });
+    c(
+      "5 WITH ITS CONTROL a well-formed invoke is available with its operation, and a missing, non-string or non-string-endpoint argument records no envelope, counts one coordinates-unreadable and reads missing",
+      sound.answer.state === "available" &&
+        sound.envelope?.operation === "list" &&
+        refusals.every((r) => r.state === "missing" && r.envelope === undefined && r.unreadable === 1 && r.others === 0),
+      { sound: { state: sound.answer.state, operation: sound.envelope?.operation }, refusals },
+    );
+  }
+
+  // ── 6 A DROPPED CALL LEAVES THE JOURNAL HOLDING NOTHING FOR IT ────────────────────────────────
+  // A call whose entry was opened and whose result is never stored would otherwise sit at `pending`
+  // for its whole retention: an eligible holder is told a result is still coming for a call that is
+  // over. Each drop abandons the entry in the same step that counts it, so every reader gets
+  // `missing` (SPEC.md:7281-7287 lists the five states and defines none of them further). The
+  // outsider's answer is checked for disclosure in both directions: `missing` must carry nothing
+  // its `not-shared` answer did not.
+  {
+    const insider = (r: ToolResultRecorder, id: string) => r.read({ threadId: THREAD, toolCallId: id, consentIds: [CONSENT] });
+    const outsider = (r: ToolResultRecorder, id: string) => r.read({ threadId: THREAD, toolCallId: id, consentIds: [OUTSIDER] });
+    const start = (id: string) => toolCallStart({ toolCallId: id, toolCallName: INVOKE, timestamp: 2 });
+    const result = (id: string, content = "ok") => toolCallResult({ messageId: `${id}#m`, toolCallId: id, content, timestamp: 5 });
+
+    /**
+     * The end of every group, as granular cells and then as ONE cell carrying its own control.
+     *
+     * The single cell is the one that cannot pass for the wrong reason: beside the dropped call it
+     * reads a KEPT call that the same code recorded in the same way, so a recorder that stored
+     * nothing at all, or a reader that answered `missing` to everything, fails it.
+     */
+    const ends = (reason: ToolResultDropReason, r: ToolResultRecorder, id: string, kept: ToolResultAnswer, reopens = false): void => {
+      const after = insider(r, id);
+      const out = outsider(r, id);
+      c(`6 ${reason}: the audience reads missing after the drop`, after.state === "missing", after);
+      c(`6 ${reason}: a reader outside the audience reads missing too`, out.state === "missing", out);
+      c(`6 ${reason}: that missing carries nothing the not-shared answer did not`, Object.keys(out).join(",") === "state", Object.keys(out));
+      r.observe([result(id)], `cursor-late-${id}`, () => [CONSENT]);
+      const late = insider(r, id).state;
+      c(`6 ${reason}: a RESULT arriving after the drop stores nothing`, late === "missing", late);
+      r.observe([start(id)], `cursor-again-${id}`, () => [CONSENT]);
+      const again = insider(r, id).state;
+      if (reopens) c(`6 ${reason}: a repeated START opens a new entry, because the journal's own bounds took the first one and left no marker to refuse it`, again === "pending", again);
+      else c(`6 ${reason}: a repeated START opens nothing`, again === "missing", again);
+      c(`6 ${reason}: the reason is counted once`, r.drops[reason] === 1, r.drops);
+      c(`6 ${reason}: and no other reason is counted`, otherDrops(r, reason) === 0, r.drops);
+      const verdict = { dropped: after.state, outsider: out.state, late, again, kept: kept.state, keptResult: envelopeOf(kept)?.result, counts: r.drops };
+      c(
+        `6 ${reason}: WITH ITS CONTROL the dropped call reads missing for both readers, a late RESULT and a repeated START add nothing, the count is up by one and the four others are not, and a kept call recorded the same way is available`,
+        after.state === "missing" &&
+          out.state === "missing" &&
+          late === "missing" &&
+          again === (reopens ? "pending" : "missing") &&
+          kept.state === "available" &&
+          envelopeOf(kept)?.result === "kept" &&
+          r.drops[reason] === 1 &&
+          otherDrops(r, reason) === 0,
+        verdict,
+      );
+    };
+
+    /** The kept call each group is judged against: the same events through the same recorder code,
+     *  over a journal with nothing wrong with it. */
+    const keptCall = (id: string): ToolResultAnswer => recordOne(new ToolResultJournal(), id, "kept").answer;
+
+    /** The two reads every group takes before its drop, so the change is the drop's and not the
+     *  entry having been absent all along. */
+    const opened = (reason: string, r: ToolResultRecorder, id: string): void => {
+      c(`6 ${reason}: before the drop the audience reads pending`, insider(r, id).state === "pending", insider(r, id).state);
+      const out = outsider(r, id);
+      c(`6 ${reason}: before the drop a reader outside it reads not-shared`, out.state === "not-shared", out);
+    };
+
+    // arguments-too-large.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
+      r.observe([start("t-61")], "cursor-61a", () => [CONSENT]);
+      opened("arguments-too-large", r, "t-61");
+      r.observe([toolCallArgs({ toolCallId: "t-61", delta: "x".repeat(TOOL_RESULT_ARGS_MAX_BYTES + 1), timestamp: 3 })], "cursor-61b", () => [CONSENT]);
+      ends("arguments-too-large", r, "t-61", keptCall("t-61k"));
+    }
+
+    // pending-evicted. The journal is given room for all of them, so the eviction under test is the
+    // recorder's own pending bound and not the journal's entry bound.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 4 * TOOL_RESULT_MAX_ENTRIES }) });
+      r.observe([start("t-62")], "cursor-62", () => [CONSENT]);
+      opened("pending-evicted", r, "t-62");
+      for (let i = 0; i < TOOL_RESULT_MAX_ENTRIES; i++) r.observe([start(`t-62-${i}`)], `cursor-62-${i}`, () => [CONSENT]);
+      ends("pending-evicted", r, "t-62", keptCall("t-62k"));
+    }
+
+    // coordinates-unreadable.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
+      r.observe([start("t-63")], "cursor-63a", () => [CONSENT]);
+      opened("coordinates-unreadable", r, "t-63");
+      r.observe([toolCallArgs({ toolCallId: "t-63", delta: "{not json", timestamp: 3 }), result("t-63")], "cursor-63b", () => [CONSENT]);
+      ends("coordinates-unreadable", r, "t-63", keptCall("t-63k"));
+    }
+
+    // envelope-too-large.
+    {
+      const wide = "😀".repeat(1000);
+      const empty = JSON.stringify({ endpoint: "com.example.orders", instance: null, operation: "list", result: "", resultBytes: bytes(wide), resultTruncated: true });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxContentBytes: bytes(empty) - 1 }) });
+      r.observe([start("t-64")], "cursor-64a", () => [CONSENT]);
+      opened("envelope-too-large", r, "t-64");
+      r.observe([toolCallArgs({ toolCallId: "t-64", delta: COORDINATES, timestamp: 3 }), result("t-64", wide)], "cursor-64b", () => [CONSENT]);
+      ends("envelope-too-large", r, "t-64", keptCall("t-64k"));
+    }
+
+    // capture-refused is the one reason with no entry left to abandon: the refusal IS that the
+    // journal's own bounds already took it, here by a one-entry journal losing it to the next START.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1 }) });
+      r.observe([start("t-65")], "cursor-65a", () => [CONSENT]);
+      opened("capture-refused", r, "t-65");
+      r.observe([start("t-66")], "cursor-65b", () => [CONSENT]);
+      c("6 capture-refused: the journal's own bound takes the entry before the result arrives", insider(r, "t-65").state === "missing", insider(r, "t-65").state);
+      r.observe([toolCallArgs({ toolCallId: "t-65", delta: COORDINATES, timestamp: 3 }), result("t-65")], "cursor-65c", () => [CONSENT]);
+      ends("capture-refused", r, "t-65", keptCall("t-65k"), true);
+    }
+
+    // CONTROL: a call nothing drops runs pending -> available for its audience, and stays
+    // not-shared for everyone else, so the five groups above measure the drop and not the reader.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
+      r.observe([start("t-67")], "cursor-67a", () => [CONSENT]);
+      opened("CONTROL", r, "t-67");
+      r.observe([toolCallArgs({ toolCallId: "t-67", delta: COORDINATES, timestamp: 3 }), result("t-67")], "cursor-67b", () => [CONSENT]);
+      const after = insider(r, "t-67");
+      c("6 CONTROL an undropped call reaches available for its audience", after.state === "available", after.state);
+      c("6 CONTROL and holds the result", envelopeOf(after)?.result === "ok");
+      const out = outsider(r, "t-67");
+      c("6 CONTROL a reader outside the audience still reads not-shared", out.state === "not-shared", out);
+      c("6 CONTROL no drop is counted for it", TOOL_RESULT_DROP_REASONS.every((reason) => r.drops[reason] === 0), r.drops);
+    }
+  }
+
     const claude = createClaudeMapper({ threadId: THREAD, mintRunId: () => "run-claude-1" });
     const em = await AguiEmitter.start({ endpoint: new FakeEndpoint(), wal, subjectFrontier: memorySubjectFrontier(), source, map: claude.map, recordToolResults: true });
     await em.pump();
