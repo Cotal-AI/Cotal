@@ -242,8 +242,7 @@ export async function runJcodeHost(): Promise<void> {
   hostState.nativeTreePreserved = false;
   const handovers = new SoftHandovers(hostState);
   // At a turn's end, what Jcode named no turn for is cancelled by id and released.
-  const releaseUnansweredSteers = (): void => void handovers.cancelUnnamed(hostState.client, hostState.sessionId)
-    .then((released) => { if (released && !sessionBusy() && !hostState.reconnecting && hasDriveWork()) void drive(); });
+  const releaseUnansweredSteers = (): void => handovers.cancelUnnamed(hostState.client, hostState.sessionId);
   /**
    * Serialises everything that can make this session emit `message_accepted`.
    *

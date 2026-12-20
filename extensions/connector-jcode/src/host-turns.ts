@@ -908,6 +908,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
 
   const watchClient = (connected: JcodeClient): void => {
     connected.on("close", () => void recoverBridge(connected));
+    handovers.cancelLost();
     hostState.nativeWatch?.();
     hostState.sessionSteerChanged?.();
     deltaStream.watch(connected, () => hostState.sessionId);

@@ -33,6 +33,8 @@ export class SoftHandovers {
   private readonly open = new Map<string, Handover>();
   /** Deliveries Jcode named into the dispatched host run, which its end settles by Y12's rule. */
   private hostTaken = new Set<string>();
+  /** The ids of cancels not answered yet. */
+  private readonly asked = new Set<string>();
   constructor(private readonly host: Ledgers) {}
 
   /** A `soft_interrupt` under `id` carries `keys`, reserved until `release`. */
@@ -51,6 +53,7 @@ export class SoftHandovers {
   refused(id: string): void {
     const h = this.open.get(id);
     this.open.delete(id);
+    this.asked.delete(id);
     h?.dispose?.();
     h?.release();
   }
@@ -66,6 +69,7 @@ export class SoftHandovers {
       const h = typeof id === "string" ? this.open.get(id) : undefined;
       if (!h) continue;
       this.open.delete(id);
+      this.asked.delete(id);
       h.dispose?.();
       if (toHostRun) for (const key of h.keys) this.hostTaken.add(key);
       promoteAccepted(this.host, h.keys, toHostRun);
@@ -82,28 +86,46 @@ export class SoftHandovers {
     return gone.length > 0;
   }
 
-  /** A turn ended. The ids no injection named and no cancel answered yet are cancelled by id on
-   *  `client`. `cancelled` releases at once; `not_queued`, or no mention, holds the id to the next
-   *  terminal frame. Without an answer the words may still be queued in Jcode, so the handover stays
-   *  open until an injection names it, the connection is replaced or the seat stops. Says whether
-   *  any was released. */
-  async cancelUnnamed(client: JcodeClient | undefined, session: string | undefined): Promise<boolean> {
-    const ids = [...this.open].filter(([, h]) => !h.notQueued).map(([id]) => id);
-    if (!ids.length || !client || !session) return false;
-    const answer = await client.request({ req: "cancel_soft_interrupts", session_id: session, client_ids: ids } as Parameters<JcodeClient["request"]>[0])
-      .catch(() => undefined) as { ev?: unknown; cancelled?: unknown } | undefined;
-    if (answer?.ev !== "soft_interrupts_cancelled") return false;
-    const cancelled = new Set(Array.isArray(answer.cancelled) ? answer.cancelled : []);
+  /** A turn ended. The ids no injection named and no cancel asked or answered yet are cancelled by id
+   *  on `client`. The request keeps no SDK waiter, so its answer arrives as an event in wire order,
+   *  late or not, and `cancelAnswered` applies it before any later frame of the same read. An id is
+   *  in at most one outstanding cancel. Without an answer the words may still be queued in Jcode, so
+   *  the handover stays open until an injection names it, the connection is replaced or the seat
+   *  stops. */
+  cancelUnnamed(client: JcodeClient | undefined, session: string | undefined): void {
+    const ids = [...this.open].filter(([id, h]) => !h.notQueued && !this.asked.has(id)).map(([id]) => id);
+    if (!ids.length || !client || !session) return;
+    try {
+      client.notify({ req: "cancel_soft_interrupts", session_id: session, client_ids: ids } as Parameters<JcodeClient["notify"]>[0]);
+      for (const id of ids) this.asked.add(id);
+    } catch {
+      // A closed connection sends nothing; its replacement asks again.
+    }
+  }
+
+  /** A cancel's answer, which names every id it was asked for. `cancelled` releases an id at once;
+   *  `not_queued` holds it to the next terminal frame. Says whether any was released. */
+  cancelAnswered(answer: { cancelled?: unknown; not_queued?: unknown }): boolean {
+    const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
     let released = false;
-    for (const id of ids) {
+    for (const id of list(answer.cancelled)) {
+      if (typeof id !== "string" || !this.open.has(id)) continue;
+      this.refused(id);
+      released = true;
+    }
+    for (const id of list(answer.not_queued)) {
+      if (typeof id !== "string") continue;
+      this.asked.delete(id);
       const h = this.open.get(id);
-      if (!h) continue;
-      if (cancelled.has(id)) {
-        this.refused(id);
-        released = true;
-      } else h.notQueued = true;
+      if (h) h.notQueued = true;
     }
     return released;
+  }
+
+  /** A new connection is watched, or attached: a cancel asked before is answered nowhere, or was
+   *  refused unattached, so its ids are asked again. */
+  cancelLost(): void {
+    this.asked.clear();
   }
 
   /** The daemon is replaced or the seat stops: every open handover is released unacked. */

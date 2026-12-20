@@ -92,6 +92,12 @@ export function watchTurnEvents(
     closeEventRun(error);
     settleNative(hostState, agent, error ? "release" : "ack");
   };
+  // The cancel's answer, in wire order: applied before any later frame of the same read, and the same
+  // way when it comes after the SDK's timeout. What it released is driven at once on an idle seat.
+  connected.on("soft_interrupts_cancelled", (event: AnyApiEvent) => {
+    if (connected !== hostState.client || !handovers.cancelAnswered(event as { cancelled?: unknown; not_queued?: unknown })) return;
+    if (!hostState.turnActive && !hostState.driving) void finishHostIdleTurn();
+  });
   connected.on("turn_done", (event: ApiEvent) => {
     if ("session_id" in event && event.session_id === hostState.sessionId) {
       // The SDK's run() takes turn_done as a turn's success. drive() clears the kept error for a
