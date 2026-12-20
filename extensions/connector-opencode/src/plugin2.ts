@@ -50,7 +50,7 @@ import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2 } from "./native2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
-import { IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS, UnboundDeletions } from "./session-steer2.js";
+import { applyRootStatus, IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS, UnboundDeletions } from "./session-steer2.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
 import { openCodeForkSource } from "./fork-source2.js";
@@ -814,11 +814,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       createdDirectory = session.directory;
       agent.setContextId(sessionID);
       sessionSteer.changed();
-      // A deletion of this root that arrived while nothing was bound still counts.
-      if (unboundDeletions.adopted(sessionID)) {
-        sessionSteer.event({ type: "session.deleted", data: { sessionID } } as OpenCode2Event);
-        void safeStatus("offline");
-      }
+      // A deletion of this root seen before adoption still counts; an overflowed record fails closed.
+      applyRootStatus(unboundDeletions.adopted(sessionID), sessionID, sessionSteer, () => void safeStatus("offline"), log);
     },
     sessionReady: () => persona ? createdSession : sessionID,
     statePath: sessionStatePath,
@@ -996,7 +993,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
   native: { event(ev: OpenCode2Event): void };
   sessionSteer: { event(ev: OpenCode2Event): void };
   idleGate?: Pick<IdleGate, "executionStarted">;
-  unboundDeletions?: Pick<UnboundDeletions, "seen" | "adopted">;
+  unboundDeletions?: Pick<UnboundDeletions, "seen">;
   plane?: { stream: { event(ev: OpenCode2Event): void }; compaction: { event(ev: OpenCode2Event): void } };
   asks: { event(type: string, data: Record<string, unknown>): void };
   events?: { path?: string; flush(id: string): void };
@@ -1034,7 +1031,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
 export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, unknown>, seat: {
   agent: MeshAgent;
   idleGate?: Pick<IdleGate, "executionStarted">;
-  unboundDeletions?: Pick<UnboundDeletions, "seen" | "adopted">;
+  unboundDeletions?: Pick<UnboundDeletions, "seen">;
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
   completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
   ack(): void;
@@ -1047,7 +1044,6 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       if (id && !state.sessionID) {
         state.sessionID = id;
         seat.agent.setContextId(id);
-        seat.unboundDeletions?.adopted(id);
       }
       break;
     }
@@ -1088,11 +1084,12 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       if (data.sessionID === state.sessionID && state.execution === "running") await seat.safeStatus("working");
       break;
     case "session.deleted": {
-      // Only the session this seat has bound; with none bound, a deletion is another session's.
       const id = (data as { sessionID?: string }).sessionID;
-      // The steer's handler ran first and queued any turn end it had deferred, so `offline` is last.
-      // With none bound, the id is kept: the root adopted next may be the one deleted.
-      if (id && !state.sessionID) seat.unboundDeletions?.seen(id);
+      // Every deletion is kept until managed adoption, whatever the provisional binding holds: the
+      // root adopted next may be the one deleted. The record stops itself once adoption has run.
+      if (id) seat.unboundDeletions?.seen(id);
+      // Only the session this seat has bound goes offline. The steer's handler ran first and queued
+      // any turn end it had deferred, so `offline` is last.
       if (id && state.sessionID && id === state.sessionID) await seat.safeStatus("offline");
       break;
     }
