@@ -901,7 +901,8 @@ try {
       seat.turn("succeeded");
       await sleep(QUIET_MS);
       check("9b: the second mention survives the first nudge's delivery and answer, and is driven once", nudges(before) === 2, prompts2.slice(before).map((p) => p.text.slice(0, 60)));
-      await dispose2?.();
+      // focusSeat's assignment to dispose2 is out of the flow analysis' sight, so the seat's own handle is used.
+      await seat.dispose?.();
       dispose2 = undefined;
     }
     {
@@ -917,6 +918,8 @@ try {
       await sleep(QUIET_MS);
       check("9b control: with no second mention, the nudge clears its mention once and nothing is driven again",
         seat.focused && released && nudges(before) === 1, prompts2.slice(before).map((p) => p.text.slice(0, 60)));
+      await seat.dispose?.();
+      dispose2 = undefined;
     }
 
     // CELLS 10-25: what a seat pinned to a model does about that pin. The fake lists prov/m, prov/m2 and
@@ -924,8 +927,6 @@ try {
     // OpenCode 2.4.3's `select` would (runner/model.ts:96-106): a stored model that is not listed fails the
     // turn with `provider.no-route`; with none stored, the agent's model when listed, else the free one. The
     // fake emits the turn's end itself, in `endTurn`, from what it ran.
-    await dispose2?.();
-    dispose2 = undefined;
     type Seat = Awaited<ReturnType<typeof bootSeat>>;
     let pinSeq = 100;
     const conditionOf = (name: string) => watcher2!.getRoster().find((p) => p.card.name === name)?.condition;
