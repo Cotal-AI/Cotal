@@ -103,7 +103,7 @@ const goodAgent = `ag_${"a".repeat(26)}`;
 const goodPerson = `u_${"b".repeat(26)}`;
 const base = admission("main");
 const withStarter = (starter: unknown) => ({ ...base, starter });
-const refuses = (starter: unknown, message: string) => assert.throws(() => admissionSnapshot(withStarter(starter)), { message });
+const refuses = (starter: unknown, message: string) => assert.throws(() => admissionSnapshot(withStarter(starter)), { name: "Error", message });
 const readsStarter = (starter: { kind: string; id: string }) => {
   const snap = admissionSnapshot(withStarter(starter));
   assert.equal(canonicalJson(snap.starter), canonicalJson(starter));
