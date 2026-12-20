@@ -670,6 +670,82 @@ console.log("\ncold read");
         [verdict(failed), verdict(refused), verdict(fresh), commits, acted]);
     }
   }
+  {
+    // P36: an async commit fences its kind until it settles. The commit writes its lookup after a delay.
+    // Meanwhile a fresh first page of that kind faults and keeps no view. After it settles, a fresh first
+    // page admits, and an action on one of its rows reaches the lookup that page wrote. Control: the
+    // fence on mcp does not refuse a read of sessions.
+    const k = fake(["mcp", "sessions"], ["mcp-reconnect", "mcp-disable"]);
+    const r = open(k);
+    const plain = k.read.bind(k);
+    let lookup = new Map<string, string>();
+    let release!: () => void;
+    const late = new Promise<void>((res) => { release = res; });
+    k.read = async (q) => {
+      const page = await plain(q);
+      const next = new Map(page.items.map((row) => [row.id, `late:${row.id}`]));
+      return { ...page, commit: (async () => { await late; lookup = next; }) as () => void };
+    };
+    const asyncRead = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    k.read = async (q) => {
+      const page = await plain(q);
+      const next = new Map(page.items.map((row) => [row.id, `fresh:${row.id}`]));
+      return { ...page, commit: () => { lookup = next; } };
+    };
+    const during = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    const lookupDuring = lookup.size;
+    const other = await r.l.read({ runtimeId: RID, kind: "sessions" }, budget(), caller());
+    release();
+    await flush();
+    const lateWrote = lookup.get(id("mcp0"));
+    const after = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    const afterRev = after.ok ? (after.data as { revision: string }).revision : "none";
+    let reached = "not reached";
+    k.next = async (req) => { reached = lookup.get(req.resourceId) ?? "missing"; return { status: "applied" }; };
+    const acted = status(await r.l.act(action(afterRev, "mcp-reconnect", id("mcp0"), key(906)), budget(), caller()));
+    k.next = undefined;
+    check("P36 an async commit fences its kind until it settles: a fresh mcp read meanwhile faults and keeps nothing; after it settles a fresh read admits and its row's action reaches that page's lookup (control: sessions reads during the fence)",
+      !asyncRead.ok && asyncRead.code === "internal" && !during.ok && during.code === "internal" && lookupDuring === 0
+      && other.ok && lateWrote === `late:${id("mcp0")}` && after.ok && acted === "applied" && reached === `fresh:${id("mcp0")}`,
+      [verdict(asyncRead), verdict(during), lookupDuring, verdict(other), lateWrote, verdict(after), acted, reached]);
+  }
+  {
+    // P37: committed() never throws. A commit whose return value has a `then` getter that throws: the
+    // read answers the lane's fixed fault, the reply carries none of the connector's text, and an action
+    // on that revision's row is refused. Control: the next read admits.
+    const CANARY = "canary-then-getter-5c1d-not-a-secret";
+    const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+    const r = open(k);
+    const plain = k.read.bind(k);
+    const held = await firstPage(r.l, "mcp");
+    k.read = async (q) => ({ ...(await plain(q)), commit: (() => ({ get then(): unknown { throw new Error(CANARY); } })) as unknown as () => void });
+    let reply: unknown;
+    try { reply = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller()); } catch (e) { reply = { threw: String(e) }; }
+    k.read = plain;
+    const refused = await r.l.act(action(held.revision, "mcp-reconnect", id("mcp0"), key(907)), budget(), caller());
+    const next = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    const answer = reply as NativeAnswer<unknown>;
+    check("P37 a commit result whose then getter throws answers the fixed fault with none of its text, and that revision's action is refused (control: the next read admits)",
+      !("threw" in (reply as object)) && !answer.ok && answer.code === "internal" && !JSON.stringify(reply).includes(CANARY)
+      && !refused.ok && refused.code === "failed-precondition" && next.ok,
+      [JSON.stringify(reply).includes(CANARY) ? "leaked" : "clean", verdict(refused), verdict(next)]);
+  }
+  {
+    // P38: the commit is called with its page as receiver. A page whose commit is a method writing
+    // through `this` commits once and the page admits. Control: a closure commit admits too.
+    const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+    const r = open(k);
+    const plain = k.read.bind(k);
+    let seen = 0;
+    k.read = async (q) => ({ ...(await plain(q)), marker: "canary-receiver", commit(this: { marker?: string }) { if (this.marker === "canary-receiver") seen++; } } as NativeReadPage);
+    const method = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    let closed = 0;
+    k.read = async (q) => ({ ...(await plain(q)), commit: () => { closed++; } });
+    const closure = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    k.read = plain;
+    check("P38 a commit method that uses its page as receiver commits once and the page admits (control: a closure commit admits once)",
+      method.ok && seen === 1 && closure.ok && closed === 1, [verdict(method), seen, verdict(closure), closed]);
+  }
   const h = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
   const q = open(h);
   const before = await firstPage(q.l, "mcp");
