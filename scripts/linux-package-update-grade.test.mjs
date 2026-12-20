@@ -541,11 +541,67 @@ test('the receipt prints the reader-name word on the crash line, and the seat ke
   const crash = refusal => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: 'PermissionViolationError',
     frame: null, caller: null, message: 'from cause', refusal } })).crash;
   assert.match(crash({ operation: 'publish', family: 'jetstream api', reader: 'an earlier connection' }), / \/ refused publish jetstream api \/ reader name an earlier connection$/);
+  assert.match(crash({ operation: 'publish', family: 'jetstream api', op: 'MSG.NEXT', reader: 'the seat\'s own consumer' }), / \/ refused publish jetstream api \/ consumer op MSG.NEXT \/ reader name the seat's own consumer$/);
+  assert.match(crash({ operation: 'publish', family: 'jetstream api', op: 'STEPDOWN', reader: 'other' }), / \/ consumer op other \/ reader name other$/);
   assert.match(crash({ operation: 'publish', family: 'jetstream api', reader: 'hist_N_1' }), / \/ reader name other$/);
   assert.doesNotMatch(crash({ operation: 'publish', family: 'jetstream api' }), /reader name/, 'an older record reads as before');
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
-  assert.ok(proof.includes('reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS})'));
+  assert.ok(proof.includes('op:(${consumerOpWord.toString()})(error?.cause?.subject),reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID})'));
+});
+
+// The consumer name sits at a different token for each JetStream consumer op, so the op is read first, as a closed word, and the
+// name taken from that op's own position. A refused name that is not one of this seat's connections' reader names is then told
+// apart by what it is, comparing only against names core's own exported builders make.
+const OWNER = 'u_' + 'a'.repeat(26), ACTOR = 'seat', UID = 'l'.repeat(26);
+const seat = { owner: OWNER, actor: ACTOR, uid: UID };
+test('the refused consumer op reads as a closed word', async () => {
+  const { consumerOpWord } = await grade();
+  for (const [subject, op] of [
+    ['$JS.API.CONSUMER.INFO.CHAT_s.x', 'INFO'], ['$JS.API.CONSUMER.CREATE.CHAT_s.x', 'CREATE'], ['$JS.API.CONSUMER.CREATE.CHAT_s.x.cotal.s.chat.>', 'CREATE'],
+    ['$JS.API.CONSUMER.DURABLE.CREATE.DM_s.x', 'DURABLE.CREATE'], ['$JS.API.CONSUMER.DELETE.CHAT_s.x', 'DELETE'],
+    ['$JS.API.CONSUMER.MSG.NEXT.DM_s.x', 'MSG.NEXT'], ['$JS.API.CONSUMER.LEADER.STEPDOWN.DM_s.x', 'other'], ['$JS.API.CONSUMER.PAUSE.DM_s.x', 'other'],
+    ['$JS.API.CONSUMER.LIST.DM_s', 'other'], ['$JS.API.STREAM.INFO.DM_s', 'not a consumer subject'], ['u_secret', 'not a consumer subject'], [undefined, 'not a consumer subject'],
+  ]) assert.equal(consumerOpWord(subject), op, String(subject));
+});
+
+test('the reader name is taken from each op\'s own position, so MSG.NEXT reads the name and not the stream', async () => {
+  const { readerNameWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const info = { server_id: SERVER_A, client_id: 7 };
+  const name = c.historyReaderConsumer(c.calloutReaderId(info.server_id, info.client_id), 4);
+  const word = subject => readerNameWord({ family: 'jetstream api', subject }, [info], c, seat);
+  assert.equal(word(`$JS.API.CONSUMER.MSG.NEXT.CHAT_s.${name}`), 'current connection');
+  assert.equal(word(`$JS.API.CONSUMER.DURABLE.CREATE.CHAT_s.${name}`), 'current connection');
+  assert.equal(word(`$JS.API.CONSUMER.LEADER.STEPDOWN.CHAT_s.${name}`), 'name not read for this op');
+});
+
+test('a reader name that is none of this seat\'s connections is told apart by what it is', async () => {
+  const { readerNameWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const connections = [{ server_id: SERVER_A, client_id: 7 }, { server_id: SERVER_B, client_id: 9 }];
+  const word = (name, op = 'INFO', seen = connections) => readerNameWord({ family: 'jetstream api', subject: `$JS.API.CONSUMER.${op}.DM_s.${name}` }, seen, c, seat);
+  const reader = (info, slot) => c.historyReaderConsumer(c.calloutReaderId(info.server_id, info.client_id), slot);
+  assert.equal(word(reader(connections[1], 0)), 'current connection');
+  assert.equal(word(reader(connections[0], 5)), 'an earlier connection');
+  assert.equal(word(reader({ server_id: SERVER_A, client_id: 99 }, 0)), 'a history-reader name for another reader id');
+  assert.equal(word(c.dmDurable(OWNER, ACTOR, UID), 'MSG.NEXT'), 'the seat\'s own consumer');
+  assert.equal(word(c.dlvDurable(OWNER, ACTOR, UID)), 'the seat\'s own consumer');
+  assert.equal(word(c.chatHistDurable(OWNER, ACTOR, UID), 'DELETE'), 'the seat\'s own consumer');
+  assert.equal(word(c.dmDurable(OWNER, 'other-agent', UID)), 'other', 'a peer\'s consumer is not the seat\'s own');
+  assert.equal(word('svc_worker'), 'other');
+  assert.equal(word(reader(connections[1], 0), 'INFO', []), 'unread', 'a reader name with no connection observed');
+  assert.equal(word(c.dmDurable(OWNER, ACTOR, UID), 'INFO', []), 'the seat\'s own consumer', 'its own consumer needs no connection');
+});
+
+test('every comparison uses core\'s exported builders, so a renamed builder fails here', async () => {
+  const { readerNameWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const info = { server_id: SERVER_A, client_id: 7 };
+  const subject = name => `$JS.API.CONSUMER.INFO.DM_s.${name}`;
+  const own = c.dmDurable(OWNER, ACTOR, UID), other = c.historyReaderConsumer(c.calloutReaderId(SERVER_A, 99), 0);
+  assert.equal(readerNameWord({ family: 'jetstream api', subject: subject(own) }, [info], { ...c, dmDurable: () => 'renamed' }, seat), 'other');
+  assert.equal(readerNameWord({ family: 'jetstream api', subject: subject(other) }, [info], { ...c, historyReaderConsumer: (id, slot) => `reader-${id}-${slot}` }, seat), 'other');
 });
 
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
