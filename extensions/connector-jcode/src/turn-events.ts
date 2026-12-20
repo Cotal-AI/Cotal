@@ -51,6 +51,9 @@ export function watchTurnEvents(
   });
   connected.on("harness_error", (event: ApiEvent) => {
     if (event.ev !== "error" || ("session_id" in event && event.session_id !== hostState.sessionId)) return;
+    // The SDK emits a request's reply that came after its waiter timed out here too. That is the
+    // request's answer, which its own observer settles, never a turn's error.
+    if (typeof (event as { reply_to?: unknown }).reply_to === "number") return;
     const error = new HarnessError(String(event.code ?? "internal"), String(event.message ?? "harness error"));
     if (hostState.turnActive && !hostState.hostRun && hostState.sessionId &&
         ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))

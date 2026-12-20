@@ -716,7 +716,7 @@ export async function runJcodeHost(): Promise<void> {
     if (!sessionBusy() && !hostState.reconnecting && hasDriveWork()) void drive();
   };
 
-  const { drive, runOwnerTurn: ownerTurn, steerPending, armQueueFallback, watchClient } = createHostTurns(hostState, {
+  const { drive, runOwnerTurn: ownerTurn, steerPending, armQueueFallback, watchClient, turnBusy } = createHostTurns(hostState, {
     agent,
     events,
     deltaStream,
@@ -794,8 +794,14 @@ export async function runJcodeHost(): Promise<void> {
     // reading, while a message arriving after startup was steered in 50ms.
     armQueueFallback();
     const directed = item.kind !== "channel" || item.mentionsMe;
-    if (sessionBusy()) {
+    // Only a running turn takes the automatic steer. A session steer's hold alone keeps the item
+    // waiting: the hold's settle callback drives it.
+    if (turnBusy()) {
       if (directed) void steerPending();
+      publishInboundHealth();
+      return;
+    }
+    if (sessionBusy()) {
       publishInboundHealth();
       return;
     }

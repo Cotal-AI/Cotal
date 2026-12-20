@@ -10,7 +10,7 @@ const replies = new WeakMap<JcodeClient, SteerReplies>();
 /** Observe SDK-assigned request ids without changing frames or its request timeout. */
 export async function connectSteerClient(socketPath: string, requestTimeoutMs?: number): Promise<JcodeClient> {
   const socket = await unixSocketTransport(socketPath);
-  const state: SteerReplies = { late: new Map() };
+  const state = steerRepliesState();
   let client: JcodeClient;
   try {
     client = await JcodeClient.connect({
@@ -33,8 +33,18 @@ export async function connectSteerClient(socketPath: string, requestTimeoutMs?: 
     socket.close();
     throw error;
   }
-  replies.set(client, state);
+  registerSteerReplies(client, state);
   recordMcpReadyEvents(client);
+  return client;
+}
+
+/** A fresh observer state, before the client that writes through it exists. */
+const steerRepliesState = (): SteerReplies => ({ late: new Map() });
+
+/** Observe `client`'s correlated late replies. A client its transport did not report ids for gets
+ *  no late reply, and its requests write and answer as usual. */
+export function registerSteerReplies(client: JcodeClient, state: SteerReplies = steerRepliesState()): void {
+  replies.set(client, state);
   client.on("event", (frame: ServerFrame) => {
     if (typeof frame.reply_to !== "number") return;
     const settle = state.late.get(frame.reply_to);
@@ -43,7 +53,6 @@ export async function connectSteerClient(socketPath: string, requestTimeoutMs?: 
     settle(frame);
   });
   client.on("close", () => state.late.clear());
-  return client;
 }
 
 /** Keep only a timed-out steer's correlated reply observable until its reservation is released. */

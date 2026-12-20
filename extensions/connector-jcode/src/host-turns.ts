@@ -165,6 +165,20 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   } = deps;
   /** A session steer the bridge has not answered holds the session: `driving` alone is this drive's own. */
   const steerHeld = (): boolean => (hostState.sessionSteerHold?.inFlight() ?? 0) > 0;
+  /** A selected prompt is waiting for a session steer to settle; no turn runs meanwhile. */
+  let waitingForSteer = false;
+  /** A turn owns the provider. A steer hold alone is not one: the automatic steer needs a running
+   *  native turn, and with only a hold its items wait for the hold's settle callback to drive them. */
+  const turnBusy = (): boolean => (hostState.driving && !waitingForSteer) || hostState.turnActive;
+  /** Wait while a session steer holds the seat, or until it stops. */
+  const steerReleased = async (): Promise<void> => {
+    waitingForSteer = true;
+    try {
+      while (steerHeld() && !hostState.stopping) await hostState.sessionSteerHold!.settled(1_000);
+    } finally {
+      waitingForSteer = false;
+    }
+  };
   /** Counts the owner's turns started, so a drive that dispatched one knows the turn now owns `driving`. */
   let ownerTurnsStarted = 0;
 
@@ -295,8 +309,10 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   // 95 seconds while a swallowed run stayed open, which recreates the starvation #1233 is about.
   // An object is not a thenable, so it crosses both async boundaries as a value and runPrompt
   // awaits the turn outside the gate.
-  const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; ownSend: number }> => {
+  const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; ownSend: number } | { held: true }> => {
     const { turnIds } = prompt;
+    // A session steer written while this send waited at the gate holds the seat: send nothing yet.
+    if (steerHeld()) return { held: true };
     // Read before this send exists: while a lapsed send is still open, an acknowledgement may
     // be that send's, and it cannot prove the Harness took these run turns.
     const attributable = hostState.unsettledLapsedDispatches === 0 && !hostState.acceptanceSuspectUntilBridgeReplaced;
@@ -383,7 +399,16 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // retry it.
       hostState.pendingKickoff = undefined;
       hostState.hostRun = true;
-      const { dispatched: runTurn, ownSend: sent } = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
+      let dispatch = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
+      while ("held" in dispatch) {
+        hostState.turnActive = false;
+        await steerReleased();
+        if (hostState.stopping || hostState.reconnecting || hostState.client !== turnClient)
+          throw new Error("the seat stopped or reconnected while a session steer held it; nothing was sent");
+        hostState.turnActive = true;
+        dispatch = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
+      }
+      const { dispatched: runTurn, ownSend: sent } = dispatch;
       ownSend = sent;
       await runTurn;
       closeEventRun();
@@ -509,13 +534,13 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    *  stays buffered for the next turn. Exact-id accounting makes the accepted set independent of
    *  physical inbox order, and the containing turn's clean completion remains the only commit. */
   const steerPending = async (): Promise<void> => {
-    if (hostState.steering || !sessionBusy() || !hostState.client || !hostState.sessionId) return;
+    if (hostState.steering || !turnBusy() || !hostState.client || !hostState.sessionId) return;
     hostState.steering = true;
     try {
       for (;;) {
         const items = await agent.takeChosen("automatic", (preview) =>
           unserved(preview).filter((item) => item.kind !== "channel" || item.mentionsMe));
-        if (!items.length || !sessionBusy()) return;
+        if (!items.length || !turnBusy()) return;
         const injection = formatInjection(items);
         if (!injection) return;
         const current: JcodeClient = hostState.client;
@@ -556,7 +581,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
           // A request timeout drops only the SDK waiter. The same native session can apply the
           // interrupt later, so do not hand these keys over again during this busy turn.
           // A boundary or connection replacement releases the hold without claiming acceptance.
-          if (hostState.client === current && sessionBusy()
+          if (hostState.client === current && turnBusy()
             && error instanceof HarnessError && error.code === "timeout") {
             unansweredSteers.add(release);
           } else release();
@@ -567,7 +592,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         hostState.softInterruptFailed = false;
         // If the turn closed or the client was replaced while acceptance was in flight, retain the
         // inbox copy. Jcode may also have queued it, so this deliberately chooses at-least-once.
-        if (!sessionBusy() || hostState.client !== current) {
+        if (!turnBusy() || hostState.client !== current) {
           release();
           return;
         }
@@ -601,7 +626,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     reconnecting: hostState.reconnecting,
     initialized: hostState.initialized,
     hasSession: Boolean(hostState.client) && Boolean(hostState.sessionId),
-    sessionBusy: sessionBusy(),
+    sessionBusy: turnBusy(),
     steering: hostState.steering,
     softInterruptFailed: hostState.softInterruptFailed,
     unserved: unservedAutomatic().length,
@@ -644,7 +669,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.bridgeReplacementRequestedForSuspicion = true;
       // A missing acknowledgement poisons this API connection, not the live native session.
       // Reconnect to the same owned bridge instead of killing a TUI-owned tool and its server.
-      if (hostState.tui && sessionBusy()) {
+      if (hostState.tui && turnBusy()) {
         const suspect = hostState.client;
         writeJcodeDiagnostic(
           `[cotal-jcode] a queued turn lapsed without acknowledgement while the session is busy; ` +
@@ -970,5 +995,5 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
 
   const { recoverBridge } = createBridgeRecovery(hostState, { ...deps, drive, unservedAutomatic, watchClient });
 
-  return { drive, runOwnerTurn, steerPending, armQueueFallback, watchClient };
+  return { drive, runOwnerTurn, steerPending, armQueueFallback, watchClient, turnBusy };
 }

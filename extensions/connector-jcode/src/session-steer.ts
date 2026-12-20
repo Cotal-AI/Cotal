@@ -95,7 +95,8 @@ export interface JcodeSessionSteer {
   settled(ms: number): Promise<boolean>;
   /** Called each time a request is written or settles, so presence and queued work can follow. */
   onChange(f: () => void): void;
-  /** Jcode reported the session idle: a request the SDK stopped waiting for is settled. */
+  /** Jcode reported the session idle: it ends the hold of a request the SDK stopped waiting for,
+   *  now or when it does. */
   idle(): void;
 }
 
@@ -124,10 +125,14 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
       if (cause !== undefined || !client || !session) return reject(new SessionSteerUnserved(cause ?? "the Jcode session is not attached"));
       let done = false;
       let handed = false;
+      // The late-reply observer lives until the lane has its answer or gives up, or the connection
+      // closes. The busy hold ending does not end it: a correlated reply can still hand over.
+      let dispose = (): void => {};
       const end = (): void => {
         done = true;
         client.off("event", onEvent);
         client.off("close", onClose);
+        dispose();
       };
       // Listen first, then write: the pickup can come before the reply.
       const onEvent = (frame: ServerFrame): void => {
@@ -141,13 +146,6 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
         end();
         if (!handed) reject(new Error("the Jcode connection closed before any answer"));
       };
-      client.on("event", onEvent);
-      client.once("close", onClose);
-      signal.addEventListener("abort", end, { once: true });
-      // The request runs until the bridge answers it, whatever the lane does; it holds the seat busy.
-      // An SDK timeout is not an answer: the request stays held until its correlated reply comes,
-      // Jcode next reports the session idle, or the connection closes.
-      const settle = requests.add();
       const answered = (reply: unknown): void => {
         if (done) return;
         const r = replyState(reply);
@@ -155,11 +153,28 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
         end();
         reject("refused" in r ? new SessionSteerRefused(r.refused) : r.unknown);
       };
-      const { request, dispose } = lateReply(client,
-        () => client.request({ req: "soft_interrupt", session_id: session, content: text, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]),
-        (reply) => { settle(); answered(reply); });
-      requests.onRelease(settle, dispose);
-      request.then(
+      // The request runs until the bridge answers it, whatever the lane does; it holds the seat busy.
+      // An SDK timeout is not an answer: the request stays held until its correlated reply comes,
+      // Jcode reports the session idle after the write, or the connection closes.
+      client.on("event", onEvent);
+      client.once("close", onClose);
+      signal.addEventListener("abort", end, { once: true });
+      let settle = (): void => {};
+      let written: { request: Promise<unknown>; dispose: () => void };
+      try {
+        written = lateReply(client,
+          () => client.request({ req: "soft_interrupt", session_id: session, content: text, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]),
+          (reply) => { settle(); answered(reply); });
+      } catch (e) {
+        // Nothing was written, so nothing is held.
+        end();
+        return reject(new SessionSteerUnserved((e as Error).message));
+      }
+      // Taken once the write is set up, so a write that never happened holds nothing.
+      settle = requests.add();
+      dispose = written.dispose;
+      if (done) dispose();
+      written.request.then(
         (reply) => { settle(); answered(reply); },
         (e: unknown) => {
           if (!timedOut(e)) {
@@ -189,11 +204,17 @@ class InFlight {
   private readonly waiters = new Set<() => void>();
   private readonly stale = new Set<() => void>();
   private listener = (): void => {};
-  private readonly disposers = new Map<() => void, () => void>();
-  unanswered(settle: () => void): void { this.stale.add(settle); }
-  /** Run `dispose` once `settle` has run. */
-  onRelease(settle: () => void, dispose: () => void): void { this.disposers.set(settle, dispose); }
+  private readonly live = new Set<() => void>();
+  private readonly idleSeen = new Set<() => void>();
+  /** The SDK stopped waiting for this request. One that already saw an idle report settles now. */
+  unanswered(settle: () => void): void {
+    if (this.idleSeen.has(settle)) return settle();
+    this.stale.add(settle);
+  }
+  /** Jcode reported the session idle. A request the SDK stopped waiting for settles; one it still
+   *  waits for remembers the report, since its reply may still come. The report ends the hold only. */
   idle(): void {
+    for (const settle of this.live) this.idleSeen.add(settle);
     const all = [...this.stale];
     this.stale.clear();
     for (const settle of all) settle();
@@ -205,13 +226,14 @@ class InFlight {
     const settle = (): void => {
       if (!open) return;
       open = false;
+      this.live.delete(settle);
+      this.idleSeen.delete(settle);
       this.stale.delete(settle);
-      this.disposers.get(settle)?.();
-      this.disposers.delete(settle);
       this.count--;
       this.listener();
       if (this.count === 0) for (const w of [...this.waiters]) w();
     };
+    this.live.add(settle);
     return settle;
   }
   onChange(f: () => void): void { this.listener = f; }
