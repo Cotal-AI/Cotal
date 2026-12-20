@@ -237,12 +237,8 @@ interface HookRun {
   env: Record<string, string>;
   pid: number;
   action: string;
-  /** The system-wide monotonic clock (`process.hrtime.bigint()`) when the hook process started, as
-   *  the process itself read it. Orders hooks by when they ran, not by when the hub heard of them. */
-  startedAt: bigint;
-  /** Set when the process ended: what it printed, its exit code (undefined when a signal killed it),
-   *  and, when it wrote a decision, the monotonic clock it read immediately before that write. */
-  ended?: { out: string; code?: number; decidedAt?: bigint };
+  /** Set when the process ended: what it printed, and its exit code (undefined when a signal killed it). */
+  ended?: { out: string; code?: number };
   done: Promise<void>;
   /** A run the suite started itself, to relay a deferred event late. */
   replayOf?: number;
@@ -266,11 +262,10 @@ const describeEvent = (ev: HookEvent): string => {
   return bits.join(" ");
 };
 const runLabel = new Map<string, string>(); // actor -> case name, for the log
-function finishRun(run: HookRun, outFile: string, exitFile: string, decidedFile: string): void {
+function finishRun(run: HookRun, outFile: string, exitFile: string): void {
   const out = existsSync(outFile) ? readFileSync(outFile, "utf8").trim() : "";
   const code = existsSync(exitFile) ? Number(readFileSync(exitFile, "utf8")) : undefined;
-  const decided = existsSync(decidedFile) ? readFileSync(decidedFile, "utf8").trim() : "";
-  run.ended = { out, code, ...(/^\d+$/.test(decided) ? { decidedAt: BigInt(decided) } : {}) };
+  run.ended = { out, code };
   log(runLabel.get(run.actor) ?? "hub", `hook #${run.seq} ${run.event.hook_event_name} ended: ${code === undefined ? "killed" : `exit ${code}`}, printed ${out ? out.slice(0, 200) : "nothing"}`);
 }
 const hub = createServer((c: Socket) => {
@@ -285,7 +280,7 @@ const hub = createServer((c: Socket) => {
     buf += d;
     const nl = buf.indexOf("\n");
     if (nl < 0) return;
-    let msg: { pid: number; raw: string; env: Record<string, string>; startedAt?: string };
+    let msg: { pid: number; raw: string; env: Record<string, string> };
     try {
       msg = JSON.parse(buf.slice(0, nl)) as typeof msg;
     } catch {
@@ -294,12 +289,11 @@ const hub = createServer((c: Socket) => {
     let event: HookEvent = {};
     try { event = JSON.parse(msg.raw) as HookEvent; } catch { /* malformed: relayed as is */ }
     const seq = ++runSeq;
-    const startedAt = typeof msg.startedAt === "string" && /^\d+$/.test(msg.startedAt) ? BigInt(msg.startedAt) : -1n;
-    run = { seq, actor: msg.env.COTAL_NAME ?? "?", event, raw: msg.raw, env: msg.env, pid: msg.pid, action: "pass", done, startedAt };
+    run = { seq, actor: msg.env.COTAL_NAME ?? "?", event, raw: msg.raw, env: msg.env, pid: msg.pid, action: "pass", done };
     runs.push(run);
-    const outFile = join(shimDir, `${seq}.out`), exitFile = join(shimDir, `${seq}.exit`), decidedFile = join(shimDir, `${seq}.decided`);
+    const outFile = join(shimDir, `${seq}.out`), exitFile = join(shimDir, `${seq}.exit`);
     const r = run;
-    c.on("close", () => { finishRun(r, outFile, exitFile, decidedFile); ended(); });
+    c.on("close", () => { finishRun(r, outFile, exitFile); ended(); });
     const rule = rules.find((x) => x.left > 0 && x.actor === r.actor && x.match(event));
     let reply: Record<string, unknown> = { action: "pass" };
     if (rule) {
@@ -317,11 +311,11 @@ const hub = createServer((c: Socket) => {
       if (a === "defer") rule.gates.push({ run: r, release: () => replay(r) });
       if (a === "hold") {
         let released: Promise<HookRun> | undefined;
-        rule.gates.push({ run: r, release: () => (released ??= (c.write(`${JSON.stringify({ action: "pass", outFile, exitFile, decidedFile })}\n`), r.done.then(() => r))) });
+        rule.gates.push({ run: r, release: () => (released ??= (c.write(`${JSON.stringify({ action: "pass", outFile, exitFile })}\n`), r.done.then(() => r))) });
       }
     }
     log(runLabel.get(r.actor) ?? "hub", `hook #${seq} pid ${msg.pid} ${describeEvent(r.event)} -> ${r.action}`);
-    if (r.action !== "hold") c.write(`${JSON.stringify({ ...reply, outFile, exitFile, decidedFile })}\n`);
+    if (r.action !== "hold") c.write(`${JSON.stringify({ ...reply, outFile, exitFile })}\n`);
   });
 });
 await new Promise<void>((res) => hub.listen(hubSock, res));
@@ -332,7 +326,7 @@ function replay(of: HookRun): Promise<HookRun> {
   const child = spawn(process.execPath, [HOOK], { env: of.env, stdio: ["pipe", "pipe", "ignore"] });
   let out = "";
   child.stdout!.setEncoding("utf8").on("data", (d: string) => (out += d));
-  const run: HookRun = { seq: ++runSeq, actor: of.actor, event: of.event, raw: of.raw, env: of.env, pid: child.pid ?? 0, action: "late relay", replayOf: of.seq, done: Promise.resolve(), startedAt: process.hrtime.bigint() };
+  const run: HookRun = { seq: ++runSeq, actor: of.actor, event: of.event, raw: of.raw, env: of.env, pid: child.pid ?? 0, action: "late relay", replayOf: of.seq, done: Promise.resolve() };
   runs.push(run);
   log(runLabel.get(run.actor) ?? "hub", `hook #${run.seq} relays #${of.seq} (${of.event.hook_event_name}) late`);
   run.done = new Promise<void>((res) => child.on("close", (code) => {
@@ -349,7 +343,6 @@ function replay(of: HookRun): Promise<HookRun> {
 const SHIM = join(shimDir, "shim.cjs");
 writeFileSync(SHIM, `"use strict";
 const net = require("node:net"), fs = require("node:fs"), { Readable } = require("node:stream");
-const startedAt = process.hrtime.bigint();
 const [sock, hook] = process.argv.slice(2);
 const keep = (k) => k.startsWith("COTAL_") || k.startsWith("CLAUDE_PLUGIN_") || ["PATH", "HOME", "TMPDIR"].includes(k);
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => keep(k)));
@@ -360,19 +353,15 @@ process.stdin.on("end", () => {
   let decided = false, buf = "";
   const c = net.connect(sock);
   const go = (d) => { if (decided) return; decided = true; run(d, raw); };
-  c.on("connect", () => c.write(JSON.stringify({ pid: process.pid, raw, env, startedAt: String(startedAt) }) + "\\n"));
+  c.on("connect", () => c.write(JSON.stringify({ pid: process.pid, raw, env }) + "\\n"));
   c.on("data", (d) => { buf += d; const i = buf.indexOf("\\n"); if (i >= 0) go(JSON.parse(buf.slice(0, i))); });
   c.on("error", () => go({ action: "pass" }));
   function run(d, raw) {
     if (d.action === "exit") process.exit(0);
     c.unref();
     const write = process.stdout.write.bind(process.stdout);
-    let stamped = false;
     process.stdout.write = (chunk, enc, cb) => {
       if (typeof enc === "function") { cb = enc; enc = undefined; }
-      // The monotonic clock immediately before the hook's first write, its decision: Claude can start a
-      // later hook only after reading it.
-      if (!stamped && d.decidedFile) { stamped = true; try { fs.writeFileSync(d.decidedFile, String(process.hrtime.bigint())); } catch {} }
       if (d.outFile) try { fs.appendFileSync(d.outFile, chunk); } catch {}
       if (d.action === "die-after-write") return write(chunk, enc, () => process.kill(process.pid, "SIGKILL"));
       return write(chunk, enc, cb);
@@ -985,25 +974,22 @@ const cases: Case[] = [
         const r = await answer(s, opened.p, "keep-planning", "Add a step that checks the file exists. Do not run anything yet.");
         check(`${name}: keep planning with a note is sent, delivered`, isSent(replyState(r), "keep-planning", "delivered"), r);
         await until(() => hook?.ended, 10_000);
-        // Only hook inputs that started after the plan hook wrote its decision count as evidence of the mode:
-        // Claude can start a later hook only after reading that decision. Both stamps are the system-wide
-        // monotonic clock read in the hook processes, so the order does not depend on how the hub
-        // scheduled its callbacks. No stamp means no evidence.
-        const answeredAt = hook?.ended?.decidedAt;
-        check(`${name}: the plan hook stamped the moment it wrote its decision`, answeredAt !== undefined, hook?.ended);
         check(`${name}: the hook denies with the note as Claude's message`,
           decisionOf(hook)?.behavior === "deny" && decisionOf(hook)?.message === "Add a step that checks the file exists. Do not run anything yet.", hook?.ended);
         check(`${name}: the turn ends`, (await idle(s, 60_000)) === true, s.screen());
         s.snap("after keep planning");
-        // Evidence of its own, after the decision: the turn's Stop or a later main-session input names plan,
-        // and no input that started after it names another mode (planKept, checked offline in the
-        // connector smoke). With no decision stamp, nothing counts.
+        // Evidence the suite causes after the answer: once the denied turn has ended, it sends one more
+        // prompt with a fresh nonce, and that prompt's UserPromptSubmit must name plan. Claude can't run
+        // that hook before the prompt is sent. Nothing Claude ran on its own counts either way
+        // (planKept, checked offline in the connector smoke).
+        const nonce = `keep-planning-check-${Math.random().toString(36).slice(2, 10)}`;
+        await s.say(`${nonce}: do not plan or run anything; reply with the single word ok.`);
         const mine = () => runs.filter((x) => x.actor === s.actor);
-        const cutoff = answeredAt ?? BigInt(Number.MAX_SAFE_INTEGER) ** 2n;
-        await until(() => planKept(mine(), cutoff).ok, 30_000, 250);
-        const kept = planKept(mine(), cutoff);
-        check(`${name}: Claude stays in plan mode: a main-session hook input started after the decision names plan within 30 s, and none names another mode`,
-          kept.ok, { why: kept.ok ? undefined : kept.why, modes: mine().filter((x) => x.startedAt > cutoff).map((x) => [x.event.hook_event_name, x.event.permission_mode]) });
+        await until(() => planKept(mine(), nonce).ok || mine().some((x) => x.event.hook_event_name === "UserPromptSubmit" && String(x.event.prompt ?? "").includes(nonce)), 30_000, 250);
+        const kept = planKept(mine(), nonce);
+        check(`${name}: Claude stays in plan mode: the follow-up prompt's UserPromptSubmit names plan`,
+          kept.ok, { why: kept.ok ? undefined : kept.why, submit: mine().filter((x) => x.event.hook_event_name === "UserPromptSubmit").map((x) => x.event.permission_mode) });
+        check(`${name}: the follow-up turn ends`, (await idle(s, 60_000)) === true, s.screen());
         // Every Bash card the session ever opened after the plan, not only the ones open now.
         const asked = hooksOf(s, "PermissionRequest").filter((x) => x.seq > (hook?.seq ?? Infinity) && x.event.tool_name === "Bash"
           && JSON.stringify(x.event.tool_input ?? "").includes(`touch ${f}`));

@@ -1,30 +1,33 @@
 /**
  * What proves Claude stayed in plan mode after a Keep planning answer, as the live permission suite
- * judges it. Each hook process stamps the system-wide monotonic clock (`process.hrtime.bigint()`) when
- * it starts, and the plan hook stamps it again immediately before it writes its decision. The cutoff is
- * that decision stamp: Claude can only start a later hook after reading the decision, so a hook input
- * counts when its start stamp is greater. The order does not depend on how the suite's hub scheduled
- * its callbacks or numbered the inputs. The turn's own `Stop`, or a later main-session event, must
- * carry `permission_mode: "plan"`, and no counted input may carry another mode. An input that started
- * while the dialog was up, also one while the answer was in flight, proves nothing about the answer.
+ * judges it. No hook Claude runs on its own can be ordered against the answer: a `Notification` can
+ * start while the dialog is up and carry the mode from then. So the suite causes its own evidence.
+ * After the denied turn's `Stop`, it sends one more main-session prompt carrying a fresh nonce. That
+ * prompt's `UserPromptSubmit` input is the evidence, and it must carry `permission_mode: "plan"`.
+ * Claude cannot run that hook before the suite sends the prompt, so it comes after the answer by
+ * construction. The hooks reference lists `permission_mode` among the common input fields and shows it
+ * on `UserPromptSubmit` (https://code.claude.com/docs/en/hooks#userpromptsubmit-input). Every other
+ * input, `Notification` included, is neither evidence nor a veto.
  */
 
-/** One hook input as the live suite records it: when its process started, and the event Claude sent.
- *  `seq` is the hub's numbering, kept for the log; it decides nothing here. */
+/** One hook input as the live suite records it: the event Claude sent. */
 export interface HookRecord {
-  readonly seq: number;
-  readonly startedAt: bigint;
-  readonly event: { readonly hook_event_name?: unknown; readonly agent_id?: unknown; readonly permission_mode?: unknown };
+  readonly event: {
+    readonly hook_event_name?: unknown;
+    readonly agent_id?: unknown;
+    readonly permission_mode?: unknown;
+    readonly prompt?: unknown;
+  };
 }
 
-/** Whether the records that started after `decidedAt` (the plan hook's decision stamp) prove Claude
- *  stayed in plan mode, and why not when they do not. */
-export function planKept(records: readonly HookRecord[], decidedAt: bigint): { ok: true } | { ok: false; why: string } {
-  const after = records.filter((r) => r.startedAt > decidedAt && typeof r.event.permission_mode === "string");
-  if (after.length === 0) return { ok: false, why: "no hook input that started after the decision names a permission mode" };
-  const other = after.find((r) => r.event.permission_mode !== "plan");
-  if (other) return { ok: false, why: `a hook input that started after the decision names mode ${String(other.event.permission_mode)}` };
-  const main = after.some((r) => (r.event.agent_id === undefined || r.event.agent_id === "") && r.event.permission_mode === "plan");
-  if (!main) return { ok: false, why: "no main-session hook input that started after the decision, such as the turn's Stop, names plan" };
+/** Whether the records prove Claude stayed in plan mode: the main-session `UserPromptSubmit` whose
+ *  prompt carries `nonce` names `permission_mode: "plan"`. Says why not when they do not. */
+export function planKept(records: readonly HookRecord[], nonce: string): { ok: true } | { ok: false; why: string } {
+  const submit = records.find((r) => r.event.hook_event_name === "UserPromptSubmit"
+    && (r.event.agent_id === undefined || r.event.agent_id === "")
+    && typeof r.event.prompt === "string" && r.event.prompt.includes(nonce));
+  if (!submit) return { ok: false, why: "no main-session UserPromptSubmit carries the follow-up prompt's nonce" };
+  if (submit.event.permission_mode !== "plan")
+    return { ok: false, why: `the follow-up prompt's UserPromptSubmit names mode ${String(submit.event.permission_mode)}` };
   return { ok: true };
 }
