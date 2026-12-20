@@ -730,25 +730,59 @@ console.log("\nclaude stored entries, scopes and views");
       first.ok && offers(first) === "" && second.ok && offers(second) === "session-rename", { first: offers(first), second: offers(second) });
   }
   {
-    // P27: the loss case. After a probe published rename, a read whose own reply no longer says
-    // renamable offers nothing, and the probe it asks for withdraws rename from the published actions.
-    let renamable = true;
+    // P29: the loss case. After a probe published rename, the first read whose reply has lost renamable
+    // may still offer it; a rename sent then is refused failed-precondition by the mod's own /rename
+    // check, with no rename run. The read's probe withdraws rename, and the next read offers nothing
+    // under a new revision.
+    let renamable = true, renamed = 0;
     const feed = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
-      request: async (a: { op: string; id?: string }) => policyOf(a, renamable ? { renamable: true } : {}) };
+      request: async (a: { op: string; id?: string }) => {
+        if (a.op === "rename") {
+          if (!renamable) return { id: a.id, op: "rename", outcome: "refused", reason: "this session cannot be renamed now" };
+          renamed++;
+          return { id: a.id, op: "rename", outcome: "started", session: "s" };
+        }
+        return policyOf(a, renamable ? { renamable: true } : {});
+      } };
     const native = interactiveNative(() => feed as never, async () => true, s.saved);
     const lane = new NativeLane({ warn: () => {} });
-    lane.bindRuntime({ id: "rt-p27", startedAt: 1 });
+    lane.bindRuntime({ id: "rt-p29", startedAt: 1 });
     lane.attach(native, true);
     await new Promise((r) => setTimeout(r, 20));
-    const who = { ...reader, runtimeId: "rt-p27" };
+    const who = { ...reader, runtimeId: "rt-p29" };
     const published = native.actions?.has("session-rename") === true;
     renamable = false;
-    const lost = await lane.read({ runtimeId: "rt-p27", kind: "sessions" } as never, budget(), who);
+    type Page = { revision: string; items: { id: string; actions: { action: string }[] }[] };
+    const pageOf = (pg: Awaited<ReturnType<typeof lane.read>>) => (pg.ok && "items" in pg.data ? pg.data as unknown as Page : undefined);
+    // The rename is sent as soon as the page is back, before the read's deferred probe has run, so it
+    // meets the stale offer the page showed.
+    let actPromise: ReturnType<typeof lane.act> | undefined;
+    const lost = await lane.read({ runtimeId: "rt-p29", kind: "sessions" } as never, budget(), who).then((pg) => {
+      const page = pageOf(pg);
+      if (page?.items[0]?.actions.some((x) => x.action === "session-rename"))
+        actPromise = lane.act({ runtimeId: "rt-p29", revision: page.revision, key: "k".repeat(16), action: "session-rename",
+          resourceId: page.items[0].id, args: { title: "New title" } } as never, budget(), who);
+      return pg;
+    });
+    const lostPage = pageOf(lost);
+    let refused: unknown = "not sent";
+    if (actPromise) {
+      const sent = await actPromise;
+      refused = sent.ok ? (sent.data as { state: unknown }).state : sent;
+    }
     await new Promise((r) => setTimeout(r, 20));
-    const offersOf = (pg: typeof lost) => (pg.ok && "items" in pg.data ? (pg.data.items as { actions: { action: string }[] }[])[0]?.actions.map((x) => x.action).join() : "page refused");
-    check("after a probe published rename, a read whose reply no longer says renamable offers nothing and is ok, and its probe withdraws rename (control: rename was published before)",
-      published && lost.ok && offersOf(lost) === "" && native.actions?.has("session-rename") === false,
-      { published, offers: offersOf(lost), after: [...(native.actions ?? [])] });
+    const next = await lane.read({ runtimeId: "rt-p29", kind: "sessions" } as never, budget(), who);
+    const nextPage = pageOf(next);
+    const offersOf = (pg: ReturnType<typeof pageOf>) => pg?.items[0]?.actions.map((x) => x.action).join() ?? "page refused";
+    // The first read after the loss still offers rename (published state alone), so the send is made.
+    // It is refused failed-precondition either by the mod's /rename check (an action state) or, when the
+    // read's probe has already moved the view, by the lane as stale (a top-level answer); neither runs it.
+    const r = refused as { ok?: boolean; code?: string; status?: string } | string;
+    const refusedOk = typeof r === "object" && r !== null && r.code === "failed-precondition" && (r.status === "refused" || r.ok === false);
+    check("after a probe published rename and the reply loses renamable, a rename sent against the first read's offer is refused failed-precondition with no rename run; after the read's probe, actions drop rename and the next read offers nothing under a new revision",
+      published && lost.ok && offersOf(lostPage) === "session-rename" && refusedOk && renamed === 0 && native.actions?.has("session-rename") === false
+      && next.ok && offersOf(nextPage) === "" && nextPage?.revision !== lostPage?.revision,
+      { published, lostOffers: offersOf(lostPage), refused, renamed, after: [...(native.actions ?? [])], nextOffers: offersOf(nextPage) });
   }
   {
     // P22: a reader that disconnects during a running probe ends at mcp alone, and the lane hears it.
