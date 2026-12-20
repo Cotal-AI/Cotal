@@ -194,7 +194,15 @@ export function toolResultEnvelope(
 export class ToolResultRecorder {
   readonly #journal: ToolResultJournal;
   readonly #threadId: string;
-  /** Calls admitted at START and not yet answered, oldest first, bounded like the journal. */
+  /**
+   * Calls admitted at START and not yet answered, oldest first.
+   *
+   * This is a buffer of calls in flight, not a second copy of what the journal keeps: it holds the
+   * argument text between a call's START and its RESULT and nothing that outlives the call. It is
+   * bounded by §13.19's own entry limit so a stream that never delivers a result cannot grow it
+   * without end. That bound is this map's own and is deliberately not read from the journal: a
+   * journal built to hold fewer entries still has every call in flight pass through here.
+   */
   readonly #pending = new Map<string, PendingCall>();
   /** The cursors of the records applied since the last consumed read, so a re-read changes nothing.
    *  Bounded by one batch: {@link consumed} empties it when no record of it can be read again. */
@@ -208,12 +216,15 @@ export class ToolResultRecorder {
    * `result` inside its document so the whole document fits, and the journal cuts content at a byte
    * bound of its own. Two numbers for that one limit is a document cut mid-string and stored as
    * truncated text that does not parse, so there is one number and the thing that enforces it owns
-   * it. `maxArgBytes` is a different limit: it bounds a buffer this type holds and never stores.
+   * it.
    *
-   * **This type keeps no clock and no copy of the journal's bounds.** When a call started, how
-   * long it is kept and how many are kept are the journal's facts, and a second copy of any of them
-   * is a second authority that can disagree with the first. `maxArgBytes` is not one of them: it
-   * bounds a buffer this type holds and never stores.
+   * **This type keeps no clock either, and no copy of the journal's bounds.** When a call started,
+   * how long it is kept and how many are kept are the journal's facts, whatever bounds the journal
+   * was built with, and a second copy of any of them is a second authority that can disagree with
+   * the first.
+   *
+   * `maxArgBytes` is neither: it bounds a buffer this type holds between a call's START and its
+   * RESULT and never stores.
    */
   constructor(o: { threadId: string; journal?: ToolResultJournal; maxArgBytes?: number }) {
     this.#threadId = o.threadId;
