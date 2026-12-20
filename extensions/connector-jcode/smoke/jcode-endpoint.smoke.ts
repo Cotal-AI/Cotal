@@ -489,7 +489,7 @@ console.log("a turn's run closes with the turn's outcome");
   s.stop();
 }
 {
-  // A request's late reply, as the SDK emits an error reply after its waiter timed out (V4).
+  // A request's late reply, as the SDK emits an error reply after its waiter timed out.
   const s = seat();
   s.frame("session_status", { status: "busy" });
   s.hostState.surfacedIds = ["accepted-1"];
@@ -734,7 +734,7 @@ console.log("a session steer the bridge has not answered holds queued work (J2)"
   s.stop();
 }
 
-console.log("a send that meets a steer's hold at the gate is given back unsent (Y3), and only a native turn takes the automatic steer (Y4)");
+console.log("a send that meets a steer's hold at the gate is given back unsent, and only a native turn takes the automatic steer");
 /** A seat whose dispatch gate is busy with another send until `open()`, and whose steer hold is `held`. */
 function gatedSeat() {
   let open!: () => void;
@@ -834,9 +834,9 @@ function gatedSeat() {
   check("a fallback message waiting at the gate while a steer takes the hold writes nothing", !gate.mayWrite());
 }
 
-console.log("the gate writes only on the current, trusted client and never into a native turn (Y5-Y8, W3)");
+console.log("the gate writes only on the current, trusted client and never into a native turn");
 {
-  // Y5: a lost reply starts recovery while a send waits at the gate: nothing on the old client.
+  // A lost reply starts recovery while a send waits at the gate: nothing on the old client.
   const { s, open } = gatedSeat();
   s.hostState.pendingKickoff = "KICKOFF";
   void s.drive();
@@ -846,7 +846,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.hostState.reconnecting = true;
   open();
   await tick();
-  check("control (W5): a lost reply, with the recovery unused, still gives a waiting send back: nothing on the old client, kickoff kept",
+  check("control: a lost reply, with the recovery unused, still gives a waiting send back: nothing on the old client, kickoff kept",
     s.client.sent.length === 0 && s.hostState.pendingKickoff === "KICKOFF");
   // The replacement: a new client, the suspicion cleared, and recovery's own redrive.
   const fresh = new (s.client.constructor as new () => typeof s.client)();
@@ -863,7 +863,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.stop();
 }
 {
-  // W5: the queued tier marks the client suspect before it requests a replacement. A host turn still
+  // The queued tier marks the client suspect before it requests a replacement. A host turn still
   // dispatches once, unattributed, and no give-back loop runs.
   const s = seat();
   s.hostState.acceptanceSuspectUntilBridgeReplaced = true;
@@ -877,7 +877,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.stop();
 }
 {
-  // Control (the review's counter-case): with no waiter at the gate, the kickoff runs once on the replacement.
+  // Control: with no waiter at the gate, the kickoff runs once on the replacement.
   const s = seat();
   s.hostState.pendingKickoff = "KICKOFF";
   const fresh = new (s.client.constructor as new () => typeof s.client)();
@@ -890,7 +890,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.stop();
 }
 {
-  // Y5: a native turn reported while a host prompt waits, with the steer answered: nothing until turn_done.
+  // A native turn reported while a host prompt waits, with the steer answered: nothing until turn_done.
   const { s, open } = gatedSeat();
   s.queue({ text: "owner words", images: [] });
   void s.drive();
@@ -907,7 +907,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.stop();
 }
 {
-  // Y6: the reply lands between the gate's answer and giveBack; the kickoff is sent once, unprompted.
+  // The reply lands between the gate's answer and giveBack; the kickoff is sent once, unprompted.
   // The hold is taken inside the gate, so the gate answers held; it ends before giveBack runs, and the
   // hold's own settle callback never drives, so only giveBack's redrive can send the kickoff.
   let held = 0;
@@ -932,7 +932,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.stop();
 }
 {
-  // Y8: a first automatic prompt given back, then sent: its text carries the briefing once.
+  // A first automatic prompt given back, then sent: its text carries the briefing once.
   const { s, hold, open } = gatedSeat();
   s.dm("first message");
   void s.drive();
@@ -951,7 +951,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.stop();
 }
 {
-  // W6: a first owner turn carrying the briefing is given back, then runs; a later automatic prompt
+  // A first owner turn carrying the briefing is given back, then runs; a later automatic prompt
   // carries no second briefing.
   const { s, hold, open } = gatedSeat();
   s.queue({ text: "owner words", images: [] });
@@ -976,7 +976,7 @@ console.log("the gate writes only on the current, trusted client and never into 
   s.stop();
 }
 {
-  // W3: a hold, an owner turn given back, then a stop: the owner's run is refused, and nothing is written.
+  // A hold, an owner turn given back, then a stop: the owner's run is refused, and nothing is written.
   const { s, hold, open } = gatedSeat();
   s.queue({ text: "owner words", images: [] });
   void s.drive();
@@ -991,7 +991,7 @@ console.log("the gate writes only on the current, trusted client and never into 
 }
 
 {
-  // Y2: a request released with no reply retires its connection before the next host turn.
+  // A request released with no reply retires its connection before the next host turn.
   const host = { client: { id: "old" }, acceptanceSuspectUntilBridgeReplaced: false, bridgeRecoveryUsed: false, stopping: false } as unknown as HostTurnState;
   const recovered: unknown[] = [];
   let ended = 0;
@@ -1001,15 +1001,15 @@ console.log("the gate writes only on the current, trusted client and never into 
   host.replyLost!(host.client!);
   check("a reply lost on the current client marks it suspect and replaces only the API connection",
     host.acceptanceSuspectUntilBridgeReplaced && recovered.length === 1 && (recovered[0] as unknown[])[1] === true && ended === 0);
-  // Y5: once the one recovery is spent, a lost reply ends the seat.
+  // Once the one recovery is spent, a lost reply ends the seat.
   host.bridgeRecoveryUsed = true;
   host.replyLost!(host.client!);
   check("a lost reply with the recovery spent ends the seat", ended === 1 && recovered.length === 1);
 }
 
-console.log("one recovery per connection, own ids at give-back, a stopping seat parks nothing, native phases at the gate (Y6-Y9, next round)");
+console.log("one recovery per connection, own ids at give-back, a stopping seat parks nothing, native phases at the gate");
 {
-  // Y6: two lost replies on the same client before the replacement attaches: one recovery, no shutdown.
+  // Two lost replies on the same client before the replacement attaches: one recovery, no shutdown.
   const host = { client: { id: "old" }, acceptanceSuspectUntilBridgeReplaced: false, bridgeRecoveryUsed: false, stopping: false, reconnecting: false } as unknown as HostTurnState;
   const recovered: unknown[] = [];
   let ended = 0;
@@ -1025,7 +1025,7 @@ console.log("one recovery per connection, own ids at give-back, a stopping seat 
   check("control: a lost reply on the replacement, with the recovery spent, ends the seat", ended === 1 && recovered.length === 1);
 }
 {
-  // Y7: an owner prompt waits at the gate; a native turn starts and takes a peer delivery in; the gate
+  // An owner prompt waits at the gate; a native turn starts and takes a peer delivery in; the gate
   // gives the prompt back. The delivery is the native turn's: acked once at its end, never sent again.
   const { s, open } = gatedSeat();
   s.dm("peer delivery");
@@ -1051,7 +1051,7 @@ console.log("one recovery per connection, own ids at give-back, a stopping seat 
   s.stop();
 }
 {
-  // Y8: stop starts while an owner turn waits at the gate under a hold.
+  // Stop starts while an owner turn waits at the gate under a hold.
   const { s, hold, open } = gatedSeat();
   s.queue({ text: "owner words", images: [] });
   void s.drive();
@@ -1064,7 +1064,7 @@ console.log("one recovery per connection, own ids at give-back, a stopping seat 
     s.client.sent.length === 0 && s.hostState.parkedPrompt === undefined && s.outcomes.some((o) => o.startsWith("refused failed-precondition: the seat stopped")), s.outcomes);
 }
 {
-  // Y8: stop starts between the gate's answer and giveBack.
+  // Stop starts between the gate's answer and giveBack.
   let held = 0;
   let stopNow = (): void => {};
   const s = seat(false, async (operation) => {
@@ -1083,7 +1083,7 @@ console.log("one recovery per connection, own ids at give-back, a stopping seat 
     s.client.sent.length === 0 && s.hostState.parkedPrompt === undefined && s.outcomes.some((o) => o.startsWith("refused failed-precondition: the seat stopped")), s.outcomes);
 }
 {
-  // Y9: a native "sending request" phase, with no session_status, while a host prompt waits at the gate.
+  // A native "sending request" phase, with no session_status, while a host prompt waits at the gate.
   const { s, open } = gatedSeat();
   s.queue({ text: "owner words", images: [] });
   void s.drive();
@@ -1101,7 +1101,7 @@ console.log("one recovery per connection, own ids at give-back, a stopping seat 
   s.stop();
 }
 {
-  // Control (Y9): the phases of the host's own dispatched run mark no native turn.
+  // Control: the phases of the host's own dispatched run mark no native turn.
   const s = seat();
   s.hostState.briefed = true;
   s.queue({ text: "owner words", images: [] });
@@ -1115,9 +1115,9 @@ console.log("one recovery per connection, own ids at give-back, a stopping seat 
   s.stop();
 }
 
-console.log("a native turn's deliveries are settled by that turn, and an unsent prompt touches no run but its own (Y11, W7)");
+console.log("a native turn's deliveries are settled by that turn, and an unsent prompt touches no run but its own");
 {
-  // Y11, completion first: the native turn takes P and ends cleanly before the gate opens; then stop
+  // Completion first: the native turn takes P and ends cleanly before the gate opens; then stop
   // refuses the owner turn before its send.
   const { s, open } = gatedSeat();
   s.dm("P");
@@ -1139,7 +1139,7 @@ console.log("a native turn's deliveries are settled by that turn, and an unsent 
     && s.releasedKeys.filter((k) => k === "P").length === releasedBefore && s.acked.filter((k) => k === "P").length === 1, { outcomes: s.outcomes, released: s.releasedKeys });
 }
 {
-  // Y11: the native turn fails; then the owner's run succeeds.
+  // The native turn fails; then the owner's run succeeds.
   const { s, open } = gatedSeat();
   s.hostState.briefed = true;
   s.dm("P");
@@ -1162,7 +1162,7 @@ console.log("a native turn's deliveries are settled by that turn, and an unsent 
   s.stop();
 }
 {
-  // Control (Y11): during a dispatched host run, an accepted delivery is the run's, acked at its end.
+  // Control: during a dispatched host run, an accepted delivery is the run's, acked at its end.
   const s = seat();
   s.hostState.briefed = true;
   s.queue({ text: "owner words", images: [] });
@@ -1176,7 +1176,7 @@ console.log("a native turn's deliveries are settled by that turn, and an unsent 
   s.stop();
 }
 {
-  // W7: stop while an owner prompt waits, with a native turn holding a promoted delivery and events on.
+  // Stop while an owner prompt waits, with a native turn holding a promoted delivery and events on.
   let open!: () => void;
   let first = true;
   const s = seat(true, async (operation) => {
@@ -1202,7 +1202,7 @@ console.log("a native turn's deliveries are settled by that turn, and an unsent 
   check("the native run then ends with its own result and acks its own delivery", JSON.stringify(s.closes) === '["finished"]' && s.acked.filter((k) => k === "P").length === 1, { closes: s.closes, acked: s.acked });
 }
 {
-  // W7: a once task settled while its send waited at the gate. No native turn runs, so the gate's
+  // A once task settled while its send waited at the gate. No native turn runs, so the gate's
   // own checks pass and the turns' permit is what refuses; the ledgers hold nothing of other runs.
   let open!: () => void;
   let first = true;
@@ -1227,7 +1227,7 @@ console.log("a native turn's deliveries are settled by that turn, and an unsent 
   s.stop();
 }
 {
-  // Control (W7): a send that failed after dispatch still counts as a turn failure.
+  // Control: a send that failed after dispatch still counts as a turn failure.
   const s = seat();
   s.hostState.briefed = true;
   s.queue({ text: "owner words", images: [] });
@@ -1240,9 +1240,9 @@ console.log("a native turn's deliveries are settled by that turn, and an unsent 
   s.stop();
 }
 
-console.log("a native turn's end acks only when clean and complete, and each delivery goes with the turn that took it (Y12, Y13)");
+console.log("a native turn's end acks only when clean and complete, and each delivery goes with the turn that took it");
 {
-  // Y12: A interrupted: turn_stopped interrupted, then turn_done success false.
+  // A interrupted: turn_stopped interrupted, then turn_done success false.
   const s = seat();
   s.dm("P");
   s.frame("session_status", { status: "busy" });
@@ -1275,7 +1275,7 @@ console.log("a native turn's end acks only when clean and complete, and each del
   c.stop();
 }
 
-console.log("each turn settles exactly the deliveries Jcode names it took (Y15)");
+console.log("each turn settles exactly the deliveries Jcode names it took");
 /** A seat in a native turn, with P handed over as a soft interrupt that no turn has taken yet. */
 async function handedSeat() {
   const s = seat();
@@ -1287,7 +1287,7 @@ async function handedSeat() {
   return s;
 }
 {
-  // H1: written during A, A ends clean before any turn took it, B's turn_start takes it, B fails.
+  // Written during A, A ends clean before any turn took it, B's turn_start takes it, B fails.
   const s = await handedSeat();
   const id = [...s.client.queuedSteers.keys()][0];
   check("a handover goes out as a soft_interrupt under a client_id of its own", typeof id === "string" && s.client.queuedSteers.get(id!)!.includes("P"));
@@ -1295,14 +1295,14 @@ async function handedSeat() {
   await tick();
   check("A's clean end, which no injection named P for, acks nothing and cancels P by id",
     !s.acked.includes("P") && s.client.cancels.some((c) => c.includes(id!)), { acked: s.acked, cancels: s.client.cancels });
-  check("H2: P cancelled before any turn took it is released unacked, so the drive sends it once as a prompt",
+  check("P cancelled before any turn took it is released unacked, so the drive sends it once as a prompt",
     s.releasedKeys.includes("P") && s.client.sent.filter((x) => x.content.includes("P")).length === 1, { released: s.releasedKeys, sent: s.client.sent.map((x) => x.content) });
   s.client.sent[0]?.finish();
   await tick();
   s.stop();
 }
 {
-  // H1: written during A; Jcode starts B for it at turn_start, and B fails: P is released, never acked by A.
+  // Written during A; Jcode starts B for it at turn_start, and B fails: P is released, never acked by A.
   const s = await handedSeat();
   const id = [...s.client.queuedSteers.keys()][0]!;
   // Jcode starts B for P at turn_start before the host's cancel of P is answered.
@@ -1313,11 +1313,11 @@ async function handedSeat() {
   s.frame("error", { code: "internal", message: "B failed" });
   s.frame("turn_done");
   await tick();
-  check("H1: P injected at B's turn_start, B fails: released unacked, never acked by A", !s.acked.includes("P") && s.releasedKeys.includes("P"), { acked: s.acked, released: s.releasedKeys });
+  check("P injected at B's turn_start, B fails: released unacked, never acked by A", !s.acked.includes("P") && s.releasedKeys.includes("P"), { acked: s.acked, released: s.releasedKeys });
   s.stop();
 }
 {
-  // H1 inverse: A fails; B takes P and ends clean.
+  // The inverse: A fails; B takes P and ends clean.
   const s = await handedSeat();
   const id = [...s.client.queuedSteers.keys()][0]!;
   s.client.inject("D", [id]);
@@ -1326,7 +1326,7 @@ async function handedSeat() {
   await tick();
   check("a turn that took P and failed releases it unacked", s.releasedKeys.includes("P") && !s.acked.includes("P"));
   s.stop();
-  // Inverse of H1: A fails before any turn took P; B takes P and ends clean: P is acked once.
+  // The inverse, with A failing before any turn took P; B takes P and ends clean: P is acked once.
   const r = await handedSeat();
   const rid = [...r.client.queuedSteers.keys()][0]!;
   // A fails; before the host's cancel of P is answered, Jcode starts B for P at turn_start.
@@ -1339,7 +1339,7 @@ async function handedSeat() {
   const cancelsBeforeB = r.client.cancels.length;
   r.frame("turn_done", { success: true });
   await tick();
-  check("H1 inverse: A fails, B takes P and ends clean: P is acked once, its only release is that ack, it is not sent again, and no cancel names it after B's injection",
+  check("the inverse: A fails, B takes P and ends clean: P is acked once, its only release is that ack, it is not sent again, and no cancel names it after B's injection",
     r.acked.filter((k) => k === "P").length === 1 && r.releasedKeys.filter((k) => k === "P").length === 1 && !r.client.sent.some((x) => x.content.includes("P")) &&
     !r.client.cancels.slice(cancelsBeforeB).some((c) => c.includes(rid)), { acked: r.acked, released: r.releasedKeys, cancels: r.client.cancels });
   r.stop();
@@ -1494,7 +1494,7 @@ async function hostRunHandedSeat() {
   s.stop();
 }
 
-console.log("a host run's outcome is fixed at its own turn_done (AB1)");
+console.log("a host run's outcome is fixed at its own turn_done");
 {
   // One synchronous chunk: A takes P at D, A ends clean, B starts and fails, all before run() settles.
   const { s, id } = await hostRunHandedSeat();
@@ -1523,7 +1523,7 @@ console.log("a host run's outcome is fixed at its own turn_done (AB1)");
   s.stop();
 }
 
-console.log("not_queued holds an id to the next terminal frame (AB2)");
+console.log("not_queued holds an id to the next terminal frame");
 {
   // Jcode drained P into a turn, then answers the cancel not_queued before the injection naming P.
   const s = await handedSeat();
@@ -1553,7 +1553,7 @@ console.log("not_queued holds an id to the next terminal frame (AB2)");
   s.stop();
 }
 
-console.log("a late correlated refusal releases a timed-out handover (AB3)");
+console.log("a late correlated refusal releases a timed-out handover");
 {
   const s = seat();
   s.hostState.briefed = true;
@@ -1586,7 +1586,7 @@ console.log("a late correlated refusal releases a timed-out handover (AB3)");
   s.stop();
 }
 
-console.log("a reply to a request never ends a host run (AG1)");
+console.log("a reply to a request never ends a host run");
 {
   // A soft interrupt handed to the host run times out; its refusal comes late, before the run's clean turn_done.
   const s = seat();
@@ -1643,7 +1643,7 @@ console.log("a reply to a request never ends a host run (AG1)");
   s.stop();
 }
 
-console.log("cancel answers apply in wire order, late or not (AG2, AG3)");
+console.log("cancel answers apply in wire order, late or not");
 {
   // A's end asks the cancel. Jcode drains P, and B's read carries not_queued, then B's turn_done.
   const s = await handedSeat();
@@ -1698,7 +1698,7 @@ console.log("cancel answers apply in wire order, late or not (AG2, AG3)");
   s.stop();
 }
 
-console.log("a cancel's answer is matched to the cancel it answers (AN3)");
+console.log("a cancel's answer is matched to the cancel it answers");
 {
   // A refusal of the cancel clears its mark: the next terminal asks again.
   const s = await handedSeat();
@@ -1728,7 +1728,7 @@ console.log("a cancel's answer is matched to the cancel it answers (AN3)");
   s.stop();
 }
 
-console.log("a same-daemon recovery watches before it attaches (AG4)");
+console.log("a same-daemon recovery watches before it attaches");
 /** A bridge on a real socket, read by the SDK's own decoder: it answers hello and attach_session, and
  *  answers every cancel not_queued. `sameRead` writes its frames with the `attached` reply, in one write;
  *  `beforeReply` writes its frames ahead of the reply in that same write. `status` is the attach's snapshot.
@@ -1787,7 +1787,7 @@ for (const sameRead of [true, false]) {
   bridge.close();
 }
 
-console.log("an injection before the attach reply, with no session set yet, is kept (AN2)");
+console.log("an injection before the attach reply, with no session set yet, is kept");
 for (const sessionId of ["", "session_other"]) {
   // Jcode 1.11.8 sends it with session_id "" before the bridge's session is set, client_ids kept.
   const s = await handedSeat();
@@ -1813,7 +1813,7 @@ for (const sessionId of ["", "session_other"]) {
   bridge.close();
 }
 
-console.log("a pickup before the attach reply is released unacked at the reply, whatever the snapshot (AO2)");
+console.log("a pickup before the attach reply is released unacked at the reply, whatever the snapshot");
 for (const c of [
   { status: "idle", failAttach: false, name: "an idle reply: released unacked at the reply" },
   { status: "processing", failAttach: false, name: "a processing reply: released unacked at the reply, joining no turn" },
@@ -1840,7 +1840,7 @@ for (const c of [
   bridge.close();
 }
 
-console.log("a pickup held with a native error before the attach reply is released unacked at the reply (AP1)");
+console.log("a pickup held with a native error before the attach reply is released unacked at the reply");
 for (const c of [
   { status: "processing", name: "an unsolicited error, then a processing reply: released unacked at the reply" },
   { status: "idle", name: "an unsolicited error, then an idle reply: released unacked at the reply" },
@@ -1868,7 +1868,7 @@ for (const c of [
   bridge.close();
 }
 
-console.log("the attach snapshot does not override newer activity (AN1)");
+console.log("the attach snapshot does not override newer activity");
 {
   const cases: Array<{ name: string; status: string; after?: Record<string, unknown> | Record<string, unknown>[]; before?: Record<string, unknown>; busy: boolean }> = [
     { name: "an idle attach followed by native streaming in the same read: busy at redrive", status: "idle", after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
@@ -1876,7 +1876,7 @@ console.log("the attach snapshot does not override newer activity (AN1)");
     { name: "control: an unchanged idle attach stays idle", status: "idle", busy: false },
     { name: "control: an unchanged processing attach stays busy", status: "processing", busy: true },
     { name: "control: a state frame before the reply does not beat the idle snapshot", status: "idle", before: { ev: "session_status", session_id: SESSION, status: "busy" }, busy: false },
-    // AO1: the subscribe notice `attached` is no activity, and a frame before the reply cannot hide a later phase.
+    // The subscribe notice `attached` is no activity, and a frame before the reply cannot hide a later phase.
     { name: "an idle reply followed by an attached notice: idle at redrive", status: "idle", after: { ev: "session_status", session_id: SESSION, status: "attached" }, busy: false },
     { name: "an attached notice before an idle reply, then streaming after it: busy at redrive", status: "idle",
       before: { ev: "session_status", session_id: SESSION, status: "attached" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
@@ -1991,7 +1991,7 @@ function echoSeat() {
   s.stop();
 }
 {
-  // The stated limit: an echo that arrives after its own turn's turn_done holds the seat until the next one.
+  // An echo that arrives after its own turn's turn_done holds the seat until the next one, when that comes first.
   const s = seat();
   s.hostState.briefed = true;
   s.frame("session_status", { status: "busy" });
@@ -2033,6 +2033,28 @@ console.log("a busy state that rests only on a late echo, and a native turn that
   s.stop();
 }
 {
+  // Control: an echo before its own turn's end, with that turn still holding the session, so Jcode
+  // refuses `info` as busy.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.client.infoBusy = true;
+  s.frame("peer_user_message", { content: "native prompt" });
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  for (let waited = 0; waited < 5_000 && s.client.sent.length === 0; waited += 50) await tick(50);
+  check("control: an echo before its turn's end holds the owner prompt for the same 5 s, while Jcode answers `info` as busy",
+    s.client.sent.length === 0 && s.outcomes.length === 0 && s.hostState.turnActive && s.client.infoAsked.includes(`${SESSION}:info`),
+    { outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content), asked: s.client.infoAsked });
+  s.frame("turn_done", { success: true });
+  await tick(60);
+  check("control: at that turn's end the owner prompt is dispatched once, then started",
+    s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]',
+    { outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
   // The host run's turn_done, then a native prompt's echo and phases, all before the reply to the
   // soft interrupt the run handed over.
   const s = seat();
@@ -2059,6 +2081,36 @@ console.log("a busy state that rests only on a late echo, and a native turn that
     { turnActive: s.hostState.turnActive, outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
   s.frame("turn_done", { success: true });
   await tick(60);
+  check("at that native turn's end the owner prompt is dispatched once, then started",
+    s.client.sent.length === 2 && s.client.sent[1]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]',
+    { outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+  s.client.sent.at(-1)?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // Control: the same host run and held steer reply, with no native turn in the gap.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("run-q");
+  void s.drive();
+  await tick();
+  s.dm("P");
+  s.client.holdNextSteerReply = true;
+  const steering = s.steer();
+  await tick();
+  s.client.sent[0]?.finish();
+  await tick();
+  s.queue({ text: "owner words", images: [] });
+  await tick();
+  check("control: while the steer's reply is held after the host run's turn_done, the owner prompt waits, unsent",
+    s.client.sent.length === 1 && s.outcomes.length === 0, { outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+  s.client.releaseSteerReply();
+  await steering;
+  await tick(60);
+  check("control: with no native turn in the gap, the owner prompt goes out once the steer's reply arrives, then started",
+    s.client.sent.length === 2 && s.client.sent[1]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]' && s.hostState.nativeTurn !== true,
+    { outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content), nativeTurn: s.hostState.nativeTurn });
   s.client.sent.at(-1)?.finish();
   await tick();
   s.stop();

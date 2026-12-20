@@ -631,9 +631,9 @@ export async function runJcodeHost(): Promise<void> {
   };
   const BRIDGE_RECOVERY_RETRY_MS = 1_000;
   const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-  // pendingKickoff implies consecutiveFailures === 0: it is cleared before the only run() that can
-  // increment failures and is never re-armed. The error-retry timer therefore never owns kickoff
-  // liveness; idle and bridge recovery below are the reachable pre-dispatch triggers.
+  // pendingKickoff is cleared at its run() and comes back only when Jcode refuses that send as busy,
+  // which also marks the session busy, so that turn's end drives it. The error-retry timer therefore
+  // never owns kickoff liveness; idle and bridge recovery below are the reachable pre-dispatch triggers.
   const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.parkedPrompt !== undefined || hostState.pendingMentionWake !== undefined || agent.pendingWake() > 0 || hostState.wakeQueued || agent.queuedCommands > 0;
 
   /** Re-drive after a growing delay, at most one timer in flight, never while shutting down. */

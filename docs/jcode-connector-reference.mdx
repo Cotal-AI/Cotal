@@ -281,7 +281,10 @@ the same way any other startup-prompt failure is: logged and retried, never fata
 startup prompt (or, with no spawn prompt, the notice standing in for it) stays pending while the
 native session is busy or its bridge reconnects. Once the host invokes the request, it consumes
 that prompt and does not retry it after an ambiguous error or close. This prevents a second
-submission; it cannot prove whether the first request executed.
+submission; it cannot prove whether the first request executed. A steer's reply proves only that
+Jcode received the words, which can then start a turn of their own. When Jcode refuses the startup
+prompt with `Already processing a message`, nothing of it ran, so it stays pending and runs once
+that turn ends.
 
 The startup prompt excludes the automatic inbox. Messages buffered before it run in the following
 turn, including ordinary channel traffic held in `dnd`. Quiet-channel traffic remains available only
@@ -378,6 +381,12 @@ ends `unknown`, because the turn may still run.
 
 When the attached terminal starts a provider request, the seat reports `working` even if Jcode
 sends no busy status. The owner's next turn stays queued and cancellable while the terminal runs.
+This holds after the seat's own turn ends, while the seat still waits on a steer's reply. Jcode can
+forward a terminal prompt after that prompt's turn has already ended, and the forwarded prompt names
+no turn. If no provider request, status or turn end follows within 1.5 s, the seat asks Jcode's
+`info`, which Jcode answers only while no turn holds the session. A busy answer keeps the seat
+`working` and asks again later; any other answer frees it, and so does a bridge that runs no runtime
+commands.
 
 `usage` reports the context Jcode's last provider call used, against the size of the model's
 context. The count follows Jcode's own context meter: the input alone where the provider counts

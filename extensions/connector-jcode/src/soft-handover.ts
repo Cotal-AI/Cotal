@@ -40,7 +40,7 @@ interface Handover {
 
 export class SoftHandovers {
   private readonly open = new Map<string, Handover>();
-  /** Deliveries Jcode named into the dispatched host run, which its end settles by Y12's rule. */
+  /** Deliveries Jcode named into the dispatched host run, which its end acks only when clean, as a native turn's are. */
   private hostTaken = new Set<string>();
   /** The ids of cancels not answered yet. */
   private readonly asked = new Set<string>();

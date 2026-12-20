@@ -35,6 +35,7 @@ import { followContextWindow, readTokenUsage, type JcodeContextWindow, type Jcod
 import type { JcodeDaemon, JcodeSessionSteer } from "./session-steer.js";
 import { retireOnLostReply, steerGate, stoppedBeforeTurn } from "./session-steer-host.js";
 import { acceptedKey, type NativeLedger } from "./turn-ledgers.js";
+import { keepBusyRefused } from "./inferred-busy.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -131,6 +132,8 @@ export interface HostPrompt {
   accepted?: (error?: unknown) => void;
   /** The prompt carries the channel briefing; given back unsent, the briefing is owed again. */
   briefing?: true;
+  /** The startup kickoff the prompt carries, restored if Jcode refuses the send as busy. */
+  kickoff?: string;
 }
 
 /** What the turn closures read from the host that owns them, bound before they are created. */
@@ -283,7 +286,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.driving = false;
       return;
     }
-    await runPrompt({ text: parts.join("\n\n"), images: [], ids, turnIds, mentionWake, ...briefed });
+    await runPrompt({ text: parts.join("\n\n"), images: [], ids, turnIds, mentionWake, kickoff: hostState.pendingKickoff, ...briefed });
   };
 
   // The RUN's own acceptance window is gated, but not the run itself, and the distinction is
@@ -436,7 +439,11 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // Jcode acknowledged this send before refusing it, so the acceptance marked its run turns
       // surfaced although the model never saw them. Offer them again; left surfaced, they would end
       // on a `done` for work nobody did, or wait out their deadline (#5918).
-      if (isJcodeBusyRefusal(error) && ownSend === hostState.plainSends) agent.unsurfaceTurns(turnIds);
+      // A steer's `ok` proves only receipt, so a turn it started can refuse this send: nothing ran.
+      if (isJcodeBusyRefusal(error) && ownSend === hostState.plainSends) {
+        agent.unsurfaceTurns(turnIds);
+        keepBusyRefused(hostState, prompt);
+      }
       if (!hostState.nativeTreePreserved || (!hostState.reconnecting && hostState.client === turnClient)) {
         agent.releaseInFlight(hostState.surfacedIds);
         hostState.surfacedIds = [];
@@ -480,7 +487,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
 
   /** The end of a host-owned turn: its presence, then the next drive or the paced retry. */
   const endHostTurn = async (turnClient: JcodeClient | undefined): Promise<void> => {
-    hostState.hostRun = hostState.hostTurnOpen = hostState.turnActive = false;
+    // A native turn the watcher saw after this run's turn_done keeps the session busy.
+    hostState.turnActive = hostState.nativeTurn === true && hostState.hostTurnOpen !== true;
+    hostState.hostRun = hostState.hostTurnOpen = false;
     // Keep dispatch owned until the terminal presence write has selected this turn's yields.
     // Otherwise the next message can be accepted before that queued idle settles its goals.
     // The recovering client owns the one post-close redrive. An old turn that finishes after
@@ -501,7 +510,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         hostState.driving = false;
         scheduleErrorRetry();
       } else {
-        await agent.setStatus(hostState.sessionSteerHold?.inFlight() ? "working" : "idle").catch(() => {});
+        await agent.setStatus(hostState.sessionSteerHold?.inFlight() || hostState.turnActive ? "working" : "idle").catch(() => {});
         hostState.driving = false;
         if (hasDriveWork()) void drive();
       }
