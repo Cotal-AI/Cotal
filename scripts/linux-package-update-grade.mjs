@@ -302,13 +302,57 @@ const refusalFamilies = new Set(['inbox', 'jetstream api', 'jetstream ack', 'jet
 // when a connection re-authenticates, so these say whether a re-mint could have happened.
 const connectionCounts = ['connections', 'disconnect', 'reconnect', 'reconnecting', 'error', 'other'];
 
-/** A counter the seat runs on each status event: the four named types by name, every other type as "other". Counts only. */
-export function seatStatusCounter(counts) {
+/**
+ * A counter the seat runs on each status event: the four named types by name, every other type as "other". When given `types`,
+ * each "other" event is also counted by nats-core 3.4.0's own type name (ping, staleConnection, ldm, update, slowConsumer,
+ * forceReconnect, close), or "other". When given `order`, each event is placed before, at or after the refusal: the first status
+ * error carrying a PermissionViolationError, which is how the broker's -ERR reaches the client (protocol.js :675-692). Counts
+ * only; self-contained, so the seat runs it.
+ */
+export function seatStatusCounter(counts, types, order) {
+  const named = ['ping', 'staleConnection', 'ldm', 'update', 'slowConsumer', 'forceReconnect', 'close'];
+  let phase = 'before';
   return status => {
     const type = status && typeof status === 'object' ? status.type : undefined;
     const key = type === 'disconnect' || type === 'reconnect' || type === 'reconnecting' || type === 'error' ? type : 'other';
     counts[key] = (counts[key] ?? 0) + 1;
+    const word = key !== 'other' ? key : named.includes(type) ? type : 'other';
+    if (types && key === 'other') types[word] = (types[word] ?? 0) + 1;
+    if (!order) return;
+    const refusal = type === 'error' && status.error?.name === 'PermissionViolationError';
+    const at = refusal && phase === 'before' ? 'refusal' : phase;
+    order[at][word] = (order[at][word] ?? 0) + 1;
+    if (at === 'refusal') phase = 'after';
   };
+}
+const statusTypeWords = ['ping', 'staleConnection', 'ldm', 'update', 'slowConsumer', 'forceReconnect', 'close', 'other'];
+const statusOrderWords = new Set(['disconnect', 'reconnect', 'reconnecting', 'error', ...statusTypeWords]);
+
+/** The seat's per-type counts of its non-named status events: the eight fields exactly, each a count, or "unread". */
+export function seatConnectionTypesWord(raw) {
+  let record;
+  try { record = JSON.parse(raw); } catch { return 'unread'; }
+  const c = record?.connectionTypes;
+  if (!c || typeof c !== 'object') return 'unread';
+  if (Object.keys(c).length !== statusTypeWords.length || !statusTypeWords.every(key => count(c[key]))) return 'unread';
+  return statusTypeWords.map(key => `${key} ${c[key]}`).join(', ');
+}
+
+/** Where the seat's status events fell relative to the refusal, as closed words: each phase's types and counts, or "unread". */
+export function seatConnectionOrderWord(raw) {
+  let record;
+  try { record = JSON.parse(raw); } catch { return 'unread'; }
+  const o = record?.connectionOrder;
+  const phases = [['before', 'before the refusal'], ['refusal', 'at the refusal'], ['after', 'after the refusal']];
+  if (!o || typeof o !== 'object' || Object.keys(o).length !== phases.length) return 'unread';
+  const parts = [];
+  for (const [key, label] of phases) {
+    const p = o[key];
+    if (!p || typeof p !== 'object' || !Object.entries(p).every(([type, n]) => statusOrderWords.has(type) && count(n))) return 'unread';
+    const entries = Object.entries(p).filter(([, n]) => n > 0).sort(([a], [b]) => a.localeCompare(b));
+    parts.push(`${label}: ${entries.length ? entries.map(([type, n]) => `${type} ${n}`).join(', ') : 'none'}`);
+  }
+  return parts.join('; ');
 }
 
 /** The seat's connection counts from its own record: the six fields exactly, each a count, or "unread". */
@@ -439,7 +483,8 @@ export function seatFaults(raw) {
   let record;
   try { record = JSON.parse(raw); } catch { return { crash: 'unread', emitted: 'unread' }; }
   if (seatEvents(raw).state !== 'read') return { crash: 'unread', emitted: 'unread' };
-  return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted), maker: makerWord(record.crash), connection: seatConnectionWord(raw) };
+  return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted), maker: makerWord(record.crash), connection: seatConnectionWord(raw),
+    connectionTypes: seatConnectionTypesWord(raw), connectionOrder: seatConnectionOrderWord(raw) };
 }
 
 function crashWord(crash) {
@@ -703,6 +748,8 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   if (faults) lines.push(`seat crash (not graded): ${faults.crash}`, `seat emitted errors (not graded): ${faults.emitted}`);
   if (faults?.maker) lines.push(`seat crash maker (not graded): ${faults.maker}`);
   if (faults?.connection) lines.push(`seat connection (not graded): ${faults.connection}`);
+  if (faults?.connectionTypes) lines.push(`seat connection types (not graded): ${faults.connectionTypes}`);
+  if (faults?.connectionOrder) lines.push(`seat connection order (not graded): ${faults.connectionOrder}`);
   if (route !== 'timer') {
     lines.push('(c) continuity: NOT GRADED (no seat on this route)');
     return lines;
