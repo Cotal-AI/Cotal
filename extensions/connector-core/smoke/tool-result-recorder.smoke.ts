@@ -1180,22 +1180,26 @@ try {
       refusesRepeat("evicted with no entry", r, "e-72", "e-72-fresh", "e72");
     }
 
-    // THE BOUNDS ARE THE JOURNAL'S, and past either one the call is one the journal has let go, so
-    // a START opens a fresh entry. Here the count bound, on the SHIPPED journal: one eviction makes
-    // the shadow, and another full set of evictions pushes it out.
+    // THE COUNT BOUND ON THE SHIPPED JOURNAL. One eviction makes the shadow, and another full set of
+    // evictions is one fence more than the count holds. Past that the call still does not open: the
+    // shipped bound is the same one the built-to-order journals in section 9 saturate on, and this
+    // cell is here to show the shipped number behaves as those do.
     {
       const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
       r.observe([start("e-73")], "e73-first", () => [CONSENT]);
       for (let i = 0; i < TOOL_RESULT_MAX_ENTRIES; i++) r.observe([start(`e-73-${i}`)], `e73-${i}`, () => [CONSENT]);
       r.observe([start("e-73")], "e73-inside", widened);
       const inside = insider(r, "e-73").state;
+      const countedInside = r.drops["recording-saturated"];
       for (let i = 0; i < TOOL_RESULT_MAX_ENTRIES; i++) r.observe([start(`e-73-x${i}`)], `e73-x${i}`, () => [CONSENT]);
       r.observe([start("e-73")], "e73-outside", widened);
       const outside = insider(r, "e-73").state;
       c(
-        `7 the shipped journal holds at most ${TOOL_RESULT_MAX_ENTRIES} evicted ids beside its entries: under that count the repeat is refused, and past it the call opens again`,
-        inside === "missing" && outside === "pending",
-        { inside, outside },
+        // How MANY of the second loop's starts the floor refuses is not the claim, so the count is
+        // read as "some", while the first loop's zero is read as none.
+        `7 the shipped journal holds at most ${TOOL_RESULT_MAX_ENTRIES} fences beside its entries: under that count the repeat is refused by the fence and counts no drop, and past it the repeat is refused by the floor and does count one`,
+        inside === "missing" && countedInside === 0 && outside === "missing" && r.drops["recording-saturated"] > 0,
+        { inside, countedInside, outside, saturated: r.drops["recording-saturated"] },
       );
     }
     // The retention bound, measured FROM THE CALL'S START, which is the journal's own origin. The
@@ -1368,21 +1372,25 @@ try {
       );
     }
 
-    // THE COUNT IS THE JOURNAL'S. Two evictions fit this journal's bound of two; the third pushes
-    // the first call out of the shadow of its evicted entry, and its START opens again.
+    // THE COUNT IS THE JOURNAL'S, AND SO IS WHAT HAPPENS WHEN IT RUNS OUT. Two fences fit this
+    // journal's bound of two, and under that count the fence itself refuses the repeat. The third
+    // retirement is one more fence than the count can hold, and rather than let the call whose fence
+    // it drops open under a later audience, the journal stops recording until that fence would have
+    // been let go. The two refusals are told apart by the counter: only the second is a drop.
     {
       const journal = new ToolResultJournal({ maxEntries: 2 });
       const r = new ToolResultRecorder({ threadId: THREAD, journal });
       for (const id of ["s-94", "s-94-b", "s-94-c"]) r.observe([start(id)], `s94-${id}`, () => [CONSENT]);
       r.observe([start("s-94")], "s94-under", widened);
       const under = later(r, "s-94").state;
+      const underCount = r.drops["recording-saturated"];
       for (const id of ["s-94-d", "s-94-e"]) r.observe([start(id)], `s94-${id}`, () => [CONSENT]);
       r.observe([start("s-94")], "s94-over", widened);
       const over = later(r, "s-94").state;
       c(
-        "9 a journal built to hold two entries holds two evicted ids beside them: under that count the repeat is refused, and past it the call opens again",
-        under === "missing" && over === "pending",
-        { under, over },
+        "9 a journal built to hold two fences refuses the repeat from the fence while it holds one and from the floor once the count has dropped one, and never opens the call either way",
+        under === "missing" && underCount === 0 && over === "missing" && r.drops["recording-saturated"] === 1,
+        { under, underCount, over, saturated: r.drops["recording-saturated"] },
       );
       // The shadows are held BESIDE the entries, so the entry count is still the built one. Read
       // as a count, not as one call's state: a journal holding three or three hundred answers
@@ -1398,57 +1406,179 @@ try {
       );
     }
 
-    // EVERY REMOVAL BEFORE RETENTION LEAVES SOMETHING THAT REFUSES A REPEATED START. The three
-    // ways an entry can go early are the count, a revocation that empties its audience, and a
-    // drop that marks it spent. Each is driven here against the same claim, with the one removal
-    // that must NOT refuse, retention, as the control inside the cell.
+    // EVERY REMOVAL BEFORE RETENTION LEAVES SOMETHING THAT REFUSES A REPEATED START. The three ways
+    // an entry can go early are the count, a revocation that empties its audience, and a drop that
+    // marks it spent, with retention as the removal that must NOT refuse. ONE JOURNAL PER LEG, each
+    // given exactly one retirement: a leg that retired more fences than its count holds would reach
+    // the saturation floor, and the floor refuses a repeat too, so a shared journal would let a leg
+    // pass without its own removal ever being the reason. The counter below is what proves it.
     {
       let clock = 1_000;
       const now = () => clock;
-      const journal = new ToolResultJournal({ maxEntries: 2, retentionMs: 10_000, now });
-      const r = new ToolResultRecorder({ threadId: THREAD, journal });
-      const reopened = (id: string, tag: string): string => {
+      const built = () => {
+        const journal = new ToolResultJournal({ maxEntries: 2, retentionMs: 10_000, now });
+        return { journal, r: new ToolResultRecorder({ threadId: THREAD, journal }) };
+      };
+      const reopened = (r: ToolResultRecorder, id: string, tag: string): string => {
         r.observe([start(id)], tag, widened);
         return later(r, id).state;
       };
-      // Count: a third call evicts the first.
-      r.observe([start("x-count")], "x-count-a", () => [CONSENT]);
-      r.observe([start("x-count-b")], "x-count-b", () => [CONSENT]);
-      r.observe([start("x-count-c")], "x-count-c", () => [CONSENT]);
-      const afterCount = reopened("x-count", "x-count-again");
-      // Revocation: the only consent on a running call is revoked. It is a consent of its own, so
-      // the count below is this one call and the other entries are left alone.
-      r.observe([start("x-revoked")], "x-revoked-a", () => ["consent-only-here"]);
-      const removed = r.revoke("consent-only-here");
-      const afterRevoke = reopened("x-revoked", "x-revoked-again");
-      // Abandon: a dropped call whose entry is still there is marked spent.
-      r.observe([start("x-spent")], "x-spent-a", () => [CONSENT]);
-      r.observe([toolCallArgs({ toolCallId: "x-spent", delta: "{not json", timestamp: 3 }), toolCallResult({ messageId: "x-spent#m", toolCallId: "x-spent", content: MARK_RESULT, timestamp: 5 })], "x-spent-b", () => [CONSENT]);
-      const afterSpent = reopened("x-spent", "x-spent-again");
+      // Count: a third call into a journal built for two retires the first. One fence.
+      const count = built();
+      for (const id of ["x-count", "x-count-b", "x-count-c"]) count.r.observe([start(id)], `x-${id}`, () => [CONSENT]);
+      const afterCount = reopened(count.r, "x-count", "x-count-again");
+      // Revocation: the only consent on a running call goes. One fence.
+      const revoked = built();
+      revoked.r.observe([start("x-revoked")], "x-revoked-a", () => ["consent-only-here"]);
+      const removed = revoked.r.revoke("consent-only-here");
+      const afterRevoke = reopened(revoked.r, "x-revoked", "x-revoked-again");
+      // Abandon: a dropped call whose entry is still there is marked spent. No fence at all, the
+      // entry stays as the marker, so this leg cannot be the floor under any ordering.
+      const spent = built();
+      spent.r.observe([start("x-spent")], "x-spent-a", () => [CONSENT]);
+      spent.r.observe([toolCallArgs({ toolCallId: "x-spent", delta: "{not json", timestamp: 3 }), toolCallResult({ messageId: "x-spent#m", toolCallId: "x-spent", content: MARK_RESULT, timestamp: 5 })], "x-spent-b", () => [CONSENT]);
+      const afterSpent = reopened(spent.r, "x-spent", "x-spent-again");
       // CONTROL, the removal that must NOT refuse: past retention the call is let go.
-      r.observe([start("x-aged")], "x-aged-a", () => [CONSENT]);
+      const agedOut = built();
+      agedOut.r.observe([start("x-aged")], "x-aged-a", () => [CONSENT]);
       clock += 10_001;
-      const afterRetention = reopened("x-aged", "x-aged-again");
+      const afterRetention = reopened(agedOut.r, "x-aged", "x-aged-again");
       c(
         "9 every removal before retention leaves a repeat of the START refused and the call missing, by the count, by a revocation and by a spent mark alike, while past retention the call opens again",
         afterCount === "missing" && afterRevoke === "missing" && afterSpent === "missing" && afterRetention === "pending",
         { afterCount, afterRevoke, afterSpent, afterRetention, removed },
       );
-      c("9 and the revocation reported the entry it deleted", removed === 1, removed);
-      // The clock is already past retention for every one of them, so what a repeat of their START
-      // opens now is what says whether a revocation's leftover ages like the count's.
-      const agedCount = reopened("x-count", "x-count-aged");
-      const agedRevoke = reopened("x-revoked", "x-revoked-aged");
       c(
-        "9 and past retention the revocation's leftover is let go on the same clock as the count's: both calls open again",
-        agedCount === "pending" && agedRevoke === "pending",
-        { agedCount, agedRevoke },
+        "9 and not one of those four refusals was the saturation floor: each journal's own removal is the reason",
+        [count.r, revoked.r, spent.r, agedOut.r].every((r) => r.drops["recording-saturated"] === 0),
+        [count.r, revoked.r, spent.r, agedOut.r].map((r) => r.drops["recording-saturated"]),
+      );
+      c("9 and the revocation reported the entry it deleted", removed === 1, removed);
+    }
+
+    // A LEFTOVER AGES FROM ITS ENTRY'S OWN START, WHICHEVER REMOVAL MADE IT. One journal per cause,
+    // so that nothing in one sequence can retire anything in the other's, and in each the leftover
+    // under test is the ONLY one its journal holds. A refused START opens no entry, so between the
+    // leftover being made and the clock moving there is nothing that could displace it: what makes
+    // the call open at the end can only be its age.
+    {
+      let clock = 1_000;
+      const now = () => clock;
+      const byCount = new ToolResultJournal({ maxEntries: 2, retentionMs: 10_000, now });
+      const byRevoke = new ToolResultJournal({ maxEntries: 2, retentionMs: 10_000, now });
+      const rc = new ToolResultRecorder({ threadId: THREAD, journal: byCount });
+      const rv = new ToolResultRecorder({ threadId: THREAD, journal: byRevoke });
+      // One leftover made by the count: three starts into a journal built for two.
+      for (const id of ["q-1", "q-2", "q-3"]) rc.observe([start(id)], `q-${id}`, () => [CONSENT]);
+      // One made by a revocation: a single call whose only consent goes.
+      rv.observe([start("w-1")], "w-1-a", () => ["consent-w"]);
+      rv.revoke("consent-w");
+      // Inside retention both refuse their call's START, and the refusal leaves each journal holding
+      // the one leftover it held before.
+      rc.observe([start("q-1")], "q-1-inside", widened);
+      rv.observe([start("w-1")], "w-1-inside", widened);
+      const countInside = later(rc, "q-1").state;
+      const revokeInside = later(rv, "w-1").state;
+      // Past the retention each journal was built with, measured from the entry's own start.
+      clock += 10_001;
+      rc.observe([start("q-1")], "q-1-past", widened);
+      rv.observe([start("w-1")], "w-1-past", widened);
+      const countPast = later(rc, "q-1").state;
+      const revokePast = later(rv, "w-1").state;
+      c(
+        "9 a leftover made by the count and one made by a revocation both refuse their call's START while it is inside retention, and both let that same call open once the clock passes it",
+        countInside === "missing" && revokeInside === "missing" && countPast === "pending" && revokePast === "pending",
+        { countInside, revokeInside, countPast, revokePast },
+      );
+      c(
+        "9 and neither refusal above was the saturation floor: each journal retired one entry and holds room for two, so the leftover under test was never dropped for the count",
+        rc.drops["recording-saturated"] === 0 && rv.drops["recording-saturated"] === 0,
+        { byCount: rc.drops["recording-saturated"], byRevoke: rv.drops["recording-saturated"] },
       );
     }
 
-    // THE REVOCATION'S LEFTOVER IS BOUNDED BY THE SAME COUNT. A journal built for two holds two of
-    // these leftovers whatever made them, so later retirements push the oldest one out and the call
-    // it belonged to opens again, where under that count it does not.
+    // AN ENTRY RETENTION HAS ALREADY LET GO TAKES NO LEFTOVER'S PLACE. The reader's ordering and
+    // numbers: two entries, a hundred milliseconds of retention, A at 0, B at 50 revoked at once,
+    // C at 90, then at 101 a revocation of A and one of C with no other journal call between them.
+    // A is past its retention by then and B is 51 ms into its own, so what must not happen is A
+    // being held as a leftover and pushing B's out of the count.
+    {
+      let clock = 0;
+      const journal = new ToolResultJournal({ maxEntries: 2, retentionMs: 100, now: () => clock });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
+      r.observe([start("z-a")], "z-a", () => ["consent-z-a"]);
+      clock = 50;
+      r.observe([start("z-b")], "z-b", () => ["consent-z-b"]);
+      const removedB = r.revoke("consent-z-b");
+      clock = 90;
+      r.observe([start("z-c")], "z-c", () => ["consent-z-c"]);
+      clock = 101;
+      const removedA = r.revoke("consent-z-a");
+      const removedC = r.revoke("consent-z-c");
+      // B's call replayed under a later consent, arguments and result included.
+      r.observe([start("z-b")], "z-b-replay", widened);
+      r.observe([toolCallArgs({ toolCallId: "z-b", delta: COORDINATES, timestamp: 3 }), toolCallResult({ messageId: "z-b#m", toolCallId: "z-b", content: MARK_RESULT, timestamp: 5 })], "z-b-result", widened);
+      const replay = r.read({ threadId: THREAD, toolCallId: "z-b", consentIds: [OUTSIDER] });
+      // CONTROL in the same cell: once B's OWN retention has passed, the same replay opens the call.
+      clock = 1_000;
+      r.observe([start("z-b")], "z-b-after", widened);
+      const after = later(r, "z-b").state;
+      c(
+        "9 a revocation of an entry past its retention leaves no leftover and displaces none: a call 51 ms into its own retention is still refused, still reads missing and carries no result, and opens only once its own retention has passed",
+        replay.state === "missing" && !JSON.stringify(replay).includes(MARK_RESULT) && after === "pending",
+        { replay: replay.state, after },
+      );
+      c(
+        "9 and that revocation reports nothing deleted, where the two inside retention each report their one entry",
+        removedA === 0 && removedB === 1 && removedC === 1,
+        { removedA, removedB, removedC },
+      );
+      c(
+        "9 and the refusal came from B's own fence, not from a floor: this journal never dropped a fence it was still holding",
+        r.drops["recording-saturated"] === 0,
+        r.drops,
+      );
+    }
+
+    // THE FLOOR'S EDGE, AND WHAT IT LEAVES ALONE. Five calls into a journal built for two retire
+    // three entries inside one retention window, which is one fence more than the count holds. The
+    // dropped fence started at 0 with a thousand milliseconds of retention, so the floor answers for
+    // it until the clock has passed that, the same comparison and the same origin an entry is let go
+    // by. At 1000 that fence would still have been refusing; at 1001 it would not.
+    {
+      let clock = 0;
+      const journal = new ToolResultJournal({ maxEntries: 2, retentionMs: 1_000, now: () => clock });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
+      for (const id of ["a-1", "a-2", "a-3", "a-4", "a-5"]) r.observe([start(id)], `a-${id}`, () => [CONSENT]);
+      // a-5's entry survived all of that and takes a result, so there is something to read under the
+      // floor below.
+      r.observe(finish("a-5"), "a-5-result", () => [CONSENT]);
+      clock = 1_000;
+      r.observe([start("a-inside")], "a-inside", () => [CONSENT]);
+      const inside = r.read({ threadId: THREAD, toolCallId: "a-inside", consentIds: [CONSENT] }).state;
+      const countedInside = r.drops["recording-saturated"];
+      // The entry the journal still holds answers exactly as it did, floor or no floor.
+      const kept = r.read({ threadId: THREAD, toolCallId: "a-5", consentIds: [CONSENT] });
+      // CONTROL one tick later: the first instant the dropped fence would have been let go.
+      clock = 1_001;
+      r.observe([start("a-past")], "a-past", () => [CONSENT]);
+      const past = r.read({ threadId: THREAD, toolCallId: "a-past", consentIds: [CONSENT] }).state;
+      c(
+        "9 while the floor answers for a dropped fence a call the journal holds no record of opens nothing and is counted, and one tick past that fence's own retention the next call opens",
+        inside === "missing" && countedInside === 1 && past === "pending" && r.drops["recording-saturated"] === 1,
+        { inside, countedInside, past, saturated: r.drops["recording-saturated"] },
+      );
+      c(
+        "9 and an entry the journal still holds reads its stored result under the floor, unchanged by it",
+        kept.state === "available" && "content" in kept && kept.content.includes(MARK_RESULT),
+        kept.state,
+      );
+    }
+
+    // A REVOCATION'S LEFTOVER IS BOUNDED BY THE SAME COUNT, AND RAISES THE SAME FLOOR WHEN IT GOES.
+    // A journal built for two holds two of these leftovers whatever made them. Later retirements
+    // push the oldest out, and because that one was still refusing, the journal stops recording
+    // rather than let its call open. The fence changing hands is what must not change the answer.
     {
       const journal = new ToolResultJournal({ maxEntries: 2 });
       const r = new ToolResultRecorder({ threadId: THREAD, journal });
@@ -1458,13 +1588,20 @@ try {
       r.revoke("consent-for-b-2");
       r.observe([start("b-1")], "b-1-under", widened);
       const under = later(r, "b-1").state;
-      // Two more retirements, by the count this time, and the oldest leftover is pushed out.
-      for (const id of ["b-3", "b-4", "b-5", "b-6"]) r.observe([start(id)], `b-${id}`, () => [CONSENT]);
+      const underCount = r.drops["recording-saturated"];
+      // One more retirement, by the count this time. Three calls open and the third evicts the
+      // first, which makes a third fence and so drops the oldest: b-1's, the one just refused above.
+      for (const id of ["b-3", "b-4", "b-5"]) r.observe([start(id)], `b-${id}`, () => [CONSENT]);
       r.observe([start("b-1")], "b-1-over", widened);
+      const over = later(r, "b-1").state;
+      // A call this journal never held is refused the same way, and that is the intended cost: the
+      // floor is about the journal, not about one call.
+      r.observe([start("b-never")], "b-never", () => [CONSENT]);
+      const stranger = r.read({ threadId: THREAD, toolCallId: "b-never", consentIds: [CONSENT] }).state;
       c(
-        "9 a revocation's leftover is held to the same count as an eviction's: under it the repeat is refused, and later retirements push it out and the call opens again",
-        under === "missing" && later(r, "b-1").state === "pending",
-        { under, over: later(r, "b-1").state, entries: journal.size() },
+        "9 a revocation's leftover is held to the same count as an eviction's, and when that count drops it the call stays missing instead of opening, as does a call the journal never held",
+        under === "missing" && underCount === 0 && over === "missing" && stranger === "missing" && r.drops["recording-saturated"] === 2,
+        { under, underCount, over, stranger, saturated: r.drops["recording-saturated"] },
       );
     }
 

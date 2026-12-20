@@ -65,11 +65,11 @@ try {
   // ---- 2. THE AUDIENCE IS FIXED AT START AND CANNOT GROW (§13.19.3) -----------------------------
   {
     const j = new ToolResultJournal();
-    c("start admits the call", j.start({ threadId: THREAD, toolCallId: CALL, consentIds: ["consent-a"] }));
+    c("start admits the call", j.start({ threadId: THREAD, toolCallId: CALL, consentIds: ["consent-a"] }) === "opened");
     // The late holder tries to join by restating the START with a wider set — the exact shape of
     // the bug. It must be refused, and must not widen anything.
     const second = j.start({ threadId: THREAD, toolCallId: CALL, consentIds: ["consent-a", "consent-late"] });
-    c("a second start for the same call is refused", second === false, second);
+    c("a second start for the same call is refused", second === "refused", second);
     c("the second start did not create a second entry", j.size() === 1, j.size());
     c(
       "capture lands on the entry the FIRST start opened",
@@ -158,7 +158,7 @@ try {
     c("the deleted entry's content is unreachable", !JSON.stringify(gone).includes(RESULT_BYTES));
     c("revoking an unknown consent deletes nothing", j.revoke("consent-never") === 0);
     // An entry that would be born empty is never born: the deleted state is not the created state.
-    c("start with an empty eligible set creates nothing", j.start({ threadId: THREAD, toolCallId: "c2", consentIds: [] }) === false);
+    c("start with an empty eligible set creates nothing", j.start({ threadId: THREAD, toolCallId: "c2", consentIds: [] }) === "refused");
     c("an empty-set start left the journal empty", j.size() === 0, j.size());
   }
 
