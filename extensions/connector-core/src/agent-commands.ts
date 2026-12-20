@@ -79,9 +79,11 @@ export interface CommandDispatcher {
   /** Called once when the lane opens, with a function that closes it for good while the agent stays
    *  connected, for a harness that will run nothing more: every queued command and turn ends
    *  refused `unavailable` with `reason`, and every later `command`, `turn` and `interrupt` is
-   *  refused the same way, as is every `queue-move` that does not repeat a bound one; a repeat gets
-   *  its first answer. A taken command stays taken. Without it, the lane closes
-   *  only when the agent stops. A dispatcher with {@link running} cannot have it: the lane throws. */
+   *  refused the same way. So is a `queue-move` that would otherwise be accepted; a repeat that
+   *  still matches its binding gets its first answer, and every other refusal keeps the order
+   *  SPEC 13.22 lists. A taken command stays taken. Without it, the lane closes only when the agent
+   *  stops. A dispatcher with {@link running} cannot have it: the lane throws. A connector does not
+   *  call `close` from inside {@link unsupported}. */
   closer?(close: (reason: string) => void): void;
   /** Every command and skill the harness runs now, each named as {@link dispatch} names it. A
    *  rejection is the caller's error reply. */
