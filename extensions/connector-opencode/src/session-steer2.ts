@@ -11,7 +11,7 @@
  * Served only on a published stable release inside the range read, the version of the binary the
  * launch started, and only once the owned session is attached.
  */
-import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
+import { SessionSteerRefused, SessionSteerUnserved, type MeshAgent, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
 import { OpenCodeBodyError, OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
 import { ownerMessageId } from "./sent-runs.js";
@@ -218,6 +218,40 @@ export function applyRootStatus(
     steer.sessionUnverified();
   }
   offline();
+}
+
+/** The seat's own prompt from the moment it is posted until its execution starts or it is
+ *  abandoned: the inbox id it was sent under, the session, and the run turns it carries, so an
+ *  abandonment can name them. OpenCode admits a prompt under the request's `id` and reports a
+ *  cancelled one as `session.inbox.cancelled` with that id as `inboxID`, in every release served. */
+export class SubmittedPrompt {
+  private current: { session: string; inboxId: string; turnIds: string[]; restore(): void } | undefined;
+  /** A prompt is posted. Replaces any earlier record. */
+  posted(session: string, inboxId: string, turnIds: string[], restore: () => void): object {
+    this.current = { session, inboxId, turnIds, restore };
+    return this.current;
+  }
+  /** Whether `mark` is still the prompt held here, not abandoned or replaced meanwhile. */
+  holds(mark: object): boolean {
+    return this.current === mark;
+  }
+  /** The prompt started, failed to post, or another submission replaced it. */
+  clear(): void {
+    this.current = undefined;
+  }
+  /** Abandon the held prompt, which will not run: any, or only the one `session` cancelled as
+   *  `inboxId`. As a failed POST, its turns are released and never yield `done`; `after` then clears
+   *  the execution, abandons the batch and lets a turn end that waited for it go out. Whether one was. */
+  abandon(agent: Pick<MeshAgent, "releaseTurns" | "unsurfaceTurns">, after: () => void, match?: { session: unknown; inboxId: unknown }): boolean {
+    const c = this.current;
+    if (!c || (match && (match.session !== c.session || match.inboxId !== c.inboxId))) return false;
+    this.current = undefined;
+    agent.releaseTurns(c.turnIds);
+    agent.unsurfaceTurns(c.turnIds);
+    after();
+    c.restore();
+    return true;
+  }
 }
 
 /** How long a stop waits for session-steer posts already sent: a graceful stop is killed after the
