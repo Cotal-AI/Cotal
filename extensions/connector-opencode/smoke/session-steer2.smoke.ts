@@ -632,7 +632,7 @@ async function submittedSeat() {
   let execution: "submitted" | "running" | undefined = "submitted";
   const released: string[] = [];
   const submitted = new SubmittedPrompt();
-  submitted.posted("ses_R", "msg_B", ["goal-B"], () => {});
+  submitted.posted("ses_R", "msg_B", ["goal-B"], () => {}, () => {});
   b.turns.set("goal-B", { goalId: "goal-B", surfaced: true });
   b.settle();
   b.gate.settled("submitted");
@@ -643,10 +643,10 @@ async function submittedSeat() {
   };
   let drives = 0;
   const abandon = (match?: { session: unknown; inboxId: unknown }) => execution === "submitted" &&
-    submitted.abandon(agent, () => { execution = undefined; b.gate.submissionAbandoned(); }, match);
+    submitted.abandon(agent, () => { execution = undefined; return b.gate.submissionAbandoned(); }, match);
   const seat = {
     agent: {} as never, safeStatus: async () => {}, completeTurn: async () => {}, ack: () => {}, abandon: () => {},
-    inboxCancelled: (session: unknown, inboxId: unknown) => { if (abandon({ session, inboxId })) drives++; },
+    inboxCancelled: (session: unknown, inboxId: unknown) => { void abandon({ session, inboxId })?.then(() => { drives++; }); },
   };
   const cancel = (sessionID: string, inboxID: string) =>
     dispatchOpencode2Event({ type: "session.inbox.cancelled", data: { sessionID, inboxID } } as OpenCode2Event, { sessionID, inboxID }, seat as never, { sessionID: "ses_R" } as never);
@@ -657,12 +657,9 @@ async function submittedSeat() {
   const b = await submittedSeat();
   b.abandon();
   await b.gate.sessionGone();
-  // plugin2's session.deleted handler publishes offline after this.
-  const yieldedBeforeOffline = [...b.yielded];
   await settleAll();
   check("A ends during a steer, B is submitted and answered, the root is deleted: A yields done once, B nothing",
     JSON.stringify(b.yielded) === '["goal-A:done"]' && b.released.includes("goal-B") && b.execution() === undefined, { yielded: b.yielded, released: b.released });
-  check("A's end went out before offline", JSON.stringify(yieldedBeforeOffline) === '["goal-A:done"]', yieldedBeforeOffline);
 }
 {
   // U13: OpenCode cancels B's inbox item before any start.
@@ -679,6 +676,166 @@ async function submittedSeat() {
   await settleAll();
   check("control: a cancellation for another inbox id or another session changes nothing",
     b.yielded.length === 0 && b.released.length === 0 && b.execution() === "submitted" && b.drives() === 0, { yielded: b.yielded, drives: b.drives() });
+}
+{
+  // U17: the deletion through the shipped path: the steer's handler, whose `deleted` abandons B and
+  // then runs the gate's sessionGone as plugin2's does, then the event dispatch, which publishes
+  // offline. `yielded` is read at the moment the presence mock publishes offline.
+  const yielded: string[] = [];
+  const published: string[] = [];
+  let atOffline: string[] | undefined;
+  const turns = new Map<string, { goalId: string; surfaced: boolean }>([["goal-A", { goalId: "goal-A", surfaced: true }]]);
+  let status: string | undefined = "working";
+  const presence = new AgentPresence({
+    _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
+    activeTurns: () => turns as never, config: () => ({}) as never,
+    presence: () => ({ setStatus: async (st: string) => { if (st === "offline") atOffline = [...yielded]; published.push(st); }, setCondition: async () => {} }) as never,
+    log: () => {}, requireConnected: async () => {},
+    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); turns.delete(o.turn!); return { ok: true }; }) as never,
+  });
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
+  await presence.setStatus("working");
+  await gate.turnEnded();
+  let execution: "submitted" | "running" | undefined = "submitted";
+  const submitted = new SubmittedPrompt();
+  submitted.posted("ses_R", "msg_B", ["goal-B"], () => {}, () => {});
+  turns.set("goal-B", { goalId: "goal-B", surfaced: true });
+  inFlight = 0;
+  gate.settled("submitted");
+  await settleAll();
+  const agent = { releaseTurns: () => {}, unsurfaceTurns: (ids: readonly string[]) => { for (const id of ids) { const t = turns.get(id); if (t) t.surfaced = false; } } };
+  const steer = opencodeSessionSteer({
+    api: (async () => new Promise(() => {})) as unknown as OpenCodeApi, version: "opencode v2.6.5", session: () => "ses_R",
+    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false,
+    deleted: () => {
+      if (execution === "submitted") submitted.abandon(agent, () => { execution = undefined; return gate.submissionAbandoned(); });
+      return gate.sessionGone();
+    },
+  });
+  const seat = { agent: {} as never, safeStatus: (st: string) => presence.setStatus(st as never), completeTurn: async () => {}, ack: () => {}, abandon: () => {} };
+  const ev = { type: "session.deleted", data: { sessionID: "ses_R" } } as OpenCode2Event;
+  steer.event(ev);
+  await dispatchOpencode2Event(ev, ev.data as Record<string, unknown>, seat as never, { sessionID: "ses_R" } as never);
+  await settleAll();
+  check("A's done yield is started before offline is published", JSON.stringify(atOffline) === '["goal-A:done"]', atOffline);
+  check("and the published sequence ends idle, offline", JSON.stringify(published.slice(-2)) === '["idle","offline"]', published);
+}
+
+// ── a prompt is committed when OpenCode delivers it, and a session-wide start does not make it running (U15) ──
+/** A posted prompt B carrying a once task, through the shipped `SubmittedPrompt` and event dispatch,
+ *  with its abandonment and delivery wired as plugin2 wires them. Its POST has been answered. */
+function deliverySeat() {
+  const log: string[] = [];
+  const state: { sessionID: string; execution?: "submitted" | "running" } = { sessionID: "ses_R", execution: "submitted" };
+  const submitted = new SubmittedPrompt();
+  let commits = 0;
+  submitted.posted("ses_R", "msg_B", ["once-B"], () => {}, () => { commits++; log.push("commit once-B"); });
+  const agent = { releaseTurns: (ids: readonly string[]) => log.push(`release ${ids.join(",")}`), unsurfaceTurns: () => {}, noteActivity: () => {} };
+  const abandon = (match?: { session: unknown; inboxId: unknown }) => state.execution !== "submitted" ? undefined :
+    submitted.abandon(agent, () => { state.execution = undefined; return Promise.resolve(); }, match);
+  const statuses: string[] = [];
+  const seat = {
+    agent, safeStatus: async (st: string) => { statuses.push(st); }, completeTurn: async () => {}, ack: () => {}, abandon: () => {},
+    submitted, inboxCancelled: (session: unknown, inboxId: unknown) => { void abandon({ session, inboxId }); },
+  };
+  let seq = 0;
+  const ev = (type: string, data: Record<string, unknown> = {}) =>
+    dispatchOpencode2Event({ type, data: { sessionID: "ses_R", ...data }, durable: { aggregateID: "ses_R", seq: ++seq } } as OpenCode2Event, { sessionID: "ses_R", ...data }, seat as never, state as never);
+  return { log, state, statuses, abandon, ev, commits: () => commits };
+}
+{
+  const d = deliverySeat();
+  await d.ev("session.inbox.cancelled", { inboxID: "msg_B" });
+  check("a cancellation after the POST answer but before delivery releases the once task, so it is sealed and reported, and commits nothing",
+    JSON.stringify(d.log) === '["release once-B"]' && d.state.execution === undefined, d.log);
+}
+{
+  const d = deliverySeat();
+  d.abandon();
+  check("the same for a deletion before delivery", JSON.stringify(d.log) === '["release once-B"]' && d.state.execution === undefined, d.log);
+}
+{
+  const d = deliverySeat();
+  await d.ev("session.execution.started");
+  check("a session-wide start while the prompt waits for delivery does not make it running", d.state.execution === "submitted" && d.statuses.length === 0, d.state);
+  await d.ev("session.inbox.cancelled", { inboxID: "msg_B" });
+  check("a matching cancellation after that start abandons it, with no commit", JSON.stringify(d.log) === '["release once-B"]' && d.state.execution === undefined, d.log);
+}
+{
+  const d = deliverySeat();
+  await d.ev("session.inbox.delivered", { inboxID: "msg_B" });
+  await d.ev("session.inbox.delivered", { inboxID: "msg_B" });
+  check("a delivery, even before the POST answer, commits the prompt once and makes it running",
+    d.commits() === 1 && d.state.execution === "running" && JSON.stringify(d.statuses) === '["working"]', { commits: d.commits(), state: d.state });
+  await d.ev("session.inbox.cancelled", { inboxID: "msg_B" });
+  check("a cancellation after delivery changes nothing", d.state.execution === "running" && !d.log.some((l) => l.startsWith("release")), d.log);
+}
+{
+  const d = deliverySeat();
+  await d.ev("session.inbox.delivered", { inboxID: "msg_other" });
+  await d.ev("session.inbox.delivered", { inboxID: "msg_B", sessionID: "ses_other" });
+  check("control: another item's or another session's delivery commits nothing", d.commits() === 0 && d.state.execution === "submitted", d.state);
+}
+{
+  // Control: delivery, then the execution's end: the goals yield done once.
+  const b = boundarySeat();
+  b.settle();
+  await b.presence.setStatus("working");
+  b.turns.delete("goal-A");
+  const submitted = new SubmittedPrompt();
+  submitted.posted("ses_R", "msg_B", ["goal-B"], () => {}, () => { b.turns.set("goal-B", { goalId: "goal-B", surfaced: true }); });
+  check("control: before delivery the goal is not surfaced", !b.turns.has("goal-B"));
+  submitted.delivered("ses_R", "msg_B");
+  await b.gate.turnEnded();
+  await settleAll();
+  check("control: delivery, then the execution's end, yields the goal done once", JSON.stringify(b.yielded) === '["goal-B:done"]', b.yielded);
+}
+
+// ── the boundary a cancellation lets out is written before the next prompt is posted (U16) ──
+{
+  const yielded: string[] = [];
+  const turns = new Map<string, { goalId: string; surfaced: boolean }>([["goal-A", { goalId: "goal-A", surfaced: true }]]);
+  let status: string | undefined = "working";
+  let open!: () => void;
+  const held = new Promise<void>((r) => { open = r; });
+  const presence = new AgentPresence({
+    _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
+    activeTurns: () => turns as never, config: () => ({}) as never,
+    // The idle write is held until `open()`.
+    presence: () => ({ setStatus: async (st: string) => { if (st === "idle") await held; }, setCondition: async () => {} }) as never,
+    log: () => {}, requireConnected: async () => {},
+    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); turns.delete(o.turn!); return { ok: true }; }) as never,
+  });
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
+  await presence.setStatus("working");
+  await gate.turnEnded();
+  inFlight = 0;
+  gate.settled("submitted");
+  // B is cancelled: its abandonment lets A's end out, and the replacement C is admitted at once.
+  void gate.submissionAbandoned();
+  let posted = false;
+  // As plugin2's drive: it waits for the boundary the gate let out, then posts C, whose goal is surfaced.
+  const drive = (async () => { await gate.released(); posted = true; turns.set("goal-C", { goalId: "goal-C", surfaced: true }); })();
+  await settleAll();
+  check("while the released idle write is held, the replacement is not posted", !posted);
+  open();
+  await drive;
+  await settleAll();
+  check("once it is written the replacement is posted, and its goal never yields at the old boundary",
+    posted && JSON.stringify(yielded) === '["goal-A:done"]', yielded);
+}
+{
+  // Control: with no replacement, the old boundary yields A alone.
+  const b = boundarySeat();
+  await b.presence.setStatus("working");
+  await b.gate.turnEnded();
+  b.settle();
+  b.gate.settled("submitted");
+  await b.gate.submissionAbandoned();
+  await settleAll();
+  check("control: with no replacement, the boundary yields A once and nothing else", JSON.stringify(b.yielded) === '["goal-A:done"]', b.yielded);
 }
 
 // ── a deletion of the root before managed adoption counts, whatever is provisionally bound (U9, U11) ──

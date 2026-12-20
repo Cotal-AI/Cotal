@@ -35,7 +35,7 @@ import { opencodeLine } from "../src/opencode-line.js";
 import { opencode2ModelSwitch } from "../src/model-switch.js";
 import { privateOpenCodeApi } from "../src/opencode2-http.js";
 import { ReplyCheck, replyCheckPrompt } from "../src/reply-check.js";
-import { bootPlugin, bootPlugin2, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
+import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -597,6 +597,7 @@ try {
           return;
         }
         res.writeHead(204).end();
+        deliverPrompt(SID2, body);
         return;
       }
       res.writeHead(404).end();
