@@ -50,7 +50,7 @@ import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2 } from "./native2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
-import { applyRootStatus, IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS, SubmittedPrompt, UnboundDeletions } from "./session-steer2.js";
+import { applyRootStatus, IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS, SubmittedPrompt, UnboundDeletions, type ExecutionState } from "./session-steer2.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
 import { openCodeForkSource } from "./fork-source2.js";
@@ -405,17 +405,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     api: opencodeApi, version, session: () => createdSession, passThrough: sessionSteerPassThrough,
     asleep: () => controller.signal.aborted || stopping !== undefined ? "this agent is stopping"
       : quiescing || agent.quiesced ? "this agent is asleep" : undefined,
-    hook: () => {
-      activeNativeHooks++;
-      idleGate.acquired(execution);
-      let held = true;
-      return () => {
-        if (!held) return;
-        held = false;
-        activeNativeHooks--;
-        idleGate.settled(execution);
-      };
-    },
+    hook: () => steerHold(() => execution, idleGate, (d) => { activeNativeHooks += d; }),
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
     // A prompt only submitted never runs: abandoned first, an earlier deferred end cannot yield it.
     deleted: () => (abandonSubmitted(), idleGate.sessionGone()),
@@ -1129,6 +1119,20 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       break;
     }
   }
+}
+
+/** One session steer's hold on the seat: a native hook counted and the idle gate told, from the
+ *  write until the returned release, which runs once. */
+function steerHold(execution: () => ExecutionState, idleGate: Pick<IdleGate, "acquired" | "settled">, count: (delta: 1 | -1) => void): () => void {
+  count(1);
+  idleGate.acquired(execution());
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    count(-1);
+    idleGate.settled(execution());
+  };
 }
 
 /** The seat's execution runs from `at`: a submitted prompt started, so its own end is the boundary. */
