@@ -308,9 +308,14 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
           if (hooks.context() !== ctx || ctx.sessionManager.getSessionId() !== active.nativeId)
             throw new Error("the pi session changed during the read");
           const stamp = id("active-session", active.nativeId, leaf, session.getSessionName() ?? "", journal.stamp);
-          observedSession = { rowId: active.rowId, stamp };
           const rows = [current, ...saved.rows];
-          const commit = (): void => { savedFiles.clear(); for (const [k, v] of saved.records) savedFiles.set(k, v); };
+          // The rename's freshness stamp and the saved-session records change together, and only once
+          // the lane admits this page.
+          const commit = (): void => {
+            observedSession = { rowId: active.rowId, stamp };
+            savedFiles.clear();
+            for (const [k, v] of saved.records) savedFiles.set(k, v);
+          };
           return { ...page(query, id("sessions", stamp, JSON.stringify(rows)), rows), commit };
         }
         case "history": {
