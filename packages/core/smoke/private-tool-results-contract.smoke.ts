@@ -5,7 +5,7 @@ import {
   parseClusterDocument, compileContractSchema, singleDocumentClosure,
   parseRemoteManagedAgentToolResultServingRequest,
   parseToolResultConsent, parseToolResultRevocation, parseToolResultServingMaterial,
-  parseToolResultAnswer, parseToolResultRevocationOutcome, resolveToolResultConsentAnchor,
+  parseToolResultAnswer, parseToolResultEnvelope, parseToolResultRevocationOutcome, resolveToolResultConsentAnchor,
   TOOL_RESULTS_ENDPOINT, TOOL_RESULTS_CLUSTER, TOOL_RESULTS_COMMANDS,
   TOOL_RESULT_CONSENT_SCHEMA, TOOL_RESULT_REVOCATION_SCHEMA, TOOL_RESULT_SERVING_MATERIAL_SCHEMA,
   TOOL_RESULT_ANSWER_SCHEMAS, TOOL_RESULT_REVOKE_ANSWER_SCHEMAS,
@@ -138,6 +138,37 @@ check("cluster declares exactly three handle-only ephemeral commands without reg
   }
   assert.ok(frozen(TOOL_RESULTS_CLUSTER));
 });
+const envelope = { endpoint: "com.example.orders", instance: null, operation: "list", result: "ok", resultBytes: 2, resultTruncated: false };
+check("the envelope boundary round-trips a whole document", () => {
+  const e = parseToolResultEnvelope(JSON.stringify(envelope));
+  assert.deepEqual(e, envelope);
+  assert.ok(Object.isFrozen(e));
+});
+check("the envelope boundary takes a pinned instance and a null operation", () => {
+  assert.deepEqual(parseToolResultEnvelope(JSON.stringify({ ...envelope, instance: uid, operation: null })), { ...envelope, instance: uid, operation: null });
+});
+check("the envelope boundary treats empty content as a result", () => {
+  assert.deepEqual(parseToolResultEnvelope(JSON.stringify({ ...envelope, result: "", resultBytes: 0 })), { ...envelope, result: "", resultBytes: 0 });
+});
+check("the envelope boundary takes a shortened result whose stored text is smaller", () => {
+  assert.deepEqual(parseToolResultEnvelope(JSON.stringify({ ...envelope, resultBytes: 9, resultTruncated: true })).resultBytes, 9);
+});
+for (const [name, document] of [
+  ["text that is not JSON", "{not json"],
+  ["a JSON value that is not an object", JSON.stringify(["endpoint"])],
+  ["an extra member", JSON.stringify({ ...envelope, extra: 1 })],
+  ["a missing member", JSON.stringify({ endpoint: envelope.endpoint, instance: null, operation: null, result: "ok", resultBytes: 2 })],
+  ["an empty endpoint", JSON.stringify({ ...envelope, endpoint: "" })],
+  ["an instance that is neither a string nor null", JSON.stringify({ ...envelope, instance: 7 })],
+  ["an operation that is neither a string nor null", JSON.stringify({ ...envelope, operation: false })],
+  ["a non-string result", JSON.stringify({ ...envelope, result: 2 })],
+  ["a negative byte count", JSON.stringify({ ...envelope, resultBytes: -1 })],
+  ["a non-boolean truncation flag", JSON.stringify({ ...envelope, resultTruncated: "no" })],
+  ["an untruncated result whose byte count disagrees", JSON.stringify({ ...envelope, resultBytes: 3 })],
+  ["an untruncated result counted in code units, not UTF-8 bytes", JSON.stringify({ ...envelope, result: "😀", resultBytes: 2 })],
+  ["a truncated result that is not smaller than its byte count", JSON.stringify({ ...envelope, resultTruncated: true })],
+] as const) check(`the envelope boundary refuses ${name}`, () => refuses(() => parseToolResultEnvelope(document)));
+
 check("journal limits remain declarations, not a running capture service", () => {
   assert.equal(TOOL_RESULT_MAX_CONTENT_BYTES, 65536);
   assert.equal(TOOL_RESULT_MAX_ENTRIES, 256);

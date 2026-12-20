@@ -28,7 +28,10 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { eventChannel, EpEnvelopeError, TOOL_RESULT_MAX_CONTENT_BYTES, type Part } from "@cotal-ai/core";
+import {
+  eventChannel, EpEnvelopeError, parseToolResultEnvelope, TOOL_RESULT_MAX_CONTENT_BYTES,
+  type Part, type ToolResultEnvelope,
+} from "@cotal-ai/core";
 import { memorySubjectFrontier, type MemorySubjectFrontier } from "@cotal-ai/smoke-kit";
 import {
   runFinished,
@@ -74,15 +77,6 @@ const INVOKE = "mcp__cotal__cotal_invoke";
 const DESCRIBE = "mcp__cotal__cotal_describe";
 /** What this suite expects the recorder's argument bound to be, stated independently of it. */
 const ARGS_BOUND = 4 * TOOL_RESULT_MAX_CONTENT_BYTES;
-
-interface Envelope {
-  endpoint: string;
-  instance: string | null;
-  operation: string | null;
-  result: string;
-  resultBytes: number;
-  resultTruncated: boolean;
-}
 
 class FakeEndpoint {
   readonly principal = PRINCIPAL;
@@ -187,12 +181,20 @@ const append = (path: string, ...recs: Rec[]): void => {
 
 const bytes = (text: string): number => new TextEncoder().encode(text).length;
 
-/** The envelope an entry holds, or `undefined` when the answer carries no content. */
-const envelopeOf = (answer: { state: string; content?: string }): Envelope | undefined => {
+/**
+ * The envelope an entry holds, read through core's own parser.
+ *
+ * Every cell that looks inside an entry goes through this, so each one also asserts that what the
+ * recorder wrote is a document the shared reader accepts: the six members, the right types, and a
+ * `resultBytes` that agrees with the stored text. A refusal is reported as its own failing cell
+ * rather than swallowed into an undefined that some later assertion blames.
+ */
+const envelopeOf = (answer: { state: string; content?: string }): ToolResultEnvelope | undefined => {
   if (answer.state !== "available" || answer.content === undefined) return undefined;
   try {
-    return JSON.parse(answer.content) as Envelope;
-  } catch {
+    return parseToolResultEnvelope(answer.content);
+  } catch (e) {
+    c("an envelope the recorder wrote is refused by core's parser", false, String(e));
     return undefined;
   }
 };
@@ -380,6 +382,13 @@ try {
     );
 
     // CONTROL: a small result is stored whole and says so.
+    let parsed = "";
+    try {
+      parseToolResultEnvelope(answer.state === "available" ? answer.content : "");
+    } catch (e) {
+      parsed = String(e);
+    }
+    c("1.7 the shortened envelope round-trips through core's parser", parsed === "", parsed);
     const small = envelopeOf(em.readToolResult({ threadId: THREAD, toolCallId: "t-small", consentIds: [CONSENT] }));
     c("1.7 CONTROL a small result is not truncated", small?.resultTruncated === false && small?.result === "😀 small", small?.result);
     c("1.7 CONTROL its resultBytes is its own byte length", small?.resultBytes === bytes("😀 small"), small?.resultBytes);
@@ -756,7 +765,7 @@ try {
 
   // A count floor, so a file that dies half-way cannot read as green: the harness prints the pass
   // tally either way, and "0 failed" from a run that executed nothing is the false green here.
-  const FLOOR = 105;
+  const FLOOR = 106;
   c(`the run executed at least ${FLOOR} cells`, pass >= FLOOR, pass);
 
   console.log(`tool-result-recorder smoke: ${pass} passed, ${fail} failed`);

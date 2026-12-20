@@ -27,11 +27,16 @@
  * document that does not parse. So the shortening happens here, on the `result` field alone, at a
  * character boundary, and the envelope the journal stores always fits whole: a reader gets one
  * document with a `resultTruncated` flag and the full `resultBytes`, never a half-written one.
+ *
+ * The envelope's six members are core's `ToolResultEnvelope`, and `parseToolResultEnvelope` is the
+ * one reader of them. The shape lives there rather than here because the reader is in another
+ * package and the viewer is outside this repo.
  */
 import {
   TOOL_RESULT_MAX_CONTENT_BYTES,
   TOOL_RESULT_MAX_ENTRIES,
   type ToolResultAnswer,
+  type ToolResultEnvelope,
 } from "@cotal-ai/core";
 import { AGUI_EVENT_TYPE, type AguiEvent } from "./agui.js";
 import { bareCotalToolName } from "./event-payload-policy.js";
@@ -43,22 +48,6 @@ const RECORDED: ReadonlyMap<string, boolean> = new Map([
   ["cotal_describe", false],
   ["cotal_invoke", true],
 ]);
-
-/**
- * What one entry's content holds: where the call went, and what came back.
- *
- * `resultBytes` is the FULL size of the result, not the stored size, so a holder reading a cut
- * entry knows what the cut cost. `instance` and `operation` are `null` rather than absent, so the
- * document has one shape for every call.
- */
-export interface ToolResultEnvelope {
-  endpoint: string;
-  instance: string | null;
-  operation: string | null;
-  result: string;
-  resultBytes: number;
-  resultTruncated: boolean;
-}
 
 /**
  * How much argument text one call may accumulate before it is dropped and records nothing.

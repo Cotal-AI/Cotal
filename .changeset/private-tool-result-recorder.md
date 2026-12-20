@@ -1,4 +1,5 @@
 ---
+"@cotal-ai/core": patch
 "@cotal-ai/connector-core": patch
 "@cotal-ai/connector-claude-code": patch
 "@cotal-ai/connector-opencode": patch
@@ -15,3 +16,7 @@ Recording is off unless the host asks for it, and is on for the Claude Code tran
 managed and personal OpenCode seats. It stays off for the Claude Code structured stream, Codex,
 Hermes, pi and Jcode. With no consent placed, nothing is recorded anywhere. Nothing reads an entry
 back yet, so no user-facing behaviour changes with this.
+
+Core gains `ToolResultEnvelope`, its closed schema and `parseToolResultEnvelope`, so the connector
+that writes an entry's document and whoever reads one share one definition of it. The registered
+wire schemas are unchanged.

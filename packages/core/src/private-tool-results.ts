@@ -57,6 +57,29 @@ export type ToolResultAnswer =
   | { state: "available"; threadId: string; toolCallId: string; content: string; truncated: boolean; byteCount: number; error: boolean; capturedAt: number }
   | { state: "pending"; threadId: string; toolCallId: string }
   | { state: "not-shared" | "missing" | "expired" };
+
+/**
+ * The document an `available` answer's `content` holds for one recorded call.
+ *
+ * `content` is inert text as far as §13.19.5 is concerned, so this shape is a convention between the
+ * connector that writes an entry and whoever reads one, not a wire message. It lives here with
+ * {@link ToolResultAnswer} because the reader is in another package and the viewer is outside this
+ * repo: two private copies of these six members would drift, and a reader guessing at the members
+ * would guess differently from the writer.
+ *
+ * `instance` and `operation` are `null` rather than absent, so the document has one shape for every
+ * call: `operation` is always null for `describe`, which asks about a whole endpoint, and `instance`
+ * is null when the caller pinned none. `resultBytes` is the FULL size of the result, so a reader of
+ * a shortened entry knows what the shortening cost.
+ */
+export interface ToolResultEnvelope {
+  endpoint: string;
+  instance: string | null;
+  operation: string | null;
+  result: string;
+  resultBytes: number;
+  resultTruncated: boolean;
+}
 export type ToolResultRevocationOutcome = { state: "known" | "refused" | "unknown"; consentId: string };
 
 function deepFreeze<T>(value: T): T {
@@ -95,6 +118,13 @@ export const TOOL_RESULT_SERVING_MATERIAL_SCHEMA = deepFreeze(closed({
   credential: { type: "string", minLength: 1, maxLength: 16384 },
   snapshot: closed({ t0: uint, watermark: uint, watermarkTakenAt: uint, revokedConsentIds: { type: "array", uniqueItems: true, items: id } }),
   expiresAt: uint,
+}));
+const nullableText = { type: ["string", "null"] };
+export const TOOL_RESULT_ENVELOPE_SCHEMA = deepFreeze(closed({
+  endpoint: text, instance: nullableText, operation: nullableText,
+  // Not `text`: §13.19.5 requires empty content to be treated as a result, so an empty `result` is
+  // a result and not a malformed document.
+  result: { type: "string" }, resultBytes: uint, resultTruncated: bool,
 }));
 export const TOOL_RESULT_INPUT_SCHEMA = deepFreeze(closed(pair));
 export const TOOL_RESULT_ANSWER_SCHEMAS = deepFreeze({
@@ -165,6 +195,23 @@ export function parseToolResultAnswer(raw: unknown): ToolResultAnswer {
   const a = parse<ToolResultAnswer>(TOOL_RESULT_OUTPUT_SCHEMA, raw, "answer");
   if (a.state === "available" && new TextEncoder().encode(a.content).length !== a.byteCount) bad("answer byte count");
   return a;
+}
+
+/**
+ * Parse the `content` of an `available` answer as the recorded call's envelope.
+ *
+ * The two length rules are the ones a shape check cannot express and a reader would otherwise
+ * believe: an untruncated document's `result` must BE `resultBytes` long, and a truncated one's must
+ * be SHORTER. Without them a writer could report a full byte count beside a shortened result and a
+ * reader would show the shortened text as the whole output.
+ */
+export function parseToolResultEnvelope(content: string): ToolResultEnvelope {
+  let raw: unknown;
+  try { raw = JSON.parse(content); } catch { bad("envelope"); }
+  const e = parse<ToolResultEnvelope>(TOOL_RESULT_ENVELOPE_SCHEMA, raw, "envelope");
+  const length = new TextEncoder().encode(e.result).length;
+  if (e.resultTruncated ? length >= e.resultBytes : length !== e.resultBytes) bad("envelope result length");
+  return e;
 }
 export function parseToolResultRevocationOutcome(raw: unknown): ToolResultRevocationOutcome {
   return parse(TOOL_RESULT_REVOKE_OUTPUT_SCHEMA, raw, "revocation outcome");
