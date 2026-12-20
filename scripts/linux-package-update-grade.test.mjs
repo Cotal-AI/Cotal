@@ -644,7 +644,7 @@ test('the refused consumer stream is the seat\'s DM stream or other, by core\'s 
   assert.equal(word(`$JS.API.CONSUMER.MSG.NEXT.${c.dmStream('proof_space')}.dm_x`), 'the seat\'s DM stream');
   assert.equal(word(`$JS.API.CONSUMER.INFO.${c.dmStream('proof_space')}.dm_x`), 'the seat\'s DM stream');
   assert.equal(word(`$JS.API.CONSUMER.INFO.${c.dmStream('other_space')}.dm_x`), 'other', 'another space\'s DM stream');
-  assert.equal(word(`$JS.API.CONSUMER.INFO.${c.chatStream('proof_space')}.hist_x_1`), 'other');
+  assert.equal(word(`$JS.API.CONSUMER.INFO.${c.chatStream('other_space')}.hist_x_1`), 'other', 'another space\'s chat stream');
   assert.equal(word('$JS.API.CONSUMER.LEADER.STEPDOWN.DM_s.dm_x'), 'stream not read for this op');
   assert.equal(word('$JS.API.STREAM.INFO.DM_s'), 'not a consumer subject');
   assert.equal(word(`$JS.API.CONSUMER.INFO.${c.dmStream('proof_space')}.dm_x`, { ...c, dmStream: () => 'renamed' }), 'other', 'a renamed builder fails here');

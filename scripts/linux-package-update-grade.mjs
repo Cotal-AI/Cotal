@@ -340,9 +340,11 @@ export function consumerLayout(subject) {
 }
 
 /**
- * The refused consumer's stream, as a closed word: the seat's DM stream, by core's exported dmStream for its own space (passed in as
- * `builders`), or other. Core exports no builder for the presence bucket's stream (provision-permissions.ts :468 builds it inline
- * from presenceBucket), so that word is not offered. Self-contained, so the seat runs it.
+ * The refused consumer's stream, as a closed word, compared only with the stream core's exported builders (passed in as `builders`)
+ * name for the seat's own space: its DM stream (dmStream), its Plane-3 delivery stream (dlvStream), or the chat stream its
+ * chat-history reader reads (chatStream; provision-permissions.ts :466, :494). Anything else is other. Core exports no builder for
+ * the presence bucket's stream (provision-permissions.ts :468 builds it inline from presenceBucket), so that word is not offered.
+ * Self-contained, so the seat runs it.
  */
 export function consumerStreamWord(subject, builders, space) {
   if (typeof subject !== 'string') return 'not a consumer subject';
@@ -351,10 +353,14 @@ export function consumerStreamWord(subject, builders, space) {
   const two = (t[3] === 'MSG' && t[4] === 'NEXT') || (t[3] === 'DURABLE' && t[4] === 'CREATE');
   if (!two && t[3] !== 'INFO' && t[3] !== 'CREATE' && t[3] !== 'DELETE') return 'stream not read for this op';
   const stream = t[two ? 5 : 4];
-  try { if (stream === builders.dmStream(space)) return 'the seat\'s DM stream'; } catch { /* no builder answer is not a match */ }
+  for (const [build, word] of [[builders.dmStream, 'the seat\'s DM stream'], [builders.dlvStream, 'the seat\'s delivery stream'],
+    [builders.chatStream, 'the seat\'s chat-history stream']]) {
+    try { if (stream === build(space)) return word; } catch { /* no builder answer is not a match */ }
+  }
   return 'other';
 }
-const consumerStreamWords = new Set(['the seat\'s DM stream', 'other', 'stream not read for this op', 'not a consumer subject']);
+const consumerStreamWords = new Set(['the seat\'s DM stream', 'the seat\'s delivery stream', 'the seat\'s chat-history stream', 'other',
+  'stream not read for this op', 'not a consumer subject']);
 
 /**
  * The JetStream consumer op of a refused subject, as a closed word. A consumer op is `$JS.API.CONSUMER.<op>.<stream>.<name>`
