@@ -129,7 +129,11 @@ function serverMap(bytes: Buffer): SeatMcpSnapshot["servers"] {
   for (const [name, entry] of Object.entries(servers)) out[name] = entry;
   // The cap also holds for the form a write produces, so removing an entry can never take a readable
   // file over it: an exponent such as 1e20 re-encodes as 21 digits.
-  if (Buffer.byteLength(JSON.stringify({ mcpServers: out })) > SEAT_MCP_FILE_MAX_BYTES) throw new SeatMcpUnsafe();
+  // A file whose compact form Cotal cannot produce (nesting deep enough to make the encoder throw) can
+  // be neither written nor removed from, so it is refused whole like an oversized one.
+  let compact: string;
+  try { compact = JSON.stringify({ mcpServers: out }); } catch { throw new SeatMcpUnsafe(); }
+  if (Buffer.byteLength(compact) > SEAT_MCP_FILE_MAX_BYTES) throw new SeatMcpUnsafe();
   return out;
 }
 
