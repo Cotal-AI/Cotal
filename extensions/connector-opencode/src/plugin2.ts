@@ -50,7 +50,7 @@ import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2 } from "./native2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
-import { IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_QUIESCE_MS, SESSION_STEER_STOP_MS } from "./session-steer2.js";
+import { IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_STOP_MS } from "./session-steer2.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
 import { openCodeForkSource } from "./fork-source2.js";
@@ -405,6 +405,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       : quiescing || agent.quiesced ? "this agent is asleep" : undefined,
     hook: () => {
       activeNativeHooks++;
+      idleGate.acquired();
       let held = true;
       return () => {
         if (!held) return;
@@ -416,7 +417,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
   });
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
-  const idleGate = new IdleGate(() => sessionSteer.inFlight(), () => safeStatus("idle"));
+  const idleGate = new IdleGate(() => sessionSteer.inFlight(), () => safeStatus("idle"), () => safeStatus("working"));
   const agent = new MeshAgent(config, undefined, {
     commands: {
       ...commands.dispatcher,
@@ -877,7 +878,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     }) }),
     stopping: () => controller.signal.aborted, shutdown: () => shutdown(0),
     turnOrBatch: () => execution !== undefined || batch.open, submitting: () => submitting !== undefined,
-    bootPending, nativeHook: () => activeNativeHooks > 0, settle: () => sessionSteer.settled(SESSION_STEER_QUIESCE_MS),
+    bootPending, nativeHook: () => activeNativeHooks > 0, sessionSteer: () => sessionSteer.inFlight() > 0,
     quiescing: { get value() { return quiescing; }, set value(v) { quiescing = v; } },
     wake: () => {
       if (bootPending() || pendingMention || replyCheck.pending || agent.queuedCommands > 0 || agent.pendingWake() > 0) void drive();
@@ -946,7 +947,7 @@ function startOpencode2Control(seat: {
   submitting(): boolean;
   bootPending(): boolean;
   nativeHook(): boolean;
-  settle(): Promise<unknown>;
+  sessionSteer(): boolean;
   quiescing: { value: boolean };
   wake(): void;
 }): ReturnType<typeof startSleepControl> {
@@ -958,9 +959,8 @@ function startOpencode2Control(seat: {
     seat: {
       sessionId: seat.sessionId,
       credentialCustody: seat.credentialCustody,
-      inFlight: () => reasonWhenInFlight(seat.agent, { turnOrBatch: seat.turnOrBatch(), submitting: seat.submitting(), bootPending: seat.bootPending(), nativeHook: seat.nativeHook() }),
+      inFlight: () => reasonWhenInFlight(seat.agent, { turnOrBatch: seat.turnOrBatch(), submitting: seat.submitting(), bootPending: seat.bootPending(), nativeHook: seat.nativeHook(), sessionSteer: seat.sessionSteer() }),
       nativeHook: seat.nativeHook,
-      settle: seat.settle,
       confirmIdle: (id) => confirmSessionIdle2(seat.opencodeApi, id),
       tui: tuiCaller(seat.tuiEndpoint),
       quiescing: seat.quiescing,

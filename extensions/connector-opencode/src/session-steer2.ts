@@ -56,12 +56,13 @@ export function refusedBeforeHooks(e: unknown): boolean {
   return e.status === 400 && e.tag === "InvalidRequestError" && (e.kind === "Payload" || e.field === "sessionID");
 }
 
-/** The prompt hook's first step for a message: throw while the seat is stopping or asleep, before any
- *  pass-through, so OpenCode stores nothing; else whether the message is a session steer in flight,
- *  which goes in unchanged. */
+/** The prompt hook's first step for a message: a session steer already posted goes in unchanged,
+ *  whatever the sleep latch says, since the admission gate refused new ones before it was posted.
+ *  Any other message throws while the seat is stopping or asleep, so OpenCode stores nothing. */
 export function promptHookPassThrough(passThrough: ReadonlySet<string>, messageID: string, asleep: boolean): boolean {
+  if (passThrough.has(messageID)) return true;
   if (asleep) throw new Error("opencode is asleep");
-  return passThrough.has(messageID);
+  return false;
 }
 
 export interface SessionSteer2Deps {
@@ -74,7 +75,7 @@ export interface SessionSteer2Deps {
   /** Why the seat takes no new work now: stopping, quiescing or asleep. */
   asleep(): string | undefined;
   /** A send in flight counts as a native hook from just before its `POST` until OpenCode answers it,
-   *  or, when the `POST`'s own time limit passes unanswered, until OpenCode reports the session idle. */
+   *  or, when the `POST` fails without an HTTP answer, until OpenCode reports the session idle. */
   hook(): () => void;
   /** Whether OpenCode reports `session` idle now. */
   idle(session: string): Promise<boolean>;
@@ -96,7 +97,15 @@ export interface SessionSteer2 {
  *  send is in flight, and one it held back goes out when the last send settles. */
 export class IdleGate {
   private held = false;
-  constructor(private readonly inFlight: () => number, private readonly publish: () => Promise<void>) {}
+  constructor(
+    private readonly inFlight: () => number,
+    private readonly publish: () => Promise<void>,
+    private readonly publishWorking: () => Promise<void>,
+  ) {}
+  /** A send was written: the seat shows `working` from that moment. */
+  acquired(): void {
+    void this.publishWorking();
+  }
   /** A turn ended. */
   async turnEnded(): Promise<void> {
     if (this.inFlight() > 0) this.held = true;
@@ -110,9 +119,8 @@ export class IdleGate {
   }
 }
 
-/** How long quiesce waits for session-steer posts already sent. */
-export const SESSION_STEER_QUIESCE_MS = 12_000;
-/** How long a stop waits for them: a graceful stop is killed after the runtime's 3 s grace. */
+/** How long a stop waits for session-steer posts already sent: a graceful stop is killed after the
+ *  runtime's 3 s grace. Quiesce never waits: it refuses while one is in flight. */
 export const SESSION_STEER_STOP_MS = 1_000;
 
 /** How long OpenCode has to answer a session-steer `POST`. */
@@ -229,9 +237,10 @@ function sessionSteerDispatcher(
           if (reply?.data?.id === messageId) admitted(messageId, reply.data.sessionID, reply.data);
         },
         (e: unknown) => {
-          // A time limit passed with no answer: OpenCode may still admit the words.
-          if (isTimeout(e)) busy.unanswered();
-          else busy.release();
+          // Only OpenCode's own HTTP answer releases the seat. Any other failure, a time limit or a
+          // socket closed after the body went, leaves the outcome open until OpenCode reports idle.
+          if (e instanceof OpenCodeHttpError) busy.release();
+          else busy.unanswered();
           if (!waiting.has(messageId)) return;
           detach();
           reject(refusedBeforeHooks(e) ? new SessionSteerRefused((e as Error).message) : e);
@@ -240,6 +249,3 @@ function sessionSteerDispatcher(
     }),
   };
 }
-
-/** The fetch time limit's own error, as `AbortSignal.timeout` raises it. */
-const isTimeout = (e: unknown): boolean => (e as { name?: unknown } | undefined)?.name === "TimeoutError";
