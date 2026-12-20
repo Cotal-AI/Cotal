@@ -57,10 +57,12 @@ class FakeClient extends EventEmitter {
   /** Soft interrupts the bridge took and no turn has named yet, by client id, and the cancels asked. */
   readonly queuedSteers = new Map<string, string>();
   readonly cancels: string[][] = [];
+  /** A cancel the bridge never answers: the SDK's waiter times out, and the words stay queued. */
+  cancelTimesOut = false;
   /** Jcode adds the queued words to a turn, and names their ids: what `soft_interrupt_injected` says. */
   inject(point: string, ids: string[] = [...this.queuedSteers.keys()]): void {
     for (const id of ids) this.queuedSteers.delete(id);
-    this.emit("soft_interrupt_injected", { ev: "soft_interrupt_injected", session_id: "session_1", client_ids: ids, point });
+    this.emit("soft_interrupt_injected", { ev: "soft_interrupt_injected", session_id: SESSION, client_ids: ids, point });
   }
   supports(capability: string): boolean {
     return this.capabilities.includes(capability);
@@ -82,6 +84,7 @@ class FakeClient extends EventEmitter {
     if (req.req === "cancel_soft_interrupts") {
       const ids = req.client_ids ?? [];
       this.cancels.push(ids);
+      if (this.cancelTimesOut) throw new HarnessError("timeout", "request timed out");
       const cancelled = ids.filter((id) => this.queuedSteers.delete(id));
       return { v: 1, ev: "soft_interrupts_cancelled", cancelled, not_queued: ids.filter((id) => !cancelled.includes(id)) };
     }
@@ -1294,6 +1297,83 @@ async function handedSeat() {
   check("and P goes out once the turn ends, as a host run", s.client.sent.filter((x) => x.content.includes("P")).length === 1, s.client.sent.map((x) => x.content));
   s.client.sent[0]?.finish();
   await tick();
+  s.stop();
+}
+{
+  // A cancel that is never answered releases nothing: Jcode may still hold the words.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  s.client.cancelTimesOut = true;
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("a cancel that times out leaves P held, and the drive does not send it again",
+    s.client.cancels.some((c) => c.includes(id)) && !s.releasedKeys.includes("P") && !s.client.sent.some((x) => x.content.includes("P")), { released: s.releasedKeys, sent: s.client.sent.map((x) => x.content) });
+  s.frame("session_status", { status: "busy" });
+  s.client.inject("turn_start", [id]);
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("a later turn that Jcode names for P settles it once, and P is never resent",
+    s.acked.filter((k) => k === "P").length === 1 && !s.client.sent.some((x) => x.content.includes("P")), { acked: s.acked, sent: s.client.sent.map((x) => x.content) });
+  s.stop();
+}
+{
+  // Control: not_queued is no proof of removal, since Jcode may have drained P into a turn whose
+  // injection is still on its way. With no injection, P is released at the next turn's end.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  s.client.queuedSteers.clear();
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("control: a cancel answered not_queued keeps P held and unsent",
+    s.client.cancels.some((c) => c.includes(id)) && !s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.client.sent.some((x) => x.content.includes("P")), { released: s.releasedKeys, sent: s.client.sent.map((x) => x.content) });
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("and the next turn's end, with no injection naming P, releases it, and the drive sends it once",
+    s.releasedKeys.includes("P") && !s.acked.includes("P") && s.client.sent.filter((x) => x.content.includes("P")).length === 1, { released: s.releasedKeys, sent: s.client.sent.map((x) => x.content) });
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+/** A seat in a host run with P handed over to it as a soft interrupt that no turn has taken yet. */
+async function hostRunHandedSeat() {
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("run-q");
+  void s.drive();
+  await tick();
+  s.dm("P");
+  await s.steer();
+  await tick();
+  const id = [...s.client.queuedSteers.entries()].find(([, content]) => content.includes("P"))?.[0];
+  return { s, id: id! };
+}
+{
+  // An advisory idle between a host run's tool rounds is not a turn's end.
+  const { s, id } = await hostRunHandedSeat();
+  s.frame("session_status", { status: "idle" });
+  await tick();
+  s.frame("session_status", { status: "busy" });
+  check("an idle pulse between a host run's tool rounds cancels nothing", typeof id === "string" && s.client.cancels.length === 0 && s.client.queuedSteers.has(id), s.client.cancels);
+  s.client.inject("D", [id]);
+  s.client.sent[0]?.finish();
+  await tick();
+  check("P is injected at D into the host run, whose clean end acks it once", s.acked.filter((k) => k === "P").length === 1 && !s.client.sent.slice(1).some((x) => x.content.includes("P")), { acked: s.acked, sent: s.client.sent.map((x) => x.content) });
+  s.stop();
+}
+{
+  // The host run's turn_done, then in the same chunk a native turn Jcode starts for P, which fails,
+  // all before run() settles.
+  const { s, id } = await hostRunHandedSeat();
+  s.frame("turn_done", { success: true });
+  s.frame("session_status", { status: "busy" });
+  s.client.inject("turn_start", [id]);
+  s.frame("error", { code: "internal", message: "native turn failed" });
+  s.frame("turn_done");
+  s.client.sent[0]?.end();
+  await tick();
+  check("P injected at turn_start after the host run's turn_done goes to the native turn: released, not acked by the host run",
+    s.releasedKeys.includes("P") && !s.acked.includes("P") && s.acked.includes("run-q"), { acked: s.acked, released: s.releasedKeys });
   s.stop();
 }
 

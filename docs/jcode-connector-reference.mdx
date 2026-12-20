@@ -651,8 +651,13 @@ Each soft interrupt carries a `client_id` of its own, and the host makes the han
 bridge that advertises `soft_interrupt_ids`. Without it, a directed message that arrives during a turn
 waits for that turn's end and goes out as a host run. The turn that `soft_interrupt_injected` names the
 id in takes the message, whether Jcode added it to a running turn or started a turn for it. At each
-turn's end, the host cancels by id every soft interrupt no injection has named yet, and releases the
-ones still unnamed when the cancel answers, so the next host run sends them once as an ordinary prompt.
+turn's `turn_done`, the host cancels by id every soft interrupt no injection has named yet. An id the
+cancel answers `cancelled` is released at once. An id it answers `not_queued` may already be in a turn
+whose injection is still on its way, so it stays held: an injection that names it gives it to that
+turn, and otherwise the next turn's end releases it. The next host run sends a released message once
+as an ordinary prompt. An idle status between a host run's tool rounds cancels nothing. A cancel with no answer
+releases nothing: the message waits for an injection to name it, a connection replacement or the
+seat's stop.
 
 The host acknowledges each initial or soft-interrupted inbox id only after the turn containing it
 succeeds. It holds the batch in flight and restarts its native JetStream
