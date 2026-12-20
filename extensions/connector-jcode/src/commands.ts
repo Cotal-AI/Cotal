@@ -112,6 +112,7 @@ export type JcodeCommandHost = Pick<
   | "nativeWatch"
   | "ownDaemon"
   | "sessionSteerChanged"
+  | "sessionSteerHold"
   | "jcodeRelease"
   | "historyPoints"
   | "jcodeHome"
@@ -138,6 +139,7 @@ export function jcodeCommands(
     release: () => host.ownDaemon?.release(),
   });
   host.sessionSteerChanged = sessionSteer.changed;
+  host.sessionSteerHold = sessionSteer;
   const hasRuntimeCommands = (): boolean => typeof host.client?.supports === "function" && host.client.supports("runtime_commands");
 
   return {

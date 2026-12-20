@@ -110,6 +110,9 @@ function prepareJcodePrivateState(home: string, cwd: string, resumeSource: strin
   return { fork, socketHome };
 }
 
+/** How long shutdown waits for session-steer requests already written. */
+const SESSION_STEER_SETTLE_MS = 12_000;
+
 export async function runJcodeHost(): Promise<void> {
   const config = configFromEnv();
   config.connector = "jcode";
@@ -568,6 +571,9 @@ export async function runJcodeHost(): Promise<void> {
   const shutdown = async (code = 0, signal?: "SIGINT" | "SIGTERM" | "SIGHUP"): Promise<void> => {
     if (hostState.stopping) return;
     hostState.stopping = true;
+    // A session steer already written may still be admitted: wait for the bridge's answer, within a bound.
+    if (await hostState.sessionSteerHold?.settled(SESSION_STEER_SETTLE_MS) === false)
+      writeJcodeDiagnostic("[cotal-jcode] a session steer was still unanswered at shutdown\n");
     // The private tree goes first for every seat, right after the TUI that would restart it. A
     // runtime stop SIGTERMs the seat and SIGKILLs it after a short grace, and the event drain or the
     // broker close can use that whole grace. What this misses, its manager's retireAfterExit finds.
@@ -668,7 +674,7 @@ export async function runJcodeHost(): Promise<void> {
     errorRetryTimer.unref?.();
   };
 
-  const sessionBusy = (): boolean => hostState.driving || hostState.turnActive;
+  const sessionBusy = (): boolean => hostState.driving || hostState.turnActive || (hostState.sessionSteerHold?.inFlight() ?? 0) > 0;
 
   const publishInboundHealth = (): void => {
     // Keys only: a health line shows no body, so it must not ask for a role request's take.
@@ -739,6 +745,11 @@ export async function runJcodeHost(): Promise<void> {
     publishInboundHealth,
     finishHostIdleTurn,
   });
+  // A settled session steer may release the seat: show it, and drive what waited.
+  hostState.sessionSteerHold?.onSettled(() => {
+    publishInboundHealth();
+    if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
+  });
   runOwnerTurn = ownerTurn;
   switchReleased = () => {
     if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
@@ -801,7 +812,7 @@ export async function runJcodeHost(): Promise<void> {
     directory: realpathSync(cwd),
     home,
     state: () => ({
-      busy: hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive,
+      busy: hostState.stopping || hostState.reconnecting || !hostState.initialized || sessionBusy(),
       viewer: hostState.tui !== undefined,
       sessionId: hostState.sessionId,
     }),

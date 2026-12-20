@@ -30,7 +30,7 @@ import {
 import { createBridgeRecovery } from "./host-recovery.js";
 import { watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
-import type { JcodeDaemon } from "./session-steer.js";
+import type { JcodeDaemon, JcodeSessionSteer } from "./session-steer.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -87,6 +87,8 @@ export interface HostTurnState {
   ownDaemon?: JcodeDaemon;
   /** Tells presence that what `session-steer` serves may have changed. */
   sessionSteerChanged?: () => void;
+  /** The `soft_interrupt` requests of `session-steer` the bridge has not answered: they keep the seat busy. */
+  sessionSteerHold?: Pick<JcodeSessionSteer, "inFlight" | "settled" | "idle" | "onSettled">;
   /** The seat's private Jcode home directory, whose `mcp.json` holds its configured MCP servers. */
   jcodeHome?: string;
   /** Tool count of the seat's proven `cotal` MCP server, for Jcode bridges that predate `mcp_ready`. */
@@ -464,7 +466,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         hostState.driving = false;
         scheduleErrorRetry();
       } else {
-        await agent.setStatus("idle").catch(() => {});
+        await agent.setStatus(hostState.sessionSteerHold?.inFlight() ? "working" : "idle").catch(() => {});
         hostState.driving = false;
         if (hasDriveWork()) void drive();
       }

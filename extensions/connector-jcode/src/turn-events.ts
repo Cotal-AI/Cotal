@@ -20,6 +20,7 @@ export function watchTurnEvents(
     publishInboundHealth();
   };
   const idle = (): void => {
+    hostState.sessionSteerHold?.idle();
     const ended = hostState.turnActive;
     hostState.turnActive = false;
     // A host-owned run keeps driving through advisory idle pulses between tool rounds.

@@ -14,7 +14,7 @@
  * launch started and runs a served release itself ({@link JcodeDaemon}).
  */
 import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
-import { SessionSteerRefused, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
+import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
 
 /** The published Jcode releases read for this command: 1.0.0 to 1.11.8. */
 export const SESSION_STEER_JCODE_RELEASES: ReadonlySet<string> = new Set([
@@ -84,11 +84,20 @@ export interface JcodeSessionSteer {
   readonly dispatcher: SessionSteerDispatcher;
   /** The launch's daemon, session or connection may have changed. */
   changed(): void;
+  /** How many `soft_interrupt` requests the bridge has not answered yet. */
+  inFlight(): number;
+  /** Resolves true once the bridge answered every request, or false when `ms` passes first. */
+  settled(ms: number): Promise<boolean>;
+  /** Called each time a request settles. */
+  onSettled(f: () => void): void;
+  /** Jcode reported the session idle: a request the SDK stopped waiting for is settled. */
+  idle(): void;
 }
 
 /** `daemon` checks the daemon on the bridge's socket before every send. */
 export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaemon): JcodeSessionSteer {
   let notify = (): void => {};
+  const requests = new InFlight();
   const unsupported = (): string | undefined => {
     const release = host.jcodeRelease;
     if (!release || !SESSION_STEER_JCODE_RELEASES.has(release))
@@ -100,12 +109,13 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
     unsupported,
     refuseNow: () => (host.stopping ? "the Jcode seat is stopping" : undefined),
     reach: () => jcodeSteerReach(daemon.release()),
+    as: () => "user",
     watch: (changed) => { notify = changed; },
     send: ({ id, text }, handedOver, signal) => new Promise<SessionSteerSignal>((resolve, reject) => {
       const cause = unsupported();
       const client = host.client;
       const session = host.sessionId;
-      if (cause !== undefined || !client || !session) return reject(new SessionSteerRefused(cause ?? "the Jcode session is not attached"));
+      if (cause !== undefined || !client || !session) return reject(new SessionSteerUnserved(cause ?? "the Jcode session is not attached"));
       let done = false;
       let handed = false;
       const end = (): void => {
@@ -128,7 +138,17 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
       client.on("event", onEvent);
       client.once("close", onClose);
       signal.addEventListener("abort", end, { once: true });
-      client.request({ req: "soft_interrupt", session_id: session, content: text, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]).then(
+      // The request runs until the bridge answers it, whatever the lane does; it holds the seat busy.
+      // An SDK timeout is not an answer: the request stays held until Jcode next reports the session
+      // idle, or the connection closes.
+      const settle = requests.add();
+      const written = client.request({ req: "soft_interrupt", session_id: session, content: text, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]);
+      written.then(settle, (e: unknown) => {
+        if (!timedOut(e)) return settle();
+        requests.unanswered(settle);
+        client.once("close", settle);
+      });
+      written.then(
         (reply) => {
           if (done) return;
           const r = replyState(reply);
@@ -141,5 +161,48 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
       );
     }),
   };
-  return { dispatcher, changed: () => notify() };
+  return {
+    dispatcher,
+    changed: () => notify(),
+    inFlight: () => requests.count,
+    settled: (ms) => requests.settled(ms),
+    onSettled: (f) => requests.onSettled(f),
+    idle: () => requests.idle(),
+  };
+}
+
+/** Requests written and not answered yet. */
+class InFlight {
+  count = 0;
+  private readonly waiters = new Set<() => void>();
+  private readonly stale = new Set<() => void>();
+  private listener = (): void => {};
+  unanswered(settle: () => void): void { this.stale.add(settle); }
+  idle(): void {
+    const all = [...this.stale];
+    this.stale.clear();
+    for (const settle of all) settle();
+  }
+  add(): () => void {
+    this.count++;
+    let open = true;
+    return () => {
+      if (!open) return;
+      open = false;
+      this.count--;
+      this.listener();
+      if (this.count === 0) for (const w of [...this.waiters]) w();
+    };
+  }
+  onSettled(f: () => void): void { this.listener = f; }
+  settled(ms: number): Promise<boolean> {
+    if (this.count === 0) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const done = (ok: boolean): void => { this.waiters.delete(onDone); clearTimeout(timer); resolve(ok); };
+      const onDone = (): void => done(true);
+      this.waiters.add(onDone);
+      const timer = setTimeout(() => done(false), ms);
+      timer.unref?.();
+    });
+  }
 }
