@@ -933,27 +933,40 @@ const cases: Case[] = [
       check(`${name}: ExitPlanMode opens a plan card whose body is the plan Claude injected, offering approve and keep planning`,
         opened !== undefined && opened.full.content.kind === "plan" && opened.full.content.body?.text === injected
           && opened.full.content.options.map((x) => x.id).join() === "approve,keep-planning", opened?.full.content);
-      // Claude's own plan dialog: a numbered option line, which the text this suite typed never is.
-      const PLAN_DIALOG = /^\s*❯?\s*\d+\.\s+.*(proceed|approve|keep planning|yes)/im;
+      // Claude's own plan dialog, by its selector frame: the cursor mark on a numbered option. Model
+      // text and the prompt this suite typed can hold a numbered line, never the selector.
+      const PLAN_DIALOG = /^\s*❯\s*1\.\s/m;
       check(`${name}: Claude's own plan dialog is on screen while the card is open`, await s.waitScreen(PLAN_DIALOG, 10_000), s.screen());
       if (!opened) return;
+      /** The permission mode a hook event after the plan's own hook carries: Claude's own word for the mode. */
+      const modeAfter = () => runs.find((r) => r.actor === s.actor && r.seq > (hook?.seq ?? Infinity) && typeof r.event.permission_mode === "string")?.event.permission_mode;
+      /** An open Bash card whose input is the plan's own command. */
+      const planBash = async () => {
+        for (const x of (await list(s)).open) {
+          if (x.id === opened.p.id || x.title !== "Allow Bash?") continue;
+          const input = (await read(s, x.id)).content.subject as { input?: { value?: { command?: unknown } } } | undefined;
+          if (typeof input?.input?.value?.command === "string" && input.input.value.command.includes(`touch ${f}`)) return x;
+        }
+        return undefined;
+      };
       if (option === "approve") {
         const r = await answer(s, opened.p, "approve");
         check(`${name}: approve is sent, delivered`, isSent(replyState(r), "approve", "delivered"), r);
         await until(() => hook?.ended, 10_000);
         check(`${name}: the hook allows with updatedInput equal to the input Claude sent it`,
           decisionOf(hook)?.behavior === "allow" && canon(decisionOf(hook)?.updatedInput) === canon(hook?.event.tool_input), hook?.ended);
-        // Plan mode runs no tool. Leaving it shows as Claude running the plan's command, or asking for
-        // it: either the file appears or a Bash permission opens a new card.
-        const after = await until(async () => existsSync(f) || (await list(s)).open.some((x) => x.id !== opened.p.id && x.title === "Allow Bash?"), 90_000, 250);
+        // The handoff proves only that Claude got the allow. Whether Claude left plan mode is read from
+        // Claude's own word: the permission_mode the next hook input carries.
+        const mode = await until(() => modeAfter(), 90_000, 250);
+        check(`${name}: after approval the next hook input carries a permission mode other than plan`, typeof mode === "string" && mode !== "plan", { mode });
+        const bash = await until(() => existsSync(f) ? "ran" as const : planBash(), 90_000, 250);
         s.snap("after approve");
-        check(`${name}: after approval Claude leaves plan mode: it runs the plan's command or asks to`, after === true, s.screen());
-        const bash = (await list(s)).open.find((x) => x.id !== opened.p.id && x.title === "Allow Bash?");
-        if (bash) await answer(s, bash, "allow");
+        check(`${name}: Claude runs the plan's own command, or asks for exactly that command`, bash !== undefined, s.screen());
+        if (bash && bash !== "ran") await answer(s, bash, "allow");
         check(`${name}: ... and the plan's file is created`, (await until(() => existsSync(f), 60_000)) === true);
         const st = await waitState(s, opened.p.id, (x) => x.kind === "closed", 60_000);
         check(`${name}: the plan card settles unconfirmed with the approval kept`, closedAs(st, "unconfirmed", "none", "approve"), show(st));
-        await idle(s, 60_000);
+        check(`${name}: the turn ends`, (await idle(s, 60_000)) === true, s.screen());
       } else {
         const refused = await answer(s, opened.p, "keep-planning");
         check(`${name}: keep planning with no note is refused and the card stays open`, !refused.ok && refused.error.code === "bad-request" && isOpen(await stateOf(s, opened.p.id)), refused);
@@ -962,10 +975,15 @@ const cases: Case[] = [
         await until(() => hook?.ended, 10_000);
         check(`${name}: the hook denies with the note as Claude's message`,
           decisionOf(hook)?.behavior === "deny" && decisionOf(hook)?.message === "Add a step that checks the file exists. Do not run anything yet.", hook?.ended);
-        await idle(s, 60_000);
+        check(`${name}: the turn ends`, (await idle(s, 60_000)) === true, s.screen());
         s.snap("after keep planning");
-        check(`${name}: the plan did not run, and no Bash permission was asked`,
-          !existsSync(f) && !(await list(s)).open.some((x) => x.title === "Allow Bash?"), (await list(s)).open);
+        const mode = modeAfter();
+        check(`${name}: Claude stays in plan mode: every later hook input that names a mode names plan`,
+          runs.filter((x) => x.actor === s.actor && x.seq > (hook?.seq ?? Infinity) && typeof x.event.permission_mode === "string").every((x) => x.event.permission_mode === "plan"), { mode });
+        // Every Bash card the session ever opened after the plan, not only the ones open now.
+        const asked = hooksOf(s, "PermissionRequest").filter((x) => x.seq > (hook?.seq ?? Infinity) && x.event.tool_name === "Bash"
+          && JSON.stringify(x.event.tool_input ?? "").includes(`touch ${f}`));
+        check(`${name}: the plan's command did not run, and Claude never asked for it`, !existsSync(f) && asked.length === 0, asked.map((x) => x.event.tool_input));
       }
     },
   })),
