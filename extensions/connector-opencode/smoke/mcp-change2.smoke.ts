@@ -5,8 +5,10 @@
  * Run: pnpm smoke:opencode-mcp-change
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { Confidential, McpRefused } from "@cotal-ai/connector-core";
+import { Confidential, McpRefused, NativeRefused } from "@cotal-ai/connector-core";
 import { openCodeMcp, openCodeServerConfig, writeMutex } from "../src/mcp-change2.js";
+import { callNativeWrite } from "../src/native-writes2.js";
+import type { OpenCodeApi } from "../src/opencode2-http.js";
 
 const { check, finish } = createSuite();
 const CANARY = "canary-7f3c1e9a-not-a-secret";
@@ -27,9 +29,11 @@ function fakeOpenCode() {
     putStatus: "connected",
     calls: [] as { path: string; method: string; body?: string }[],
     gate: undefined as Promise<void> | undefined,
+    reject: undefined as unknown,
     async call(path: string, init?: RequestInit): Promise<unknown> {
       f.calls.push({ path, method: init?.method ?? "GET", ...(init?.body ? { body: String(init.body) } : {}) });
       if (init?.method && f.gate) await f.gate;
+      if (init?.method && f.reject) throw f.reject;
       const name = decodeURIComponent(/mcp\/([^/?]+)/.exec(path)?.[1] ?? "");
       if (init?.method === "PUT") { f.rows = f.rows.filter((r) => r.name !== name); f.rows.push({ name, status: f.putStatus }); }
       if (init?.method === "DELETE") f.rows = f.rows.filter((r) => r.name !== name);
@@ -115,6 +119,24 @@ console.log("\nopencode");
   const shut = await refusal(d.apply(create("late", undefined, () => { throw new McpRefused("shared-account"); })));
   check("the fence runs after the location read and before the write: a refusing fence sends no PUT",
     shut === "shared-account" && f.calls.length === 1 && f.calls[0]!.method === "GET", { shut, calls: f.calls });
+}
+{
+  const { f, d } = seat();
+  f.reject = new NativeRefused("OpenCode denied the write.", "permission-denied");
+  const denied = await refusal(d.apply(create("denied")));
+  f.reject = new Error("connection reset");
+  const lost = await refusal(d.apply(create("lost")));
+  check("a write OpenCode refuses before any effect (403) is refused, not unknown; control: a lost reply stays unknown",
+    denied === "locked" && lost === "unknown", { denied, lost });
+}
+{
+  const seen: (AbortSignal | undefined)[] = [];
+  const api = (async (_p: string, init?: RequestInit) => { seen.push(init?.signal ?? undefined); return {}; }) as unknown as OpenCodeApi;
+  const life = new AbortController();
+  await callNativeWrite(api, life.signal, { settle: true })("/w", { method: "PUT" });
+  await callNativeWrite(api, life.signal)("/w", { method: "PUT" });
+  check("an MCP write carries only the seat's own stop signal, never a timer (control: the legacy writer adds its 20 s timer)",
+    seen[0] === life.signal && seen[1] !== life.signal, seen.map((s) => s === life.signal));
 }
 {
   let refRefused: unknown;

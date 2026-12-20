@@ -95,7 +95,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; mcp
   // One MCP write at a time, across mcp-change and the legacy native MCP actions.
   const mutex = writeMutex();
   const mcp = version ? openCodeMcp({
-    call: callNativeWrite(deps.api, deps.signal),
+    call: callNativeWrite(deps.api, deps.signal, { settle: true }),
     directory: () => deps.session() !== undefined ? deps.localDirectory?.() : undefined,
     rowId: (key) => header("mcp", key, "MCP server", "profile").id,
     changed: invalidate,

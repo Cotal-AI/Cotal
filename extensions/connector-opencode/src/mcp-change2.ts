@@ -13,7 +13,12 @@
  * failed or needs sign-in is never reported as connected.
  *
  * Changes run under the seat's one MCP write mutex, shared with the legacy `native-action` MCP
- * writes, and the mutex is released when the native request settles, not when the lane gives up.
+ * writes. A write is never aborted on a timer, and the mutex is released only when the native request
+ * settles, so no second write enters while OpenCode may still act on the first. A write OpenCode
+ * refuses before any effect (401, 403, 404) is refused, not unknown.
+ *
+ * `live: proved` means a row with that name is at the seat's location after the write. OpenCode does
+ * not report which definition a row runs, and a plugin or policy can change it.
  *
  * The runtime route takes the config as given, with no `{env:}` or `{file:}` substitution, so values
  * are literal and a `ref` is not offered. SSE is not a transport OpenCode v2 lists. Saved changes are
@@ -21,7 +26,7 @@
  * proved for these releases.
  */
 import type { McpChangeCell, McpDefinition, McpEvidence, McpSlot, McpTemplate } from "@cotal-ai/core";
-import { McpRefused, type McpApplyRequest, type McpDispatcher } from "@cotal-ai/connector-core";
+import { McpRefused, NativeRefused, type McpApplyRequest, type McpDispatcher } from "@cotal-ai/connector-core";
 import { object } from "./native-rows2.js";
 import { mcpRowKey } from "./native-views2.js";
 import { mcpRecords, openCodeLocation } from "./native-writes2.js";
@@ -145,6 +150,9 @@ export function openCodeMcp(deps: OpenCodeMcpDeps): McpDispatcher {
       r.fence();
       try {
         await deps.call(step.path, step.init);
+      } catch (e) {
+        if (e instanceof NativeRefused && (e.code === "permission-denied" || e.code === "not-found")) throw new McpRefused(e.code === "not-found" ? "not-found" : "locked");
+        throw e;
       } finally {
         deps.changed();
       }
