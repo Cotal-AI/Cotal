@@ -8,13 +8,15 @@
  *       the issued rail (live), with the rows that confine it (rows)
  *  C2   a class form that cannot be confined to one instance is denied and omitted, and the global describe
  *       wildcard stays (live and rows)
- *  C3   only the profiles that carry caller rails take the input; every other profile refuses it
+ *  C3   every profile whose minted rows carry an endpoint request row takes the input and lowers it; every other profile refuses it
+ *  C4   a forbid that covers every publish allow row, and an input that is no array, are refused, and a partial cover keeps the rows it leaves
  */
 import {
-  DEV_OWNER, epDescribeAllGrantRow, epJournalGrantRow, epRequestGrantRows, epRequestSubject, epjSubject, mintAcceptedToken, mintCreds, mintGeneration,
+  DEV_OWNER, endpointNameOf, epDescribeAllGrantRow, epJournalGrantRow, epRequestGrantRows, epRequestSubject, epjSubject, mintAcceptedToken, mintCreds, mintGeneration,
   mintLifecycleUid, newIdentity, permissionsFor, spacePrefix, subjectMatches, subjectPatternCovers, withIssuerSession,
   type EpCapability, type EpCaller, type EpRoute, type EpTarget, type IssuedCaller, type MintOpts,
 } from "@cotal-ai/core";
+import { lowerCallForbids } from "../../../packages/core/src/call-forbid.js";
 import { NON_AGENT_MINTS } from "./_access-lowering-fixture.js";
 import type { RowCellsEnv } from "./_access-history-cells.js";
 import type { HistoryEnv, LiveConn } from "./_access-history-live.js";
@@ -209,8 +211,6 @@ function c2Rows(env: RowCellsEnv, rail: Rail): Promise<void> {
   });
 }
 
-const LOWERING_PROFILES = ["manager-caller", "control-caller-privileged", "control-caller-admin", "deployer"] as const;
-
 function throws(make: () => unknown): string | null {
   try {
     make();
@@ -220,32 +220,92 @@ function throws(make: () => unknown): string | null {
   }
 }
 
+const MINT_SPACE = "f2space";
+const REQUEST_ROW = /^[a-z0-9]+\.[a-z0-9]+\.ep(?:\.v1)?\.(?:one|all|inst)\./;
+
+/** The profiles that hold an endpoint request row once minted: the ones a call forbid can lower into. Read from the rows, not from the guard. */
+const CALLER_RAIL_PROFILES = ["channel-purger", "control-caller-admin", "control-caller-privileged", "deployer", "environment-bootstrap", "environment-manager-executor", "manager-caller", "retirement-requester", "run-mediator", "teardown"];
+
+/** The forbid that names the first request row of a mint: its endpoint, its instance (any, for a class row) and its command. */
+function forbidOver(rows: readonly string[]): NonNullable<MintOpts["callForbids"]>[number] | undefined {
+  for (const row of rows) {
+    if (!REQUEST_ROW.test(row)) continue;
+    const tokens = row.slice(spacePrefix(MINT_SPACE).length + 1).split(".");
+    const at = tokens[1] === "v1" ? 2 : 1;
+    const inst = tokens[at] === "inst";
+    const [endpoint, instanceId, command] = inst ? [tokens[at + 1], tokens[at + 2], tokens[at + 3]] : [tokens[at + 1], INSTANCE("i"), tokens[at + 2]];
+    if (/^[a-z0-9_]+$/.test(endpoint) && /^[a-z0-9]{26}$/.test(instanceId) && /^[a-z0-9-]+$/.test(command))
+      return { endpoint: endpointNameOf(endpoint), instanceId, commands: [command] };
+  }
+  return undefined;
+}
+
+type Lowered = { readonly carried: boolean; readonly problems: readonly string[] };
+
+/** Mint a profile with and without a forbid built from its own rows. A profile with a request row must take it, drop what the new denies cover and keep every other row. */
+function lowerOne(env: RowCellsEnv, profile: string, mint: (extra: MintOpts) => Record<string, unknown>): Lowered {
+  const before = env.rowsOf(mint({})).pub;
+  const forbid = forbidOver(before.allow);
+  if (forbid === undefined) return { carried: false, problems: [] };
+  const message = throws(() => mint({ callForbids: [forbid] }));
+  if (message !== null) return { carried: true, problems: [`${profile}: ${message.split("\n")[0]}`] };
+  const after = env.rowsOf(mint({ callForbids: [forbid] })).pub;
+  const added = after.deny.filter(pattern => !before.deny.includes(pattern));
+  const dropped = before.allow.filter(row => added.some(pattern => subjectPatternCovers(pattern, row)));
+  const problems = [
+    ...(dropped.length === 0 ? [`${profile}: the forbid covers none of its rows`] : []),
+    ...(JSON.stringify(after.allow) === JSON.stringify(before.allow.filter(row => !dropped.includes(row))) ? [] : [`${profile}: it dropped or kept a row it should not`]),
+  ];
+  return { carried: true, problems };
+}
+
 function c3(env: RowCellsEnv): Promise<void> {
-  return env.cell("C3 only the profiles that carry caller rails take a call forbid", ck => {
+  return env.cell("C3 every profile that holds an endpoint request row lowers a call forbid, and every other profile refuses it", ck => {
     const iid = INSTANCE("i");
     const callForbids: MintOpts["callForbids"] = [{ endpoint: "manager", instanceId: iid, commands: ["status"] }];
-    const checked: string[] = [], excluded: string[] = [], unrefused: string[] = [], unnamed: string[] = [];
+    const carriers: string[] = [], excluded: string[] = [], unrefused: string[] = [], unnamed: string[] = [], failed: string[] = [];
     for (const [profile, mint] of Object.entries(NON_AGENT_MINTS)) {
       if (throws(() => mint({})) !== null) { excluded.push(profile); continue; }
-      if ((LOWERING_PROFILES as readonly string[]).includes(profile)) continue;
-      checked.push(profile);
+      const lowered = lowerOne(env, profile, mint);
+      failed.push(...lowered.problems);
+      if (lowered.carried) { carriers.push(profile); continue; }
       const message = throws(() => mint({ callForbids }));
       if (message === null) unrefused.push(profile);
       else if (!message.startsWith("permissionsFor:") || !message.includes("callForbids")) unnamed.push(`${profile}: ${message.split("\n")[0]}`);
     }
-    console.log(`    C3 checked ${checked.length} profiles, excluded [${excluded.join(", ")}], lowered ${LOWERING_PROFILES.length}`);
+    console.log(`    C3 ${carriers.length} profiles carry a request row, ${Object.keys(NON_AGENT_MINTS).length - 1 - carriers.length} refuse, excluded [${excluded.join(", ")}]`);
     ck.eq("only endpoint-serve, which never mints through permissionsFor, is excluded", excluded, ["endpoint-serve"]);
-    ck.eq("every other profile that carries no caller rail is checked", checked.length, Object.keys(NON_AGENT_MINTS).length - 1 - LOWERING_PROFILES.length);
-    ck.eq("no checked profile mints with the input", unrefused, []);
-    ck.eq("every refusal is a permissionsFor error that names the input", unnamed, []);
+    ck.eq("the profiles whose rows carry a request row are the ones the guard accepts", carriers.sort(), CALLER_RAIL_PROFILES);
+    ck.eq("each of them lowers the forbid built from its own first request row: it covers rows, drops exactly those, keeps the rest", failed, []);
+    ck.eq("control: no profile without a request row mints with the input", unrefused, []);
+    ck.eq("control: every such refusal is a permissionsFor error that names the input", unnamed, []);
+    ck.ok("control: the profiles without a request row include the principal route caller and the observer", ["agent-caller", "observer"].every(name => !carriers.includes(name)));
     ck.eq("control: the agent profile takes it", throws(() => permissionsFor("agent", env.space, env.principal, { lifecycleUid: env.uid, callForbids })), null);
-    const status = `${spacePrefix("f2space")}.ep.inst.manager.${iid}.status.`;
-    ck.ok("control: the manager-caller view holds a status row on its instance without the forbid", env.rowsOf(NON_AGENT_MINTS["manager-caller"]({})).pub.allow.some(row => row.startsWith(status)));
-    for (const profile of LOWERING_PROFILES) {
-      const rows = env.rowsOf(NON_AGENT_MINTS[profile]({ callForbids }));
-      ck.ok(`${profile}: the deny row for status on the instance is present`, rows.pub.deny.includes(`${status}>`));
-      ck.ok(`${profile}: no allow row names that command on that instance`, !rows.pub.allow.some(row => row.startsWith(status)));
+    ck.ok("control: the manager-caller view holds a status row on its instance without the forbid", env.rowsOf(NON_AGENT_MINTS["manager-caller"]({})).pub.allow.some(row => row.startsWith(`${spacePrefix(MINT_SPACE)}.ep.inst.manager.${iid}.status.`)));
+  });
+}
+
+const looseOpts = (base: MintOpts, patch: object): MintOpts => Object.assign({}, base, patch);
+
+function c4(env: RowCellsEnv): Promise<void> {
+  return env.cell("C4 a forbid that covers every publish allow row, and a callForbids that is no array, are refused, and a partial cover keeps the rest", ck => {
+    const f = INSTANCE("f");
+    const covered = `${spacePrefix("s")}.ep.inst.tools.${f}.run.local.a.${"u".repeat(26)}.*`;
+    const left = `${spacePrefix("s")}.ep.inst.tools.${f}.stat.local.a.${"u".repeat(26)}.*`;
+    const sub = { allow: ["_INBOX_conn01234.>"] };
+    const forbid = [{ endpoint: "tools", instanceId: f, commands: ["run"] }];
+    const whole = throws(() => lowerCallForbids("s", { pub: { allow: [covered] }, sub }, forbid));
+    ck.ok("every allow row covered: refused, naming the input and the empty allow list", whole !== null && whole.startsWith("permissionsFor:") && whole.includes("callForbids") && whole.includes("allow"));
+    const partial = lowerCallForbids("s", { pub: { allow: [covered, left] }, sub }, forbid);
+    ck.eq("control: one row left uncovered: it stays and the covered one goes", Reflect.get(Reflect.get(partial, "pub"), "allow"), [left]);
+    ck.ok("control: and the deny for the command is present", Array.isArray(Reflect.get(Reflect.get(partial, "pub"), "deny")) && Reflect.get(Reflect.get(partial, "pub"), "deny").includes(`${spacePrefix("s")}.ep.inst.tools.${f}.run.>`));
+    ck.eq("control: an empty list returns the permissions untouched", lowerCallForbids("s", { pub: { allow: [covered] }, sub }, []), { pub: { allow: [covered] }, sub });
+    const base: MintOpts = { lifecycleUid: env.uid };
+    for (const [label, value] of [["the empty string", ""], ["an object with length 0", { length: 0 }], ["null", null], ["a string", "x"], ["an object", {}]] as const) {
+      const message = throws(() => permissionsFor("agent", env.space, env.principal, looseOpts(base, { callForbids: value })));
+      ck.ok(`${label} is refused by permissionsFor as no array`, message !== null && message.startsWith("permissionsFor:") && message.includes("callForbids") && message.includes("array"));
     }
+    ck.eq("control: an empty array is accepted and mints what the agent mints without it", env.rowsOf(permissionsFor("agent", env.space, env.principal, looseOpts(base, { callForbids: [] }))), env.rowsOf(permissionsFor("agent", env.space, env.principal, base)));
   });
 }
 
@@ -255,4 +315,5 @@ export async function callRowCells(env: RowCellsEnv): Promise<void> {
     await c2Rows(env, rail);
   }
   await c3(env);
+  await c4(env);
 }

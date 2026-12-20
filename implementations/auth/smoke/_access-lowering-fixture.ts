@@ -2,7 +2,7 @@
  * Record builders for the access lowering cells. Plain records only: the cells feed them to
  * `evaluateAccess` and to the channel row compile, and compare what each says.
  */
-import { DEV_OWNER, permissionsFor, type MintOpts, type MintPrincipal, type Profile } from "@cotal-ai/core";
+import { DEV_OWNER, mintAcceptedToken, mintGeneration, permissionsFor, type MintOpts, type MintPrincipal, type Profile } from "@cotal-ai/core";
 import type {
   AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessInput, AccessObject, AccessPerson,
   AccessPrincipal, AccessQuery, AccessRule, AccessSelector, AccessTarget, ChannelRowsInput,
@@ -228,7 +228,8 @@ const runCoordinates = { endpoint: "manager", runId: "run-sweep", instanceId: F2
 /**
  * One mint of every profile but `agent` that succeeds with no channel policy. The opts repeat the
  * representative mints of packages/core/smoke/_profile-permissions.ts, so a profile that refuses
- * policy is told apart from one that refuses its base opts. `endpoint-serve` never mints through
+ * policy is told apart from one that refuses its base opts. `channel-purger` carries the listing
+ * generation the auth callout mints it with, which is what gives it its caller rows. `endpoint-serve` never mints through
  * `permissionsFor`, so it is the one entry that throws without policy.
  */
 export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
@@ -257,7 +258,7 @@ export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
   "space-quiescence-reader": mintOf("space-quiescence-reader"),
   probe: mintOf("probe"),
   "channel-writer": mintOf("channel-writer"),
-  "channel-purger": mintOf("channel-purger"),
+  "channel-purger": mintOf("channel-purger", { listing: { generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: mintAcceptedToken() } }),
   "static-label-purger": mintOf("static-label-purger"),
   teardown: mintOf("teardown"),
   "membership-store-recreate": mintOf("membership-store-recreate"),

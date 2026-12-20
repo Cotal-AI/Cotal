@@ -181,6 +181,10 @@ export function taskRoles(role: string | undefined, capabilities: readonly strin
 /** The profiles whose credential carries caller rails, and can therefore be minted as an
  *  issuance (SPEC 13.15). Everything else is infrastructure or a one-shot with no rail to bind. */
 const ISSUABLE_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["agent", "control-caller-privileged", "control-caller-admin", "deployer", "manager-caller"]);
+/** The profiles whose credential holds endpoint request rows, issuable or not, and so the only ones a `call` forbid can lower into (SPEC 15.4). The five besides the issuable ones and the channel purger (whose rows ride its listing generation) hold them for one fixed endpoint each. */
+const CALLER_RAIL_PROFILES: ReadonlySet<Profile> = new Set<Profile>([
+  ...ISSUABLE_PROFILES, "channel-purger", "teardown", "retirement-requester", "environment-bootstrap", "environment-manager-executor", "run-mediator",
+]);
 /** The operator instruments: the only profiles issued with no source and no presence key of their own. */
 const INSTRUMENT_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["control-caller-privileged", "control-caller-admin", "deployer"]);
 
@@ -267,7 +271,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     for (const input of AGENT_CHANNEL_POLICY)
       if (opts[input] !== undefined)
         throw new Error(`permissionsFor: ${input} is agent channel policy and "${profile}" mints no channel rows, so it would be dropped (SPEC 15.4)`);
-  if (opts.callForbids !== undefined && !ISSUABLE_PROFILES.has(profile))
+  if (opts.callForbids !== undefined && !CALLER_RAIL_PROFILES.has(profile))
     throw new Error(`permissionsFor: callForbids lowers a credential's caller rails and "${profile}" holds none, so it would be dropped (SPEC 15.4)`);
   if (opts.governedRead !== undefined && profile !== "observer" && profile !== "admin")
     throw new Error(`permissionsFor: governedRead is the observer and admin read policy and "${profile}" mints no governed rows, so it would be dropped (SPEC 15.4)`);

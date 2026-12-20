@@ -50,20 +50,27 @@ function strings(value: unknown, what: string): string[] {
   return value;
 }
 
-/** The permissions with every call forbid lowered into the publish side: denies added, the allow rows they cover dropped. */
-export function lowerCallForbids(space: string, permissions: Record<string, unknown>, forbids: readonly CallForbid[]): Record<string, unknown> {
-  if (forbids.length === 0) return permissions;
-  const denied = forbids.flatMap((forbid) => denyPatterns(space, forbid));
+function forbidList(value: unknown): readonly CallForbid[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "object" && item !== null))
+    throw new Error("permissionsFor: callForbids must be an array of call forbids");
+  return value;
+}
+
+/**
+ * The permissions with every call forbid lowered into the publish side: denies added, the allow rows they cover dropped.
+ * Throws when the denies cover every allow row. An empty `pub.allow` is read by NATS as no allow restriction, so a credential
+ * left with none would publish anywhere a deny does not name (SPEC 15.4: an empty allow list MUST NOT become an unrestricted grant).
+ */
+export function lowerCallForbids(space: string, permissions: Record<string, unknown>, forbids: unknown): Record<string, unknown> {
+  const list = forbidList(forbids);
+  if (list.length === 0) return permissions;
+  const denied = list.flatMap((forbid) => denyPatterns(space, forbid));
   const pub = permissions.pub;
   if (typeof pub !== "object" || pub === null) throw new Error("permissionsFor: call forbids need a publish row set to lower into");
   const allow = strings(Reflect.get(pub, "allow"), "pub.allow");
   const deny = Reflect.get(pub, "deny") === undefined ? [] : strings(Reflect.get(pub, "deny"), "pub.deny");
-  return {
-    ...permissions,
-    pub: {
-      ...pub,
-      allow: allow.filter((row) => !denied.some((pattern) => subjectPatternCovers(pattern, row))),
-      deny: [...new Set([...deny, ...denied])],
-    },
-  };
+  const kept = allow.filter((row) => !denied.some((pattern) => subjectPatternCovers(pattern, row)));
+  if (allow.length > 0 && kept.length === 0)
+    throw new Error("permissionsFor: callForbids cover every publish allow row, and an empty allow list would be read as no restriction (SPEC 15.4)");
+  return { ...permissions, pub: { ...pub, allow: kept, deny: [...new Set([...deny, ...denied])] } };
 }
