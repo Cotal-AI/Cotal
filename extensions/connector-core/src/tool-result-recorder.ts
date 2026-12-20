@@ -71,7 +71,7 @@ export const TOOL_RESULT_ARGS_MAX_BYTES = 4 * TOOL_RESULT_MAX_CONTENT_BYTES;
  * two, and a call whose durable position no consent's frontier admits. Neither was ever going to be
  * stored, so counting them would bury the five below in the traffic of a normal session.
  */
-export const TOOL_RESULT_DROP_REASONS = [
+export const TOOL_RESULT_DROP_REASONS = Object.freeze([
   /** The call's argument stream passed {@link TOOL_RESULT_ARGS_MAX_BYTES}. */
   "arguments-too-large",
   /** More calls were open at once than the recorder tracks, and this one was the oldest. */
@@ -82,7 +82,7 @@ export const TOOL_RESULT_DROP_REASONS = [
   "envelope-too-large",
   /** The journal refused the capture: the entry the START opened is gone from it. */
   "capture-refused",
-] as const;
+] as const);
 
 export type ToolResultDropReason = (typeof TOOL_RESULT_DROP_REASONS)[number];
 
