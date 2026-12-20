@@ -30,6 +30,7 @@ import {
 import { createBridgeRecovery } from "./host-recovery.js";
 import { watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
+import type { JcodeDaemon } from "./session-steer.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -82,8 +83,8 @@ export interface HostTurnState {
   /** Set by the native controls: told of each client the host starts watching, so they follow its
    *  events from the first one. */
   nativeWatch?: () => void;
-  /** Why the daemon behind the bridge is not this launch's own, or undefined when it is. */
-  ownDaemon?: () => string | undefined;
+  /** The daemon on the bridge's socket, checked before every `session-steer` send. */
+  ownDaemon?: JcodeDaemon;
   /** Tells presence that what `session-steer` serves may have changed. */
   sessionSteerChanged?: () => void;
   /** The seat's private Jcode home directory, whose `mcp.json` holds its configured MCP servers. */

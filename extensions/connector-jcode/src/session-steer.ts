@@ -10,8 +10,8 @@
  * daemon queued them. The reply is tracked apart from the events.
  *
  * Served only on a Jcode release from 1.0.0 to 1.11.8, read from the binary the seat launched, while
- * the daemon behind the bridge is one this launch started ({@link ownDaemon}) and the session is
- * attached on the current connection.
+ * the session is attached on the current connection and the daemon on the bridge's socket is one this
+ * launch started and runs a served release itself ({@link JcodeDaemon}).
  */
 import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
 import { SessionSteerRefused, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
@@ -48,12 +48,36 @@ export function refusedByBridge(e: unknown): boolean {
   return e instanceof HarnessError && e.code === "unknown_session";
 }
 
+/** What a correlated reply to the request says: the bridge took it, refused it, or neither. Only a
+ *  reply of kind `error` can refuse; any other reply that is not `ok` proves nothing. */
+export function replyState(reply: unknown): "ok" | { refused: string } | { unknown: Error } {
+  const r = reply as { ev?: unknown; code?: unknown; message?: unknown };
+  if (r?.ev === "ok") return "ok";
+  if (r?.ev === "error") {
+    const e = new HarnessError(String(r.code ?? ""), String(r.message ?? ""));
+    return refusedByBridge(e) ? { refused: e.message } : { unknown: e };
+  }
+  return { unknown: new Error(`the bridge answered soft_interrupt with ${JSON.stringify(r?.ev) ?? "no kind"}`) };
+}
+
+/** An SDK request timeout: the SDK stopped waiting, and the connection may still be open. */
+const timedOut = (e: unknown): boolean => e instanceof HarnessError && e.code === "timeout";
+
 /** The seat state the dispatcher reads at each call: a bridge recovery replaces the client. */
 export interface JcodeSessionSteerHost {
   client: JcodeClient | undefined;
   sessionId: string | undefined;
   reconnecting: boolean;
+  stopping?: boolean;
   jcodeRelease?: string;
+}
+
+/** The daemon on the bridge's socket. */
+export interface JcodeDaemon {
+  /** Why it does not serve `session-steer`, or undefined when it does. */
+  reason(): string | undefined;
+  /** The release its own executable reported, once the check passed. */
+  release(): string | undefined;
 }
 
 export interface JcodeSessionSteer {
@@ -62,19 +86,20 @@ export interface JcodeSessionSteer {
   changed(): void;
 }
 
-/** `ownDaemon` says whether the daemon behind the current bridge is the one this launch started. */
-export function jcodeSessionSteer(host: JcodeSessionSteerHost, ownDaemon: () => string | undefined): JcodeSessionSteer {
+/** `daemon` checks the daemon on the bridge's socket before every send. */
+export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaemon): JcodeSessionSteer {
   let notify = (): void => {};
   const unsupported = (): string | undefined => {
     const release = host.jcodeRelease;
     if (!release || !SESSION_STEER_JCODE_RELEASES.has(release))
       return `session-steer serves Jcode releases 1.0.0 to 1.11.8, and this seat runs ${release ?? "an unknown version"}`;
     if (!host.client || !host.sessionId || host.reconnecting) return "the Jcode session is not attached";
-    return ownDaemon();
+    return daemon.reason();
   };
   const dispatcher: SessionSteerDispatcher = {
     unsupported,
-    reach: () => jcodeSteerReach(host.jcodeRelease),
+    refuseNow: () => (host.stopping ? "the Jcode seat is stopping" : undefined),
+    reach: () => jcodeSteerReach(daemon.release()),
     watch: (changed) => { notify = changed; },
     send: ({ id, text }, handedOver, signal) => new Promise<SessionSteerSignal>((resolve, reject) => {
       const cause = unsupported();
@@ -82,24 +107,37 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, ownDaemon: () => 
       const session = host.sessionId;
       if (cause !== undefined || !client || !session) return reject(new SessionSteerRefused(cause ?? "the Jcode session is not attached"));
       let done = false;
-      const end = (): void => { done = true; client.off("event", onEvent); };
+      let handed = false;
+      const end = (): void => {
+        done = true;
+        client.off("event", onEvent);
+        client.off("close", onClose);
+      };
       // Listen first, then write: the pickup can come before the reply.
       const onEvent = (frame: ServerFrame): void => {
         const state = injectedState(frame, session, id);
         if (state) { end(); resolve({ state }); }
       };
+      // A closed connection carries no more events. After the bridge's ok the lane keeps the
+      // hand-over; before it, nothing is known.
+      const onClose = (): void => {
+        if (done) return;
+        end();
+        if (!handed) reject(new Error("the Jcode connection closed before any answer"));
+      };
       client.on("event", onEvent);
+      client.once("close", onClose);
       signal.addEventListener("abort", end, { once: true });
       client.request({ req: "soft_interrupt", session_id: session, content: text, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]).then(
         (reply) => {
           if (done) return;
-          if ((reply as { ev?: unknown }).ev === "ok") return handedOver();
-          const code = String((reply as { code?: unknown }).code ?? "");
+          const r = replyState(reply);
+          if (r === "ok") { handed = true; return handedOver(); }
           end();
-          const e = new HarnessError(code, String((reply as { message?: unknown }).message ?? ""));
-          reject(refusedByBridge(e) ? new SessionSteerRefused(e.message) : e);
+          reject("refused" in r ? new SessionSteerRefused(r.refused) : r.unknown);
         },
-        (e: unknown) => { if (!done) { end(); reject(e); } },
+        // The SDK's own request timeout is not an answer: keep listening until the lane stops.
+        (e: unknown) => { if (!done && !timedOut(e)) { end(); reject(e); } },
       );
     }),
   };

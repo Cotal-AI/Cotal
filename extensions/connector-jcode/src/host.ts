@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { JcodeClient, launchInstance, type ApiEvent } from "@1jehuang/jcode-sdk";
 import { loadAgentFile, processRuntime, type PresenceCondition } from "@cotal-ai/core";
 import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type ShortSocketHome } from "./private-state.js";
-import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, foreignDaemon, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
+import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
+import { jcodeDaemonCheck } from "./daemon-peer.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
 import { jcodeForkSource } from "./fork-source.js";
@@ -505,10 +506,15 @@ export async function runJcodeHost(): Promise<void> {
     if (sdkExitListeners.length !== 1)
       throw new Error(`jcode connector: expected one SDK instance exit hook, found ${sdkExitListeners.length} — refusing unsafe lifecycle ownership`);
     launchIdentity = captureProcessIdentity(hostState.instance.process.pid!);
-    const bridge = launchIdentity;
-    const identity = launchBound.value;
-    // `session-steer` is served only while the daemon behind this bridge is one this launch started.
-    hostState.ownDaemon = () => foreignDaemon(jcodeHome, bridge, identity);
+    // `session-steer` is served only while the daemon on the bridge's socket is one this launch
+    // started and its own executable runs a served release.
+    const daemon = jcodeDaemonCheck({
+      socket: join(socketHome.jcodeHome, "run", "jcode.sock"),
+      bridge: launchIdentity,
+      identity: launchBound.value,
+      changed: () => hostState.sessionSteerChanged?.(),
+    });
+    hostState.ownDaemon = daemon;
     bridgeStderr = "";
     hostState.instance.process.stderr?.on("data", (chunk: Buffer | string) => {
       bridgeStderr += String(chunk);
@@ -520,6 +526,7 @@ export async function runJcodeHost(): Promise<void> {
     const client = await connectSteerClient(hostState.instance.socketPath, perRequestMs);
     hostState.jcodeRelease = await release;
     hostState.historyPoints = hostState.jcodeRelease === "0.99.0" || hostState.jcodeRelease === "1.3.2";
+    await daemon.prime(Math.min(remaining() ?? 2_000, 2_000));
     hostState.sessionSteerChanged?.();
     return client;
   };

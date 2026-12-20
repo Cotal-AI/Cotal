@@ -116,7 +116,7 @@ export type JcodeCommandHost = Pick<
   | "historyPoints"
   | "jcodeHome"
   | "cotalMcpTools"
->;
+> & Partial<Pick<HostTurnState, "stopping">>;
 
 /** `host` is the host's turn state, read at each call: a bridge recovery replaces its client.
  *  `startTurn` runs the owner's turn; the host binds it once its turn closures exist. `idle` is
@@ -132,7 +132,11 @@ export function jcodeCommands(
   const native = jcodeNativeControls(host as never, cwd, idle);
   const modelChoices = jcodeModelChoices(host);
   const commands = buildCommandMap(host, startTurn);
-  const sessionSteer = jcodeSessionSteer(host, () => host.ownDaemon?.() ?? "the connector cannot yet say which daemon it launched");
+  // The host sets its daemon check at each launch. A host with none has no daemon to prove.
+  const sessionSteer = jcodeSessionSteer(host, {
+    reason: () => (host.ownDaemon ? host.ownDaemon.reason() : "the connector cannot yet say which daemon it launched"),
+    release: () => host.ownDaemon?.release(),
+  });
   host.sessionSteerChanged = sessionSteer.changed;
   const hasRuntimeCommands = (): boolean => typeof host.client?.supports === "function" && host.client.supports("runtime_commands");
 
