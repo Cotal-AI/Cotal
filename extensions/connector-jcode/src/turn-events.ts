@@ -8,9 +8,8 @@ import { settleNative } from "./turn-ledgers.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
 /** `turn_done` as Jcode's bridge sends it. SDK 1.1.0 declares only `session_id`; from 1.6.0 Jcode adds
- *  `success` and `stop_reason`, and every served release adds `pending_soft_interrupts` when some are
- *  still queued. */
-type TurnDone = { session_id: string; success?: boolean; stop_reason?: unknown; pending_soft_interrupts?: number };
+ *  `success` and `stop_reason`. */
+type TurnDone = { session_id: string; success?: boolean; stop_reason?: unknown };
 
 export function watchTurnEvents(
   connected: JcodeClient,
@@ -58,9 +57,7 @@ export function watchTurnEvents(
   // A terminal turn can fail or stop without a busy status. The stop names the session even when the
   // following error does not. Keep it until turn_done, without changing admission state.
   connected.on("turn_stopped", (event: AnyApiEvent) => {
-    if (event.ev !== "turn_stopped" || !hostState.sessionId || event.session_id !== hostState.sessionId) return;
-    // A host run's stop settles the carry it took (`settleHostRun`); its own run closes from run().
-    if (hostState.hostRun) return void (hostState.hostRunEnd && (hostState.hostRunEnd.stopped = true));
+    if (event.ev !== "turn_stopped" || hostState.hostRun || !hostState.sessionId || event.session_id !== hostState.sessionId) return;
     nativeStop = { sessionId: hostState.sessionId, reason: String(event.reason) };
     if (event.reason === "failure")
       tuiTurnError = { sessionId: hostState.sessionId, error: new Error("Jcode reported that the terminal turn failed.") };
@@ -83,14 +80,13 @@ export function watchTurnEvents(
     if (condition) relayTurnCondition(condition);
   });
   /** A native turn's end settles its own deliveries now, before any later turn's frame. Acked only
-   *  on a clean, complete end: no stop or error seen, `success` true where Jcode sends it, and no
-   *  soft interrupt left queued. With some still queued, the next native turn's end settles them. */
+   *  on a clean end: no stop or error seen, and `success` true where Jcode sends it. */
   const endNativeTurn = (event: TurnDone): void => {
     const failure = tuiTurnError?.sessionId === event.session_id ? tuiTurnError.error : undefined;
     const stop = nativeStop?.sessionId === event.session_id ? nativeStop.reason : event.success === false ? String(event.stop_reason ?? "unknown") : undefined;
     const error = failure ?? (stop === undefined ? undefined : new Error(`Jcode reported that the terminal turn stopped: ${stop}.`));
     closeEventRun(error);
-    settleNative(hostState, agent, error ? "release" : (event.pending_soft_interrupts ?? 0) > 0 ? "carry" : "ack");
+    settleNative(hostState, agent, error ? "release" : "ack");
   };
   connected.on("turn_done", (event: ApiEvent) => {
     if ("session_id" in event && event.session_id === hostState.sessionId) {
@@ -101,11 +97,6 @@ export function watchTurnEvents(
       // sends a failed turn's error just before its turn_done, so closing here would close that turn
       // as finished.
       if (!hostState.hostRun) endNativeTurn(event as TurnDone);
-      else if (hostState.hostRunEnd) {
-        const done = event as TurnDone;
-        hostState.hostRunEnd.stopped ||= done.success === false;
-        hostState.hostRunEnd.pending = done.pending_soft_interrupts ?? 0;
-      }
       tuiTurnError = nativeStop = undefined;
       idle();
     }

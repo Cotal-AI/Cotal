@@ -32,7 +32,7 @@ import { watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 import type { JcodeDaemon, JcodeSessionSteer } from "./session-steer.js";
 import { retireOnLostReply, steerGate, stoppedBeforeTurn } from "./session-steer-host.js";
-import { acceptedKey, settleHostRun, takeCarry, type NativeLedger } from "./turn-ledgers.js";
+import { acceptedKey, type NativeLedger } from "./turn-ledgers.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -59,10 +59,6 @@ export interface HostTurnState {
   surfacedIds: string[];
   /** What the session accepts while no host run is dispatched: the native turn's, settled by its end. */
   native: NativeLedger;
-  /** The carry the dispatched host run took, which its end settles. */
-  hostCarry: string[];
-  /** What Jcode reported of the dispatched host run's end: a stop, and soft interrupts still queued. */
-  hostRunEnd?: { stopped?: boolean; pending?: number };
   plainSends: number;
   nativeTreePreserved: boolean;
   unsettledLapsedDispatches: number;
@@ -311,7 +307,6 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // model rejected it, so never retry it.
     hostState.pendingKickoff = undefined;
     hostState.hostRun = true;
-    takeCarry(hostState);
     const ownSend = ++hostState.plainSends;
     const dispatched = turnClient!.run(hostState.sessionId!, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
     // Keep a failed dispatch from surfacing as an unhandled rejection while it is only being
@@ -402,7 +397,10 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // A directed DM can be accepted into Jcode's persistent soft-interrupt queue while this run is
       // active. Wait for that request to settle before reading the exact containing-turn ledger.
       await hostState.steerSettled;
-      settleHostRun(hostState, agent);
+      const committed = hostState.surfacedIds;
+      hostState.surfacedIds = [];
+      if (committed.length) agent.drainInboxDeliveries(committed);
+      agent.releaseInFlight(committed);
       // A turn that SUCCEEDS clears the backoff: the next failure starts from the short delay again
       // rather than inheriting a penalty the seat has already recovered from.
       hostState.errorRetryMs = ERROR_RETRY_INITIAL_MS;
@@ -462,8 +460,6 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   /** The end of a host-owned turn: its presence, then the next drive or the paced retry. */
   const endHostTurn = async (turnClient: JcodeClient | undefined): Promise<void> => {
     hostState.hostRun = hostState.turnActive = false;
-    hostState.hostRunEnd = undefined; // a failed run released its whole ledger, carry included
-    hostState.hostCarry = [];
     // Keep dispatch owned until the terminal presence write has selected this turn's yields.
     // Otherwise the next message can be accepted before that queued idle settles its goals.
     // The recovering client owns the one post-close redrive. An old turn that finishes after

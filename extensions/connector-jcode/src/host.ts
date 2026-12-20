@@ -231,7 +231,6 @@ export async function runJcodeHost(): Promise<void> {
    *  does not prove the model consumed it yet, so the turn boundary remains the sole ack site. */
   hostState.surfacedIds = [];
   hostState.native = { ids: [] }; // what a native turn took in, settled by that turn's own end
-  hostState.hostCarry = [];
   /** Plain sends written on the host's connection. Jcode reports a busy refusal as a session error
    *  with no request id, and that error also ends the run already in flight. A run can attribute
    *  the refusal to its own send only when no later plain send was written. */
