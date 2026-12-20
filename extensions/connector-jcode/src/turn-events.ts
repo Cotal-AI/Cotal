@@ -66,6 +66,7 @@ export function watchTurnEvents(
     // The host's own run closes from run(); its stop decides only the deliveries Jcode named into it.
     if (hostState.hostTurnOpen) return void (hostState.hostRunStopped = true);
     nativeStop = { sessionId: hostState.sessionId, reason: String(event.reason) };
+    handovers.nativeEnded();
     if (event.reason === "failure")
       tuiTurnError = { sessionId: hostState.sessionId, error: new Error("Jcode reported that the terminal turn failed.") };
   });
@@ -80,8 +81,12 @@ export function watchTurnEvents(
     if (hostState.turnActive && native && hostState.sessionId &&
         ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
       tuiTurnError = { sessionId: hostState.sessionId, error };
-    // A native turn's failure releases its own deliveries, whatever a waiting host prompt holds.
-    if (native) settleNative(hostState, agent, "release");
+    // A native turn's failure releases its own deliveries, whatever a waiting host prompt holds, and
+    // any held before an attach reply that it may have taken.
+    if (native) {
+      settleNative(hostState, agent, "release");
+      handovers.nativeEnded();
+    }
     if (hostState.driving) return;
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
@@ -111,7 +116,10 @@ export function watchTurnEvents(
       // The host's own turn closes its run when run() settles, with the error if it failed. Jcode
       // sends a failed turn's error just before its turn_done, so closing here would close that turn
       // as finished.
-      if (!hostState.hostTurnOpen) endNativeTurn(event as TurnDone);
+      if (!hostState.hostTurnOpen) {
+        handovers.nativeEnded();
+        endNativeTurn(event as TurnDone);
+      }
       // The host run's outcome and deliveries are fixed at its own terminal frame. Every later frame
       // of the same read, such as a turn Jcode starts and fails, is the next turn's.
       else hostState.hostRunEnd = { stopped: hostState.hostRunStopped === true || (event as TurnDone).success === false, taken: handovers.takeHostTaken() };
