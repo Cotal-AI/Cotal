@@ -102,6 +102,9 @@ export interface HostTurnState {
   sessionSteerChanged?: () => void;
   /** The turn watcher's own report that a native turn runs, apart from the host's `turnActive`. */
   nativeTurn?: boolean;
+  /** Counts the native busy and idle changes the turn watcher applied, so a recovery can tell whether
+   *  any came after its attach reply. */
+  nativeStateChanges?: number;
   /** An owner turn given back unsent because a session steer held the seat; `drive` runs it first. */
   parkedPrompt?: HostPrompt;
   /** A `session-steer` request on this client was released with no reply. Its late reply could reach

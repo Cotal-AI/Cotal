@@ -1708,8 +1708,8 @@ console.log("a cancel's answer is matched to the cancel it answers (AN3)");
 console.log("a same-daemon recovery watches before it attaches (AG4)");
 /** A bridge on a real socket, read by the SDK's own decoder: it answers hello and attach_session, and
  *  answers every cancel not_queued. `sameRead` writes the frame with the `attached` reply, in one write;
- *  `beforeReply` writes its frame ahead of the reply in that same write. */
-async function fakeBridge(sameRead?: Record<string, unknown>, beforeReply?: Record<string, unknown>) {
+ *  `beforeReply` writes its frame ahead of the reply in that same write. `status` is the attach's snapshot. */
+async function fakeBridge(sameRead?: Record<string, unknown>, beforeReply?: Record<string, unknown>, status = "busy") {
   const dir = mkdtempSync(join(tmpdir(), "jcode-endpoint-"));
   const path = join(dir, "api.sock");
   let conn: Socket | undefined;
@@ -1724,7 +1724,7 @@ async function fakeBridge(sameRead?: Record<string, unknown>, beforeReply?: Reco
         buffer = buffer.slice(at + 1);
         if (frame.req === "hello") send({ reply_to: frame.id, ev: "hello_ok", version: 1, server: "fake-bridge", capabilities: ["soft_interrupt_ids"] });
         else if (frame.req === "attach_session")
-          send(...(beforeReply ? [beforeReply] : []), { reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status: "busy" } }, ...(sameRead ? [sameRead] : []));
+          send(...(beforeReply ? [beforeReply] : []), { reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status } }, ...(sameRead ? [sameRead] : []));
         else if (frame.req === "cancel_soft_interrupts") send({ reply_to: frame.id, ev: "soft_interrupts_cancelled", cancelled: [], not_queued: frame.client_ids ?? [] });
       }
     });
@@ -1779,6 +1779,35 @@ for (const sessionId of ["", "session_other"]) {
   s.stop();
   await replacement.close();
   bridge.close();
+}
+
+console.log("the attach snapshot does not override newer activity (AN1)");
+{
+  const cases: Array<{ name: string; status: string; after?: Record<string, unknown>; before?: Record<string, unknown>; busy: boolean }> = [
+    { name: "an idle attach followed by native streaming in the same read: busy at redrive", status: "idle", after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
+    { name: "a processing attach followed by a clean turn_done in the same read: idle at redrive", status: "processing", after: { ev: "turn_done", session_id: SESSION, success: true }, busy: false },
+    { name: "control: an unchanged idle attach stays idle", status: "idle", busy: false },
+    { name: "control: an unchanged processing attach stays busy", status: "processing", busy: true },
+    { name: "control: a state frame before the reply does not beat the idle snapshot", status: "idle", before: { ev: "session_status", session_id: SESSION, status: "busy" }, busy: false },
+  ];
+  for (const c of cases) {
+    const s = seat();
+    s.hostState.briefed = true;
+    s.dm("Q");
+    s.frame("session_status", { status: "busy" });
+    const bridge = await fakeBridge(c.after, c.before, c.status);
+    s.hostState.instance = { socketPath: bridge.path } as never;
+    s.hostState.replyLost!(s.hostState.client!);
+    await tick(150);
+    const replacement = s.hostState.client as unknown as JcodeClient;
+    // The recovery's redrive runs once reconnecting clears: a busy seat defers Q, an idle one drives it.
+    const state = { reconnecting: s.hostState.reconnecting, turnActive: s.hostState.turnActive, nativeTurn: s.hostState.nativeTurn, driving: s.hostState.driving };
+    check(c.name, replacement !== (s.client as unknown) && !state.reconnecting && state.turnActive === c.busy && (state.nativeTurn === true) === c.busy, state);
+    check(c.busy ? `${c.name}: the queued host work waits` : `${c.name}: the queued host work is driven`, state.driving === !c.busy, state);
+    s.stop();
+    await replacement.close();
+    bridge.close();
+  }
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);

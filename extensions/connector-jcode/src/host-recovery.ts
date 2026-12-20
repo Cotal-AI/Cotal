@@ -4,7 +4,7 @@
  */
 import { type JcodeClient } from "@1jehuang/jcode-sdk";
 import { type InboxItem } from "@cotal-ai/connector-core";
-import { connectSteerClient } from "./steer-replies.js";
+import { connectSteerClient, onAttachReply } from "./steer-replies.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { BRIDGE_RECOVERY_WINDOW_MS, permanentBridgeRecoveryFailure } from "./host-support.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
@@ -25,6 +25,27 @@ const endingLineOf = (lastTurnError: string | undefined, reason: string, recover
     ? `[cotal-jcode] ${reason}${recoveryError === undefined ? "" : `: ${recoveryError}`}\n`
     : `[cotal-jcode] ${reason}; last turn error: ${lastTurnError}` +
       `${recoveryError === undefined ? "" : `; recovery error: ${recoveryError}`}\n`;
+
+/** Attach `client` to the host session within `deadline`. `newer` says whether the turn watcher
+ *  applied a native busy or idle change from a frame read after the `attached` reply, which the SDK
+ *  can deliver in the same read before this await resumes. */
+async function attachWithin(client: JcodeClient, hostState: HostTurnState, deadline: number): Promise<{ status: string; newer: boolean }> {
+  let atReply: number | undefined;
+  const disarm = onAttachReply(client, () => { atReply = hostState.nativeStateChanges ?? 0; });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const attached = await Promise.race([
+      client.attachSession(hostState.sessionId!),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("jcode connector: recovery attach exceeded its bounded window")), Math.max(1, deadline - Date.now()));
+      }),
+    ]);
+    return { status: attached.status, newer: atReply !== undefined && (hostState.nativeStateChanges ?? 0) !== atReply };
+  } finally {
+    disarm();
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /** Create the bridge recovery of one host session over its shared state. */
 export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecoveryDeps) {
@@ -108,19 +129,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           // holds every drive off it until the attach succeeds.
           hostState.client = replacement;
           watchClient(replacement);
-          const attachRemaining = Math.max(1, deadline - Date.now());
-          let attachDeadline: ReturnType<typeof setTimeout> | undefined;
-          let attached: Awaited<ReturnType<JcodeClient["attachSession"]>>;
-          try {
-            attached = await Promise.race([
-              replacement.attachSession(hostState.sessionId),
-              new Promise<never>((_, reject) => {
-                attachDeadline = setTimeout(() => reject(new Error("jcode connector: recovery attach exceeded its bounded window")), attachRemaining);
-              }),
-            ]);
-          } finally {
-            if (attachDeadline !== undefined) clearTimeout(attachDeadline);
-          }
+          const attached = await attachWithin(replacement, hostState, deadline);
           // A new connection cannot deliver an event for a request made on the old one, so whatever
           // lapsed sends were still outstanding there can no longer emit into this session's
           // listeners. That is the only boundary in this protocol that genuinely restores
@@ -134,8 +143,9 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           hostState.deferralStartedAt = undefined;
           hostState.deferralAnnounced = false;
           hostState.queuedTurnTierStopped = false;
-          // Do not redrive into a TUI turn that is still running.
-          if (preserveInstance) hostState.turnActive = hostState.nativeTurn = attached.status !== "idle";
+          // Do not redrive into a TUI turn that is still running. The snapshot is the session's state as
+          // of the reply; a native change the watcher read after the reply is newer and stands.
+          if (preserveInstance && !attached.newer) hostState.turnActive = hostState.nativeTurn = attached.status !== "idle";
           if (handovers.pending) { handovers.cancelLost(); releaseUnansweredSteers(); }
           writeJcodeDiagnostic(`[cotal-jcode] recovered private Harness connection for session ${hostState.sessionId}\n`);
           void agent.setStatus(hostState.turnActive ? "working" : "idle").catch(() => {});

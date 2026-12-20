@@ -1,9 +1,16 @@
 import { HarnessError, JcodeClient, unixSocketTransport, type ServerFrame } from "@1jehuang/jcode-sdk";
 import { recordMcpReadyEvents } from "./native-mcp.js";
 
+interface AttachMark {
+  id?: number;
+  /** The read so far after its last newline, while the reply is awaited. */
+  tail: string;
+  reply(): void;
+}
 interface SteerReplies {
   capture?: (id: number) => void;
   late: Map<number, (reply: ServerFrame) => void>;
+  attach?: AttachMark;
 }
 const replies = new WeakMap<JcodeClient, SteerReplies>();
 
@@ -22,9 +29,10 @@ export async function connectSteerClient(socketPath: string, requestTimeoutMs?: 
           // allocator of ids and the sole reader/correlator of replies, including partial chunks.
           const frame = JSON.parse(data) as { id: number; req: string };
           if (frame.req === "soft_interrupt" || frame.req === "cancel_soft_interrupts") state.capture?.(frame.id);
+          if (frame.req === "attach_session" && state.attach && state.attach.id === undefined) state.attach.id = frame.id;
           socket.write(data);
         },
-        onData: (listener) => socket.onData(listener),
+        onData: (listener) => socket.onData((chunk) => splitAtAttachReply(state, chunk, listener)),
         onClose: (listener) => socket.onClose(listener),
         close: () => socket.close(),
       },
@@ -36,6 +44,48 @@ export async function connectSteerClient(socketPath: string, requestTimeoutMs?: 
   registerSteerReplies(client, state);
   recordMcpReadyEvents(client);
   return client;
+}
+
+/** Hand `chunk` to the SDK's reader, cut right after the armed attach's reply line. The SDK hands a
+ *  reply with a waiter to the waiter, never to listeners, so the cut is where `reply` runs: after the
+ *  listeners saw every frame read before the reply and before any frame after it. */
+function splitAtAttachReply(state: SteerReplies, chunk: Buffer | string, read: (chunk: Buffer | string) => void): void {
+  const attach = state.attach;
+  if (attach?.id === undefined) return read(chunk);
+  const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+  const lines = attach.tail + text;
+  let start = 0;
+  for (let end = lines.indexOf("\n"); end !== -1; start = end + 1, end = lines.indexOf("\n", start)) {
+    if (!isReplyTo(lines.slice(start, end), attach.id)) continue;
+    const cut = end + 1 - attach.tail.length;
+    state.attach = undefined;
+    read(text.slice(0, cut));
+    attach.reply();
+    if (cut < text.length) read(text.slice(cut));
+    return;
+  }
+  attach.tail = lines.slice(start);
+  read(text);
+}
+
+function isReplyTo(line: string, id: number): boolean {
+  if (!line.includes("\"reply_to\"")) return false;
+  try {
+    return (JSON.parse(line) as { reply_to?: unknown }).reply_to === id;
+  } catch {
+    return false;
+  }
+}
+
+/** Call `reply` when the reply to `client`'s next `attach_session` is read, between the frames read
+ *  before it and those read after it. A client its transport does not observe never calls it. The
+ *  returned function disarms it. */
+export function onAttachReply(client: JcodeClient, reply: () => void): () => void {
+  const state = replies.get(client);
+  if (!state) return () => {};
+  const attach: AttachMark = { tail: "", reply };
+  state.attach = attach;
+  return () => { if (state.attach === attach) state.attach = undefined; };
 }
 
 /** A fresh observer state, before the client that writes through it exists. */

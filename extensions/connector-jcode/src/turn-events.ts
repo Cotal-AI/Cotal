@@ -22,6 +22,7 @@ export function watchTurnEvents(
   let nativeStop: { sessionId: string; reason: string } | undefined;
   const busy = (): void => {
     const started = !hostState.turnActive;
+    hostState.nativeStateChanges = (hostState.nativeStateChanges ?? 0) + 1;
     hostState.turnActive = true;
     hostState.nativeTurn = true;
     if (started && !hostState.driving) relayTurnCondition(null);
@@ -30,6 +31,7 @@ export function watchTurnEvents(
   const idle = (): void => {
     hostState.sessionSteerHold?.idle();
     const ended = hostState.turnActive;
+    hostState.nativeStateChanges = (hostState.nativeStateChanges ?? 0) + 1;
     hostState.turnActive = false;
     hostState.nativeTurn = false;
     // A host-owned run keeps driving through advisory idle pulses between tool rounds.
