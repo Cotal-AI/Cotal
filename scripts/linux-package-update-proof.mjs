@@ -20,7 +20,7 @@ import {
 } from './deb-package-helpers.mjs';
 import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
 import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
-import { authorityWord, bearerFailures, callerPlacesSource, cotalRouteFamiliesSource, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, framePlacesSource, managerReapCauses, consumerOpWord, consumerStreamWord, readerNameWord, receiptFails, refusalWords, requestMessageWord, seatStatusCounter, seatCrashFrame, seatEvents, seatExitWord, seatFaults, seatPinWord, seatWord, timerFired } from './linux-package-update-grade.mjs';
+import { authorityWord, bearerFailures, callerPlacesSource, cotalRouteFamiliesSource, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, framePlacesSource, managerReapCauses, consumerOpWord, consumerStreamWord, readerNameWord, receiptFails, refusalWords, requestMessageWord, seatStatusCounter, seatCrashFrame, seatEvents, seatExitWord, seatFaults, seatPinWord, switchWatch, seatWord, timerFired } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
@@ -159,6 +159,41 @@ function words(versions, before, now, withSeat) {
     seatPin: !withSeat ? 'none' : seatPinWord(before.seat, before.seat ? processIdentity(before.seat.pid) : undefined),
     daemonPath: now.workerUnits > 0 ? 'worker' : 'plain',
   };
+}
+
+// One status-watch over the switch (switchWatch in the grade module). Each push is the service's own cached snapshot, mapped to
+// the same words as a fixed reading; its seat pin is read when the push lands. Resolves once the first push arrived, so the
+// move starts only with the watch open; a watch that never answers leaves the word unread.
+async function openSwitchWatch(socket, { space, lifecycle, before, versions, movedAt }) {
+  const watch = switchWatch(() => (movedAt() ?? Date.now()) / 1000);
+  const client = createConnection(socket);
+  const id = randomUUID().replaceAll('-', '');
+  let buffer = '', first;
+  const opened = new Promise(resolve => { first = resolve; });
+  const word = value => ({ source: 'old', target: 'new', other: 'other', unread: 'absent' })[versionWord(value, versions)];
+  const take = status => {
+    const alive = processStillPresent(before.seat);
+    watch.push({ at: Date.now() / 1000, service: word(version(status?.version)), generation: generationWord(status),
+      seatLifecycle: seatWord(status, { space, name: firstSeat, lifecycle }), seatAlive: alive === true ? 'yes' : alive === false ? 'no' : 'unknown',
+      seatPin: seatPinWord(before.seat, before.seat ? processIdentity(before.seat.pid) : undefined) });
+  };
+  client.once('connect', () => client.write(`${JSON.stringify({ v: 1, id, op: 'status-watch' })}\n`));
+  client.setEncoding('utf8').on('data', chunk => {
+    buffer += chunk;
+    for (let end = buffer.indexOf('\n'); end !== -1; end = buffer.indexOf('\n')) {
+      const reply = parseJson(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      if (reply?.id !== id || !reply.ok || reply.event !== 'status') continue;
+      take(reply.result);
+      first();
+    }
+    if (buffer.length > 4 * 1024 * 1024) client.destroy();
+  });
+  client.once('error', () => {});
+  client.once('close', () => { watch.closed(); first(); });
+  setTimeout(first, 30_000).unref();
+  await opened;
+  return { result: watch.result, stop: () => { watch.stop(); client.destroy(); } };
 }
 
 const line = (label, w) => `${label}: service ${w.service}, restarted ${w.serviceRestarted}; manager ${w.manager}, process ${w.managerProcess}, `
@@ -461,12 +496,15 @@ async function prove(context) {
     const before = await reading(call, socket, space, lifecycle);
     before.seat = withSeat ? processIdentity(readPid(join(context.root, `${firstSeat}.pid`))) ?? null : null;
     assertRehearsal(before.serviceVersion === versions.source && before.service.pid && before.managerPresent, 'the service or Manager baseline is unavailable');
+    // Opened before the move, so the timer cannot fire before the watch is listening.
+    let movedAt;
+    const switchSeen = await openSwitchWatch(socket, { space, lifecycle, before, versions, movedAt: () => movedAt });
     setStage(`move N to N+1 by the ${route} route`);
     const since = Date.now();
     const moved = {};
     const authority = await move(route, call, say, Object.assign(moved, { versions }));
     say(`first-hop authority: ${authority}`);
-    const movedAt = Date.now();
+    movedAt = Date.now();
     const install = await readInstall(call, versions, say, moved.ownRun);
     setStage('read after the move');
     const config = join(env.XDG_CONFIG_HOME, 'cotal');
@@ -484,6 +522,8 @@ async function prove(context) {
       rows.push({ at: seconds, ...w });
       say(line(`at ${seconds} s`, w));
     }
+    // The fixed grid ends at 300 s, past the switch; the watch's held word needs its last push on N+1 with nothing waiting.
+    switchSeen.stop();
     let queued = null;
     if (withSeat) {
       setStage('release the seat and count the queued message');
@@ -497,7 +537,7 @@ async function prove(context) {
     // Read after the later turn, so a crash at any point up to now is in the seat's record.
     const faults = withSeat ? seatFaults(readOwned(connector.events)) : undefined;
     say('branch 2 (activation blocked): not observable from the log');
-    const graded = gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults } : {}), ...(moved.noAgent ? { noAgent: moved.noAgent } : {}) });
+    const graded = gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults, watch: switchSeen.result() } : {}), ...(moved.noAgent ? { noAgent: moved.noAgent } : {}) });
     for (const text of graded) say(text);
     if (receiptFails(graded)) process.exitCode = 1;
   } finally {

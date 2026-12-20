@@ -665,25 +665,75 @@ const gapWord = 'no-agents-field';
  * its process pin is the first reading's and the nearest readable readings before and after it are the same lifecycle. Returns
  * a failure, a reason it is not proven, and how many readings were bridged.
  */
-function continuity(rows, queued) {
+function seatContinuity(rows, label = '') {
   let bridged = 0, unproven;
   for (const [index, row] of rows.entries()) {
-    if (row.seatAlive !== 'yes') return { failed: `seat not alive at ${row.at} s`, bridged };
+    const at = `${row.at} s${label}`;
+    if (row.seatAlive !== 'yes') return { failed: `seat not alive at ${at}`, bridged };
     if (row.seatLifecycle !== gapWord) {
-      if (row.seatLifecycle !== 'same') return { failed: `seat lifecycle ${row.seatLifecycle} at ${row.at} s`, bridged };
+      if (row.seatLifecycle !== 'same') return { failed: `seat lifecycle ${row.seatLifecycle} at ${at}`, bridged };
       continue;
     }
-    if (row.seatPin === 'changed') return { failed: `seat process pin changed at ${row.at} s`, bridged };
+    if (row.seatPin === 'changed') return { failed: `seat process pin changed at ${at}`, bridged };
     const before = rows.slice(0, index).findLast(item => item.seatLifecycle !== gapWord);
     const after = rows.slice(index + 1).find(item => item.seatLifecycle !== gapWord);
-    if (row.seatPin !== 'same') unproven ??= `no agents field at ${row.at} s, and the seat process pin was not read`;
-    else if (!before) unproven ??= `no agents field at ${row.at} s, with no readable seat reading before it`;
-    else if (!after) unproven ??= `no agents field at ${row.at} s, with no readable seat reading after it`;
+    if (row.seatPin !== 'same') unproven ??= `no agents field at ${at}, and the seat process pin was not read`;
+    else if (!before) unproven ??= `no agents field at ${at}, with no readable seat reading before it`;
+    else if (!after) unproven ??= `no agents field at ${at}, with no readable seat reading after it`;
     // A neighbour that is not the same lifecycle fails on its own turn in this loop.
     else if (before.seatLifecycle === 'same' && after.seatLifecycle === 'same') bridged++;
   }
   // Each gap's nearest readable neighbours were checked; the later one fails above if it is not the same lifecycle.
-  return { failed: queuedFailure(queued), unproven, bridged };
+  return { unproven, bridged };
+}
+
+function continuity(rows, queued) {
+  const kept = seatContinuity(rows);
+  return kept.failed ? kept : { ...kept, failed: queuedFailure(queued) };
+}
+
+/**
+ * One status-watch over the switch. The proof opens it before the move can start and stops it after the fixed grid; the service
+ * pushes a status on every generation change, so the switch is seen as it happens rather than sampled. Only preparing and verifying
+ * rows are kept, apart from the fixed rows, so (b) never sees them. Its word: "watch held" when it lasted to the stop and its last
+ * push was the service on N+1 with nothing waiting, "watch dropped" when the stream ended before the stop, else unread. A row's
+ * `at` is pushed in seconds and read against `origin()`, the move's end.
+ */
+export function switchWatch(origin = () => 0) {
+  const rows = [];
+  let pushes = 0, last, stopped = false, dropped = false;
+  return {
+    push(row) {
+      if (stopped) return;
+      pushes++; last = row;
+      if (duringSwitch(row)) rows.push(row);
+    },
+    closed() { if (!stopped && pushes > 0) dropped = true; },
+    stop() { stopped = true; },
+    result() {
+      const word = pushes === 0 ? 'unread' : dropped ? 'watch dropped'
+        : stopped && last.service === 'new' && last.generation === 'none' ? 'watch held' : 'unread';
+      return { word, rows: rows.map(row => ({ ...row, at: Math.round(row.at - origin()) })) };
+    },
+  };
+}
+
+function watchLines(watch) {
+  const same = watch.rows.filter(row => row.seatLifecycle === 'same').length;
+  return [`switch readings: ${watch.rows.length} (watch)`, `switch watch: ${watch.word}`,
+    `watch switch rows: same ${same}, bridged by process pin ${seatContinuity(watch.rows, ' (watch)').bridged}`];
+}
+
+/** (c)'s verdict over the fixed rows and, when given, the switch watch's rows, which count as switch readings. */
+function continuityVerdict(kept, switched, watch) {
+  const watched = watch ? seatContinuity(watch.rows, ' (watch)') : undefined;
+  if (kept.failed) return `FAIL (${kept.failed})`;
+  if (watched?.failed) return `FAIL (${watched.failed})`;
+  if (kept.unproven) return `NOT PROVEN (${kept.unproven})`;
+  if (watched?.unproven) return `NOT PROVEN (${watched.unproven})`;
+  if (watch && watch.word !== 'watch held' && watch.rows.length === 0)
+    return `NOT PROVEN (switch watch ${watch.word === 'unread' ? 'unread' : 'dropped'} before any switch push)`;
+  return switched + (watch?.rows.length ?? 0) === 0 ? 'NOT PROVEN (no reading during the switch)' : 'PASS';
 }
 
 function managerLine(row) {
@@ -752,7 +802,7 @@ export function receiptFails(lines) {
 }
 
 /** The receipt's lines, in order: (a) and its scope, (b) with its Manager and connector lines, then (c). */
-export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal, managerLog, seatFaults: faults, reapCauses }) {
+export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal, managerLog, seatFaults: faults, reapCauses, watch }) {
   const lines = [];
   if (route === 'timer') {
     lines.push('timer schedule: shortened by a drop-in for this proof; the shipped calendar was not exercised');
@@ -780,6 +830,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   lines.push(seatReadings(rows));
   const switched = rows.filter(duringSwitch).length;
   lines.push(`readings during the switch: ${switched}`);
+  if (watch) lines.push(...watchLines(watch));
   lines.push(`readings whose status had no agents field: ${rows.filter(row => row.seatLifecycle === 'no-agents-field').length}`);
   const kept = continuity(rows, queued);
   lines.push(`bridged by process pin: ${kept.bridged}`);
@@ -789,8 +840,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
     lines.push(`seat exit: ${queued.seatExit ?? 'unread'}`);
   }
   if (held) lines.push(`held delivery (not graded): replies ${held.replies}, delivery count ${held.deliveryCount ?? 'unread'}`);
-  const verdict = kept.failed ? `FAIL (${kept.failed})` : kept.unproven ? `NOT PROVEN (${kept.unproven})`
-    : switched === 0 ? 'NOT PROVEN (no reading during the switch)' : 'PASS';
+  const verdict = continuityVerdict(kept, switched, watch);
   lines.push(`(c) same seat at every sampled read, queued message received once by the same lifecycle: ${verdict}`);
   if (verdict === 'PASS' && faults?.cardRole === 'no role (bind skipped)')
     lines.push('(c) note: the role bind was not exercised (no role on the card, so the seat skipped the TASK bind); this PASS does not cover it');

@@ -1078,12 +1078,12 @@ test('a watch that dropped or was unread before any switch push keeps (c) NOT PR
 test('the proof opens the watch before the move can start, stops it after the fixed grid, and hands its rows to the grade', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
-  const opened = proof.indexOf('const watch = await openSwitchWatch(');
+  const opened = proof.indexOf('const switchSeen = await openSwitchWatch(');
   assert.ok(opened > 0 && opened < proof.indexOf('const authority = await move(route'), 'opened before the timer is shortened');
   const grid = proof.indexOf('for (const seconds of readingTimes)');
-  assert.ok(proof.indexOf('watch.stop();') > grid, 'held through the fixed grid');
+  assert.ok(proof.indexOf('switchSeen.stop();') > grid, 'held through the fixed grid');
   assert.ok(proof.includes("op: 'status-watch'"));
-  assert.ok(proof.includes('gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults, watch: watch.result() } : {})'));
+  assert.ok(proof.includes('gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults, watch: switchSeen.result() } : {})'));
 });
 
 // A status answer that carried no agents field is counted on its own line, apart from continuity, so its return shows.
