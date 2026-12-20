@@ -97,9 +97,9 @@ function shipped(): string[] {
   return listed.filter(file => /\.(ts|mts|js|mjs)$/.test(file) && !file.includes("/smoke/") && !file.includes(".smoke.") && !file.includes("/dist/") && !file.includes("CHANGELOG"));
 }
 
-/** The 1-based lines of `text` that hold code matching `pattern`, split by whether they sit inside the top-level function whose declaration starts with `header` (it ends at the first closing brace in column 0). */
+/** The 1-based lines of `text` that hold code matching `pattern`, split by whether they sit inside the top-level function whose declaration starts with `header` (it ends at the first closing brace in column 0). An import statement names a builder without calling it, so its lines are blanked. */
 function linesByScope(text: string, header: string, pattern: RegExp): { inside: number[]; outside: number[] } {
-  const lines = text.split("\n");
+  const lines = text.replace(/^import\b[^;]*;/gm, statement => statement.replace(/[^\n]/g, "")).split("\n");
   const starts = lines.flatMap((line, index) => (line.startsWith(header) ? [index] : []));
   const start = starts[0];
   if (starts.length !== 1 || start === undefined) throw new Error(`expected exactly one declaration starting with ${header}, found ${starts.length}`);
@@ -127,14 +127,14 @@ export function censusCell(cell: Cell): Promise<void> {
     const readiness = linesByScope(text.get("implementations/auth/src/authority-client.ts") ?? "", "export function platformReadinessGrants(", BUILDER);
     ck.ok("that file calls a request row builder inside platformReadinessGrants", readiness.inside.length > 0);
     ck.eq("and no request row builder call in that file sits outside platformReadinessGrants", readiness.outside, []);
-    const probe = ["function a() {", "  return epRequestGrantRows(s, c, k);", "}", "", "export function platformReadinessGrants(s) {", "  const r = epCallerGrantRows(s, c, k);", "  return r;", "}", ""];
+    const probe = ["import { epRequestGrantRows, epCallerGrantRows } from \"x\";", "function a() {", "  return epRequestGrantRows(s, c, k);", "}", "", "export function platformReadinessGrants(s) {", "  const r = epCallerGrantRows(s, c, k);", "  return r;", "}", ""];
     const inScope = linesByScope(probe.join("\n"), "export function platformReadinessGrants(", BUILDER);
-    ck.eq("control: a builder call inside the function is inside and one before it is outside", [inScope.inside, inScope.outside], [[6], [2]]);
+    ck.eq("control: a builder call inside the function is inside, one before it is outside and an import is neither", [inScope.inside, inScope.outside], [[7], [3]]);
     const after = linesByScope([...probe, "function b() {", "  return epServeGrantRows(s);", "}"].join("\n"), "export function platformReadinessGrants(", BUILDER);
-    ck.eq("control: a builder call after the function is outside", after.outside, [2, 11]);
+    ck.eq("control: a builder call after the function is outside", after.outside, [3, 12]);
     const commented = linesByScope([...probe, "// epServeGrantRows(s)"].join("\n"), "export function platformReadinessGrants(", BUILDER);
-    ck.eq("control: a commented call outside the function is skipped", commented.outside, [2]);
-    ck.ok("control: a missing declaration is refused", (() => { try { linesByScope(probe.slice(0, 3).join("\n"), "export function platformReadinessGrants(", BUILDER); return false; } catch { return true; } })());
+    ck.eq("control: a commented call outside the function is skipped", commented.outside, [3]);
+    ck.ok("control: a missing declaration is refused", (() => { try { linesByScope(probe.slice(0, 4).join("\n"), "export function platformReadinessGrants(", BUILDER); return false; } catch { return true; } })());
     ck.ok("control: the scan sees a builder call, a spelled subject and a signing call in a probe file",
       reads("const rows = epRequestGrantRows(space, cap, caller);", BUILDER) && reads("const s = `${p}.ep.one.x`;", INLINE) && reads("await encodeUser(name);", SIGNS));
     ck.ok("control: the scan skips a comment", !reads("// epRequestGrantRows(space, cap, caller)", BUILDER));
