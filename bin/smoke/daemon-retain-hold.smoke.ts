@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as admission from "../daemon/manager-admission.js";
 import { GenerationRefusalError, parseGenerationRefusalReason } from "../daemon/manager-children.js";
+import { generationRetries } from "../daemon/generation-retry.js";
+import type { ManagerChild } from "../daemon/manager-unit.js";
 import { decodeExternalFrame } from "../daemon/manager-supervisor.js";
 import { createHostedManagers, type Live } from "../daemon/manager.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -201,6 +203,35 @@ function managerStandIn() {
   check("m11: an abort that fails while a refused hold is given back goes to the retry loop under its own attempt, and stays recorded",
     failed !== undefined && failed !== "absent" && failed.includes("beta")
       && kept.length === 1 && kept[0]?.space === "alpha" && kept[0].attemptId === alphaHold?.attemptId && attempts.get(children[0]!) === alphaHold?.attemptId, { failed, kept, sent });
+}
+
+{
+  // The service's own retry loop, not a stub: a hold whose abort fails must be asked to end again under the same
+  // attempt. It retries only an attempt the map holds for that Manager, so a hold placed under any other id would
+  // be silently dropped. The cell waits for the second abort frame itself; it asserts no time.
+  const { live, children } = hosted("alpha", "beta");
+  const aborts: string[] = [];
+  let abortsFailed = 0;
+  const { sent, call } = channel(async (child, op) => {
+    if (child === children[1] && op === "hold-service") throw new GenerationRefusalError("hold-service", parseGenerationRefusalReason("effect-in-flight"));
+    if (child === children[0] && op === "abort") {
+      aborts.push(sent.at(-1)!.attemptId);
+      if (abortsFailed++ === 0) throw new Error("hosted Manager did not confirm the generation request; retrying without stopping it");
+    }
+  });
+  const attempts = new Map<Child, string>();
+  const queue = (operation: () => Promise<void>) => operation();
+  const retries = generationRetries(attempts as unknown as Map<ManagerChild, string>, ((child: Child, attemptId: string, op: string) => call(child, attemptId, op)) as never,
+    queue, child => (child as unknown as Child).name, error => String(error), () => {});
+  try {
+    const failed = holdRetainedSeats ? await attempt("m11r", () => holdRetainedSeats(live, attempts, call, retries as unknown as Retries)) : "absent";
+    const alphaHold = sent.find(frame => frame.space === "alpha" && frame.op === "hold-service")?.attemptId;
+    // Bounded only so a missing retry ends the suite; the cell's verdict is the frame, not how long it took.
+    for (let i = 0; i < 300 && aborts.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 50));
+    check("m11r: the service's retry loop sends the failed abort again to the same Manager under the attempt that holds it, and forgets it once confirmed",
+      failed !== undefined && failed !== "absent" && aborts.length === 2 && aborts[0] === alphaHold && aborts[1] === alphaHold && !attempts.has(children[0]!),
+      { failed, alphaHold, aborts, attempts: [...attempts.values()] });
+  } finally { retries.close(); }
 }
 
 {
