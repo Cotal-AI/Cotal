@@ -16,13 +16,39 @@ export function authorityWord({ route, timerFired = false, jobStartedUnit = fals
   return 'not-reached';
 }
 
+// The units systemd's format_timespan writes, largest first (time-util.c v255 :531-541, time-util.h v255 :47-63), and how
+// many fraction digits it gives the one dotted part, which only a value under a minute has (:584-607).
+const timespanUnits = [
+  ['y', 31557600000000n], ['month', 2629800000000n], ['w', 604800000000n], ['d', 86400000000n], ['h', 3600000000n],
+  ['min', 60000000n], ['s', 1000000n, 6], ['ms', 1000n, 3], ['us', 1n],
+];
+
+/** A microsecond value as systemctl show prints it: plain digits, or a timespan such as "1month 10h 58min 18.541361s". */
+export function systemdMicroseconds(text) {
+  if (typeof text !== 'string') return undefined;
+  if (/^\d+$/.test(text)) return BigInt(text);
+  const parts = text.split(' ');
+  let total = 0n, next = 0;
+  for (const [index, part] of parts.entries()) {
+    const match = /^(\d+)(?:\.(\d+))?([a-z]+)$/.exec(part);
+    const unit = match && timespanUnits.findIndex(([suffix], at) => at >= next && suffix === match[3]);
+    if (!match || unit < 0) return undefined;
+    const [, size, digits] = timespanUnits[unit];
+    if (match[2] !== undefined && (match[2].length !== digits || index !== parts.length - 1)) return undefined;
+    total += BigInt(match[1]) * size + (match[2] === undefined ? 0n : BigInt(match[2]) * size / 10n ** BigInt(digits));
+    next = unit + 1;
+  }
+  return total;
+}
+
 /** Whether the timer itself started the scheduled unit: two complete reads, a new job, a later trigger and the job ended. */
 export function timerFired(before, after) {
   if (before?.complete !== true || after?.complete !== true) return false;
   if (!(before.InvocationID === '' || invocation.test(before.InvocationID ?? '')) || !invocation.test(after.InvocationID ?? '')) return false;
   if (after.InvocationID === before.InvocationID) return false;
-  if (!/^\d+$/.test(before.LastTriggerUSecMonotonic ?? '') || !/^\d+$/.test(after.LastTriggerUSecMonotonic ?? '')) return false;
-  if (BigInt(after.LastTriggerUSecMonotonic) <= BigInt(before.LastTriggerUSecMonotonic)) return false;
+  // systemctl prints this trigger as a timespan: its name holds "USec" and is not a timestamp (bus-print-properties.c v255 :107-113).
+  const [was, now] = [systemdMicroseconds(before.LastTriggerUSecMonotonic), systemdMicroseconds(after.LastTriggerUSecMonotonic)];
+  if (was === undefined || now === undefined || now <= was) return false;
   return ['inactive', 'failed'].includes(after.ActiveState);
 }
 
