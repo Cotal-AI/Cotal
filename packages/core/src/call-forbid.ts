@@ -51,7 +51,7 @@ function strings(value: unknown, what: string): string[] {
 }
 
 function forbidList(value: unknown): readonly CallForbid[] {
-  if (!Array.isArray(value) || !value.every((item) => typeof item === "object" && item !== null))
+  if (!Array.isArray(value) || !value.every((item): item is CallForbid => typeof item === "object" && item !== null))
     throw new Error("permissionsFor: callForbids must be an array of call forbids");
   return value;
 }
