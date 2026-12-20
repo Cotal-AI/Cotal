@@ -156,7 +156,7 @@ const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { stat
   const encryptedRemote = tplNow();
   live = { server: "10.1.2.3:4222", encrypted: false };
   const plainRemote = tplNow();
-  const refused = await lane.change(create("r".repeat(16), 77), budget(), caller({ runtimeId: "z".repeat(36) }));
+  const refused = await lane.change({ ...create("r".repeat(16), 77), runtimeId: "z".repeat(36) }, budget(), caller({ runtimeId: "z".repeat(36) }));
   live = { server: "127.0.0.1:4222", encrypted: false };
   const loopback = tplNow();
   await served.close();
