@@ -616,7 +616,8 @@ turns are released and never end `done`, and the waiting end goes out. While an 
 being written, the seat posts nothing, an owner's turn or command included, and takes no role
 request from its inbox; it goes on once the end is written. The owner's own prompt typed in OpenCode
 meanwhile goes in as typed and carries nothing. Once the seat's own session is deleted, the seat takes
-no role request and posts nothing into it again, whatever was waiting and whatever arrives later. Deleting the seat's own session
+no role request and posts nothing into it again, whatever was waiting and whatever arrives later.
+From then on, an owner's turn or command is refused `unavailable` because the session was deleted, and one already queued ends refused the same way. Deleting the seat's own session
 takes it `offline`, last, and never back to `idle`, also when the deletion arrives before the seat has
 adopted that session; a deletion of any other session changes nothing. The seat keeps at most 16
 deletions from before adoption; if more arrive, it can't show the adopted session is alive, so it goes
