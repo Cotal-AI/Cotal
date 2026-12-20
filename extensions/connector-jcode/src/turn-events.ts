@@ -14,9 +14,9 @@ type TurnDone = { session_id: string; success?: boolean; stop_reason?: unknown }
 export function watchTurnEvents(
   connected: JcodeClient,
   hostState: HostTurnState,
-  deps: Pick<HostTurnDeps, "agent" | "closeEventRun" | "relayTurnCondition" | "finishHostIdleTurn" | "publishInboundHealth" | "releaseUnansweredSteers">,
+  deps: Pick<HostTurnDeps, "agent" | "closeEventRun" | "relayTurnCondition" | "finishHostIdleTurn" | "publishInboundHealth" | "releaseUnansweredSteers" | "handovers">,
 ): void {
-  const { agent, closeEventRun, relayTurnCondition, finishHostIdleTurn, publishInboundHealth, releaseUnansweredSteers } = deps;
+  const { agent, closeEventRun, relayTurnCondition, finishHostIdleTurn, publishInboundHealth, releaseUnansweredSteers, handovers } = deps;
   let tuiTurnError: { sessionId: string; error: Error } | undefined;
   // Any stop Jcode reported for the native turn, whatever its reason: such a turn did not end cleanly.
   let nativeStop: { sessionId: string; reason: string } | undefined;
@@ -101,12 +101,15 @@ export function watchTurnEvents(
       // sends a failed turn's error just before its turn_done, so closing here would close that turn
       // as finished.
       if (!hostState.hostTurnOpen) endNativeTurn(event as TurnDone);
-      else if ((event as TurnDone).success === false) hostState.hostRunStopped = true;
-      // The host run's turn is closed on the wire: a later injection is another turn's.
+      // The host run's outcome and deliveries are fixed at its own terminal frame. Every later frame
+      // of the same read, such as a turn Jcode starts and fails, is the next turn's.
+      else hostState.hostRunEnd = { stopped: hostState.hostRunStopped === true || (event as TurnDone).success === false, taken: handovers.takeHostTaken() };
       hostState.hostTurnOpen = false;
       tuiTurnError = nativeStop = undefined;
-      // Each turn's end, host or native, cancels what no injection named. An advisory idle between
-      // a host run's tool rounds is not an end.
+      // A delivery the cancel answered not_queued that no injection named before this terminal is in
+      // no turn. Then each turn's end, host or native, cancels what no injection named. An advisory
+      // idle between a host run's tool rounds is not an end.
+      handovers.terminal();
       releaseUnansweredSteers();
       idle();
     }

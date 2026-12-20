@@ -11,7 +11,7 @@ import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 import { settleNative } from "./turn-ledgers.js";
 
 /** What bridge recovery reads from createHostTurns: host deps plus three of its sibling closures. */
-export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "handovers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
+export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "handovers" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
   drive: () => Promise<void>;
   unservedAutomatic: () => InboxItem[];
   watchClient: (connected: JcodeClient) => void;
@@ -28,7 +28,7 @@ const endingLineOf = (lastTurnError: string | undefined, reason: string, recover
 
 /** Create the bridge recovery of one host session over its shared state. */
 export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecoveryDeps) {
-  const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, handovers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
+  const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, handovers, releaseUnansweredSteers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
 
   const endingLine = (reason: string, recoveryError?: string): string => endingLineOf(hostState.lastTurnError, reason, recoveryError);
 
@@ -62,23 +62,25 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.turnActive = hostState.nativeTurn = false;
     hostState.driving = false;
     hostState.nativeTreePreserved = preserveInstance;
-    handovers.releaseAll(); // the connection that would cancel them is the one being replaced
+    // A kept daemon keeps its queue, so its handovers stay open and are cancelled by id on the new
+    // connection. A replaced daemon took its queue with it.
+    if (!preserveInstance) handovers.releaseAll();
+    const kept = handovers.heldKeys();
     if (!preserveInstance) {
       agent.releaseInFlight(hostState.surfacedIds);
       hostState.surfacedIds = []; // a new tree redrives the durable batch, unlike a client-only replacement
       settleNative(hostState, agent, "release");
     }
-    // Same reasoning: the replacement redrives the durable batch, so reservations held against the
-    // lost bridge must not keep those items unselectable on the new one.
-    //
-    // This one IS a true wholesale wipe, unlike the new-turn boundary, and the difference is the
-    // point. Here the bridge itself is gone, so every outstanding handover is dead by definition:
-    // each one's own release checks `client !== current` and returns without promoting, so nothing
-    // is in flight that could still land. At the new-turn boundary the bridge is alive and the
-    // handover may still be awaiting acceptance, which is why that site re-derives instead.
-    for (const batch of heldReservations) agent.releaseInFlight([...batch]);
-    heldReservations.clear();
-    hostState.reservedIds = new Set();
+    // The replacement redrives the durable batch, so reservations held against the lost bridge must
+    // not keep those items unselectable on the new one. The exception is a batch an open handover
+    // still holds on a kept daemon: its words may still be in that daemon's queue, so it stays
+    // reserved until an injection names it or the cancel on the new connection releases it.
+    for (const batch of [...heldReservations]) {
+      if ([...batch].every((key) => kept.has(key))) continue;
+      agent.releaseInFlight([...batch]);
+      heldReservations.delete(batch);
+    }
+    hostState.reservedIds = new Set([...heldReservations].flatMap((batch) => [...batch]));
     void agent.setStatus("waiting").catch(() => {});
     let lastError: unknown;
     const deadline = Date.now() + BRIDGE_RECOVERY_WINDOW_MS;
@@ -132,6 +134,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           // The initial native state event can arrive before watchClient is installed.
           // Do not redrive into a TUI turn that is still running.
           if (preserveInstance) hostState.turnActive = hostState.nativeTurn = attached.status !== "idle";
+          if (handovers.pending) releaseUnansweredSteers();
           writeJcodeDiagnostic(`[cotal-jcode] recovered private Harness connection for session ${hostState.sessionId}\n`);
           void agent.setStatus(hostState.turnActive ? "working" : "idle").catch(() => {});
           break;

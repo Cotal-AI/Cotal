@@ -7,7 +7,7 @@ import { type ChildProcess } from "node:child_process";
 import { HarnessError, type JcodeClient, type ApiEvent, type ImageAttachment, type LaunchedInstance, type TurnResult } from "@1jehuang/jcode-sdk";
 import { type PresenceCondition } from "@cotal-ai/core";
 import { randomUUID } from "node:crypto";
-import { SOFT_INTERRUPT_IDS, type SoftHandovers } from "./soft-handover.js";
+import { SOFT_INTERRUPT_IDS, sendHandover, type SoftHandovers } from "./soft-handover.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import {
   FALLBACK_INITIAL_MS,
@@ -64,6 +64,8 @@ export interface HostTurnState {
   native: NativeLedger;
   /** Jcode reported a stop for the dispatched host run, or ended it with `success: false`. */
   hostRunStopped?: boolean;
+  /** Fixed at the host run's `turn_done`: whether it stopped, and the deliveries Jcode named into it. */
+  hostRunEnd?: { stopped: boolean; taken: Set<string> };
   plainSends: number;
   nativeTreePreserved: boolean;
   unsettledLapsedDispatches: number;
@@ -315,6 +317,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     hostState.pendingKickoff = undefined;
     hostState.hostRun = hostState.hostTurnOpen = true;
     hostState.hostRunStopped = false;
+    hostState.hostRunEnd = undefined;
     const ownSend = ++hostState.plainSends;
     const dispatched = turnClient!.run(hostState.sessionId!, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
     // Keep a failed dispatch from surfacing as an unhandled rejection while it is only being
@@ -405,11 +408,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // A directed DM can be accepted into Jcode's persistent soft-interrupt queue while this run is
       // active. Wait for that request to settle before reading the exact containing-turn ledger.
       await hostState.steerSettled;
-      // A delivery Jcode named into this run is acked only on a clean end, as a native turn's is.
-      const steered = handovers.takeHostTaken();
+      // A delivery Jcode named into this run is acked only on a clean end, as a native turn's is. Both
+      // were fixed at the run's own turn_done.
+      const end = hostState.hostRunEnd ?? { stopped: hostState.hostRunStopped === true, taken: handovers.takeHostTaken() };
       const committed = hostState.surfacedIds;
       hostState.surfacedIds = [];
-      const acked = hostState.hostRunStopped ? committed.filter((key) => !steered.has(key)) : committed;
+      const acked = end.stopped ? committed.filter((key) => !end.taken.has(key)) : committed;
       if (acked.length) agent.drainInboxDeliveries(acked);
       agent.releaseInFlight(committed);
       // A turn that SUCCEEDS clears the backoff: the next failure starts from the short delay again
@@ -421,6 +425,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       if (mentionWake && hostState.pendingMentionWake === mentionWake) hostState.pendingMentionWake = undefined;
     } catch (error) {
       handovers.takeHostTaken();
+      hostState.hostRunEnd = undefined;
       prompt.accepted?.(error);
       closeEventRun(error as Error);
       await events?.settled();
@@ -540,14 +545,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         // turn's end settles them. NOT gated: the reply is correlated by its own id.
         const id = `cotal-${randomUUID()}`;
         handovers.add(id, keys, releaseReservation);
-        try {
-          await current.requestOk({ req: "soft_interrupt", session_id: hostState.sessionId, content: injection, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]);
-        } catch (error) {
-          // A timeout drops only the SDK waiter: Jcode may still take the words, and names them if it
-          // does. A refusal or closed connection queued nothing.
-          if (!(error instanceof HarnessError && error.code === "timeout")) handovers.refused(id);
-          throw error;
-        }
+        const request = { req: "soft_interrupt", session_id: hostState.sessionId, content: injection, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0];
+        await sendHandover(handovers, current, id, request);
         // The live session took it. Whatever made a previous handoff fail is over, so the fallback
         // tier stands down and the next batch uses the cheap mid-turn path again.
         hostState.softInterruptFailed = false;

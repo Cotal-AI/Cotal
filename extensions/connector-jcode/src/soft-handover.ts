@@ -4,13 +4,15 @@
  * the point the daemon added it, `turn_start` for a turn it started and `B`, `C` or `D` inside a
  * running one. That turn's end settles the delivery. The request's reply proves only that the bridge
  * got it, and the host's write time plays no part. At each turn's end the ids no injection named are
- * cancelled by id, and whatever the cancel leaves is released unacked, so nothing of this host's
- * stays queued in Jcode across a turn's end. Every served release, 1.0.0 to 1.11.8, echoes the id at
- * every injection point and serves the cancel by id under the `soft_interrupt_ids` capability.
+ * cancelled by id. `cancelled` releases an id at once. `not_queued` does not prove the words are gone:
+ * Jcode drains its queue before it sends the injection that names them, so the id stays held until an
+ * injection names it or the next terminal frame. Every served release, 1.0.0 to 1.11.8, echoes the id
+ * at every injection point and serves the cancel by id under the `soft_interrupt_ids` capability.
  */
-import type { JcodeClient } from "@1jehuang/jcode-sdk";
+import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
 import type { MeshAgent } from "@cotal-ai/connector-core";
 import type { HostTurnState } from "./host-turns.js";
+import { withLateReply } from "./steer-replies.js";
 import { promoteAccepted } from "./turn-ledgers.js";
 
 /** The bridge capability that carries a soft interrupt's id and serves its cancel by id. */
@@ -19,10 +21,14 @@ export const SOFT_INTERRUPT_IDS = "soft_interrupt_ids";
 type Ledgers = Pick<HostTurnState, "surfacedIds" | "native" | "hostRun" | "hostTurnOpen">;
 type Settler = Pick<MeshAgent, "drainInboxDeliveries" | "releaseInFlight">;
 
-/** One handover: its inbox keys, and the release of their reservation. */
+/** One handover: its inbox keys, the release of their reservation, and whether a cancel answered
+ *  `not_queued` for it. */
 interface Handover {
   keys: string[];
   release(): void;
+  notQueued?: true;
+  /** Stops watching for the request's late reply. */
+  dispose?: () => void;
 }
 
 export class SoftHandovers {
@@ -36,10 +42,19 @@ export class SoftHandovers {
     this.open.set(id, { keys, release });
   }
 
-  /** The request under `id` was refused or never written: nothing was queued. */
+  /** The request under `id` watches for its late reply until `dispose`. */
+  watchLate(id: string, dispose: () => void): void {
+    const h = this.open.get(id);
+    if (h) h.dispose = dispose;
+    else dispose();
+  }
+
+  /** The request under `id` was refused or never written, or the words are gone: released. */
   refused(id: string): void {
-    this.open.get(id)?.release();
+    const h = this.open.get(id);
     this.open.delete(id);
+    h?.dispose?.();
+    h?.release();
   }
 
   /** `soft_interrupt_injected` named these ids at `point`: each delivery joins the turn the daemon
@@ -53,31 +68,54 @@ export class SoftHandovers {
       const h = typeof id === "string" ? this.open.get(id) : undefined;
       if (!h) continue;
       this.open.delete(id);
+      h.dispose?.();
       if (toHostRun) for (const key of h.keys) this.hostTaken.add(key);
       promoteAccepted(this.host, h.keys, toHostRun);
       h.release();
     }
   }
 
-  /** A turn ended. The ids no injection named yet are cancelled by id. Only the cancel's answer
-   *  releases: an id still unnamed when it arrives is released unacked, so the drive sends its
-   *  deliveries again as an ordinary prompt. Without an answer the words may still be queued in
-   *  Jcode, so the handover stays open until an injection names it, the connection is replaced or
-   *  the seat stops. Says whether any was released. */
-  async cancelUnnamed(client: JcodeClient | undefined, session: string | undefined): Promise<boolean> {
-    const ids = [...this.open.keys()];
-    if (!ids.length || !client || !session) return false;
-    const answer = await client.request({ req: "cancel_soft_interrupts", session_id: session, client_ids: ids } as Parameters<JcodeClient["request"]>[0])
-      .catch(() => undefined);
-    if ((answer as { ev?: unknown } | undefined)?.ev !== "soft_interrupts_cancelled") return false;
-    const left = ids.filter((id) => this.open.has(id));
-    for (const id of left) this.refused(id);
-    return left.length > 0;
+  /** A terminal frame arrived. Jcode names a drained interrupt before the terminal of the turn that
+   *  took it, so an id answered `not_queued` that no injection named by now is in no turn: released.
+   *  Says whether any was. */
+  terminal(): boolean {
+    const gone = [...this.open].filter(([, h]) => h.notQueued).map(([id]) => id);
+    for (const id of gone) this.refused(id);
+    return gone.length > 0;
   }
 
-  /** The connection is replaced or the seat stops: every open handover is released unacked. */
+  /** A turn ended. The ids no injection named and no cancel answered yet are cancelled by id on
+   *  `client`. `cancelled` releases at once; `not_queued`, or no mention, holds the id to the next
+   *  terminal frame. Without an answer the words may still be queued in Jcode, so the handover stays
+   *  open until an injection names it, the connection is replaced or the seat stops. Says whether
+   *  any was released. */
+  async cancelUnnamed(client: JcodeClient | undefined, session: string | undefined): Promise<boolean> {
+    const ids = [...this.open].filter(([, h]) => !h.notQueued).map(([id]) => id);
+    if (!ids.length || !client || !session) return false;
+    const answer = await client.request({ req: "cancel_soft_interrupts", session_id: session, client_ids: ids } as Parameters<JcodeClient["request"]>[0])
+      .catch(() => undefined) as { ev?: unknown; cancelled?: unknown } | undefined;
+    if (answer?.ev !== "soft_interrupts_cancelled") return false;
+    const cancelled = new Set(Array.isArray(answer.cancelled) ? answer.cancelled : []);
+    let released = false;
+    for (const id of ids) {
+      const h = this.open.get(id);
+      if (!h) continue;
+      if (cancelled.has(id)) {
+        this.refused(id);
+        released = true;
+      } else h.notQueued = true;
+    }
+    return released;
+  }
+
+  /** The daemon is replaced or the seat stops: every open handover is released unacked. */
   releaseAll(): void {
     for (const id of [...this.open.keys()]) this.refused(id);
+  }
+
+  /** The inbox keys open handovers still hold. */
+  heldKeys(): Set<string> {
+    return new Set([...this.open.values()].flatMap((h) => h.keys));
   }
 
   /** The dispatched host run ended: the deliveries Jcode named into it, which a stopped run's end
@@ -92,4 +130,35 @@ export class SoftHandovers {
   get pending(): boolean {
     return this.open.size > 0;
   }
+}
+
+/** Write the `soft_interrupt` of the handover under `id` through the SDK's public `request()`. A reply
+ *  of kind `error` is a refusal and releases the id; `ok` changes nothing, since only an injection
+ *  assigns a turn. A timeout drops only the SDK waiter: Jcode may still take the words, so the handover
+ *  stays open and a late correlated refusal still releases it. Rejects unless the reply is `ok`. */
+export async function sendHandover(
+  handovers: SoftHandovers,
+  client: JcodeClient,
+  id: string,
+  request: Parameters<JcodeClient["request"]>[0],
+): Promise<void> {
+  let dispose = (): void => {};
+  let reply: ServerFrame;
+  try {
+    const written = withLateReply(client, () => client.request(request), (late) => {
+      if (late.ev === "error") handovers.refused(id);
+    });
+    dispose = written.dispose;
+    reply = await written.request;
+  } catch (error) {
+    if (error instanceof HarnessError && error.code === "timeout") handovers.watchLate(id, dispose);
+    else handovers.refused(id);
+    throw error;
+  }
+  dispose();
+  if (reply.ev === "ok") return;
+  handovers.refused(id);
+  throw reply.ev === "error"
+    ? new HarnessError(String(reply.code ?? "internal"), String(reply.message ?? "soft interrupt refused"))
+    : new Error(`the bridge answered soft_interrupt with ${JSON.stringify(reply.ev)}`);
 }
