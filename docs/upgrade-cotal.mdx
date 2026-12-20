@@ -53,7 +53,7 @@ The Linux `.deb` and `.rpm` packages have no updater. In the bundled CLI, `cotal
 
 On any platform you can instead run the signed platform installer for Cotal Desktop.
 
-On Windows, run the newer `.exe` setup over the existing installation. If it refuses because a service hosts agents or a process uses the bundled runtime, save work, stop the named agents or close the named program, then retry. Newer-version setup restarts a service that was running and checks readiness. A stopped service stays stopped. Check `%LOCALAPPDATA%\CotalSetup\result.json` if the outcome is unclear. If setup left a partial installation, rerun current setup to finish it.
+On Windows, run the newer `.exe` setup over the existing installation. When agents are running, setup keeps them running through the update if none of their programs run from the Cotal installation and the installed background service supports it. Claude Code agents still need to be stopped for now, because their Cotal tools run from the installation. If it refuses because a service hosts agents or a process uses the bundled runtime, save work, stop the named agents or close the named program, then retry. Newer-version setup restarts a service that was running and checks readiness. A stopped service stays stopped. Check `%LOCALAPPDATA%\CotalSetup\result.json` if the outcome is unclear. If setup left a partial installation, rerun current setup to finish it.
 
 Services from before 0.157.8 do not support setup's graceful stop. After stopping their agents, use that installation's bundled CLI to run `cotal daemon uninstall --yes`, rerun setup, and reinstall the service if needed. Same-version maintenance, downgrades, and MSI installation do not use the newer-version `.exe` guard.
 
