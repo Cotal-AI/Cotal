@@ -884,6 +884,29 @@ function deliverySeat() {
   await settleAll();
   check("control: an end written normally runs its waiter once", ran === 1, ran);
 }
+{
+  // An ordinary turn end, with no send in flight, is held while its `idle` write is pending, as a
+  // deferred one is: a native prompt or a drive asking meanwhile waits for the write.
+  let write!: () => void;
+  let writes = 0;
+  // The first `idle` write is held until the cell resolves it; later ones resolve at once.
+  const gate = new IdleGate(() => 0, () => (writes++ === 0 ? new Promise<void>((resolve) => { write = resolve; }) : Promise.resolve()), async () => {});
+  let ended = false;
+  void gate.turnEnded().then(() => { ended = true; });
+  let releasedNow = false;
+  void gate.released().then(() => { releasedNow = true; });
+  let ran = 0;
+  const held = gate.holdsEnd(() => { ran++; });
+  await settleAll();
+  check("an ordinary end's pending write holds the gate, and released() waits for it", held && !ended && !releasedNow && ran === 0, { held, ended, releasedNow, ran });
+  write();
+  await settleAll();
+  check("once the write resolves, the waiter runs once, released() resolves, and the gate holds nothing",
+    ended && releasedNow && ran === 1 && !gate.holdsEnd(() => {}), { ended, releasedNow, ran });
+  await gate.turnEnded();
+  await settleAll();
+  check("control: a later end's write does not run that waiter again", ran === 1, ran);
+}
 
 // ── a delivered prompt is sent, whatever its POST answer (Z3) ──
 {

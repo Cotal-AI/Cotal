@@ -131,10 +131,11 @@ export class IdleGate {
     this.raised = true;
     void this.show("working");
   }
-  /** A turn ended. */
+  /** A turn ended. With no send in flight its end is written now, through the same path as a
+   *  deferred one, so {@link holdsEnd} and {@link released} cover it until it is written. */
   async turnEnded(): Promise<void> {
     if (this.inFlight() > 0) this.deferred = true;
-    else await this.turnEnd();
+    else await this.end();
   }
   /** A send settled. */
   settled(execution: ExecutionState): void {
@@ -184,14 +185,16 @@ export class IdleGate {
   private readonly waiters = new Set<() => void>();
   private end(): Promise<void> {
     this.writing = true;
-    this.ending = this.turnEnd().finally(() => {
+    const ending: Promise<void> = this.turnEnd().finally(() => {
+      if (this.ending !== ending) return; // a later end is being written, and its own write clears it
       this.writing = false;
       if (this.deferred) return;
       const waiting = [...this.waiters];
       this.waiters.clear();
       if (!this.gone) for (const w of waiting) w();
     });
-    return this.ending;
+    this.ending = ending;
+    return ending;
   }
   /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
    *  publishes nothing. A turn end it already deferred is a real one: it goes out now, as a turn end,
