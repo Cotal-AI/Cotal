@@ -10,7 +10,6 @@
  * at every injection point and serves the cancel by id under the `soft_interrupt_ids` capability.
  */
 import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
-import type { MeshAgent } from "@cotal-ai/connector-core";
 import type { HostTurnState } from "./host-turns.js";
 import { withLateReply } from "./steer-replies.js";
 import { promoteAccepted } from "./turn-ledgers.js";
@@ -19,7 +18,6 @@ import { promoteAccepted } from "./turn-ledgers.js";
 export const SOFT_INTERRUPT_IDS = "soft_interrupt_ids";
 
 type Ledgers = Pick<HostTurnState, "surfacedIds" | "native" | "hostRun" | "hostTurnOpen">;
-type Settler = Pick<MeshAgent, "drainInboxDeliveries" | "releaseInFlight">;
 
 /** One handover: its inbox keys, the release of their reservation, and whether a cancel answered
  *  `not_queued` for it. */
@@ -35,7 +33,7 @@ export class SoftHandovers {
   private readonly open = new Map<string, Handover>();
   /** Deliveries Jcode named into the dispatched host run, which its end settles by Y12's rule. */
   private hostTaken = new Set<string>();
-  constructor(private readonly host: Ledgers, private readonly agent: Settler) {}
+  constructor(private readonly host: Ledgers) {}
 
   /** A `soft_interrupt` under `id` carries `keys`, reserved until `release`. */
   add(id: string, keys: string[], release: () => void): void {

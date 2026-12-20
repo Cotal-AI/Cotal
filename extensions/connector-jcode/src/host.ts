@@ -240,7 +240,7 @@ export async function runJcodeHost(): Promise<void> {
   // A client-only recovery leaves accepted work owned by the same native session.
   // In particular an old run() rejecting on client close must not discard that ledger.
   hostState.nativeTreePreserved = false;
-  const handovers = new SoftHandovers(hostState, agent);
+  const handovers = new SoftHandovers(hostState);
   // At a turn's end, what Jcode named no turn for is cancelled by id and released.
   const releaseUnansweredSteers = (): void => void handovers.cancelUnnamed(hostState.client, hostState.sessionId)
     .then((released) => { if (released && !sessionBusy() && !hostState.reconnecting && hasDriveWork()) void drive(); });

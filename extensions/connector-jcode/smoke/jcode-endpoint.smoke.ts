@@ -199,7 +199,7 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
   const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.parkedPrompt !== undefined || jobs.length > 0 || inbox.length > 0;
   const sessionBusy = (): boolean => hostState.driving || hostState.turnActive || (hostState.sessionSteerHold?.inFlight() ?? 0) > 0;
-  const handovers = new SoftHandovers(hostState, agent);
+  const handovers = new SoftHandovers(hostState);
   // Registered as the shipped client is, so a timed-out soft interrupt's late reply reaches the host.
   registerSteerReplies(client as unknown as JcodeClient, client.replies as Parameters<typeof registerSteerReplies>[1]);
   const deps = {
