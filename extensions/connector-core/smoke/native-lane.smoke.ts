@@ -675,7 +675,9 @@ console.log("\ncold read");
     // Meanwhile a fresh first page of that kind faults and keeps no view. After it settles, a fresh first
     // page admits, and an action on one of its rows reaches the lookup that page wrote. Control: the
     // fence on mcp does not refuse a read of sessions.
-    const k = fake(["mcp", "sessions"], ["mcp-reconnect", "mcp-disable"]);
+    // The fixture carries out session-rename, which the fake's sessions row offers, so the control's
+    // sessions read can pass the row rules.
+    const k = fake(["mcp", "sessions"], ["mcp-reconnect", "mcp-disable", "session-rename"]);
     const r = open(k);
     const plain = k.read.bind(k);
     let lookup = new Map<string, string>();
@@ -745,6 +747,45 @@ console.log("\ncold read");
     k.read = plain;
     check("P38 a commit method that uses its page as receiver commits once and the page admits (control: a closure commit admits once)",
       method.ok && seen === 1 && closure.ok && closed === 1, [verdict(method), seen, verdict(closure), closed]);
+  }
+  {
+    // P40: the fence follows the commit's outcome through a thenable it is fulfilled with. The commit
+    // returns a thenable whose then calls its fulfil handler at once with a pending promise. A fresh mcp
+    // read faults until that inner promise settles; after it settles a fresh read admits. Control: the
+    // P36 cell above, with an ordinary pending promise.
+    const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+    const r = open(k);
+    const plain = k.read.bind(k);
+    let release!: () => void;
+    const inner = new Promise<void>((res) => { release = res; });
+    const eager = { then(fulfil: (v: unknown) => void) { fulfil(inner); } };
+    k.read = async (q) => ({ ...(await plain(q)), commit: (() => eager) as unknown as () => void });
+    const first = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    k.read = plain;
+    await flush();
+    const during = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    release();
+    await flush();
+    const after = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    check("P40 a thenable that fulfils at once with a pending promise keeps the fence up until that promise settles, then a fresh read admits (control: the P36 cell)",
+      !first.ok && first.code === "internal" && !during.ok && during.code === "internal" && after.ok,
+      [verdict(first), verdict(during), verdict(after)]);
+  }
+  {
+    // P41: the commit is called with Reflect.apply, not its own call property. A commit function whose
+    // own call is a function that does nothing still runs once, and its page admits. Control: P38's
+    // closure commit.
+    const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+    const r = open(k);
+    const plain = k.read.bind(k);
+    let ran = 0;
+    const commit = (() => { ran++; }) as (() => void) & { call?: unknown };
+    Object.defineProperty(commit, "call", { value: () => undefined });
+    k.read = async (q) => ({ ...(await plain(q)), commit });
+    const page = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    k.read = plain;
+    check("P41 a commit whose own call property does nothing still runs once and its page admits (control: P38's closure commit)",
+      page.ok && ran === 1, [verdict(page), ran]);
   }
   const h = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
   const q = open(h);
