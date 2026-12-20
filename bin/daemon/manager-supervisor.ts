@@ -3,16 +3,20 @@ import type { ManagerHost, ManagerPeer, SupervisorAttestation } from "./manager-
 
 const ATTEMPT = /^[A-Za-z0-9-]{1,64}$/;
 const GENERATION_OPS = ["inspect", "hold-workflows", "arm-workflow-gate", "hold-service", "release-custody", "prepare", "abort"];
+/** The reasons a `hold-service` may name; the Manager's serviceHoldRefusal gives each its words. */
+const HOLD_REASONS = ["update"];
 
 /** The external frame a hosted Manager unit accepts, rebuilt from only the fields it supports, or
  *  undefined for anything else: an unknown kind or op, a malformed attempt id, or a notice the unit
- *  raises itself (`machine-supervisor-changed`), which is never accepted as input. */
+ *  raises itself (`machine-supervisor-changed`), which is never accepted as input. A `hold-service` keeps a reason
+ *  it knows; an unknown reason is dropped and the hold still taken. */
 export function decodeExternalFrame(raw: Record<string, unknown>): Record<string, unknown> | undefined {
-  const { kind, attemptId, op } = raw;
+  const { kind, attemptId, op, reason } = raw;
   if (kind === "hello" || kind === "stop") return { kind };
   if (typeof attemptId !== "string" || !ATTEMPT.test(attemptId)) return undefined;
   if (kind === "machine-agents" || kind === "machine-connection" || kind === "machine-connectors") return { kind, attemptId };
-  if (kind === "machine-generation" && typeof op === "string" && GENERATION_OPS.includes(op)) return { kind, attemptId, op };
+  if (kind === "machine-generation" && typeof op === "string" && GENERATION_OPS.includes(op))
+    return { kind, attemptId, op, ...(op === "hold-service" && typeof reason === "string" && HOLD_REASONS.includes(reason) ? { reason } : {}) };
   return undefined;
 }
 

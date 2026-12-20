@@ -61,7 +61,8 @@ export class GenerationRefusalError extends Error {
 export type HostedGenerationWork = { seats: number; workflowsActive: boolean; workflowEffectInFlight?: boolean; knowsGate?: true; runId?: string };
 type StartupDeadline = { reason: string; lastLine?: string; log: (reason: string) => void };
 export interface HostedManagerChildren {
-  generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "arm-workflow-gate" | "hold-service" | "release-custody" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
+  /** `reason` goes only with a `hold-service`; a Manager that knows it tells refused work why it is held. */
+  generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "arm-workflow-gate" | "hold-service" | "release-custody" | "prepare" | "abort", reason?: "update") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
   stopChild: (l: Live, deadline?: StartupDeadline) => Promise<string | undefined>;
@@ -78,7 +79,7 @@ async function awaitChildExit(exited: Promise<void>, ms: number): Promise<boolea
 /** The child-control helpers over one daemon's hosted Managers. Bodies read their deps by the closure's names. */
 export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedManagerChildren {
   const { home, notify } = deps;
-  const generationCall: HostedManagerChildren["generationCall"] = (child, attemptId, op) => new Promise((resolve, reject) => {
+  const generationCall: HostedManagerChildren["generationCall"] = (child, attemptId, op, reason) => new Promise((resolve, reject) => {
     if (child instanceof ManagerUnit ? !child.connected : child.exitCode !== null || child.signalCode !== null) { resolve(undefined); return; }
     const finish = (error?: Error) => {
       clearTimeout(timer);
@@ -117,7 +118,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     const timeoutMs = op === "release-custody" ? 15_000 : 10_000;
     const timer = setTimeout(() => finish(op === "arm-workflow-gate" ? new GenerationRefusalError(op, "timed-out") : new Error("hosted Manager did not confirm the generation request; retrying without stopping it")), timeoutMs);
     child.on("message", receive);
-    child.send({ kind: "machine-generation", attemptId, op }, (error) => {
+    child.send({ kind: "machine-generation", attemptId, op, ...(reason ? { reason } : {}) }, (error) => {
       if (error) finish(op === "arm-workflow-gate" ? new GenerationRefusalError(op, "channel-unavailable") : new Error("hosted Manager parent channel is unavailable"));
     });
   });

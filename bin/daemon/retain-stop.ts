@@ -35,6 +35,10 @@ interface Deps {
   prepare(): Promise<boolean>;
   /** Re-verifies an already held handoff, or is absent when this worker cannot. */
   verify: (() => Promise<boolean>) | undefined;
+  /** Holds every hosted Manager's new seats for the update, after the check; gives back what it placed if it throws. */
+  holdSeats?: () => Promise<void>;
+  /** Gives back the seat holds; a hold a Manager does not confirm ending is asked again by the service. */
+  releaseSeats?: () => Promise<void>;
   abort(): void;
   /** Closes the service with the hosted Managers retained. */
   close(): Promise<void>;
@@ -45,6 +49,8 @@ interface Deps {
   holdMs?: number;
   commitBoundMs?: number;
   probeBoundMs?: number;
+  /** The platform the service runs on; defaults to this process's. Only Windows setup keeps agents through an update. */
+  platform?: string;
 }
 
 const TIMED_OUT = Symbol("timed out");
@@ -69,11 +75,16 @@ export function createRetainStop(deps: Deps) {
   let probing = false;
   let committed = false;
   let expiry: ReturnType<typeof setTimeout> | undefined;
+  // The seat holds are asked to end in the background; one a Manager does not confirm is asked again by the service.
+  const giveBack = () => {
+    void Promise.resolve().then(() => deps.releaseSeats?.()).catch(error => deps.log(`daemon: retaining stop could not release a seat hold: ${String(error)}`));
+    deps.abort();
+  };
   const release = () => {
     if (!holder) return;
     holder = undefined;
     clearTimeout(expiry);
-    deps.abort();
+    giveBack();
   };
   return {
     /** The op's handling for one connection; `closed` must be called when that connection closes. */
@@ -88,6 +99,7 @@ export function createRetainStop(deps: Deps) {
         let answered = false;
         let stage: "provenance" | "check" = "provenance";
         const work = async (): Promise<Refusal | "held" | undefined> => {
+          if ((deps.platform ?? process.platform) !== "win32") return ["HANDOFF_UNAVAILABLE", "this stop runs only on Windows; it was not stopped"];
           const observation = await observe();
           // Answered at the bound while the read ran: the check never starts.
           if (answered) return undefined;
@@ -106,10 +118,18 @@ export function createRetainStop(deps: Deps) {
             probing = false;
             return answered ? undefined : ["HANDOFF_UNAVAILABLE", `${error instanceof Error ? error.message : String(error)}; it was not stopped`];
           }
-          probing = false;
           // A late or orphaned `true` is given back here, once, by the check that took the fence.
-          if (held && (answered || gone())) { deps.abort(); return undefined; }
-          return held ? "held" : ["HANDOFF_UNAVAILABLE", "this service cannot keep all of its hosted Managers running; it was not stopped"];
+          if (held && (answered || gone())) { probing = false; deps.abort(); return undefined; }
+          if (!held) { probing = false; return ["HANDOFF_UNAVAILABLE", "this service cannot keep all of its hosted Managers running; it was not stopped"]; }
+          try { await deps.holdSeats?.(); }
+          catch (error) {
+            probing = false;
+            deps.abort();
+            return answered ? undefined : ["HANDOFF_UNAVAILABLE", `${error instanceof Error ? error.message : String(error)}; it was not stopped`];
+          }
+          probing = false;
+          if (answered || gone()) { giveBack(); return undefined; }
+          return "held";
         };
         const outcome = await new Promise<Refusal | "held" | undefined | typeof TIMED_OUT>(resolve => {
           const settle = (value: Refusal | "held" | undefined | typeof TIMED_OUT) => {
