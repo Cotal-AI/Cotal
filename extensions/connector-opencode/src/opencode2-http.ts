@@ -24,6 +24,15 @@ export class OpenCodeHttpError extends Error {
   }
 }
 
+/** OpenCode answered with `status`, and its body could not be read or decoded. The status is an
+ *  answer even though the body is lost. */
+export class OpenCodeBodyError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "OpenCodeBodyError";
+  }
+}
+
 /** The private server's authenticated HTTP API. */
 export type OpenCodeApi = <T>(path: string, init?: RequestInit, timeoutMs?: number, maxJsonBytes?: number) => Promise<T>;
 
@@ -36,7 +45,11 @@ export function privateOpenCodeApi(serverUrl: string, serverAuth: string): OpenC
       throw new OpenCodeHttpError(res.status, undefined, undefined, `OpenCode HTTP ${res.status}`);
     }
     if (res.status === 204) return undefined as T;
-    return (maxJsonBytes === undefined ? await res.json() : JSON.parse((await boundedBody(res, maxJsonBytes)).toString("utf8"))) as T;
+    try {
+      return (maxJsonBytes === undefined ? await res.json() : JSON.parse((await boundedBody(res, maxJsonBytes)).toString("utf8"))) as T;
+    } catch (error) {
+      throw new OpenCodeBodyError(res.status, `OpenCode HTTP ${res.status} for ${path}: the body could not be read: ${(error as Error).message}`);
+    }
   };
 }
 

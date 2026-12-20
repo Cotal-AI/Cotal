@@ -405,7 +405,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       : quiescing || agent.quiesced ? "this agent is asleep" : undefined,
     hook: () => {
       activeNativeHooks++;
-      idleGate.acquired();
+      idleGate.acquired(execution !== undefined);
       let held = true;
       return () => {
         if (!held) return;
