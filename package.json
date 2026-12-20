@@ -835,6 +835,7 @@
     "smoke:option-lane": "tsx extensions/connector-core/smoke/option-lane.smoke.ts",
     "smoke:native-lane": "tsx extensions/connector-core/smoke/native-lane.smoke.ts",
     "smoke:mcp-lane": "tsx extensions/connector-core/smoke/mcp-lane.smoke.ts",
+    "smoke:mcp-consent": "tsx packages/workspace/smoke/mcp-consent.smoke.ts",
     "smoke:mcp-change-contract": "tsx packages/core/smoke/mcp-change-contract.smoke.ts",
     "smoke:mcp-change-sealed": "tsx packages/core/smoke/mcp-change-sealed.smoke.ts",
     "smoke:claude-mcp-change": "tsx extensions/connector-claude-code/smoke/mcp-change.smoke.ts",

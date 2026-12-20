@@ -20,7 +20,7 @@ import {
   type McpPersistenceOffer, type McpTemplate, type McpTemplatesOutput, type NativeRuntime,
 } from "@cotal-ai/core";
 import { Confidential } from "./confidential.js";
-import { mayRun } from "./host-account.js";
+import { MCP_CONSENT_OFF, mayRun } from "./host-account.js";
 import { NATIVE_HARNESS_MS, NATIVE_REPLY_RESERVE_MS, type NativeBudget, type NativeCaller } from "./native-lane.js";
 
 /** One change as the connector carries it out. `resourceId` names a row of the latest
@@ -72,7 +72,7 @@ export interface McpRowView {
 
 const fail = (code: EpErrorCode, reason: McpChangeReason, outcome: McpFailure["outcome"] = "not-executed"): McpFailure => ({ ok: false, code, outcome, reason });
 const RUN_OPS = new Set<string>(["create", "enable"]);
-const SHARED = "This computer account has more than one Cotal owner, or Cotal can't tell; set up per-owner isolation to add or enable servers";
+const SHARED = MCP_CONSENT_OFF;
 const STUCK = "An earlier change did not return; restart the agent to change servers again";
 
 /** Whether `evidence` proves a change of this persistence and effect. */
@@ -298,4 +298,3 @@ function fieldsFit(d: McpDefinition, f: McpTemplate["fields"]): boolean {
   if (s.transport === "stdio") return (f.cwd || s.cwd === undefined) && (f.env || s.env === undefined);
   return f.headers || s.headers === undefined;
 }
-
