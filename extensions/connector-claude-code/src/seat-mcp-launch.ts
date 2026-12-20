@@ -59,9 +59,10 @@ export interface SeatMcpLaunchInput {
   readonly operator: readonly string[];
 }
 
-/** The digest an entry is passed with, to tell a later change to it. */
+/** The digest an entry is passed with, to tell a later change to it. A value that has no canonical
+ *  form gets a fixed digest, never a throw. */
 export function entryDigest(entry: unknown): string {
-  return createHash("sha256").update(canonicalJson(entry)).digest("hex");
+  try { return createHash("sha256").update(canonicalJson(entry)).digest("hex"); } catch { return "unreadable"; }
 }
 
 /** The names a saved reference may use: the approved `spawn.env` names Claude Code receives under that
@@ -73,13 +74,14 @@ function allowedRefs(envAllow: readonly string[], childEnv: Readonly<Record<stri
 /** The copy's servers and the report, from what the file holds now. */
 function check(path: string, input: SeatMcpLaunchInput, refs: ReadonlySet<string>): { servers: Record<string, unknown>; report: SeatMcpReport } {
   const operator = [...new Set(input.operator)];
-  const servers: Record<string, unknown> = {};
+  // Null-prototype maps: an entry named `__proto__` is an own key, never a prototype.
+  const servers = Object.create(null) as Record<string, unknown>;
   let snapshot;
-  try { snapshot = readSeatMcpLocked(path); } catch { return { servers, report: { unsafe: true, operator, entries: {} } }; }
-  const entries: SeatMcpReport["entries"] = {};
+  try { snapshot = readSeatMcpLocked(path); } catch { return { servers, report: { unsafe: true, operator, entries: Object.create(null) } }; }
+  const entries = Object.create(null) as SeatMcpReport["entries"];
   for (const [name, entry] of Object.entries(snapshot.servers)) {
     const verdict = storedEntryVerdict(name, entry, refs);
-    const left: LeftOut | undefined = operator.includes(name) ? "operator" : !input.consent ? "consent" : verdict === "passed" ? undefined : verdict;
+    const left: LeftOut | undefined = verdict === "rules" ? "rules" : operator.includes(name) ? "operator" : !input.consent ? "consent" : verdict === "passed" ? undefined : verdict;
     if (left) { entries[name] = { left, digest: entryDigest(entry) }; continue; }
     servers[name] = entry;
     entries[name] = { passed: entryDigest(entry) };

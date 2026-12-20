@@ -4,13 +4,17 @@
  * passes the rules of a create now, naming only the variables the launch allows.
  */
 import {
-  AGENT_MCP_ARGS_MAX, AGENT_MCP_ENV_NAME_PATTERN, AGENT_MCP_HEADER_NAME_PATTERN, AGENT_MCP_MAP_MAX, AGENT_MCP_NAME_PATTERN,
+  AGENT_CONTRACTS, AGENT_MCP_ARGS_MAX, AGENT_MCP_ENV_NAME_PATTERN, AGENT_MCP_HEADER_NAME_PATTERN, AGENT_MCP_MAP_MAX, AGENT_MCP_NAME_PATTERN,
   canonicalJson, mcpDefinitionDefect, type McpDefinition, type McpSlot,
 } from "@cotal-ai/core";
 import { McpRefused } from "@cotal-ai/connector-core";
 
 /** Cotal's own server names, never touched by a change from Cloud. */
 export const RESERVED = /^cotal(?:-|$)/;
+/** The scope Claude Code reports for a server from a `--mcp-config` file, the launch copy included
+ *  (the SDK's `McpServerStatus.source`; the recorded command-mod fixtures show `cotal` from the
+ *  launch's own config as `dynamic`). A live row in any other scope is a server of another source. */
+export const LAUNCH_CONFIG_SCOPE = "dynamic";
 const NAME = new RegExp(AGENT_MCP_NAME_PATTERN);
 const ENV_NAME = new RegExp(AGENT_MCP_ENV_NAME_PATTERN);
 const HEADER_NAME = new RegExp(AGENT_MCP_HEADER_NAME_PATTERN);
@@ -75,12 +79,26 @@ function referenced(d: McpDefinition): Set<string> {
   return new Set(Object.values(m ?? {}).flatMap((slot) => ("ref" in slot ? [slot.ref] : [])));
 }
 
+/** Placeholders that make a stored definition a whole create request, so the create's own closed
+ *  schema judges the definition. They carry no meaning of their own. */
+const CREATE_SHELL = { runtimeId: "stored-entry", key: "stored-entry-check", templates: "stored-entry-check", op: "create", persistence: "saved" };
+
+/** Whether `d` passes the schema a create's definition is validated with. */
+function createSchemaAccepts(d: McpDefinition): boolean {
+  return AGENT_CONTRACTS["mcp-change"].input.validate({ ...CREATE_SHELL, definition: d });
+}
+
 /** How a stored entry fares against the rules of a create now: it passes, it names a variable the
- *  launch does not allow or set (`ref`), or it breaks another rule (`rules`). */
+ *  launch does not allow or set (`ref`), or it breaks another rule (`rules`). Anything that throws while
+ *  judging it counts as `rules`, so one bad entry never stops the launch. */
 export function storedEntryVerdict(name: string, entry: unknown, refs: ReadonlySet<string>): "passed" | "ref" | "rules" {
+  try { return judge(name, entry, refs); } catch { return "rules"; }
+}
+
+function judge(name: string, entry: unknown, refs: ReadonlySet<string>): "passed" | "ref" | "rules" {
   if (!NAME.test(name) || RESERVED.test(name) || typeof entry !== "object" || entry === null || Array.isArray(entry)) return "rules";
   const d = definitionOf(name, entry as Record<string, unknown>);
-  if (!d || mcpDefinitionDefect(d)) return "rules";
+  if (!d || !createSchemaAccepts(d) || mcpDefinitionDefect(d)) return "rules";
   const rendered = (allowed: ReadonlySet<string>): string | undefined => {
     try { return canonicalJson(claudeServerConfig(d, allowed)); } catch { return undefined; }
   };

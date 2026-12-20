@@ -44,9 +44,10 @@ export function seatMcpPath(workspaceRoot: string | undefined, lifecycleUid: str
 }
 
 /** The servers a file holds, in an object with no prototype, the digest of its bytes and its identity.
- *  A missing file is an empty record. */
+ *  A missing file is an empty record. An entry's value is not checked here: each is judged on its own
+ *  where it is used, so one bad entry costs only itself. */
 export interface SeatMcpSnapshot {
-  readonly servers: Record<string, Record<string, unknown>>;
+  readonly servers: Record<string, unknown>;
   readonly digest: string;
   readonly identity: string;
 }
@@ -120,10 +121,7 @@ function serverMap(bytes: Buffer): SeatMcpSnapshot["servers"] {
   const servers = (parsed as { mcpServers?: unknown } | null)?.mcpServers;
   if (typeof servers !== "object" || servers === null || Array.isArray(servers)) throw new SeatMcpUnsafe();
   const out = Object.create(null) as SeatMcpSnapshot["servers"];
-  for (const [name, entry] of Object.entries(servers)) {
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new SeatMcpUnsafe();
-    out[name] = entry as Record<string, unknown>;
-  }
+  for (const [name, entry] of Object.entries(servers)) out[name] = entry;
   return out;
 }
 

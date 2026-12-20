@@ -23,7 +23,7 @@
  */
 import type { McpChangeCell, McpEvidence, McpPersistenceOffer, McpTemplate } from "@cotal-ai/core";
 import { McpRefused, type McpApplyRequest, type McpDispatcher } from "@cotal-ai/connector-core";
-import { RESERVED, claudeServerConfig } from "./claude-mcp-config.js";
+import { LAUNCH_CONFIG_SCOPE, RESERVED, claudeServerConfig } from "./claude-mcp-config.js";
 import { SeatMcpUnsafe, readSeatMcp, writeSeatMcp, type SeatMcpSnapshot } from "./seat-mcp-file.js";
 import type { SeatMcpReport } from "./seat-mcp-launch.js";
 import type { SavedServer } from "./seat-mcp-rows.js";
@@ -198,8 +198,6 @@ function sessionChanges(ask: NonNullable<ClaudeMcpOptions["ask"]>, owned: Map<st
   };
 }
 
-/** Settings scopes: a live row there is a server of Claude Code's own, never this seat's copy. */
-const SETTINGS_SCOPES = new Set(["user", "project", "local", "plugin", "managed", "enterprise", "claudeai"]);
 
 function savedChanges(file: SavedFile, live: ClaudeMcpOptions["live"], savedRow: NonNullable<ClaudeMcpOptions["savedRow"]>): Cell {
   const hooks = (fence: () => void, check: (before: SeatMcpSnapshot) => void) =>
@@ -217,7 +215,7 @@ function savedChanges(file: SavedFile, live: ClaudeMcpOptions["live"], savedRow:
     const rows = inventory.filter((s) => s.name === name);
     if (rows.length === 0) return true;
     const own = file.report?.entries[name];
-    return replacing && own !== undefined && "passed" in own && rows.every((s) => !SETTINGS_SCOPES.has(s.scope));
+    return replacing && own !== undefined && "passed" in own && rows.every((s) => s.scope === LAUNCH_CONFIG_SCOPE);
   };
   return {
     async create(r) {
