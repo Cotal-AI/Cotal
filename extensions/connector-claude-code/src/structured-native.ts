@@ -143,8 +143,11 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
   extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>,
   savedFile?: { path: string; report?: SeatMcpReport }): NativeDispatcher & {
   changed(): void; mcpRow(id: string): LiveServer | undefined; savedRow(id: string): SavedServer | undefined;
+  mcpLive(): Promise<LiveServer[] | undefined>; mcpComplete(): boolean;
 } {
   const salt = randomBytes(32);
+  // Whether the last `mcp_status` read returned an inventory list; saved create needs it.
+  let complete = false;
   let mcpIds = new Map<string, LiveServer>();
   let savedIds = new Map<string, SavedServer>();
   let notify: (() => void) | undefined;
@@ -166,6 +169,13 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
     changed() { notify?.(); },
     mcpRow: (id) => mcpIds.get(id),
     savedRow: (id) => savedIds.get(id),
+    mcpComplete: () => complete,
+    async mcpLive() {
+      let inventory: LiveServer[] | undefined;
+      try { inventory = mcpInventory(await ask({ subtype: "mcp_status" })); } catch { inventory = undefined; }
+      complete = inventory !== undefined;
+      return inventory;
+    },
     watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
     switch (query.kind) {
@@ -176,7 +186,12 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
         const nextSaved = new Map<string, SavedServer>();
         // Saved rows come from the file even when Claude Code gives no live list now.
         let live: NativeRow[];
-        try { live = mcpRows(await ask({ subtype: "mcp_status" }), salt, next); } catch (e) {
+        try {
+          const reply = await ask({ subtype: "mcp_status" });
+          live = mcpRows(reply, salt, next);
+          complete = mcpInventory(reply) !== undefined;
+        } catch (e) {
+          complete = false;
           if (!savedFile) throw e;
           live = [];
         }

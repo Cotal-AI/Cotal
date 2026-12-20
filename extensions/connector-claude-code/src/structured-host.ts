@@ -10,7 +10,7 @@ import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type Struc
 import { ClaudeStructuredTransport, StructuredRefused, record, structuredHandshakeRefusal } from "./structured-transport.js";
 import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
-import { mcpInventory, structuredNative } from "./structured-native.js";
+import { structuredNative } from "./structured-native.js";
 import { claudeMcp } from "./mcp-change.js";
 import { seatMcpAbsence, seatMcpFromEnv } from "./seat-mcp-launch.js";
 import { StructuredPrompts } from "./structured-prompts.js";
@@ -93,7 +93,8 @@ async function runStructuredHost(): Promise<void> {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
   };
-  const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, savedRow: native.savedRow, live: async () => mcpInventory(await askSeat({ subtype: "mcp_status" })),
+  // Saved create needs the last mcp_status read to have returned an inventory list.
+  const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: native.mcpComplete,
     exclusive: plan.args.includes("--strict-mcp-config"),
     ...(seatFile ? { saved: seatFile } : { noSaved: seatMcpAbsence(process.env)! }) });
   const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native, {

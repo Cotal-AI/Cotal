@@ -15,7 +15,7 @@
  */
 import { randomBytes } from "node:crypto";
 import type { NativeActionName, NativeKind, NativeMcpConnection, NativeRow } from "@cotal-ai/core";
-import { NativeRefused, type NativeActResult, type NativeDispatcher, type NativeReadPage, type NativeSettlement } from "@cotal-ai/connector-core";
+import { NativeRefused, type NativeActResult, type NativeDispatcher, type NativeReadPage, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { CommandFeed } from "./command-feed.js";
 import type { CommandAsk, EnginePlugin, EngineServer, ModAnswer } from "./command-frames.js";
 import { nativePage, preferenceRows, rowId } from "./structured-native.js";
@@ -136,7 +136,9 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   let mcpIds = new Map<string, LiveServer>();
   let savedIds = new Map<string, SavedServer>();
   let complete = false;
-  let kinds: ReadonlySet<NativeKind> = new Set(BASE_KINDS);
+  // A seat with a seat file offers its saved rows in every state, with no mod and after a failed read.
+  const baseKinds = (): ReadonlySet<NativeKind> => new Set<NativeKind>([...(savedFile ? ["mcp" as const] : []), ...BASE_KINDS]);
+  let kinds: ReadonlySet<NativeKind> = baseKinds();
   let actions: ReadonlySet<NativeActionName> = new Set();
   let notify: (() => void) | undefined;
   const points: Points = new Map();
@@ -160,8 +162,8 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   };
   const probe = (): void => {
     const f = feed();
-    if (!f || f.unsupported() !== undefined) { kinds = new Set(BASE_KINDS); actions = new Set(); complete = false; return; }
-    void readPolicy(f).then(learn, () => {});
+    if (!f || f.unsupported() !== undefined) { kinds = baseKinds(); actions = new Set(); complete = false; return; }
+    void readPolicy(f).then(learn, () => { complete = false; });
   };
   /** Runs /rename, then reads the session's transcript for the title. `applied` only once it shows;
    *  a title that shows later settles the action, and one that never shows leaves it unknown. */
@@ -178,6 +180,24 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     };
     check();
     return { status: "applying" };
+  };
+  /** The MCP page of a seat with a seat file: the saved rows from the file in every state, and live
+   *  rows only from a policy read that succeeded and listed servers. A failed read is incomplete. */
+  const mcpPage = async (query: NativeReadQuery): Promise<NativeReadPage> => {
+    const next = new Map<string, LiveServer>(), nextSaved = new Map<string, SavedServer>();
+    let live: NativeRow[] = [];
+    const f = feed();
+    if (f && f.unsupported() === undefined) {
+      try {
+        const policy = await readPolicy(f);
+        complete = policy.serversComplete === true;
+        if (policy.servers) live = rows("mcp", policy, salt, next);
+      } catch { complete = false; }
+    } else complete = false;
+    const items = [...live, ...savedMcpRows(savedFile!, [...next.values()], salt, nextSaved)].sort(byId);
+    mcpIds = next;
+    savedIds = nextSaved;
+    return nativePage(query, items);
   };
   return {
     changed: () => notify?.(),
@@ -209,6 +229,8 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       return { status: "applied" };
     },
     unsupported: () => {
+      // The saved rows come from the file, so a seat with one is served even with no mod.
+      if (savedFile) return undefined;
       const f = feed();
       return f ? f.unsupported() : NO_FEED;
     },
@@ -218,20 +240,14 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       probe();
     },
     async read(query) {
+      if (query.kind === "mcp" && savedFile) return mcpPage(query);
       const f = served();
       if (query.kind === "checkpoints") return checkpointPage(f, salt, points, query);
       const policy = await readPolicy(f);
       // Every successful policy read says whether the live list is complete, this one included.
       complete = policy.serversComplete === true;
       if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined));
-      if (query.kind !== "mcp") return nativePage(query, rows(query.kind, policy, salt));
-      const next = new Map<string, LiveServer>(), nextSaved = new Map<string, SavedServer>();
-      // Saved rows come from the file whether or not a live list is available; live rows join when one is.
-      let items = policy.servers || !savedFile ? rows("mcp", policy, salt, next) : [];
-      if (savedFile) items = [...items, ...savedMcpRows(savedFile, [...next.values()], salt, nextSaved)].sort(byId);
-      mcpIds = next;
-      savedIds = nextSaved;
-      return nativePage(query, items);
+      return nativePage(query, rows(query.kind, policy, salt));
     },
   };
 }

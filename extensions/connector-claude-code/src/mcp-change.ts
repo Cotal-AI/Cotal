@@ -73,7 +73,8 @@ export interface ClaudeMcpOptions {
   readonly savedRow?: (resourceId: string) => SavedServer | undefined;
   /** The seat's complete live MCP inventory now, or undefined when Claude Code did not report all of it. */
   readonly live: () => Promise<readonly LiveServer[] | undefined>;
-  /** Whether the seat can read a complete live inventory now. Absent: it always can. */
+  /** Whether the seat's last read of Claude Code's live inventory was complete. Absent: it was not, so
+   *  no saved create is offered. */
   readonly complete?: () => boolean;
   /** The seat file. Absent: no saved changes. */
   readonly saved?: SavedFile;
@@ -89,7 +90,7 @@ export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): Reado
   const state = { stale: false };
   const session = (): McpPersistenceOffer[] => (o.ask && !state.stale && !o.exclusive ? [SESSION] : []);
   const savedRemove = (): McpPersistenceOffer[] => (o.saved && !o.exclusive ? [SAVED] : []);
-  const savedCreate = (): McpPersistenceOffer[] => (o.complete?.() ?? true) ? savedRemove() : [];
+  const savedCreate = (): McpPersistenceOffer[] => (o.complete?.() ?? false) ? savedRemove() : [];
   const locked = (fallback?: string): McpTemplate["availability"] =>
     ({ locked: o.exclusive ? EXCLUSIVE : state.stale ? STALE : fallback ?? o.noSaved ?? NO_FILE });
   const template = (transport: McpTemplate["transport"]): McpTemplate => {
