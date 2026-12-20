@@ -7,7 +7,7 @@ import { type ChildProcess } from "node:child_process";
 import { HarnessError, type JcodeClient, type ApiEvent, type ImageAttachment, type LaunchedInstance, type TurnResult } from "@1jehuang/jcode-sdk";
 import { type PresenceCondition } from "@cotal-ai/core";
 import { randomUUID } from "node:crypto";
-import { SOFT_INTERRUPT_IDS, sendHandover, type SoftHandovers } from "./soft-handover.js";
+import { SOFT_INTERRUPT_IDS, injectionSessionMatches, sendHandover, type SoftHandovers } from "./soft-handover.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import {
   FALLBACK_INITIAL_MS,
@@ -944,9 +944,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       });
     followContextWindow(connected, hostState, (e) => writeJcodeDiagnostic(`[cotal-jcode] the context window could not be read: ${e.message}\n`));
     watchTurnEvents(connected, hostState, deps);
-    // Jcode names the turn that took each handed-over delivery; that turn's end settles it.
+    // Jcode names the turn that took each delivery, whose end settles it. A frame before the attach reply has session_id "".
     connected.on("soft_interrupt_injected", (event: ApiEvent) => {
-      if (connected !== hostState.client || !("session_id" in event) || event.session_id !== hostState.sessionId) return;
+      if (connected !== hostState.client || !injectionSessionMatches(event, hostState.sessionId)) return;
       const { client_ids: ids, point } = event as { client_ids?: unknown; point?: unknown };
       handovers.injected(ids, point);
     });

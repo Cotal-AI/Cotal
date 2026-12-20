@@ -1670,8 +1670,9 @@ console.log("cancel answers apply in wire order, late or not (AG2, AG3)");
 
 console.log("a same-daemon recovery watches before it attaches (AG4)");
 /** A bridge on a real socket, read by the SDK's own decoder: it answers hello and attach_session, and
- *  answers every cancel not_queued. `sameRead` writes the frame with the `attached` reply, in one write. */
-async function fakeBridge(sameRead?: Record<string, unknown>) {
+ *  answers every cancel not_queued. `sameRead` writes the frame with the `attached` reply, in one write;
+ *  `beforeReply` writes its frame ahead of the reply in that same write. */
+async function fakeBridge(sameRead?: Record<string, unknown>, beforeReply?: Record<string, unknown>) {
   const dir = mkdtempSync(join(tmpdir(), "jcode-endpoint-"));
   const path = join(dir, "api.sock");
   let conn: Socket | undefined;
@@ -1685,7 +1686,8 @@ async function fakeBridge(sameRead?: Record<string, unknown>) {
         const frame = JSON.parse(buffer.slice(0, at)) as { id: number; req: string; client_ids?: string[] };
         buffer = buffer.slice(at + 1);
         if (frame.req === "hello") send({ reply_to: frame.id, ev: "hello_ok", version: 1, server: "fake-bridge", capabilities: ["soft_interrupt_ids"] });
-        else if (frame.req === "attach_session") send({ reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status: "busy" } }, ...(sameRead ? [sameRead] : []));
+        else if (frame.req === "attach_session")
+          send(...(beforeReply ? [beforeReply] : []), { reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status: "busy" } }, ...(sameRead ? [sameRead] : []));
         else if (frame.req === "cancel_soft_interrupts") send({ reply_to: frame.id, ev: "soft_interrupts_cancelled", cancelled: [], not_queued: frame.client_ids ?? [] });
       }
     });
@@ -1713,6 +1715,30 @@ for (const sameRead of [true, false]) {
   await tick(20);
   check(sameRead ? "and the delivery is acked once at the clean terminal" : "control: and acked once at the clean terminal",
     s.acked.filter((k) => k === "P").length === 1 && !s.client.sent.some((x) => x.content.includes("P")), { acked: s.acked, released: s.releasedKeys });
+  s.stop();
+  await replacement.close();
+  bridge.close();
+}
+
+console.log("an injection before the attach reply, with no session set yet, is kept (AN2)");
+for (const sessionId of ["", "session_other"]) {
+  // Jcode 1.11.8 sends it with session_id "" before the bridge's session is set, client_ids kept.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  const bridge = await fakeBridge(undefined, { ev: "soft_interrupt_injected", session_id: sessionId, client_ids: [id], point: "D" });
+  s.hostState.instance = { socketPath: bridge.path } as never;
+  s.hostState.replyLost!(s.hostState.client!);
+  await tick(150);
+  const replacement = s.hostState.client as unknown as JcodeClient;
+  check(`control: the recovery attached a replacement connection (pre-reply injection, session_id ${JSON.stringify(sessionId)})`,
+    replacement !== (s.client as unknown) && !s.hostState.reconnecting);
+  bridge.send({ ev: "turn_done", session_id: SESSION, success: true });
+  await tick(20);
+  if (sessionId === "")
+    check("a pre-reply injection with session_id \"\" joins that turn and is acked once at its clean terminal",
+      s.acked.filter((k) => k === "P").length === 1 && !s.client.sent.some((x) => x.content.includes("P")), { acked: s.acked, released: s.releasedKeys });
+  else check("control: a pre-reply injection naming another session is ignored, so the delivery is not acked",
+    !s.acked.includes("P"), { acked: s.acked, released: s.releasedKeys });
   s.stop();
   await replacement.close();
   bridge.close();

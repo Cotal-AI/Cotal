@@ -17,6 +17,15 @@ import { promoteAccepted } from "./turn-ledgers.js";
 /** The bridge capability that carries a soft interrupt's id and serves its cancel by id. */
 export const SOFT_INTERRUPT_IDS = "soft_interrupt_ids";
 
+/** Whether a `soft_interrupt_injected` frame is for `session`. Jcode 1.11.8 sends it with
+ *  `session_id: ""` before the bridge's session is set, as on a replacement before its attach reply,
+ *  with `client_ids` kept. Those ids are this host's own, so an absent or empty id counts; another
+ *  non-empty id does not. */
+export function injectionSessionMatches(event: unknown, session: string | undefined): boolean {
+  const sid = (event as { session_id?: unknown }).session_id;
+  return sid === undefined || sid === "" || sid === session;
+}
+
 type Ledgers = Pick<HostTurnState, "surfacedIds" | "native" | "hostRun" | "hostTurnOpen">;
 
 /** One handover: its inbox keys, the release of their reservation, and whether a cancel answered
