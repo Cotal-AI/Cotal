@@ -219,12 +219,23 @@ export function seatCrashFrame(stack, places = framePlaces) {
   return null;
 }
 
-/** framePlaces as source the seat script can embed. */
-export const framePlacesSource = `[${framePlaces.map(([pkg, place]) => `[${JSON.stringify(pkg)},${place}]`).join(',')}]`;
+// Who called: core's dist, or the stand-in's own seat script, whose generated name is fixed.
+const callerPlaces = [framePlaces[0], ['seat', /[\\/]connector[\\/](seat\.mjs):(\d+):\d+\)?$/]];
+const callerFiles = { core: seatFrameFiles.core, seat: new Set(['seat.mjs']) };
 
-function frameWord(frame) {
+/** The first frame in core's dist or the seat script: the code that asked for what failed, or null when the stack holds none. */
+export function seatCallerFrame(stack) {
+  return seatCrashFrame(stack, callerPlaces);
+}
+
+const placesSource = places => `[${places.map(([pkg, place]) => `[${JSON.stringify(pkg)},${place}]`).join(',')}]`;
+/** framePlaces and callerPlaces as source the seat script can embed. */
+export const framePlacesSource = placesSource(framePlaces);
+export const callerPlacesSource = placesSource(callerPlaces);
+
+function frameWord(frame, allowed = seatFrameFiles) {
   if (frame === null || frame === undefined) return 'none';
-  const files = seatFrameFiles[frame?.pkg];
+  const files = Object.hasOwn(allowed, frame?.pkg) ? allowed[frame.pkg] : undefined;
   return files?.has(frame.file) && Number.isSafeInteger(frame.line) && frame.line > 0 ? `${frame.pkg} ${frame.file}:${frame.line}` : 'other';
 }
 
@@ -245,7 +256,8 @@ function crashWord(crash) {
   // A record from before the cause and frame were kept has neither field, and reads as it did.
   const cause = !('cause' in crash) ? '' : ` / cause ${crash.cause === null ? 'none' : seatErrorNames.has(crash.cause) ? crash.cause : 'other'}`;
   const at = !('frame' in crash) ? '' : ` / at ${frameWord(crash.frame)}`;
-  return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}`;
+  const caller = !('caller' in crash) ? '' : ` / caller ${frameWord(crash.caller, callerFiles)}`;
+  return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}${caller}`;
 }
 
 function emittedWord(emitted) {
