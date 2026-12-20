@@ -1,8 +1,9 @@
 import {
   agentChainKey, agentIdentityKey, canonicalJson, EpEnvelopeError, parseAgentChainRecord, parseAgentIdentityRecord, parseAgentStartChain,
-  type AgentChainEntry, type AgentIdentityRecord,
+  type AgentChainEntry,
 } from "@cotal-ai/core";
 import { committedLinkOf } from "./agent-link-authority.js";
+import { parseLinkWinner } from "./agent-link-rows.js";
 import { observeGate, readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 
 /** One lifecycle of one agent: the coordinates a bearer and its grant row name. */
@@ -63,42 +64,33 @@ export function registryLinkReader(reg: LifecycleRegistry): LinkReader {
 }
 
 /**
- * An agent's identity record and its recorded chain, read by permanent ID, for a committed link
- * only. A link is committed once `agentlinkwinner.<agentUid>` exists, and the chain record and the
- * identity record are written before it. Undefined when no winner exists, whatever else is stored:
- * the first link has not committed. `startChain` is undefined for an ID that records none. The
- * chain is kept after the identity is revoked.
+ * An agent's recorded chain, read by permanent ID, for a committed first link only. The first link
+ * is committed once `agentlinkwinner.<agentUid>` holds a well-formed winner row, and the chain
+ * record is written before it and never rewritten. From then on the chain is the same whichever
+ * link the identity record and the winner name, and after the identity is revoked. Undefined when
+ * no winner exists, whatever else is stored. `startChain` is undefined for an ID that records none.
+ * Whether a lifecycle is the current link is not read here: that is {@link committedLinkOf}.
  *
- * Throws {@link LinkUnreadable} when a row is deleted or unparsable, and when the identity record's
- * current link is not the winner's run. The identity record moves before the winner does, so that
- * holds while a successor link is mid-commit, and it holds for good for a successor that can never
- * finish, such as one whose gate retired. Neither the earlier run's view nor the successor's is
- * returned then. This is a residual of that write order: the read fails closed.
+ * Throws {@link LinkUnreadable} when the winner row or the chain record is deleted, unparsable or
+ * bound to another ID. Neither is skipped.
  */
 export async function readAgentChain(reg: LifecycleRegistry, agentUid: string):
-  Promise<{ identity: AgentIdentityRecord; startChain: AgentChainEntry[] | undefined } | undefined> {
-  const { authKv } = registryStores(reg);
+  Promise<{ startChain: AgentChainEntry[] | undefined } | undefined> {
+  const { authKv, space } = registryStores(reg);
   try {
-    const identityKey = agentIdentityKey(agentUid), chainKey = agentChainKey(agentUid);
+    const chainKey = agentChainKey(agentUid);
     const parse = (value: Uint8Array): unknown => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(value));
     const stored = async (key: string) => {
       const found = await authKv.get(key);
       if (found && found.operation !== "PUT") throw new Error("deleted private row");
       return found;
     };
-    // The write order is chain, identity, winner, so the reads run the other way round.
+    // The write order is chain, then winner, so the reads run the other way round.
     const winner = await stored(`agentlinkwinner.${agentUid}`);
     if (!winner) return undefined;
-    const identity = await stored(identityKey);
+    parseLinkWinner(parse(winner.value), { space, agentUid });
     const chain = await stored(chainKey);
-    const run = parse(winner.value);
-    const field = (name: string): unknown => typeof run === "object" && run !== null ? Reflect.get(run, name) : undefined;
-    if (!identity || field("agentUid") !== agentUid) throw new Error("winner row has no identity record");
-    const record = parseAgentIdentityRecord(identityKey, parse(identity.value));
-    if (field("lifecycleUid") !== record.current.lifecycleUid || field("actor") !== record.current.actor) {
-      throw new Error("identity record names a link the winner row does not");
-    }
-    return { identity: record, startChain: chain ? parseAgentChainRecord(chainKey, parse(chain.value)).startChain : undefined };
+    return { startChain: chain ? parseAgentChainRecord(chainKey, parse(chain.value)).startChain : undefined };
   } catch (error) {
     throw new LinkUnreadable(error);
   }

@@ -262,10 +262,17 @@ async function fenceCells(f: Fixture, check: Check, rejects: Rejects, chainless:
   check("the same ID is still free: a clean first link writes its chain", canonicalJson((await f.json(agentChainKey(poisoned)))?.value) ===
     canonicalJson({ v: 1, agentUid: poisoned, startChain: chain }));
 
-  const chainlessRevision = (await f.identity(chainless))!.revision;
-  await rejects("a chain-carrying plan for an ID that committed a chainless first link is refused", async () =>
-    reserveAgentLinkJournal(f.reg, (await f.planFor("fencestatea", chainless, chainlessRevision, 1, chain)).plan), "failed-precondition");
+  const stopped = await f.planFor("fencestatea", chainless, 0, 1, chain);
+  const refusal = await reserveAgentLinkJournal(f.reg, stopped.plan).then(() => undefined, (e: unknown) => e);
+  check("a chain-carrying first-link plan for an ID that committed a chainless first link is stopped at its reservation row",
+    refusal instanceof EpEnvelopeError && refusal.code === "conflict" &&
+    refusal.message.startsWith(`the row agentlinkreserve.${chainless} exists with FOREIGN content`));
+  check("the stopped plan left no journal", await readAgentLinkJournal(f.reg, stopped.target) === undefined);
   check("the committed chainless ID gained no chain record", await f.json(agentChainKey(chainless)) === undefined);
+  const fresh = mintAgentUid();
+  await bindStampCommit(f, await f.planFor("fencestateb", fresh, 0, 1, chain));
+  check("the control: the same plan for a fresh ID commits its chain", canonicalJson((await f.json(agentChainKey(fresh)))?.value) ===
+    canonicalJson({ v: 1, agentUid: fresh, startChain: chain }));
 
   const planted = mintAgentUid();
   const other = await f.planFor("fenceplanta", mintAgentUid(), 0, 1);
@@ -317,52 +324,100 @@ async function chainlessFenceCells(f: Fixture, check: Check, rejects: Rejects) {
     await f.json(`agentlinkwinner.${clean}`) !== undefined && await f.json(agentChainKey(clean)) === undefined);
 }
 
-/** The reader answers for a committed link only: no winner, a winner that is not the current link, and a marked or bad winner. */
-async function winnerReadCells(f: Fixture, check: Check, rejects: Rejects) {
-  const answer = (agentUid: string) => readAgentChain(f.reg, agentUid).then(() => "returned", e => e instanceof EpEnvelopeError ? e.code : "other");
-  const committed = async (actor: string, chain?: Chain) => {
-    const p = await f.planFor(actor, mintAgentUid(), 0, 1, chain);
-    await f.bind(p);
-    await f.stamp(p.run);
-    await f.commit(p.run);
-    return p;
-  };
-  const control = await committed("winnerread", [{ kind: "person", id: f.owner }]);
-  check("a committed winner returns the identity record and its chain", (await readAgentChain(f.reg, control.target.agentUid))?.startChain?.length === 1);
+const utf8 = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+const answerOf = (f: Fixture, agentUid: string) =>
+  readAgentChain(f.reg, agentUid).then(() => "returned", e => e instanceof EpEnvelopeError ? e.code : "other");
+const chainOf = async (f: Fixture, agentUid: string) => canonicalJson((await readAgentChain(f.reg, agentUid))?.startChain);
 
-  const winnerKey = (agentUid: string) => `agentlinkwinner.${agentUid}`;
-  const winnerLifecycle = async (agentUid: string) => {
-    const row = (await f.json(winnerKey(agentUid)))?.value;
+async function bindStampCommit(f: Fixture, p: Awaited<ReturnType<Fixture["planFor"]>>) {
+  await f.bind(p);
+  await f.stamp(p.run);
+  await f.commit(p.run);
+  return p;
+}
+
+const committedLink = async (f: Fixture, actor: string, chain?: Chain) => bindStampCommit(f, await f.planFor(actor, mintAgentUid(), 0, 1, chain));
+
+/** The winner row is read through its closed parser: the real row reads, and each way it can differ from it is unavailable. */
+async function winnerRowCells(f: Fixture, check: Check) {
+  const chain: Chain = [{ kind: "person", id: f.owner }];
+  const { agentUid } = (await committedLink(f, "winnerrow", chain)).target;
+  const key = `agentlinkwinner.${agentUid}`;
+  const real = (await f.json(key))?.value;
+  if (typeof real !== "object" || real === null) throw new Error("the committed winner row is missing");
+  const put = (row: unknown) => f.authKv.put(key, utf8(row));
+  const unavailable = async () => await answerOf(f, agentUid) === "unavailable";
+  const fields = ["v", "space", "agentUid", "operationId", "owner", "actor", "lifecycleUid", "journalRevision", "bindingRevision", "pins"];
+  check("a committed winner row returns the recorded chain", await chainOf(f, agentUid) === canonicalJson(chain));
+  check("the real winner row carries exactly the fields the parser reads", canonicalJson(Object.keys(real).sort()) === canonicalJson([...fields].sort()));
+  for (const name of fields) {
+    await put(Object.fromEntries(Object.entries(real).filter(([field]) => field !== name)));
+    check(`a winner row missing ${name} is unavailable`, await unavailable());
+  }
+  await put({ ...real, note: "x" });
+  check("a winner row with an extra field is unavailable", await unavailable());
+  const wrongType: [string, unknown][] = [["v", "1"], ["space", 7], ["agentUid", 7], ["operationId", 7], ["owner", 7], ["actor", 7],
+    ["lifecycleUid", 7], ["journalRevision", "1"], ["bindingRevision", "1"], ["pins", []]];
+  for (const [name, value] of wrongType) {
+    await put({ ...real, [name]: value });
+    check(`a winner row holding ${name} of the wrong type is unavailable`, await unavailable());
+  }
+  await put([]);
+  check("a winner row that is a JSON list is unavailable", await unavailable());
+  await put({ ...real, agentUid: mintAgentUid() });
+  check("a winner row bound to another permanent ID is unavailable", await unavailable());
+  await put({ ...real, space: "link-other" });
+  check("a winner row of another space is unavailable", await unavailable());
+  await f.authKv.delete(key);
+  check("a winner row with a deletion marker is unavailable", await unavailable());
+  await f.authKv.put(key, new Uint8Array([0xff, 0x00]));
+  check("a winner row with bad bytes is unavailable", await unavailable());
+  await put({ ...real, lifecycleUid: mintLifecycleUid() });
+  check("a well-formed winner row that names another run still returns the recorded chain", await chainOf(f, agentUid) === canonicalJson(chain));
+  await put(real);
+  check("the real winner row reads again", await chainOf(f, agentUid) === canonicalJson(chain));
+}
+
+/** A chain record that is deleted, unparsable or bound to another ID is unavailable and never skipped. */
+async function chainRecordCells(f: Fixture, check: Check) {
+  const chain: Chain = [{ kind: "person", id: f.owner }];
+  const { agentUid } = (await committedLink(f, "chainrow", chain)).target;
+  const key = agentChainKey(agentUid);
+  const real = (await f.authKv.get(key))!.value;
+  const unavailable = async () => await answerOf(f, agentUid) === "unavailable";
+  check("a committed ID with a chain record returns the recorded chain", await chainOf(f, agentUid) === canonicalJson(chain));
+  await f.authKv.delete(key);
+  check("a chain record with a deletion marker is unavailable", await unavailable());
+  await f.authKv.put(key, new Uint8Array([0xff, 0x00]));
+  check("a chain record with bad bytes is unavailable", await unavailable());
+  await f.authKv.put(key, utf8({ v: 1, agentUid: mintAgentUid(), startChain: chain }));
+  check("a chain record bound to another permanent ID is unavailable", await unavailable());
+  await f.authKv.put(key, real);
+  check("the real chain record reads again", await chainOf(f, agentUid) === canonicalJson(chain));
+}
+
+/** The first link's chain is the ID's chain whichever link is current: a successor mid-commit or retired leaves it readable. */
+async function successorReadCells(f: Fixture, check: Check, rejects: Rejects) {
+  const chain: Chain = [{ kind: "person", id: f.owner }];
+  const first = await committedLink(f, "windowfirst", chain);
+  const { agentUid } = first.target;
+  const winnerLifecycle = async () => {
+    const row = (await f.json(`agentlinkwinner.${agentUid}`))?.value;
     return typeof row === "object" && row !== null ? Reflect.get(row, "lifecycleUid") : undefined;
   };
-  const marked = await committed("winnermarked");
-  await f.authKv.delete(winnerKey(marked.target.agentUid));
-  check("a winner row with a deletion marker is unreadable", await answer(marked.target.agentUid) === "unavailable");
-  const bad = await committed("winnerbad");
-  await f.authKv.put(winnerKey(bad.target.agentUid), new Uint8Array([0xff, 0x00]));
-  check("a winner row with bad bytes is unreadable", await answer(bad.target.agentUid) === "unavailable");
-  const shape = await committed("winnershape");
-  await f.authKv.put(winnerKey(shape.target.agentUid), new TextEncoder().encode("[]"));
-  check("a winner row of the wrong shape is unreadable", await answer(shape.target.agentUid) === "unavailable");
-  const stranger = await committed("winnerother");
-  const row = (await f.json(winnerKey(stranger.target.agentUid)))?.value;
-  await f.authKv.put(winnerKey(stranger.target.agentUid), new TextEncoder().encode(JSON.stringify(Object.assign({}, row, { lifecycleUid: mintLifecycleUid() }))));
-  check("a winner row naming another run than the current link is unreadable", await answer(stranger.target.agentUid) === "unavailable");
-
-  const chain: Chain = [{ kind: "person", id: f.owner }];
-  const first = await committed("windowfirst", chain);
-  const { agentUid } = first.target;
-  check("before a successor starts, the reader returns the first link's view", (await readAgentChain(f.reg, agentUid))?.identity.linkSeq === 1);
+  const firstChain = async () => await chainOf(f, agentUid) === canonicalJson(chain);
+  check("before a successor starts, the reader returns the first link's chain", await firstChain());
   await f.retire(first.run);
   const second = await f.planFor("windowsecond", agentUid, (await f.identity(agentUid))!.revision, 2);
   await f.bind(second);
   await rejects("a successor with no stamped root stops after it moves the identity record", () => f.commit(second.run), "failed-precondition");
   check("mid-commit, the identity record is at link 2 while the winner still names the first link",
-    (await f.identity(agentUid))?.record.linkSeq === 2 && await winnerLifecycle(agentUid) === first.run.lifecycleUid);
-  check("mid-commit, the reader answers unavailable, neither the first link's view nor the successor's", await answer(agentUid) === "unavailable");
+    (await f.identity(agentUid))?.record.linkSeq === 2 && await winnerLifecycle() === first.run.lifecycleUid);
+  check("mid-commit, the reader returns the first link's chain, and an ID with no winner reads none",
+    await firstChain() && await readAgentChain(f.reg, mintAgentUid()) === undefined);
   await f.stamp(second.run);
   await f.retire(second.run);
-  check("a successor whose gate retired stays unavailable", await answer(agentUid) === "unavailable");
+  check("a successor whose gate retired leaves the first link's chain readable", await firstChain());
 }
 
 function codeOf(fn: () => void): string {
@@ -373,8 +428,7 @@ function codeOf(fn: () => void): string {
 async function readerCells(f: Fixture, check: Check, withChain: { agentUid: string; chain: Chain }, without: string) {
   const { agentUid } = withChain;
   const read = await readAgentChain(f.reg, withChain.agentUid);
-  check("the reader returns the identity record with its chain",
-    read?.identity.agentUid === withChain.agentUid && canonicalJson(read.startChain) === canonicalJson(withChain.chain));
+  check("the reader returns the recorded chain after a successor link committed", canonicalJson(read?.startChain) === canonicalJson(withChain.chain));
   check("an ID with no chain record reads none", (await readAgentChain(f.reg, without))?.startChain === undefined);
   const agrees = (rowChain: unknown) => codeOf(() => assertChainAgrees(agentUid, withChain.chain, rowChain));
   const copy = () => withChain.chain.map(entry => ({ ...entry }));
@@ -398,7 +452,7 @@ async function revokedReadCell(f: Fixture, check: Check, subject: { agentUid: st
   await f.authKv.put(agentIdentityKey(subject.agentUid), new TextEncoder().encode(JSON.stringify({ ...id, state: "revoked", revokedAt: 5 })));
   const read = await readAgentChain(f.reg, subject.agentUid);
   check("the chain is read after the identity record is revoked",
-    read?.identity.state === "revoked" && canonicalJson(read.startChain) === canonicalJson(subject.chain));
+    (await f.identity(subject.agentUid))?.record.state === "revoked" && canonicalJson(read?.startChain) === canonicalJson(subject.chain));
 }
 
 /**
@@ -462,7 +516,9 @@ export async function checkAgentLinkChain(nc: NatsConnection, check: Check, reje
   await fenceCells(f, check, rejects, chainless);
   await chainlessFenceCells(f, check, rejects);
   await readerCells(f, check, first, chainless);
-  await winnerReadCells(f, check, rejects);
+  await winnerRowCells(f, check);
+  await chainRecordCells(f, check);
+  await successorReadCells(f, check, rejects);
   await revokedReadCell(f, check, pending);
   parityCells(check);
 }

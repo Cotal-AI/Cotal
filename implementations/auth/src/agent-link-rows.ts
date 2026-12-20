@@ -205,3 +205,22 @@ export function parseLinkJournal(value: unknown, target: LinkTarget): LinkJourna
   if (row.stage === "release-prepared") releasePins(row.pins);
   return row;
 }
+
+/** The winner row `recordAgentLinkWinner` writes: the target, the journal and binding revisions it
+ *  committed from, and the release pins. The row is closed: a missing, extra or mistyped field is refused. */
+export function parseLinkWinner(value: unknown, expected: { space: string; agentUid: string }) {
+  const row = exact(value, ["v", "space", "agentUid", "operationId", "owner", "actor", "lifecycleUid",
+    "journalRevision", "bindingRevision", "pins"]);
+  const { v, journalRevision, bindingRevision } = row;
+  if (v !== 1 || typeof journalRevision !== "number" || typeof bindingRevision !== "number") {
+    return refuseLink("has an invalid winner row");
+  }
+  revision(journalRevision);
+  revision(bindingRevision);
+  const target = linkTarget({
+    space: text(row.space), agentUid: text(row.agentUid), operationId: text(row.operationId),
+    owner: text(row.owner), actor: text(row.actor), lifecycleUid: text(row.lifecycleUid),
+  }, expected.space);
+  if (target.agentUid !== expected.agentUid) return refuseLink("has a winner row for another permanent ID");
+  return { v, ...target, journalRevision, bindingRevision, pins: releasePins(row.pins) };
+}
