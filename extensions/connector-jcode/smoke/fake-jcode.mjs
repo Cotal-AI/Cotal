@@ -599,6 +599,14 @@ const server = createServer((socket) => {
           }
           break;
         case "soft_interrupt": {
+          // Checked first: the fake answers a request as a whole, so a batch that also carries words
+          // another rule matches would get that rule's answer. The scenario says the bridge is silent
+          // for any request carrying these words.
+          const silent = process.env.FAKE_JCODE_STEER_SILENT;
+          if (silent && String(frame.content).includes(silent)) {
+            log({ ev: "steer_silenced", client_id: frame.client_id });
+            break;
+          }
           const lateReply = process.env.FAKE_JCODE_STEER_LATE_REPLY_FILE;
           if (lateReply) {
             const timer = setInterval(() => {
