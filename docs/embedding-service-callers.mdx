@@ -19,7 +19,9 @@ the acting person's `idpToken`. Use a fresh random 16-byte lowercase hex appoint
   No invocation, service credentials, service approval or ownership follows from the appointment.
 
 Check current membership and appointment in the embedding before each request, including retries.
-Keep the appointment id server-side. Never reuse a host request id across appointments or actors.
+Each person is bound to their `cli` actor if present at appointment, otherwise their `web` actor.
+A later CLI sign-in does not replace a web binding. If a bound actor leaves or changes lifecycle,
+make a new appointment with a fresh id. Keep the appointment id server-side. Never reuse a host request id across appointments or actors.
 
 ## Caller policy [#caller-policy]
 

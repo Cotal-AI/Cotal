@@ -2563,7 +2563,10 @@ first by another owner.
 On the loopback face only, `POST /service-management` requires the exchange capability and
 an IdP proof of the acting person. The service owner may appoint a distinct interactive delegate
 or withdraw an appointment. An appointment binds its random id to one space, account, owner and
-delegate and both current interactive lifecycles. Withdrawal MUST prevent reuse of that id. The
+delegate and both current interactive lifecycles. For each person the host selects `cli` if present
+at appointment, otherwise `web`, and pins that actor and its lifecycle UID. Adding another actor
+does not change the binding. Loss or replacement of either pinned lifecycle ends authority and
+requires a new appointment id. Withdrawal MUST prevent reuse of the withdrawn id. The
 embedding MUST check current membership and appointment on every submission. The host MUST check
 the current appointment before admission, including replay. A delegated granter records the owner,
 delegate and appointment. It allows only the owner's instance and proposal reads, instance status

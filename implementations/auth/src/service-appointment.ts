@@ -8,7 +8,8 @@ import { readStoreFile } from "./store-file.js";
 
 export type ServiceAppointment = { owner: string; delegate: string; appointment: string };
 type Ledger = { dir: string; space: string; accountPublicKey: string };
-type Decision = ServiceAppointment & { ver: 1; space: string; accountPublicKey: string; ownerUid: string; delegateUid: string; allowSelf: boolean };
+type Interactive = { actor: "cli" | "web"; uid: string };
+type Decision = ServiceAppointment & { ver: 1; space: string; accountPublicKey: string; principal: Interactive; manager: Interactive; allowSelf: boolean };
 
 function pathFor(ctx: Ledger, a: ServiceAppointment) {
   assertDerivedOwnerToken(a.owner);
@@ -18,14 +19,17 @@ function pathFor(ctx: Ledger, a: ServiceAppointment) {
   return { dir, path: join(dir, `${a.appointment}.json`) };
 }
 
-function decision(ctx: Ledger, a: ServiceAppointment, allowSelf: boolean): Decision {
-  const uid = (person: string) => {
-    const row = findInteractiveActor(ctx.dir, person, "cli") ?? findInteractiveActor(ctx.dir, person, "web");
+function decision(ctx: Ledger, a: ServiceAppointment, allowSelf: boolean, stored?: Decision): Decision {
+  const interactive = (person: string, pin?: Interactive): Interactive => {
+    // Select once. A second sign-in must neither replace a valid web appointment nor revive a retired one.
+    if (pin && pin.actor !== "cli" && pin.actor !== "web") throw new Error("invalid interactive actor");
+    const actor = pin?.actor ?? (findInteractiveActor(ctx.dir, person, "cli") ? "cli" : "web");
+    const row = findInteractiveActor(ctx.dir, person, actor);
     if (!row?.lifecycleUid || row.parent) throw new Error("inactive principal");
-    return assertLifecycleToken(row.lifecycleUid);
+    return { actor, uid: assertLifecycleToken(row.lifecycleUid) };
   };
   return { ver: 1, space: ctx.space, accountPublicKey: ctx.accountPublicKey, owner: a.owner, delegate: a.delegate,
-    appointment: a.appointment, ownerUid: uid(a.owner), delegateUid: uid(a.delegate), allowSelf };
+    appointment: a.appointment, principal: interactive(a.owner, stored?.principal), manager: interactive(a.delegate, stored?.manager), allowSelf };
 }
 
 /** Never overwrite a revocation with a delayed create. Reappointment needs a new id. */
@@ -36,8 +40,8 @@ export function recordServiceAppointment(ctx: Ledger, a: ServiceAppointment, act
     writeSecretFileAtomic(path, JSON.stringify({ ver: 1, revoked: true }));
     return;
   }
-  const expected = decision(ctx, a, action.allowSelf);
   const stored = readStoreFile<Decision>(path, "service appointment");
+  const expected = decision(ctx, a, action.allowSelf, stored);
   if (stored === undefined) writeSecretFileCreateOnly(path, JSON.stringify(expected));
   else if (canonicalJson(stored) !== canonicalJson(expected)) throw new Error("appointment changed");
 }
@@ -46,6 +50,6 @@ export function currentServiceAppointment(ctx: Ledger, a: ServiceAppointment, re
   try {
     const stored = readStoreFile<Decision>(pathFor(ctx, a).path, "service appointment");
     if (!stored || typeof stored.allowSelf !== "boolean" || (recipient === a.delegate && !stored.allowSelf)) return false;
-    return canonicalJson(stored) === canonicalJson(decision(ctx, a, stored.allowSelf));
+    return canonicalJson(stored) === canonicalJson(decision(ctx, a, stored.allowSelf, stored));
   } catch { return false; }
 }

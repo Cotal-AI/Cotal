@@ -22,7 +22,7 @@ import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { cotalAuthProvider } from "../src/provider.js";
 import { deriveOwnerForIdpSubject } from "../src/derive.js";
-import { grantActor } from "../src/ledger.js";
+import { grantActor, revokeActor } from "../src/ledger.js";
 import { fetchIdpJwt, saveIdpSession } from "../src/login.js";
 import { authClientSentinelKey, ensurePinnedIdp, loadOwnerSecret, saveAuthServiceInfo } from "../src/store.js";
 import type { ServiceEndpointHost, ServiceHostRequest, ServiceHostResult } from "../src/service-host-contract.js";
@@ -341,6 +341,9 @@ try {
     (await management(tokenB, "appoint", appoint)).status === 403 && (await management(tokenA, "appoint", { ...appoint, accountPublicKey: "wrong" })).status === 403);
   c.check("Appointment D4 management requires both decisions", (await management(tokenB, "manage", readService)).status === 403 &&
     (await management(tokenA, "appoint", appoint)).status === 200 && (await management(tokenB, "manage", readService)).body.state === "present");
+  grantActor(stateDir, { owner: ownerB, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [] });
+  c.check("Appointment D4a adding a cli row leaves the selected web row bound",
+    (await management(tokenB, "manage", readService)).body.state === "present");
   const delegatedStatus = await management(tokenB, "status", { request: request("status", { target: { kind: "instance" } }, i1) });
   c.check("Appointment D4b delegated instance status works without a service credential", delegatedStatus.status === 200 && delegatedStatus.body.state === "status");
   c.check("Appointment D4c an appointment cannot read the owner's unfiltered caller policy", (await management(tokenB, "manage", {
@@ -362,6 +365,16 @@ try {
   c.check("Appointment D8 delegated revoke is admitted", withdrawnGrant.status === 200 && (withdrawnGrant.body.state === "revoked" || withdrawnGrant.body.denyNew === "landed"));
   c.check("Appointment D9 owner withdrawal blocks even identical grant replays", (await management(tokenB, "withdraw", {})).status === 403 &&
     (await management(tokenA, "withdraw", {})).status === 200 && (await management(tokenB, "manage", grant)).status === 403);
+  const nextId = rid();
+  const nextRead = { ...readService, appointment: nextId };
+  c.check("Appointment D10 a new appointment can select cli when both rows exist",
+    (await management(tokenA, "appoint", { ...appoint, appointment: nextId })).status === 200 &&
+    (await management(tokenB, "manage", nextRead)).body.state === "present");
+  revokeActor(stateDir, ownerB, "cli");
+  c.check("Appointment D11 a missing cli row cannot roll over to web", (await management(tokenB, "manage", nextRead)).status === 403);
+  grantActor(stateDir, { owner: ownerB, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [] });
+  c.check("Appointment D12 a replacement cli lifecycle needs a fresh id", (await management(tokenB, "manage", nextRead)).status === 403 &&
+    (await management(tokenA, "appoint", { ...appoint, appointment: nextId })).status === 409);
   const pageInstance = rid(), pageRegister = register(pageInstance), pageProposal = await viaProvider("a", pageRegister);
   const pageProposalId = pageProposal.state === "approval-required" ? pageProposal.proposalId : "";
   const pageProposalRead = await propRead(pageProposalId);
