@@ -19,7 +19,7 @@
  *      are stored as session instructions, a later DM drives a turn carrying the DM and not the boot text
  *      again, no prompt means no turn until a peer speaks, and a failed first submission keeps the
  *      text for the next drive. A turn that carried a DM and ended with no reply sent is re-prompted
- *      once; a reply sent, an undirected turn or a failed turn is not.
+ *      once; a reply sent, an undirected turn, a failed turn or an undelivered prompt is not.
  *
  * Run: pnpm smoke:opencode-boot-prompt
  */
@@ -643,6 +643,10 @@ try {
   // plugin2.ts).
 
   const clearSetupGuard = () => delete (globalThis as { __cotalOpencodeSetup?: boolean }).__cotalOpencodeSetup;
+  const until = async (read: () => boolean, ms = 3000): Promise<boolean> => {
+    for (let i = 0; i < ms / 100 && !read(); i++) await sleep(100);
+    return read();
+  };
   const waitForPrompts2 = async (n: number, ms = 8000): Promise<void> => {
     for (let i = 0; i < ms / 100 && prompts2.length < n; i++) await sleep(100);
   };
@@ -842,6 +846,42 @@ try {
     chat.turn("failed");
     await sleep(QUIET_MS);
     check("a failed DM turn is not re-prompted", prompts2.length === beforeChat + 2, prompts2.slice(beforeChat));
+    await dispose2?.();
+    dispose2 = undefined;
+
+    const refusedDM = await bootSeat("RefusedDM2");
+    dispose2 = refusedDM.dispose;
+    const beforeRefusal = prompts2.length;
+    const refusedText = "a DM whose prompt POST is refused";
+    const realWrite = process.stderr.write;
+    let postFailed = false;
+    process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      if (String(chunk).includes("drive failed: OpenCode HTTP 500")) postFailed = true;
+      return realWrite.call(process.stderr, chunk, ...(rest as [BufferEncoding, (error?: Error | null) => void]));
+    }) as typeof process.stderr.write;
+    firstPromptFails = true;
+    firstPromptFailed = false;
+    try {
+      await watcher2.unicast(refusedDM.id, refusedText);
+      check("the directed prompt POST is refused before delivery", await until(() => postFailed) && firstPromptFailed &&
+        prompts2[beforeRefusal]?.text.includes(refusedText) === true, prompts2.slice(beforeRefusal));
+    } finally {
+      process.stderr.write = realWrite;
+      firstPromptFails = false;
+    }
+
+    // The native turn did not see the DM. Its end wakes the pending batch, and this time OpenCode
+    // delivers it even though the POST answers 500.
+    deliveredThenFails = true;
+    refusedDM.turn("succeeded");
+    await waitForPrompts2(beforeRefusal + 2);
+    const retried = prompts2[beforeRefusal + 1]?.text;
+    check("the native turn wakes the pending DM without a reminder from the refused POST", !deliveredThenFails &&
+      retried?.includes(refusedText) === true && !retried.includes("Your last turn ended without a Cotal reply"), prompts2.slice(beforeRefusal));
+    refusedDM.turn("succeeded");
+    await waitForPrompts2(beforeRefusal + 3);
+    check("a delivered DM earns its reminder even if the POST answers 500", prompts2.length === beforeRefusal + 3 &&
+      prompts2[beforeRefusal + 2]?.text === replyCheckPrompt(["watch2/watcher (unverified name)"]), prompts2.slice(beforeRefusal));
 
     // CELL 9: the reminder names a sender the way the inbox does. A peer picks its own name, so a
     // name written as an instruction must reach the model as an unverified label, not in the
@@ -933,10 +973,6 @@ try {
     const awaitCondition = async (name: string, ms = 3000) => {
       for (let i = 0; i < ms / 100 && !conditionOf(name); i++) await sleep(100);
       return conditionOf(name);
-    };
-    const until = async (read: () => boolean, ms = 3000): Promise<boolean> => {
-      for (let i = 0; i < ms / 100 && !read(); i++) await sleep(100);
-      return read();
     };
     const resetFake = (): void => {
       unlisted.clear();

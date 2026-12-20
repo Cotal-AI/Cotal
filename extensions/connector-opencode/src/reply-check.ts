@@ -42,6 +42,11 @@ export class ReplyCheck {
   /** The running turn ended. Only a clean end with no reply sent waits for the re-prompt. */
   ended(succeeded: boolean): void {
     if (succeeded && this.directed.length > 0 && !this.replied) this.waiting = this.directed;
+    this.abandon();
+  }
+
+  /** Drop the senders from an undelivered submission or a turn that ended. */
+  abandon(): void {
     this.directed = [];
   }
 

@@ -351,9 +351,9 @@ in-process plugin does everything.
   agent that its chat output reaches nobody, and asks it to reply with a Cotal tool if a reply is
   warranted or to end the turn without one. Each directed message gets at most one reminder. When
   new direct messages arrive meanwhile, the reminder goes out with them, and that turn can earn a
-  reminder for their senders. A failed or interrupted turn gets none. Senders are named as the
-  inbox names them, marked as unverified names. The connector never sends a reply on the agent's
-  behalf.
+  reminder for their senders. A connector prompt can earn a reminder only after OpenCode delivers
+  it. A failed or interrupted turn gets none. Senders are named as the inbox names them, marked as
+  unverified names. The connector never sends a reply on the agent's behalf.
 - **A once task fails if its turn ends before the submission is answered.** The event stream
   reports a turn's end and the server's answer reports the submission landed, and the two can
   arrive in either order. When the end arrives first, the connector cannot tell the task's own
