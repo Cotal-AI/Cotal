@@ -23,7 +23,8 @@ import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Co
 import { PermissionViolationError, createInbox, type NatsConnection } from "@nats-io/transport-node";
 
 const PLUGIN_RECENT_RECEIPTS = 8192;
-/** How many role copies an on-demand holder remembers having asked to take. */
+/** How many role copies an on-demand holder remembers having asked to take. Past this the oldest is evicted,
+ *  and a copy that was evicted can be returned to the queue again. */
 const UNRELEASABLE_MAX = 4096;
 /** How long a claim that found nothing hides another holder's unacked copy from {@link EndpointConsumers.taskPending}. */
 const EMPTY_CLAIM_MS = 10_000;

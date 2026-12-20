@@ -42,6 +42,9 @@
  * GAL24 a wake behind a cancelled head keeps waiting for the rest of its seconds.
  * GAL25 a peek looks at the queue once.
  * GAL26 the background wake claims before it wakes, and a copy its holder renews is not read as waiting work.
+ * GAL27 a handoff stop of an on-demand conversation returns its untaken role copy, a direct message and a
+ *       channel post, and keeps the role copy it took.
+ * GAL28 a read that throws after claiming returns the copy it claimed and keeps the copy an earlier read took.
  *
  * Run: pnpm smoke:gateway-anycast-liveness:auth   (needs `nats-server` 2.15 or newer on PATH; local-only)
  */
@@ -101,7 +104,7 @@ try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
   const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provCreds });
-  await seedChannelRegistry({ servers, space, creds: provCreds, file: { defaults: { replay: false }, channels: { team: { replay: false } } } });
+  await seedChannelRegistry({ servers, space, creds: provCreds, file: { defaults: { replay: false }, channels: { team: { replay: false }, log: { replay: false, deliveryClass: "durable" } } } });
   const mgr = new CotalEndpoint({ space, servers, creds: provCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
   mgr.on("error", () => {});
   await mgr.start();
@@ -121,11 +124,11 @@ try {
     return { pending: info.num_pending, ackPending: info.num_ack_pending, redelivered: info.num_redelivered };
   };
 
-  const mkSeat = async (name: string, role: string | undefined, taskConsume?: "on-demand", beforeStart?: (agent: MeshAgent) => void) => {
+  const mkSeat = async (name: string, role: string | undefined, taskConsume?: "on-demand", beforeStart?: (agent: MeshAgent) => void, channels: string[] = []) => {
     const ident = newIdentity();
     const uid = mintLifecycleUid();
-    const creds = await provisionAgent(mgr, auth, ident, { subscribe: [], allowSubscribe: [], allowPublish: [], role, lifecycleUid: uid });
-    const config: AgentConfig = { space, name, role, servers, creds, subscribe: [], allowSubscribe: [], allowPublish: [], kind: "agent", tls: false, id: ident.id, lifecycleUid: uid, ...(taskConsume ? { taskConsume } : {}) };
+    const creds = await provisionAgent(mgr, auth, ident, { subscribe: channels, allowSubscribe: channels, allowPublish: channels, role, lifecycleUid: uid });
+    const config: AgentConfig = { space, name, role, servers, creds, subscribe: channels, allowSubscribe: channels, allowPublish: channels, kind: "agent", tls: false, id: ident.id, lifecycleUid: uid, ...(taskConsume ? { taskConsume } : {}) };
     const agent = new MeshAgent(config);
     agent.on("error", () => {});
     const incoming: InboxItem[] = [];
@@ -149,8 +152,8 @@ try {
   // A gateway conversation over a real MCP client, on an in-memory transport.
   // `found` is a connection a host looked up again and never connected through here: its configuration says
   // nothing about on-demand, and the first tool call is its first contact with the gateway.
-  const mkConversation = async (name: string, wake?: Partial<GatewayWake> & { signals?: number[] }, role: string | null = ROLE, found = false, beforeStart?: (agent: MeshAgent) => void) => {
-    const seat = await mkSeat(name, role ?? undefined, found ? undefined : "on-demand", beforeStart);
+  const mkConversation = async (name: string, wake?: Partial<GatewayWake> & { signals?: number[] }, role: string | null = ROLE, found = false, beforeStart?: (agent: MeshAgent) => void, channels: string[] = []) => {
+    const seat = await mkSeat(name, role ?? undefined, found ? undefined : "on-demand", beforeStart, channels);
     const conn: GatewayConnection = { id: `conn-${name}`, agent: seat.agent, config: seat.config };
     const server = new McpServer({ name, version: "0" });
     const signals: number[] = wake?.signals ?? [];
@@ -392,6 +395,8 @@ try {
 
   const notices = (seq: number) => sender.agent.peekInbox().filter((i) => i.notice === "anycast" && i.text.includes(`(seq ${seq})`)).length;
   const settle = (ms = 4_000) => sleep(ms);
+  // The smoke's daemon does not renew its lease, so a notice sent after it expires reads as an ordinary direct message.
+  const tookNotices = (seq: number) => sender.agent.peekInbox().filter((i) => i.text.includes("took your @") && i.text.includes(`(seq ${seq})`)).length;
 
   // ── GAL9: a taken copy is not returned by a part read, an aborted read or a regate ─────────
   console.log("[GAL9] a request shown in part, an aborted read after its take and a regated copy are not returned");
@@ -844,6 +849,79 @@ try {
   const got21 = await until(() => taken.find((t) => t.text === "held by a standing pull, two calls"), 8_000);
   check("GAL21b a worker takes it within the bound", got21 !== undefined, taken);
   await worker21.agent.stop();
+
+  // ── GAL27: a handoff stop of an on-demand conversation ───────────────────────────────────────
+  console.log("[GAL27] a handoff stop returns the untaken role copy, the direct message and the channel post, and keeps the taken copy");
+  const R27 = "gal_handoff_stop";
+  const poster = await mkSeat("gal_poster", undefined, undefined, undefined, ["log"]);
+  const handoffConv = await mkConversation("gal_handoff_conv", undefined, R27, false, undefined, ["log"]);
+  const sent27a = await send("taken before the handoff", R27);
+  await until(async () => (await queue(R27)).pending === 1 || undefined);
+  await handoffConv.agent.ep.roleQueue.pullRole(1);
+  const shown27 = await handoffConv.call("cotal_inbox", { peek: true });
+  await until(() => tookNotices(sent27a.ack.seq) === 1 || undefined);
+  const sent27b = await send("claimed and not taken", R27);
+  await until(async () => (await queue(R27)).pending === 1 || undefined);
+  await handoffConv.agent.ep.roleQueue.pullRole(1);
+  await sender.agent.ep.unicastAttributed(handoffConv.id, "a dm waiting at the handoff");
+  await poster.agent.ep.multicast("a channel post waiting at the handoff", { channel: "log" });
+  // A channel post arrives live first; its stored copy, the one a handoff can return, follows with a delivery count.
+  const both27 = await until(() => handoffConv.agent.peekInbox().filter((i) => (i.text === "a dm waiting at the handoff" || i.text === "a channel post waiting at the handoff") && i.deliveryCount === 1).length === 2 || undefined);
+  const before27 = { held: handoffConv.agent.overviewInbox().heldRoles, own: ownUnacked(handoffConv.agent), q: await queue(R27) };
+  check("GAL27a before the handoff the conversation holds a taken copy it showed and an untaken one, with a direct message and a channel post unread",
+    shown27.includes("taken before the handoff") && both27 === true && before27.held === 1 && before27.own === 2 && before27.q.ackPending === 2 && before27.q.pending === 0, before27);
+  const wire27 = wire(handoffConv.agent);
+  taken.length = 0;
+  await handoffConv.agent.suspendForHandoff();
+  const heir27 = new MeshAgent(handoffConv.config);
+  heir27.on("error", () => {});
+  heir27.start();
+  stops.push(() => heir27.stop());
+  const worker27 = await mkWorker("gal_worker27", R27);
+  const got27 = await until(() => taken.find((t) => t.text === "claimed and not taken"), 8_000);
+  const dm27 = await until(() => heir27.peekInbox().find((i) => i.text === "a dm waiting at the handoff"));
+  const post27 = await until(() => heir27.peekInbox().find((i) => i.text === "a channel post waiting at the handoff"));
+  check("GAL27b the handoff stop sent three -NAKs: the untaken role copy, the direct message and the channel post. A worker takes the role copy, and both other copies are delivered again",
+    wire27.naks === 3 && got27 !== undefined && dm27?.deliveryCount === 2 && post27?.deliveryCount === 2, { naks: wire27.naks, taken: taken.map((t) => t.text), dm: dm27?.deliveryCount, post: post27?.deliveryCount });
+  await settle();
+  const q27 = await queue(R27);
+  check("GAL27c the taken copy was kept: no worker took it, it is still unacked, and its sender got one take notice for it and one for the other request",
+    !taken.some((t) => t.text === "taken before the handoff") && taken.length === 1 && q27.ackPending === 1 && q27.pending === 0 && tookNotices(sent27a.ack.seq) === 1 && tookNotices(sent27b.ack.seq) === 1, { q27, taken: taken.length, a: tookNotices(sent27a.ack.seq), b: tookNotices(sent27b.ack.seq) });
+  heir27.drainInbox();
+  await worker27.agent.stop();
+  await heir27.stop();
+  await poster.agent.stop();
+
+  // ── GAL28: a read that throws after claiming ─────────────────────────────────────────────────
+  console.log("[GAL28] a read throws after its claim: the claimed copy goes back to the queue and the copy an earlier read took stays");
+  const R28 = "gal_threw";
+  const thrower = await mkConversation("gal_thrower", undefined, R28);
+  const sent28a = await send("taken before the throw", R28);
+  await until(async () => (await queue(R28)).pending === 1 || undefined);
+  await thrower.agent.ep.roleQueue.pullRole(1);
+  const shown28 = await thrower.call("cotal_inbox", { peek: true });
+  await until(() => tookNotices(sent28a.ack.seq) === 1 || undefined);
+  const sent28b = await send("claimed then the read threw", R28);
+  await until(async () => (await queue(R28)).pending === 1 || undefined);
+  const wire28 = wire(thrower.agent);
+  const realTake = thrower.agent.takeChosen.bind(thrower.agent);
+  let heldAtThrow = -1;
+  thrower.agent.takeChosen = async () => { heldAtThrow = thrower.agent.overviewInbox().heldRoles; throw new Error("the read failed after its claim"); };
+  const threw28 = await thrower.call("cotal_inbox");
+  thrower.agent.takeChosen = realTake;
+  const back28 = await until(async () => { const q = await queue(R28); return q.pending + q.ackPending === 2 ? q : undefined; });
+  check("GAL28a the read threw with the request claimed and held, and ended with one -NAK: nothing is held, the taken copy is still buffered and counted as the conversation's own, and the queue holds both requests",
+    shown28.includes("taken before the throw") && threw28.includes("the read failed after its claim") && heldAtThrow === 1 && wire28.naks === 1 && thrower.agent.overviewInbox().heldRoles === 0
+      && thrower.agent.inboxCount() === 1 && ownUnacked(thrower.agent) === 1 && back28 !== undefined, { threw28: threw28.slice(0, 120), heldAtThrow, naks: wire28.naks, held: thrower.agent.overviewInbox().heldRoles, count: thrower.agent.inboxCount(), own: ownUnacked(thrower.agent), back28 });
+  taken.length = 0;
+  const worker28 = await mkWorker("gal_worker28", R28);
+  const got28 = await until(() => taken.find((t) => t.text === "claimed then the read threw"), 8_000);
+  await settle();
+  const q28 = await queue(R28);
+  check("GAL28b a worker takes the returned request once and never the kept one, which is still unacked, and each request's sender got one take notice",
+    got28 !== undefined && taken.length === 1 && q28.ackPending === 1 && q28.pending === 0 && tookNotices(sent28a.ack.seq) === 1 && tookNotices(sent28b.ack.seq) === 1, { taken: taken.map((t) => t.text), q28, a: tookNotices(sent28a.ack.seq), b: tookNotices(sent28b.ack.seq) });
+  await worker28.agent.stop();
+  await thrower.agent.stop();
 
   // ── GAL22: a request taken before the queue was recreated does not pin another at the same sequence ─
   console.log("[GAL22] the queue is recreated: a request at a sequence an earlier one was taken at is still returned when unseen");
