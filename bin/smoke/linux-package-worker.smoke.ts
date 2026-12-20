@@ -124,6 +124,19 @@
  *      running/download (stopped before the install command, so both pointers still name P) does not trip the gate: a plain
  *      install installs once. W68 (gated), W80 (installed, pointer lagging) and W81 are the reader's three states, put
  *      through the gate itself.
+ * access_control's further cells on the administrator's way out and on who may write the records:
+ *  W83 RED: with U, an administrator install stopped inside the install command (the W9 stop) leaves the pause on, with that run
+ *      the unresolved one (last-install names it, last-installed still names P), and a plain install after it still refuses
+ *      `refused unresolved` and changes no record: the unknown outcome of an administrator install resolves nothing;
+ *  W84 RED: while an administrator install holds the install lock (the stand-in's install command waits on STANDIN_INSTALL_WAIT,
+ *      then fails, so the pause stays on, now on that run), a plain install and then the timer's run, started meanwhile, install
+ *      nothing: each waits for the lock or refuses, and ends `refused unresolved` at check, with no pointer naming it;
+ *  W85-W88 RED: W77 for each state other than inactive and failed that systemd can report for U's unit: active, activating,
+ *      deactivating and reloading. The administrator unit refuses `refused unresolved` in each and changes no record;
+ *  W89 RED: a local non-root user (a real account made in the container, the worker's files left as the worker made them) can
+ *      write, create or replace none of last-install.json, last-installed.json and the run files: each attempt is refused by the
+ *      kernel, the bytes are unchanged afterwards, and the state folder and runs folder are root-owned with no group or other
+ *      write bit, read from stat.
  * W76, W77 and W79 name the refusal `unresolved` at check, the code the gate already uses; W77 and W79 read systemd and the lock
  * through the stock answers only (`systemctl show`, flock).
  *  W50 control: a unit given a German locale (LANG, LANGUAGE and LC_ALL) still reads DNF's decision in the C locale: the rpm
@@ -162,7 +175,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 86;
+const EXPECTED_CELLS = 93;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -249,6 +262,7 @@ case $name in
       *" --install "*)
         printf 'path %s\n' "${"$"}{@: -1}" >> /run/standin.paths
         printf 'install\n' >> /run/standin.events
+        [[ -n ${"$"}{STANDIN_INSTALL_WAIT:-} ]] && { : > /run/standin-installing; sleep "$STANDIN_INSTALL_WAIT"; }
         [[ -n ${"$"}{STANDIN_INSTALL_EXIT:-} ]] && { echo 'dpkg: error processing archive (--install)' >&2; exit "$STANDIN_INSTALL_EXIT"; }
         if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
         printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
@@ -459,6 +473,13 @@ const names = {
   w80: "a run that ended installed but whose last-installed pointer lags is unresolved: a plain install refuses",
   w81: "a run stopped before the install command, with both pointers on the proven install, does not trip the gate",
   w82: "with an unresolved earlier install, an APT pin keeping the installed version still stops the administrator unit as held",
+  w83: "with an unresolved earlier install, an administrator install stopped inside the install command leaves the pause on",
+  w84: "while an administrator install holds the install lock, a plain install and the timer's run install nothing",
+  w85: "with an unresolved earlier install whose unit is active, the administrator unit refuses and changes no record",
+  w86: "with an unresolved earlier install whose unit is activating, the administrator unit refuses and changes no record",
+  w87: "with an unresolved earlier install whose unit is deactivating, the administrator unit refuses and changes no record",
+  w88: "with an unresolved earlier install whose unit is reloading, the administrator unit refuses and changes no record",
+  w89: "a local non-root user can write, create or replace neither pointer nor any run file",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -1034,6 +1055,73 @@ try {
   adminPaused(names.w82, "unresolved_admin_pinned", () => ({ STANDIN_NEWEST: "0.209.0", STANDIN_CANDIDATE: "0.208.0" }), "refused", "held");
   adminPaused(names.w79, "unresolved_admin_lock_held", () => ({}), "refused", "unresolved",
     box => shell(box, `(flock ${STATE}/lock sleep 20 &) ; for i in $(seq 1 50); do flock -n ${STATE}/lock true || exit 0; sleep 0.1; done; exit 1`).status === 0);
+  inBoxWhy(names.w83, box => {
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const admin = runId();
+    work(box, "admin-install", admin, { ...AFTER_U, STANDIN_KILL_WORKER: "1" });
+    const adminFile = runFile(box, admin);
+    const stopped = adminFile?.state === "running" && adminFile.stage === "install" && adminFile.changed === "maybe";
+    const adminUnresolved = stopped && pointerNames(json(box, `${STATE}/last-install.json`), admin) && pointerNames(json(box, `${STATE}/last-installed.json`), prior.p);
+    const before = records(box, admin);
+    const e0 = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_CANDIDATE: "0.210.0" });
+    if (r.status === null) return "the worker run did not end";
+    const e1 = eventsNow(box);
+    const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+    const unchanged = records(box, admin).every((text, i) => text === before[i]);
+    const terminal = ended(runFile(box, id), "refused", "unresolved", "check", "no");
+    console.log(`  COUNT unresolved_admin_stopped admin_unresolved=${adminUnresolved ? 1 : 0} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0}`);
+    return adminUnresolved && terminal && installs === 0 && downloads === 0 && unchanged;
+  });
+  inBoxWhy(names.w84, box => {
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const admin = runId();
+    // The administrator run waits inside its install command, holding the lock, while the other two are started.
+    const flags = ["-e", `INVOCATION_ID=${admin}`, "-e", "STANDIN_CANDIDATE=0.209.0", "-e", "STANDIN_INSTALL_WAIT=25", "-e", "STANDIN_INSTALL_EXIT=1"];
+    const started = docker(["exec", "-d", ...flags, box.id, "bash", "-c", "exec bash /usr/lib/Cotal/package-update admin-install"]);
+    if (started.status !== 0) return "the administrator run could not be started";
+    if (shell(box, "for i in $(seq 1 200); do [ -e /run/standin-installing ] && exit 0; sleep 0.1; done; exit 1").status !== 0)
+      return "the administrator run did not reach its install command";
+    const e0 = eventsNow(box);
+    const plain = runId(), timer = runId();
+    const rp = work(box, "install", plain, { STANDIN_CANDIDATE: "0.209.0" });
+    const rt = work(box, "scheduled", timer, { STANDIN_CANDIDATE: "0.209.0" });
+    if (rp.status === null || rt.status === null) return "a run did not end";
+    const installs = count(eventsNow(box), "install") - count(e0, "install");
+    const quiet = (id: string) => { const file = runFile(box, id); return file?.state === "ended" && file.changed === "no" && file.outcome !== "installed"; };
+    const noOwnPointer = ![plain, timer].some(id => pointerNames(json(box, `${STATE}/last-install.json`), id) || pointerNames(json(box, `${STATE}/last-installed.json`), id));
+    const words = [plain, timer].map(id => `${runFile(box, id)?.outcome ?? "none"}/${runFile(box, id)?.code ?? "none"}`).join(",");
+    console.log(`  COUNT admin_holds_lock installs_meanwhile=${installs} plain_and_timer=${words} ended_without_change=${quiet(plain) && quiet(timer) ? 1 : 0} no_own_pointer=${noOwnPointer ? 1 : 0}`);
+    const refusedBoth = [plain, timer].every(id => ended(runFile(box, id), "refused", "unresolved", "check", "no"));
+    return installs === 0 && refusedBoth && noOwnPointer;
+  });
+  for (const [name, state] of [[names.w85, "active"], [names.w86, "activating"], [names.w87, "deactivating"], [names.w88, "reloading"]] as const)
+    adminPaused(name, `unresolved_admin_unit_${state}`, u => ({ STANDIN_UNIT_STATE: state, STANDIN_UNIT_INVOCATION: u }), "refused", "unresolved");
+  inBoxWhy(names.w89, box => {
+    const p = provenP(box);
+    if (!p) return NO_P;
+    if (shell(box, "useradd -M -s /bin/bash smokeuser").status !== 0) return "the non-root account could not be made";
+    const targets = [...POINTERS.map(file => `${STATE}/${file}`), `${STATE}/runs/${p}.json`];
+    const before = targets.map(path => raw(box, path));
+    const as = (script: string) => docker(["exec", "-u", "smokeuser", box.id, "bash", "-c", script]);
+    const attempts = targets.flatMap(path => [
+      as(`printf x > '${path}'`),
+      as(`printf x >> '${path}'`),
+      as(`printf x > '${path}.new' && mv -f '${path}.new' '${path}'`),
+      as(`rm -f '${path}'`),
+    ]);
+    const created = [as(`printf x > '${STATE}/last-install.json.x'`), as(`printf x > '${STATE}/runs/${"f".repeat(32)}.json'`)];
+    const refused = [...attempts, ...created].every(run => run.status !== 0);
+    const unchanged = targets.every((path, i) => raw(box, path) === before[i]);
+    const modes = shell(box, `stat -c '%U %a' ${STATE} ${STATE}/runs ${targets.join(" ")}`).stdout.trim().split("\n");
+    const rootOwned = modes.every(line => line.startsWith("root "));
+    const noGroupOrOtherWrite = modes.every(line => { const mode = parseInt(line.split(" ")[1] ?? "777", 8); return (mode & 0o022) === 0; });
+    console.log(`  COUNT non_root_writes attempts=${attempts.length + created.length} all_refused=${refused ? 1 : 0} unchanged=${unchanged ? 1 : 0} root_owned=${rootOwned ? 1 : 0} no_group_other_write=${noGroupOrOtherWrite ? 1 : 0} modes=${modes.map(line => line.split(" ")[1]).join(",")}`);
+    return refused && unchanged && rootOwned && noGroupOrOtherWrite;
+  });
   inBoxWhy(names.w80, box => {
     const p = provenP(box);
     if (!p) return NO_P;
