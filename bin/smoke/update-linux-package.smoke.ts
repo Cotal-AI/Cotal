@@ -84,7 +84,8 @@ const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
 const OFF_MARKER = join(STATE_DIRECTORY, "automatic-off");
 const UNCONFIRMED = "Cotal couldn\u2019t confirm whether the update finished.";
-const ADMINISTRATOR_REFUSED = "an administrator needs to approve this update";
+const ADMINISTRATOR_REFUSED = "the system did not allow this account to start the update";
+const ADMINISTRATOR_REMEDY = "no update was started; an administrator can run `cotal update --self`";
 const NOT_STARTED = "the system updater did not start";
 const NO_UPDATE_STARTED = "No update was started.";
 const REGISTRY_CHECK = "Registry latest";
@@ -362,7 +363,7 @@ try {
     line(`package_owned_start_${key}`, failedStart);
     if (failedStart.status === null) { notReached(name, "the run did not end"); continue; }
     const quiet = starts(failedStart) === 1 && failedStart.recordsAfter === 0 && stayedInPackage(failedStart);
-    if (expect === "administrator") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(ADMINISTRATOR_REFUSED));
+    if (expect === "administrator") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(ADMINISTRATOR_REFUSED) && failedStart.output.includes(ADMINISTRATOR_REMEDY));
     else if (expect === "not-started") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(NOT_STARTED) && failedStart.output.includes(NO_UPDATE_STARTED));
     else cell(name, quiet && failedStart.status === 3 && failedStart.output.includes(UNCONFIRMED));
   }
