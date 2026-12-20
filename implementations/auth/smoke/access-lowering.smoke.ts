@@ -22,8 +22,8 @@
  *  G2  an observer and an admin minted with no governed input are the stock credential
  *  H1, F3-F6, D1, H4, G1, P4  the history, delivery-bind and governed rows (_access-history-cells.ts)
  *  H3  a governed observer's stream reads, refused by the broker (_access-history-live.ts)
- *  C1, C2, C3  the call forbid lowering: rows and the broker's refusals (_access-call-cells.ts)
- *  X1  every signed credential that carries an endpoint request row is minted through permissionsFor or is on a named list, and every file naming a request subject function is classified (_access-call-census.ts)
+ *  C1, C2, C3, C4  the call forbid lowering: rows, the profiles that carry request rows, the refusals, and the broker's own refusals (_access-call-cells.ts)
+ *  X1  every signed credential that carries an endpoint request row is minted through permissionsFor or is on a named list, read from the syntax tree, and every file naming a request builder or subject function is classified (_access-call-census.ts)
  *
  * Run: pnpm smoke:access-lowering   (needs nats-server on PATH for L1 and L2)
  */
