@@ -8872,15 +8872,15 @@ most stores, so a name that already exists is refused `exists` unless the reques
 `replace`, and the agent never claims the replacement was exact.
 
 MCP changes have their own slot and their own 64 records per runtime, apart from `native-action`. A
-change waits for neither, and neither waits for it. One change is with the harness at a time. When
-the agent's own native call returns or fails without proof, the change settles as
+change waits for neither, and neither waits for it. One change is with the harness at a time. When the
+agent's own native call returns or fails without proof, the change settles as
 `{ status: "unknown", final: true }`: check the server. When that call has not returned after 60 s,
-the change settles the same way and every cell is locked until the runtime restarts. On OpenCode the
-`native-action` MCP actions, sign-in included, and `mcp-change` share one writer, which holds until
-OpenCode answers, and `live: proved` means a row of that name is at the agent's location after the
-write; OpenCode does not report which definition a row runs, and a plugin or policy can change it. A
-Claude Code seat whose last change ended without a readable answer refuses further session changes
-until it restarts.
+the change settles the same way and every cell is locked until the runtime restarts. A change still waiting for the writer
+after 60 s is refused `busy`, is not executed, and locks nothing. On OpenCode the `native-action` MCP
+actions, sign-in included, and `mcp-change` share one writer, which holds until OpenCode answers, and
+`live: proved` means a row of that name is at the agent's location after the write; OpenCode does not
+report which definition a row runs, and a plugin or policy can change it. A Claude Code seat whose last
+change ended without a readable answer refuses further session changes until it restarts.
 `mcp-change-state` answers only `mcp-change` keys. The same key, caller and envelope answer the record;
 the same key with another body is `bad-request`. The refusals, in order: the agent itself (`self`),
 another runtime (`runtime`), nothing served (`transport`), stopping (`stopping`), 64 records

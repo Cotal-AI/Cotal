@@ -122,7 +122,7 @@ await checkReloadCustody();
 /** The consent an OpenCode seat would hand its MCP lane, read the way setupCotal reads its launch. */
 function consentOf(env: Record<string, string>): string {
   const keys = ["COTAL_MCP_FROM_CLOUD", "COTAL_LINK", "COTAL_NAME", "COTAL_SPACE", "COTAL_LIFECYCLE_UID", "COTAL_OPENCODE_VERSION",
-    "COTAL_CONTROL_SOCKET", "COTAL_SERVERS", LAUNCH_MATERIAL_ENV];
+    "COTAL_CONTROL_SOCKET", "COTAL_CONTROL_KEY", "COTAL_CONTROL_VERSION", "COTAL_SERVERS", LAUNCH_MATERIAL_ENV];
   const saved = keys.map((key) => [key, process.env[key]] as const);
   try {
     for (const key of keys) delete process.env[key];
@@ -147,6 +147,11 @@ function consentOf(env: Record<string, string>): string {
   const link = consentOf({ COTAL_LINK: "cotal://token@127.0.0.1:4222/consent", COTAL_MCP_FROM_CLOUD: "1" });
   const byHand = consentOf({ COTAL_NAME: "hand", COTAL_SPACE: "consent", COTAL_SERVERS: "nats://127.0.0.1:4222", COTAL_MCP_FROM_CLOUD: "1" });
   const on = launched("1"), off = launched("0");
+  const whitespace = consentOf({ [LAUNCH_MATERIAL_ENV]: "   ", COTAL_CONTROL_SOCKET: join(tmpdir(), "cotal-consent-fixture.sock"),
+    COTAL_CONTROL_KEY: randomBytes(32).toString("base64url"), COTAL_CONTROL_VERSION: String(CONTROL_PROTOCOL_VERSION),
+    COTAL_NAME: "pointer", COTAL_SPACE: "consent", COTAL_SERVERS: "nats://127.0.0.1:4222", COTAL_MCP_FROM_CLOUD: "1" });
+  check("a whitespace launch-material pointer with a direct control key and COTAL_MCP_FROM_CLOUD=1 is off: the key did not come from parsed material (control: the launched seat with 1 is allowed)",
+    whitespace === "off" && on === "allowed", { whitespace, on });
   check("only a Cotal launch reads the consent: a link and a hand-configured seat with COTAL_MCP_FROM_CLOUD=1 are off (control: a launched seat with 1 is allowed, with 0 off)",
     link === "off" && byHand === "off" && on === "allowed" && off === "off", { link, byHand, on, off });
 }

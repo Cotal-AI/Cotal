@@ -1,4 +1,4 @@
-import { briefing, configFromEnv, controlFromEnv, eventPlaneArmed, launchConsent, scrubLaunchMaterial } from "@cotal-ai/connector-core";
+import { briefing, configFromEnv, controlFromEnv, eventPlaneArmed, materialConsent, scrubLaunchMaterial } from "@cotal-ai/connector-core";
 import type { McpConsent } from "@cotal-ai/core";
 import { LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { isAbsolute } from "node:path";
@@ -46,11 +46,11 @@ function readLaunch() {
   const target = continuationTargetFromEnv();
   const forkSource = takeApprovedForkSource();
   if (forkSource && (!control || !sessionStatePath || target)) throw new Error("opencode connector: an approved fork requires a new managed seat");
-  // Only a Cotal launch reads the consent. Its marker is the launch material: only a connector's
-  // buildLaunch writes it (materialEnv), with this seat's control key, and it is scrubbed here, so a
-  // shell the seat runs never inherits it. A link connect cannot carry it, and a hand-configured
-  // server has none, so both are off whatever their env holds.
-  const mcpConsent: McpConsent = path && control && !process.env.COTAL_LINK?.trim() ? launchConsent(process.env) : "off";
+  // Only a Cotal launch reads the consent. Its proof is the launch material as parsed, carrying this
+  // seat's control key: only a connector's buildLaunch writes it (materialEnv), and it is scrubbed
+  // here, so a shell the seat runs never inherits it. A link, a hand configuration and a pointer that
+  // does not parse are off, whatever their env holds.
+  const mcpConsent: McpConsent = control ? materialConsent(process.env) : "off";
   scrubTuiEndpoint();
   scrubLaunchMaterial();
   config.connector = "opencode";
