@@ -1,18 +1,21 @@
 /**
- * MCP session changes on a structured Claude Code seat (SPEC 13.22, revision 17) against a fake
- * control pipe that answers `mcp_set_servers` and `mcp_status` as Claude Code does. Every case runs
- * with its control in the same run; secret-shaped values are canaries.
+ * MCP changes on a Claude Code seat (SPEC 13.22, revision 17): session changes against a fake control
+ * pipe that answers `mcp_set_servers` and `mcp_status` as Claude Code does, and saved changes against
+ * a real seat MCP file and the real launch copy. Every case runs with its control in the same run;
+ * secret-shaped values are canaries. The store checks need a POSIX host.
  *
  * Run: pnpm smoke:claude-mcp-change
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { Confidential, McpRefused } from "@cotal-ai/connector-core";
 import { claudeMcp, claudeServerConfig, setServersVerdict, type LiveServer } from "../src/mcp-change.js";
 import { mcpInventory } from "../src/structured-native.js";
-import { SEAT_MCP_EXCLUSIVE_ENV, SEAT_MCP_FILE_ENV, SEAT_MCP_FILE_MAX_BYTES, prepareSeatMcp, readSeatMcp, seatMcpAbsence, seatMcpFromEnv, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
+import { SEAT_MCP_FILE_MAX_BYTES, readSeatMcp, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
+import { SEAT_MCP_EXCLUSIVE_ENV, SEAT_MCP_FILE_ENV, seatMcpAbsence, seatMcpFromEnv, seatMcpLaunch } from "../src/seat-mcp-launch.js";
+import { savedMcpRows, type SavedServer } from "../src/seat-mcp-rows.js";
 import { claudeConnector } from "../src/extension.js";
 import { discardLaunchArtifacts } from "@cotal-ai/core";
 
@@ -193,184 +196,311 @@ console.log("\nclaude cells");
 }
 console.log("\nclaude seat file");
 const UID = "a".repeat(26);
-/** A Cotal-launched seat: a workspace with the seat's private store, and a live inventory. */
-function fileSeat(loaded: LiveServer[] = [], envAllow: string[] = ["MY_TOKEN"], session = false) {
+const tempsIn = (dir: string) => readdirSync(dir).filter((n) => n.endsWith(".tmp")).length;
+const noop = () => {};
+const hooksFor = (check: (b: { servers: Record<string, unknown> }) => void = noop) =>
+  ({ check, fence: noop, busy: () => new McpRefused("busy"), full: () => new McpRefused("full") });
+/** A seat with a seat file, its launch report and a fake live inventory. */
+function fileSeat(o: { loaded?: LiveServer[]; envAllow?: string[]; session?: boolean; consent?: boolean; operator?: string[]; complete?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "cotal-claude-seat-"));
-  const prepared = prepareSeatMcp(root, UID, envAllow)!;
-  const saved = seatMcpFromEnv(prepared.env)!;
-  const rows = new Map<string, LiveServer>();
-  const live = [...loaded];
-  const f = fakeClaude(loaded);
-  const d = claudeMcp({ row: (id) => rows.get(id), live: async () => live, saved, ...(session ? { ask: (r) => f.ask(r) } : {}) });
-  return { root, path: prepared.path!, saved, rows, live, d, f };
+  const artifacts: string[] = [];
+  const childEnv = { MY_TOKEN: "x" };
+  const launched = () => seatMcpLaunch({ workspaceRoot: root, lifecycleUid: UID, envAllow: o.envAllow ?? ["MY_TOKEN"], childEnv,
+    exclusive: false, consent: o.consent ?? true, operator: o.operator ?? ["cotal"] }, artifacts)!;
+  const launch = launched();
+  const env = { ...launch.env, COTAL_WORKSPACE_ROOT: root, COTAL_LIFECYCLE_UID: UID };
+  const saved = seatMcpFromEnv(env)!;
+  const live = [...(o.loaded ?? [])];
+  const f = fakeClaude(o.loaded ?? []);
+  const salt = Buffer.alloc(32, 7);
+  let ids = new Map<string, SavedServer>();
+  const view = () => { ids = new Map(); return savedMcpRows(saved, live, salt, ids); };
+  const rowOf = (name: string) => view().find((x) => x.title === name)?.id;
+  const d = claudeMcp({ row: (id) => f.rows.get(id), savedRow: (id) => ids.get(id), live: async () => live, saved,
+    ...(o.complete === false ? { complete: () => false } : {}), ...(o.session ? { ask: (r) => f.ask(r) } : {}) });
+  return { root, path: saved.path, saved, live, d, f, rowOf, launch, launched, artifacts };
 }
-const savedCreate = (name = "docs", replace?: string, fence = open, server?: unknown) =>
+const savedCreate = (name = "docs", replace?: string, fence: (o?: { runs?: boolean }) => void = open, server?: unknown) =>
   ({ key: key(3), op: "create" as const, persistence: "saved" as const, definition: new Confidential({ ...defn(name), ...(server ? { server } : {}) } as never), fence, ...(replace ? { replace } : {}) });
 const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "remove" as const, persistence: "saved" as const, resourceId, fence });
+const held = (path: string) => readSeatMcp(path).servers;
 {
-  const { root, path, d } = fileSeat();
-  check("the launch makes the seat file empty, 0600 in a 0700 folder, under the seat's private store, and names it in the env",
-    path === seatMcpPath(root, UID) && existsSync(path) && JSON.stringify(readSeatMcp(path).servers) === "{}"
-    && (statSync(path).mode & 0o077) === 0 && (statSync(join(path, "..")).mode & 0o077) === 0, path);
-  const ev = await d.apply(savedCreate());
-  const held = readSeatMcp(path).servers.docs as { headers?: Record<string, string> } | undefined;
-  check("a saved create writes only the seat file, is durable proved and live next-start",
-    ev.durable === "proved" && ev.live === "next-start" && held?.headers?.Authorization === `Bearer ${CANARY}`, ev);
-  check("no temporary file is left beside it", readdirSync(join(path, "..")).filter((n) => n.endsWith(".tmp")).length === 0);
-  check("the person's own Claude config is never touched: no .claude.json appears in the workspace or the seat store",
-    !existsSync(join(root, ".claude.json")) && !existsSync(join(path, "..", ".claude.json")));
+  const s = fileSeat();
+  check("a launch with no saved servers writes no seat file and passes no copy; the seat env names the seat file",
+    !existsSync(s.path) && s.launch.args.length === 0 && s.saved.path === seatMcpPath(s.root, UID), s.launch.args);
+  const ev = await s.d.apply(savedCreate());
+  check("a saved create writes only the seat file, 0600 in 0700 folders, is durable proved and live next-start",
+    ev.durable === "proved" && ev.live === "next-start" && (held(s.path).docs as { headers?: Record<string, string> }).headers?.Authorization === `Bearer ${CANARY}`
+    && (statSync(s.path).mode & 0o077) === 0 && (statSync(join(s.path, "..")).mode & 0o077) === 0 && (statSync(join(s.path, "..", "..")).mode & 0o077) === 0, ev);
+  check("no temporary file is left beside it", tempsIn(join(s.path, "..")) === 0);
+  check("the person's own Claude config is never touched", !existsSync(join(s.root, ".claude.json")) && !existsSync(join(s.path, "..", ".claude.json")));
+  const again = s.launched();
+  const copy = again.args[again.args.indexOf("--mcp-config") + 1]!;
+  check("the next launch passes a private copy with the entry, never the seat file itself",
+    again.args[0] === "--mcp-config" && copy !== s.path && !again.args.includes(s.path) && (statSync(copy).mode & 0o077) === 0
+    && Object.keys(JSON.parse(readFileSync(copy, "utf8")).mcpServers).join() === "docs", again.args);
+  discardLaunchArtifacts(s.artifacts);
 }
 {
-  const { path, d } = fileSeat();
-  const ok = await d.apply(savedCreate("withref", undefined, open, { transport: "stdio", command: "srv", env: { T: { ref: "MY_TOKEN" } } }));
-  const refused = await refusal(d.apply(savedCreate("other", undefined, open, { transport: "stdio", command: "srv", env: { T: { ref: "HOME" } } })));
-  check("a reference to an approved spawn.env name is written as ${NAME}; any other reference is refused field-unsupported",
-    ok.durable === "proved" && (readSeatMcp(path).servers.withref as { env: Record<string, string> }).env.T === "${MY_TOKEN}"
-    && refused === "field-unsupported" && !("other" in readSeatMcp(path).servers), refused);
-  const none = fileSeat([], []);
-  check("a seat with no approved names offers no reference; a seat with one does",
-    none.d.cells().templates.every((t) => t.fields.ref.length === 0) && d.cells().templates.some((t) => t.fields.ref.join() === "saved"));
-  check("a COTAL_ name is never an approved reference", !fileSeat([], ["COTAL_HOME", "MY_TOKEN"]).saved.refs.has("COTAL_HOME"));
+  const s = fileSeat();
+  await s.d.apply(savedCreate("constructor", undefined, open, { transport: "stdio", command: "srv" }));
+  const created = Object.hasOwn(held(s.path), "constructor");
+  const gone = await s.d.apply(savedRemove(s.rowOf("constructor")!));
+  check("an entry named constructor is created, then removed, and the remove is proved", created && gone.durable === "proved" && !Object.hasOwn(held(s.path), "constructor"), gone);
 }
 {
-  const { path, rows, live, d } = fileSeat([{ name: "docs", scope: "project", status: "connected" }]);
-  rows.set("row-project-docs", { name: "docs", scope: "project", status: "connected" });
-  const sameName = await refusal(d.apply(savedCreate("docs")));
-  const replaceProject = await refusal(d.apply(savedCreate("docs", "row-project-docs")));
-  check("a name live in another scope refuses a saved create, also with replace aimed at that scope's row",
-    sameName === "exists" && replaceProject === "stale-replace" && !("docs" in readSeatMcp(path).servers), { sameName, replaceProject });
-  const removeProject = await refusal(d.apply(savedRemove("row-project-docs")));
-  check("a saved remove of a row from another scope is refused and the file is unchanged", removeProject === "locked");
-  await d.apply(savedCreate("mine"));
-  live.push({ name: "mine", scope: "dynamic", status: "connected" });
-  rows.set("row-mine", { name: "mine", scope: "dynamic", status: "connected" });
-  const replaced = await d.apply(savedCreate("mine", "row-mine"));
-  const removed = await d.apply(savedRemove("row-mine"));
-  check("replace aimed at this file's own entry replaces it, and its row removes it from the file",
-    replaced.durable === "proved" && removed.durable === "proved" && !("mine" in readSeatMcp(path).servers));
+  const s = fileSeat();
+  const ok = await s.d.apply(savedCreate("withref", undefined, open, { transport: "stdio", command: "srv", env: { T: { ref: "MY_TOKEN" } } }));
+  const refused = await refusal(s.d.apply(savedCreate("other", undefined, open, { transport: "stdio", command: "srv", env: { T: { ref: "HOME" } } })));
+  check("a reference to an approved spawn.env name the child receives is written as ${NAME}; any other reference is refused field-unsupported",
+    ok.durable === "proved" && (held(s.path).withref as { env: Record<string, string> }).env.T === "${MY_TOKEN}" && refused === "field-unsupported" && !("other" in held(s.path)), refused);
+  const unset = fileSeat({ envAllow: ["NOT_SET_HERE"] });
+  check("a reference is offered only for a name the child environment holds (control: MY_TOKEN, which it holds, is offered)",
+    unset.d.cells().templates.every((t) => t.fields.ref.length === 0) && s.d.cells().templates.some((t) => t.fields.ref.join() === "saved"));
+  check("a COTAL_ name is never an approved reference", !fileSeat({ envAllow: ["COTAL_HOME", "MY_TOKEN"] }).saved.refs.has("COTAL_HOME"));
 }
 {
-  const { path, rows, d } = fileSeat();
-  writeSeatMcp(path, "cotal", { type: "stdio", command: "x" }, () => {}, () => {}, () => new Error("busy"));
-  rows.set("row-cotal", { name: "cotal", scope: "dynamic", status: "connected" });
-  writeSeatMcp(path, "plain", { type: "stdio", command: "x" }, () => {}, () => {}, () => new Error("busy"));
-  rows.set("row-plain", { name: "plain", scope: "dynamic", status: "connected" });
-  const reserved = await refusal(d.apply(savedRemove("row-cotal")));
-  const reservedCreate = await refusal(d.apply(savedCreate("cotal-x")));
-  const plain = await d.apply(savedRemove("row-plain"));
-  check("a reserved name is never removed or created in the seat file; a plain name is removed",
-    reserved === "locked" && reservedCreate === "locked" && "cotal" in readSeatMcp(path).servers && plain.durable === "proved", { reserved, reservedCreate });
+  const s = fileSeat({ session: true });
+  const both = s.d.cells().templates[0]!;
+  check("a structured seat with both offers shows ref [saved]: a session change takes no reference",
+    both.persistence.map((p) => p.value).join() === "session,saved" && both.fields.ref.join() === "saved", both);
+  await s.d.apply(create("sessiononly"));
+  await s.d.apply(savedCreate("savedonly"));
+  const clash = await refusal(s.d.apply(create("savedonly")));
+  check("session and saved each write their own place, and a saved entry reserves its name against a session create",
+    s.f.dynamic.has("sessiononly") && !("sessiononly" in held(s.path)) && "savedonly" in held(s.path) && !s.f.dynamic.has("savedonly") && clash === "exists", clash);
 }
 {
-  const { path, d } = fileSeat();
-  const fenced = await refusal(d.apply(savedCreate("late", undefined, () => { throw new McpRefused("shared-account"); })));
+  const s = fileSeat({ loaded: [{ name: "docs", scope: "project", status: "connected" }], operator: ["cotal", "shared"] });
+  const sameName = await refusal(s.d.apply(savedCreate("docs")));
+  const declared = await refusal(s.d.apply(savedCreate("shared")));
+  check("a saved create refuses a name Claude Code runs and a name the launch passes itself",
+    sameName === "exists" && declared === "exists" && !("docs" in held(s.path)) && !("shared" in held(s.path)), { sameName, declared });
+}
+{
+  const s = fileSeat({ loaded: [{ name: "mine", scope: "dynamic", status: "connected" }] });
+  writeSeatMcp(s.path, "mine", { type: "stdio", command: "srv", args: [] }, hooksFor());
+  s.f.rows.set("live-mine", { name: "mine", scope: "dynamic", status: "connected" });
+  const viaLive = await refusal(s.d.apply(savedRemove("live-mine")));
+  const viaSaved = await s.d.apply(savedRemove(s.rowOf("mine")!));
+  check("a live dynamic row named like a saved entry is no saved remove target (control: the saved row of that entry removes it)",
+    viaLive === "not-found" && viaSaved.durable === "proved" && !("mine" in held(s.path)), { viaLive, viaSaved });
+}
+{
+  const s = fileSeat();
+  await s.d.apply(savedCreate("one"));
+  const old = s.rowOf("one")!;
+  await s.d.apply(savedCreate("two"));
+  const stale = await refusal(s.d.apply(savedRemove(old)));
+  const fresh = await s.d.apply(savedRemove(s.rowOf("one")!));
+  check("saved rows bind the file's digest: a row read before the file changed is refused stale (control: a fresh row removes)",
+    stale === "stale" && fresh.durable === "proved", { stale });
+  await s.d.apply(savedCreate("rep"));
+  const rowRep = s.rowOf("rep")!;
+  const replaced = await s.d.apply(savedCreate("rep", rowRep, open, { transport: "stdio", command: "v2" }));
+  check("replace aimed at a saved row replaces that entry", replaced.durable === "proved" && (held(s.path).rep as { command: string }).command === "v2");
+}
+{
+  const s = fileSeat();
+  writeSeatMcp(s.path, "cotal", { type: "stdio", command: "x", args: [] }, hooksFor());
+  const reserved = await refusal(s.d.apply(savedRemove(s.rowOf("cotal")!)));
+  const reservedCreate = await refusal(s.d.apply(savedCreate("cotal-x")));
+  check("a reserved name is never removed or created in the seat file", reserved === "locked" && reservedCreate === "locked" && "cotal" in held(s.path), { reserved, reservedCreate });
+}
+{
+  const s = fileSeat();
+  const pad = "x".repeat(4000);
+  let n = 0;
+  // Fill to within 1 KiB of the cap. Then an 8 KB entry passes it, and a small one stays under it.
+  for (;;) {
+    const body = JSON.stringify({ mcpServers: { ...held(s.path), [`f${n}`]: { type: "stdio", command: pad, args: [] } } }, null, 2).length;
+    if (body > SEAT_MCP_FILE_MAX_BYTES - 1024) break;
+    writeSeatMcp(s.path, `f${n++}`, { type: "stdio", command: pad, args: [] }, hooksFor());
+  }
+  const before = readSeatMcp(s.path).digest;
+  const full = await refusal(s.d.apply(savedCreate("over", undefined, open, { transport: "stdio", command: "o", args: [pad, pad] })));
+  const unchanged = readSeatMcp(s.path).digest === before;
+  const fits = await s.d.apply(savedCreate("tiny", undefined, open, { transport: "stdio", command: "t" }));
+  check("a write that would pass 256 KiB is refused full and leaves the file unchanged (control: a write just under the cap applies)",
+    full === "full" && unchanged && fits.durable === "proved" && "tiny" in held(s.path), { full, n });
+}
+{
+  const s = fileSeat();
+  const fenced = await refusal(s.d.apply(savedCreate("late", undefined, () => { throw new McpRefused("consent"); })));
   check("the fence runs immediately before the rename: a refusing fence writes nothing and leaves no temporary file",
-    fenced === "shared-account" && !("late" in readSeatMcp(path).servers) && readdirSync(join(path, "..")).filter((n) => n.endsWith(".tmp")).length === 0, fenced);
+    fenced === "consent" && !existsSync(s.path) && tempsIn(join(s.path, "..")) === 0, fenced);
+  let runs: boolean | undefined;
+  const consentOff = (o?: { runs?: boolean }) => { runs = o?.runs; if (o?.runs) throw new McpRefused("consent"); };
+  const off = await refusal(s.d.apply(savedCreate("noconsent", undefined, consentOff)));
+  const on = await s.d.apply(savedCreate("consented"));
+  check("a saved create asks the fence whether a server may run, so consent off refuses it; control: with consent it is written",
+    off === "consent" && runs === true && on.durable === "proved", { off, runs });
   const busy = (() => {
     try {
-      writeSeatMcp(path, "x", { type: "stdio", command: "z" }, () => { writeFileSync(path, JSON.stringify({ mcpServers: { changed: {} } })); }, open, () => new McpRefused("busy"));
+      writeSeatMcp(s.path, "x", { type: "stdio", command: "z", args: [] }, hooksFor(() => { writeFileSync(s.path, JSON.stringify({ mcpServers: { changed: {} } })); }));
       return "written";
     } catch (e) { return e instanceof McpRefused ? e.reason : "other"; }
   })();
-  writeSeatMcp(path, "steady", { type: "stdio", command: "z" }, () => {}, open, () => new McpRefused("busy"));
-  check("a file that changed between the read and the rename is refused busy and nothing is written (control: an unchanged file is written)",
-    busy === "busy" && !("x" in readSeatMcp(path).servers) && "steady" in readSeatMcp(path).servers, busy);
+  check("a file that changed between the read and the rename is refused busy and nothing is written", busy === "busy" && !("x" in held(s.path)), busy);
+}
+console.log("\nclaude seat store boundary");
+{
+  const s = fileSeat();
+  await s.d.apply(savedCreate("base"));
+  const stores = join(s.path, "..", "..");
+  chmodSync(join(s.path, ".."), 0o750);
+  const grouped = await refusal(s.d.apply(savedCreate("g1")));
+  const launchGrouped = s.launched();
+  chmodSync(join(s.path, ".."), 0o700);
+  const restored = await s.d.apply(savedCreate("g2"));
+  check("a store folder with group bits refuses the write and the launch passes no copy (control: the real 0700 chain writes)",
+    grouped === "locked" && launchGrouped.args.length === 0 && restored.durable === "proved" && (statSync(stores).mode & 0o077) === 0, { grouped });
+  chmodSync(stores, 0o755);
+  const shared755 = await s.d.apply(savedCreate("g3"));
+  chmodSync(stores, 0o775);
+  const groupWrite = await refusal(s.d.apply(savedCreate("g4")));
+  chmodSync(stores, 0o757);
+  const otherWrite = await refusal(s.d.apply(savedCreate("g5")));
+  chmodSync(stores, 0o700);
+  check("seat-stores at 0755, as OpenCode makes it, passes; the same folder at 0775 or 0757 refuses the write",
+    shared755.durable === "proved" && groupWrite === "locked" && otherWrite === "locked" && !("g4" in held(s.path)) && !("g5" in held(s.path)), { groupWrite, otherWrite });
+  if (process.getuid?.() === 0) {
+    const foreign = fileSeat();
+    await foreign.d.apply(savedCreate("base"));
+    chownSync(join(foreign.path, "..", ".."), 1, 1);
+    const owned = await refusal(foreign.d.apply(savedCreate("f1")));
+    check("a seat-stores folder another user owns refuses the write", owned === "locked", owned);
+  } else console.log("  (skipped: a seat-stores folder owned by another user needs root to set up)");
+  const linked = fileSeat();
+  const real = mkdtempSync(join(tmpdir(), "cotal-claude-real-stores-"));
+  const linkedStores = join(linked.path, "..", "..");
+  mkdirSync(join(linkedStores, ".."), { recursive: true });
+  symlinkSync(real, linkedStores);
+  const viaLink = await refusal(linked.d.apply(savedCreate("l1")));
+  check("a seat-stores folder that is a link refuses the write and nothing lands behind it", viaLink === "locked" && readdirSync(real).length === 0, viaLink);
+  discardLaunchArtifacts(s.artifacts);
 }
 {
-  const { path } = fileSeat();
-  const target = join(path, "..", "elsewhere.json");
-  writeFileSync(target, JSON.stringify({ mcpServers: {} }));
-  const linked = join(path, "..", "linked.json");
-  symlinkSync(target, linked);
+  const s = fileSeat();
+  await s.d.apply(savedCreate("base"));
+  const read = readSeatMcp(s.path);
+  linkSync(s.path, join(s.path, "..", "second-name"));
+  let twoLinks = "read";
+  try { readSeatMcp(s.path); } catch { twoLinks = "refused"; }
+  rmSync(join(s.path, "..", "second-name"));
+  chmodSync(s.path, 0o640);
+  let groupBits = "read";
+  try { readSeatMcp(s.path); } catch { groupBits = "refused"; }
+  const unsafeWrite = await refusal(s.d.apply(savedCreate("onwide")));
+  check("a file with two links or group bits is refused, and never repaired in place (control: a 0600 single-link file is read)",
+    "base" in read.servers && twoLinks === "refused" && groupBits === "refused" && unsafeWrite === "locked" && (statSync(s.path).mode & 0o077) !== 0, { twoLinks, groupBits });
+  const target = join(s.path, "..", "elsewhere.json");
+  writeFileSync(target, JSON.stringify({ mcpServers: {} }), { mode: 0o600 });
+  const linkedFile = join(s.path, "..", "linked.json");
+  symlinkSync(target, linkedFile);
   let linkRead = "ok";
-  try { readSeatMcp(linked); } catch { linkRead = "refused"; }
-  const big = join(path, "..", "big.json");
-  writeFileSync(big, JSON.stringify({ mcpServers: {}, pad: "x".repeat(SEAT_MCP_FILE_MAX_BYTES) }));
-  let bigRead = "ok";
-  try { readSeatMcp(big); } catch { bigRead = "refused"; }
-  const dir = join(path, "..", "a-folder");
-  mkdirSync(dir);
-  let dirRead = "ok";
-  try { readSeatMcp(dir); } catch { dirRead = "refused"; }
-  check("the reader refuses a link, a file over the cap and a folder; the seat file itself reads",
-    linkRead === "refused" && bigRead === "refused" && dirRead === "refused" && readSeatMcp(path).digest !== "absent", { linkRead, bigRead, dirRead });
+  try { readSeatMcp(linkedFile); } catch { linkRead = "refused"; }
+  check("a link in place of the file is refused", linkRead === "refused");
 }
+console.log("\nclaude launch copy");
 {
-  const { path, d } = fileSeat();
-  chmodSync(path, 0o644);
-  const ev = await d.apply(savedCreate("widened"));
-  check("a file whose mode was widened is rewritten owner-only by the write, and the write is proved", ev.durable === "proved" && (statSync(path).mode & 0o077) === 0, ev);
-}
-{
-  const { d, f, path } = fileSeat([], ["MY_TOKEN"], true);
-  const both = d.cells().templates[0]!.persistence.map((p) => `${p.value}:${p.effect}`).join();
-  await d.apply(create("sessiononly"));
-  await d.apply(savedCreate("savedonly"));
-  check("a structured seat with a seat file offers both: session now and saved next-start, each writing its own place",
-    both === "session:now,saved:next-start" && f.dynamic.has("sessiononly") && !("sessiononly" in readSeatMcp(path).servers)
-    && "savedonly" in readSeatMcp(path).servers && !f.dynamic.has("savedonly"), both);
+  const s = fileSeat();
+  writeSeatMcp(s.path, "approved", { type: "stdio", command: "srv", args: [], env: { T: "${MY_TOKEN}" } }, hooksFor());
+  writeSeatMcp(s.path, "revoked", { type: "stdio", command: "srv", args: [], env: { T: "${GONE_TOKEN}" } }, hooksFor());
+  writeSeatMcp(s.path, "shared", { type: "stdio", command: "srv", args: [] }, hooksFor());
+  writeSeatMcp(s.path, "plain", { type: "stdio", command: "srv", args: [] }, hooksFor());
+  writeSeatMcp(s.path, "remote", { type: "http", url: "http://mcp.example.test/x" }, hooksFor());
+  const artifacts: string[] = [];
+  const launch = seatMcpLaunch({ workspaceRoot: s.root, lifecycleUid: UID, envAllow: ["MY_TOKEN"], childEnv: { MY_TOKEN: "x" }, exclusive: false,
+    consent: true, operator: ["cotal", "shared"] }, artifacts)!;
+  const copy = Object.keys(JSON.parse(readFileSync(launch.args[1]!, "utf8")).mcpServers).sort().join();
+  const seatEnv = { ...launch.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID };
+  const report = seatMcpFromEnv(seatEnv)!.report!;
+  check("an entry naming a revoked variable is left out of the copy and its report says so (control: one naming an approved, set variable is in it)",
+    copy === "approved,plain" && "left" in report.entries.revoked! && (report.entries.revoked as { left: string }).left === "ref", { copy, report });
+  check("an entry named like a server the launch passes is left out (control: a distinct name is in the copy)",
+    (report.entries.shared as { left?: string }).left === "operator" && copy.includes("plain"));
+  check("an http entry that does not name this computer is left out by the rules in force now",
+    (report.entries.remote as { left?: string }).left === "rules");
+  const rows = savedMcpRows({ path: s.path, report }, [], Buffer.alloc(32, 1), new Map());
+  check("each saved row is listed whether or not it was loaded, and says why one was not",
+    rows.length === 5 && /variable this launch does not pass/.test(rows.find((r) => r.title === "revoked")!.description!)
+    && /passed to Claude Code at this start/.test(rows.find((r) => r.title === "plain")!.description!), rows.map((r) => r.description));
+  const offArtifacts: string[] = [];
+  const off = seatMcpLaunch({ workspaceRoot: s.root, lifecycleUid: UID, envAllow: ["MY_TOKEN"], childEnv: { MY_TOKEN: "x" }, exclusive: false,
+    consent: false, operator: ["cotal"] }, offArtifacts)!;
+  check("with the consent off no copy is passed and each saved row says why (control: with it on, the copy is passed)",
+    off.args.length === 0 && launch.args.length === 2
+    && Object.values(seatMcpFromEnv({ ...off.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID })!.report!.entries).every((e) => "left" in e && e.left === "consent" || (e as { left?: string }).left === "operator"));
+  discardLaunchArtifacts([...artifacts, ...offArtifacts]);
 }
 {
   const noFile = claudeMcp({ row: () => undefined, live: async () => [], noSaved: seatMcpAbsence({})! });
   check("a Claude with no seat file (a person's own connected Claude) offers nothing, and names why",
     noFile.cells().templates.every((t) => typeof t.availability === "object" && /not launched by Cotal/.test(t.availability.locked)));
-  check("a launch with no lifecycle or workspace has no seat file, and the seat reads none from an empty env",
-    prepareSeatMcp(undefined, UID) === undefined && prepareSeatMcp("/w", undefined) === undefined && seatMcpFromEnv({}) === undefined
-    && seatMcpFromEnv({ [SEAT_MCP_FILE_ENV]: "/x/claude-mcp.json" })?.refs.size === 0);
-  check("the seat file's name never feeds the launch's environment selection: a reference in it is not an operator declaration",
-    !readFileSync(new URL("../src/user-mcp.ts", import.meta.url), "utf8").includes("seat-mcp-file")
-    && !readFileSync(new URL("../src/setup.ts", import.meta.url), "utf8").includes("seat-mcp-file"));
+  const root = mkdtempSync(join(tmpdir(), "cotal-claude-pin-"));
+  const good = { COTAL_CLAUDE_SEAT_MCP: seatMcpPath(root, UID)!, COTAL_WORKSPACE_ROOT: root, COTAL_LIFECYCLE_UID: UID };
+  check("the seat accepts its file path only when it equals the path of its workspace root and lifecycle, and an exclusive marker wins",
+    seatMcpFromEnv(good)?.path === good.COTAL_CLAUDE_SEAT_MCP && seatMcpFromEnv({ ...good, COTAL_CLAUDE_SEAT_MCP: join(root, "elsewhere.json") }) === undefined
+    && seatMcpFromEnv({ ...good, [SEAT_MCP_EXCLUSIVE_ENV]: "1" }) === undefined && seatMcpFromEnv({}) === undefined);
+  check("the seat file's name never feeds the launch's environment selection",
+    !readFileSync(new URL("../src/user-mcp.ts", import.meta.url), "utf8").includes("seat-mcp")
+    && !readFileSync(new URL("../src/setup.ts", import.meta.url), "utf8").includes("seat-mcp"));
 }
 {
-  const { path, d } = fileSeat();
-  let runs: boolean | undefined;
-  const fence = (o?: { runs?: boolean }) => { runs = o?.runs; if (o?.runs) throw new McpRefused("shared-account"); };
-  const off = await refusal(d.apply(savedCreate("noconsent", undefined, fence)));
-  const on = await d.apply(savedCreate("consented"));
-  check("a saved create asks the fence whether a server may run, so consent off refuses it and the file is unchanged; control: with consent it is written",
-    off === "shared-account" && runs === true && !("noconsent" in readSeatMcp(path).servers) && on.durable === "proved", { off, runs });
+  const s = fileSeat({ complete: false });
+  const r = await refusal(s.d.apply(savedCreate("blind")));
+  const cells = s.d.cells();
+  check("with an incomplete live list a saved create is not offered and is refused, while saved remove stays offered",
+    r === "locked" && cells.templates.every((t) => t.persistence.length === 0) && cells.changes.find((c) => c.op === "remove")!.persistence.some((p) => p.value === "saved"), r);
 }
 
 console.log("\nclaude exclusive launch");
 {
   const root = mkdtempSync(join(tmpdir(), "cotal-claude-excl-"));
-  const exclusive = prepareSeatMcp(root, UID, ["MY_TOKEN"], true)!;
-  const ordinary = prepareSeatMcp(root, UID, ["MY_TOKEN"], false)!;
-  check("an exclusive launch gets no seat file and its env says so; control: a non-exclusive launch gets the file and its env",
-    exclusive.path === undefined && exclusive.env[SEAT_MCP_EXCLUSIVE_ENV] === "1" && exclusive.env[SEAT_MCP_FILE_ENV] === undefined
-    && ordinary.path === seatMcpPath(root, UID) && ordinary.env[SEAT_MCP_FILE_ENV] === ordinary.path, { exclusive, ordinary });
+  const artifacts: string[] = [];
+  const input = { workspaceRoot: root, lifecycleUid: UID, envAllow: ["MY_TOKEN"], childEnv: {}, consent: true, operator: ["cotal"] };
+  const exclusive = seatMcpLaunch({ ...input, exclusive: true }, artifacts)!;
+  const ordinary = seatMcpLaunch({ ...input, exclusive: false }, artifacts)!;
+  check("an exclusive launch gets no seat file and its env says so; control: a non-exclusive launch names the file",
+    exclusive.env[SEAT_MCP_EXCLUSIVE_ENV] === "1" && exclusive.env[SEAT_MCP_FILE_ENV] === undefined && ordinary.env[SEAT_MCP_FILE_ENV] === seatMcpPath(root, UID));
   const exclusiveCells = claudeMcp({ row: () => undefined, live: async () => [], noSaved: seatMcpAbsence(exclusive.env)! }).cells();
-  const ordinaryCells = claudeMcp({ row: () => undefined, live: async () => [], saved: seatMcpFromEnv(ordinary.env)! }).cells();
-  check("saved is not offered on an exclusive seat and the reason names exclusive MCP; control: a non-exclusive seat offers saved",
-    exclusiveCells.templates.every((t) => typeof t.availability === "object" && /exclusive MCP/.test(t.availability.locked) && t.persistence.length === 0)
-    && ordinaryCells.templates.every((t) => t.availability === "enabled" && t.persistence.some((p) => p.value === "saved")));
+  check("saved is not offered on an exclusive seat and the reason names exclusive MCP",
+    exclusiveCells.templates.every((t) => typeof t.availability === "object" && /exclusive MCP/.test(t.availability.locked) && t.persistence.length === 0));
+  discardLaunchArtifacts(artifacts);
 }
 {
-  // The real interactive launch, with and without exclusive MCP, in a workspace with a lifecycle.
+  // The real interactive launch, in a workspace with a lifecycle and one saved entry.
   const root = mkdtempSync(join(tmpdir(), "cotal-claude-excl-launch-"));
   const cwd = join(root, "repo");
   mkdirSync(cwd);
   writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: { cotal: { command: "node", args: ["x.cjs"] } } }));
-  const saved = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, COTAL_HOME: process.env.COTAL_HOME };
+  writeSeatMcp(seatMcpPath(root, UID)!, "kept", { type: "stdio", command: "srv", args: [] }, hooksFor());
+  const prior = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, COTAL_HOME: process.env.COTAL_HOME };
   process.env.CLAUDE_CONFIG_DIR = join(root, "profile");
   process.env.COTAL_HOME = join(root, "home");
   mkdirSync(process.env.CLAUDE_CONFIG_DIR);
-  const launch = (mcpServersExclusive: boolean) => claudeConnector.buildLaunch({
-    space: "excl_smoke", name: "seat", events: false, cwd, workspaceRoot: root, lifecycleUid: UID, mcpServersExclusive,
-  }) as { args: string[]; env?: Record<string, string>; artifacts?: string[] };
+  const launch = (extra: Record<string, unknown>) => claudeConnector.buildLaunch({
+    space: "excl_smoke", name: "seat", events: false, cwd, workspaceRoot: root, lifecycleUid: UID, mcpFromCloud: true, ...extra,
+  } as never) as { args: string[]; env?: Record<string, string>; artifacts?: string[] };
   const built: { artifacts?: string[] }[] = [];
   try {
-    const excl = launch(true);
-    const plain = launch(false);
-    built.push(excl, plain);
-    const seatPath = seatMcpPath(root, UID)!;
+    const excl = launch({ mcpServersExclusive: true });
+    const strict = launch({ launchOptions: { "strict-mcp-config": "" } });
+    const plain = launch({});
+    built.push(excl, strict, plain);
     const configs = (args: string[]) => args.flatMap((a, i) => (a === "--mcp-config" ? [args[i + 1]!] : []));
-    check("an exclusive interactive launch passes no seat-file --mcp-config and no seat-file env; control: a non-exclusive launch passes both",
-      !configs(excl.args).includes(seatPath) && excl.env?.[SEAT_MCP_FILE_ENV] === undefined && excl.env?.[SEAT_MCP_EXCLUSIVE_ENV] === "1"
-      && configs(plain.args).includes(seatPath) && plain.env?.[SEAT_MCP_FILE_ENV] === seatPath, { excl: configs(excl.args), plain: configs(plain.args) });
+    const seatPath = seatMcpPath(root, UID)!;
+    const first = configs(plain.args)[0]!;
+    check("the interactive launch names the launch copy, never the seat file, and passes it before the operator's config",
+      !configs(plain.args).includes(seatPath) && configs(plain.args).length === 2 && !first.startsWith("{")
+      && Object.keys(JSON.parse(readFileSync(first, "utf8")).mcpServers).join() === "kept" && plain.env?.[SEAT_MCP_FILE_ENV] === seatPath, configs(plain.args));
+    check("an exclusive launch and a --strict-mcp-config passthrough both get no seat file and the exclusive marker (control: the plain launch has the file)",
+      excl.env?.[SEAT_MCP_EXCLUSIVE_ENV] === "1" && strict.env?.[SEAT_MCP_EXCLUSIVE_ENV] === "1" && strict.env?.[SEAT_MCP_FILE_ENV] === undefined
+      && configs(strict.args).length === 1, { strict: configs(strict.args) });
   } finally {
     for (const spec of built) discardLaunchArtifacts(spec.artifacts ?? []);
-    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    for (const [k, v] of Object.entries(prior)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
 }
 finish();
