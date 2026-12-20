@@ -980,10 +980,19 @@ below keep the position on every post the page still carries. The snapshot's own
 never minted and never returned, as a position or as a field: on an empty page, or after trailing traffic
 on sibling channels, it would report how much those siblings have written.
 
-A request with **no** `position` is the newest-page browse, unchanged: it returns the newest posts that
-fit and carries no continuity field. That is a different request from the start position below, which is a
-resume from the channel's beginning and does claim continuity. A client distinguishes the two by whether
-the field is present, never by its value.
+A request with neither `position` nor `start` is the newest-page browse, unchanged: it returns the newest
+posts that fit and carries no continuity field. A request with `start` and no `position` is an activation,
+below. A request that sets **both** is refused: the two ask for different things, one to begin and one to
+continue, and a daemon that picked one would decide for the caller which of its two states it is in. The
+browse is a different request from the start position, which is a resume from the channel's beginning and
+does claim continuity. A client distinguishes the two by whether the field is present, never by its value.
+
+**A first post that does not fit.** Both trims take from the newest end, so they can never drop the first
+post of a forward page, and a first post larger than the payload budget would otherwise return an empty
+page that advances nothing and is asked for again forever. Where the first post alone exceeds the budget,
+the read is **refused**, with its own refusal naming that the next post cannot be carried, and it does not
+return an empty page or a continuity field. A refusal a caller can act on is better than a loop it cannot
+see.
 
 **Validation runs after the access check.** The read's access test runs first and its refusals are
 unchanged. Only then is the position opened. A position the daemon accepts must name a post of the
@@ -1038,28 +1047,73 @@ empty page, or after trailing traffic on sibling channels, it would report how m
 written.
 
 **What a trim removes.** The read trims to fit twice, by count and by bytes, and both trims take from the
-**newest** end of a forward page. What the page returns is therefore an ordered prefix of what the walk
+**newest** end of a forward page. What the page returns is therefore an ordered prefix of what the read
 reached, beginning at the position, and the interval the reply proves ends at the last post the page
-carries. A walk that reached A2, A3 and A4 and trims A4 proves A2 and A3 and answers `intact`; the caller
+carries. A read that reached A2, A3 and A4 and trims A4 proves A2 and A3 and answers `intact`; the caller
 advances to A3's position and asks again.
 
-An earlier form of this rule answered `unknown` whenever a trim dropped a post the walk had reached, and
+An earlier form of this rule answered `unknown` whenever a trim dropped a post the read had reached, and
 it was wrong twice over. It described the returned posts as a suffix, which a newest-end trim never
 produces, and it made every full page `unknown`, so a caller whose backlog was larger than one page could
 never drain it: each read would deny the continuity it was reading forward to establish.
 
-`unknown` belongs to a page that is not a prefix of the walk. The newest-end rule forbids that shape and
+`unknown` belongs to a page that is not a prefix of the read. The newest-end rule forbids that shape and
 an implementation must not produce it. It is not about the first returned post sitting above the
 position: a sibling occupying the next stream position is the ordinary case and says nothing about this
-channel. The ordered prefix the daemon walked and the payload it returns are the same posts of this
+channel. The ordered prefix the daemon read and the payload it returns are the same posts of this
 channel, or the reply does not claim `intact`.
 
-**Both eviction shapes count.** A sequence evicted by a per-subject limit leaves a gap inside the retained
-span; messages evicted from the front of the stream leave no gap at all, because they move the retained
-floor instead. So `intact` requires the retained floor to be at or below one past the sequence the
-position stands for
-**and** every sequence in the interval to be present. A rule that counts gaps alone answers `intact` over
-an evicted prefix.
+**The test is the channel's own chain, not the stream's sequences.** An earlier form of this section
+tested continuity by walking every stream sequence in the interval and requiring all of them to be
+retained. That test answers the wrong question. The interval is measured on `EXT_<space>`, which carries
+every plugin channel in the space, and retention is `max_msgs_per_subject` 1000 with a 30-day `max_age`
+over a subject that is one sender on one channel. So a channel that lost nothing is held at `unknown` by
+a busy sibling: C's last post sits at 100, a sender on D writes 1,500 times, D's oldest 500 leave from
+mid-stream, and every forward read of C from 100 answers `unknown` from then on, with no exit but a
+reselection that declares C's interval uncovered when C lost nothing. `purgePluginHistory` on another
+plugin does the same.
+
+The daemon tests the channel instead. Its `fanout` reader already consumes `EXT_<space>` in stream order
+and is bound with `opt_start_seq: 1`, so it sees every post the stream retained when it bound. As it
+consumes, it records in a daemon-owned store, for each plugin-channel post, its **predecessor on the same
+channel**. That chain is never returned to a caller and never carries a sequence to one.
+
+`intact` requires all three:
+
+- the posts the reply returns chain from the request's position, each to the next, with no link missing;
+- no post of this channel that the stream still retains in the interval is absent from the chain;
+- the fan-out has processed through the end of the interval. Until it has, the answer is `unknown`, and
+  that one is transient and clears itself as the reader catches up.
+
+Sibling evictions, sibling purges and retention changes drop out of the test, because none of them
+touches this channel's chain.
+
+**A fan-out that missed posts must say so, and the chain alone cannot.** The reader is asynchronous, so a
+post can be evicted before it is consumed: 1,000 messages on one subject while the reader is behind, or
+any stretch of downtime long enough for `max_age`. The reader then never sees those posts, no chain link
+is written for them, and the chain reads as continuous across the hole. That is the silent skip this
+section exists to prevent, arriving by a new route.
+
+So the reader records its own processed-through stream sequence, advanced only after the chain entry for
+that post is durable, and on every resume it compares that sequence with the stream's retained floor.
+Where the floor has moved above it, the reader **first** writes a break marker covering the stream range
+it could not read, and only then resumes writing chain entries. A reader that cannot write the marker
+writes no chain entries at all. The order is the whole of the guarantee: a marker written after the chain
+resumes leaves a crash window in which the chain looks continuous over a range nobody read.
+
+`intact` additionally requires that no break marker overlaps the interval. A marker is a **stream** range
+and is not attributed to a channel, because an evicted message takes its subject with it, so it holds
+every channel whose interval overlaps it at `unknown`. That is the one case where sibling activity still
+reaches this bit, it is a reader outage rather than ordinary retention, and it is stated here rather than
+left to be discovered.
+
+The same comparison covers a restored or rebound reader. A store restored to an older state resumes from
+the sequence that state records: below the floor it writes a marker, above it the re-read is idempotent
+because a chain link names the same predecessor however many times it is written. Neither forks the chain.
+
+A position minted before the chain existed has no link to chain from. It is refused like any other
+position the chain cannot carry, and the caller re-activates once. That is a one-time cost at the release
+that introduces the chain, and it is not a recurring re-anchor.
 
 **A reader with no position yet.** A channel the caller has received nothing on has nothing to anchor to,
 and it must not inherit the bottom of the stream: a channel created today in an old space begins above
@@ -1095,15 +1149,38 @@ covered, with nothing saying so.
 
 Activation is therefore resolved by **binding**: a stable identifier the caller persists before it
 activates and declares in the request. A repeated activation for a binding the daemon has already
-resolved returns the **same** start it returned before, re-sealed for the presenting principal, for as
-long as that start is still a position the snapshot holds. Where it is no longer held, the activation is
-refused rather than replaced, and the caller is told that continuity from its original start is no longer
-available. A later non-empty frontier is never substituted for a lost empty start.
+resolved returns the **same** start it returned before, for as long as that start is still a position the
+chain carries. Where it is not, the activation is refused rather than replaced, and the caller is told
+that continuity from its original start is no longer available. A later non-empty frontier is never
+substituted for a lost empty start.
+
+**A binding is resolved within one space, channel and principal, and never across principals.** The
+daemon resolves a binding only for the owner and actor that first activated it, in the same space, on the
+same channel, and the start it returns is re-sealed for that same principal. A different principal that
+presents the identifier is **refused**, with no start returned and no replacement minted, and the refusal
+does not depend on whether that principal could read the channel: valid read access is not inheritance of
+someone else's start. The same-principal case is the one this exists for, so a restart or a takeover that
+runs as the original owner and actor recovers its boundary, and nothing else does. The route epoch is
+bound too, so a binding from a superseded epoch is refused like any other position from one.
 
 The binding identifies and nothing more. It never authorizes and it never proves a boundary. The access
 test runs on every activation against the caller's current lifecycle, and a binding presented by a
 principal that may not read the channel is refused by that test before anything is resolved. What the
 binding settles is only which of two activations is a retry of one.
+
+**Where the binding record lives, and how long.** The daemon owns it, in the same store as the chain,
+and it is not a stream record a caller can read or write. It is kept at least as long as the channel's
+own retention, `max_age`, so a binding never expires while a start it names could still be resolved. The
+"still held" test for an empty start is the chain: the start is resolvable while the chain carries the
+boundary it stands for, and a start whose boundary the chain no longer carries is refused, which is the
+same rule an ordinary evicted anchor takes.
+
+**The seal key.** It is the daemon's, and a position outlives a single process, so the key must survive a
+restart and a lease handover; a successor that cannot open positions its predecessor sealed has silently
+invalidated every reader. On rotation the daemon accepts positions sealed under the previous key for a
+stated overlap and refuses them after it, as invalid positions, with no new start minted for the
+presenting caller. A refusal is the only correct answer there: re-minting would hand back a boundary the
+caller did not earn, which is the substitution the activation rules above forbid.
 
 **Reselection is a new binding.** A caller that deliberately starts again, rather than recovering a lost
 reply, declares a new binding and receives a new start at the current boundary. The two cases are told
@@ -1119,31 +1196,42 @@ never re-activates: re-activating would skip a post published before the new sub
 A browse with no position is not start evidence and never becomes it. The start position keeps its
 meaning, a resume from the channel's beginning, and a browse is never upgraded into one.
 
-**The budget is positions, not time.** The daemon examines at most `continuityWalkPositions` stream
-positions for one reply, default `10000`, settable by the operator with a floor of `1000`. Exceeding it
-answers `unknown`. It is never expressed as a duration, because a duration makes the same request answer
-differently on a loaded host, and a reader cannot tell a slow host from a lost message.
+**The budget is this channel's chain links, not stream positions.** The daemon examines at most
+`continuityChainLinks` links for one reply, default `10000`, settable by the operator with a floor of
+`1000`. Exceeding it answers `unknown`. It is never expressed as a duration, because a duration makes the
+same request answer differently on a loaded host, and a reader cannot tell a slow host from a lost
+message.
 
-The default covers a caller resuming after a long absence on a space whose other plugin channels have
-been busy, since the walk spans every position in the interval and not only this channel's. The floor
-keeps an operator from lowering it to a value where ordinary resumes answer `unknown`, which would make
-the field useless in exactly the way a constant `intact` would.
+Counting links rather than stream positions is what makes progress bounded on a quiet channel. A caller
+that activates on an empty channel, waits while 10,001 posts land on siblings, and then reads forward to
+its first eligible post crosses **one** link, whatever the siblings did. Under the old budget that read
+spanned 10,001 stream positions, exceeded the limit, and answered `unknown`; every retry started from the
+same boundary and exceeded it again, so the caller could never move without re-anchoring or ignoring the
+field. Neither is allowed, and neither is needed now. A takeover reading from a saved position is the
+same case and gets the same answer.
 
-**What the field discloses.** An absent sequence is never attributed to a channel: an evicted message takes
-its subject with it, so no reader, the daemon included, can say afterwards which channel it belonged to.
-That is why the field has two values and not three. The daemon can prove nothing was lost and cannot prove
-something was, and a caller treats `unknown` as "this window is not established" rather than as a loss.
-The residual is not nothing, and it is **the owner's choice to accept**. Between two of the caller's own
-posts the stream holds positions belonging to channels the caller cannot read, and `unknown` can turn on
-whether one of those sibling positions was removed. So a caller learns one bit per interval about sibling
-activity it is not a member of. Validating the position to the caller's own posts stops that bit being
-aimed: it can be observed over the intervals the caller legitimately holds, not probed at a chosen
-sequence. The alternative is to reject the field, in which case no continuity claim is served on a plugin
-channel at all and the daemon-side walk is not built; the walk exists only under the accept.
+**What the field discloses.** An absent sequence is never attributed to a channel: an evicted message
+takes its subject with it, so no reader, the daemon included, can say afterwards which channel it
+belonged to. That is why the field has two values and not three. The daemon can prove nothing was lost
+and cannot prove something was, and a caller treats `unknown` as "this window is not established" rather
+than as a loss.
 
-`unknown` is returned bare: a caller cannot tell an over-budget walk from an evicted prefix from an
-unavailable snapshot, and the reasons stay in the daemon's own log, because three distinguishable unknowns
-would rebuild part of what the single bit withholds.
+The chain test removes the per-interval sibling bit the earlier walk carried. A caller no longer learns
+anything about how much a channel it cannot read has written, because sibling sequences are not part of
+the test. What remains is the break marker: over a stream range the fan-out could not read, every
+channel's interval answers `unknown`, so a caller learns that the daemon's own reader was behind or
+offline across that range. That is a fact about the daemon rather than about a sibling, and it is the
+residual the owner is accepting here.
+
+`unknown` is returned bare: a caller cannot tell an over-budget chain from a break marker from a fan-out
+that has not caught up from an unavailable snapshot, and the reasons stay in the daemon's own log,
+because distinguishable unknowns would rebuild part of what the single bit withholds.
+
+**Which interval the bit describes when the page does not end on a post.** On a page that reaches the end
+of the snapshot, the interval still ends at the last post the page returns, and the walk past it to the
+snapshot's end contributes nothing to the claim. On an **empty** page the reply carries no continuity
+field at all: there is no interval, the caller keeps the position it sent, and a bare `intact` over an
+empty page would read as a proof about the stretch since the position when none was made.
 
 The snapshot is taken after the read's access check, not before it, and the same field set is returned on
 every path that returns a page. A read the daemon refuses stays a refusal and carries no continuity field,
