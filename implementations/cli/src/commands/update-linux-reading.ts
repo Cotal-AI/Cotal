@@ -52,12 +52,12 @@ export const LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | nu
 export const LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
   "opted-out": "Automatic updates are off on this computer. An administrator can approve an update with `cotal update --self`.",
   held: "This computer\u2019s package policy blocked the Cotal update. Ask the administrator to check the package hold or version pin.",
-  "administrator-refused": "an administrator needs to approve this update",
+  "administrator-refused": "the system did not allow this account to start the update",
 };
 
 /** The remedy a refusal carries, as the shared cases give it. */
 export const LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>> = {
-  "administrator-refused": "no update was started",
+  "administrator-refused": "no update was started; an administrator can run `cotal update --self`",
 };
 
 const fileName = (run: string) => `${run}.json`;
