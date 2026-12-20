@@ -50,7 +50,7 @@ import { MeshAgent } from "@cotal-ai/connector-core";
 import { opencodeConnector } from "../src/extension.js";
 import { resolve1xSession } from "../src/session-continuation.js";
 import { activeSessionsOf, sessionRecordIdle } from "../src/native-idle.js";
-import { bootPlugin, bootPlugin2, disposeInProcess, fakeOpenCode2Context } from "./_boot-plugin.js";
+import { bootPlugin, bootPlugin2, deliverPrompt, disposeInProcess, fakeOpenCode2Context } from "./_boot-plugin.js";
 import { checkPlugin2Startup } from "./_plugin2-startup.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -807,6 +807,7 @@ try {
         const body = raw ? (JSON.parse(raw) as { text?: string }) : {};
         prompts2.push({ session: decodeURIComponent(prompt[1]), text: body.text ?? "" });
         res.writeHead(204).end();
+        deliverPrompt(decodeURIComponent(prompt[1]), body);
         return;
       }
       res.writeHead(404).end();

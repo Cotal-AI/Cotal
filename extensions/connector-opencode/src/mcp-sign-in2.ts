@@ -14,12 +14,14 @@ function nativeLink(value: unknown): value is string {
 }
 
 /** Use the native MCP integration's browser flow. The provider exchanges the code on the host;
- * only the authorization URL and expiry cross the owner endpoint. */
+ * only the authorization URL and expiry cross the owner endpoint. It runs under the MCP writer, so
+ * its writes are never aborted on a timer: the writer is held until OpenCode answers them. The read
+ * keeps its bound. */
 export async function signInMcp(api: OpenCodeApi, signal: AbortSignal, directory: string, integration: string,
   ownsRoot: () => boolean, settle: (result: NativeSettlement) => void): Promise<NativeActResult> {
   const path = `/api/integration/${encodeURIComponent(integration)}`;
   const call = (path: string, init?: RequestInit) => api(openCodeLocation(path, directory), {
-    ...init, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(init ? 15_000 : 3_000)]),
+    ...init, redirect: "error", signal: init ? signal : AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
   }, undefined, 256 * 1024);
   let methodID: unknown;
   try {

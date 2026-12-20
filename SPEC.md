@@ -7707,7 +7707,7 @@ validators of §13.2, so `<pUid>` is a lifecycle UID and no row can name the sen
 | Mint | Serve rows | Caller rows |
 | --- | --- | --- |
 | User-auth, ledger row of kind `managed-agent` | yes | none |
-| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 17 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `session-steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state`, `model-choices`, `turn-now`, `queue` and `queue-move`, and the reply read |
+| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 18 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `session-steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state`, `model-choices`, `turn-now`, `queue`, `queue-move`, `mcp-templates`, `mcp-change` and `mcp-change-state`, and the reply read |
 | Static `agent` mint | yes, unless the issuance it renews was made without them (§13.15) | none |
 | Static `agent-caller` mint | no | the same `owner` rows and the reply read |
 | Open mesh | no rows exist | |
@@ -7851,13 +7851,13 @@ about the harness commands and skills it runs, about its turns, about what its h
 its usage, about the model it runs, about its display name and label, about what its owner sent
 it, about the turn it is running, about its harness's settings, and about its harness's native
 controls. Its contract is a core constant:
-cluster URN `ai.cotal.agent`, revision 17, every schema closed and frozen, nothing published
+cluster URN `ai.cotal.agent`, revision 18, every schema closed and frozen, nothing published
 to the contract store. A caller embeds the artifacts and pins their digests. Every command is
 ephemeral and untargeted. The prompt commands declare `authorities: ["owner", "grant"]`; `commands`,
 `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`,
 `set-label`, `sent`, `sent-item`, `steer`, `session-steer`, `options`, `set-option`, `native-controls`, `native-action`,
-`native-action-state`, `model-choices`, `turn-now`, `queue` and `queue-move` declare
-`authorities: ["owner"]`, so only the owner runs an agent's commands, gives it a turn, steers its
+`native-action-state`, `model-choices`, `turn-now`, `queue`, `queue-move`, `mcp-templates`,
+`mcp-change` and `mcp-change-state` declare `authorities: ["owner"]`, so only the owner runs an agent's commands, gives it a turn, steers its
 turn or its session, stops its turn, reads or changes the order of its queue, reads its usage, lists or switches
 models, reads or changes its settings, reads or acts on its native controls, renames it, labels it
 or reads back what it sent. The owner
@@ -7877,7 +7877,8 @@ Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, rev
 `set-model`, revision 7 adds `set-label`, revision 8 adds `sent` and `sent-item`, revision 9 adds
 `steer`, revision 10 adds `options` and `set-option`, revision 11 adds `native-controls`,
 `native-action` and `native-action-state`, revision 12 adds `model-choices`, and revision 13 adds
-`turn-now`. Revision 14 adds the `id` form of `turn-now`. Only the `turn-now` input digest changes.
+`turn-now`. Revision 14 adds the `id` form of `turn-now` to the existing `turn-now` command; only
+its input digest changes.
 A revision 14 or later agent also honors the revision 13 `turn-now` input digest, validating it
 against the revision 13 schema for the text form. A caller uses `describe` to learn which revision
 the agent serves before using the `id` form. Revision 15 adds `queue` and `queue-move`; no earlier
@@ -7897,10 +7898,14 @@ or `deadline` when discovery exceeds its budget. The caller may cache only verif
 addressed space, principal, lifecycle, runtime and authority; it never retries a refused native read
 to negotiate a pin.
 
-Revision 17 adds `session-steer`. No earlier digest changes; `describe`'s cluster document and
+Revision 17 adds `mcp-templates`, `mcp-change` and `mcp-change-state`. No earlier digest changes.
+A caller learns from `describe` that the contract exists, and from `mcp-templates` on the addressed
+runtime whether that runtime offers it.
+
+Revision 18 adds `session-steer`. No earlier digest changes; `describe`'s cluster document and
 closure digest do. An agent at an earlier revision answers it `unimplemented`, `not-executed`. A
-credential minted before revision 17 holds no row for it, so the broker refuses the publish until
-the connection is authorized again by an issuer at revision 17 or later.
+credential minted before revision 18 holds no row for it, so the broker refuses the publish until
+the connection is authorized again by an issuer at revision 18 or later.
 
 | Command | Capability | Args | Output |
 | --- | --- | --- | --- |
@@ -7931,6 +7936,9 @@ the connection is authorized again by an issuer at revision 17 or later.
 | `turn-now` | `agent.turn.now` | `{ text, images?, key }` or `{ id, key }` | `{ id, stopped, where, ahead?, as }` |
 | `queue` | `agent.sent.read` | `{}` | `{ runtime, seq, order: QueueEntry[], held? }` |
 | `queue-move` | `agent.commands.run` | `{ id, before, key }` or `{ id, to, key }` | `{ id, runtime, seq, order: QueueEntry[], held? }` |
+| `mcp-templates` | `agent.native.read` | `{ runtimeId }` | `{ runtime, revision, consent, templates, changes }` |
+| `mcp-change` | `agent.native.write` | `{ runtimeId, key, templates, op, persistence, definition?, replace?, revision?, resourceId? }` | `{ runtime, key, state: McpChangeState, evidence? }` |
+| `mcp-change-state` | `agent.native.read` | `{ runtimeId, key }` | `{ runtime, key, state: McpChangeState, evidence? }` |
 
 `prompts` lists at most 32 prompts in `open`, those that are `open` or `sent`, and at most 32 in
 `closed`, the last prompts of this runtime to close. `runtime` is the `id` and `startedAt` of the
@@ -8852,6 +8860,100 @@ The connector opts in on its dispatcher with the kinds it reads, the actions it 
 optional cause that it serves none now, and an optional change signal. The endpoint serves the three
 commands only on a mesh that authenticates the owner: on an open or shared-token mesh, and for a
 connector that serves no kind, all three answer `unimplemented`, `not-executed`.
+
+**MCP servers.** The owner adds an MCP server to the agent's harness with `mcp-change`, and
+enables, disables or removes one. A server is a local command (`stdio`) or a URL (`http`, `sse`). A
+change lasts for the running session (`session`) or is saved in the harness's own settings for this
+agent on this computer (`saved`). Saved changes never go into a project's files.
+
+`mcp-templates` says what this runtime offers now: for each transport, which persistence it takes,
+whether it applies `now` or at `next-start`, which fields it carries (`cwd`, `env` and `headers` as
+true or false, and `ref` as the list of persistence values whose change may carry a reference, empty
+for none), and whether it is `enabled` or `{ locked: reason }`; the same for `enable`, `disable` and `remove`.
+A runtime offers only what its harness can do. Its `revision` changes when any of that changes, and
+`mcp-change` names it in `templates`. A runtime whose connector carries out no MCP change answers all
+three commands `unimplemented`.
+
+A create carries `definition: { name, server }`. `name` is 1 to 64 of `a-z`, `0-9`, `_`, `-`, starting
+with a letter or digit, not `cotal` or `cotal-…`. A stdio `server` has a command that is not blank,
+`args?` (at most 64), `cwd?` and `env?`; an `http` or `sse` server has `url` (`http` or `https`, no
+user info, no fragment) and `headers?`. Each env or header value is `{ value }` or `{ ref }`, where
+`ref` names a variable in the harness's own environment. Values are at most 4096 bytes with no NUL,
+CR or LF, and a header value holds only characters HTTP can carry. There are at most 32 env names
+and 32 header names; header names compare without case, and `host`, `content-length`,
+`transfer-encoding`, `connection`, `upgrade`, `mcp-session-id`, `mcp-protocol-version` and `cookie`
+are refused. Nothing is rewritten: a value the harness would expand, such as `${…}`, is refused where
+the harness has no escape. `replace: { revision, resourceId }` names the `native-controls` MCP row
+the owner confirmed to replace. An `enable`, `disable` or `remove` names a row the same way. No
+change acts on a server named `cotal` or `cotal-…`.
+
+**What stays private.** The server's name is public: it is the title of its row. Cotal writes and
+logs no other definition field: no reply, refusal, record, journal, presence field, event or log of
+Cotal carries it. A Claude Code seat keeps the servers it added in memory, because each change sends
+the whole set again; that copy is never written. The harness and the server run on the agent's
+computer under their own rules, and may record parts of a definition there: OpenCode, for example,
+logs a remote server's address on a failure and a local server's error output, and keeps the tools a
+server returns. An `http` URL must name this computer, because its headers and query cross the
+network in clear text; elsewhere use `https`.
+
+`mcp-change` travels only over protected hops. The agent checks its live broker connection on each
+request, and the caller checks its own before it builds or sends the body: the connection's own
+transport reports an encrypted socket (TLS, or a WebSocket opened with `wss`), or the server it uses
+now is a loopback address. Nothing else counts: not the server's INFO, not the configured server
+list, which a connection leaves when it reconnects to an address the broker's cluster advertises, and
+not a transport whose state cannot be read. This protects each
+hop to the broker; the broker itself sees the body. Where a connection is not protected, the agent
+answers `unimplemented`, `not-executed`, and the caller sends nothing. The whole request is at most
+24 KiB, which the caller measures before it sends and the agent before it parses; a body that is not
+UTF-8 or that repeats a key is refused, and so is a cast. Every refusal of `mcp-change`, on either side
+and also when the body never parses, has the message `refused (<reason>)` and one detail
+`{ kind: "ai.cotal.agent.mcp-change", reason }`, and nothing else.
+
+**Consent.** A create or an enable runs only where the computer's user allows MCP servers from Cloud.
+The setting is off until they run `cotal host mcp allow` on that computer, and `cotal host mcp deny`
+turns it off. The Manager reads it when it launches an agent and gives it to the agent's launch in a
+`COTAL_` variable that a persona's `spawn.env` cannot set, so a change applies to agents launched after
+it. A launch with no Manager sets that variable off. Only an agent Cotal launched reads it, from its
+own launch, which the connector proves by the launch's own material; a person's own, linked or
+hand-configured connection is always off, whatever its environment holds. `consent` in `mcp-templates`
+is `allowed` or `off`. While it is off, a create and an enable are refused `failed-precondition`,
+reason `consent`, before anything reaches the harness, and the locked reason names `cotal host mcp
+allow`. The agent reads the consent again immediately before the native write. The consent says that
+the computer's user lets Cloud run MCP servers there: a server runs as that computer account, with what
+the account can reach, like the agent's own tools. Cotal gives no isolation within the account, and any
+process of the account can change the setting. The existing `native-action` MCP actions act only on
+servers the computer's user configured, and do not need the consent. No action, old or new, changes a
+server named `cotal` or `cotal-…`.
+
+**Change states.** `McpChangeState` is `pending`, `applying`, `applied`,
+`{ status: "refused", reason, executed }` or `{ status: "unknown", final }`. `evidence` says what the
+agent proved: `durable` is `proved`, `absent`, `not-applicable` (a session change) or `unknown`; `live`
+is `proved`, `absent`, `next-start` or `unknown`; and `connection`, when the harness reports it, is
+the server's native state: `connected`, `connecting`, `needs-auth`, `failed` or `disabled`. A
+create or an enable with `live: proved` means the harness registered the server; `connection` says
+whether it is connected. A session change is `applied` when `live` is proved; a saved one when
+`durable` is proved and `live` is proved or `next-start`. The harness has no create-only write for
+most stores, so a name that already exists is refused `exists` unless the request names its row in
+`replace`, and the agent never claims the replacement was exact.
+
+MCP changes have their own slot and their own 64 records per runtime, apart from `native-action`. A
+change waits for neither, and neither waits for it. One change is with the harness at a time. When the
+agent's own native call returns or fails without proof, the change settles as
+`{ status: "unknown", final: true }`: check the server. When that call has not returned after 60 s,
+the change settles the same way and every cell is locked until the runtime restarts. A change still waiting for the writer
+after 60 s is refused `busy`, is not executed, locks nothing, and frees the slot at once. On OpenCode the `native-action` MCP
+actions, sign-in included, and `mcp-change` share one writer, which holds until OpenCode answers, and
+`live: proved` means a row of that name is at the agent's location after the write; OpenCode does not
+report which definition a row runs, and a plugin or policy can change it. A Claude Code seat whose last
+change ended without a readable answer refuses further session changes until it restarts.
+`mcp-change-state` answers only `mcp-change` keys. The same key, caller and envelope answer the record;
+the same key with another body is `bad-request`. The refusals, in order: the agent itself (`self`),
+another runtime (`runtime`), nothing served (`transport`), stopping (`stopping`), 64 records
+(`records`), a stale `templates` or row revision (`stale`), a gone row (`not-found`), a gone `replace`
+row (`stale-replace`), no consent (`consent`), a locked cell, persistence or reserved name
+(`locked`), a bad definition (`definition`), a field the cell does not carry (`field-unsupported`), a
+saved store the change would take past its size cap (`full`), and another change with the harness
+(`busy`). The consent, the stop and the time left are read again immediately before the native write.
 
 **What the agent serves now.** The agent's presence `agentEndpoint` field (§6) says which of
 `interrupt`, `turn`, images with a turn, `usage`, `set-model` and `sent` it serves at the moment, and
@@ -11934,13 +12036,14 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | Date | Revision |
 | --- | --- |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
-| 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 17. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, OpenCode and Jcode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
+| 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, OpenCode and Jcode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |
 | 2026-12-19 | **A serving instance writes its session rows under its own key, and its ledger credential is pinned there (§13.6, §13.9, §13.12).** A manager's redemption writes `session.<instanceId>.<sessionId>`, and its `session-ledger` credential grants `$KV.cotal_sessions_<space>.session.<instanceId>.*` for the instance it was minted for, so no manager CAS-writes a peer's scoped row. The credential REQUIRES that pin, so no unpinned ledger credential exists; the pin is taken from the registration's own instance, never from a request field, so a manager of an earlier release asks for nothing new. The one-token `session.*` stays beside it until the bare key is removed, because such a manager writes that key and this auth service answers its registration too. The session claim the exchange stamps carries the row's own serving instance, never the caller's, so the callout re-checks the row the exchange read. A row written by an earlier release stays at the bare key and is still read there. |
 | 2026-12-19 | **A session row is read under the serving instance's own key (§13.6, §13.12), additive.** The session ledger row has a second key shape, `session.<instanceId>.<sessionId>`, under the instance that serves the session. A reader that knows the serving instance, from the presented grant at the exchange or from the claim at the callout, reads that key first and reads the bare `session.<sessionId>` only where the scoped key has never been written; a deletion marker there is present, so the session is gone. A row read at a scoped key must name that key's instance. The `session-caller` claim gains the optional `instanceId`. A reader of an older release reads the bare key alone, and this release writes only that key, so no session is read or refused differently yet. |
 | 2026-12-19 | **Endpoint visibility: the `see` action and the registry's `resolve` (§6, §9, §13.7, §13.9, §13.14, §13.20, §15, Appendix B), changes the unimplemented §15 action set and adds `ai.cotal.registry` revision 2.** §15.1 gains the `see` action on endpoints, and §15.7 defines the space's discovery setting (on unless an owner records Off), its decision receipts, `see` activation, narrowing, the access paths and presence. In an activated space a governed caller resolves an endpoint through the registry's `resolve`, which answers a caller that may see the endpoint with the full row and a caller that may only call some commands with the owner, every registered instance's status and the declarations of the callable commands. A caller that may do neither gets one fixed refusal, the same as for an unregistered name, under every fault that does not answer every name alike. `endpoints` lists by `see` with the new `source` value `recorded-ceiling-and-see`. |
 | 2026-12-19 | **A session redemption verifies the presented grant against the serving instance's published anchors (§13.6).** When the serving instance's status at its current process epoch declares `sessionAnchors`, the verifier checks the presented grant's signature, key role and scope, space and window against them, and requires the grant to name the row's session and the redeeming principal as holder. The stored row alone no longer decides who holds such a session. An instance that declares no anchors started before 0.211.2 and is decided on the row alone. A later minor release removes the row-only path. An instance throws instead of signing under a key whose anchor its status does not carry. |
 | 2026-12-19 | **A serving endpoint publishes its session signing anchors in its service status (§13.6), additive.** The `svc` status gains the optional `sessionAnchors`: 1 to 8 signing anchors that hold the `sessions` role. The field belongs to the instance. Its first anchor rides in the registration's first status at an epoch, and a renewed key signs only after its anchor is written. A supervisor write and an instance write that names none keep the stored anchors within their epoch, and they do not pass into a later epoch. A reader that predates the field ignores it. |
+| 2026-12-19 | **The owner adds, enables, disables and removes MCP servers from Cloud on Claude Code and OpenCode agents (§13.22), additive.** The `agent` endpoint is revision 17. `mcp-templates` says what the runtime offers, `mcp-change` makes one change and `mcp-change-state` reads it. A structured Claude Code seat creates and removes stdio, HTTP and SSE servers for the running session; a managed OpenCode seat creates stdio and streamable HTTP servers and enables, disables and removes them for the running session. A create or enable runs only where the computer's user ran `cotal host mcp allow`. Each hop to the broker must be protected, on the live connection, and every `mcp-change` refusal carries one fixed detail. No earlier command, digest or presence field changes. |
 | 2026-12-18 | **Native MCP actions say whether their effect lasts (§13.21, §13.22), additive.** The `agent` endpoint is revision 16. An `mcp-enable`, `mcp-disable` or `mcp-remove` offer in the `native-controls` output may carry `persistence: "session" \| "saved"`; absence means the persistence is not known, and other offers omit it. Only the `native-controls` output digest changes. The revision 11 through 15 output digest stays accepted on the principal route and gets the reply without persistence. A caller uses the revision 16 pin only when the addressed runtime's `describe` declares it and its reader opts in; otherwise it pins the earlier digest, and an opting-in reader with no verified common digest gets `unavailable`, `not-executed`, with an `ai.cotal.agent.native-controls-negotiation` detail. Other commands, their digests and presence are unchanged. |
 | 2026-12-18 | **A connector publishes context compaction inside a run (§13.19), additive.** The reviewed `cotal.*` `CUSTOM` names gain `cotal.context.compaction`, whose closed value is `{ attemptId, phase, reason? }` with `phase` one of `started`, `completed`, `failed` and `skipped`. It rides the event channel inside the open run, the frame envelope and protocol string are unchanged, and no registered schema in `spec/cotal.schema.json` changes. |
 | 2026-12-17 | **Entities in the access model (§13.15, §14.8, §15), changes the unimplemented §15 record shapes and adds an optional field to the run admission, which a reader that predates it refuses.** §15.1 names every subject, object, writer and start chain entry as an entity `{ kind, id }` and reads each kind's id, acting status, credential binding, owner and live condition from one kind registry; a reader refuses an unlisted or reserved kind, and a later kind adds a row, not a rule shape. `software` (services, plugins and tools) is reserved, and `endpoint` acts only through its serving agent until a revision defines its binding. Each row also names whom an acting entity acts for and which person key owns the entity. `addedBy` and `author` are `{ kind, id }`, `who` selects any kind that acts, and `access` targets any kind that acts. `owner` reach covers the entities the author's person owns, which never includes a person, and an exact `who` forbid matches whatever its reach. The child's managed row records one immutable `startChain` of entities in place of `spawnerChain` and `spawnerPerson`, and enablement refuses a live row without it. No entity other than a space owner acting as a person may remove a forbid that applies to it or edit any assignment such a forbid reads. A cut is a forbid on one exact agent. Besides the ordinary writers, an entity in the agent's `startChain` or a holder of the new `manage` action, which space owners hold and only they grant, may write one, never the agent or its descendants; a cut is removed or read only by its author, the author's starters, an agent author's owner acting as a person, or a space owner acting as a person, and only while that caller could still write a cut on the agent; a tag edit that a cut reads needs the same authority. Only a space-reach rule may select people in `who`. An agent has one start chain, set at the first committed launch of its permanent ID, copied unchanged to any later lifecycle linked to that ID, found by permanent ID and never by alias, and readable after its lifecycles end, an alias is reused or the identity is revoked; only a linker whose own non-empty launch chain lies within that chain, or a launch with no starting entity for a chain of `[]`, may link a later lifecycle of an agent that has a chain, an agent with no chain is relinked only while policy is not enabled, no link is made while the current lifecycle has a live row or names a lifecycle UID another identity record's current link names, and the chain is never repaired; a run's starter entity is resolved once at admission, from the caller's identity link before its row kind, refused as `unavailable` when unreadable or ambiguous, and recorded as the admission's new optional `starter` (§14.8), which its spawns' chains begin with, and a forbid reached through a chain tests its subject-side conditions on the matched entity. A start chain holds only acting entities, never the child or a repeat, and a child whose spawner has no permanent agent ID or no recorded `startChain` records none; once policy is enabled such a child is refused, and a live agent with no recorded `startChain` cannot connect or exchange. No writer stored the earlier shapes, and this revision still defines no management endpoint and enables no writes. |

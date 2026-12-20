@@ -41,6 +41,19 @@ export interface FakeOpenCode2Context extends OpenCode2Context {
   end(): void;
 }
 
+/** The fake contexts whose event stream is open, so a fake server can publish to them. */
+const liveContexts = new Set<FakeOpenCode2Context>();
+
+/** What OpenCode 2.x publishes once it has answered a prompt `POST` it admitted: the item's delivery,
+ *  under the id the request carried, as every release from 2.1.2 to 2.6.5 does. A fake server calls
+ *  this after a 2xx answer to `POST /api/session/:id/prompt`. Every open context gets it; only the
+ *  seat that posted that id is the item's. */
+export function deliverPrompt(sessionID: string, body: unknown): void {
+  const inboxID = (body as { id?: unknown } | undefined)?.id;
+  if (typeof inboxID !== "string") return;
+  for (const ctx of liveContexts) ctx.feed({ type: "session.inbox.delivered", data: { sessionID, inboxID } });
+}
+
 export function fakeOpenCode2Context(location?: { directory: string; workspaceID?: string }): FakeOpenCode2Context {
   const sessionHooks = new Map<string, (e: never) => void | Promise<void>>();
   const toolHooks = new Map<string, (e: never) => void | Promise<void>>();
@@ -62,7 +75,7 @@ export function fakeOpenCode2Context(location?: { directory: string; workspaceID
     }
   }
 
-  return {
+  const ctx = {
     ...(location ? { location } : {}),
     sessionHooks,
     toolHooks,
@@ -102,11 +115,14 @@ export function fakeOpenCode2Context(location?: { directory: string; workspaceID
     },
     end() {
       ended = true;
+      liveContexts.delete(ctx);
       const w = wake;
       wake = undefined;
       w?.();
     },
   } as FakeOpenCode2Context;
+  liveContexts.add(ctx);
+  return ctx;
 }
 
 export const bootPlugin2 = setupCotal;

@@ -1,5 +1,5 @@
 /**
- * The session-steer lane (SPEC 13.22, revision 17): the owner's words handed once to the harness
+ * The session-steer lane (SPEC 13.22, revision 18): the owner's words handed once to the harness
  * session, for a harness that takes a person's words while it works but cannot pin them to one turn.
  * The lane holds the rules and the state; `agent-session-steer.ts` is its wire face.
  *

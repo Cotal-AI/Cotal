@@ -29,7 +29,7 @@ import {
   setupSpaceStreams,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { bootPlugin, bootPlugin2, disposeInProcess, fakeOpenCode2Context, type FakeOpenCode2Context } from "./_boot-plugin.js";
+import { bootPlugin, bootPlugin2, deliverPrompt, disposeInProcess, fakeOpenCode2Context, type FakeOpenCode2Context } from "./_boot-plugin.js";
 
 const port = await freePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -73,7 +73,8 @@ const oc = createServer((req, res) => {
     }
     if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
       driven2.push(raw ? ((JSON.parse(raw) as { text?: string }).text ?? "") : "");
-      return void res.writeHead(204).end();
+      res.writeHead(204).end();
+      return void deliverPrompt(SID2, raw ? JSON.parse(raw) : undefined);
     }
     res.writeHead(404).end();
   });

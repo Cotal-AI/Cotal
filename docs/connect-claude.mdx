@@ -364,6 +364,17 @@ panel leaves it unlabeled. These rows are read-only. To enable, disable or recon
 install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the seat: the mods API
 does not offer those changes to a plugin.
 
+From Cotal Cloud the owner can add an MCP server to a structured seat's running session with
+`mcp-change`, and remove one Cotal added. Claude Code reports whether it added or removed the server,
+and Cotal reports that; a server Claude Code registered but could not connect is reported as added,
+with its connection failed. Cotal may replace a server it added itself, after the owner confirms that
+row. A server of the same name that Claude Code runs from anywhere else is never replaced. If Claude
+Code's answer to a change cannot be read, the seat takes no more changes until it restarts.
+A seat launched with exclusive MCP runs only the servers its launch names, so it takes none from
+Cloud. Claude Code keeps enable and disable per project, so Cotal does not offer them. Values are sent as
+typed: a value containing `${` is refused, because Claude Code would expand it, and a reference to a
+variable is not offered. Saved changes and changes on an interactive seat are not offered yet.
+
 On Claude Code 2.1.333 or later the interactive seat also lists conversation points: each prompt after
 the first that the conversation can return to. The owner can preview a point, then restore it.
 If the conversation changes, refresh the list and preview the point again. Restore rewinds the

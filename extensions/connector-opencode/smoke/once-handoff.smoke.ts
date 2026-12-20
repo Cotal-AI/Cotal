@@ -32,7 +32,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CotalEndpoint, isReachable, mintLifecycleUid } from "@cotal-ai/core";
 import { MeshAgent } from "@cotal-ai/connector-core";
-import { bootPlugin, bootPlugin2, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
+import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 let pass = 0, fail = 0;
@@ -131,6 +131,7 @@ const oc = createHttpServer((req, res) => {
       next = undefined;
       await answer.hold;
       res.writeHead(answer.status).end();
+      if (answer.status < 300 && req.url === `/api/session/${SID2}/prompt`) deliverPrompt(SID2, body);
       return;
     }
     res.writeHead(404).end();
@@ -422,7 +423,7 @@ try {
   check("2.x: a native prompt meanwhile does not carry the claimed task", !native.prompt.text.includes(TASK), native.prompt.text);
   open();
   await until(() => stateOf(uid2, "h2") === "confirmed");
-  check("2.x: the landed submission confirms the handoff", stateOf(uid2, "h2") === "confirmed", stateOf(uid2, "h2"));
+  check("2.x: the submission confirms the handoff at delivery", stateOf(uid2, "h2") === "confirmed", stateOf(uid2, "h2"));
 
   // Each event below carries the session's durable log position, as the server's event stream does.
   let seq = 0;
