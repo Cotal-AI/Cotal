@@ -131,9 +131,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
         throw new Error("Codex did not return a complete bounded MCP inventory");
       }
       const rows = mcpRows(status, config, (name) => idOf("mcp", name));
-      signIn.listed(status.data, rows, (name) => idOf("mcp", name));
+      const commit = signIn.listed(status.data, rows, (name) => idOf("mcp", name));
       // A local config edit can change the projected rows without a native notification.
-      return pageOf(rows, q, idOf(snapshot("mcp"), JSON.stringify(rows)));
+      return { ...pageOf(rows, q, idOf(snapshot("mcp"), JSON.stringify(rows))), commit };
     },
     async extensions(q) {
       const cwds = [host().cwd];
@@ -143,9 +143,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
         ask("skills/list", { cwds, ...(q.position === undefined ? { forceReload: true } : {}) }),
       ]);
       const { rows, skills: listed } = extensionInventory(plugins, skills, (k, n) => idOf(`extensions:${k}`, n));
-      switches.listed(rows, listed);
+      const commit = switches.listed(rows, listed);
       // A reload can change the inventory without a skills/changed notification.
-      return pageOf(rows, q, idOf(snapshot("extensions"), JSON.stringify(rows)));
+      return { ...pageOf(rows, q, idOf(snapshot("extensions"), JSON.stringify(rows))), commit };
     },
     sessions: (q) => readSessions(host(), q, { threads, archivedRows, idOf, snapshot: snapshot("sessions") }),
     async history(q) {
@@ -174,9 +174,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       ]);
       if (host() !== live || live.thread !== t) throw new Error("the Codex thread changed during the tasks read");
       const rows = [...taskRows(terminals, goal, (k, n) => idOf(`tasks:${k}`, n)), ...subagents];
-      stops.listed(t, terminals, rows, (n) => idOf("tasks:terminal", n));
+      const commit = stops.listed(t, terminals, rows, (n) => idOf("tasks:terminal", n));
       // A background process or worker can end without a native view notification. Bind pages to the rows.
-      return pageOf(rows, q, idOf(snapshot("tasks"), JSON.stringify([t, rows])));
+      return { ...pageOf(rows, q, idOf(snapshot("tasks"), JSON.stringify([t, rows]))), commit };
     },
     async accounts() {
       return { snapshot: snapshot("accounts"), items: accountRows(await ask("account/read", { refreshToken: false }), idOf("accounts", "codex")) };
