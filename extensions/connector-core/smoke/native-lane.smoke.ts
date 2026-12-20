@@ -596,6 +596,49 @@ console.log("\ncold read");
       && status(await r.l.act(action(sameRev, "mcp-reconnect", id("mcp0"), key(901)), budget(), caller())) === "applied",
       [verdict(newerSame), verdict(olderOther), sameRev === held.revision]);
   }
+  {
+    // P31: a connector's lookup changes only with a page the lane admits. Two overlapping first pages:
+    // the newer returns the held revision and finishes first, the older carries another inventory and
+    // finishes last. The older is refused and its commit never runs, so a lookup through the newer
+    // page's row still resolves. Control: an admitted page runs its commit once.
+    const k = fake(["sessions"], ["session-rename"]);
+    const r = open(k);
+    const plain = k.read.bind(k);
+    let lookup = new Map<string, string>();
+    const commits: string[] = [];
+    const inventory = (tag: string) => async (q: NativeReadQuery): Promise<NativeReadPage> => {
+      const page = await plain(q);
+      const next = new Map(page.items.map((row) => [row.id, `${tag}:${row.id}`]));
+      return { ...page, commit: () => { commits.push(tag); lookup = next; } };
+    };
+    k.read = inventory("held");
+    const held = await firstPage(r.l, "sessions");
+    const heldCommits = commits.join();
+    const rowId = held.items[0]!.id;
+    const waits: (() => void)[] = [];
+    let older = true;
+    k.read = async (q) => {
+      const tag = older ? "older" : "newer";
+      const page = await inventory(tag)(q);
+      const out = older ? { ...page, snapshot: `${page.snapshot}-other`, items: [] } : page;
+      await new Promise<void>((res) => waits.push(res));
+      return out;
+    };
+    const olderRead = r.l.read({ runtimeId: RID, kind: "sessions" }, budget(), caller());
+    await flush();
+    older = false;
+    const newerRead = r.l.read({ runtimeId: RID, kind: "sessions" }, budget(), caller());
+    await flush();
+    waits[1]!();
+    const newer = await newerRead;
+    waits[0]!();
+    const olderAnswer = await olderRead;
+    k.read = plain;
+    check("P31 of two overlapping first pages, the refused older page never runs its commit and the newer page's row still resolves in the connector's lookup (control: each admitted page ran its commit once)",
+      heldCommits === "held" && newer.ok && verdict(olderAnswer) === "failed-precondition/not-executed"
+      && commits.join() === "held,newer" && lookup.get(rowId) === `newer:${rowId}`,
+      [heldCommits, verdict(newer), verdict(olderAnswer), commits.join(), lookup.get(rowId) ?? "missing"]);
+  }
   const h = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
   const q = open(h);
   const before = await firstPage(q.l, "mcp");

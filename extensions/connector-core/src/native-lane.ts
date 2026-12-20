@@ -48,11 +48,15 @@ export interface NativeReadQuery {
 }
 /** One page of a connector read. `snapshot` names the native view the page was read from: two pages
  *  with the same snapshot come from one unchanged view, and a changed view has another snapshot.
- *  `next` is the connector's position for the following page, absent on the last one. */
+ *  `next` is the connector's position for the following page, absent on the last one. `commit` holds
+ *  the connector's own lookup writes for the page (row id to native object): the lane runs it once,
+ *  after it admits the page, and never for a page it refuses or faults, so a connector's lookups
+ *  change only with the view the lane holds. */
 export interface NativeReadPage {
   readonly snapshot: string;
   readonly items: readonly NativeRow[];
   readonly next?: string;
+  readonly commit?: () => void;
 }
 /** What the connector is asked to do: one offered action on one row of the latest revision. */
 export interface NativeActRequest {
@@ -354,6 +358,9 @@ export class NativeLane {
       // A newer first page of this kind already holds admission, so this page is not the latest view.
       return fail("failed-precondition", "a newer view of this kind was read meanwhile; read from the first page");
     }
+    if (page.commit) {
+      try { page.commit(); } catch { this.warn("native-controls: the connector's page commit failed"); }
+    }
     const out = page.next === undefined ? body
       : { ...body, nextCursor: this.mintCursor({ kind, resourceId, limit, revision, snapshot: page.snapshot, position: page.next, generation, ...(parent ? { parent: parent.revision } : {}) }) } as NativeControlsOutput;
     return { ok: true, data: out };
@@ -372,6 +379,7 @@ export class NativeLane {
     if (typeof page !== "object" || page === null || !Array.isArray(page.items)) return "the page is not an object with items";
     if (typeof page.snapshot !== "string" || page.snapshot.length === 0) return "the page names no snapshot";
     if (page.next !== undefined && (typeof page.next !== "string" || page.next.length === 0)) return "the page's next position is not a string";
+    if (page.commit !== undefined && typeof page.commit !== "function") return "the page's commit is not a function";
     if (page.items.length > limit) return `the page carries ${page.items.length} rows, over the limit ${limit}`;
     for (const row of page.items) {
       let bytes: number;
