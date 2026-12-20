@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { claudeMcp } from "./mcp-change.js";
-import { seatMcpAbsence, seatMcpFromEnv } from "./seat-mcp-file.js";
+import { seatMcpAbsence, seatMcpFromEnv } from "./seat-mcp-launch.js";
 import type { MeshAgent, TurnImageStore } from "@cotal-ai/connector-core";
 import type { ClaudeEventPlane } from "./claude-events.js";
 import { claudeCommands } from "./commands.js";
@@ -37,12 +37,13 @@ export function claudeSessionCommands(opts: {
   imageStore?: TurnImageStore;
 }) {
   const imageDir = opts.env[TURN_IMAGES_ENV] || undefined;
-  const native = interactiveNative(opts.feed, titleCheck(opts.env));
   // An interactive seat has no live MCP write, so it offers saved changes only, and only when Cotal
   // launched it with a seat file.
   const seatFile = seatMcpFromEnv(opts.env);
+  const native = interactiveNative(opts.feed, titleCheck(opts.env), seatFile);
   // A seat with no file still answers mcp-templates, with every cell locked and the reason named.
-  const mcp = claudeMcp({ row: native.mcpRow, live: native.mcpLive, ...(seatFile ? { saved: seatFile } : { noSaved: seatMcpAbsence(opts.env)! }) });
+  const mcp = claudeMcp({ row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: native.mcpComplete,
+    ...(seatFile ? { saved: seatFile } : { noSaved: seatMcpAbsence(opts.env)! }) });
   return claudeCommands({
     feed: opts.feed,
     interrupting: opts.interrupting,

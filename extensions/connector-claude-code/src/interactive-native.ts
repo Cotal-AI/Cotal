@@ -21,6 +21,8 @@ import type { CommandAsk, EnginePlugin, EngineServer, ModAnswer } from "./comman
 import { nativePage, preferenceRows, rowId } from "./structured-native.js";
 import { claudeHookRows, claudeRuleRows } from "./structured-policy-rows.js";
 import type { LiveServer } from "./mcp-change.js";
+import { savedMcpRows, type SavedServer } from "./seat-mcp-rows.js";
+import type { SeatMcpReport } from "./seat-mcp-launch.js";
 
 const BASE_KINDS: readonly NativeKind[] = ["sessions", "rules", "hooks", "settings"];
 const POLICY_MS = 5_000;
@@ -126,11 +128,14 @@ function sessionRows(policy: Policy, salt: Buffer, canConfirm: boolean): NativeR
 /** The interactive seat's native dispatcher. `feed` is read at each call because the command socket
  *  opens after the agent that owns the dispatcher. Nothing is served while no mod runs. `titled`
  *  confirms a rename in the session's transcript; without it no rename is offered. */
-export function interactiveNative(feed: () => CommandFeed | undefined, titled?: TitleCheck): NativeDispatcher & {
-  changed(): void; mcpRow(id: string): LiveServer | undefined; mcpLive(): Promise<LiveServer[] | undefined>;
+export function interactiveNative(feed: () => CommandFeed | undefined, titled?: TitleCheck, savedFile?: { path: string; report?: SeatMcpReport }): NativeDispatcher & {
+  changed(): void; mcpRow(id: string): LiveServer | undefined; savedRow(id: string): SavedServer | undefined;
+  mcpLive(): Promise<LiveServer[] | undefined>; mcpComplete(): boolean;
 } {
   const salt = randomBytes(32);
-  const mcpIds = new Map<string, LiveServer>();
+  let mcpIds = new Map<string, LiveServer>();
+  let savedIds = new Map<string, SavedServer>();
+  let complete = false;
   let kinds: ReadonlySet<NativeKind> = new Set(BASE_KINDS);
   let actions: ReadonlySet<NativeActionName> = new Set();
   let notify: (() => void) | undefined;
@@ -143,6 +148,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   /** Learn whether the mod serves the engine's values, and move the view when that changed. Only the
    *  probe at each reader's hello learns: a change during a read would fence that read off. */
   const learn = (policy: Policy): void => {
+    complete = policy.serversComplete === true;
     const next = new Set<NativeKind>([...(policy.servers ? ["mcp" as const] : []), ...(policy.plugins ? ["extensions" as const] : []),
       ...(policy.rewind ? ["checkpoints" as const] : []), ...BASE_KINDS]);
     const offered = new Set<NativeActionName>([...(policy.rewind ? REWIND_ACTIONS : []), ...(policy.renamable && titled ? ["session-rename" as const] : [])]);
@@ -153,7 +159,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   };
   const probe = (): void => {
     const f = feed();
-    if (!f || f.unsupported() !== undefined) { kinds = new Set(BASE_KINDS); actions = new Set(); return; }
+    if (!f || f.unsupported() !== undefined) { kinds = new Set(BASE_KINDS); actions = new Set(); complete = false; return; }
     void readPolicy(f).then(learn, () => {});
   };
   /** Runs /rename, then reads the session's transcript for the title. `applied` only once it shows;
@@ -175,11 +181,16 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   return {
     changed: () => notify?.(),
     mcpRow: (id) => mcpIds.get(id),
+    savedRow: (id) => savedIds.get(id),
+    mcpComplete: () => complete,
     async mcpLive() {
       const f = feed();
       if (!f || f.unsupported() !== undefined) return undefined;
-      const servers = (await readPolicy(f)).servers;
-      return servers?.map((s) => ({ name: s.name, scope: s.scope, status: s.state }));
+      const policy = await readPolicy(f);
+      complete = policy.serversComplete === true;
+      // A list the mod cut or filtered could hide a server of the same name.
+      if (!policy.servers || !complete) return undefined;
+      return policy.servers.map((s) => ({ name: s.name, scope: s.scope, status: s.state }));
     },
     get kinds() { return kinds; },
     get actions() { return actions; },
@@ -210,8 +221,13 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       if (query.kind === "checkpoints") return checkpointPage(f, salt, points, query);
       const policy = await readPolicy(f);
       if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined));
-      if (query.kind === "mcp") mcpIds.clear();
-      return nativePage(query, rows(query.kind, policy, salt, mcpIds));
+      if (query.kind !== "mcp") return nativePage(query, rows(query.kind, policy, salt));
+      const next = new Map<string, LiveServer>(), nextSaved = new Map<string, SavedServer>();
+      let items = rows("mcp", policy, salt, next);
+      if (savedFile) items = [...items, ...savedMcpRows(savedFile, [...next.values()], salt, nextSaved)].sort(byId);
+      mcpIds = next;
+      savedIds = nextSaved;
+      return nativePage(query, items);
     },
   };
 }

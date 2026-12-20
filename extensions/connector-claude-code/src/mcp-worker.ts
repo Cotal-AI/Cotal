@@ -7,6 +7,7 @@ import {
   MeshAgent,
   orientationCard,
   stalledInboxNotice,
+  launchConsent,
   type HookEvent,
   type ToolResult,
 } from "@cotal-ai/connector-core";
@@ -86,6 +87,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     withholdProcessCwd: true,
     onceClaimBound: true,
     commands: dispatcher,
+    // A seat with a control socket is one Cotal launched, so its launch env carries the consent.
+    mcpConsent: launchConsent(env),
     naming: claudeNaming(env, config.model),
     ...(handoff ? { handoff: handoff.agent } : {}),
   });

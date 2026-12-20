@@ -12,7 +12,7 @@ import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
 import { mcpInventory, structuredNative } from "./structured-native.js";
 import { claudeMcp } from "./mcp-change.js";
-import { seatMcpAbsence, seatMcpFromEnv } from "./seat-mcp-file.js";
+import { seatMcpAbsence, seatMcpFromEnv } from "./seat-mcp-launch.js";
 import { StructuredPrompts } from "./structured-prompts.js";
 import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
@@ -84,16 +84,16 @@ async function runStructuredHost(): Promise<void> {
   const sessions = await bindStructuredSessionReads(process.cwd(), childEnv,
     join(import.meta.dirname, "structured-session-reader.mjs"), threadId, () => seat?.checkpointInputs()).catch(() => undefined);
   let transport: ClaudeStructuredTransport | undefined;
+  const seatFile = seatMcpFromEnv(process.env);
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
-  }, () => seat?.options.permissionMode, sessions, extensions, tasks);
+  }, () => seat?.options.permissionMode, sessions, extensions, tasks, seatFile);
   const askSeat = async (request: { subtype: string } & Record<string, unknown>): Promise<Record<string, unknown>> => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
   };
-  const seatFile = seatMcpFromEnv(process.env);
-  const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, live: async () => mcpInventory(await askSeat({ subtype: "mcp_status" })),
+  const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, savedRow: native.savedRow, live: async () => mcpInventory(await askSeat({ subtype: "mcp_status" })),
     exclusive: plan.args.includes("--strict-mcp-config"),
     ...(seatFile ? { saved: seatFile } : { noSaved: seatMcpAbsence(process.env)! }) });
   const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native, {

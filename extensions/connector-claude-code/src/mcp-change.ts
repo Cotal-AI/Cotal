@@ -9,55 +9,37 @@
  * outcome Cotal cannot read, the seat refuses further session changes until it restarts, so no set
  * built from a stale `owned` is sent. A seat launched with exclusive MCP takes no server from Cloud.
  *
- * Saved (structured and interactive seats): the seat's own MCP file (`seat-mcp-file.ts`), which the
- * launch passes with `--mcp-config`. A saved change takes effect when Claude Code next starts. Only
- * entries of that file are changed, and a saved entry is removed by its live row, so one written in
- * this run is removable after the next start.
+ * Saved (structured and interactive seats): the seat MCP file (`seat-mcp-file.ts`), Cotal's record
+ * of what the owner saved. The next launch checks each entry again and passes Claude Code a copy of
+ * what passed (`seat-mcp-launch.ts`). A saved replace or remove targets a saved row of the view
+ * (`seat-mcp-rows.ts`), never a live one. A saved create is offered only while the seat can read
+ * Claude Code's complete live inventory, and refuses a name the file, that inventory or the launch
+ * holds; a session create refuses a name the file holds.
  *
- * A create whose name is live in any loaded scope needs `replace` aimed at an entry this seat owns in
- * the same persistence, or is refused. Reserved names are never touched. Enable and disable are not
- * offered: Claude Code keeps those per project. A stdio server has no working directory field. A
- * value holding `${` is refused because Claude Code would expand it. A reference is offered only for
- * a saved change and only to a variable of the seat's approved `spawn.env`, which the launch passes
- * to Claude Code.
+ * Reserved names are never touched. Enable and disable are not offered: Claude Code keeps those per
+ * project. A stdio server has no working directory field. A value holding `${` is refused because
+ * Claude Code would expand it. A reference is offered only for a saved change, and only to a
+ * variable the launch passes to Claude Code under that spelling.
  */
-import type { McpChangeCell, McpDefinition, McpEvidence, McpPersistenceOffer, McpSlot, McpTemplate } from "@cotal-ai/core";
+import type { McpChangeCell, McpEvidence, McpPersistenceOffer, McpTemplate } from "@cotal-ai/core";
 import { McpRefused, type McpApplyRequest, type McpDispatcher } from "@cotal-ai/connector-core";
-import { seatMcpPrivate, writeSeatMcp } from "./seat-mcp-file.js";
+import { RESERVED, claudeServerConfig } from "./claude-mcp-config.js";
+import { SeatMcpUnsafe, readSeatMcp, writeSeatMcp, type SeatMcpSnapshot } from "./seat-mcp-file.js";
+import type { SeatMcpReport } from "./seat-mcp-launch.js";
+import type { SavedServer } from "./seat-mcp-rows.js";
+
+export { claudeServerConfig } from "./claude-mcp-config.js";
 
 const SESSION = { value: "session", effect: "now" } as const;
 const SAVED = { value: "saved", effect: "next-start" } as const;
 const NO_TOGGLE = "Claude Code keeps enable and disable per project, so they are not offered here";
-const RESERVED = /^cotal(?:-|$)/;
 const EXCLUSIVE = "This seat runs only the MCP servers its launch names (exclusive MCP), so saved servers are not offered";
 const STALE = "An earlier change to this session's servers was not confirmed; restart the agent to change them again";
-/** Scopes Claude Code reports for servers that come from somewhere other than a `--mcp-config` file. */
-const NOT_A_SEAT_FILE = new Set(["user", "project", "local", "plugin", "managed", "enterprise", "claudeai", "sdk", "agent"]);
+const NO_FILE = "This Claude Code has no seat file for saved servers";
+const INCOMPLETE = "Claude Code does not list all of this session's MCP servers now, so a saved server cannot be added";
 
 /** One row of the seat's live MCP inventory: its native name and scope. */
 export interface LiveServer { readonly name: string; readonly scope: string; readonly status: string }
-
-/** Claude Code's config for one definition. Refuses what Claude Code would rewrite, and a reference
- *  that `refs` does not hold. */
-export function claudeServerConfig(d: McpDefinition, refs: ReadonlySet<string> = new Set()): Record<string, unknown> {
-  const slot = (s: McpSlot): string => {
-    if ("ref" in s) {
-      if (!refs.has(s.ref)) throw new McpRefused("field-unsupported");
-      return `\${${s.ref}}`;
-    }
-    if (s.value.includes("${")) throw new McpRefused("field-unsupported");
-    return s.value;
-  };
-  const map = (m: Record<string, McpSlot> | undefined) => m && Object.fromEntries(Object.entries(m).map(([k, v]) => [k, slot(v)]));
-  const s = d.server;
-  if (s.transport === "stdio") {
-    if (s.cwd !== undefined) throw new McpRefused("field-unsupported");
-    for (const v of [s.command, ...(s.args ?? [])]) if (v.includes("${")) throw new McpRefused("field-unsupported");
-    return { type: "stdio", command: s.command, args: s.args ?? [], ...(s.env ? { env: map(s.env) } : {}) };
-  }
-  if (s.url.includes("${")) throw new McpRefused("field-unsupported");
-  return { type: s.transport, url: s.url, ...(s.headers ? { headers: map(s.headers) } : {}) };
-}
 
 /** What `mcp_set_servers` said about `name`: added, removed, refused, or nothing. */
 export function setServersVerdict(reply: Record<string, unknown>, name: string): "added" | "added-failed" | "removed" | "error" | "silent" {
@@ -74,15 +56,27 @@ export function setServersVerdict(reply: Record<string, unknown>, name: string):
   return "silent";
 }
 
+/** The seat file as a change sees it. */
+export interface SavedFile {
+  readonly path: string;
+  readonly refs: ReadonlySet<string>;
+  /** What this start's launch found. Without it, a saved create is refused. */
+  readonly report?: SeatMcpReport;
+}
+
 export interface ClaudeMcpOptions {
   /** The structured seat's control request. Absent on an interactive seat: no session changes. */
   readonly ask?: (request: { subtype: string } & Record<string, unknown>) => Promise<Record<string, unknown>>;
-  /** The row of the seat's latest MCP view with this id, or undefined. */
+  /** The live row of the seat's latest MCP view with this id, or undefined. */
   readonly row: (resourceId: string) => LiveServer | undefined;
-  /** The seat's live MCP inventory now, or undefined when Claude Code did not report one. */
+  /** The saved row of the seat's latest MCP view with this id, or undefined. */
+  readonly savedRow?: (resourceId: string) => SavedServer | undefined;
+  /** The seat's complete live MCP inventory now, or undefined when Claude Code did not report all of it. */
   readonly live: () => Promise<readonly LiveServer[] | undefined>;
-  /** The seat's own MCP file and the variables a reference in it may name. Absent: no saved changes. */
-  readonly saved?: { readonly path: string; readonly refs: ReadonlySet<string> };
+  /** Whether the seat can read a complete live inventory now. Absent: it always can. */
+  readonly complete?: () => boolean;
+  /** The seat file. Absent: no saved changes. */
+  readonly saved?: SavedFile;
   /** Why the seat has no seat file, shown on a cell that offers nothing. */
   readonly noSaved?: string;
   /** The seat runs only the servers its launch names: it takes no server added from Cloud. */
@@ -93,31 +87,39 @@ export interface ClaudeMcpOptions {
 export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): ReadonlySet<string> } {
   const owned = new Map<string, Record<string, unknown>>();
   const state = { stale: false };
-  /** What this seat offers now: an exclusive seat nothing, and a stale one no session changes. */
-  const offers = (): McpPersistenceOffer[] => o.exclusive ? [] : [...(o.ask && !state.stale ? [SESSION] : []), ...(o.saved ? [SAVED] : [])];
-  const availability = (): McpTemplate["availability"] => offers().length ? "enabled"
-    : { locked: o.exclusive ? EXCLUSIVE : state.stale ? STALE : o.noSaved ?? "This Claude Code has no seat file for saved servers" };
-  const template = (transport: McpTemplate["transport"]): McpTemplate => ({ transport, persistence: offers(),
-    fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: offers().some((p) => p.value === "saved") && (o.saved?.refs.size ?? 0) > 0 ? ["saved"] : [] },
-    availability: availability() });
+  const session = (): McpPersistenceOffer[] => (o.ask && !state.stale && !o.exclusive ? [SESSION] : []);
+  const savedRemove = (): McpPersistenceOffer[] => (o.saved && !o.exclusive ? [SAVED] : []);
+  const savedCreate = (): McpPersistenceOffer[] => (o.complete?.() ?? true) ? savedRemove() : [];
+  const locked = (fallback?: string): McpTemplate["availability"] =>
+    ({ locked: o.exclusive ? EXCLUSIVE : state.stale ? STALE : fallback ?? o.noSaved ?? NO_FILE });
+  const template = (transport: McpTemplate["transport"]): McpTemplate => {
+    const offers = [...session(), ...savedCreate()];
+    const refs = savedCreate().length > 0 && (o.saved?.refs.size ?? 0) > 0;
+    return { transport, persistence: offers, fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: refs ? ["saved"] : [] },
+      availability: offers.length ? "enabled" : locked(o.saved && !o.exclusive ? INCOMPLETE : undefined) };
+  };
   const toggle = (op: "enable" | "disable"): McpChangeCell => ({ op, persistence: [], availability: { locked: NO_TOGGLE } });
   const inventory = async (): Promise<readonly LiveServer[]> => {
     const live = await o.live();
     if (live === undefined) throw new Error("Claude Code did not report its MCP servers");
     return live;
   };
-  const session = o.ask ? sessionChanges(o.ask, owned, state, inventory, o.row) : undefined;
-  const saved = o.saved ? savedChanges(o.saved, inventory, o.row) : undefined;
+  const sessionCell = o.ask ? sessionChanges(o.ask, owned, state, inventory, o.row, o.saved) : undefined;
+  const savedCell = o.saved ? savedChanges(o.saved, o.live, o.savedRow ?? (() => undefined)) : undefined;
   return {
     owned: () => new Set(owned.keys()),
-    cells: () => ({
-      templates: [template("stdio"), template("http"), template("sse")],
-      changes: [toggle("enable"), toggle("disable"), { op: "remove", persistence: offers(), availability: availability() }],
-    }),
+    cells: () => {
+      const removes = [...session(), ...savedRemove()];
+      return {
+        templates: [template("stdio"), template("http"), template("sse")],
+        changes: [toggle("enable"), toggle("disable"), { op: "remove", persistence: removes, availability: removes.length ? "enabled" : locked() }],
+      };
+    },
     async apply(r: McpApplyRequest): Promise<McpEvidence> {
       if (r.op === "enable" || r.op === "disable" || o.exclusive) throw new McpRefused("locked");
       if (r.persistence === "session" && state.stale) throw new McpRefused("locked");
-      const cell = r.persistence === "session" ? session : saved;
+      if (r.persistence === "saved" && r.op === "create" && savedCreate().length === 0) throw new McpRefused("locked");
+      const cell = r.persistence === "session" ? sessionCell : savedCell;
       if (!cell) throw new McpRefused("locked");
       return r.op === "create" ? cell.create(r) : cell.remove(r);
     },
@@ -126,8 +128,14 @@ export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): Reado
 
 type Cell = { create(r: McpApplyRequest): Promise<McpEvidence>; remove(r: McpApplyRequest): Promise<McpEvidence> };
 
+/** The names the seat file holds now; an unsafe file refuses the change. */
+function fileNames(file: SavedFile | undefined): ReadonlySet<string> {
+  if (!file) return new Set();
+  try { return new Set(Object.keys(readSeatMcp(file.path).servers)); } catch { throw new McpRefused("locked"); }
+}
+
 function sessionChanges(ask: NonNullable<ClaudeMcpOptions["ask"]>, owned: Map<string, Record<string, unknown>>, state: { stale: boolean },
-  inventory: () => Promise<readonly LiveServer[]>, row: ClaudeMcpOptions["row"]): Cell {
+  inventory: () => Promise<readonly LiveServer[]>, row: ClaudeMcpOptions["row"], file: SavedFile | undefined): Cell {
   /** Send the next set. The fence runs immediately before the control write: it reads the consent
    *  again for any set, since every set restarts the servers it names. Any outcome Cotal cannot read
    *  marks the seat stale. */
@@ -151,6 +159,8 @@ function sessionChanges(ask: NonNullable<ClaudeMcpOptions["ask"]>, owned: Map<st
       const d = r.definition!.reveal();
       if (RESERVED.test(d.name)) throw new McpRefused("locked");
       const entry = claudeServerConfig(d);
+      // A saved entry reserves its name, loaded or not.
+      if (fileNames(file).has(d.name)) throw new McpRefused("exists");
       const live = await inventory();
       if (r.replace === undefined) {
         if (owned.has(d.name) || live.some((s) => s.name === d.name)) throw new McpRefused("exists");
@@ -188,41 +198,57 @@ function sessionChanges(ask: NonNullable<ClaudeMcpOptions["ask"]>, owned: Map<st
   };
 }
 
-function savedChanges(file: NonNullable<ClaudeMcpOptions["saved"]>, inventory: () => Promise<readonly LiveServer[]>, row: ClaudeMcpOptions["row"]): Cell {
-  const busy = () => new McpRefused("busy");
-  /** The entry of the seat file a row names: a row of a seat-file scope whose name the file holds. */
-  const fileEntry = (target: LiveServer | undefined, names: Record<string, unknown>) =>
-    target !== undefined && !NOT_A_SEAT_FILE.has(target.scope) && Object.hasOwn(names, target.name);
-  const durable = (after: Record<string, unknown>, name: string, entry: Record<string, unknown> | undefined): McpEvidence => {
-    if (!seatMcpPrivate(file.path)) return { durable: "unknown", live: "next-start" };
-    const held = after[name];
-    const proved = entry === undefined ? held === undefined : JSON.stringify(held) === JSON.stringify(entry);
-    return { durable: proved ? "proved" : "unknown", live: "next-start" };
+/** Settings scopes: a live row there is a server of Claude Code's own, never this seat's copy. */
+const SETTINGS_SCOPES = new Set(["user", "project", "local", "plugin", "managed", "enterprise", "claudeai"]);
+
+function savedChanges(file: SavedFile, live: ClaudeMcpOptions["live"], savedRow: NonNullable<ClaudeMcpOptions["savedRow"]>): Cell {
+  const hooks = (fence: () => void, check: (before: SeatMcpSnapshot) => void) =>
+    ({ check, fence, busy: () => new McpRefused("busy"), full: () => new McpRefused("full") });
+  /** Run a write; a store or file that fails its checks refuses with nothing written. */
+  const write = (name: string, entry: Record<string, unknown> | undefined, h: ReturnType<typeof hooks>) => {
+    try { return writeSeatMcp(file.path, name, entry, h); } catch (e) {
+      if (e instanceof SeatMcpUnsafe) throw new McpRefused("locked");
+      throw e;
+    }
+  };
+  /** Whether the live inventory leaves `name` free for this seat's saved entry. Only this start's own
+   *  copy of the entry may hold it, and only when replacing. */
+  const liveAllows = (inventory: readonly LiveServer[], name: string, replacing: boolean): boolean => {
+    const rows = inventory.filter((s) => s.name === name);
+    if (rows.length === 0) return true;
+    const own = file.report?.entries[name];
+    return replacing && own !== undefined && "passed" in own && rows.every((s) => !SETTINGS_SCOPES.has(s.scope));
   };
   return {
     async create(r) {
       const d = r.definition!.reveal();
       if (RESERVED.test(d.name)) throw new McpRefused("locked");
+      const declared = file.report?.operator;
+      if (!declared) throw new McpRefused("locked");
+      if (declared.includes(d.name)) throw new McpRefused("exists");
       const entry = claudeServerConfig(d, file.refs);
-      const live = await inventory();
-      const after = writeSeatMcp(file.path, d.name, entry, (before) => {
-        if (r.replace === undefined) {
-          if (Object.hasOwn(before.servers, d.name) || live.some((s) => s.name === d.name)) throw new McpRefused("exists");
-        } else {
-          const target = row(r.replace);
-          if (!target || target.name !== d.name || !fileEntry(target, before.servers)) throw new McpRefused("stale-replace");
-        }
-      }, () => r.fence({ runs: true }), busy);
-      return durable(after.servers, d.name, entry);
+      const inventory = await live();
+      if (inventory === undefined) throw new McpRefused("locked");
+      const target = r.replace === undefined ? undefined : savedRow(r.replace);
+      if (r.replace !== undefined && (!target || target.name !== d.name)) throw new McpRefused("stale-replace");
+      if (!liveAllows(inventory, d.name, target !== undefined)) throw new McpRefused(target ? "stale-replace" : "exists");
+      const done = write(d.name, entry, hooks(() => r.fence({ runs: true }), (before) => {
+        if (target) {
+          if (before.digest !== target.digest || !Object.hasOwn(before.servers, d.name)) throw new McpRefused("stale-replace");
+        } else if (Object.hasOwn(before.servers, d.name)) throw new McpRefused("exists");
+      }));
+      const held = done.after && Object.hasOwn(done.after.servers, d.name) ? done.after.servers[d.name] : undefined;
+      return { durable: held !== undefined && JSON.stringify(held) === JSON.stringify(entry) ? "proved" : "unknown", live: "next-start" };
     },
     async remove(r) {
-      const target = row(r.resourceId!);
+      const target = savedRow(r.resourceId!);
       if (!target) throw new McpRefused("not-found");
       if (RESERVED.test(target.name)) throw new McpRefused("locked");
-      const after = writeSeatMcp(file.path, target.name, undefined, (before) => {
-        if (!fileEntry(target, before.servers)) throw new McpRefused("locked");
-      }, r.fence, busy);
-      return durable(after.servers, target.name, undefined);
+      const done = write(target.name, undefined, hooks(r.fence, (before) => {
+        if (before.digest !== target.digest) throw new McpRefused("stale");
+        if (!Object.hasOwn(before.servers, target.name)) throw new McpRefused("not-found");
+      }));
+      return { durable: done.after && !Object.hasOwn(done.after.servers, target.name) ? "proved" : "unknown", live: "next-start" };
     },
   };
 }

@@ -93,9 +93,10 @@ export type ModAnswer =
    *  count saw no turn between them. */
   | { id: RequestId; op: "state"; running: boolean; turns: number; session: string }
   /** Each rule and hook names the settings source it came from, as Claude Code's control reply does.
-   *  `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none. */
+   *  `mode`, `servers` and `plugins` are the engine's own values, absent where Claude Code serves none.
+   *  `serversComplete` says `servers` holds every server the engine named. */
   | { id: RequestId; op: "policy"; effective: Record<string, boolean | string>; rules: PolicyRule[]; hooks: PolicyHook[];
-      session: string; renamable?: true; mode?: string; servers?: EngineServer[]; plugins?: EnginePlugin[]; rewind?: true }
+      session: string; renamable?: true; mode?: string; servers?: EngineServer[]; serversComplete?: true; plugins?: EnginePlugin[]; rewind?: true }
   /** Each prompt a rewind can return to, by its index and a digest of the prompt and conversation snapshot. */
   | { id: RequestId; op: "checkpoints"; points: { index: number; digest: string }[] }
   | { id: RequestId; op: "rewind"; outcome: "restorable" | "loaded" }
@@ -236,6 +237,7 @@ function policy(f: Fields): void {
   matches(f.session, SESSION, "session");
   if (Object.hasOwn(f, "renamable") && f.renamable !== true) refuse("renamable is not true");
   if (Object.hasOwn(f, "servers")) engineRows(f.servers, "servers", ["connected", "pending", "failed", "needs-auth", "disabled"]);
+  if (Object.hasOwn(f, "serversComplete") && (f.serversComplete !== true || !Object.hasOwn(f, "servers"))) refuse("serversComplete is not true beside servers");
   if (Object.hasOwn(f, "plugins")) engineRows(f.plugins, "plugins", ["enabled", "disabled", "failed"]);
 }
 
@@ -349,7 +351,7 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     matches(f.id, ID, "id");
   },
   policy(f) {
-    only(f, ["id", "op", "effective", "rules", "hooks", "session", "renamable", "mode", "servers", "plugins", "rewind"]);
+    only(f, ["id", "op", "effective", "rules", "hooks", "session", "renamable", "mode", "servers", "serversComplete", "plugins", "rewind"]);
     matches(f.id, ID, "id");
     policy(f);
   },
