@@ -67,6 +67,7 @@ import {
   noCotalEnv,
 } from "./host-support.js";
 import { createHostTurns, type HostTurnState } from "./host-turns.js";
+import { acceptedKey, promoteAccepted, settleNative } from "./turn-ledgers.js";
 import { jcodeCommands } from "./commands.js";
 export {
   BRIDGE_RECOVERY_WINDOW_MS,
@@ -229,6 +230,7 @@ export async function runJcodeHost(): Promise<void> {
    *  finishes cleanly. A soft_interrupt `ok` proves the live recipient session queued the text; it
    *  does not prove the model consumed it yet, so the turn boundary remains the sole ack site. */
   hostState.surfacedIds = [];
+  hostState.nativeIds = []; // what a native turn took in, settled by that turn's own end
   /** Plain sends written on the host's connection. Jcode reports a busy refusal as a session error
    *  with no request id, and that error also ends the run already in flight. A run can attribute
    *  the refusal to its own send only when no later plain send was written. */
@@ -409,10 +411,7 @@ export async function runJcodeHost(): Promise<void> {
    *  the same key again. `drainInboxDeliveries` is what consumes this list at the boundary, so a
    *  duplicate key is a duplicate ack of one delivery. The reservation fix stops the two paths from
    *  both owning an item, and this makes the ledger unable to represent the error regardless. */
-  const promoteToSurfaced = (keys: string[]): void => {
-    const known = new Set(hostState.surfacedIds);
-    for (const key of keys) if (!known.has(key)) hostState.surfacedIds.push(key);
-  };
+  const promoteToSurfaced = (keys: string[]): void => promoteAccepted(hostState, keys);
   /** Reserve a batch for the duration of one handover, returning its release. Idempotent per key:
    *  a key already reserved by another path is not selected, so double reservation cannot arise. */
   const reserveForHandover = (keys: string[]): (() => void) | undefined => {
@@ -430,7 +429,7 @@ export async function runJcodeHost(): Promise<void> {
       if (!heldReservations.delete(batch)) return;
       // Accepted keys transfer this hold to the containing turn's ledger. A failed handover
       // releases its keys without acknowledging them, so the broker can redeliver.
-      agent.releaseInFlight([...batch].filter((key) => !hostState.surfacedIds.includes(key)));
+      agent.releaseInFlight([...batch].filter((key) => !acceptedKey(hostState, key)));
       // Delete only what no OTHER live handover also holds, so releasing one batch cannot unreserve
       // a key another in-flight handover is still relying on.
       const stillHeld = new Set<string>();
@@ -570,6 +569,7 @@ export async function runJcodeHost(): Promise<void> {
     }
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
+    settleNative(hostState, agent, false);
     for (const batch of heldReservations) agent.releaseInFlight([...batch]);
     heldReservations.clear();
     eventWaitStop.abort();
@@ -682,8 +682,9 @@ export async function runJcodeHost(): Promise<void> {
   /** Commit ids the live session already accepted when the host does not own `run()`. A Cotal-owned
    *  `drive()` still commits only in its own try path, so a TUI-owned turn cannot ack that batch. */
   const commitSteeredIfHostIdle = async (): Promise<void> => {
-    if (hostState.driving) return;
     await hostState.steerSettled;
+    // The native turn's own ledger is settled by its end, even while a host prompt holds `driving`.
+    if (!hostState.hostRun && settleNative(hostState, agent, true)) publishInboundHealth();
     if (hostState.driving || !hostState.surfacedIds.length) return;
     const committed = hostState.surfacedIds;
     hostState.surfacedIds = [];

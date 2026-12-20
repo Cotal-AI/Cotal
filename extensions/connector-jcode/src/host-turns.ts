@@ -32,6 +32,7 @@ import { watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 import type { JcodeDaemon, JcodeSessionSteer } from "./session-steer.js";
 import { retireOnLostReply, steerGate, stoppedBeforeTurn } from "./session-steer-host.js";
+import { acceptedKey, settleNative } from "./turn-ledgers.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -54,7 +55,10 @@ export interface HostTurnState {
   initialized: boolean;
   wakeQueued: boolean;
   pendingMentionWake: { hint: string } | undefined;
+  /** What the host run carries and what the session accepts while that run is dispatched. */
   surfacedIds: string[];
+  /** What the session accepts while no host run is dispatched: the native turn's, settled by its end. */
+  nativeIds: string[];
   plainSends: number;
   nativeTreePreserved: boolean;
   unsettledLapsedDispatches: number;
@@ -182,6 +186,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    *  accepted outside a host-owned turn is committed. */
   const closeTurnBoundary = (): void => {
     releaseUnansweredSteers();
+    settleNative(hostState, agent, true); // its turn is over, and a failed one already released it
     if (hostState.surfacedIds.length) {
       const committed = hostState.surfacedIds;
       hostState.surfacedIds = [];
@@ -288,9 +293,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   // 95 seconds while a swallowed run stayed open, which recreates the starvation #1233 is about.
   // An object is not a thenable, so it crosses both async boundaries as a value and runPrompt
   // awaits the turn outside the gate.
-  const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; ownSend: number } | { held: true }> => {
+  const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; ownSend: number } | { held: true } | { unsent: Error }> => {
     const { turnIds } = prompt;
-    if (hostState.stopping && prompt.accepted) throw stoppedBeforeTurn();
+    if (hostState.stopping && prompt.accepted) return { unsent: stoppedBeforeTurn() };
     if (steers.blocked(turnClient)) return { held: true };
     // Read before this send exists: while a lapsed send is still open, an acknowledgement may
     // be that send's, and it cannot prove the Harness took these run turns.
@@ -298,7 +303,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // The turns' permit, after the gate's wait and right before the send: a once task its
     // manager settled meanwhile, or a seat that began stopping, sends nothing.
     if (hostState.stopping || !agent.claimTurns(turnIds))
-      throw new Error("the once task ended, or the seat began stopping, while its send waited at the dispatch gate; nothing was sent");
+      return { unsent: new Error("the once task ended, or the seat began stopping, while its send waited at the dispatch gate; nothing was sent") };
     // This is the dispatch boundary. Once run() is invoked, a close or timeout cannot prove the
     // model rejected it, so never retry it.
     hostState.pendingKickoff = undefined;
@@ -378,7 +383,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     try {
       turnClient = hostState.client;
       const dispatch = await withExclusiveDispatch(() => dispatchRun(turnClient!, prompt));
-      if ("held" in dispatch) return steers.giveBack(prompt);
+      // Nothing was written: no run to close, no turn failure, and only the prompt's own ids go back.
+      if (!("dispatched" in dispatch)) return steers.giveBack(prompt, "unsent" in dispatch ? dispatch.unsent : undefined);
       ownSend = dispatch.ownSend;
       await dispatch.dispatched;
       closeEventRun();
@@ -493,8 +499,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    *  the accepted ledger, so subtracting it is what makes "unserved" mean unserved rather than
    *  merely queued. */
   const unserved = (items: readonly InboxItem[]): InboxItem[] => {
-    const surfaced = new Set(hostState.surfacedIds);
-    return items.filter((item) => !surfaced.has(item.recvKey) && !hostState.reservedIds.has(item.recvKey));
+    return items.filter((item) => !acceptedKey(hostState, item.recvKey) && !hostState.reservedIds.has(item.recvKey));
   };
 
   /** Queue directed automatic traffic in Jcode's live session while a turn owns the provider. Jcode

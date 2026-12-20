@@ -98,22 +98,25 @@ export function steerGate(host: GateHost, agent: Pick<MeshAgent, "releaseInFligh
      *  be attributed, and no session steer took the hold meanwhile. */
     mayWrite: (): boolean => host.unsettledLapsedDispatches === 0 && !host.acceptanceSuspectUntilBridgeReplaced && (host.sessionSteerHold?.inFlight() ?? 0) === 0,
     turnBusy: (): boolean => host.nativeTurn === true || host.hostRun,
-    /** A prompt that met a hold at the gate goes back unsent: its own deliveries are released for
-     *  the next selection, an owner turn waits in `parkedPrompt` for `drive` (or is refused if the
-     *  seat is stopping), the kickoff stays pending, and the turn state stays as the watcher has it.
-     *  The hold's settle callback drives again. */
-    giveBack(prompt: Prompt): void {
+    /** A prompt that met a hold at the gate, or that `refusal` stopped before its send, goes back
+     *  unsent: its own deliveries are released for the next selection, an owner turn waits in
+     *  `parkedPrompt` for `drive` (or gets its refusal), the kickoff stays pending, and the turn state
+     *  stays as the watcher has it. No run is closed and no turn failure counted; the native turn's
+     *  ledger is not touched. The hold's settle callback drives again. */
+    giveBack(prompt: Prompt, refusal?: Error): void {
       gaveBack.add(prompt);
       agent.releaseInFlight(prompt.ids);
       // Only this prompt's own ids: a delivery a native turn promoted meanwhile is that turn's, and
       // its boundary acks it.
       const own = new Set(prompt.ids);
       host.surfacedIds = host.surfacedIds.filter((id) => !own.has(id));
-      // A parked owner turn keeps its composed text, briefing included; only a prompt that will be
-      // composed again leaves the briefing owed. A stopping seat parks nothing.
-      if (prompt.accepted && host.stopping) prompt.accepted(stoppedBeforeTurn());
-      else if (prompt.accepted) host.parkedPrompt = prompt;
-      else if (prompt.briefing) host.briefed = false;
+      // A parked owner turn keeps its composed text, briefing included; a prompt composed again, or
+      // refused, leaves the briefing owed. A stopping seat parks nothing.
+      if (prompt.accepted && !refusal && !host.stopping) host.parkedPrompt = prompt;
+      else {
+        prompt.accepted?.(refusal ?? stoppedBeforeTurn());
+        if (prompt.briefing) host.briefed = false;
+      }
       host.turnActive = host.nativeTurn === true;
       host.driving = false;
       // The hold may have ended between the gate's answer and here, when its own redrive saw this

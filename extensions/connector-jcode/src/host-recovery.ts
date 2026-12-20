@@ -61,8 +61,9 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.nativeTreePreserved = preserveInstance;
     releaseUnansweredSteers();
     if (!preserveInstance) {
-      agent.releaseInFlight(hostState.surfacedIds);
+      agent.releaseInFlight([...hostState.surfacedIds, ...hostState.nativeIds]);
       hostState.surfacedIds = []; // a new tree redrives the durable batch, unlike a client-only replacement
+      hostState.nativeIds = [];
     }
     // Same reasoning: the replacement redrives the durable batch, so reservations held against the
     // lost bridge must not keep those items unselectable on the new one.

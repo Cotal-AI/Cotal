@@ -4,6 +4,7 @@
  */
 import { HarnessError, type AnyApiEvent, type ApiEvent, type JcodeClient } from "@1jehuang/jcode-sdk";
 import { jcodeTurnCondition } from "./host-support.js";
+import { settleNative } from "./turn-ledgers.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
 export function watchTurnEvents(
@@ -62,6 +63,8 @@ export function watchTurnEvents(
     if (hostState.turnActive && !hostState.hostRun && hostState.sessionId &&
         ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
       tuiTurnError = { sessionId: hostState.sessionId, error };
+    // A native turn's failure releases its own deliveries, whatever a waiting host prompt holds.
+    if (!hostState.hostRun) settleNative(hostState, agent, false);
     if (hostState.driving) return;
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
@@ -76,7 +79,10 @@ export function watchTurnEvents(
       // The host's own turn closes its run when run() settles, with the error if it failed. Jcode
       // sends a failed turn's error just before its turn_done, so closing here would close that turn
       // as finished.
-      if (!hostState.hostRun) closeEventRun(tuiTurnError?.sessionId === event.session_id ? tuiTurnError.error : undefined);
+      const failed = tuiTurnError?.sessionId === event.session_id;
+      if (!hostState.hostRun) closeEventRun(failed ? tuiTurnError!.error : undefined);
+      // A failed native turn releases its deliveries; a clean end acks them at the idle below.
+      if (!hostState.hostRun && failed) settleNative(hostState, agent, false);
       tuiTurnError = undefined;
       idle();
     }
