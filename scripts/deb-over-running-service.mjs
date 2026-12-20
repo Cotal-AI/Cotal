@@ -372,7 +372,11 @@ async function observeUpdateAfterInstall({ root, call, invoke, record, setStage,
   record({ stage: 'cotal --version after the replacement', ...offsets(printedVersion, replacedAt), ...outcome(printedVersion),
     reportsTarget: cliReportsVersion(printedVersion.stdout, targetVersion),
     text: { version: maskedText(printedVersion.stdout, masks), versionErrors: maskedText(printedVersion.stderr, masks) } });
-  for (const seconds of [0, 30, 90, 180]) {
+  // The first call's delay is the variable: the service notices the new package about a second after
+  // the files change and swaps its worker, so a call made at once can be answered before that begins.
+  const first = Number(process.env.DEB_REHEARSAL_FIRST_UPDATE_SECONDS ?? '0');
+  assertRehearsal(Number.isInteger(first) && first >= 0 && first <= 60, 'first update delay must be 0 to 60 seconds');
+  for (const seconds of [first, first + 45, first + 90, first + 180]) {
     await delay(Math.max(0, replacedAt + seconds * 1000 - Date.now()));
     setStage(`run the installed update at +${seconds}s`);
     const update = await invoke(['update']);

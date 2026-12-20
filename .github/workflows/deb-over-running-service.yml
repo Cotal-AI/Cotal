@@ -133,10 +133,16 @@ jobs:
     # the install and build steps. A job killed mid-window would publish a partial table as if the
     # measurement had ended, so the budget leaves room for every call to take its bound.
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Seconds between the package install returning and the first `cotal update`.
+        first: [0, 3, 8, 15]
     env:
       DEB_REHEARSAL_MODE: update
       DEB_REHEARSAL_SOURCE: '0.208.0'
       DEB_REHEARSAL_TARGET: '0.214.0'
+      DEB_REHEARSAL_FIRST_UPDATE_SECONDS: ${{ matrix.first }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -219,6 +225,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: deb-update-after-install-${{ env.DEB_REHEARSAL_SOURCE }}-${{ env.DEB_REHEARSAL_TARGET }}
+          name: deb-update-after-install-${{ env.DEB_REHEARSAL_SOURCE }}-${{ env.DEB_REHEARSAL_TARGET }}-first-${{ matrix.first }}s
           path: ${{ runner.temp }}/deb-rehearsal-results.tar.gz
           if-no-files-found: warn
