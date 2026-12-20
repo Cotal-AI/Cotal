@@ -1087,11 +1087,23 @@ export class EndpointConnection {
       watch.rejectStop = undefined;
     }
     this.conn.membershipFeedWatches.clear();
-    await withDeadline(Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close())), 2_000, () => new Error("pull close")).catch(() => {
+    // A handoff stop, and the stop of an on-demand holder, return their unsettled copies below, so the
+    // pulls are closed first to let their unsubscribes reach the broker before any -NAK does.
+    const onDemand = this.parts.consumers.claimsOnDemand;
+    const release = !publishOffline || onDemand;
+    if (!release) {
       for (const msgs of this.delivery.streamMsgs) {
         try { msgs.stop(); } catch { /* already closed */ }
       }
-    });
+    } else if (onDemand) {
+      await withDeadline(Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close())), 2_000, () => new Error("pull close")).catch(() => {
+        for (const msgs of this.delivery.streamMsgs) {
+          try { msgs.stop(); } catch { /* already closed */ }
+        }
+      });
+    } else {
+      await Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close()));
+    }
     this.parts.presence.retireWatch();
     if (this.conn.channelWatchIter) this.retireKvWatch(this.conn.channelWatchIter);
     this.conn.channelWatchIter = undefined;
@@ -1113,13 +1125,13 @@ export class EndpointConnection {
       dmOnlyUnsettled = await withDeadline(this.delivery.dmOnlyInFlight.then(() => false), settleMs, () => new Error("unsettled"))
         .catch(() => true);
     }
-    // Every copy this endpoint holds unsettled goes back to its queue now, so a role holder that leaves
-    // does not keep a request from the others for the ack wait. A DM-only copy whose handler did not
-    // settle is the exception: it stays unacked, because that handler may still be working on it.
+    // A handoff stop returns every unsettled copy to its queue. So does the stop of an on-demand holder
+    // (a gateway or personal conversation), which claims a copy only to read it; a copy it took is not
+    // among them. A continuous holder that stops for good keeps its copies until the ack wait runs out.
     const nc = this.conn.nc;
-    if (nc && !nc.isClosed() && this.conn.nativeBound && !dmOnlyUnsettled) {
+    if (release && nc && !nc.isClosed()) {
       // Flush UNSUBs from closed pull consumers before sending -NAK so nats-server cannot re-deliver to this socket.
-      const flush = () => withDeadline(nc.flush(), 2_000, () => new Error("flush")).catch(() => {});
+      const flush = () => (onDemand ? withDeadline(nc.flush(), 2_000, () => new Error("flush")) : nc.flush()).catch(() => {});
       await flush();
       const naks = [...this.conn.pendingDurableNaks];
       this.conn.pendingDurableNaks.clear();

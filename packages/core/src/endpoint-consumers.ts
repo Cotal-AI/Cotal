@@ -17,7 +17,7 @@ import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from ".
 import { isConsumerNotFound, isJetStreamMissing, isStreamNotFound } from "./jetstream-missing.js";
 import { taskDurableConfig } from "./streams.js";
 import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, subjectMatches } from "./subjects.js";
-import type { MessageMeta, CotalMessage, Delivery } from "./types.js";
+import type { AnycastTakeOutcome, MessageMeta, CotalMessage, Delivery } from "./types.js";
 import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
 import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 
@@ -66,6 +66,9 @@ export class EndpointConsumers {
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly delivery: DeliveryState, private readonly deps: EndpointConsumersDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "bootMemberships" | "deliveryPlane" | "durable" | "history" | "provisioning">) {
     this.onDemand = identity.taskConsume === "on-demand";
   }
+
+  /** Whether this holder claims role requests on demand, read at stop to scope the release of its copies. */
+  get claimsOnDemand(): boolean { return this.onDemand; }
 
   private get authed() { return this.deps.authed(); }
   private notLiveMsg(): string { return this.deps.notLiveMsg(); }
@@ -274,12 +277,23 @@ export class EndpointConsumers {
     // The copy carries the creation time of the stream it came from, read at bind.
     if (takeRole !== undefined) {
       const epoch = this.taskEpoch!;
-      delivery.take = () => this.parts.anycastRail.takeAnycast(takeRole, m.seq, msg.id, m.info.deliveryCount, epoch, delivery.nak);
+      const take = () => this.parts.anycastRail.takeAnycast(takeRole, m.seq, msg.id, m.info.deliveryCount, epoch, delivery.nak);
+      delivery.take = this.onDemand ? () => this.takeUnreleasable(delivery.nak, take) : take;
     }
     this.emit("message", authenticatedMessage(msg, parsed), delivery, {
       historical: false,
       kind: kindFromParsed(parsed.kind),
     } satisfies MessageMeta);
+  }
+
+  /** A request an on-demand holder is taking or has taken is not returned to the queue when it stops: the
+   *  daemon may already have recorded the take, so a -NAK would hand a taken request to another holder.
+   *  A take the daemon could not decide leaves the copy returnable again. */
+  private async takeUnreleasable(nak: () => void, take: () => Promise<AnycastTakeOutcome>): Promise<AnycastTakeOutcome> {
+    this.conn.pendingDurableNaks.delete(nak);
+    const outcome = await take();
+    if (!outcome.taken && !outcome.drop) this.conn.pendingDurableNaks.add(nak);
+    return outcome;
   }
 
   /** Bind the role consumer and open no pull: {@link pullRole} claims a request when the reader is ready. */
