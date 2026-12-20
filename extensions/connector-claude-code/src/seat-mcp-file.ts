@@ -127,11 +127,15 @@ function serverMap(bytes: Buffer): SeatMcpSnapshot["servers"] {
   if (Object.keys(servers).length > SEAT_MCP_FILE_MAX_ENTRIES) throw new SeatMcpUnsafe();
   const out = Object.create(null) as SeatMcpSnapshot["servers"];
   for (const [name, entry] of Object.entries(servers)) out[name] = entry;
+  // The cap also holds for the form a write produces, so removing an entry can never take a readable
+  // file over it: an exponent such as 1e20 re-encodes as 21 digits.
+  if (Buffer.byteLength(JSON.stringify({ mcpServers: out })) > SEAT_MCP_FILE_MAX_BYTES) throw new SeatMcpUnsafe();
   return out;
 }
 
 /** Read the file after checking its folders, on the open descriptor: a regular file this user owns,
- *  no group or other bits, one link, within the cap. Throws {@link SeatMcpUnsafe} otherwise. */
+ *  no group or other bits, one link, within the cap in its own bytes and in the compact form a write
+ *  produces. Throws {@link SeatMcpUnsafe} otherwise. */
 export function readSeatMcp(path: string): SeatMcpSnapshot {
   if (!seatMcpSupported()) throw new SeatMcpUnsafe();
   const absent = empty();
