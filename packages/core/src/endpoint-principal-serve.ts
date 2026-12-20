@@ -257,8 +257,9 @@ export class EndpointPrincipalServe {
   /**
    * Set this process's `agentEndpoint` presence field (SPEC §6): the `agent` endpoint commands it
    * serves now. It shows under the same gate as `prompts`, and presence is written at once when the
-   * value changed. An absent `setModel`, `sent` or `steer` is written as false; `turnNow` is written
-   * only when given, and its absence reads as false. `native`, when given,
+   * value changed. An absent `setModel`, `sent` or `steer` is written as false; `turnNow` and
+   * `sessionSteer` are written only when given, and their absence reads as false. `steer` and
+   * `sessionSteer` are never both true. `native`, when given,
    * is the `nativeControls` counter written in the same presence record as the flags, so no reader
    * sees the flag without its counter or the counter without its flag; `null` removes it. Throws when
    * the `agent` endpoint is not served, and a TypeError for a flag that is not a boolean.
@@ -266,17 +267,19 @@ export class EndpointPrincipalServe {
   async setAgentEndpointPresence(served: PresenceAgentEndpoint, native?: PresenceNativeControls | null): Promise<void> {
     for (const k of ["interrupt", "turn", "images", "usage"] as const)
       if (typeof served?.[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
-    for (const k of ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions",
+    for (const k of ["setModel", "sent", "steer", "sessionSteer", "options", "setOption", "nativeControls", "nativeActions",
       "turnNow"] as const)
       if (served[k] !== undefined && typeof served[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
     if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
       throw new Error(`the agentEndpoint presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
+    if (served.steer === true && served.sessionSteer === true) throw new TypeError("agentEndpoint.steer and agentEndpoint.sessionSteer are never both true");
     if (served.steerReach !== undefined && !STEER_REACH.includes(served.steerReach)) throw new TypeError(`agentEndpoint.steerReach must be one of ${STEER_REACH.join(", ")}`);
     if (served.steerAs !== undefined && !STEER_AS.includes(served.steerAs)) throw new TypeError(`agentEndpoint.steerAs must be one of ${STEER_AS.join(", ")}`);
     const was = this.agentEndpointPresence;
     const next: PresenceAgentEndpoint = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false, steer: served.steer ?? false, options: served.options ?? false, setOption: served.setOption ?? false,
       nativeControls: served.nativeControls ?? false, nativeActions: served.nativeActions ?? false,
       ...(served.turnNow !== undefined ? { turnNow: served.turnNow } : {}),
+      ...(served.sessionSteer !== undefined ? { sessionSteer: served.sessionSteer } : {}),
       ...(served.steerReach !== undefined ? { steerReach: served.steerReach } : {}),
       ...(served.steerAs !== undefined ? { steerAs: served.steerAs } : {}) };
     if (native !== undefined && native !== null && (!Number.isSafeInteger(native?.seq) || native.seq < 0)) throw new TypeError("nativeControls.seq must be a non-negative safe integer");

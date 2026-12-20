@@ -9,7 +9,7 @@
  */
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { mock } from "node:test";
-import { discardLaunchArtifacts, firstCommandId, type CommandState, type FirstCommand } from "@cotal-ai/core";
+import { AGENT_COMMAND_MESSAGE_MAX, discardLaunchArtifacts, firstCommandId, type CommandState, type FirstCommand } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { CommandRefused, FIRST_COMMAND_READY_MS, MAX_QUEUED_COMMANDS, createCommandLane, type AgentCommand, type CommandDispatcher, type CommandLane } from "../src/agent-commands.js";
 import { firstCommandEnv, takeFirstCommand } from "../src/first-command.js";
@@ -129,6 +129,43 @@ mock.timers.enable({ apis: ["setInterval", "Date"] });
   lane.close();
   const s = await stateOf(lane);
   check("closing the lane refuses a held first command as unavailable", s.kind === "refused" && s.code === "unavailable", s);
+}
+{
+  // A connector whose harness will run nothing more closes the lane with its own reason while the
+  // agent stays connected: what is queued ends refused with it, and so is every later command.
+  let close!: (reason: string) => void;
+  const h = harness();
+  const lane = createCommandLane({ ...h.dispatcher, closer: (c) => { close = c; } }, () => {}, FIRST);
+  const before = (await call(lane, "command", { target: "command", name: "queued-before" })) as { id: string };
+  check("control: before the connector closes the lane, a command is accepted and queued", (await stateOf(lane, before.id)).kind === "queued");
+  close("the harness's session was deleted");
+  const ended = await Promise.all([stateOf(lane), stateOf(lane, before.id)]);
+  check("the connector's close ends every queued command refused unavailable with its reason",
+    ended.every((st) => st.kind === "refused" && st.code === "unavailable" && st.message === "the harness's session was deleted"), ended);
+  let refusal: unknown;
+  try { await call(lane, "command", { target: "command", name: "after" }); } catch (e) { refusal = e; }
+  check("a command after it is refused unavailable with the same reason",
+    (refusal as { code?: string })?.code === "unavailable" && (refusal as Error).message === "the harness's session was deleted", String(refusal));
+  lane.close();
+  const kept = await stateOf(lane);
+  check("the agent's own stop later keeps the connector's reason on what it ended", kept.kind === "refused" && kept.message === "the harness's session was deleted", kept);
+}
+for (const length of [AGENT_COMMAND_MESSAGE_MAX + 1, AGENT_COMMAND_MESSAGE_MAX]) {
+  // The lane cuts the connector's reason once, to the message bound, and every refusal after uses it.
+  let close!: (reason: string) => void;
+  const lane = createCommandLane({ ...harness().dispatcher, closer: (c) => { close = c; } }, () => {});
+  const queued = (await call(lane, "command", { target: "command", name: "queued" })) as { id: string };
+  const reason = "🛑".repeat(length);
+  close(reason);
+  const ended = await stateOf(lane, queued.id);
+  const message = ended.kind === "refused" ? ended.message : "";
+  let refusal: unknown;
+  try { await call(lane, "command", { target: "command", name: "after" }); } catch (e) { refusal = e; }
+  const whole = length <= AGENT_COMMAND_MESSAGE_MAX;
+  check(`a reason of ${length} code points: the queued item's message has ${Math.min(length, AGENT_COMMAND_MESSAGE_MAX)}${whole ? " and is the reason whole" : ""}, and a later command is refused with the same message`,
+    [...message].length === Math.min(length, AGENT_COMMAND_MESSAGE_MAX) && (whole ? message === reason : message !== reason)
+    && (refusal as { code?: string })?.code === "unavailable" && (refusal as Error).message === message,
+    { length: [...message].length, refusal: String(refusal).slice(0, 80) });
 }
 {
   // The held first command counts against the cap, also in the moment the harness becomes ready and

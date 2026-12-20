@@ -23,7 +23,7 @@ const leaks = (v: unknown) => JSON.stringify(v ?? null).includes(CANARY);
 console.log("\ncontract");
 {
   const names = AGENT_CLUSTER.commands.map((c) => c.name);
-  check("the cluster is revision 17 and ends with the three MCP commands", AGENT_CLUSTER.revision === 17 && names.slice(-3).join() === "mcp-templates,mcp-change,mcp-change-state", names);
+  check("the cluster is revision 18 and ends with the three MCP commands", AGENT_CLUSTER.revision === 18 && names.slice(-3).join() === "mcp-templates,mcp-change,mcp-change-state", names);
   check("the three MCP commands admit owner authority only", AGENT_CLUSTER.commands.filter((c) => c.name.startsWith("mcp-")).every((c) => c.authorities?.join() === "owner"));
   const inOk = (v: unknown) => AGENT_CONTRACTS["mcp-change"].input.validate(v);
   const base = { runtimeId: RID, key: key(1), templates: "t".repeat(16), op: "create", persistence: "session" };

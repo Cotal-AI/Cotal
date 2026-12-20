@@ -74,7 +74,7 @@ import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
 import { clearOpencode2Launch, opencode2Launch, resolveOpencode2Root } from "../src/opencode2-launch.js";
 import { CommandRefused, NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
-import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
+import { bootPlugin2, deliverPrompt, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
 
@@ -845,7 +845,8 @@ const oc = createServer((req, res) => {
       ranOn = sessionModel;
       if (skill !== undefined && !SKILLS.some((s) => s.id === skill)) return json(res, 400, { _tag: "InvalidRequestError", message: `Skill not found: ${skill}`, field: "skills" });
       if (refusePrompt) return json(res, 400, { _tag: "InvalidRequestError", message: "text is too long", field: "text" });
-      return json(res, 200, { data: { id: `msg_${calls.length}`, sessionID: SID, type: "user" } });
+      json(res, 200, { data: { id: `msg_${calls.length}`, sessionID: SID, type: "user" } });
+      return deliverPrompt(SID, body);
     }
     if (req.method === "POST" && req.url === `/api/session/${SID}/model`) {
       calls.push("model");
@@ -960,7 +961,7 @@ try {
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
   check("presence advertises the supported owner methods and native action read-back",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: true }), row?.agentEndpoint);
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: true, sessionSteer: true, steerReach: "next-request", steerAs: "user" }), row?.agentEndpoint);
 
   const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId! };
   const [accounts, empty, failed, nativeSibling] = await Promise.all([

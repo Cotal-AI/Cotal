@@ -12,6 +12,7 @@ import { COMMAND_ROUTES, LISTS_LOAD_MS, readCommandLists } from "./command-route
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2ModelSwitch } from "./model-switch.js";
 import type { OwnerMessages } from "./sent-runs.js";
+import type { SessionGone } from "./session-steer2.js";
 import { COMPACT2, compactOpenCode2, supportsCompact2 } from "./compact2.js";
 
 const isReconnect = (c: { target: CommandTarget; name: string }) => c.target === "command" && c.name === RECONNECT_COMMAND.name;
@@ -57,7 +58,16 @@ export interface Commands2 {
   event(type: string): void;
   /** OpenCode's `model.request` hook named the model a primary request runs on. */
   modelRan(model: string): void;
+  /** The seat's own session was deleted, or its status could not be verified: the owner's commands
+   *  and turns, queued or later, are refused with that reason, since nothing more runs in it. */
+  sessionGone(why: SessionGone): void;
 }
+
+/** Why the lane refuses the owner's work once the seat's own session is gone. */
+const SESSION_GONE_REFUSAL: Record<SessionGone, string> = {
+  deleted: "this agent's OpenCode session was deleted",
+  unverified: "this agent's OpenCode session's status could not be verified",
+};
 
 export function opencode2Commands(deps: Commands2Deps): Commands2 {
   // Each model's context window. A window does not change while the server runs.
@@ -121,6 +131,9 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
   let markListsLoaded!: () => void;
   const listsLoaded = new Promise<void>((resolve) => { markListsLoaded = resolve; });
   let listsWait: Promise<void> | undefined;
+  // A deletion seen before the lane opened closes it as it opens. The first reason stands.
+  let gone: string | undefined;
+  let closeLane: ((reason: string) => void) | undefined;
   const dispatcher: CommandDispatcher = {
     targets: new Set(Object.keys(COMMAND_ROUTES) as CommandTarget[]),
     async list() {
@@ -172,11 +185,19 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
     images: true,
     usage,
     setModel: models.setModel,
+    closer(close) {
+      closeLane = close;
+      if (gone !== undefined) close(gone);
+    },
   };
   return {
     dispatcher,
     ...(deps.owned ? { owned: deps.owned } : {}),
     modelRan: models.ran,
+    sessionGone(why) {
+      gone ??= SESSION_GONE_REFUSAL[why];
+      closeLane?.(gone);
+    },
     event(type) {
       if (listsLoading.delete(type) && listsLoading.size === 0) markListsLoaded();
     },

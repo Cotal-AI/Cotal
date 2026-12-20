@@ -31,7 +31,7 @@ import { join } from "node:path";
 import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parsePrincipalKey } from "@cotal-ai/core";
 import { configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
 import { connect as rawConnect } from "@nats-io/transport-node";
-import { bootPlugin, bootPlugin2, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
+import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await freePort();
@@ -583,6 +583,7 @@ try {
       if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
         prompts2.push({ body: raw ? JSON.parse(raw) : {} });
         res.writeHead(204).end();
+        deliverPrompt(SID2, prompts2.at(-1)!.body);
         return;
       }
       res.writeHead(404).end();

@@ -10,6 +10,7 @@ export { classifyOption, laterState, neutralise, plainOptions, promptOutcomeLabe
 export { isFinal, SentTracker, type SentDetailState, type SentItem, type SentKind, type SentState } from "./sent.js";
 export { OptionList, type OptionChoice, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
 export { STEER_KEY_CONFLICT_DETAIL, STEER_KEY_HELD_MS, STEER_KEYS_MAX, STEER_STATE_DETAIL, steerKey, steerState, type SteerRun } from "./steer.js";
+export { SESSION_STEER_CALL_MS, SESSION_STEER_REPEAT_MS, sessionSteerLabel, type SessionSteerItem, type SessionSteerShown } from "./session-steer.js";
 export { SENT_GONE_ROWS_MAX, SentList, type SentDetail, type SentRow } from "./sent-list.js";
 export { NATIVE_ACTIONS_KEPT, NativeView, nativePageDefect, nativeStateFits, type NativeActionItem, type NativeActionRead, type NativeActionShown, type NativeCatalog, type NativePage, type NativePanel, type NativeState, type PageTicket } from "./native.js";
 export { nativeActionKey, type NativeActionArgs } from "./native-session.js";

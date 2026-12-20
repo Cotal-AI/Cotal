@@ -8,7 +8,8 @@
  * with that cause, as `command` and `interrupt` are, and `usage` answers `{ supported: false }` without
  * asking the harness. `openAgentEndpoint` shows the derived value when it serves, calls the dispatcher's
  * `watch` once, shows the value again each time the dispatcher says it changed, and shows nothing
- * after it closed.
+ * after it closed. A lane the connector closes, even from a `watch` hook as the endpoint opens,
+ * shows `turn`, `images` and `interrupt` false.
  *
  * Run: pnpm smoke:agent-endpoint-served
  */
@@ -153,6 +154,48 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   const authedEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void authed.push(v) } as never, { warn: () => {}, authed: true });
   check("an authenticated seat shows sent true, and steer false with no steer dispatcher", same(authed, [{ ...served(false, false, false, false), sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }]), authed);
   await authedEnd.close();
+}
+
+console.log("\nopenAgentEndpoint stops offering what a closed lane refuses");
+{
+  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false });
+  const fakeEp = (shown: PresenceAgentEndpoint[], runtimeId: string) => ({
+    maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0, nextSentSeqStart: () => 0, noteSentSeq: () => {},
+    setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {},
+    setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shown.push(v), runtimeId,
+    servePrincipal: () => ({ ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} }),
+  });
+  // The connector closes the lane while the agent stays connected.
+  let close!: (reason: string) => void;
+  const shown: PresenceAgentEndpoint[] = [];
+  const endpoint = await openAgentEndpoint(fakeEp(shown, "rt-served-closer") as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), closer: (c) => { close = c; } } });
+  check("control: before the close, presence shows turn, images and interrupt true", same(shown, [shownAs(served(true, true, true, true, true))]), shown);
+  close("the harness will run nothing more");
+  check("the close republishes presence with turn, images and interrupt false, usage and set-model kept",
+    shown.length === 2 && same(shown.at(-1), shownAs(served(false, false, false, true, true))), shown);
+  await endpoint.close();
+  // A close before the endpoint wired presence is read by the first presence it shows.
+  const early: PresenceAgentEndpoint[] = [];
+  const closedFirst = await openAgentEndpoint(fakeEp(early, "rt-served-closed-first") as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), closer: (c) => c("closed at once") } });
+  check("a lane closed as it opens shows turn, images and interrupt false from the first presence", same(early, [shownAs(served(false, false, false, true, true))]), early);
+  await closedFirst.close();
+  // A `watch` hook that closes the lane at once, through the dispatcher or its session steer.
+  const offered = (p: PresenceAgentEndpoint | undefined) => [p?.turn, p?.images, p?.interrupt];
+  const fromWatch: PresenceAgentEndpoint[] = [];
+  let closeFromWatch!: (reason: string) => void;
+  const watchClosed = await openAgentEndpoint(fakeEp(fromWatch, "rt-served-watch-closes") as never, { warn: () => {}, dispatcher: {
+    ...dispatcher(PI_LIKE), closer: (c) => { closeFromWatch = c; }, watch: () => closeFromWatch("the harness is gone") } });
+  check("a dispatcher watch hook that closes at once leaves turn, images and interrupt false in the last presence",
+    fromWatch.length === 2 && same(offered(fromWatch[0]), [true, true, true]) && same(offered(fromWatch.at(-1)), [false, false, false]), fromWatch);
+  await watchClosed.close();
+  const fromSteerWatch: PresenceAgentEndpoint[] = [];
+  let closeFromSteerWatch!: (reason: string) => void;
+  const steerWatchClosed = await openAgentEndpoint(fakeEp(fromSteerWatch, "rt-served-steer-watch-closes") as never, { warn: () => {}, dispatcher: {
+    ...dispatcher(PI_LIKE), closer: (c) => { closeFromSteerWatch = c; },
+    sessionSteer: { unsupported: () => undefined, send: () => new Promise(() => {}), watch: () => closeFromSteerWatch("the harness is gone") } } });
+  check("a session-steer watch hook that closes at once leaves turn, images and interrupt false in the last presence",
+    fromSteerWatch.length === 2 && same(offered(fromSteerWatch[0]), [true, true, true]) && same(offered(fromSteerWatch.at(-1)), [false, false, false]), fromSteerWatch);
+  await steerWatchClosed.close();
 }
 
 console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced at close");

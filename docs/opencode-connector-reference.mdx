@@ -593,6 +593,45 @@ OpenCode 2.x's [`prompt` endpoint](https://opencode.ai/docs/build/api#tag-sessio
 session's inbox. It has no expected execution ID, so Cotal cannot offer steering pinned to a
 displayed turn. A later execution can consume a submitted steer before cancellation arrives;
 the native cancellation route also succeeds when the item is already gone.
+It serves `session-steer` instead, on a seat whose launched binary is a published stable release from
+2.1.2 to 2.6.5, once the launch's session is attached. Each send posts the owner's words as a `steer`
+delivery under a fresh message id. The answer is `queued` at the prompt reply or the
+`session.inbox.enqueued` event that names that id in the session, and unknown when neither comes
+within 10 s. Cotal's own prompt hook passes the words through unchanged, so `changed` reports what
+other hooks did, by text, delivery, files, agents and skills. A closed session and a body OpenCode
+rejects are refusals. Any other error is unknown. That includes a session not found, since OpenCode
+can answer it after its prompt hooks ran and a staged revert was committed. A seat that is stopping
+or asleep refuses before it posts. The post runs until OpenCode answers it, even after the 10 s
+answer. From the moment it is written the seat shows `working`, counts as busy, and its presence
+does not show `idle`; a seat already in a turn keeps that turn's status, `waiting` included. That
+`working`, and the `idle` after it, are presence only and end no workflow turn; a turn that ended
+meanwhile ends as a turn once the post is answered, or at once if the session is deleted first. If a
+later prompt is only submitted by then, that end waits: the prompt starting makes its own end the
+boundary, and the prompt being abandoned lets the waiting end go out. The seat sends each prompt
+under its own id, and the prompt counts as taken only when OpenCode delivers that inbox item
+(`session.inbox.delivered`): an answered post means only that OpenCode admitted it, and an
+execution's start covers the whole session. If OpenCode cancels the item (`session.inbox.cancelled`)
+or the session is deleted before delivery, the prompt is abandoned as a failed post: its workflow
+turns are released and never end `done`, and the waiting end goes out. While an end waits or is
+being written, the seat posts nothing, an owner's turn or command included, and takes no role
+request from its inbox; it goes on once the end is written. The owner's own prompt typed in OpenCode
+meanwhile goes in as typed and carries nothing. Once the seat's own session is deleted, the seat takes
+no role request and posts nothing into it again, whatever was waiting and whatever arrives later.
+From then on, an owner's turn or command is refused `unavailable` because the session was deleted, and one already queued ends refused the same way. Deleting the seat's own session
+takes it `offline`, last, and never back to `idle`, also when the deletion arrives before the seat has
+adopted that session; a deletion of any other session changes nothing. The seat keeps at most 16
+deletions from before adoption; if more arrive, it can't show the adopted session is alive, so it goes
+`offline` and `session-steer` refuses with "the OpenCode session's status could not be verified". An
+owner's turn or command, queued or later, is then refused `unavailable` with "this agent's OpenCode
+session's status could not be verified", and after a deletion with "this agent's OpenCode session was
+deleted". The reply's status line is OpenCode's answer and ends the hold when it arrives, even when its
+body is lost or still coming; for a 2xx the admission event then decides. When the post fails without an HTTP answer, by its own 10 s limit or a closed connection, the
+seat stays busy until OpenCode reports the session idle or deletes it. An idle report ends the
+hold only; it says nothing about whether the words arrived, so that send's answer stays unknown.
+Sleep refuses at once while
+a post is unanswered. Cotal's prompt hook lets a posted steer in even while a sleep is being refused.
+A stop waits at most 1 s, inside the runtime's grace, then goes on with its teardown. A send commits a revert the person has staged in that session, as any prompt they type
+does. A person's own connected OpenCode chat does not serve it yet.
 On 2.x the connector reads the session it launched
 through OpenCode's message list, `GET /api/session/:id/message`, from its first record, and publishes
 each item once it is final. Text and reasoning are final when their model step has finished

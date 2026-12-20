@@ -15,7 +15,7 @@
  */
 import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_MODEL_CHOICES, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
-  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_TURN_NOW, AGENT_CMD_USAGE,
+  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_SESSION_STEER, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_TURN_NOW, AGENT_CMD_USAGE,
   AGENT_CLUSTER_URN, AGENT_COMMAND_STATE_DETAIL, AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
   type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
@@ -30,19 +30,21 @@ import { conflictState, QueueSession, type QueueState } from "./queue-session.js
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
 import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } from "./steer.js";
+import { SESSION_STEER_CALL_MS, SessionSteerKeys, sendSessionSteer, type SessionSteerItem } from "./session-steer.js";
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
 export type Serves = Required<Omit<PresenceAgentEndpoint, "steerReach" | "steerAs">> & {
   readonly prompts: boolean;
   readonly endpoint: boolean;
-  /** Where a steer reaches the turn on this seat, and how its words show in the harness's own record.
-   *  Present only while the seat serves steer and says so: a page draws its control from these. */
+  /** Where a steer or a session steer can reach the turn on this seat, and how its words show in the
+   *  harness's own record. Present only while the seat serves one of them and says so: a page draws
+   *  its control from these. */
   readonly steerReach?: "next-request" | "tool-boundary";
   readonly steerAs?: "user" | "note";
 };
 
-const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false,
+const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, sessionSteer: false, options: false, setOption: false, nativeControls: false, nativeActions: false,
   turnNow: false, prompts: false };
 
 /** One open prompt as the list shows it. */
@@ -116,13 +118,17 @@ export class NotServed extends Error {
   override readonly name = "NotServed";
 }
 
+// A row that claims both `steer` and `sessionSteer` is not one this reader trusts for either.
+const steering = (e: PresenceAgentEndpoint): boolean => (e.steer === true) !== (e.sessionSteer === true);
+
 export function servesOf(p: SeatPresence | undefined): Serves {
   const e = p?.agentEndpoint;
   if (!e || !p?.runtime) return NOTHING;
-  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
+  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true && e.sessionSteer !== true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
+    sessionSteer: e.sessionSteer === true && e.steer !== true,
     turnNow: e.turnNow === true, prompts: p.prompts !== undefined,
-    ...(e.steer === true && (e.steerReach === "next-request" || e.steerReach === "tool-boundary") ? { steerReach: e.steerReach } : {}),
-    ...(e.steer === true && (e.steerAs === "user" || e.steerAs === "note") ? { steerAs: e.steerAs } : {}) };
+    ...(steering(e) && (e.steerReach === "next-request" || e.steerReach === "tool-boundary") ? { steerReach: e.steerReach } : {}),
+    ...(steering(e) && (e.steerAs === "user" || e.steerAs === "note") ? { steerAs: e.steerAs } : {}) };
 }
 
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>
@@ -203,6 +209,7 @@ export class OwnerSession {
   private readonly promptList = new PromptList();
   private readonly tracker = new SentTracker(undefined, (id) => { this.pins.delete(id); this.adopted.delete(id); });
   private readonly steerKeys: SteerKeys;
+  private readonly sessionSteerKeys = new SessionSteerKeys();
   private readonly sentList = new SentList();
   private sentSource?: { pin: ProcessPin; generation: number };
   private readonly optionList = new OptionList();
@@ -647,6 +654,22 @@ export class OwnerSession {
       throw new Error("the steer cannot be followed: the agent took it but its reply named no item id");
     }
     return this.steered(id, text, { kind: "started" }, steer, pin, generation);
+  }
+
+  /** Hand the owner's words once to the seat's harness session (SPEC 13.22 `session-steer`). Resolves
+   *  with what a page shows: sent, handed over, not known, or not sent and why. Pass the `key` of an
+   *  earlier send whose outcome is not known, with its text, to repeat it: the repeat is a lookup to
+   *  the process the key first went to, within 15 minutes, and never sends the words. A new send is
+   *  never made on its own. */
+  async sessionSteer(text: string, key?: string): Promise<SessionSteerItem> {
+    return sendSessionSteer(this.sessionSteerKeys, (args, pin) => this.transport.call(AGENT_CMD_SESSION_STEER, args, pin, SESSION_STEER_CALL_MS).then((a) => a.data),
+      text, () => this.need("sessionSteer", "a session steer"), key);
+  }
+
+  /** Whether a page may offer to repeat the send under `key`: its outcome is not known, no request
+   *  under it is out, and it is within its repeat window. */
+  sessionSteerRepeatable(key: string): boolean {
+    return this.sessionSteerKeys.repeatable(key);
   }
 
   /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. A turn
