@@ -7897,7 +7897,7 @@ the connection is authorized again by an issuer at revision 17 or later.
 | `sent` | `agent.sent.read` | `{}` | `{ runtime: { id, startedAt }, seq, accepted, dropped, items: SentItem[] }` |
 | `sent-item` | `agent.sent.read` | `{ id }` | `{ runtime: { id, startedAt }, seq, id, state: CommandState, text?, output?, cut? }` |
 | `steer` | `agent.turn.steer` | `{ text, run: { threadId, runId }, key }` | `{ id, delivered: "running-turn" }` |
-| `session-steer` | `agent.turn.steer` | `{ text, key }` | `{ id, state, changed? }`, `state` one of `queued`, `inserted`, `turn-started` and `handed-over`, `changed` only `true` |
+| `session-steer` | `agent.turn.steer` | `{ text, key, lookup? }`, `lookup` only `true` | `{ id, state, changed? }`, `state` one of `queued`, `inserted`, `turn-started` and `handed-over`, `changed` only `true` |
 | `options` | `agent.options.read` | `{}` | `{ supported: false, runtime, seq, unlisted? }` or `{ supported: true, runtime, seq, options: SessionOption[], unlisted? }` |
 | `set-option` | `agent.options.write` | `{ id, value }` | `{ runtime, seq, written, options: SessionOption[], unlisted? }` |
 | `native-controls` | `agent.native.read` | `{ runtimeId, kind, resourceId?, cursor?, limit? }` | `{ runtime, kind, revision, items, nextCursor? }` |
@@ -8244,12 +8244,14 @@ stops, and its outcome leaves with the process.
 | `steer` | The harness refused the words before its queue, or its turn guard refused them, or the turn ended before the connector's list reached it | `failed-precondition`, `not-executed`, with one `steer-state` detail |
 | `steer` | The harness failed, or did not answer within 10 s | `internal`, `unknown`, with one `steer-state` detail: the words may have arrived |
 | `steer` | Otherwise | `ok`, with `{ id, delivered: "running-turn" }`: the harness enqueued the words into that turn |
-| `session-steer` | The mesh does not authenticate the owner caller, or the connector does not serve `session-steer` now | `unimplemented`, `not-executed` |
+| `session-steer` | The mesh does not authenticate the owner caller | `unimplemented`, `not-executed` |
 | `session-steer` | The caller principal is the agent itself | `permission-denied`, `not-executed`, whatever its row |
 | `session-steer` | `text` is over 16,384 code points or holds a lone surrogate | `bad-request`, `not-executed` |
 | `session-steer` | `key` is bound to another caller, lifecycle, runtime or text | `bad-request`, `not-executed`, with one `session-steer-key-conflict` detail |
-| `session-steer` | `key` is bound with the same four, and its answer is given | that answer again; nothing is handed over |
+| `session-steer` | `key` is bound with the same four, and its answer is given | that answer again, even when the connector no longer serves `session-steer` or the agent is stopping; nothing is handed over |
 | `session-steer` | `key` is bound with the same four, and its answer is not given yet | that answer when it is given within this request's time, else `unavailable`, `unknown`; nothing is handed over. At most eight repeats wait for one key at a time; a further one answers `unavailable`, `unknown` at once |
+| `session-steer` | `lookup` is `true` and the agent holds no record of `key` | `not-found`, `not-executed`; nothing is bound or handed over |
+| `session-steer` | The connector does not serve `session-steer` now, also when it finds that as it writes | `unimplemented`, `not-executed` |
 | `session-steer` | The agent is stopping or asleep | `unavailable`, `not-executed` |
 | `session-steer` | The agent holds 256 records and none was answered 15 minutes ago or more | `resource-exhausted`, `not-executed` |
 | `session-steer` | Another session steer is being handed over | `unavailable`, `not-executed` |
@@ -8572,22 +8574,26 @@ The endpoint checks the contract, the route and the input schema before the tabl
 step: the refusals before dispatch, binding the key, and the dispatch. A key binds at dispatch to the
 caller principal, the addressed lifecycle, the runtime and the text, and keeps the answer once it is
 given. A refusal before dispatch binds and keeps nothing, so a later request may use that key. A
-repeat with the same four never dispatches: it gets the answer, or waits for it within its own time.
-At most eight repeats wait for one key at a time; a further one answers unknown at once. The agent
-keeps each record at least 15 minutes after its answer, at most 256 per runtime, and reclaims the
-oldest past 15 minutes only for a request it dispatches. A reclaimed key is forgotten, and a request
-under it is a new send. `session-steer` has its own records and its own hand-over slot, shared with
+repeat with the same four never dispatches: it gets the answer, or waits for it within its own time,
+also after the connector stops serving. At most eight repeats wait for one key at a time; a further
+one answers unknown at once. A request with `lookup: true` never dispatches: with no record of its
+key it is `not-found`. The agent keeps each record at least 15 minutes after its answer, at most 256
+per runtime, and reclaims the oldest past 15 minutes only for a request it dispatches. A reclaimed key
+is forgotten, and a request under it without `lookup` is a new send. The words under one key reach
+the agent at most once, and a lookup never sends them. `session-steer` has its own records and its own hand-over slot, shared with
 no other command; the slot is taken at dispatch and freed at the answer, at most 10 s later.
 
-The served harness is OpenCode, on the published stable releases 2.1.2 to 2.6.5 of the binary the
-seat launched. The answer is `queued` at the prompt reply or the enqueue event naming a fresh message
-id: OpenCode admitted the words to the session's pending queue. Whether the running turn or the next
-one takes them is up to OpenCode. There is no `handed-over`. A session not found is unknown, since
-OpenCode can answer it after storing the words. A seat that is stopping or asleep refuses before it
-writes, and a send in flight keeps the seat busy. Cotal's own prompt hook passes the words through,
-so `changed` reports other hooks only. A send commits a revert the person has staged in that
-session, as any prompt they type does. A person's own connected OpenCode chat is not served yet.
-Each later release is off until Cotal widens the range.
+A connector serves `session-steer` only on the harness releases it has checked, names them in its
+connector reference, and serves no other. The served harness is OpenCode. The answer is `queued` at
+the prompt reply or the enqueue event naming a fresh message id: OpenCode admitted the words to the
+session's pending queue. Whether the running turn or the next one takes them is up to OpenCode. There
+is no `handed-over`. A session not found is unknown: OpenCode can answer it after its prompt hooks ran
+and a staged revert was committed. A seat that is stopping or asleep refuses before it writes. A send
+keeps the seat busy, and its presence off `idle`, until OpenCode answers the write or reports the
+session idle, and the seat waits for that, within a bound, before it sleeps or stops. Cotal's own
+prompt hook passes the words through, so `changed` reports other hooks only. A send commits a revert
+the person has staged in that session, as any prompt they type does. A person's own connected
+OpenCode chat is not served yet.
 
 Taking back a queued message is a separate native control, not part of this command.
 
@@ -9018,11 +9024,13 @@ consumes the value and never passes it to the harness as an argument.
   for `handed-over`, and "Not known if it arrived" for any `unknown` outcome, `deadline-exceeded`
   included. It shows "Not sent" only when a first request is refused `not-executed`. A reader gives
   each request at least 12 s. It offers a repeat only for a send whose outcome is not known, only on
-  the runtime the first request went to and only within 15 minutes of it. A repeat under the same key
-  either gets the agent's recorded answer, or sends the words for the first time when the first
-  request never reached the agent; either way the words go to the agent at most once. A repeat's own
-  refusal says nothing about the first request, so the send keeps its label. A reader never sends the
-  words under a new key on its own and never falls back to `steer` or `turn`.
+  the runtime the first request went to and only within 15 minutes of it. A repeat always carries
+  `lookup: true`, so it gets the agent's recorded answer and never sends the words. On `not-found` it
+  shows "Not known if it arrived. The agent has no record of it." It adds "The check could not reach
+  the agent." only when no reply came from the agent: no responder, a refused publish, or no reply
+  in time. A repeat's own refusal says nothing about the first request, so the send keeps its label.
+  A reader never sends the words under a new key on its own and never falls back to `steer` or
+  `turn`.
 - A reader uses a `queue` reply's or a `queue-move` answer's `order` and `held` only when, as the
   reply lands, presence still shows the process the request was sent to, that process answered, and
   it serves `sent`; its `runtime` and `seq` equal those of the `sent` list the reader holds; its `seq`
@@ -11884,7 +11892,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 17. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once while it keeps the record, and a reclaimed key is a new send. It serves only where the mesh authenticates the owner caller, on OpenCode 2.1.2 to 2.6.5 that the seat launched. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
+| 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 17. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |
 | 2026-12-19 | **A serving instance writes its session rows under its own key, and its ledger credential is pinned there (§13.6, §13.9, §13.12).** A manager's redemption writes `session.<instanceId>.<sessionId>`, and its `session-ledger` credential grants `$KV.cotal_sessions_<space>.session.<instanceId>.*` for the instance it was minted for, so no manager CAS-writes a peer's scoped row. The credential REQUIRES that pin, so no unpinned ledger credential exists; the pin is taken from the registration's own instance, never from a request field, so a manager of an earlier release asks for nothing new. The one-token `session.*` stays beside it until the bare key is removed, because such a manager writes that key and this auth service answers its registration too. The session claim the exchange stamps carries the row's own serving instance, never the caller's, so the callout re-checks the row the exchange read. A row written by an earlier release stays at the bare key and is still read there. |
 | 2026-12-19 | **A session row is read under the serving instance's own key (§13.6, §13.12), additive.** The session ledger row has a second key shape, `session.<instanceId>.<sessionId>`, under the instance that serves the session. A reader that knows the serving instance, from the presented grant at the exchange or from the claim at the callout, reads that key first and reads the bare `session.<sessionId>` only where the scoped key has never been written; a deletion marker there is present, so the session is gone. A row read at a scoped key must name that key's instance. The `session-caller` claim gains the optional `instanceId`. A reader of an older release reads the bare key alone, and this release writes only that key, so no session is read or refused differently yet. |

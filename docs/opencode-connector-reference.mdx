@@ -587,11 +587,14 @@ delivery under a fresh message id. The answer is `queued` at the prompt reply or
 `session.inbox.enqueued` event that names that id in the session, and unknown when neither comes
 within 10 s. Cotal's own prompt hook passes the words through unchanged, so `changed` reports what
 other hooks did, by text, delivery, files, agents and skills. A closed session and a body OpenCode
-rejects are refusals. Any other error is unknown, a session not found included, since OpenCode can
-answer that after it stored the words. A seat that is stopping or asleep refuses before it posts,
-and a send in flight keeps the seat busy until OpenCode answers the post. A send commits a revert the
-person has staged in that session, as any prompt they type does. A person's own connected OpenCode
-chat does not serve it yet.
+rejects are refusals. Any other error is unknown. That includes a session not found, since OpenCode
+can answer it after its prompt hooks ran and a staged revert was committed. A seat that is stopping
+or asleep refuses before it posts. The post runs until OpenCode answers it, even after the 10 s
+answer. Until then the seat counts as busy and its presence does not show `idle`. When the post's own
+10 s limit passes unanswered, the seat stays busy until OpenCode reports the session idle. Sleep and
+shutdown wait up to 12 s for posts already sent; a post still unanswered then keeps the seat from
+sleeping. A send commits a revert the person has staged in that session, as any prompt they type
+does. A person's own connected OpenCode chat does not serve it yet.
 On 2.x the connector reads the session it launched
 through OpenCode's message list, `GET /api/session/:id/message`, from its first record, and publishes
 each item once it is final. Text and reasoning are final when their model step has finished
