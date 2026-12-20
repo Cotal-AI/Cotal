@@ -15,6 +15,8 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { OpenCodeBodyError, OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "../src/opencode2-http.js";
 import { AgentPresence } from "../../connector-core/src/agent-presence.js";
+import { createCommandLane } from "../../connector-core/src/agent-commands.js";
+import { opencode2Commands } from "../src/commands2.js";
 import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
 import { dispatchOpencode2Event } from "../src/plugin2.js";
 import type { OpenCode2Event } from "../src/opencode2-types.js";
@@ -1030,6 +1032,40 @@ function adoptedSteer(root: RootStatus) {
   const b = adoptionSeat();
   for (let i = 0; i < 16; i++) await b.ev("session.deleted", `ses_f${i}`);
   check("control: 16 foreign deletions and no deletion of the root: alive", b.record.adopted("ses_R") === "alive");
+}
+/** The owner's lane on a seat whose adoption learned `root`, wired as plugin2 wires it: the steer's
+ *  `deleted` closes the lane through the commands' `sessionGone`. One owner turn is queued first. */
+async function laneAfterAdoption(root: RootStatus) {
+  const commands = opencode2Commands({
+    api: (async () => undefined) as unknown as OpenCodeApi, ensureSession: async () => "ses_R", session: () => "ses_R",
+    compactSession: () => "ses_R", signal: new AbortController().signal,
+  });
+  const lane = createCommandLane(commands.dispatcher, () => {});
+  const owner = { request: { id: "E".repeat(64), deadlineMs: 30_000 }, principal: { owner: "u_a", actor: "ody" }, caller: { owner: "u_a", actor: "web", uid: "u1" } };
+  const call = async (command: string, args: Record<string, unknown>): Promise<unknown> =>
+    lane.handlers.find((h) => h.command === command)!.handler({ ...owner, request: { ...owner.request, args } } as never);
+  const queued = (await call("turn", { text: "queued before adoption" })) as { id: string };
+  const s2 = opencodeSessionSteer({
+    api: (async () => new Promise(() => {})) as unknown as OpenCodeApi, version: "opencode v2.6.5", session: () => "ses_R",
+    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false,
+    deleted: async (why) => commands.sessionGone(why),
+  });
+  applyRootStatus(root, "ses_R", s2, () => {}, () => {});
+  const state = ((await call("command-state", { id: queued.id })) as { state: { kind: string; code?: string; message?: string } }).state;
+  let later: { code?: string; message?: string } | undefined;
+  try { await call("turn", { text: "sent after adoption" }); } catch (e) { later = e as { code?: string; message?: string }; }
+  return { state, later };
+}
+{
+  const unverified = "this agent's OpenCode session's status could not be verified";
+  const u = await laneAfterAdoption("unverified");
+  check("an overflowed record before adoption ends the queued owner turn refused unavailable with the unverified reason",
+    u.state.kind === "refused" && u.state.code === "unavailable" && u.state.message === unverified, u.state);
+  check("and a later owner turn is refused unavailable with the same reason", u.later?.code === "unavailable" && u.later.message === unverified, u.later);
+  const deleted = "this agent's OpenCode session was deleted";
+  const d = await laneAfterAdoption("deleted");
+  check("control: a deletion of the root ends the queued owner turn and refuses a later one with the deletion reason",
+    d.state.kind === "refused" && d.state.message === deleted && d.later?.code === "unavailable" && d.later.message === deleted, d);
 }
 
 // ── a submitted prompt doesn't hide the steer's working (U3) ──

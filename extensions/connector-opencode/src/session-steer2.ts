@@ -79,9 +79,9 @@ export interface SessionSteer2Deps {
   hook(): () => void;
   /** Whether OpenCode reports `session` idle now. */
   idle(session: string): Promise<boolean>;
-  /** The attached session was deleted: its holds end without restoring presence. A turn end it
-   *  deferred is published before the deletion's `offline`. */
-  deleted?(): Promise<void>;
+  /** The attached session was deleted, or its status could not be verified (`why`): its holds end
+   *  without restoring presence. A turn end it deferred is published before the deletion's `offline`. */
+  deleted?(why: SessionGone): Promise<void>;
 }
 
 export interface SessionSteer2 {
@@ -212,6 +212,8 @@ export class IdleGate {
 /** What managed adoption learns about the root it adopts: deleted before adoption, not provably
  *  alive because the record overflowed, or nothing known against it. */
 export type RootStatus = "deleted" | "unverified" | "alive";
+/** Why the seat's session ends its holds: it was deleted, or its status could not be verified. */
+export type SessionGone = Exclude<RootStatus, "alive">;
 
 /** Every session deletion seen before the seat's managed adoption, whatever the provisional binding
  *  holds, so the root it then adopts is known to be gone. Bounded: once an id is dropped the record is
@@ -342,8 +344,8 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
     return undefined;
   };
   /** The session is gone or unverifiable: its holds end without restoring presence. */
-  const endHolds = (id: string): void => {
-    void deps.deleted?.();
+  const endHolds = (id: string, why: SessionGone): void => {
+    void deps.deleted?.(why);
     for (const h of [...held]) if (h.session === id) h.release();
     notify();
   };
@@ -387,7 +389,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
           deleted = id;
           // A deleted session ends its holds: the probe, the pass-through id and the hook count. Its
           // `offline` decides presence, so the release restores nothing.
-          endHolds(id);
+          endHolds(id, "deleted");
         }
         return;
       }
@@ -400,7 +402,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
       const id = deps.session();
       if (!id) return;
       unverified = id;
-      endHolds(id);
+      endHolds(id, "unverified");
     },
     inFlight: () => held.size,
     settled: (ms) => {

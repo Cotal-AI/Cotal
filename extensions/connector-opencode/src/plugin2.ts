@@ -430,7 +430,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     hook: () => steerHold(() => execution, idleGate, (d) => { activeNativeHooks += d; }),
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
     // A prompt only submitted never runs: abandoned first, an earlier deferred end cannot yield it.
-    deleted: () => (abandonSubmitted(), commands.sessionDeleted(), idleGate.sessionGone()),
+    deleted: (why) => (abandonSubmitted(), commands.sessionGone(why), idleGate.sessionGone()),
   });
   const unboundDeletions = new UnboundDeletions();
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
