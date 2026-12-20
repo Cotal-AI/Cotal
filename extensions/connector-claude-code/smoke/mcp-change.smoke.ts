@@ -10,7 +10,7 @@ import { chmodSync, chownSync, existsSync, linkSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { Confidential, McpRefused, NativeLane } from "@cotal-ai/connector-core";
+import { Confidential, McpRefused, NativeLane, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
 import { claudeMcp, claudeServerConfig, setServersVerdict, type LiveServer } from "../src/mcp-change.js";
 import { mcpInventory, structuredNative } from "../src/structured-native.js";
 import { SEAT_MCP_FILE_MAX_BYTES, SeatMcpUnsafe, readSeatMcp, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
@@ -235,6 +235,12 @@ const savedCreate = (name = "docs", replace?: string, fence: (o?: { runs?: boole
   ({ key: key(3), op: "create" as const, persistence: "saved" as const, definition: new Confidential({ ...defn(name), ...(server ? { server } : {}) } as never), fence, expired: () => false, ...(replace ? { replace } : {}) });
 const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "remove" as const, persistence: "saved" as const, resourceId, fence, expired: () => false });
 const held = (path: string) => readSeatMcp(path).servers;
+/** A direct dispatcher read the way the lane admits it: the page, then its commit. */
+const admitted = async (d: { read(q: NativeReadQuery): Promise<NativeReadPage> }, q: NativeReadQuery): Promise<NativeReadPage> => {
+  const page = await d.read(q);
+  page.commit?.();
+  return page;
+};
 /** Write a fixture's raw bytes as the seat file, making the seat's private folders first with the
  *  modes the reader requires, so a case reaches its assertions. */
 const plant = (path: string, text: string) => {
@@ -555,7 +561,7 @@ console.log("\nclaude stored entries, scopes and views");
   let notified = 0;
   native.watchNative?.(() => { notified++; });
   await new Promise((r) => setTimeout(r, 20));
-  const page = await native.read({ kind: "mcp", limit: 20 });
+  const page = await admitted(native, { kind: "mcp", limit: 20 });
   const keptRow = page.items.find((r) => r.title === "kept");
   const d = claudeMcp({ row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: native.mcpComplete, saved: s.saved });
   const removed = keptRow ? await d.apply(savedRemove(keptRow.id)) : undefined;
@@ -585,7 +591,7 @@ console.log("\nclaude stored entries, scopes and views");
     native.watchNative?.(() => {});
     await new Promise((r) => setTimeout(r, 20));
     const name = label === "no mod" ? "a1" : "a2";
-    const row = (await native.read({ kind: "mcp", limit: 20 })).items.find((r) => r.title === name);
+    const row = (await admitted(native, { kind: "mcp", limit: 20 })).items.find((r) => r.title === name);
     const d = claudeMcp({ row: native.mcpRow, savedRow: native.savedRow, live: native.mcpLive, complete: native.mcpComplete, saved: s.saved });
     const removed = row ? await d.apply(savedRemove(row.id)) : undefined;
     check(`with ${label}, the seat offers mcp, its saved rows show and a saved remove works, and saved create is not offered`,
@@ -730,15 +736,16 @@ console.log("\nclaude stored entries, scopes and views");
       first.ok && offers(first) === "" && second.ok && offers(second) === "session-rename", { first: offers(first), second: offers(second) });
   }
   {
-    // P29: the loss case. After a probe published rename, the first read whose reply has lost renamable
-    // may still offer it; a rename sent then is refused failed-precondition by the mod's own /rename
-    // check, with no rename run. The read's probe withdraws rename, and the next read offers nothing
+    // P29 and P32: the loss case. After a probe published rename, the first read whose reply has lost
+    // renamable may still offer it; a rename sent then reaches the mod and is refused failed-precondition
+    // by its own /rename check, with no rename run. The read's probe withdraws rename, and the next read offers nothing
     // under a new revision.
-    let renamable = true, renamed = 0;
+    let renamable = true, renamed = 0, asked = 0, modRefused = 0;
     const feed = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
       request: async (a: { op: string; id?: string }) => {
         if (a.op === "rename") {
-          if (!renamable) return { id: a.id, op: "rename", outcome: "refused", reason: "this session cannot be renamed now" };
+          asked++;
+          if (!renamable) { modRefused++; return { id: a.id, op: "rename", outcome: "refused", reason: "this session cannot be renamed now" }; }
           renamed++;
           return { id: a.id, op: "rename", outcome: "started", session: "s" };
         }
@@ -775,14 +782,15 @@ console.log("\nclaude stored entries, scopes and views");
     const nextPage = pageOf(next);
     const offersOf = (pg: ReturnType<typeof pageOf>) => pg?.items[0]?.actions.map((x) => x.action).join() ?? "page refused";
     // The first read after the loss still offers rename (published state alone), so the send is made.
-    // It is refused failed-precondition either by the mod's /rename check (an action state) or, when the
-    // read's probe has already moved the view, by the lane as stale (a top-level answer); neither runs it.
-    const r = refused as { ok?: boolean; code?: string; status?: string } | string;
-    const refusedOk = typeof r === "object" && r !== null && r.code === "failed-precondition" && (r.status === "refused" || r.ok === false);
-    check("after a probe published rename and the reply loses renamable, a rename sent against the first read's offer is refused failed-precondition with no rename run; after the read's probe, actions drop rename and the next read offers nothing under a new revision",
+    // P32: it must reach the mod and be refused there: the fake mod received one rename request and
+    // answered refused, and the action settles refused failed-precondition. The lane's stale-revision
+    // refusal is not accepted in its place.
+    const r = refused as { code?: string; status?: string } | string;
+    const refusedOk = typeof r === "object" && r !== null && r.status === "refused" && r.code === "failed-precondition" && asked === 1 && modRefused === 1;
+    check("after a probe published rename and the reply loses renamable, a rename sent against the first read's offer reaches the mod, which refuses it failed-precondition, with no rename run; after the read's probe, actions drop rename and the next read offers nothing under a new revision",
       published && lost.ok && offersOf(lostPage) === "session-rename" && refusedOk && renamed === 0 && native.actions?.has("session-rename") === false
       && next.ok && offersOf(nextPage) === "" && nextPage?.revision !== lostPage?.revision,
-      { published, lostOffers: offersOf(lostPage), refused, renamed, after: [...(native.actions ?? [])], nextOffers: offersOf(nextPage) });
+      { published, lostOffers: offersOf(lostPage), refused, asked, modRefused, renamed, after: [...(native.actions ?? [])], nextOffers: offersOf(nextPage) });
   }
   {
     // P22: a reader that disconnects during a running probe ends at mcp alone, and the lane hears it.
