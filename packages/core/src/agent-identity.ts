@@ -1,4 +1,4 @@
-import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken } from "./subject-grammar.js";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, isDerivedOwner } from "./subject-grammar.js";
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 const AGENT_UID = /^ag_[a-z2-7]{26}$/;
@@ -97,6 +97,76 @@ export function parseAgentIdentityRecord(key: string, raw: unknown): AgentIdenti
     throw new TypeError("Expected a derived owner token in the agent identity record.");
   }
   return raw as unknown as AgentIdentityRecord;
+}
+
+export function agentChainKey(agentUid: string): string {
+  return `agentchain.${parseAgentUid(agentUid)}`;
+}
+
+/** One starter of an agent: an agent by permanent ID, or a person by person key. */
+export type AgentChainEntry = { kind: "agent"; id: string } | { kind: "person"; id: string };
+
+/**
+ * The closed, create-only `agentchain.<agentUid>` v1 record: the chain a first link records. It is
+ * written before that link's identity record, and the link is committed only once the authority
+ * also records its winner, so the record alone does not show a committed link.
+ */
+export interface AgentChainRecord {
+  v: 1;
+  agentUid: string;
+  startChain: AgentChainEntry[];
+}
+
+function chainEntry(entry: unknown): AgentChainEntry | undefined {
+  if (!closed(entry, ["kind", "id"])) return undefined;
+  const { kind, id } = entry;
+  if (typeof id !== "string") return undefined;
+  if (kind === "agent" && AGENT_UID.test(id)) return { kind, id };
+  if (kind === "person" && isDerivedOwner(id)) return { kind, id };
+  return undefined;
+}
+
+/** The elements of a dense plain array: no hole, no accessor, no extra property, no other prototype. */
+function plainList(value: unknown): unknown[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || Reflect.ownKeys(value).length !== value.length + 1) {
+    throw new TypeError("Expected a dense plain list.");
+  }
+  return Array.from({ length: value.length }, (_, i) => {
+    const field = Object.getOwnPropertyDescriptor(value, String(i));
+    if (!field || !field.enumerable || !Object.hasOwn(field, "value")) throw new TypeError("Expected a dense plain list.");
+    const item: unknown = field.value;
+    return item;
+  });
+}
+
+/**
+ * Read a recorded chain of the agent `agentUid`: nearest starter first, a person only last, no entity
+ * twice, never the agent itself. The list must be a dense plain array of closed plain entries.
+ * Anything else is an error, since a chain that breaks this is unreadable. The result is a fresh copy.
+ */
+export function parseAgentStartChain(value: unknown, agentUid: string): AgentChainEntry[] {
+  parseAgentUid(agentUid);
+  const chain: AgentChainEntry[] = [];
+  for (const raw of plainList(value)) {
+    const entry = chainEntry(raw);
+    if (!entry) throw new TypeError("Expected a list of closed start chain entries.");
+    chain.push(entry);
+  }
+  const keys = chain.map(entry => `${entry.kind}:${entry.id}`);
+  if (new Set(keys).size !== keys.length || keys.includes(`agent:${agentUid}`) ||
+    chain.some((entry, i) => entry.kind === "person" && i !== chain.length - 1)) {
+    throw new TypeError("Expected a start chain with no repeat, no self and a person only last.");
+  }
+  return chain;
+}
+
+/** Read a v1 chain record against its storage key. Unknown fields or versions are errors. */
+export function parseAgentChainRecord(key: string, raw: unknown): AgentChainRecord {
+  if (!closed(raw, ["v", "agentUid", "startChain"]) || raw.v !== 1 || typeof raw.agentUid !== "string" ||
+    key !== agentChainKey(raw.agentUid)) {
+    throw new TypeError("Expected a closed v1 agent chain record matching its key.");
+  }
+  return { v: 1, agentUid: raw.agentUid, startChain: parseAgentStartChain(raw.startChain, raw.agentUid) };
 }
 
 /** Facts resolved by the authority. These are not client inputs or proof of authorization. */
