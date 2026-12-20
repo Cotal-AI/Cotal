@@ -408,6 +408,55 @@ test('an unseen message with no cause and no frame is an unknown maker, never re
   assert.match(unseen.crash, / \/ message other$/);
 });
 
+// A broker refusal names the operation and the subject. Only the operation and the subject's FAMILY are kept: the family is the
+// shape core's own subject builders give, and the subject itself, with its owner, actor and space tokens, never is.
+test('a permission refusal names its operation and subject family from closed sets', async () => {
+  const { refusalWords } = await grade();
+  const refusal = (operation, subject) => Object.assign(new Error('permissions violation'), { name: 'PermissionViolationError', operation, subject });
+  assert.deepEqual(refusalWords(refusal('publish', '$JS.API.CONSUMER.INFO.DM_s.dm_x')), { operation: 'publish', family: 'jetstream api' });
+  assert.deepEqual(refusalWords(refusal('subscription', '_INBOX_u_abc-xyz.ABC.1')), { operation: 'subscription', family: 'inbox' });
+  assert.deepEqual(refusalWords(refusal('publish', '$JS.ACK.DM_s.dm_x.1.2.3.4.5')), { operation: 'publish', family: 'jetstream ack' });
+  assert.deepEqual(refusalWords(refusal('publish', '$KV.cotal_presence_s.u_x.y')), { operation: 'publish', family: 'kv write' });
+  assert.deepEqual(refusalWords(refusal('weird', 'u_secret.anything')), { operation: 'other', family: 'other' });
+  assert.deepEqual(refusalWords(new TypeError('x')), undefined);
+});
+
+test('an unknown subject reads as family other', async () => {
+  const { refusalWords } = await grade();
+  for (const subject of ['', 'cotal', 'cotal.s', 'cotal.s.nothing.a.b', 'evil.cotal.s.inst.a.b.c.d', 'u_secret', undefined])
+    assert.equal(refusalWords(Object.assign(new Error(''), { name: 'PermissionViolationError', operation: 'publish', subject })).family, 'other', String(subject));
+});
+
+// The table is checked against what core's builders actually write, so a renamed route fails here instead of reading "other".
+test('each cotal subject family is the second token core\'s own builder writes', async () => {
+  const { refusalWords, cotalRouteFamilies } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const o = 'u_' + 'a'.repeat(26), a = 'agent', uid = 'l'.repeat(26);
+  const built = {
+    unicast: c.unicastSubject('s', o, a, o, a), anycast: c.anycastSubject('s', 'role', o, a), take: c.takeSubject('s', 'role', o, a),
+    control: c.controlServiceSubject('s', c.CONTROL_DELIVERY, o, a), liveness: c.livenessSubject('s', c.LIVENESS_PLANES[0], o, a),
+    delivery: c.dlvSubject('s', o, a, uid), channel: c.chatSubject('s', o, a, 'general'),
+  };
+  const want = { unicast: 'unicast', anycast: 'anycast', take: 'anycast take', control: 'control', liveness: 'liveness', delivery: 'plane-3 delivery', channel: 'channel' };
+  for (const [builder, subject] of Object.entries(built)) {
+    assert.ok(subject.startsWith('cotal.s.'), `${builder} builds under cotal.<space>`);
+    assert.equal(refusalWords(Object.assign(new Error(''), { name: 'PermissionViolationError', operation: 'publish', subject })).family, want[builder], builder);
+  }
+  assert.ok(Object.keys(cotalRouteFamilies).length >= Object.keys(want).length);
+});
+
+test('the crash line carries the refusal words, and the seat computes them itself', async () => {
+  const { seatFaults } = await grade();
+  const crash = refusal => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: 'PermissionViolationError',
+    frame: { pkg: 'nats-core', file: 'request.js', line: 115 }, caller: null, message: 'from cause', ...(refusal === undefined ? {} : { refusal }) } })).crash;
+  assert.match(crash({ operation: 'publish', family: 'jetstream api' }), / \/ refused publish jetstream api$/);
+  assert.match(crash({ operation: 'nope', family: 'u_secret' }), / \/ refused other other$/);
+  assert.doesNotMatch(crash(undefined), /refused/, 'an older record reads as before');
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('refusal:(${refusalWords.toString()})(error?.cause,${cotalRouteFamiliesSource})'));
+});
+
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
