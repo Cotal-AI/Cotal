@@ -83,7 +83,9 @@ refusePublish = false;
 check("a reply the broker refuses to publish is replaced by a sealed refusal with no broker text",
   sealed(unpublished, "internal") && unpublished?.error?.code === "resource-exhausted", unpublished);
 
-const extra = await send("mcp-change", { ...mcpArgs, [`x${CANARY}`]: 1 }, (b) => { (b.args as Record<string, unknown>)[`y${CANARY}`] = 1; });
+// The undeclared property is added to the built envelope only, so the caller's own schema check never
+// sees it and the cell measures the agent's seal.
+const extra = await send("mcp-change", mcpArgs, (b) => { (b.args as Record<string, unknown>)[`y${CANARY}`] = 1; });
 check("an undeclared property is refused schema, and its name is not echoed", sealed(extra, "schema"), extra);
 
 let local: unknown;
