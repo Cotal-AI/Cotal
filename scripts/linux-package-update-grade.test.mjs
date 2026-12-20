@@ -604,6 +604,49 @@ test('every comparison uses core\'s exported builders, so a renamed builder fail
   assert.equal(readerNameWord({ family: 'jetstream api', subject: subject(other) }, [info], { ...c, historyReaderConsumer: (id, slot) => `reader-${id}-${slot}` }, seat), 'other');
 });
 
+// Each layout of the consumer API, in the real forms jetstream builds (jsmconsumer_api.js, consumer.js): the name follows the
+// stream, after a one-token op or a two-token one.
+test('each consumer API layout yields the consumer name, never the stream', async () => {
+  const { consumerLayout } = await grade();
+  for (const [subject, op, stream, name] of [
+    ['$JS.API.CONSUMER.INFO.DM_s.dm_x', 'INFO', 'DM_s', 'dm_x'],
+    ['$JS.API.CONSUMER.CREATE.DM_s.dm_x', 'CREATE', 'DM_s', 'dm_x'],
+    ['$JS.API.CONSUMER.DELETE.DM_s.dm_x', 'DELETE', 'DM_s', 'dm_x'],
+    ['$JS.API.CONSUMER.CREATE.CHAT_s.hist_x_1.cotal.s.chat.>', 'CREATE', 'CHAT_s', 'hist_x_1'],
+    ['$JS.API.CONSUMER.MSG.NEXT.DM_s.dm_x', 'MSG.NEXT', 'DM_s', 'dm_x'],
+    ['$JS.API.CONSUMER.DURABLE.CREATE.DM_s.dm_x', 'DURABLE.CREATE', 'DM_s', 'dm_x'],
+  ]) assert.deepEqual(consumerLayout(subject), { op, stream, name }, subject);
+  // Other two-token ops are not read for a name; jetstream 3.4.0 ships none besides MSG.NEXT and DURABLE.CREATE.
+  assert.deepEqual(consumerLayout('$JS.API.CONSUMER.LEADER.STEPDOWN.DM_s.dm_x'), { op: 'other', stream: undefined, name: undefined });
+  assert.equal(consumerLayout('$JS.API.STREAM.INFO.DM_s'), undefined);
+});
+
+// The refused subject's stream reads as a closed word, compared only with the stream core's exported builder names for this space.
+test('the refused consumer stream is the seat\'s DM stream or other, by core\'s own builder', async () => {
+  const { consumerStreamWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const word = (subject, builders = c) => consumerStreamWord(subject, builders, 'proof_space');
+  assert.equal(word(`$JS.API.CONSUMER.MSG.NEXT.${c.dmStream('proof_space')}.dm_x`), 'the seat\'s DM stream');
+  assert.equal(word(`$JS.API.CONSUMER.INFO.${c.dmStream('proof_space')}.dm_x`), 'the seat\'s DM stream');
+  assert.equal(word(`$JS.API.CONSUMER.INFO.${c.dmStream('other_space')}.dm_x`), 'other', 'another space\'s DM stream');
+  assert.equal(word(`$JS.API.CONSUMER.INFO.${c.chatStream('proof_space')}.hist_x_1`), 'other');
+  assert.equal(word('$JS.API.CONSUMER.LEADER.STEPDOWN.DM_s.dm_x'), 'stream not read for this op');
+  assert.equal(word('$JS.API.STREAM.INFO.DM_s'), 'not a consumer subject');
+  assert.equal(word(`$JS.API.CONSUMER.INFO.${c.dmStream('proof_space')}.dm_x`, { ...c, dmStream: () => 'renamed' }), 'other', 'a renamed builder fails here');
+});
+
+test('the crash line carries the stream word, and the seat computes it with its own space', async () => {
+  const { seatFaults } = await grade();
+  const crash = refusal => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: 'PermissionViolationError',
+    frame: null, caller: null, message: 'from cause', refusal } })).crash;
+  assert.match(crash({ operation: 'publish', family: 'jetstream api', op: 'MSG.NEXT', stream: 'the seat\'s DM stream', reader: 'the seat\'s own consumer' }),
+    / \/ consumer op MSG\.NEXT \/ stream the seat's DM stream \/ reader name the seat's own consumer$/);
+  assert.match(crash({ operation: 'publish', family: 'jetstream api', op: 'INFO', stream: 'KV_x', reader: 'other' }), / \/ stream other \/ reader name other$/);
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream},e.COTAL_SPACE)'));
+});
+
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
