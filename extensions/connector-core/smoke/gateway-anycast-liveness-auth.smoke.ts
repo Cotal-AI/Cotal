@@ -50,6 +50,7 @@
  * GAL30 repeated takes of one delivery, the first ambiguous and the next provably not executed, keep the copy.
  * GAL31 a request that arrives during cotal_wait is read in that wait, as its first delivery, with no -NAK.
  * GAL32 a release whose -NAK cannot be sent while the connection is down keeps the copy, and a later release returns it.
+ * GAL33 two takes of one copy in flight together, the first not executed and the second lost, keep the copy.
  *
  * Run: pnpm smoke:gateway-anycast-liveness:auth   (needs `nats-server` 2.15 or newer on PATH; local-only)
  */
@@ -1029,6 +1030,38 @@ try {
   check("GAL32b the next release, with the connection up, sent one -NAK and a worker took the request within the bound", wire32b.naks === 1 && got32 !== undefined && blipper.agent.heldTakes().count === 0, { naks: wire32b.naks, got: got32 !== undefined, held: blipper.agent.heldTakes().count });
   await worker32.agent.stop();
   await blipper.agent.stop();
+
+  // ── GAL33: two takes of one copy in flight together ──────────────────────────────────────────
+  console.log("[GAL33] a take that meets no daemon is still running when a take after a drop is lost: the first one's answer does not free the copy");
+  const R33 = "gal_overlap";
+  const overlap = await mkConversation("gal_overlap", undefined, R33);
+  const overlapRail = railOf(overlap.agent);
+  const overlapTake = overlapRail.takeAnycast.bind(overlapRail);
+  let releaseProbe33: (() => void) | undefined;
+  let asked33 = 0;
+  overlapRail.takeAnycast = (...a: unknown[]) => {
+    const n = asked33++;
+    if (n === 0) return new Promise((resolve) => { releaseProbe33 = () => resolve({ taken: false, drop: false, reason: "daemon-down", detail: "no daemon answered", notExecuted: true }); });
+    if (n === 1) return overlapTake(...a).then(() => ({ taken: false, drop: false, reason: "daemon-down", detail: "the answer was lost" }));
+    return overlapTake(...a);
+  };
+  await send("two takes in flight", R33);
+  await until(async () => (await queue(R33)).pending === 1 || undefined);
+  const readA33 = await overlap.call("cotal_inbox");
+  const probing33 = asked33 === 1 && releaseProbe33 !== undefined;
+  await overlap.agent.reconnect();
+  await until(() => overlap.agent.connected || undefined, 10_000);
+  const wire33 = wire(overlap.agent);
+  const readB33 = await overlap.call("cotal_inbox");
+  releaseProbe33?.();
+  await sleep(500);
+  overlap.agent.releaseHeldRoles();
+  await sleep(1_000);
+  const q33 = await queue(R33);
+  check("GAL33a the first take was still out when a take after a drop was lost and the first then answered not executed: a release sends no -NAK, the copy is held once, counted and unacked, and it was not delivered again",
+    probing33 && asked33 === 2 && readA33.includes("held and not shown") && readB33.includes("held and not shown") && wire33.naks === 0 && overlap.agent.heldTakes().count === 1 && ownUnacked(overlap.agent) === 1 && q33.ackPending === 1 && q33.pending === 0 && q33.redelivered === 0,
+    { probing33, asked33, readA33: readA33.slice(0, 100), readB33: readB33.slice(0, 100), naks: wire33.naks, held: overlap.agent.heldTakes().count, own: ownUnacked(overlap.agent), q33 });
+  await overlap.agent.stop();
 
   // ── GAL22: a request taken before the queue was recreated does not pin another at the same sequence ─
   console.log("[GAL22] the queue is recreated: a request at a sequence an earlier one was taken at is still returned when unseen");

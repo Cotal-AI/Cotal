@@ -25,7 +25,7 @@ import { PermissionViolationError, createInbox, type NatsConnection } from "@nat
 const PLUGIN_RECENT_RECEIPTS = 8192;
 /** How many role copies an on-demand holder remembers having asked to take. Past this the oldest is evicted,
  *  and a copy that was evicted can be returned to the queue again. */
-const UNRELEASABLE_MAX = 4096;
+const TAKES_ASKED_MAX = 4096;
 /** How long a claim that found nothing hides another holder's unacked copy from {@link EndpointConsumers.taskPending}. */
 const EMPTY_CLAIM_MS = 10_000;
 
@@ -80,10 +80,11 @@ export class EndpointConsumers {
   private standingStart?: Promise<void>;
   /** The switch from a standing pull to on-demand claims, while it runs. */
   private switching?: Promise<void>;
-  /** The role copies this on-demand holder asked to take, by {@link roleCopyKey}. The take may have been recorded
-   *  and the request shown, so no delivery of one is ever returned to the queue by this holder. Only a take that
-   *  provably never ran, or one that was refused, forgets its copy. Oldest first, bounded. */
-  private readonly unreleasable = new Set<string>();
+  /** How many takes this on-demand holder asked for each role copy, by {@link roleCopyKey}. A take may have been
+   *  recorded and the request shown, so no delivery of one is ever returned to the queue by this holder. A take
+   *  that provably never ran, or was refused, forgets its copy only when it is the one take asked for it: another
+   *  take asked meanwhile, or earlier, may have run. Oldest first, bounded. */
+  private readonly takesAsked = new Map<string, number>();
   /** The role copies this on-demand holder claimed that the broker still counts as unacked, so they are not
    *  another holder's. Each leaves when it is acked or returned, or when its ack wait runs out unrenewed, and
    *  all leave when the consumer is bound again as another incarnation. */
@@ -334,11 +335,11 @@ export class EndpointConsumers {
 
   /** Track one role copy of an on-demand holder. Until its take is asked for, the copy can be returned to the
    *  queue by the host or by a stop. From the moment the take is asked for it never is, here or on any later
-   *  delivery of the request, because the daemon may have recorded the take and the request shown. Only the
-   *  first take ever asked for the request, when it provably never ran or the daemon refused it, makes the
-   *  copy returnable again: a later take of a request whose earlier take was asked for leaves it kept
-   *  whatever it answers. A copy this holder keeps is answered `kept` to a return. Returns the take to hand
-   *  the host. */
+   *  delivery of the request, because the daemon may have recorded the take and the request shown. A take that
+   *  provably never ran or that the daemon refused makes the copy returnable again only when it is the only
+   *  take asked for the request: with two asked, in flight together or one after the other, the answer of one
+   *  leaves it kept whatever it says. A copy this holder keeps is answered `kept` to a return. Returns the take
+   *  to hand the host. */
   private guardRoleCopy(m: JsMsg, ackWaitMs: number, delivery: Delivery, ask: (nak: () => void) => Promise<AnycastTakeOutcome>): () => Promise<AnycastTakeOutcome> {
     const key = roleCopyKey(m);
     const nak = delivery.nak;
@@ -361,17 +362,17 @@ export class EndpointConsumers {
     delivery.nak = () => this.returnRoleCopy(copy) ? undefined : "kept";
     delivery.ack = () => { settle(); ack(); };
     if (delivery.redelivery && working) delivery.redelivery = { ...delivery.redelivery, working: () => { working(); hold(); } };
+    const forgetIfOnly = (): void => { if (this.takesAsked.get(key) === 1) this.takesAsked.delete(key); };
     return async () => {
-      const first = !this.unreleasable.has(key);
-      this.unreleasable.add(key);
-      if (this.unreleasable.size > UNRELEASABLE_MAX) this.unreleasable.delete(this.unreleasable.values().next().value!);
+      this.takesAsked.set(key, (this.takesAsked.get(key) ?? 0) + 1);
+      if (this.takesAsked.size > TAKES_ASKED_MAX) this.takesAsked.delete(this.takesAsked.keys().next().value!);
       const outcome = await ask(() => {
-        if (first) this.unreleasable.delete(key);
+        forgetIfOnly();
         this.returnRoleCopy(copy);
       });
       if (outcome.taken) return outcome;
       if (outcome.drop) copy.dropped = true;
-      if (first && (outcome.drop || outcome.notExecuted)) this.unreleasable.delete(key);
+      if (outcome.drop || outcome.notExecuted) forgetIfOnly();
       return outcome;
     };
   }
@@ -381,7 +382,7 @@ export class EndpointConsumers {
    *  one whose take was refused, and one whose return could not be sent, as while the link is down, stays
    *  where it is. Returns whether the copy was returned. */
   private returnRoleCopy(copy: RoleCopy): boolean {
-    if (copy.dropped || this.unreleasable.has(copy.key)) return false;
+    if (copy.dropped || this.takesAsked.has(copy.key)) return false;
     try {
       copy.release();
     } catch {
