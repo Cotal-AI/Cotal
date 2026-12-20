@@ -501,8 +501,10 @@ export class PromptList {
    *  it still names open whose outcome a reply has since made known, which closed after that list; when
    *  these exceed the bound, the oldest go. Then, while room is left, the known outcomes for prompts the
    *  current list does not name (a replaced runtime's kept prompt, a reply that closed a prompt), newest
-   *  first. `outcomes` decides only ranks, never which row a list's own rows lose to: re-reading an
-   *  unchanged list gives the same rows. */
+   *  closed first by the closed state's `at`, the order they were learned in breaking a tie. Learning
+   *  older outcomes later, as from a delayed list, never pushes a newer one out. `outcomes` decides
+   *  only ranks and this order, never which row a list's own rows lose to: re-reading an unchanged
+   *  list gives the same rows. */
   closed(): ClosedPrompt[] {
     const fromList: ClosedPrompt[] = [];
     const named = new Set<string>();
@@ -518,9 +520,14 @@ export class PromptList {
       }
     }
     const rows = fromList.slice(-CLOSED_PROMPTS_MAX);
-    for (const [id, known] of [...this.outcomes].reverse()) {
+    // Newest closed first. `at` is one fixed-width UTC form (SPEC 13.22), so it sorts as text; a tie
+    // keeps the later-learned outcome first.
+    const closedAt = (st: PromptState): string => (st.kind === "closed" ? st.at : "");
+    const rest = [...this.outcomes].map(([id, known], order) => ({ id, known, order })).filter((x) => !named.has(x.id))
+      .sort((a, b) => (closedAt(a.known.state) < closedAt(b.known.state) ? 1 : closedAt(a.known.state) > closedAt(b.known.state) ? -1 : b.order - a.order));
+    for (const { id, known } of rest) {
       if (rows.length >= CLOSED_PROMPTS_MAX) break;
-      if (!named.has(id)) rows.push(row(id, known.title, known.runtime, known.state));
+      rows.push(row(id, known.title, known.runtime, known.state));
     }
     return rows;
   }

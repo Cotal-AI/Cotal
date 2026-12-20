@@ -19,11 +19,13 @@
  *  - a known closed prompt never shows open again, also after a gap and a delayed list that names it
  *    open, and re-reading a list never evicts a newer outcome from `promptsClosed`;
  *  - `promptsClosed` is derived from the current list and the known outcomes, so a delayed list with
- *    32 older closures cannot hide a newer outcome a single read reported.
+ *    32 older closures cannot hide a newer outcome a single read reported (through the desk's real
+ *    `failed-precondition` refusal), also once presence drops that list: outcomes outside a list are
+ *    ordered by when they closed.
  *
  * Run: pnpm --filter @cotal-ai/owner-session test
  */
-import { agentPromptDigestAsync, type AgentPrompt, type PromptContent, type PromptState, type PromptSummary, type PromptsOutput } from "@cotal-ai/core/agent-contract";
+import { AGENT_PROMPT_STATE_DETAIL, agentPromptDigestAsync, type AgentPrompt, type PromptContent, type PromptState, type PromptSummary, type PromptsOutput } from "@cotal-ai/core/agent-contract";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import type { SessionFrame } from "../src/frames.js";
 import { PROMPT_REPLACED_LABEL, PROMPT_UNREACHABLE_LABEL, PromptList, UNREACHABLE_PROMPTS_MAX, promptOutcomeLabel } from "../src/prompts.js";
@@ -339,41 +341,54 @@ for (const closes of [true, false]) {
   s.close();
 }
 for (const olderCount of [32, 31]) {
-  // M1, the reviewer's order: P is open; a single full read reports P closed; a delayed valid list
-  // (still naming P open) brings `olderCount` older closures; then the next list names P among the
-  // seat's last 32 closed. P shows in promptsClosed at every step, and re-reading the last list changes
-  // nothing. With 31 older closures (the control) P is never at risk.
+  // M1 and N1, the reviewer's order: P is open; a single read reports P closed the way the real desk
+  // does for a closed prompt (a `failed-precondition` refusal whose detail carries the closed state);
+  // a delayed valid list (still naming P open) brings `olderCount` older closures; then presence drops
+  // the list. P shows in promptsClosed at every step, newest first once there is no list, because
+  // outcomes outside a list are ordered by when they closed. Re-applying that list after the gap, and
+  // re-reading it, leave the same rows. With 31 older closures (the control) P is never at risk.
   const seat = new FakeSeat();
   const p = summary(300, { kind: "open" });
-  const older = Array.from({ length: olderCount }, (_, i) => summary(400 + i, closedState));
-  const pContent: PromptContent = { kind: "permission", title: "Allow 300?", options: [{ id: "allow", label: "Allow", effect: "proceed" }] };
-  const pFull = async (state: PromptState) => ({ id: p.id, digest: await agentPromptDigestAsync(pContent), openedAt: TS, expiresAt: TS, state, content: pContent } as AgentPrompt);
+  const OLDER_AT = "2026-12-18T00:00:00.000Z";
+  const older = Array.from({ length: olderCount }, (_, i) => summary(400 + i, { kind: "closed", at: OLDER_AT, outcome: { kind: "unconfirmed", answer, seen: NONE } } as PromptState));
+  const pClosed: PromptState = { kind: "closed", at: TS, outcome: { kind: "unconfirmed", answer, seen: NONE } } as PromptState;
   seat.presenceNow = at("r1", 1);
   seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 1, [p]));
   const s = openSession(seat);
   await settle();
-  seat.answers.set("prompt", async () => ({ prompt: await pFull(closedState) }));
-  await s.prompt(p.id);
+  seat.answers.set("prompt", (pin) => {
+    throw new CallRefused(`prompt ${p.id} is closed`, "failed-precondition", "not-executed", pin, [{ kind: AGENT_PROMPT_STATE_DETAIL, state: pClosed }]);
+  });
+  const refusedRead = await s.prompt(p.id).catch((e: unknown) => e);
   await settle();
   const shownP = () => s.state().promptsClosed?.some((c) => c.id === p.id && c.state.kind === "closed") === true;
-  const tag = olderCount === 32 ? "M1" : "M1 control (31 older)";
-  check(`${tag}: a single read closes P: P shows in promptsClosed, not in prompts`, shownP() && !s.state().prompts.some((x) => x.id === p.id), s.state().promptsClosed);
-  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 2, [p], older));
+  const tag = olderCount === 32 ? "N1" : "N1 control (31 older)";
+  check(`${tag}: the desk refuses a read of the closed P with its state in the detail: P shows in promptsClosed, not in prompts`,
+    refusedRead instanceof CallRefused && shownP() && !s.state().prompts.some((x) => x.id === p.id), s.state().promptsClosed);
+  const delayed = (pin: ProcessPin | undefined) => list(pin!.runtimeId, 2, [p], older);
+  seat.answers.set("prompts", delayed);
   seat.setPresence(at("r1", 2));
   await settle();
   check(`${tag}: a delayed valid list with ${olderCount} older closures that still names P open: P still shows, at most 32 rows`,
     shownP() && !s.state().prompts.some((x) => x.id === p.id) && (s.state().promptsClosed?.length ?? 0) <= 32, s.state().promptsClosed?.map((c) => c.id));
-  const last = [...older.slice(olderCount === 32 ? 1 : 0), summary(300, closedState)];
-  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 3, [], last));
+  const withList = JSON.stringify(s.state().promptsClosed);
+  seat.setPresence(at("r1"));
+  await settle();
+  check(`${tag}: presence drops the list: P still shows, first, as the newest closed outcome`,
+    shownP() && s.state().promptsClosed?.[0]?.id === p.id && (s.state().promptsClosed?.length ?? 0) <= 32, s.state().promptsClosed?.map((c) => c.id));
+  const gapRows = JSON.stringify(s.state().promptsClosed);
+  seat.setPresence(at("r1", 2));
+  await settle();
+  const applied = JSON.stringify(s.state().promptsClosed);
+  check(`${tag}: re-applying that list after the gap gives the same rows as before the gap, P included`,
+    applied === withList && shownP() && !s.state().prompts.some((x) => x.id === p.id), s.state().promptsClosed?.map((c) => c.id));
   seat.setPresence(at("r1", 3));
+  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 3, [p], older));
   await settle();
-  check(`${tag}: the next list names P among the seat's last ${last.length} closed: P shows, newest in the list's order`,
-    shownP() && s.state().promptsClosed?.at(-1)?.id === p.id && s.state().promptsClosed?.length === last.length, s.state().promptsClosed?.map((c) => c.id));
-  const before = JSON.stringify(s.state().promptsClosed);
-  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 4, [], last));
-  seat.setPresence(at("r1", 4));
+  check(`${tag}: re-reading the same list leaves promptsClosed unchanged`, JSON.stringify(s.state().promptsClosed) === applied, s.state().promptsClosed?.map((c) => c.id));
+  seat.setPresence(at("r1"));
   await settle();
-  check(`${tag}: re-reading the unchanged list leaves promptsClosed unchanged`, JSON.stringify(s.state().promptsClosed) === before, s.state().promptsClosed?.map((c) => c.id));
+  check(`${tag}: a second gap gives the same rows as the first`, JSON.stringify(s.state().promptsClosed) === gapRows, s.state().promptsClosed?.map((c) => c.id));
   s.close();
 }
 {
