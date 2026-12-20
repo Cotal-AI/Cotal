@@ -61,6 +61,7 @@ import { assertConfigAncestorProtected, connectorBootstrapPending, connectorConf
 import { reclaimPreviousExtensionStages } from "../lib/extension-stage.js";
 import { EXT_UPDATE_PARENT_ENV } from "./ext.js";
 import { collectUpdateCaches } from "./update-caches.js";
+import { packageInstall, updateThroughSystemUpdater, workerAbsent, type PackageInstall } from "./update-linux-package.js";
 import { repairOwnedModes } from "./update-modes.js";
 import { reconcileOfflineSkew, repairOfflineExtensions } from "./update-offline.js";
 import { claimExtensionUpdatePass } from "../lib/ext-mutation.js";
@@ -349,8 +350,11 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
     return;
   }
-  const desktopRoot = args.values.self === true ? desktopRuntimeRoot() : undefined;
-  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => desktopRoot ? updateDesktopRuntime(args, rt, desktopRoot) : updateWithScratch(args, rt));
+  // One package decision for the whole run: a positively identified Linux package with its worker goes to its system updater, and
+  // every other app runtime, a package without its worker included, keeps the app's own update or its refusal.
+  const packaged = args.values.self === true || args.values.check === true ? packageInstall() : undefined;
+  const desktopRoot = args.values.self === true && packaged?.kind !== "package" ? desktopRuntimeRoot() : undefined;
+  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => desktopRoot ? updateDesktopRuntime(args, rt, desktopRoot) : updateWithScratch(args, rt, packaged));
   if (args.values.check === true) return run();
   const binding = childBinding(rt).kind;
   return withPrintedUpdateFailure(rt, () => binding === "bound" ? withChildUpdateParts(run) : binding !== "none" ? run() : withUpdateTiming(run));
@@ -364,7 +368,7 @@ async function updateDesktopRuntime(args: ParsedArgs, rt: UpdateRuntime, root: s
   try { await withWindowsUpdateIdentity(() => updateDesktopApp(host, Boolean(args.values["stop-agents"]))); }
   finally { releaseOutput(); }
 }
-async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
+async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime, packaged: PackageInstall | undefined): Promise<void> {
   let scratch: string | undefined;
   const failures: string[] = [];
   for (const parent of new Set([tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"]), homedir()])) {
@@ -383,7 +387,7 @@ async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<v
   takeStandingStop();
   try {
     for (const env of environments) Object.assign(env, { TMPDIR: scratch, TMP: scratch, TEMP: scratch });
-    continuation = await withPosixGateScratch(scratch, () => args.values.self === true ? withWindowsUpdateIdentity(() => updateInstallation(args, rt)) : updateInstallation(args, rt));
+    continuation = await withPosixGateScratch(scratch, () => args.values.self === true ? withWindowsUpdateIdentity(() => updateInstallation(args, rt, packaged)) : updateInstallation(args, rt, packaged));
     thrown = false;
   } catch (error) {
     stop = error;
@@ -415,7 +419,12 @@ function reportConfigProtectionFailure(rt: UpdateRuntime, version: string, error
   if (isCommandFailure(error)) recordOperationContext({ reportedFailure: { outcome: error.outcome, code: error.code } });
 }
 
-async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<string | undefined> {
+async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime, packaged: PackageInstall | undefined): Promise<string | undefined> {
+  if (packaged?.kind === "package") {
+    updateThroughSystemUpdater(rt, args.values.check === true ? "check" : "self", packaged.worker, presentationOf(args.values));
+    return;
+  }
+  if (packaged?.kind === "worker-absent" && args.values.self === true) throw workerAbsent();
   if (args.values.check === true) { await checkUpdate(args, rt); return; }
   let connectorSelection: UnreadableConnectorSelection | undefined;
   let preflightChanged = false;

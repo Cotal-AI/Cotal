@@ -196,8 +196,8 @@ export interface PresencePrompts {
 /** Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one
  *  on its owner's words, `images` takes images with such a turn, `usage` reports the harness's
  *  context and cost, `setModel` switches the model the harness runs, `sent` reads back what the
- *  owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the
- *  harness's settings, `setOption` changes one, `nativeControls` reads the harness's native controls
+ *  owner sent it, `steer` hands the owner's words to the turn it is running, `sessionSteer` hands
+ *  them once to its harness session, `options` reads the harness's settings, `setOption` changes one, `nativeControls` reads the harness's native controls
  *  and the state of an action, `nativeActions` acts on one, and `turnNow` stops the running turn
  *  and gives a new or already queued owner turn priority. False means that call answers
  *  `unimplemented`, or `supported: false` for `usage`.
@@ -210,12 +210,16 @@ export interface PresenceAgentEndpoint {
   setModel?: boolean;
   sent?: boolean;
   steer?: boolean;
+  /** True while the connector serves `session-steer`, after its harness version check passed and the
+   *  native session is attached. Never true together with `steer`. */
+  sessionSteer?: boolean;
   turnNow?: boolean;
-  /** Where a `steer` reaches the turn on this seat. Present only while `steer` is true and the
-   *  connector can say; a reader that does not know the word reads it as absent. */
+  /** Where the words of a `steer` or a `session-steer` can reach the running turn on this seat.
+   *  Present only while `steer` or `sessionSteer` is true and the connector can say; a reader that
+   *  does not know the word reads it as absent. */
   steerReach?: "next-request" | "tool-boundary";
-  /** How a `steer`'s words show in the harness's own record: the owner's own message, or a note.
-   *  Present only while `steer` is true and the connector can say. */
+  /** How the words show in the harness's own record: the owner's own message, or a note. Present only
+   *  while `steer` or `sessionSteer` is true and the connector can say. */
   steerAs?: "user" | "note";
   options?: boolean;
   setOption?: boolean;

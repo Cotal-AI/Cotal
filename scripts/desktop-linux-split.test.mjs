@@ -3,7 +3,7 @@
 // They need bash, jq and node, and run on POSIX only.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -224,6 +224,143 @@ test('the Linux build passes its bundle list as an argument array, as the build 
   const build = stepsOf('linux-package').find(step => step.name === 'Build desktop packages');
   assert.match(build.run, /\$args = @\('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm'\)\s+& pnpm @args/);
   assert.ok(!/--bundles deb,rpm/.test(build.run), 'no bare comma list on a native command line');
+});
+
+test('the Linux package carries the system updater only when a repository address and key are both configured', () => {
+  const steps = stepsOf('linux-package');
+  const names = steps.map(step => step.name);
+  const gate = steps.find(step => step.name === 'Choose whether the packages carry the system updater');
+  const build = steps.find(step => step.name === 'Build desktop packages');
+  assert.ok(gate && build, 'the gate and the build are both in the package job');
+  assert.ok(names.indexOf('Choose whether the packages carry the system updater') < names.indexOf('Build desktop packages'), 'the gate runs before the build');
+  // Besides the address, the key and the public signing fingerprint it reads only whether each repository variable exists, so a
+  // release can refuse a partial set.
+  assert.deepEqual(Object.keys(gate.env).sort(), ['COTAL_LINUX_REPOSITORY_PUBLIC_KEY', 'COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT', 'COTAL_LINUX_REPOSITORY_URL', 'HAS_BUCKET', 'HAS_ENDPOINT', 'HAS_PUBLIC_KEY', 'HAS_SIGNING_FINGERPRINT', 'HAS_URL', 'RELEASE_BUILD'],
+    'the gate reads the repository address, key and signing fingerprint, whether each repository variable exists, and whether this is a release build');
+  assert.equal(gate.env.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT, '${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}', 'the fingerprint is a public variable');
+  assert.equal(gate.env.COTAL_LINUX_REPOSITORY_URL, '${{ vars.COTAL_LINUX_REPOSITORY_URL }}', 'the address comes from a variable, never a secret');
+  assert.equal(gate.env.COTAL_LINUX_REPOSITORY_PUBLIC_KEY, '${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}', 'the key comes from the variable the repository already names');
+  assert.equal(gate.env.RELEASE_BUILD, "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}");
+  assert.match(gate.run, /\$RELEASE_BUILD == true && \$COTAL_LINUX_REPOSITORY_URL != https:\/\/\*[\s\S]*?exit 1/, 'a release build refuses any address that is not HTTPS');
+  const text_ = readFileSync(new URL('../.github/workflows/desktop.yml', import.meta.url), 'utf8');
+  assert.ok(!/COTAL_LINUX_REPOSITORY_KEY\b/.test(text_), 'one name for the key');
+  assert.ok(!/RUNNER_OS -eq 'Linux'/.test(text_), 'no Linux branch is left in the macOS and Windows build');
+  assert.ok(!text_.includes('cotal-linux-repository.asc'), 'no step reads a key file another runner wrote');
+  // The gate pins the public key the package carries, with the public fingerprint; it reads no secret, no updater signing key, and
+  // never imports or signs with a key. The key check only lists the public key file.
+  const text = JSON.stringify(gate) + JSON.stringify(build);
+  for (const absent of ['secrets.', 'TAURI_SIGNING_', 'COTAL_UPDATER_PUBLIC_KEY', '--import', '--sign', '--clearsign', '--detach-sign', 'SIGNING_SUBKEY'])
+    assert.ok(!text.includes(absent), `the Linux updater gate uses no ${absent}`);
+  assert.match(gate.run, /bash desktop\/scripts\/check-linux-package-key\.sh "\$key" "\$COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT"[\s\S]*exit 1[\s\S]*prepare-linux-repository\.mjs/,
+    'the key is pinned before the overlay is made');
+  const keyCheck = readFileSync(new URL('../desktop/scripts/check-linux-package-key.sh', import.meta.url), 'utf8');
+  assert.doesNotMatch(keyCheck, /--import|--sign|--clearsign|--detach-sign|secret-key/, 'the key check imports and signs nothing');
+  assert.match(gate.run, /prepare-linux-repository\.mjs "\$COTAL_LINUX_REPOSITORY_URL" "\$key"/, 'the gate makes the overlay only with the existing preparation script');
+  assert.match(gate.run, /-z \$COTAL_LINUX_REPOSITORY_URL && -z \$COTAL_LINUX_REPOSITORY_PUBLIC_KEY[\s\S]*echo 'config=' >> "\$GITHUB_OUTPUT"[\s\S]*exit 0/, 'with neither, no overlay');
+  assert.match(gate.run, /COTAL_LINUX_REPOSITORY_URL is missing[\s\S]*exit 1/, 'a key without an address fails, naming the address');
+  assert.match(gate.run, /COTAL_LINUX_REPOSITORY_PUBLIC_KEY is missing[\s\S]*exit 1/, 'an address without a key fails, naming the key');
+  assert.equal(build.env.REPOSITORY_CONFIG, '${{ steps.repository.outputs.config }}', 'the build takes the overlay only from the gate');
+  assert.match(build.run, /\} else \{\s+\$args = @\('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm'\)\s+& pnpm @args\s+\}/, 'with no repository the build line is the one it was');
+});
+
+test('the Linux repository is published only on a tag, after the stage job, by one writer, with no repository configured a skip', { skip: !posix }, () => {
+  const job = workflow.jobs['repository-publish'];
+  assert.equal(job.if, "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')");
+  assert.deepEqual([...job.needs].sort(), ['linux-package', 'linux-stage', 'promote-release'], 'published only after promotion, the gate the in-app updater uses');
+  assert.ok(!workflow.jobs['promote-release'].needs.includes('repository-publish'), 'promotion does not wait for the repository');
+  assert.deepEqual(job.concurrency, { group: 'cotal-linux-repository', 'cancel-in-progress': false });
+  const [gate, latest, ...rest] = job.steps;
+  assert.equal(gate.name, 'Choose whether the Linux repository is published');
+  assert.equal(latest.if, "steps.gate.outputs.publish == 'true'");
+  assert.equal(latest.env.TAG, '${{ github.ref_name }}');
+  assert.match(latest.run, /latest=\$\(gh release view --repo "\$GITHUB_REPOSITORY" --json tagName --jq \.tagName\)\nif \[\[ \$latest != "\$TAG" \]\]; then\n[^\n]*\n {2}echo 'latest=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\necho 'latest=true'/,
+    'a release promotion left off Latest is not published');
+  for (const step of rest) assert.equal(step.if, "steps.latest.outputs.latest == 'true'", `${step.name ?? step.uses} runs only for the configured Latest release`);
+  assert.ok(rest.some(step => step.name === 'Check these are the packages that were built' && step.env.PACKAGES === '${{ needs.linux-package.outputs.packages }}'), 'the digest check against the package job stays');
+  const names = ['URL', 'PUBLIC_KEY', 'SIGNING_FINGERPRINT', 'BUCKET', 'ENDPOINT', 'SIGNING_SUBKEY', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'];
+  assert.deepEqual(Object.keys(gate.env).sort(), names.map(name => `HAS_${name}`).sort());
+  for (const name of names)
+    assert.match(gate.env[`HAS_${name}`], new RegExp(`^\\$\\{\\{ (vars|secrets)\\.COTAL_LINUX_REPOSITORY_${name} != '' \\}\\}$`), name);
+  const gateRun = values => {
+    const env = { ...process.env, GITHUB_OUTPUT: join(mkdtempSync(join(tmpdir(), 'cotal-gate-')), 'output') };
+    names.forEach((name, i) => { env[`HAS_${name}`] = values[i] ? 'true' : 'false'; });
+    const result = spawnSync('bash', ['-c', gate.run], { env, encoding: 'utf8' });
+    const output = existsSync(env.GITHUB_OUTPUT) ? readFileSync(env.GITHUB_OUTPUT, 'utf8') : '';
+    rmSync(dirname(env.GITHUB_OUTPUT), { recursive: true, force: true });
+    return { status: result.status, stdout: result.stdout, output };
+  };
+  const none = gateRun(names.map(() => false));
+  assert.deepEqual([none.status, none.output, none.stdout.trim().split('\n').length], [0, 'publish=false\n', 1], 'unconfigured: one line, then a skip');
+  const all = gateRun(names.map(() => true));
+  assert.deepEqual([all.status, all.output], [0, 'publish=true\n']);
+  const part = gateRun(names.map((_, i) => i !== 3 && i !== 6));
+  assert.equal(part.status, 1);
+  assert.match(part.stdout, /missing: COTAL_LINUX_REPOSITORY_BUCKET COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID$/m, 'partly configured fails, naming each missing name');
+  const text = JSON.stringify(job);
+  for (const absent of ['TAURI_SIGNING_', 'COTAL_UPDATER_PUBLIC_KEY', 'contents: write']) assert.ok(!text.includes(absent), `no ${absent}`);
+  assert.equal(job.permissions, undefined, 'the workflow\'s read-only token');
+  const sign = job.steps.find(step => step.name === 'Sign the Linux repository with the signing subkey only');
+  assert.match(sign.run, /check-linux-signing-subkey\.sh "\$RUNNER_TEMP\/linux-repository-public\.asc"[\s\S]*build-linux-repository\.sh/, 'the subkey is checked against the pinned key before it signs');
+  assert.match(sign.run, /trap '[^']*rm -rf -- "\$GNUPGHOME"' EXIT/, 'the temporary keyring is removed');
+  assert.match(sign.run, /printf '%s\\n' "\$PUBLIC_KEY" > "\$RUNNER_TEMP\/linux-repository-public\.asc"/, 'the pinned key file is written in this job');
+  assert.ok(!workflow.jobs.release.steps.some(step => (step.run ?? '').includes('repository-publish')), 'the release job\'s wait is unchanged');
+});
+
+// Every workflow file, read as the repository holds them, so a job is found by what it references and not by its name.
+const WORKFLOWS = new URL('../.github/workflows/', import.meta.url);
+const allJobs = readdirSync(WORKFLOWS).filter(name => /\.ya?ml$/.test(name))
+  .flatMap(file => Object.entries(parse(readFileSync(new URL(file, WORKFLOWS), 'utf8')).jobs ?? {}).map(([name, job]) => ({ file, name, job })));
+
+test('only the publish job and the refresh job hold the Linux repository secrets, in every workflow', () => {
+  const holders = allJobs.filter(({ job }) => /secrets\.COTAL_LINUX_REPOSITORY_/.test(JSON.stringify(job))).map(({ file, name }) => `${file}:${name}`).sort();
+  assert.deepEqual(holders, ['desktop.yml:repository-publish', 'linux-repository-refresh.yml:repository-refresh']);
+  for (const { file, name, job } of allJobs) {
+    if (!/COTAL_LINUX_REPOSITORY_(SIGNING_SUBKEY|ACCESS_KEY_ID|SECRET_ACCESS_KEY|ESCALATION_URL)/.test(JSON.stringify(job))) continue;
+    assert.ok(holders.includes(`${file}:${name}`), `${file}:${name} names a repository secret`);
+  }
+});
+
+test('the refresh runs twice a week and on dispatch, by one writer, and an unconfigured schedule does nothing until it is activated', () => {
+  const refresh = parse(readFileSync(new URL('linux-repository-refresh.yml', WORKFLOWS), 'utf8'));
+  assert.deepEqual(refresh.on.schedule, [{ cron: '29 7 * * 2,5' }]);
+  assert.ok('workflow_dispatch' in refresh.on);
+  assert.equal(refresh.on.pull_request, undefined);
+  assert.deepEqual(refresh.permissions, { contents: 'read' });
+  assert.deepEqual(Object.keys(refresh.jobs), ['repository-refresh']);
+  const job = refresh.jobs['repository-refresh'];
+  assert.deepEqual(job.concurrency, workflow.jobs['repository-publish'].concurrency, 'the refresh and the publication share one group that never cancels');
+  const gate = job.steps.find(step => step.id === 'gate');
+  assert.equal(gate.env.ACTIVE, "${{ vars.COTAL_LINUX_REPOSITORY_REFRESH == 'true' }}");
+  assert.equal(gate.env.SCHEDULED, "${{ github.event_name == 'schedule' }}");
+  // An inactive schedule skips only while nothing is configured; with settings it fails (linux-repository-trust.test.mjs runs both).
+  assert.match(gate.run, /^if \[\[ \$SCHEDULED == true && \$ACTIVE != true \]\]; then\n {2}if \(\( \$\{#missing\[@\]\} < 8 \)\); then\n[^\n]*::error::[^\n]*\n {4}exit 1\n {2}fi\n {2}echo '[^'\n]+'\n {2}echo 'refresh=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\n/m,
+    'an inactive schedule with nothing configured prints one line and stops; with any setting it fails');
+  const publishGate = workflow.jobs['repository-publish'].steps[0];
+  const flags = env => Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('HAS_')));
+  assert.deepEqual(flags(gate.env), flags(publishGate.env), 'the same eight names as the publication');
+  assert.match(gate.run, /missing: \$\{missing\[\*\]\}"\n {2}exit 1/, 'partly configured fails, naming what is missing');
+  const names = job.steps.map(step => step.name ?? step.uses);
+  const at = name => names.indexOf(name);
+  assert.ok(at('Check the published repository against the release') < at('Re-sign the APT metadata with the signing subkey only'));
+  const sign = job.steps[at('Re-sign the APT metadata with the signing subkey only')];
+  assert.equal(sign.if, "steps.check.outputs.refresh == 'true'", 'nothing is re-signed unless the check passed and the margin is reached');
+  assert.match(sign.run, /check-linux-signing-subkey\.sh[\s\S]*refresh-linux-repository\.sh extend/);
+  const download = job.steps.find(step => step.name === 'Download the last released Linux packages');
+  assert.match(download.run, /tag=\$\(gh release view --repo "\$GITHUB_REPOSITORY" --json tagName --jq \.tagName\)/, 'the release is GitHub Latest');
+  assert.equal(job.steps.find(step => step.id === 'check').env.COTAL_LINUX_RELEASE_TAG, '${{ steps.release.outputs.tag }}');
+  const served = /served=\$\(field Version "\$work\/Packages"\)\n {2}\[\[ \$served == "\$\{tag#v\}" \]\] \|\| fail "The repository serves Cotal \$served, but GitHub Latest is \$tag\./;
+  assert.match(sign.run, /trap '[^']*rm -rf -- "\$GNUPGHOME"' EXIT/);
+  const escalate = job.steps.at(-1);
+  assert.equal(escalate.if, 'failure()');
+  assert.equal(escalate.env.ESCALATION_URL, '${{ secrets.COTAL_LINUX_REPOSITORY_ESCALATION_URL }}');
+  assert.match(escalate.run, /if \[\[ -z \$ESCALATION_URL \]\]; then echo '[^']+'; exit 0; fi/, 'skipped when no private address is set');
+  assert.ok(!/discord/i.test(JSON.stringify(refresh)), 'nothing goes to Discord');
+  const script = readFileSync(new URL('../desktop/scripts/refresh-linux-repository.sh', import.meta.url), 'utf8');
+  assert.match(script, served, 'a repository serving another version than Latest fails with that reason, before anything is re-signed');
+  assert.ok(script.indexOf('served=$(field Version') < script.indexOf('verify_rpm() {'), 'before the RPM side is read');
+  assert.match(script, /^VALIDITY_SECONDS=\$\(\( 14 \* 86400 \)\)$/m);
+  assert.match(script, /^MARGIN_SECONDS=\$\(\( 13 \* 86400 \)\)$/m, 'refresh at the second run after a refresh at the latest');
+  assert.ok(!/\b(delete-object|s3 rm)\b/.test(script), 'the refresh deletes nothing');
 });
 
 test('promotion waits for every Linux job, and the macOS and Windows build keeps its signing steps', () => {
@@ -463,4 +600,77 @@ test('promotion waits for the macOS jobs as well as every Linux job', () => {
   const needs = [...workflow.jobs['promote-release'].needs];
   for (const name of ['native-build', 'release', ...MAC, ...LINUX]) assert.ok(needs.includes(name), `promote-release needs ${name}`);
   assert.equal(workflow.jobs.release.needs, undefined, 'the release job waits by its own loop, not by needs');
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// The Linux package update proof runs alone on its dispatch, and a run without its input starts the same jobs as before.
+const PROOF_ONLY = "github.event_name == 'workflow_dispatch' && inputs.linux_package_update";
+const DEFAULT_GUARD = "!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again)";
+// The generated version PR skips the two browser suites (#13255).
+const VERSION_PR_SKIP = "!(github.event_name == 'pull_request' && github.base_ref == 'main' && github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository)";
+// Each job's `if` without the proof input, as main has it. A job that runs by default gains the one negated term and nothing else.
+const RECORDED = {
+  'render': `${VERSION_PR_SKIP} && ${DEFAULT_GUARD}`,
+  'mac-proofs': DEFAULT_GUARD,
+  'linux-package': DEFAULT_GUARD,
+  'linux-daemon': DEFAULT_GUARD,
+  'linux-systemd-installed': DEFAULT_GUARD,
+  'linux-systemd-hosted': DEFAULT_GUARD,
+  'linux-desktop-unit': DEFAULT_GUARD,
+  'linux-rpm-files': DEFAULT_GUARD,
+  'linux-deb': DEFAULT_GUARD,
+  'linux-rpm-command': DEFAULT_GUARD,
+  'linux-deb-service': DEFAULT_GUARD,
+  'native-build': "!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == 'off' || !inputs.updater_windows_install_again)",
+  'control-feedback': VERSION_PR_SKIP,
+  'mac-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+  'linux-stage': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+  'repository-publish': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+  'updater-arm': "inputs.updater_apply",
+  'updater-followup': "inputs.updater_apply",
+  'updater-closed-window': "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window",
+  'updater-closed-window-preference': "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window_preference",
+  'updater-windows': "inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual'",
+  'release': "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+};
+const DEFAULTS = Object.keys(RECORDED).filter(name => RECORDED[name] === undefined || RECORDED[name].startsWith('!'));
+// A condition as GitHub reads it: the `${{ }}` wrapper of a folded block dropped and its line breaks read as spaces.
+const bare = condition => condition === undefined ? undefined : condition.replace(/^\$\{\{([\s\S]*)\}\}$/, '$1').replace(/\s+/g, ' ').trim();
+// An ordinary pull request from a branch of this repository; the version PR's own branch is never simulated here.
+const runs = (condition, event, inputs) => condition === undefined || new Function('inputs', 'github', 'startsWith', `return (${bare(condition)});`)(
+  inputs, { event_name: event, ref: event === 'pull_request' ? 'refs/pull/1/merge' : 'refs/heads/branch', repository: 'Cotal-AI/Cotal',
+    base_ref: event === 'pull_request' ? 'main' : '', head_ref: event === 'pull_request' ? 'branch' : '',
+    event: event === 'pull_request' ? { pull_request: { head: { repo: { full_name: 'Cotal-AI/Cotal' } } } } : {} },
+  (text, prefix) => String(text).startsWith(prefix)) === true;
+
+test('the package update proof runs only on its own dispatch input', () => {
+  assert.equal(workflow.on.workflow_dispatch.inputs.linux_package_update.type, 'boolean');
+  assert.equal(workflow.on.workflow_dispatch.inputs.linux_package_update.default, false);
+  assert.equal(workflow.jobs['package-update-build'].if, PROOF_ONLY);
+  assert.equal(workflow.jobs['package-update-proof'].if, PROOF_ONLY);
+  assert.deepEqual(workflow.jobs['package-update-proof'].needs, ['package-update-build']);
+  assert.deepEqual(workflow.jobs['package-update-proof'].strategy.matrix.route, ['timer', 'cli', 'app']);
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    if (name.startsWith('package-update-')) continue;
+    assert.ok(!JSON.stringify(job.needs ?? []).includes('package-update-'), `${name} does not wait for the proof`);
+  }
+});
+
+test('every job that runs by default gains only the negated proof term, and every other job keeps its condition', () => {
+  assert.deepEqual(Object.keys(workflow.jobs).filter(name => !name.startsWith('package-update-') && name !== 'promote-release').sort(), Object.keys(RECORDED).sort());
+  for (const name of DEFAULTS) {
+    const expected = RECORDED[name] === undefined ? '!inputs.linux_package_update' : `!inputs.linux_package_update && ${RECORDED[name]}`;
+    assert.equal(bare(workflow.jobs[name].if), expected, name);
+  }
+  for (const name of Object.keys(RECORDED).filter(name => !DEFAULTS.includes(name))) assert.equal(bare(workflow.jobs[name].if), RECORDED[name], name);
+  assert.equal(workflow.jobs['promote-release'].if, undefined);
+});
+
+test('a pull request starts the same jobs as before, and the proof dispatch starts only the proof', () => {
+  const started = (event, inputs) => Object.keys(workflow.jobs).filter(name => name !== 'promote-release' && runs(workflow.jobs[name].if, event, inputs)).sort();
+  const before = Object.keys(RECORDED).filter(name => runs(RECORDED[name], 'pull_request', {})).sort();
+  assert.deepEqual(before, [...DEFAULTS].sort());
+  assert.deepEqual(started('pull_request', {}), before);
+  assert.deepEqual(started('schedule', {}), before);
+  assert.deepEqual(started('workflow_dispatch', { linux_package_update: true }), ['package-update-build', 'package-update-proof']);
 });

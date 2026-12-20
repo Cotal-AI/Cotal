@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  appIdentityDiagnostic, configFromEnv, MeshAgent, NameTaken,
+  appIdentityDiagnostic, configFromEnv, MeshAgent, NameTaken, personalAgentOptions,
   type GatewayConnection, type GatewayHost,
 } from "@cotal-ai/connector-core";
 import type { ConversationSelection } from "@cotal-ai/core";
@@ -73,7 +73,7 @@ export function createMcpHost(space?: string): GatewayHost & { closeAll(): Promi
       config.connector = "mcp";
       config.turnRelay = false;
       config.taskConsume = "on-demand";
-      const agent = new MeshAgent(config, env, { withholdProcessCwd: true });
+      const agent = new MeshAgent(config, env, personalAgentOptions());
       const connection = { id: randomUUID(), agent, config };
       held.connection = connection;
       agent.on("error", () => process.stderr.write("[cotal mcp] connection error; inspect cotal_connection_status\n"));

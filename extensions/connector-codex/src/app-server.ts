@@ -804,7 +804,8 @@ export class AppServerDriver extends EventEmitter {
           return;
         }
       }
-      this.log(`app-server: ${d.trimEnd()}`);
+      // The child's output can repeat an MCP server's command or error text, so only its size is logged.
+      this.log(`app-server wrote ${Buffer.byteLength(d)} bytes of output`);
     };
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", scan);

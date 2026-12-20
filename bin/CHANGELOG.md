@@ -1,5 +1,23 @@
 # cotal-ai
 
+## 0.214.0
+
+### Patch Changes
+
+- Updated dependencies [51ed929]
+- Updated dependencies [987541f]
+  - @cotal-ai/connector-core@0.214.0
+  - @cotal-ai/core@0.214.0
+  - @cotal-ai/cli@0.214.0
+  - @cotal-ai/manager@0.214.0
+  - @cotal-ai/auth@0.214.0
+  - @cotal-ai/delivery@0.214.0
+  - @cotal-ai/registry@0.214.0
+  - @cotal-ai/runtime@0.214.0
+  - @cotal-ai/owner-session@0.214.0
+  - @cotal-ai/workspace@0.214.0
+  - @cotal-ai/seat@0.214.0
+
 ## 0.213.2
 
 ### Patch Changes

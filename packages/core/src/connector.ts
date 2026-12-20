@@ -192,6 +192,10 @@ export interface LaunchOpts {
   /** The caller explicitly narrowed MCP sharing, including an empty selection. A connector with
    *  native discovery uses this intent to retain its host's per-spawn isolation policy. */
   mcpServersExclusive?: boolean;
+  /** Whether this computer's user allows MCP servers from Cloud, as the Manager read it for this
+   *  launch (`cotal host mcp allow`). A connector passes saved servers from Cloud only when it is true.
+   *  Absent for a launch with no Manager. */
+  mcpFromCloud?: boolean;
   /** Extra environment names an operator deliberately declared in `spawn.env`, resolved by the
    *  caller exactly as {@link mcpServers} is. The default supplies no extras: the child receives the
    *  fixed OS allow-list, the machine-wide `COTAL_*` operator knobs, and connector-declared inputs

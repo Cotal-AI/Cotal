@@ -983,6 +983,16 @@ describe('policy', () => {
       plugins: [{ name: 'cotal', scope: 'session', state: 'enabled' }, { name: 'off', scope: 'user', state: 'disabled' }],
     })
   })
+  test('a server list that kept every engine row says it is complete', async ($, on) => {
+    const full = seat(on, { version: '2.1.346', engine: { servers: [{ name: 'docs', scope: 'user', state: 'connected' }] } })
+    await start($)
+    expect((await full.ask({ op: 'policy' })).serversComplete).toBe(true)
+  })
+  test('a server list with a dropped row does not say it is complete', async ($, on) => {
+    const cut = seat(on, { version: '2.1.346', engine: { servers: [{ name: 'docs', scope: 'user', state: 'connected' }, { name: 'odd', scope: 'user', state: 'weird' }] } })
+    await start($)
+    expect((await cut.ask({ op: 'policy' })).serversComplete).toBeUndefined()
+  })
   test('an engine that serves no lists leaves them out', async ($, on) => {
     const { ask } = seat(on, { version: '2.1.346', engine: { mode: 'default' } })
     await start($)

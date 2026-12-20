@@ -213,6 +213,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // boolean rather than a negation of `--enter`, because parseArgs does not negate under strict.
   input: { flags: [...TARGET, "json:boolean:j", "name:string", "no-enter:boolean", "on:string", "plain:boolean", "text:string"], positionals: true },
   models: { flags: [...TARGET, "harness:string:H", "on:string", "refresh:boolean", "json:boolean:j", "plain:boolean"], positionals: false },
+  host: { flags: ["json:boolean:j", "plain:boolean"], positionals: true },
   // Read-only listing of the manager's spawn backends (pty + installed/known runtime providers).
   runtimes: { flags: ["json:boolean:j", "plain:boolean"], positionals: false },
   // Local definitions, or an exact manager's catalog with `--on`; `--announce` posts after a remote save.

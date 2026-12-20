@@ -276,7 +276,8 @@ try {
         && !adopt.remedy.includes("then retry:"), adopt);
     delete process.env.COTAL_HERMES_ADOPT_HOME;
     const fixture = (name: string, body: string): void => writeFileSync(join(fakeBin, name), `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
-    const errorLines = "console.error('harness error line 1: invalid provider key');console.error('harness error line 2: run auth login to reauthenticate');process.exit(1);";
+    const childErrors = ["invalid provider key", "run auth login to reauthenticate"];
+    const errorLines = childErrors.map(line => `console.error(${JSON.stringify(line)});`).join("") + "process.exit(1);";
     for (const name of ["codex", "opencode", "jcode", "hermes"]) fixture(name, errorLines);
     fixture("uv", "if(process.argv.includes('python')){console.log('0.19.0');process.exit(0)}const {spawnSync}=await import('node:child_process');const r=spawnSync('hermes',[],{stdio:'inherit'});process.exit(r.status??1);");
     process.env.PATH = `${fakeBin}:${previousPath ?? ""}`;
@@ -290,13 +291,24 @@ try {
       } catch (error) { return error; }
       return undefined;
     };
-    for (const harness of ["codex", "opencode"]) {
-      const error = await failedLaunch(harness, `failed_${harness}`);
-      ok(`${harness} immediate failure returns its own stderr`, isCommandFailure(error) && error.message.includes("run auth login to reauthenticate"), String(error));
-    }
+    const codexFailure = await failedLaunch("codex", "failed_codex");
+    const codexMessage = isCommandFailure(codexFailure) ? codexFailure.message : "";
+    ok("Codex reports the launch exit and explains why it withholds app-server output",
+      codexMessage.includes("failed_codex exited on launch") && codexMessage.includes("not logged because it can carry MCP server settings"), String(codexFailure));
+    ok("Codex keeps both child stderr lines out of the launch failure", childErrors.every(line => !codexMessage.includes(line)));
+    const opencodeFailure = await failedLaunch("opencode", "failed_opencode");
+    ok("OpenCode immediate failure returns its own stderr",
+      isCommandFailure(opencodeFailure) && opencodeFailure.message.includes("run auth login to reauthenticate"), String(opencodeFailure));
     fixture("opencode", "if(process.argv[2]==='--version'){console.log('1.2.0');process.exit(0)}" + errorLines);
     const serveFailure = await failedLaunch("opencode", "failed_serve");
-    ok("OpenCode serve failure returns child stderr rather than wrapper prose", isCommandFailure(serveFailure) && serveFailure.message.includes("run auth login to reauthenticate"), String(serveFailure));
+    const serveMessage = isCommandFailure(serveFailure) ? serveFailure.message : "";
+    const bootName = /boot log: .*[/\\](failed_serve\.[a-f0-9]+\.log)\./.exec(serveMessage)?.[1];
+    const bootPath = join(workspaceRoot, ".cotal", "opencode-boot", bootName ?? "");
+    ok("OpenCode serve failure identifies the exit and points to its private boot log",
+      !!bootName && serveMessage.includes("exited before its Cotal session was ready (code 1)") && serveMessage.includes(bootPath), serveMessage);
+    const bootOutput = readFileSync(bootPath, "utf8");
+    ok("OpenCode keeps both server errors in the owner-only boot log and out of the refusal",
+      (statSync(bootPath).mode & 0o777) === 0o600 && childErrors.every(line => bootOutput.includes(line) && !serveMessage.includes(line)));
     const modelProbe = join(fakeBin, "model probe.md");
     const slashModel = "deepseek-ai/DeepSeek-V3.2";
     const modelList = [slashModel, "DeepSeek-V3.2", "gpt-6.2-sol", "persona-model", "unsafe;model", "org/unsafe;model"].map((model) => ({ model, provider: "Hugging Face", available: true }));
@@ -350,10 +362,9 @@ try {
     ok("Jcode startup failure in a nested directory reports the full absolute path for a long workspace",
       !!logPath && isAbsolute(logPath) && logPath.startsWith(join(workspaceRoot, ".cotal", "jcode") + "/")
         && logPath.length > 240 && jcodeMessage.includes("startup_failed"), String(jcodeFailure));
-    const jcodeErrors = ["invalid provider key", "run auth login to reauthenticate"];
     const privateOutput = readFileSync(logPath!, "utf8");
     ok("Jcode retains both child errors in its owner-only log and not in the refusal",
-      (statSync(logPath!).mode & 0o777) === 0o600 && jcodeErrors.every((line) => privateOutput.includes(line) && !jcodeMessage.includes(line)), jcodeMessage);
+      (statSync(logPath!).mode & 0o777) === 0o600 && childErrors.every(line => privateOutput.includes(line) && !jcodeMessage.includes(line)), jcodeMessage);
     const hermesFailure = await failedLaunch("hermes", "failed_hermes", ["--model", "test-model"]);
     ok("Hermes gateway exit fails instead of reporting joined", isCommandFailure(hermesFailure) && hermesFailure.message.includes("run auth login to reauthenticate"), String(hermesFailure));
     // The stand-in gateway subscribes as the plugin does: with the bridge token derived from the
@@ -1032,7 +1043,10 @@ try {
     if (!address || typeof address === "string") throw new Error("resume probe listener has no TCP address");
     const intake = await openTelemetryIntake();
     const childRun = (args: string[], measure = false): Promise<{ status: number | null; out: string; stdout: string; stderr: string }> => new Promise((resolve) => {
-      const env = { ...subEnv, CLAUDE_CONFIG_DIR: transcriptRoot, ...(measure ? { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } : {}) };
+      // Telemetry uses the OS home, not COTAL_HOME. Its .cotal would capture the implicit
+      // caller when RUNNER_TEMP is under the runner's home, and write outside the fixture.
+      const env = { ...subEnv, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, CLAUDE_CONFIG_DIR: transcriptRoot,
+        ...(measure ? { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } : {}) };
       const child = spawnProc(TSX, [join(import.meta.dirname, "..", "cotal.ts"), ...args], {
         cwd: callerRoot, env, stdio: ["ignore", "pipe", "pipe"],
       });
@@ -1070,6 +1084,9 @@ try {
           events[0].errorCode === "USAGE_INVALID" && events[0].errorMessage === null && events[0].errorStack === null &&
           !JSON.stringify(events).includes(shortId) && !JSON.stringify(events).includes(title));
       }
+      const settings = join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json");
+      ok("resume telemetry stays in the disposable OS home", statSync(settings).isFile());
+      assertScratchHeld(callerRoot, "resume probe caller after telemetry");
       for (const [label, id, explicit, expected] of [
         ["held implicit", heldId, false, 2],
         ["unheld implicit", unheldId, false, 2],

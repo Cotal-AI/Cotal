@@ -15,7 +15,7 @@
  */
 import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_MODEL_CHOICES, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
-  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_TURN_NOW, AGENT_CMD_USAGE,
+  AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_SESSION_STEER, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_TURN_NOW, AGENT_CMD_USAGE,
   AGENT_CLUSTER_URN, AGENT_COMMAND_STATE_DETAIL, AGENT_PROMPT_STATE_DETAIL, sentItemDefect,
   type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
   type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
@@ -25,24 +25,26 @@ import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frame
 import type { NativeActionRead, NativeCatalog, NativePanel, NativeState } from "./native.js";
 import { NativeReads, type NativeActionArgs } from "./native-session.js";
 import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
-import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
+import { PromptList, promptRefusal, promptStateDefect, type ClosedPrompt, type UnreachablePrompt } from "./prompts.js";
 import { conflictState, QueueSession, type QueueState } from "./queue-session.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
 import { SentList, type SentDetail, type SentRow } from "./sent-list.js";
 import { STEER_STATE_DETAIL, SteerKeys, steerKey, steerState, type SteerRun } from "./steer.js";
+import { SESSION_STEER_CALL_MS, SessionSteerKeys, sendSessionSteer, type SessionSteerItem } from "./session-steer.js";
 import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport } from "./transport.js";
 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
 export type Serves = Required<Omit<PresenceAgentEndpoint, "steerReach" | "steerAs">> & {
   readonly prompts: boolean;
   readonly endpoint: boolean;
-  /** Where a steer reaches the turn on this seat, and how its words show in the harness's own record.
-   *  Present only while the seat serves steer and says so: a page draws its control from these. */
+  /** Where a steer or a session steer can reach the turn on this seat, and how its words show in the
+   *  harness's own record. Present only while the seat serves one of them and says so: a page draws
+   *  its control from these. */
   readonly steerReach?: "next-request" | "tool-boundary";
   readonly steerAs?: "user" | "note";
 };
 
-const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false,
+const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, sessionSteer: false, options: false, setOption: false, nativeControls: false, nativeActions: false,
   turnNow: false, prompts: false };
 
 /** One open prompt as the list shows it. */
@@ -75,6 +77,15 @@ export interface SessionState {
   /** Why the payload rail's history was not read; those tool calls show by name and status only. */
   readonly payloadsUnread?: string;
   readonly prompts: readonly OpenPrompt[];
+  /** Prompts that were open or sent when the session lost the agent's prompts, with the words a
+   *  reader shows for them: can't be reached, or Cotal's connection to the agent was replaced. Each
+   *  state follows later replies about it. None is offered for an answer. Absent when there are none. */
+  readonly promptsUnreachable?: readonly UnreachablePrompt[];
+  /** Prompts whose outcome the session knows, with the outcome words, derived each time: first the
+   *  closed prompts the current list names, in the list's order, then known outcomes for prompts it
+   *  does not name (a replaced runtime's prompt, one a reply closed), newest closed first. Absent when there
+   *  are none; at most 32. Re-reading an unchanged list gives the same rows. */
+  readonly promptsClosed?: readonly ClosedPrompt[];
   /** Why the prompt list may be out of date. Never shown as an empty list. */
   readonly promptsStale?: string;
   readonly sent: readonly SentItem[];
@@ -107,13 +118,17 @@ export class NotServed extends Error {
   override readonly name = "NotServed";
 }
 
+// A row that claims both `steer` and `sessionSteer` is not one this reader trusts for either.
+const steering = (e: PresenceAgentEndpoint): boolean => (e.steer === true) !== (e.sessionSteer === true);
+
 export function servesOf(p: SeatPresence | undefined): Serves {
   const e = p?.agentEndpoint;
   if (!e || !p?.runtime) return NOTHING;
-  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
+  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true && e.sessionSteer !== true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true,
+    sessionSteer: e.sessionSteer === true && e.steer !== true,
     turnNow: e.turnNow === true, prompts: p.prompts !== undefined,
-    ...(e.steer === true && (e.steerReach === "next-request" || e.steerReach === "tool-boundary") ? { steerReach: e.steerReach } : {}),
-    ...(e.steer === true && (e.steerAs === "user" || e.steerAs === "note") ? { steerAs: e.steerAs } : {}) };
+    ...(steering(e) && (e.steerReach === "next-request" || e.steerReach === "tool-boundary") ? { steerReach: e.steerReach } : {}),
+    ...(steering(e) && (e.steerAs === "user" || e.steerAs === "note") ? { steerAs: e.steerAs } : {}) };
 }
 
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>
@@ -194,6 +209,7 @@ export class OwnerSession {
   private readonly promptList = new PromptList();
   private readonly tracker = new SentTracker(undefined, (id) => { this.pins.delete(id); this.adopted.delete(id); });
   private readonly steerKeys: SteerKeys;
+  private readonly sessionSteerKeys = new SessionSteerKeys();
   private readonly sentList = new SentList();
   private sentSource?: { pin: ProcessPin; generation: number };
   private readonly optionList = new OptionList();
@@ -309,7 +325,7 @@ export class OwnerSession {
   private observePresence(): SeatPresence | undefined {
     const p = this.transport.presence();
     const serves = servesOf(p);
-    this.promptList.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
+    this.promptList.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined, p?.runtime?.id);
     this.sentList.presence(serves.sent && p?.sent && p.runtime ? { runtime: p.runtime.id, seq: p.sent.seq } : undefined);
     this.optionList.presence(serves.options && p?.options && p.runtime ? { runtime: p.runtime.id, seq: p.options.seq } : undefined);
     this.native?.presence(p);
@@ -319,7 +335,8 @@ export class OwnerSession {
   /** Read the prompt list when presence shows it changed. A failed read leaves it stale. A read is
    *  taken again while the list is still dirty and something moved while it was out (presence, a
    *  reconnect), at most {@link LIST_READS_MAX} reads for one call, so no change is left unread for
-   *  want of a later event. `unavailable` means the process is gone, and takes its prompts with it. */
+   *  want of a later event. `unavailable` means the session can't reach the prompts now; it retires
+   *  the list ticket, and says nothing about whether a process exited. */
   async refreshPrompts(): Promise<void> {
     const list = this.promptList;
     await this.readList({
@@ -639,6 +656,22 @@ export class OwnerSession {
     return this.steered(id, text, { kind: "started" }, steer, pin, generation);
   }
 
+  /** Hand the owner's words once to the seat's harness session (SPEC 13.22 `session-steer`). Resolves
+   *  with what a page shows: sent, handed over, not known, or not sent and why. Pass the `key` of an
+   *  earlier send whose outcome is not known, with its text, to repeat it: the repeat is a lookup to
+   *  the process the key first went to, within 15 minutes, and never sends the words. A new send is
+   *  never made on its own. */
+  async sessionSteer(text: string, key?: string): Promise<SessionSteerItem> {
+    return sendSessionSteer(this.sessionSteerKeys, (args, pin) => this.transport.call(AGENT_CMD_SESSION_STEER, args, pin, SESSION_STEER_CALL_MS).then((a) => a.data),
+      text, () => this.need("sessionSteer", "a session steer"), key);
+  }
+
+  /** Whether a page may offer to repeat the send under `key`: its outcome is not known, no request
+   *  under it is out, and it is within its repeat window. */
+  sessionSteerRepeatable(key: string): boolean {
+    return this.sessionSteerKeys.repeatable(key);
+  }
+
   /** Queue the owner's words and images as a turn. Resolves with the item the seat queued. A turn
    *  the seat may have taken without naming its id stays in `sent` as `lost`, and the call rejects. */
   async turn(text: string, images: readonly TurnImage[] = []): Promise<SentItem> {
@@ -671,7 +704,7 @@ export class OwnerSession {
   /** The full prompt, refused when the reply names another prompt, its options repeat an id, its
    *  digest does not match, or its state is not a prompt state. A refused reply changes no state. A
    *  refusal that carries the prompt's state (a `failed-precondition` for a closed prompt) moves the
-   *  state on, and `unavailable` retires the prompts of the process asked, since it is gone.
+   *  state on, and `unavailable` drops the prompts of the runtime asked and retires its list ticket; it is no evidence of an exit.
    *
    *  The prompt's `state` is the most advanced one the session holds for it, whichever reply carried
    *  it (SPEC 13.22): a full read that answers an older snapshot than a list already showed comes
@@ -696,8 +729,14 @@ export class OwnerSession {
       if (why) throw new Error(`prompt ${id} is not shown: ${why}`);
       // Judged against the newest presence the reader has seen, whether or not a list read is out.
       this.observePresence();
-      // A full read from a process presence has replaced, or a call found gone, is not shown.
-      if (!this.promptList.holds(pin.runtimeId, ticket)) throw new Error(`prompt ${id} is not shown: it came from a process that is no longer the agent's`);
+      // A valid reply is evidence about its own runtime's prompt: a kept row of that runtime follows
+      // it, even when the reply is not shown as the agent's current prompt below.
+      this.promptList.record(id, out.prompt.state, pin.runtimeId);
+      // A full read from a runtime presence has replaced, or one a call could not reach, is not shown.
+      if (!this.promptList.holds(pin.runtimeId, ticket)) {
+        this.changed();
+        throw new Error(`prompt ${id} is not shown: it came from a runtime that is no longer the agent's`);
+      }
       const ranked = this.promptList.observe(id, out.prompt.state, pin.runtimeId, ticket, read);
       this.changed();
       return { ...out.prompt, state: ranked ?? out.prompt.state };
@@ -732,6 +771,9 @@ export class OwnerSession {
       const bad = promptStateDefect((out as { state?: unknown } | null)?.state);
       if (bad) throw new Error(`the answer to prompt ${id} was sent, but its reply is not used: ${bad}`);
       this.observePresence();
+      // Two steps: the kept row of the answering runtime always follows the reply, and `current` is
+      // filled only while that runtime still holds the agent's prompts.
+      this.promptList.record(id, out.state, pin.runtimeId);
       const current = this.promptList.observe(id, out.state, pin.runtimeId, ticket, read);
       return { process: { uid: pin.uid, runtimeId: pin.runtimeId }, state: out.state as PromptState, ...(current ? { current } : {}) };
     } catch (e) {
@@ -745,14 +787,17 @@ export class OwnerSession {
   }
 
   /** What a refused `prompt` or `prompt-answer` says about the prompt list: a `prompt-state` detail is
-   *  a snapshot to rank (SPEC 13.22), and `unavailable` means the process asked is gone with its
-   *  prompts. Both apply to the process the call went to, never to one that replaced it. */
+   *  a snapshot to rank (SPEC 13.22), and `unavailable` means the session can't reach that runtime's
+   *  prompts now, which retires the list ticket and says nothing about a process exit. Both apply to
+   *  the runtime the call went to, never to one that replaced it. */
   private promptRefused(id: string, e: unknown, pin: ProcessPin, ticket: number, read: number): void {
     if (!(e instanceof CallRefused)) return;
     const runtime = e.process?.runtimeId ?? pin.runtimeId;
     if (e.code === "unavailable") return this.promptList.gone(runtime, messageOf(e));
     const detail = e.details?.find((d) => d.kind === AGENT_PROMPT_STATE_DETAIL);
-    if (detail) this.promptList.observe(id, detail.state, runtime, ticket, read);
+    if (!detail) return;
+    this.promptList.record(id, detail.state, runtime);
+    this.promptList.observe(id, detail.state, runtime, ticket, read);
   }
 
   /** The seat's commands and skills. A reply from a process presence has replaced since the call
@@ -855,12 +900,14 @@ export class OwnerSession {
     this.queue.presence();
     const process = pinOf(presence);
     const stale = this.promptList.stale;
+    const unreachable = this.promptList.unreachable();
+    const closed = this.promptList.closed();
     const refused = this.log.refused + this.historyRefused;
     const waiting = this.log.waitingPayloads;
     const contradicted = this.log.contradicted + this.historyContradicted;
     return {
       ...(presence ? { presence } : {}), serves: servesOf(presence), ...(process ? { process } : {}),
-      frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
+      frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(unreachable.length ? { promptsUnreachable: unreachable } : {}), ...(closed.length ? { promptsClosed: closed } : {}), ...(stale ? { promptsStale: stale } : {}),
       sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentFresh(process) ? { readBackFresh: true } : {}),
       ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
       options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,

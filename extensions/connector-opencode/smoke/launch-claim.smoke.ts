@@ -104,7 +104,7 @@ try {
       stderr.includes(`Install a supported OpenCode in place of ${oldBin},`) && !stderr.includes(shadow), result);
   });
 
-  await check("a failed boot retains complete private server output after exit", async () => {
+  await check("a failed boot keeps the server's output in the private boot log, and the launcher's own output carries none of it", async () => {
     const failedBoot = launch({ STUB_FAIL: "1" });
     const code = await failedBoot.exited;
     const logs = readdirSync(bootDir).filter((f) => /^probe\.[0-9a-f]{32}\.log$/.test(f));
@@ -112,7 +112,9 @@ try {
     const log = readFileSync(join(bootDir, logs[0]), "utf8");
     expect(log.includes("first-run dependency preparation") && log.includes("dependency install refused"), { log });
     expect((statSync(join(bootDir, logs[0])).mode & 0o777) === 0o600, { mode: statSync(join(bootDir, logs[0])).mode });
-    expect(failedBoot.out().includes(`boot log: ${join(bootDir, logs[0])}`) && failedBoot.out().trimEnd().endsWith("Last output: first-run dependency preparation | dependency install refused"), { out: failedBoot.out() });
+    expect((statSync(bootDir).mode & 0o077) === 0, { dirMode: statSync(bootDir).mode });
+    expect(failedBoot.out().includes(`boot log: ${join(bootDir, logs[0])}`) && !failedBoot.out().includes("dependency install refused")
+      && !failedBoot.out().includes("first-run dependency preparation"), { out: failedBoot.out() });
   });
 
   await check("OpenCode 2 without the idle opt-out refuses before starting a server", async () => {
@@ -127,17 +129,19 @@ try {
     const early = launch({ STUB_CLEAN_EXIT: "1" });
     const code = await early.exited;
     const last = early.out().split("\n").filter((line) => line.trim()).at(-1) ?? "";
-    expect(code === 1 && last.includes("OpenCode exited before its Cotal session was ready (code 0)") && last.endsWith("Last output: first-run dependency preparation | serve stopped early"), { code, last });
+    expect(code === 1 && last.includes("OpenCode exited before its Cotal session was ready (code 0)") && last.endsWith("Read the boot log for the server's output.")
+      && !early.out().includes("serve stopped early"), { code, last });
   });
 
-  await check("a boot the plugin refused ends on the plugin's own reason", async () => {
-    // The plugin logs why it will not start and exits 1 (a fresh state root under a principal with
-    // retained events, #6464). A host reads the launcher's final row as the cause (#6611).
+  await check("a boot the plugin refused names the boot log, which holds the reason, and repeats no line of the server's output", async () => {
+    // Any line on the server's pipes can be the native process's, whatever prefix it carries, so the
+    // final row points at the private boot log instead of quoting it.
     const reason = "Cannot start events for owner.probe: the broker retains events for this principal. Reuse the previous state root or launch with a new principal.";
     const refused = launch({ STUB_REFUSE: reason });
     const code = await refused.exited;
     const last = refused.out().split("\n").filter((line) => line.trim()).at(-1) ?? "";
-    expect(code === 1 && last.includes(`Last connector message: ${reason}`) && last.endsWith(reason), { code, last });
+    const logs = readdirSync(bootDir).map((f) => readFileSync(join(bootDir, f), "utf8")).join("\n");
+    expect(code === 1 && last.endsWith("Read the boot log for the server's output.") && !refused.out().includes(reason) && logs.includes(reason), { code, last });
   });
 
   await check("a first run exceeding the old 60-second abort still announces its session", async () => {

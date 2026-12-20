@@ -61,22 +61,26 @@ export function taskStop(host: () => TaskStopHost) {
 
   return {
     act,
-    /** Record what one tasks read listed, and offer each terminal row the stop, locked while it is
-     *  still the running turn's command. `listed` is Codex's own terminal list. */
-    listed(threadId: string, listed: unknown, rows: NativeTaskRow[], idOf: (processId: string) => string): void {
+    /** Offer each terminal row one tasks read listed the stop, locked while it is still the running
+     *  turn's command. `listed` is Codex's own terminal list. The terminal lookup changes only through
+     *  the returned commit, which runs once the lane admits the page. */
+    listed(threadId: string, listed: unknown, rows: NativeTaskRow[], idOf: (processId: string) => string): () => void {
+      const next = new Map<string, ListedTerminal & { threadId: string }>();
+      const commit = (): void => { for (const [id, terminal] of next) terminals.set(id, terminal); };
       const data = (listed as { data?: unknown } | undefined)?.data;
-      if (!Array.isArray(data)) return;
+      if (!Array.isArray(data)) return commit;
       for (const t of data as ({ processId?: unknown; itemId?: unknown } | null)[]) {
         if (typeof t?.processId !== "string" || !t.processId) continue;
         const id = idOf(t.processId);
         const row = rows.find((r) => r.id === id && r.taskType === "terminal");
         if (!row) continue;
         const terminal = { processId: t.processId, itemId: typeof t.itemId === "string" && t.itemId ? t.itemId : undefined, threadId };
-        terminals.set(id, terminal);
+        next.set(id, terminal);
         row.actions = inTurn(terminal)
           ? [{ action: "task-stop", availability: "locked", reason: "This is the running turn's command; interrupt the turn instead" }]
           : [{ action: "task-stop", availability: "enabled" }];
       }
+      return commit;
     },
     /** `item/completed` of a command on the seat's thread lets its terminal be stopped on its own. */
     observe(method: string, params?: Record<string, unknown>): void {

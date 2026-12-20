@@ -1126,13 +1126,31 @@ for (const [code, reason] of [[21, "Close programs using this installation befor
   });
 }
 
+// A deb or rpm without the system updater is installer-only: the native check answers unconfigured with the package-installer
+// reason (src-tauri/src/update_view.rs `disabled`, returned by linux_update.rs `snapshot` when the build is not packaged).
+const LINUX_INSTALLER_ONLY = { phase: "unconfigured", reason: "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer." } as const;
+
 test("Linux deb/rpm builds never request app replacement", async () => {
-  const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.165.0" } });
+  const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: LINUX_INSTALLER_ONLY });
   try {
     await a.emit("desktop-open-settings");
     await a.emit("desktop-hidden");
     assert.equal(a.node("restart-update").hidden, true);
     assert.equal(a.applyArgs.length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+// The packaged system updater offers its own install with an Update button that starts the system unit, never a replacement
+// of the app; nothing starts until it is pressed. This is the control the installer-only case above must not show.
+test("a Linux package with its system updater offers Update and starts nothing until it is pressed", async () => {
+  const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.165.0", policy: "on" } });
+  try {
+    await a.emit("desktop-open-settings");
+    await a.emit("desktop-hidden");
+    assert.equal(a.node("restart-update").hidden, false);
+    assert.equal(a.node("restart-update").textContent, "Update");
+    assert.equal(a.applyArgs.length, 0);
+    assert.ok(!a.nativeCalls.includes("app_update_download"));
   } finally { a.dom.window.close(); }
 });
 

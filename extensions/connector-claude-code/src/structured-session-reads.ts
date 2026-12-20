@@ -138,9 +138,10 @@ export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.P
         const rows = Array.from(resources, ([id, record]): NativeRows["sessions"] => record.id === currentId
           ? { id, title: record.title, scope: "project", actions: [{ action: "session-rename", availability: "enabled" }], updatedAt: record.updatedAt, state: "active", current: true }
           : { id, title: record.title, scope: "project", actions: [], updatedAt: record.updatedAt, state: record.state });
-        for (const row of rows) if (row.current) remember(row.id);
         await checkStore();
-        return page(query, coordinate("sessions", JSON.stringify(rows)), rows);
+        // The seat's own row id is remembered only once the lane admits this page.
+        const own = rows.filter((row) => row.current).map((row) => row.id);
+        return { ...page(query, coordinate("sessions", JSON.stringify(rows)), rows), commit: () => { for (const id of own) remember(id); } };
       }
       const sessionId = inputs ? [...resources].find(([, record]) => record.id === currentId)?.[0]
         : query.kind === "history" ? query.resourceId : undefined;

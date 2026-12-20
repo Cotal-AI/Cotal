@@ -205,8 +205,9 @@ function mcpControl(bridge: () => NativeBridge | undefined, id: Id, scope: Nativ
       const live = bridge();
       if (!live) throw new Error("the Hermes bridge is not started");
       const rows = mcpRows(await live.ask("native", { kind: "mcp" }), id, scope, scope === "managed" && live.nativeMcpWrites === true);
-      latest = new Map(rows.map((row) => [row.id, row]));
-      return page(query, digest(["mcp", rows]), rows);
+      // The lookup changes only once the lane admits this page.
+      const commit = (): void => { latest = new Map(rows.map((row) => [row.id, row])); };
+      return { ...page(query, digest(["mcp", rows]), rows), commit };
     },
     async act(live: NativeBridge, request: NativeActRequest): Promise<void> {
       await writeMcp(live, request, id, latest.get(request.resourceId));
@@ -271,10 +272,13 @@ export function hermesNative(bridge: () => NativeBridge | undefined, opts: { man
     },
     async sessions(query) {
       const read = sessionRows(await ask("native", { kind: "sessions" }));
-      if (query.position === undefined) sessions = read;
-      else for (const [k, v] of read) sessions.set(k, v);
       const rows = [...read.values()].map((s) => s.row);
-      return page(query, digest(["sessions", rows]), rows);
+      // The lookup changes only once the lane admits this page.
+      const commit = (): void => {
+        if (query.position === undefined) sessions = read;
+        else for (const [k, v] of read) sessions.set(k, v);
+      };
+      return { ...page(query, digest(["sessions", rows]), rows), commit };
     },
     async history(query) {
       const owned = query.resourceId === undefined ? undefined : sessions.get(query.resourceId);

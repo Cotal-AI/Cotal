@@ -98,6 +98,9 @@
   "implementations/cli/src/commands/up.ts": {
     "spawn(bin, natsArgs)": "Foreground broker attached to the invoking terminal."
   },
+  "implementations/cli/src/commands/update-linux-package.ts": {
+    "spawnSync(\"systemctl\", [\"--system\", \"--no-pager\", \"show\", ...args, UNIT(mode)])": "Linux-only package updater: systemd system-scope unit read."
+  },
   "implementations/cli/src/lib/broker-spawn.ts": {
     "spawn(program, args)": "Visibility is set by checked call sites; the detached broker is hidden and the foreground broker inherits the terminal."
   },
@@ -114,6 +117,9 @@
   "implementations/cli/src/lib/service-process.ts": {
     "spawn(started.program, [...started.args])": "POSIX service launch. Windows uses a separate native custodian that starts the process hidden."
   },
+  "implementations/manager/src/runtime/hosted-pty.ts": {
+    "spawnSync(systemctl, [\"--user\", \"show\", \"--property=Version\", \"--value\"])": "Linux systemd user scope probe; the call sits behind a process.platform !== \"linux\" return."
+  },
   "implementations/manager/src/vitals.ts": {
     "execFile(\"/sbin/mount\", [])": "macOS mount inspection."
   },
@@ -127,7 +133,7 @@
     "spawn(launch.command, launch.args)": "Generated seat launcher must inherit its runtime terminal."
   },
   "packages/seat/src/launcher.ts": {
-    "spawn(process.execPath, [custodianEntry(), RUN_MARKER_FLAG, run])": "Linux-only seat custodian bootstrap.",
+    "spawn(program!, args)": "Linux-only seat custodian bootstrap, through the hosted wrapper when there is one.",
     "spawnSync(\"sleep\", [\"0.025\"])": "Linux-only seat custodian wait."
   },
   "packages/workspace/src/connector-holder-identity.ts": {

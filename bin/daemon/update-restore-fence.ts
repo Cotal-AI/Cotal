@@ -5,8 +5,12 @@ import { RestoreAdmissionPending } from "@cotal-ai/cli/update";
 import { managerViaDaemon, openVerified } from "./client.js";
 import { EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { excludeLifetime } from "./lifetime.js";
+import { daemonWorkerSwitching } from "./update-switch-wait.js";
 
+/** This caller owns its own thirty-second deadline, so a service that is switching versions is one
+ *  more busy state its loop waits out rather than a wait nested inside it. */
 function retryable(error: unknown): boolean {
+  if (daemonWorkerSwitching(error)) return true;
   if (isCommandFailure(error)) return error.native?.code === "SEATS_ACTIVE" || error.native?.code === "GENERATION_PENDING" ||
     error.native?.code === "MANAGER_UNAVAILABLE" && /hosted Manager (?:did not confirm the generation request|still holds seats or cannot confirm an idle preservation fence)/.test(error.message);
   return false;
