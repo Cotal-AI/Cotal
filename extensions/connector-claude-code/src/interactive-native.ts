@@ -149,7 +149,8 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
    *  probe at each reader's hello learns: a change during a read would fence that read off. */
   const learn = (policy: Policy): void => {
     complete = policy.serversComplete === true;
-    const next = new Set<NativeKind>([...(policy.servers ? ["mcp" as const] : []), ...(policy.plugins ? ["extensions" as const] : []),
+    // A seat with a seat file always offers the MCP view: its saved rows come from the file.
+    const next = new Set<NativeKind>([...(policy.servers || savedFile ? ["mcp" as const] : []), ...(policy.plugins ? ["extensions" as const] : []),
       ...(policy.rewind ? ["checkpoints" as const] : []), ...BASE_KINDS]);
     const offered = new Set<NativeActionName>([...(policy.rewind ? REWIND_ACTIONS : []), ...(policy.renamable && titled ? ["session-rename" as const] : [])]);
     if ([...next].join() === [...kinds].join() && [...offered].join() === [...actions].join()) return;
@@ -220,10 +221,13 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       const f = served();
       if (query.kind === "checkpoints") return checkpointPage(f, salt, points, query);
       const policy = await readPolicy(f);
+      // Every successful policy read says whether the live list is complete, this one included.
+      complete = policy.serversComplete === true;
       if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined));
       if (query.kind !== "mcp") return nativePage(query, rows(query.kind, policy, salt));
       const next = new Map<string, LiveServer>(), nextSaved = new Map<string, SavedServer>();
-      let items = rows("mcp", policy, salt, next);
+      // Saved rows come from the file whether or not a live list is available; live rows join when one is.
+      let items = policy.servers || !savedFile ? rows("mcp", policy, salt, next) : [];
       if (savedFile) items = [...items, ...savedMcpRows(savedFile, [...next.values()], salt, nextSaved)].sort(byId);
       mcpIds = next;
       savedIds = nextSaved;

@@ -174,8 +174,13 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
         // never leaves the map empty or half-filled for a change that looks a row up.
         const next = new Map<string, LiveServer>();
         const nextSaved = new Map<string, SavedServer>();
-        const reply = await ask({ subtype: "mcp_status" });
-        items = mcpRows(reply, salt, next);
+        // Saved rows come from the file even when Claude Code gives no live list now.
+        let live: NativeRow[];
+        try { live = mcpRows(await ask({ subtype: "mcp_status" }), salt, next); } catch (e) {
+          if (!savedFile) throw e;
+          live = [];
+        }
+        items = live;
         if (savedFile) items = [...items, ...savedMcpRows(savedFile, [...next.values()], salt, nextSaved)].sort(byId);
         mcpIds = next;
         savedIds = nextSaved;

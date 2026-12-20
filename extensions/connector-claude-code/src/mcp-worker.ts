@@ -7,10 +7,10 @@ import {
   MeshAgent,
   orientationCard,
   stalledInboxNotice,
-  launchConsent,
   type HookEvent,
   type ToolResult,
 } from "@cotal-ai/connector-core";
+import { interactiveSeatConsent } from "./seat-consent.js";
 import { createClaudeEventPlane, type ClaudeEventHolder, type ClaudeEventPlane } from "./claude-events.js";
 import { commandTurns } from "./commands.js";
 import { openCommandFeed, type CommandFeed } from "./command-feed.js";
@@ -87,8 +87,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     withholdProcessCwd: true,
     onceClaimBound: true,
     commands: dispatcher,
-    // A seat with a control socket is one Cotal launched, so its launch env carries the consent.
-    mcpConsent: launchConsent(env),
+    // Only Cotal's own launch of this seat reads the consent; a link or a hand configuration is off.
+    mcpConsent: interactiveSeatConsent(env),
     naming: claudeNaming(env, config.model),
     ...(handoff ? { handoff: handoff.agent } : {}),
   });
