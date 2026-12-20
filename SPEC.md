@@ -8951,8 +8951,9 @@ consumes the value and never passes it to the harness as an argument.
   a list only when its `seq` is not below the highest it already took for that `runtime.id`, and
   drops a reply from a runtime presence no longer shows for the agent. Presence that stops showing
   the agent's prompts, or `unavailable` on a call, means the reader can no longer reach those prompts;
-  neither proves the process exited, and the same runtime may list them again. Presence under another
-  runtime means the agent was restarted (§6), which also says nothing about the old process.
+  neither proves a process exited, and the same runtime may list them again. Presence under another
+  runtime means Cotal's connection to the agent was replaced: a runtime id names the endpoint process
+  and the lifecycle (§6), so a new one proves neither a restart nor an exit.
 - A reader of `sent` keeps, per runtime, the list with the highest `seq`, drops a lower one, and
   starts over on a list with another `runtime.id`. A list at an equal `seq` with other content is the
   agent's fault: the reader keeps the first and reads again. An item it showed and a later valid list
