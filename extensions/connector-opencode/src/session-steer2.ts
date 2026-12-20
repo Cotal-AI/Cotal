@@ -134,14 +134,18 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
     if (!w || session !== w.session || item?.type !== "user") return;
     w.done({ state: "queued", ...(admittedChanged(item, w.text) ? { changed: true } : {}) });
   };
-  /** Hold the seat busy for one `POST`. Released on OpenCode's answer, or on its idle report. */
-  const hold = (session: string): { release(): void; unanswered(): void } => {
+  /** Hold the seat busy for one `POST`, and keep its message id passed through Cotal's prompt hook,
+   *  which OpenCode can still run after the client stopped waiting. Released on OpenCode's answer, or
+   *  on its idle report. */
+  const hold = (session: string, messageId: string): { release(): void; unanswered(): void } => {
     const released = deps.hook();
+    deps.passThrough.add(messageId);
     let probe: ReturnType<typeof setTimeout> | undefined;
     const entry = {
       release: () => {
         if (!held.delete(entry)) return;
         clearTimeout(probe);
+        deps.passThrough.delete(messageId);
         released();
         if (held.size === 0) for (const w of [...settledWaiters]) w();
       },
@@ -184,14 +188,14 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
 type Waiting = Map<string, { session: string; text: string; done(s: SessionSteerSignal): void }>;
 
 /** The dispatcher. The `POST` runs until OpenCode answers it or its own time limit passes: the lane's
- *  abort detaches the waiter only. The message id stays passed through until the `POST` settles, so
- *  Cotal's prompt hook lets it in whatever the order of reply and event. */
+ *  abort detaches the waiter only. The message id stays passed through while the seat is held busy,
+ *  so Cotal's prompt hook lets it in whatever the order of reply and event. */
 function sessionSteerDispatcher(
   deps: SessionSteer2Deps,
   unsupported: () => string | undefined,
   waiting: Waiting,
   admitted: (messageId: string, session: unknown, item: AdmittedItem | undefined) => void,
-  hold: (session: string) => { release(): void; unanswered(): void },
+  hold: (session: string, messageId: string) => { release(): void; unanswered(): void },
   watch: (f: () => void) => void,
 ): SessionSteerDispatcher {
   return {
@@ -208,9 +212,8 @@ function sessionSteerDispatcher(
       const detach = (): void => { waiting.delete(messageId); };
       // Listen first, then write: the enqueue event can come before the reply.
       waiting.set(messageId, { session, text, done: (s) => { detach(); resolve(s); } });
-      deps.passThrough.add(messageId);
       signal.addEventListener("abort", detach, { once: true });
-      const busy = hold(session);
+      const busy = hold(session, messageId);
       deps.api<{ data?: AdmittedItem & { id?: unknown; sessionID?: unknown } } | undefined>(
         `/api/session/${encodeURIComponent(session)}/prompt`,
         { method: "POST", body: JSON.stringify({ id: messageId, text, delivery: "steer" }) },
@@ -228,7 +231,7 @@ function sessionSteerDispatcher(
           detach();
           reject(refusedBeforeHooks(e) ? new SessionSteerRefused((e as Error).message) : e);
         },
-      ).finally(() => deps.passThrough.delete(messageId));
+      );
     }),
   };
 }

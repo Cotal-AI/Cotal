@@ -236,10 +236,13 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   const lost = await send(r).p.catch((e: unknown) => e);
   await flush();
   check("a POST whose own time limit passed is unknown, and the count stays held", lost instanceof Error && !(lost instanceof SessionSteerRefused) && r.seat.hooks === 1);
+  const id = r.posts.at(-1)!.body.id;
+  check("after the POST timed out, Cotal's prompt hook still passes that id through", promptHookPassThrough(r.passThrough, id, false));
   r.seat.idle = true;
   await new Promise((res) => setTimeout(res, 2_100));
   await flush();
-  check("control: OpenCode's idle report releases it", r.seat.hooks === 0 && r.seat.idleAsks >= 1);
+  check("control: OpenCode's idle report releases the count, and the id is no longer passed through",
+    r.seat.hooks === 0 && r.seat.idleAsks >= 1 && !promptHookPassThrough(r.passThrough, id, false));
 }
 {
   const r = rig();
