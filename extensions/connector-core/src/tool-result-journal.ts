@@ -144,9 +144,8 @@ export class ToolResultJournal {
    * Open an entry for a call the frontier admitted. A second START for the same call does NOT
    * reopen or re-audience it: the set is fixed at the first one, and a repeat is the connector
    * saying the same thing twice rather than a new decision. That holds for a call whose entry this
-   * journal still holds and for one whose entry it removed before retention let it go, by the
-   * entry count or by a revocation; a
-   * call it has expired is past its bounds and opens again.
+   * journal still holds and for one whose entry it removed before retention let it go, by the entry
+   * count or by a revocation. A call it has expired is past its bounds and opens again.
    */
   start(o: ToolResultStart): boolean {
     this.#purge();
