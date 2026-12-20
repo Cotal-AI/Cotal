@@ -775,10 +775,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       if (promptHookPassThrough(sessionSteerPassThrough, e.messageID, controller.signal.aborted || quiescing || agent.quiesced)) return;
       activeNativeHooks++;
       try {
-        await turnEnd;
-        if (!batch.open) await agent.takeChosen("automatic", (preview) => preview);
-        const prefix = batch.inject();
-        if (prefix !== undefined) e.prompt.text = `${prefix}\n\n${e.prompt.text}`;
+        await carryIntoNativePrompt({ turnEnd: () => turnEnd, batch, agent }, e.prompt);
       } finally {
         activeNativeHooks--;
       }
@@ -1143,6 +1140,19 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
       break;
     }
   }
+}
+
+/** What a native prompt carries: once the last out-of-band close is read, the held role requests it
+ *  takes and the inbox batch, ahead of the owner's text. */
+async function carryIntoNativePrompt(seat: {
+  turnEnd(): Promise<void> | undefined;
+  batch: Pick<SurfacedBatch, "open" | "inject">;
+  agent: Pick<MeshAgent, "takeChosen">;
+}, prompt: { text: string }): Promise<void> {
+  await seat.turnEnd();
+  if (!seat.batch.open) await seat.agent.takeChosen("automatic", (preview) => preview);
+  const prefix = seat.batch.inject();
+  if (prefix !== undefined) prompt.text = `${prefix}\n\n${prompt.text}`;
 }
 
 /** One session steer's hold on the seat: a native hook counted and the idle gate told, from the
