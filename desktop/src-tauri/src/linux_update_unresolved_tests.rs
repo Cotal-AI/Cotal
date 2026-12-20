@@ -1,0 +1,97 @@
+//! The window's `unresolved` field, against the worker's gate. The worker refuses an install when last-install.json names a
+//! run other than last-installed.json's and that run did not end installed (only a pointer proves an install). The window
+//! words the pause from the same predicate and from nothing else: the field is display only, and the worker's gate stays
+//! the only enforcement. Three states from the same files: a run stopped before the install command (equal pointers, the
+//! latest run never ended), the gated state, and a proven install. The landed reader tests in linux_update_read.rs are not
+//! touched.
+use crate::linux_update_read::read_view;
+use crate::linux_update_record::UnitAnswer;
+use crate::update_view::UpdateView;
+use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
+
+const WINDOW: &str = "0.206.0";
+const P: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const U: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A folder this test created, removed when the test ends.
+struct State(PathBuf);
+impl Drop for State {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn state() -> State {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("cotal-linux-unresolved-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+    fs::create_dir_all(dir.join("runs")).unwrap();
+    State(dir)
+}
+
+fn put(state: &State, name: &str, text: &str) { fs::write(state.0.join(name), text).unwrap(); }
+
+fn pointer(id: &str) -> String { format!("{{\"kind\":\"cotal-linux-package-update-pointer\",\"schema\":1,\"run\":\"{id}\"}}") }
+
+/// P: an install that ended installed, 0.205.0 to the window's version.
+fn proven(id: &str, started: u64) -> String {
+    format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{id}\",\"mode\":\"scheduled\",\"started\":{started},\
+\"state\":\"ended\",\"stage\":\"install\",\"outcome\":\"installed\",\"code\":null,\"changed\":\"yes\",\"installedBefore\":\"0.205.0\",\
+\"candidate\":\"{WINDOW}\",\"installedAfter\":\"{WINDOW}\",\"resolvedBy\":null,\"ended\":{}}}", started + 1)
+}
+
+/// A run that never ended, at `stage`: at install it may have changed the system; before it nothing was installed.
+fn running(id: &str, started: u64, stage: &str) -> String {
+    let changed = if stage == "install" { "maybe" } else { "no" };
+    format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{id}\",\"mode\":\"scheduled\",\"started\":{started},\
+\"state\":\"running\",\"stage\":\"{stage}\",\"outcome\":null,\"code\":null,\"changed\":\"{changed}\",\"installedBefore\":\"{WINDOW}\",\
+\"candidate\":\"0.207.0\",\"installedAfter\":null,\"resolvedBy\":null,\"ended\":null}}")
+}
+
+fn view(state: &State) -> UpdateView { read_view(&state.0, WINDOW, || true, || false, |_| UnitAnswer::Read { active_state: "inactive".into(), invocation_id: String::new() }) }
+
+/// The field as it crosses to the window: present and true, or absent (never false, so an older reader's JSON is unchanged).
+fn unresolved(view: &UpdateView) -> Option<bool> {
+    serde_json::to_value(view).unwrap().get("unresolved").map(|value| value.as_bool().expect("unresolved is a boolean"))
+}
+
+#[test]
+fn a_run_stopped_before_the_install_command_is_unconfirmed_but_not_unresolved() {
+    let state = state();
+    put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+    put(&state, &format!("runs/{U}.json"), &running(U, 2000, "download"));
+    put(&state, "last-install.json", &pointer(P));
+    put(&state, "last-installed.json", &pointer(P));
+    let view = view(&state);
+    assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", None), "the gate lets the next install through here");
+}
+
+#[test]
+fn an_install_the_last_install_pointer_names_and_no_pointer_proves_is_unresolved() {
+    let state = state();
+    put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+    put(&state, &format!("runs/{U}.json"), &running(U, 2000, "install"));
+    put(&state, "last-install.json", &pointer(U));
+    put(&state, "last-installed.json", &pointer(P));
+    let view = view(&state);
+    assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", Some(true)), "the gate refuses here");
+}
+
+#[test]
+fn an_install_that_ended_installed_with_a_lagging_last_installed_pointer_is_unresolved() {
+    let state = state();
+    put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+    put(&state, &format!("runs/{U}.json"), &proven(U, 2000));
+    put(&state, "last-install.json", &pointer(U));
+    put(&state, "last-installed.json", &pointer(P));
+    let view = view(&state);
+    assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", Some(true)), "only a pointer proves an install");
+}
+
+#[test]
+fn control_a_proven_install_is_not_unresolved() {
+    let state = state();
+    put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+    put(&state, "last-install.json", &pointer(P));
+    put(&state, "last-installed.json", &pointer(P));
+    let view = view(&state);
+    assert_ne!(view.phase, "unconfirmed");
+    assert_eq!(unresolved(&view), None);
+}

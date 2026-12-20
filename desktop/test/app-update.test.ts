@@ -510,6 +510,44 @@ test("Linux keeps a running check visible before it knows the version", async ()
   assert.equal(homeAppUpdateSummary(checking, true, "Update", "linux"), undefined);
 });
 
+// An earlier install whose result was never confirmed pauses automatic installs: the worker refuses `unresolved`. The reader
+// marks exactly that state `unresolved: true` (the gate's own predicate, display only); the phase stays 'unconfirmed'. Only
+// then does the window say the updates are paused, with automatic installs on, and offer "Install as administrator", which
+// starts the administrator unit. An 'unconfirmed' without the field (a run stopped before the install command) is not paused.
+const PAUSED = "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.";
+async function resolveAction(): Promise<(state: AppUpdate) => { label: string; mode: string } | undefined> {
+  const module = await appUpdateModule();
+  assert.equal(typeof module.linuxResolveAction, "function", "app-update exports linuxResolveAction(state)");
+  return module.linuxResolveAction as (state: AppUpdate) => { label: string; mode: string } | undefined;
+}
+test("Linux says automatic updates are paused, and offers Install as administrator, only when the result is unresolved", async () => {
+  const parse = await linuxBoundary();
+  const pending = parse({ phase: "unconfirmed", unresolved: true, policy: "on" }, "linux");
+  assert.ok(pending, "the boundary accepts unconfirmed with unresolved true");
+  assert.deepEqual(renderLinux(pending), { text: PAUSED, state: "unconfirmed" });
+  assert.deepEqual((await resolveAction())(pending!), { label: "Install as administrator", mode: "admin-install" });
+});
+
+test("Linux with automatic updates off and an unresolved result shows the unconfirmed sentence with the same administrator install", async () => {
+  const parse = await linuxBoundary();
+  const pending = parse({ phase: "unconfirmed", unresolved: true, policy: "off" }, "linux");
+  assert.ok(pending);
+  assert.deepEqual(renderLinux(pending), { text: resultSentence("unconfirmed"), state: "unconfirmed" });
+  assert.deepEqual((await resolveAction())(pending!), { label: "Install as administrator", mode: "admin-install" });
+});
+
+test("control: an unconfirmed result that is not unresolved offers no administrator install and is not paused", async () => {
+  const parse = await linuxBoundary();
+  const resolve = await resolveAction();
+  const plain = parse({ phase: "unconfirmed", policy: "on" }, "linux");
+  assert.ok(plain);
+  assert.equal(resolve(plain!), undefined);
+  assert.notEqual(renderLinux(plain).text, PAUSED);
+  assert.equal(parse({ phase: "unconfirmed", unresolved: "yes", policy: "on" }, "linux"), undefined, "unresolved is a boolean or absent");
+  for (const phase of ["available", "current", "idle", "failed", "installing", "ready"] as const)
+    assert.equal(resolve({ phase, version: "0.207.0", reason: "network" } as AppUpdate), undefined, phase);
+});
+
 test("Linux offers another check when the package result is unconfirmed", async () => {
   const parse = await linuxBoundary();
   const view = { phase: "unconfirmed", policy: "on" };

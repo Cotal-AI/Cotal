@@ -18,7 +18,7 @@
  *  R2  RED: each `reconcile` case reads its expected word through reconcileRun;
  *  R3  RED: each `attribution` case reads its expected word, run and newest run through attributeStart;
  *  R4  RED: each reading gives exactly its outcome, error code and exit: installed 0, up to date 0, newer available on a check 0,
- *      refused opted-out or held 2, a failure that changed nothing 5, anything unproven 3, an administrator's refusal
+ *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, anything unproven 3, an administrator's refusal
  *      PERMISSION_DENIED 2; every row's error code is compared exactly, an absent one included;
  *  R5  RED: the entry's sentences for the reading words it uses, its refusal sentences and its refusal remedy equal the shared
  *      cases' `sentences`, `failureSentences`, `refusalSentences` and `refusalRemedies`, word for word;
@@ -29,6 +29,10 @@
  *  R11 the flag the pick reads, three ways: present picks the administrator unit; positively absent picks the plain install; a
  *      missing state folder, or a flag in a folder the account cannot search, is unknown and picks no unit. NOT REACHED as root,
  *      where no folder is closed to the account.
+ *  R12 RED: only a pointer proves an install (the window's rule, linux_update_read.rs): a run that ended installed is reported
+ *      installed only when last-installed.json names it. With last-installed still naming the run before it, the reading is
+ *      unconfirmed (exit 3), never installed. resultOf gets the pointer it read as a third argument, { lastInstalled: <run id> },
+ *      and the same file with a pointer naming it stays installed as a control;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -41,8 +45,8 @@ import { exitCode, type ErrorCode, type Outcome } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
-const EXPECTED_CELLS = 8;
-const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 66, reconcile: 9, attribution: 15 };
+const EXPECTED_CELLS = 9;
+const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 68, reconcile: 9, attribution: 15 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -67,7 +71,7 @@ interface RunsModule { parseRunFile(name: string, text: string): Reading }
 interface ReadingModule {
   reconcileRun(file: unknown, unit: unknown): Reading;
   attributeStart(input: unknown): Reading;
-  resultOf(reading: Reading, file?: unknown): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string };
+  resultOf(reading: Reading, file?: unknown, pointers?: { readonly lastInstalled?: string }): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string };
   readonly LINUX_UPDATE_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>>;
   readonly LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>>;
@@ -83,6 +87,7 @@ const names = {
   r6: "every well-formed run file with changed maybe is unknown, exit 3, whatever its outcome word",
   r10: "the entry's unit pick equals the shared installMode rows, and only the administrator units may prompt",
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
+  r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -115,6 +120,7 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
     { label: "newer_available_on_check", ...own("parse: newer available"), outcome: "ok", exit: 0 },
     { label: "refused_opted_out", ...own("parse: refused opted-out"), outcome: "refused", code: "LIFECYCLE_BLOCKED", exit: 2 },
     { label: "refused_held", ...own("parse: refused held"), outcome: "refused", code: "LIFECYCLE_BLOCKED", exit: 2 },
+    { label: "refused_unresolved", ...own("parse: refused unresolved"), outcome: "refused", code: "LIFECYCLE_BLOCKED", exit: 2 },
     { label: "failed_changed_nothing", ...own("parse: failed network before install"), outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
     { label: "failed_at_install", ...own("parse: failed install at the install stage"), outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "interrupted", ...own("parse: interrupted, resolved by a later run"), outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
@@ -129,7 +135,7 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
 function sentencePairs(fixture: Fixture, reading: ReadingModule): readonly [string | null | undefined, string | null | undefined][] {
   const words = ["ready", "current", "available", "unconfirmed"];
   const failures = ["signature", "network", "metadata", "install", "unsupported"];
-  const refusals = ["opted-out", "held", "administrator-refused"];
+  const refusals = ["opted-out", "held", "unresolved", "administrator-refused"];
   const remedies = ["administrator-refused"];
   return [
     ...words.map(word => [reading.LINUX_UPDATE_SENTENCES?.[word], fixture.sentences[word]] as [string | undefined, string | undefined]),
@@ -182,6 +188,19 @@ try {
     console.log(`  COUNT changed_maybe files=${maybes.length} wrong=${wrongMaybes}`);
     if (maybes.length === 0) notReached(names.r6, "the shared cases hold no well-formed file with changed maybe");
     else cell(names.r6, wrongMaybes === 0);
+  }
+
+  {
+    const installed = fileOf(fixture, "parse: installed");
+    const run = String(installed.run), other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const read = (lastInstalled: string | undefined) => {
+      try { return reading?.resultOf({ reading: "latest-run-of-mode", run }, installed, lastInstalled === undefined ? {} : { lastInstalled }); } catch { return undefined; }
+    };
+    const proven = read(run), lagging = read(other), absent = read(undefined);
+    const unconfirmed = (got: ReturnType<typeof read>) => got?.outcome === "unknown" && got.code === "OPERATION_UNKNOWN" && exitCode(got.outcome, got.code) === 3
+      && got.message === fixture.sentences.unconfirmed;
+    console.log(`  COUNT pointer_proof proven_ok=${proven?.outcome === "ok" ? 1 : 0} lagging_unconfirmed=${unconfirmed(lagging) ? 1 : 0} absent_unconfirmed=${unconfirmed(absent) ? 1 : 0}`);
+    cell(names.r12, proven?.outcome === "ok" && unconfirmed(lagging) && unconfirmed(absent));
   }
 
   const unit = await load<UnitModule>("update-linux-unit.js");
