@@ -16,7 +16,7 @@ import { promoteAccepted } from "./turn-ledgers.js";
 /** The bridge capability that carries a soft interrupt's id and serves its cancel by id. */
 export const SOFT_INTERRUPT_IDS = "soft_interrupt_ids";
 
-type Ledgers = Pick<HostTurnState, "surfacedIds" | "native" | "hostRun">;
+type Ledgers = Pick<HostTurnState, "surfacedIds" | "native" | "hostRun" | "hostTurnOpen">;
 type Settler = Pick<MeshAgent, "drainInboxDeliveries" | "releaseInFlight">;
 
 /** One handover: its inbox keys, and the release of their reservation. */
@@ -42,30 +42,34 @@ export class SoftHandovers {
     this.open.delete(id);
   }
 
-  /** `soft_interrupt_injected` named these ids: each delivery joins the turn running now, the one
-   *  the daemon added it to, whose end settles it. Ids of other senders are not this host's. */
-  injected(clientIds: unknown): void {
+  /** `soft_interrupt_injected` named these ids at `point`: each delivery joins the turn the daemon
+   *  added it to, whose end settles it. `turn_start` is always a native turn, since a host run starts
+   *  from the host's own message; any other point is the host run's only while its turn is open on
+   *  the wire. Ids of other senders are not this host's. */
+  injected(clientIds: unknown, point?: unknown): void {
     if (!Array.isArray(clientIds)) return;
+    const toHostRun = point !== "turn_start" && this.host.hostTurnOpen === true;
     for (const id of clientIds) {
       const h = typeof id === "string" ? this.open.get(id) : undefined;
       if (!h) continue;
       this.open.delete(id);
-      if (this.host.hostRun) for (const key of h.keys) this.hostTaken.add(key);
-      promoteAccepted(this.host, h.keys);
+      if (toHostRun) for (const key of h.keys) this.hostTaken.add(key);
+      promoteAccepted(this.host, h.keys, toHostRun);
       h.release();
     }
   }
 
-  /** A turn ended. The ids no injection named yet are cancelled by id. An id an injection names
-   *  before the reply belongs to that turn; every other one is released unacked, so the drive sends
-   *  its deliveries again as an ordinary prompt. Says whether any was released. */
+  /** A turn ended. The ids no injection named yet are cancelled by id. Only the cancel's answer
+   *  releases: an id still unnamed when it arrives is released unacked, so the drive sends its
+   *  deliveries again as an ordinary prompt. Without an answer the words may still be queued in
+   *  Jcode, so the handover stays open until an injection names it, the connection is replaced or
+   *  the seat stops. Says whether any was released. */
   async cancelUnnamed(client: JcodeClient | undefined, session: string | undefined): Promise<boolean> {
     const ids = [...this.open.keys()];
-    if (!ids.length) return false;
-    if (client && session) {
-      await client.request({ req: "cancel_soft_interrupts", session_id: session, client_ids: ids } as Parameters<JcodeClient["request"]>[0])
-        .catch(() => undefined);
-    }
+    if (!ids.length || !client || !session) return false;
+    const answer = await client.request({ req: "cancel_soft_interrupts", session_id: session, client_ids: ids } as Parameters<JcodeClient["request"]>[0])
+      .catch(() => undefined);
+    if ((answer as { ev?: unknown } | undefined)?.ev !== "soft_interrupts_cancelled") return false;
     const left = ids.filter((id) => this.open.has(id));
     for (const id of left) this.refused(id);
     return left.length > 0;

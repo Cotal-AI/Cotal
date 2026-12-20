@@ -23,12 +23,13 @@ const settleKeys = (agent: Settler, keys: string[], ack: boolean): void => {
   agent.releaseInFlight(keys);
 };
 
-/** Record accepted keys with the turn running now, which took them: a dispatched host run, else the
- *  native turn. A key is never recorded twice: each recorded key is one ack at a boundary. */
-export function promoteAccepted(host: Ledgers, keys: readonly string[]): void {
+/** Record accepted keys with the turn that took them: the host run when `toHostRun`, which defaults
+ *  to whether one is dispatched, else the native turn. A key is never recorded twice: each recorded
+ *  key is one ack at a boundary. */
+export function promoteAccepted(host: Ledgers, keys: readonly string[], toHostRun = host.hostRun): void {
   const known = new Set([...host.surfacedIds, ...host.native.ids]);
   const fresh = [...new Set(keys)].filter((key) => !known.has(key));
-  (host.hostRun ? host.surfacedIds : host.native.ids).push(...fresh);
+  (toHostRun ? host.surfacedIds : host.native.ids).push(...fresh);
 }
 
 /** Whether either ledger holds `key`. */

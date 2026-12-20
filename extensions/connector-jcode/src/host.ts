@@ -220,6 +220,7 @@ export async function runJcodeHost(): Promise<void> {
   hostState.sessionId = undefined;
   hostState.driving = false;
   hostState.hostRun = false;
+  hostState.hostTurnOpen = false;
   hostState.turnActive = false;
   hostState.briefed = false;
   hostState.initialized = false;
@@ -695,7 +696,6 @@ export async function runJcodeHost(): Promise<void> {
 
   const finishHostIdleTurn = async (): Promise<void> => {
     await hostState.steerSettled;
-    releaseUnansweredSteers();
     await commitSteeredIfHostIdle();
     if (!sessionBusy() && !hostState.reconnecting && hasDriveWork()) void drive();
   };

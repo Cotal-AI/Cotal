@@ -51,6 +51,8 @@ export interface HostTurnState {
   driving: boolean;
   /** The host's own run() waits on the session's turn: from its send until runPrompt closes the run. */
   hostRun: boolean;
+  /** The host run's turn is open on the wire: from its send until its `turn_done` frame. */
+  hostTurnOpen?: boolean;
   turnActive: boolean;
   briefed: boolean;
   initialized: boolean;
@@ -311,7 +313,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // This is the dispatch boundary. Once run() is invoked, a close or timeout cannot prove the
     // model rejected it, so never retry it.
     hostState.pendingKickoff = undefined;
-    hostState.hostRun = true;
+    hostState.hostRun = hostState.hostTurnOpen = true;
     hostState.hostRunStopped = false;
     const ownSend = ++hostState.plainSends;
     const dispatched = turnClient!.run(hostState.sessionId!, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
@@ -469,7 +471,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
 
   /** The end of a host-owned turn: its presence, then the next drive or the paced retry. */
   const endHostTurn = async (turnClient: JcodeClient | undefined): Promise<void> => {
-    hostState.hostRun = hostState.turnActive = false;
+    hostState.hostRun = hostState.hostTurnOpen = hostState.turnActive = false;
     // Keep dispatch owned until the terminal presence write has selected this turn's yields.
     // Otherwise the next message can be accepted before that queued idle settles its goals.
     // The recovering client owns the one post-close redrive. An old turn that finishes after
@@ -944,7 +946,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // Jcode names the turn that took each handed-over delivery; that turn's end settles it.
     connected.on("soft_interrupt_injected", (event: ApiEvent) => {
       if (connected !== hostState.client || !("session_id" in event) || event.session_id !== hostState.sessionId) return;
-      handovers.injected((event as { client_ids?: unknown }).client_ids);
+      const { client_ids: ids, point } = event as { client_ids?: unknown; point?: unknown };
+      handovers.injected(ids, point);
     });
   };
 

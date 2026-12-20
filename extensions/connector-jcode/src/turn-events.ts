@@ -14,9 +14,9 @@ type TurnDone = { session_id: string; success?: boolean; stop_reason?: unknown }
 export function watchTurnEvents(
   connected: JcodeClient,
   hostState: HostTurnState,
-  deps: Pick<HostTurnDeps, "agent" | "closeEventRun" | "relayTurnCondition" | "finishHostIdleTurn" | "publishInboundHealth">,
+  deps: Pick<HostTurnDeps, "agent" | "closeEventRun" | "relayTurnCondition" | "finishHostIdleTurn" | "publishInboundHealth" | "releaseUnansweredSteers">,
 ): void {
-  const { agent, closeEventRun, relayTurnCondition, finishHostIdleTurn, publishInboundHealth } = deps;
+  const { agent, closeEventRun, relayTurnCondition, finishHostIdleTurn, publishInboundHealth, releaseUnansweredSteers } = deps;
   let tuiTurnError: { sessionId: string; error: Error } | undefined;
   // Any stop Jcode reported for the native turn, whatever its reason: such a turn did not end cleanly.
   let nativeStop: { sessionId: string; reason: string } | undefined;
@@ -59,7 +59,7 @@ export function watchTurnEvents(
   connected.on("turn_stopped", (event: AnyApiEvent) => {
     if (event.ev !== "turn_stopped" || !hostState.sessionId || event.session_id !== hostState.sessionId) return;
     // The host's own run closes from run(); its stop decides only the deliveries Jcode named into it.
-    if (hostState.hostRun) return void (hostState.hostRunStopped = true);
+    if (hostState.hostTurnOpen) return void (hostState.hostRunStopped = true);
     nativeStop = { sessionId: hostState.sessionId, reason: String(event.reason) };
     if (event.reason === "failure")
       tuiTurnError = { sessionId: hostState.sessionId, error: new Error("Jcode reported that the terminal turn failed.") };
@@ -70,11 +70,13 @@ export function watchTurnEvents(
     // request's answer, which its own observer settles, never a turn's error.
     if (typeof (event as { reply_to?: unknown }).reply_to === "number") return;
     const error = new HarnessError(String(event.code ?? "internal"), String(event.message ?? "harness error"));
-    if (hostState.turnActive && !hostState.hostRun && hostState.sessionId &&
+    // After the host run's turn_done, an error is a later native turn's, though run() has not settled.
+    const native = !hostState.hostTurnOpen;
+    if (hostState.turnActive && native && hostState.sessionId &&
         ("session_id" in event || tuiTurnError?.sessionId !== hostState.sessionId))
       tuiTurnError = { sessionId: hostState.sessionId, error };
     // A native turn's failure releases its own deliveries, whatever a waiting host prompt holds.
-    if (!hostState.hostRun) settleNative(hostState, agent, "release");
+    if (native) settleNative(hostState, agent, "release");
     if (hostState.driving) return;
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
@@ -98,9 +100,14 @@ export function watchTurnEvents(
       // The host's own turn closes its run when run() settles, with the error if it failed. Jcode
       // sends a failed turn's error just before its turn_done, so closing here would close that turn
       // as finished.
-      if (!hostState.hostRun) endNativeTurn(event as TurnDone);
+      if (!hostState.hostTurnOpen) endNativeTurn(event as TurnDone);
       else if ((event as TurnDone).success === false) hostState.hostRunStopped = true;
+      // The host run's turn is closed on the wire: a later injection is another turn's.
+      hostState.hostTurnOpen = false;
       tuiTurnError = nativeStop = undefined;
+      // Each turn's end, host or native, cancels what no injection named. An advisory idle between
+      // a host run's tool rounds is not an end.
+      releaseUnansweredSteers();
       idle();
     }
   });
