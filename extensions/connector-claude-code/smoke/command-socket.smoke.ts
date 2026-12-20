@@ -220,6 +220,16 @@ async function refusals(feed: CommandFeed, path: string): Promise<void> {
   old.child.kill("SIGTERM");
   check("an old Claude is not version skew", !("commandIssue" in await status()));
 
+  // One exact-release parser for the feed and the plan card: a prerelease or a fourth part is refused
+  // with its own words, and an exact release at the floor is taken.
+  for (const claude of ["2.1.330-rc.1", "2.1.330.1"]) {
+    const pre = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude });
+    const why = `Claude Code reported version ${claude}, which is not an exact release`;
+    check(`a hello from Claude Code ${claude} is refused as not an exact release`, JSON.stringify(JSON.parse(pre.reply)) === JSON.stringify({ op: "refused", reason: why }) && feed.claudeVersion?.() === undefined, pre.reply);
+  }
+  const exact = await rawHello(path, { op: "hello", mod: CONNECTOR_VERSION, claude: "2.1.330" });
+  check("control: a hello from Claude Code 2.1.330 is taken, and the feed reports that version", JSON.parse(exact.reply).op === "ready" && feed.claudeVersion?.() === "2.1.330", exact.reply);
+
   const unsubscribe = feed.streamCompactions("connected-session", () => {}, () => {});
   const skew = await rawHello(path, { op: "hello", mod: "0.0.1", claude: "2.1.400" });
   const cause = `the mod is 0.0.1 and the server is ${CONNECTOR_VERSION}; reload the plugin or restart the session`;

@@ -8,7 +8,7 @@ import { AGENT_CONTRACTS, type CotalEndpoint, type FirstCommand, type McpConsent
 import { createCommandLane, FIRST_COMMAND_READY_MS, servedCommands, type CommandDispatcher, type CommandQueue } from "./agent-commands.js";
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
-import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "./prompt-desk.js";
+import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptAnswerers, type PromptDesk } from "./prompt-desk.js";
 import { steerHandler, steerLaneFor } from "./agent-steer.js";
 import type { SteerAttachment } from "./steer-lane.js";
 import { optionHandlers, optionLaneFor } from "./agent-options.js";
@@ -86,7 +86,9 @@ async function prepareContracts(): Promise<void> {
  * puts the model and variant an owner's `set-model` switched the harness to on the agent's card;
  * without it the card takes them as they are. `policed` names the role whose `modelPolicy` the agent launched under, and then every
  * `set-model` is refused. `authed` says the seat's connection authenticates its owner; only then does
- * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22). MCP changes are served only while it is
+ * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22). `promptAnswerers`
+ * `"owner"` serves the prompt commands to caller authority `owner` only, for a personally connected
+ * conversation; the default also serves a `grant` caller. MCP changes are served only while it is
  * authenticated and the endpoint's live connection is protected (TLS on the socket, or a loopback
  * server), read on each request.
  *
@@ -99,7 +101,7 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; mcpConsent?: McpConsent },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   await (contractsReady ??= prepareContracts());
@@ -111,7 +113,7 @@ export async function openAgentEndpoint(
       opts.warn(msg);
     } catch { /* a logger that throws stops nothing */ }
   };
-  const desk = createPromptDesk(ep, warn);
+  const desk = createPromptDesk(ep, warn, opts.promptAnswerers);
   let showSent = (): void => {};
   // A store opened again under this runtime starts above every `seq` an earlier one used, and records
   // each step, so a reader never sees a lower counter for one runtime (SPEC 13.22).

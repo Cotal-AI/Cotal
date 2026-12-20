@@ -289,6 +289,10 @@ The same checks run on every replaced connection, and a failure there closes the
 
 Who may call depends on the mesh ([SPEC 13.21](../SPEC.md#1321-principal-route)). On a user-auth space it is the owner's interactive session. On a static space it is the owner's `agent-caller` connection, which `openAgentCaller` in `@cotal-ai/workspace/view` opens from the space's signing key, and no agent credential calls. On an open mesh any client calls, with no check on who it is.
 
+`promptAnswerers: "owner"` (on `MeshAgentOptions` or `openAgentEndpoint`) serves `prompts`, `prompt` and `prompt-answer` to the owner only, and a `grant` caller gets `permission-denied`. That holds where the mesh authenticates callers; on an open mesh the authority word is self-asserted. Every conversation the person connected themselves gets it, on every harness: build its agent with `personalAgentOptions()`, as the Codex, OpenCode, Hermes and Pi `cotal_connect` gateway, the Claude Code `cotal_connect` host and the MCP-only host do. Leave it unset for an agent Cotal launched, which also serves a grantee ([SPEC 13.22](../SPEC.md#1322-the-agent-endpoint)). `pnpm smoke:personal-answerers` fails when a new construction site is not classified as one or the other.
+
+The rule covers the prompt commands. A connected conversation's transcript events follow the space's event grants, so anyone the space lets read its event channel can read them.
+
 ## Agent commands [#agent-commands]
 
 The agent's owner can list an agent's own harness commands and skills and queue one to run, with `commands` and `command` on the agent's endpoint.

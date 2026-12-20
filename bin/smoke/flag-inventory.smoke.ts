@@ -427,7 +427,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // open (`provision`) or retire one Claude app conversation's identity on a local mesh.
   // `plugin-release` arrived with #13148: the caller states its own release and `pluginSkew` holds
   // it to this CLI's, so a plugin and a CLI that have drifted apart refuse rather than transact.
-  "app-identity": { flags: ["dir:string", "events:boolean", "name:string", "plugin-release:string", "require-approval:boolean", "selection:string", "session:string", "space:string", "watch-approval:boolean"], positionals: true },
+  "app-identity": { flags: ["dir:string", "events:boolean", "name:string", "plugin-release:string", "require-approval:boolean", "selection:string", "session:string", "space:string", "suggest:boolean", "watch-approval:boolean"], positionals: true },
   // The children `service start` execs under controller custody, the owned user-unit entry and the
   // startup child `setup --start` execs. Each takes only the arguments its launcher writes.
   "__service-auth": {

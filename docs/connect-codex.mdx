@@ -142,6 +142,8 @@ A registration that requires events refuses that option.
 
 For a conversation you started in Codex CLI or the ChatGPT desktop app's **Codex** view, run `cotal setup` on the same computer and select **Codex** to install the local plugin. Open a new conversation and ask, "Connect to Cotal as `codex_chat`." If Codex shows an approval link, open it, check the space and requested permissions, and approve. A local space without user sign-in doesn't use the approval page.
 
+On a signed-in space, only you, the owner, can read and answer the prompts of a chat you connected yourself: a grantee gets `permission-denied`. On an open mesh no caller is authenticated. That covers the prompts. The chat's activity on its event channel follows the space's read permissions.
+
 If the plugin reports that the message queue method is unavailable, update Codex and open a new conversation. For the desktop app's regular **ChatGPT** view, use the [hosted ChatGPT connector](connect-chatgpt.mdx) instead.
 
 `cotal setup` installs the Cotal plugin into Codex with `codex plugin marketplace add` and `codex plugin add`.

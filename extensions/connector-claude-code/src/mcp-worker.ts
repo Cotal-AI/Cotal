@@ -96,7 +96,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   plane = armed ? createClaudeEventPlane(agent, config, env) : undefined;
   events = plane?.events;
 
-  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn });
+  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn, claudeVersion: () => feed?.claudeVersion?.() });
   const hooks = launchedSessionHooks(prompts, claude, warn, {
     bindPermission: (onResolve) => surface.bindPermission(onResolve),
     onPermissionSettled: () => surface.onLatchCleared(),

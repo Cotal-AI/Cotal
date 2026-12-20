@@ -193,9 +193,17 @@ console.log("\nclaude cells");
   check("a value with ${ and a reference are refused field-unsupported; a literal value maps",
     refused instanceof McpRefused && refused.reason === "field-unsupported" && refRefused instanceof McpRefused
     && (claudeServerConfig({ name: "a", server: { transport: "stdio", command: "s", env: { T: { value: "v" } } } }) as { env: Record<string, string> }).env.T === "v");
-  check("setServersVerdict: errors win, then added, then removed; a reply without lists is silent",
-    setServersVerdict({ added: ["a"], removed: [], errors: { a: "x" } }, "a") === "error" && setServersVerdict({ added: ["a"], removed: [] }, "a") === "added"
-    && setServersVerdict({ added: [], removed: ["a"] }, "a") === "removed" && setServersVerdict({}, "a") === "silent");
+  const verdicts = {
+    errorsOnly: setServersVerdict({ errors: { a: "x" } }, "a"),
+    errorsWithLists: setServersVerdict({ added: [], removed: [], errors: { a: "x" } }, "a"),
+    addedAndErrors: setServersVerdict({ added: ["a"], removed: [], errors: { a: "x" } }, "a"),
+    added: setServersVerdict({ added: ["a"], removed: [] }, "a"),
+    removed: setServersVerdict({ added: [], removed: ["a"] }, "a"),
+    noLists: setServersVerdict({}, "a"),
+  };
+  check("setServersVerdict: errors without the lists is error, added plus errors is added-failed, then added, then removed; a reply without lists is silent",
+    verdicts.errorsOnly === "error" && verdicts.errorsWithLists === "error" && verdicts.addedAndErrors === "added-failed"
+    && verdicts.added === "added" && verdicts.removed === "removed" && verdicts.noLists === "silent", verdicts);
 }
 console.log("\nclaude seat file");
 const UID = "a".repeat(26);

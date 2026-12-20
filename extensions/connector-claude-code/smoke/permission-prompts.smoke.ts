@@ -4,10 +4,10 @@
  * Claude's hook events, in the shape Claude sends them, drive the shipped prompt module and its
  * launched-session transport against the shipped prompt desk. An answer is a `prompt-answer` call on
  * the desk's own handler, a hook's connection closing is its close signal aborting, and the relay's
- * receipt is the control server's `onReply`. Covered: every row of the report table, the identity
- * cases where a name and an input are not an identity, the scopes, Claude's questions as forms, the
- * dialog left to the terminal, an input over the content limit, a full desk, no desk, the Windows
- * gate, the session end, and the existing hook consumer getting every other event whole and once.
+ * receipt is the control server's `onReply`. Covered: every row of the report table, that no
+ * `PostToolBatch` settles a prompt, the scopes, Claude's questions as forms, a plan as a card (offered only through a command-feed hello reporting an exact release at the 2.1.330 floor, and still answerable once that reader leaves), an
+ * input over the content limit, a full desk, no desk, the Windows gate, the session end, and the
+ * existing hook consumer getting every other event whole and once.
  *
  * The last cells run the real hook entry in its own process against the real control server: a held
  * permission answered after more than 2 s, a hook killed while its prompt is open, the hook's Windows
@@ -19,7 +19,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { chmodSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -29,6 +29,9 @@ import { controlEndpoint, startControlServer, type HookEvent, type MeshAgent, ty
 import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/src/prompt-desk.js";
 import { createClaudeHandle } from "../src/hooks.js";
 import { createClaudePrompts, launchedSessionHooks, type HookConsumer } from "../src/prompts.js";
+import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
+import { deniedTurnStop, followUpStop, followUpSubmit, planKept, type HookRecord } from "./_plan-evidence.js";
+import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 
 const { check, finish } = createSuite();
 const flush = async (): Promise<void> => {
@@ -65,7 +68,7 @@ interface World {
   deskWarnings: string[];
 }
 
-function world(opts: { platform?: NodeJS.Platform; served?: boolean } = {}): World {
+function world(opts: { platform?: NodeJS.Platform; served?: boolean; claude?: string | null; claudeVersion?: () => string | undefined } = {}): World {
   let seq = 0;
   const ep = { nextPromptsSeq: () => ++seq, setPromptsPresence: async () => {}, maxPayload: 1 << 20 } as unknown as CotalEndpoint;
   const deskWarnings: string[] = [], moduleWarnings: string[] = [];
@@ -73,6 +76,7 @@ function world(opts: { platform?: NodeJS.Platform; served?: boolean } = {}): Wor
   const prompts = createClaudePrompts({
     desk: () => (opts.served === false ? undefined : desk), warn: (m) => moduleWarnings.push(m),
     ...(opts.platform ? { platform: opts.platform } : {}),
+    ...(opts.claudeVersion ? { claudeVersion: opts.claudeVersion } : opts.claude === null ? {} : { claudeVersion: () => opts.claude ?? "2.1.340" }),
   });
   const claude = createClaudeHandle();
   const handled: HookEvent[] = [], told: HookEvent[] = [];
@@ -154,7 +158,6 @@ const isSent = (s: PromptState | undefined, delivery: "unconfirmed" | "delivered
 const closedAs = (s: PromptState | undefined, outcome: Record<string, unknown>) =>
   s?.kind === "closed" && Object.entries(outcome).every(([k, v]) => isDeepStrictEqual((s.outcome as Record<string, unknown>)[k], v));
 const NONE = { tie: "none" };
-const SUBJECT = { tie: "subject", effect: "proceed" };
 
 // ---- Claude's hook events ---------------------------------------------------------------------
 
@@ -205,8 +208,12 @@ console.log("\nthe report table");
   const { h, id } = await hold(w, permission({ command: "b" }));
   fire(w, batch([bash("b")]));
   await flush();
-  check("open, a batch matches: withdrawn with a sighting tied to the subject, and the hook gets {}",
-    closedAs(state(w, id), { kind: "withdrawn", seen: SUBJECT }) && isDeepStrictEqual(h.output, {}) && h.reached === true, { state: state(w, id), h });
+  check("open, a batch lists a call with its name and input: nothing settles, the prompt stays open and the hook prints nothing",
+    isOpen(state(w, id)) && h.output === undefined, { state: state(w, id), h });
+  fire(w, stop());
+  await flush();
+  check("... control: the turn end closes it withdrawn, seen none, and the hook gets {}",
+    closedAs(state(w, id), { kind: "withdrawn", seen: NONE }) && isDeepStrictEqual(h.output, {}), state(w, id));
 }
 {
   const w = world();
@@ -228,7 +235,11 @@ for (const [option, note, out] of [["allow", undefined, ALLOW_OUT], ["deny", "no
   check(`sent ${option}: sent, delivered on the receipt, and the answer's reply says so`, isSent(state(w, id), "delivered", option) && isSent((await reply).state, "delivered", option), state(w, id));
   fire(w, batch([bash("d")]));
   await flush();
-  check(`sent ${option}, a batch matches: unconfirmed with a sighting tied to the subject`, closedAs(state(w, id), { kind: "unconfirmed", seen: SUBJECT }), state(w, id));
+  check(`sent ${option}, a batch lists the call: no settlement, the prompt stays sent, delivered`, isSent(state(w, id), "delivered", option), state(w, id));
+  fire(w, stop());
+  await flush();
+  check(`... and the turn end settles it unconfirmed, seen none, keeping the accepted answer`,
+    closedAs(state(w, id), { kind: "unconfirmed", seen: NONE }) && (state(w, id) as { outcome: { answer?: { option?: string } } }).outcome.answer?.option === option, state(w, id));
 }
 {
   const w = world();
@@ -249,18 +260,20 @@ for (const [option, note, out] of [["allow", undefined, ALLOW_OUT], ["deny", "no
   await flush();
   check("sent deny, the subagent's turn ended: unconfirmed, seen none", closedAs(state(w, sub.id), { kind: "unconfirmed", seen: NONE }), state(w, sub.id));
 }
-for (const then of ["a batch matches", "the turn ends"] as const) {
+{
   const w = world();
   const { h, id } = await hold(w, permission({ command: "f" }));
   void answer(w, id, "allow");
   await flush();
   dieBeforeReceipt(w, h);
   await flush();
-  check(`sent, the hook closed after the write with no receipt: stays sent, unconfirmed (then ${then})`, isSent(state(w, id), "unconfirmed", "allow"), state(w, id));
-  fire(w, then === "a batch matches" ? batch([bash("f")]) : stop());
+  check("sent, the hook closed after the write with no receipt: stays sent, unconfirmed, never withdrawn", isSent(state(w, id), "unconfirmed", "allow"), state(w, id));
+  fire(w, batch([bash("f")]));
   await flush();
-  check(`... and ${then}: unconfirmed, ${then === "a batch matches" ? "with a sighting tied to the subject" : "seen none"}`,
-    closedAs(state(w, id), { kind: "unconfirmed", seen: then === "a batch matches" ? SUBJECT : NONE }), state(w, id));
+  check("... a batch that lists the call changes nothing", isSent(state(w, id), "unconfirmed", "allow"), state(w, id));
+  fire(w, stop());
+  await flush();
+  check("... and the turn end settles it unconfirmed, seen none", closedAs(state(w, id), { kind: "unconfirmed", seen: NONE }), state(w, id));
 }
 {
   // The desk calls `deliver` in the step that accepts an answer. A close that reaches the module first
@@ -283,54 +296,41 @@ for (const then of ["a batch matches", "the turn ends"] as const) {
   check("end with nothing attempted and the hook's connection gone: nothing is written", writes.length === 0, writes);
 }
 
-// ---- a refused call -------------------------------------------------------------------------------
-// Claude lists a call a deny refused in its batch, with the deny's message as the call's result.
-console.log("\na call the deny refused");
-for (const note of ["not this one", undefined]) {
+// ---- no batch settles a prompt ------------------------------------------------------------------
+// A batch names calls by tool and input. Another request can carry the same tool and input, so a
+// batch is never evidence about one prompt: every shape below leaves every prompt as it was.
+console.log("\nno PostToolBatch settles a prompt");
+{
   const w = world();
-  const { h, id } = await hold(w, permission({ command: "r" }));
-  void answer(w, id, "deny", note);
+  const open1 = await hold(w, permission({ command: "s" }));
+  const open2 = await hold(w, permission({ command: "s" }));
+  const denied = await hold(w, permission({ command: "r" }));
+  const allowed = await hold(w, permission({ command: "a" }));
+  const sub = await hold(w, permission({ command: "s" }, { agent_id: "agent-5" }));
+  void answer(w, denied.id, "deny", "no");
+  void answer(w, allowed.id, "allow");
   await flush();
-  receipt(w, h);
-  fire(w, batch([{ ...bash("r"), tool_response: note ?? "Permission denied." }]));
+  receipt(w, denied.h);
+  receipt(w, allowed.h);
   await flush();
-  check(`sent deny${note ? " with a note" : ""}, the batch lists the refused call with the deny's message as its result: no sighting, the prompt stays sent`,
-    isSent(state(w, id), "delivered", "deny"), state(w, id));
+  const before = [open1, open2, denied, allowed, sub].map((x) => JSON.stringify(state(w, x.id)));
+  for (const ev of [
+    batch([bash("s"), bash("s")]), batch([bash("s")]), batch([{ ...bash("r"), tool_response: "no" }]), batch([{ ...bash("r"), tool_response: "ran" }]),
+    batch([bash("a")]), batch([bash("s")], { agent_id: "agent-5" }), batch([{ tool_name: "Bash", tool_input: { command: "s", extra: 1 } }]), batch([]),
+  ]) fire(w, ev);
+  await flush();
+  const after = [open1, open2, denied, allowed, sub].map((x) => JSON.stringify(state(w, x.id)));
+  check("twins, a refused call, a call that ran, a subagent's batch, another input and an empty batch: no prompt moves",
+    isDeepStrictEqual(before, after) && [open1, open2, sub].every((x) => x.h.output === undefined), { before, after });
+  check("... no answered prompt is withdrawn: the deny and the allow stay sent, delivered",
+    isSent(state(w, denied.id), "delivered", "deny") && isSent(state(w, allowed.id), "delivered", "allow"), [state(w, denied.id), state(w, allowed.id)]);
   fire(w, stop());
   await flush();
-  check(`... and the turn end closes it unconfirmed, seen none`, closedAs(state(w, id), { kind: "unconfirmed", seen: NONE }), state(w, id));
+  check("... control in the same world: the main thread's turn end closes the open ones withdrawn and the answered ones unconfirmed, seen none, and leaves the subagent's open",
+    closedAs(state(w, open1.id), { kind: "withdrawn", seen: NONE }) && closedAs(state(w, open2.id), { kind: "withdrawn", seen: NONE })
+      && closedAs(state(w, denied.id), { kind: "unconfirmed", seen: NONE }) && closedAs(state(w, allowed.id), { kind: "unconfirmed", seen: NONE }) && isOpen(state(w, sub.id)),
+    [open1, open2, denied, allowed, sub].map((x) => state(w, x.id)));
 }
-{
-  const w = world();
-  const p1 = await hold(w, permission({ command: "s" }));
-  const p2 = await hold(w, permission({ command: "s" }));
-  void answer(w, p1.id, "deny", "no");
-  await flush();
-  receipt(w, p1.h);
-  fire(w, batch([{ ...bash("s"), tool_response: "no" }]));
-  await flush();
-  check("the refused call is no sighting for a waiting twin either: P2 stays open", isOpen(state(w, p2.id)) && p2.h.output === undefined, state(w, p2.id));
-  fire(w, batch([{ ...bash("s"), tool_response: "no" }], { agent_id: "agent-5" }));
-  fire(w, batch([{ ...bash("s"), tool_response: "(Bash completed with no output)" }]));
-  await flush();
-  check("an entry with the key and another result is a sighting: P1 unconfirmed and P2 withdrawn, each tied to the subject",
-    closedAs(state(w, p1.id), { kind: "unconfirmed", seen: SUBJECT }) && closedAs(state(w, p2.id), { kind: "withdrawn", seen: SUBJECT }), [state(w, p1.id), state(w, p2.id)]);
-}
-{
-  const w = world();
-  const sub = await hold(w, permission({ command: "t" }, { agent_id: "agent-6" }));
-  const main = await hold(w, permission({ command: "t" }));
-  void answer(w, main.id, "deny", "no");
-  await flush();
-  receipt(w, main.h);
-  fire(w, batch([{ ...bash("t"), tool_response: "no" }], { agent_id: "agent-6" }));
-  await flush();
-  check("a refusal is recognized only in its own scope: the same result in a subagent's batch is a sighting there",
-    closedAs(state(w, sub.id), { kind: "withdrawn", seen: SUBJECT }) && isSent(state(w, main.id), "delivered", "deny"), [state(w, sub.id), state(w, main.id)]);
-}
-
-// ---- a name and an input are not an identity ----------------------------------------------------
-console.log("\nthe identity cases");
 {
   const w = world();
   const { h, id } = await hold(w, permission({ command: "deploy" }));
@@ -344,57 +344,7 @@ console.log("\nthe identity cases");
   await flush();
   check("the delayed batch: the turn end first closes the prompt unconfirmed, seen none, and the late batch changes nothing",
     closedAs(before, { kind: "unconfirmed", seen: NONE }) && isDeepStrictEqual(state(w, id), before), { before, after: state(w, id) });
-  check("... and meets no live prompt, so the desk is told nothing about a closed one", !w.deskWarnings.some((m) => m.includes("is closed")), w.deskWarnings);
-}
-{
-  const w = world();
-  const p1 = await hold(w, permission({ command: "twin" }));
-  const p2 = await hold(w, permission({ command: "twin" }));
-  p1.h.conn.abort();
-  await flush();
-  fire(w, batch([bash("twin")]));
-  await flush();
-  check("a closed prompt's batch meets a waiting twin: P1 stays withdrawn, seen none",
-    closedAs(state(w, p1.id), { kind: "withdrawn", seen: NONE }), state(w, p1.id));
-  check("... and P2 closes withdrawn with a sighting tied to the subject, its hook given {} so its terminal dialog still answers",
-    closedAs(state(w, p2.id), { kind: "withdrawn", seen: SUBJECT }) && isDeepStrictEqual(p2.h.output, {}), { s: state(w, p2.id), out: p2.h.output });
-}
-for (const name of ["a call a rule allowed", "the previous turn's batch"]) {
-  const w = world();
-  const { h, id } = await hold(w, permission({ command: "same" }));
-  fire(w, batch([bash("same")]));
-  await flush();
-  check(`${name}, with the key of a waiting prompt: withdrawn with a sighting tied to the subject, and the hook gets {}`,
-    closedAs(state(w, id), { kind: "withdrawn", seen: SUBJECT }) && isDeepStrictEqual(h.output, {}), state(w, id));
-}
-{
-  const w = world();
-  const one = await hold(w, permission({ command: "n" }));
-  fire(w, batch([bash("n"), bash("n")]));
-  await flush();
-  check("more entries than prompts: two entries, one live prompt, one sighting tied to the subject",
-    closedAs(state(w, one.id), { kind: "withdrawn", seen: SUBJECT }) && !w.deskWarnings.some((m) => m.includes("is closed")), { s: state(w, one.id), warnings: w.deskWarnings });
-  const p1 = await hold(w, permission({ command: "m" }));
-  const p2 = await hold(w, permission({ command: "m" }));
-  fire(w, batch([bash("m")]));
-  await flush();
-  check("fewer: one entry, two live prompts with its key, and each gets the same report",
-    closedAs(state(w, p1.id), { kind: "withdrawn", seen: SUBJECT }) && closedAs(state(w, p2.id), { kind: "withdrawn", seen: SUBJECT }), [state(w, p1.id), state(w, p2.id)]);
-}
-{
-  const w = world();
-  const input = { command: "keep", description: "keep it" };
-  const { h, id } = await hold(w, permission(input));
-  fire(w, batch([{ tool_name: "Bash", tool_input: { ...input, command: "keep " } }, { tool_name: "Read", tool_input: input }], { agent_id: "agent-3" }));
-  fire(w, batch([{ tool_name: "Bash", tool_input: input }], { agent_id: "agent-3" }));
-  fire(w, batch([{ tool_name: "Bash", tool_input: { ...input, timeout: 1 } }, { tool_input: input }]));
-  fire(w, batch([]));
-  await flush();
-  check("a batch with no entry for a waiting prompt's key (another input, tool or scope, a call with no name, no calls) changes nothing",
-    isOpen(state(w, id)) && h.output === undefined, state(w, id));
-  fire(w, batch([{ tool_name: "Bash", tool_input: { description: "keep it", command: "keep" } }]));
-  await flush();
-  check("the key is the canonical input: the same input written in another key order matches", closedAs(state(w, id), { kind: "withdrawn", seen: SUBJECT }), state(w, id));
+  check("... and the desk is told nothing about a closed one", !w.deskWarnings.some((m) => m.includes("is closed")), w.deskWarnings);
 }
 
 // ---- scopes -------------------------------------------------------------------------------------
@@ -403,13 +353,13 @@ console.log("\nscopes");
   const w = world();
   const main = await hold(w, permission({ command: "x" }));
   const sub = await hold(w, permission({ command: "x" }, { agent_id: "agent-1" }));
-  fire(w, batch([bash("x")], { agent_id: "agent-1" }));
+  fire(w, subagentStop("agent-1"));
   await flush();
-  check("a main-thread call and a subagent call with the same name and input: the subagent's batch settles only its own prompt",
-    closedAs(state(w, sub.id), { kind: "withdrawn", seen: SUBJECT }) && isOpen(state(w, main.id)), [state(w, main.id), state(w, sub.id)]);
-  fire(w, batch([bash("x")]));
+  check("a main-thread call and a subagent call with the same name and input: the subagent's turn end settles only its own prompt",
+    closedAs(state(w, sub.id), { kind: "withdrawn", seen: NONE }) && isOpen(state(w, main.id)), [state(w, main.id), state(w, sub.id)]);
+  fire(w, stop());
   await flush();
-  check("... and the main thread's batch settles the main thread's", closedAs(state(w, main.id), { kind: "withdrawn", seen: SUBJECT }), state(w, main.id));
+  check("... and the main thread's turn end settles the main thread's", closedAs(state(w, main.id), { kind: "withdrawn", seen: NONE }), state(w, main.id));
   const s2 = await hold(w, permission({ command: "y" }, { agent_id: "agent-2" }));
   const s3 = await hold(w, permission({ command: "y" }, { agent_id: "agent-3" }));
   const m = await hold(w, permission({ command: "y" }));
@@ -487,7 +437,7 @@ const askOut = (answers: Record<string, string>, questions: unknown = QUESTIONS)
   receipt(w, h);
   fire(w, batch([{ tool_name: "AskUserQuestion", tool_input: { questions: QUESTIONS } }]));
   await flush();
-  check("... and the call in a batch, listed with the input it asked with, is a sighting tied to the subject", closedAs(state(w, id), { kind: "unconfirmed", seen: SUBJECT }), state(w, id));
+  check("... the call in a batch settles nothing: it stays sent, delivered", isSent(state(w, id), "delivered", "submit"), state(w, id));
 }
 {
   const w = world();
@@ -497,9 +447,10 @@ const askOut = (answers: Record<string, string>, questions: unknown = QUESTIONS)
   const dismissed = denyOut("The user dismissed the question without answering.");
   check("a dismissed question denies the call with a message that says so", isDeepStrictEqual(h.output, dismissed), h.output);
   receipt(w, h);
-  fire(w, batch([{ tool_name: "AskUserQuestion", tool_input: { questions: QUESTIONS }, tool_response: dismissed.hookSpecificOutput.decision.message }]));
+  fire(w, { ...BASE, hook_event_name: "SessionEnd", reason: "other" });
   await flush();
-  check("... and the refused call in a batch is no sighting", state(w, id)?.kind === "sent", state(w, id));
+  check("... and the session end settles it unconfirmed with the dismissal kept, never withdrawn",
+    closedAs(state(w, id), { kind: "unconfirmed", seen: NONE }) && (state(w, id) as { outcome: { answer?: { option?: string } } }).outcome.answer?.option === "dismiss", state(w, id));
 }
 for (const [label, questions] of [["no questions", []], ["a question with no choices", [{ question: "Why?", header: "Why", options: [] }]], ["questions that are not a list", "red or blue"]] as const) {
   const w = world();
@@ -509,14 +460,185 @@ for (const [label, questions] of [["no questions", []], ["a question with no cho
     isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("AskUserQuestion")), { out: h.output, warnings: w.moduleWarnings });
 }
 
-// ---- what stays with the terminal ---------------------------------------------------------------
-console.log("\nwhat stays with Claude's dialog");
+// ---- a plan ---------------------------------------------------------------------------------------
+console.log("\na plan to approve");
+const PLAN_INPUT = { plan: "## Ship it\n1. edit\n2. test", planFilePath: "/home/u/.claude/plans/p.md" };
+const exitPlan = (input: unknown = PLAN_INPUT, extra: Record<string, unknown> = {}) => permission(input, { tool_name: "ExitPlanMode", ...extra });
 {
   const w = world();
-  const h = fire(w, permission({ plan: "1. edit" }, { tool_name: "ExitPlanMode" }));
+  const { h, id } = await hold(w, exitPlan());
+  const p = read(w, id);
+  check("ExitPlanMode opens a plan card: the injected plan as markdown, approve, and keep planning with a required note",
+    isDeepStrictEqual(p.content, {
+      kind: "plan", title: "Approve Claude's plan?",
+      body: { format: "markdown", text: PLAN_INPUT.plan },
+      options: [{ id: "approve", label: "Approve the plan", effect: "proceed" }, { id: "keep-planning", label: "Keep planning", effect: "refuse", note: "required" }],
+      source: { harness: "claude-code" },
+    }), p.content);
+  check("... the hook prints nothing while it is open", h.output === undefined);
+  void answer(w, id, "approve");
   await flush();
-  check("ExitPlanMode: {} at once and no prompt", isDeepStrictEqual(h.output, {}) && list(w).open.length === 0, { out: h.output, open: list(w).open.length });
+  check("... approve allows with updatedInput equal to Claude's own input",
+    isDeepStrictEqual(h.output, { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: PLAN_INPUT } } }), h.output);
 }
+{
+  const w = world();
+  const { h, id } = await hold(w, exitPlan());
+  let refused: unknown;
+  await answer(w, id, "keep-planning").catch((e) => (refused = e));
+  check("keep planning with no note is refused and the card stays open", (refused as { code?: string })?.code === "bad-request" && isOpen(state(w, id)) && h.output === undefined, { refused, s: state(w, id) });
+  void answer(w, id, "keep-planning", "split step 2 into unit and e2e");
+  await flush();
+  check("... with a note it denies, and the note is the message Claude reads", isDeepStrictEqual(h.output, denyOut("split step 2 into unit and e2e")), h.output);
+}
+// The version the plan card reads comes only from the command mod's hello on the real command feed.
+// Each case opens the feed, says hello the way the mod's reader does (or says nothing), proves the
+// hello reached the feed, and then fires the plan's permission at a module that reads its version
+// from that feed. The feed and the plan card share one exact-release parser and one 2.1.330 floor, so
+// a prerelease or a fourth part is refused at the hello itself.
+{
+  const helloOn = async (feed: CommandFeed, claude: string) => {
+    const sock = createConnection(commandSocketPath(process.pid));
+    await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
+    sock.write(`${JSON.stringify({ op: "hello", mod: CONNECTOR_VERSION, claude })}\n`);
+    for (let i = 0; i < 200 && feed.awaiting(); i++) await wait(10);
+    await wait(20);
+    return sock;
+  };
+  for (const [label, claude, card] of [
+    ["no reader has said hello", undefined, false],
+    ["the reader reports 2.1.330-rc.1", "2.1.330-rc.1", false],
+    ["the reader reports 2.1.330.1", "2.1.330.1", false],
+    ["the reader reports 2.1.329", "2.1.329", false],
+    ["the reader reports 2.1.330", "2.1.330", true],
+  ] as const) {
+    const feed = await openCommandFeed(process.pid, { warn: () => {} });
+    try {
+      const sock = claude === undefined ? undefined : await helloOn(feed, claude);
+      if (claude === undefined) check(`plan, through a command-feed hello: ${label}: the feed is still waiting for a reader`, feed.awaiting() && feed.claudeVersion?.() === undefined);
+      else if (card) check(`plan, through a command-feed hello: ${label}: the feed is ready and reports exactly that version`,
+        !feed.awaiting() && feed.unsupported() === undefined && feed.claudeVersion?.() === claude, { unsupported: feed.unsupported(), reported: feed.claudeVersion?.() });
+      else check(`plan, through a command-feed hello: ${label}: the hello reached the feed, which refused it naming that exact version, and reports none`,
+        !feed.awaiting() && (feed.unsupported() ?? "").includes(claude) && feed.claudeVersion?.() === undefined, { unsupported: feed.unsupported(), reported: feed.claudeVersion?.() });
+      const w = world({ claude: null, claudeVersion: () => feed.claudeVersion?.() });
+      const h = fire(w, exitPlan());
+      await flush();
+      if (card) check(`plan, through a command-feed hello: ${label}: a plan card opens`, list(w).open.length === 1 && h.output === undefined, { open: list(w).open.length });
+      else check(`plan, through a command-feed hello: ${label}: {} at once and no card, and the warning says no mod is connected`,
+        isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("command mod is not connected")), { out: h.output, warnings: w.moduleWarnings });
+      sock?.destroy();
+    } finally {
+      feed.close();
+    }
+  }
+  {
+    // A card already open stays answerable while its permission exchange is live, also once the
+    // reader that let it open disconnects.
+    const feed = await openCommandFeed(process.pid, { warn: () => {} });
+    try {
+      const sock = await helloOn(feed, "2.1.330");
+      const w = world({ claude: null, claudeVersion: () => feed.claudeVersion?.() });
+      const { h, id } = await hold(w, exitPlan());
+      sock.destroy();
+      for (let i = 0; i < 100 && feed.claudeVersion?.() !== undefined; i++) await wait(10);
+      check("a plan card is open, and then the reader disconnects: the feed reports no version", feed.claudeVersion?.() === undefined && isOpen(state(w, id)), { reported: feed.claudeVersion?.(), st: state(w, id) });
+      void answer(w, id, "approve");
+      await flush();
+      check("... the card still takes an approval, and Claude gets the allow with its own input",
+        isDeepStrictEqual(h.output, { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: PLAN_INPUT } } }), h.output);
+      const before = new Set(openIds(w));
+      const later = fire(w, exitPlan());
+      await flush();
+      check("... control: a new plan after the disconnect gets no card", isDeepStrictEqual(later.output, {}) && openIds(w).every((x) => before.has(x)), later.output);
+    } finally {
+      feed.close();
+    }
+  }
+  {
+    // The second refusal, for a version the plan gate itself refuses. The feed refuses every such
+    // hello, so this stands in for a feed that reports one.
+    const w = world({ claude: null, claudeVersion: () => "2.1.330+vendor" });
+    const h = fire(w, exitPlan());
+    await flush();
+    check("a connected mod reporting a version that is not an exact release: no card, and the warning names that version",
+      isDeepStrictEqual(h.output, {}) && w.moduleWarnings.some((m) => m.includes("reported Claude Code 2.1.330+vendor") && m.includes("not an exact release")), w.moduleWarnings);
+  }
+}
+for (const [label, input] of [["no plan", {}], ["an empty plan", { plan: "  " }], ["a plan over the content limit", { plan: "x".repeat(300_000) }]] as const) {
+  const w = world();
+  const h = fire(w, exitPlan(input));
+  await flush();
+  check(`ExitPlanMode with ${label}: {} at once and no card, so Claude's dialog asks it`,
+    isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("ExitPlanMode")), { out: h.output, warnings: w.moduleWarnings });
+}
+
+// ---- the live suite's evidence that Claude stayed in plan mode -------------------------------------
+// The live suite runs only with a real Claude; its predicate is checked here on synthetic hook records.
+console.log("\nthe keep-planning evidence predicate");
+{
+  // The evidence is the UserPromptSubmit of a follow-up prompt the suite sends after the denied turn's
+  // Stop, carrying a fresh nonce. One selector ends the wait and is what is judged: a main-session
+  // submit whose trimmed prompt is exactly the text sent. Nothing Claude runs on its own counts.
+  const sent = "keep-planning-check-3f1c: do not plan or run anything; reply with the single word ok.";
+  let n = 0;
+  const rec = (hook_event_name: string, permission_mode?: string, prompt?: string, agent_id?: string): HookRecord =>
+    ({ seq: ++n, event: { hook_event_name, ...(permission_mode !== undefined ? { permission_mode } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(agent_id !== undefined ? { agent_id } : {}) } });
+  const cases: [string, () => HookRecord[], boolean][] = [
+    ["a plan Notification after the deny, with a mode-less Stop and no follow-up prompt, fails",
+      () => [rec("Notification", "plan"), rec("Stop")], false],
+    ["the exact follow-up prompt's UserPromptSubmit naming plan passes (control)",
+      () => [rec("Stop"), rec("UserPromptSubmit", "plan", sent)], true],
+    ["the exact follow-up prompt with surrounding whitespace still matches when trimmed",
+      () => [rec("UserPromptSubmit", "plan", `  ${sent}\n`)], true],
+    ["the follow-up prompt's UserPromptSubmit naming default fails",
+      () => [rec("Stop", "plan"), rec("UserPromptSubmit", "default", sent)], false],
+    ["a Notification naming default does not veto a plan follow-up",
+      () => [rec("Notification", "default"), rec("UserPromptSubmit", "plan", sent)], true],
+    ["a UserPromptSubmit naming plan without the nonce is not evidence",
+      () => [rec("UserPromptSubmit", "plan", "an earlier prompt"), rec("Stop", "plan")], false],
+    ["a main-session prompt that only quotes the sent text inside other text is not evidence",
+      () => [rec("UserPromptSubmit", "plan", `Earlier you were told: "${sent}" Now continue.`)], false],
+    ["the follow-up prompt seen only from a subagent is not evidence",
+      () => [rec("UserPromptSubmit", "plan", sent, "agent-1")], false],
+  ];
+  for (const [label, records, ok] of cases) {
+    n = 0;
+    const got = planKept(records(), sent);
+    check(`planKept: ${label}`, got.ok === ok, got);
+  }
+  // The wait ends on the same selector: a subagent submit with the nonce does not end it.
+  n = 0;
+  const sub = [rec("UserPromptSubmit", "plan", sent, "agent-1")];
+  check("followUpSubmit: a subagent's submit of the sent prompt does not end the wait", followUpSubmit(sub, sent) === undefined, sub);
+  const both = [...sub, rec("UserPromptSubmit", "plan", sent)];
+  check("followUpSubmit: control: the main-session submit that follows it does", followUpSubmit(both, sent)?.seq === 2, followUpSubmit(both, sent));
+  // The follow-up turn's end is its own main-session Stop, numbered after both the denied turn's Stop and
+  // the follow-up's submit. The plan hook's run is seq 1 in each trace.
+  n = 0;
+  const plan = rec("PermissionRequest");
+  const pending = [plan, rec("Stop"), rec("UserPromptSubmit", "plan", sent), rec("PermissionRequest"), rec("SubagentStop", undefined, undefined, "agent-1")];
+  check("followUpStop: in order, with the submit captured, the denied turn's Stop and a subagent's stop do not end the follow-up turn",
+    deniedTurnStop(pending, plan.seq)?.seq === 2 && followUpStop(pending, sent, plan.seq) === undefined, pending);
+  const done = [...pending, rec("Stop")];
+  check("followUpStop: control, in order: the main-session Stop numbered after the submit ends it, and the request before it is still among the records",
+    followUpStop(done, sent, plan.seq)?.seq === 6 && done.some((r) => r.event.hook_event_name === "PermissionRequest" && r.seq > 1 && r.seq < 6), followUpStop(done, sent, plan.seq));
+  // The queued order: the follow-up's submit fires while the denied turn still runs, so the denied turn's
+  // Stop is the first one after the submit. It must not end the follow-up turn.
+  n = 0;
+  const plan2 = rec("PermissionRequest");
+  const queued = [plan2, rec("UserPromptSubmit", "plan", sent), rec("Stop")];
+  check("followUpStop: queued order (submit, then the denied turn's Stop): that Stop does not end the follow-up turn",
+    deniedTurnStop(queued, plan2.seq)?.seq === 3 && followUpStop(queued, sent, plan2.seq) === undefined, queued);
+  const queuedDone = [...queued, rec("Stop")];
+  check("followUpStop: queued order: the follow-up's own Stop, the last one, ends it", followUpStop(queuedDone, sent, plan2.seq)?.seq === 4, followUpStop(queuedDone, sent, plan2.seq));
+  n = 0;
+  const earlier = [rec("Stop"), rec("PermissionRequest")];
+  check("deniedTurnStop: control: a Stop numbered before the plan hook is not the denied turn's Stop, so the follow-up is not sent yet",
+    deniedTurnStop(earlier, earlier[1]!.seq) === undefined, earlier);
+}
+
+// ---- what stays with the terminal ---------------------------------------------------------------
+console.log("\nwhat stays with Claude's dialog");
 {
   const w = world();
   const big = { command: "x".repeat(300_000) };
