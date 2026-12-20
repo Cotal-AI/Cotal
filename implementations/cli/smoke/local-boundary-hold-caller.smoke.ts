@@ -63,6 +63,7 @@ import {
   isMaintenanceError,
   localProcessPath,
   maintenanceLockHolder,
+  MANAGER_DELIVERY_AWARE_MARKER,
   MANAGER_PIDFILE,
   putSpaceAuth,
   recordMesh,
@@ -1064,6 +1065,11 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     process.env.COTAL_HOME = live.cotalHome;
     process.env.XDG_CONFIG_HOME = sharedXdgHome;
     process.chdir(live.ws);
+    // The fixture writes the stand-in's manager record itself, so it owes the sibling the record
+    // implies: this stand-in stands in for a Manager of this build, which does not host Plane 3.
+    // Without the marker the daemon's preflight reads the record as a pre-delivery-aware Manager
+    // and refuses to start beside it, which is the refusal property 1 keeps and not this cell.
+    writeFileSync(localProcessPath(MANAGER_DELIVERY_AWARE_MARKER, { root: live.ws, space: "cut_live_dlv" }), String(live.standinPid), { mode: 0o600 });
     let started: Awaited<ReturnType<typeof ensureDelivery>>;
     try {
       started = await ensureDelivery({ space: "cut_live_dlv", server: live.server });
@@ -1465,9 +1471,13 @@ async function runCell10(root: string): Promise<void> {
     await new Promise((done) => setTimeout(done, LATE_WAIT_MS));
     stopTimer();
     const postFailurePauses = pausesAtFailure >= 0 ? tracker.pauseTimestamps.length - pausesAtFailure : -1;
-    const ok = out.kind === "stayed" && out.lift?.ok === true && postFailurePauses === 0;
+    // What the cell is about is the lift and the absence of a re-pause, at every failure point.
+    // The kind depends on where the failure lands: before the source Manager is stopped it is a
+    // stay, after it an interrupted cut, and a stay there would be the lie this suite now refuses.
+    const wantKind = point === "after-commit-before-stop" ? "stayed" : "interrupted";
+    const ok = out.kind === wantKind && out.lift?.ok === true && postFailurePauses === 0;
     if (!ok) allOk = false;
-    details.push(`${point}=${ok}:${postFailurePauses}`);
+    details.push(`${point}=${ok}:${postFailurePauses}:${out.kind}`);
   }
   record("caller-post-failure-lift-and-zero-repause", allOk, details.join(" "));
 }
@@ -1982,15 +1992,17 @@ async function runCell19(root: string, sharedXdgHome: string): Promise<void> {
     const calls = live.spoofedCandidateCalls();
     const paused = await live.durablesPaused(seat);
     const unpausedAfter = !paused.dmPaused && !paused.dlvPaused;
-    const wantLine = legacyStayLine("cut_bad_attempt", "0.205.1");
-    const stayedLine = out.userLine === wantLine;
+    // The spoofed candidate answers for another attempt, so the cut sends no commit. The source
+    // Manager was stopped to make room for that candidate, so the outcome is an interrupted cut
+    // and the stay line must be absent: it would report a host that is up on its old version.
+    const stayLineAbsent = out.userLine !== legacyStayLine("cut_bad_attempt", "0.205.1");
     const detailClean = seenAttemptId.length > 0 && !(out.detail ?? "").includes(seenAttemptId);
-    const ok = out.kind === "stayed" && out.reason === "refused" && live.prepareCalls() === 1 && live.commitCalls() === 1 &&
-      calls.resumes === 1 && calls.commits === 0 && calls.finalizes === 0 && stayedLine && unpausedAfter && detailClean;
+    const ok = out.kind === "interrupted" && out.reason === "post-stop-failure" && live.prepareCalls() === 1 && live.commitCalls() === 1 &&
+      calls.resumes === 1 && calls.commits === 0 && calls.finalizes === 0 && stayLineAbsent && unpausedAfter && detailClean;
     record(
       "caller-refuses-mismatched-attempt-reply-and-sends-no-commit",
       ok,
-      `out=${out.kind}:${out.reason ?? "none"} prep=${live.prepareCalls()} commit=${live.commitCalls()} spoofResumes=${calls.resumes} spoofCommits=${calls.commits} spoofFinalizes=${calls.finalizes} stayLine=${stayedLine} unpaused=${unpausedAfter} detailClean=${detailClean}`,
+      `out=${out.kind}:${out.reason ?? "none"} prep=${live.prepareCalls()} commit=${live.commitCalls()} spoofResumes=${calls.resumes} spoofCommits=${calls.commits} spoofFinalizes=${calls.finalizes} stayLineAbsent=${stayLineAbsent} unpaused=${unpausedAfter} detailClean=${detailClean}`,
     );
   } finally {
     try { await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space: "cut_bad_attempt" }).catch(() => {}); }
