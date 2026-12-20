@@ -379,23 +379,30 @@ export class NativeLane {
    *  admitted. It never throws: every touch of the page's commit and of what it returns is inside the
    *  guard, so no connector text can escape into a reply. A commit that throws, is not a function, or
    *  returns a thenable may have left the connector's lookup partly written, so the view of that kind
-   *  is dropped. A thenable also fences the kind until it settles, either way; one whose `then` method
-   *  throws when called cannot report settling, so its fence stays. */
+   *  is dropped. A thenable also fences the kind until its outcome settles, either way, followed through
+   *  any thenable it resolves with; one whose `then` method throws when called cannot report settling,
+   *  so its fence stays. */
   private committed(kind: NativeKind, page: NativeReadPage): boolean {
     try {
       const commit: unknown = page.commit;
       if (commit === undefined) return true;
       if (typeof commit !== "function") throw new TypeError("not a function");
-      // Read once and called with the page as receiver, as a method expects.
-      const returned: unknown = (commit as () => unknown).call(page);
+      // Read once and called with the page as receiver, as a method expects. Reflect.apply, not the
+      // callable's own `call`, which a connector could replace.
+      const returned: unknown = Reflect.apply(commit, page, []);
       if (returned === null || (typeof returned !== "object" && typeof returned !== "function")) return true;
       const then: unknown = (returned as { then?: unknown }).then;
       if (typeof then !== "function") return true;
       this.views.delete(kind);
       this.fenced.add(kind);
       const lift = (): void => { this.fenced.delete(kind); };
-      // Both outcomes are handled, so a rejected promise never surfaces as unhandled.
-      then.call(returned, lift, lift);
+      // The outcome goes into a native promise through the `then` already read, so the fence lifts only
+      // when that promise settles: one resolved with a pending inner thenable follows it and stays up.
+      // Both outcomes are handled, so nothing surfaces as an unhandled rejection. A `then` that throws
+      // when called is caught here, not by the executor, so the promise stays pending and the fence stays.
+      new Promise<unknown>((resolve, reject) => {
+        try { Reflect.apply(then, returned, [resolve, reject]); } catch { /* the fence stays up */ }
+      }).then(lift, lift);
       return false;
     } catch {
       this.views.delete(kind);
