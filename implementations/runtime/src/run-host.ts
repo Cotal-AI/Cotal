@@ -476,11 +476,15 @@ export const cotalLangRunHost: RunHost = {
     } catch (error) {
       program = { programUnreadable: (error as Error).message };
     }
+    // Asked before the view is built, so a journal page measures the field it will answer with
+    // rather than growing past its own measurement after it has chosen how many rows to send.
+    const started = context?.starter === undefined ? undefined : await context.starter(req.endpoint, req.runId);
     const view: RunStatusView = {
       runId: req.runId,
       endpoint: req.endpoint,
       ...revocation,
       ...program,
+      ...(started !== undefined ? { startedBy: started } : {}),
       spec: record.spec.value,
       ...(record.status !== undefined ? { status: record.status.value } : {}),
       journal: await journalRows(planes.kv, req.endpoint, replay.records),

@@ -389,8 +389,9 @@ client-library retries or total elapsed time. One row that cannot fit is refused
 
 The response carries `semantics: "diagnostic"`, the observed sequence cut, responder, storage-read
 count and `stopReason`. Rows contain spec/status revisions and whether a revocation marker was
-observed. Programs, journal contents and revocation reasons are omitted. Legacy requests without
-page mode retain their existing array output.
+observed. A row also carries `startedBy` under the rule above, and that read is one of the row's
+storage calls. Programs, journal contents and revocation reasons are omitted. Legacy requests
+without page mode retain their existing array output.
 
 `endObserved` means the walk reached its cut or received a no-match response. It does not prove an
 atomic snapshot, absence, ownership, terminal work or worker inactivity. Cursors are unsigned

@@ -48,7 +48,7 @@ import { readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRec
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import type { HostedRun } from "./hosted-run.js";
 import { startedBy } from "./run-resume-caller.js";
-import { listStartedBy, statusStartedBy } from "./run-started-by.js";
+import { listStartedBy, runStarter } from "./run-started-by.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
@@ -844,10 +844,11 @@ export class RunHosting {
     const host = this.host();
     const endpoint = args.endpoint ?? this.ctx.endpoint;
     if (args.journal !== undefined && ctx?.replyFits === undefined) throw new EpEnvelopeError("failed-precondition", "this serving path cannot measure a journal page");
-    const context = ctx?.replyFits === undefined ? undefined : { replyFits: ctx.replyFits };
+    const replyFits = ctx?.replyFits;
     const view = await this.withOperator({ endpoint, runId: args.runId }, async (planes, _kv, takeoverId) => {
-      const read = await host.status(planes, { endpoint, runId: args.runId, takeoverId, ...(args.journal !== undefined ? { journal: args.journal } : {}), ...(args.outline === true ? { outline: true } : {}) }, context);
-      return read === undefined ? undefined : await statusStartedBy(planes, endpoint, args.runId, ctx?.subject.caller, read);
+      const starter = runStarter(planes, ctx?.subject.caller);
+      const context = replyFits === undefined ? undefined : { replyFits, ...(starter !== undefined ? { starter } : {}) };
+      return await host.status(planes, { endpoint, runId: args.runId, takeoverId, ...(args.journal !== undefined ? { journal: args.journal } : {}), ...(args.outline === true ? { outline: true } : {}) }, context);
     });
     if (view === undefined) throw new EpEnvelopeError("not-found", `run ${args.runId}: no record on endpoint ${endpoint}`);
     return view;
@@ -869,7 +870,10 @@ export class RunHosting {
       issueUntil: performance.now() + Math.min(2000, ctx.request.deadlineMs ?? 2000),
       replyFits: ctx.replyFits,
     };
-    return await this.withOperator(scope, (planes) => host.listPage!(planes, { ...scope, page }, context));
+    return await this.withOperator(scope, (planes) => {
+      const starter = runStarter(planes, ctx.subject.caller);
+      return host.listPage!(planes, { ...scope, page }, { ...context, ...(starter !== undefined ? { starter } : {}) });
+    });
   }
 
   /** Boot: take back every run this endpoint recorded `running`. A dead predecessor's drive left

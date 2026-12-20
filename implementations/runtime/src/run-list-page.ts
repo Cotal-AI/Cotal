@@ -3,7 +3,7 @@ import {
   EpEnvelopeError, assertIdToken, endpointNameOf, endpointToken, readRecordLeader,
   readRunRevocation, recordsBucket, recordStatusKey, RECORD_KINDS,
   type RunHostPlanes, type RunListPage, type RunListPageContext, type RunListPageOptions,
-  type RunListPageRow, type RunListRequest, type RunStatusValue,
+  type RunListPageRow, type RunListRequest, type RunStartedBy, type RunStatusValue,
 } from "@cotal-ai/core";
 import type { MsgRequest } from "@nats-io/jetstream";
 
@@ -67,6 +67,9 @@ export async function listRunPage(
   const filter = `${prefix}run.${endpointFilter === null ? "*" : endpointToken(endpointFilter)}.*.spec`;
   const expected = { v: 1 as const, space: planes.space, endpointFilter, ...context.responder, stream };
   let cursor: Cursor = req.page.cursor === undefined ? { ...expected, cutSeq: 0, nextSeq: 1 } : decodeCursor(req.page.cursor, expected);
+  // A row's own reads: its spec, its status, its revocation marker, and the starter when the caller
+  // answers one. The starter costs a read like the others, so it is reserved and counted like them.
+  const rowReads = context.starter === undefined ? 3 : 4;
   let storageReads = 0;
   const items: RunListPageRow[] = [];
   const seen = new Set<string>();
@@ -105,7 +108,7 @@ export async function listRunPage(
   }
   while (cursor.nextSeq <= cursor.cutSeq) {
     if (items.length === limit) return finish("rows");
-    if (!canIssue(3)) return finish("read-budget");
+    if (!canIssue(rowReads)) return finish("read-budget");
     // Ordinary MSG.GET accepts next_by_subj; the client types it only on Direct Get.
     const request = { seq: cursor.nextSeq, next_by_subj: filter };
     const message = await getMessage(request as unknown as MsgRequest);
@@ -127,16 +130,22 @@ export async function listRunPage(
     if (!object(spec) || spec.v !== 1 || spec.run !== runId || !object(spec.pins) || !timestamp(spec.pins.startedAt))
       throw new EpEnvelopeError("failed-precondition", "invalid run spec in diagnostic inventory");
     cursor = { ...cursor, nextSeq: message.seq };
-    if (!canIssue(2)) return finish("read-budget");
+    if (!canIssue(rowReads - 1)) return finish("read-budget");
     storageReads++;
     const status = await readRecordLeader(planes.jsm, planes.space, recordStatusKey(RECORD_KINDS.run, [endpoint, runId]));
-    if (!canIssue(1)) return finish("read-budget");
+    if (!canIssue(rowReads - 2)) return finish("read-budget");
     storageReads++;
     const revoked = await readRunRevocation(planes.jsm, planes.space, endpoint, runId);
+    let started: RunStartedBy | undefined;
+    if (context.starter !== undefined) {
+      storageReads++;
+      started = await context.starter(endpoint, runId);
+    }
     const row: RunListPageRow = {
       endpoint, runId, specRevision: message.seq, startedAt: spec.pins.startedAt, observedAt: Date.now(),
       status: status === undefined ? null : statusRow(status.value, status.revision, message.seq),
       revocation: revoked === undefined ? "not-observed" : "present",
+      ...(started !== undefined ? { startedBy: started } : {}),
     };
     // Measure with the longest stop reason and continuation, even if this is the final row.
     if (!context.replyFits(page("read-budget", [...items, row], message.seq + 1), BYTE_LIMIT)) {

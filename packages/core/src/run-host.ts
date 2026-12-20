@@ -211,7 +211,19 @@ export interface RunListPageRow {
   readonly observedAt: number;
   readonly status: (RunStatusValue & { readonly statusRevision: number; readonly staleProjection: boolean }) | null;
   readonly revocation: "present" | "not-observed";
+  /** Who started the run, as the full listing's row carries it (SPEC 14.8). */
+  readonly startedBy?: RunStartedBy;
 }
+
+/** Who started one run, answered by the serving caller that holds the reader's identity: both who
+ *  the record names and whether this reader may be told, in one call.
+ *
+ *  A host asks for every run an answer will name, BEFORE it measures whether that answer fits, so
+ *  the field is part of what it fits and nothing is added to a measured reply afterwards. A run
+ *  this answers nothing for carries no field, and one run's answer never speaks for another.
+ *
+ *  One call costs one leader-served read, which a host that bounds its reads counts as its own. */
+export type RunStarterReader = (endpoint: string, runId: string) => Promise<RunStartedBy | undefined>;
 
 export interface RunListPage {
   readonly v: 1;
@@ -234,6 +246,8 @@ export interface RunListPageContext {
   /** Monotonic deadline after which no new storage call is issued, not a total wall-time bound. */
   readonly issueUntil: number;
   readonly replyFits: (data: unknown, ceiling: number) => boolean;
+  /** Asked for each row the page is about to measure. Omitted leaves every row without the field. */
+  readonly starter?: RunStarterReader;
 }
 
 /** One row of a run's journal view. */
@@ -335,9 +349,12 @@ export interface RunJournalPageRequest {
   readonly offset: number;
 }
 
-/** What a paged journal read measures its reply against. */
+/** What a status read measures its reply against, and what it carries beyond the record. A read
+ *  with no serving connection has neither. */
 export interface RunJournalPageContext {
   readonly replyFits: (data: unknown, ceiling: number) => boolean;
+  /** Asked for the run before the view is built, so a journal page measures the field too. */
+  readonly starter?: RunStarterReader;
 }
 
 export type RunValidation =

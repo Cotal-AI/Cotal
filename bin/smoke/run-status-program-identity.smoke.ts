@@ -43,6 +43,8 @@ await import("@cotal-ai/runtime");
 const { bootDeliveryDaemon } = await import("../../implementations/manager/smoke/_boot-delivery.js");
 type RunStatusView = import("@cotal-ai/core").RunStatusView;
 type RunListRow = import("@cotal-ai/core").RunListRow;
+type RunListPage = import("@cotal-ai/core").RunListPage;
+type RunListPageRow = import("@cotal-ai/core").RunListPageRow;
 type EpCaller = import("@cotal-ai/core").EpCaller;
 type EndpointReply = import("@cotal-ai/core").EndpointReply;
 
@@ -90,6 +92,7 @@ const releaseBroker = teardownOnSignal(broker);
 let manager: InstanceType<typeof Manager> | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let nc: Awaited<ReturnType<typeof connect>> | undefined;
+let otherNc: Awaited<ReturnType<typeof connect>> | undefined;
 try {
   await awaitBrokerReady(() => core.isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   await core.setupSpaceStreams({ servers, space, creds: await core.mintCreds(auth, core.newIdentity(), "provisioner") });
@@ -189,7 +192,7 @@ try {
   // Two runs the started ones cannot show: one whose records exist with no admission beside them,
   // and one whose admission carries every other member and no caller. Each is written through the
   // narrowest credential that may write it, the run's own driver row and its one-shot admitter row.
-  const seedRun = async (runId: string): Promise<void> => {
+  const seedRun = async (runId: string, holderPad = ""): Promise<void> => {
     const creds = await core.mintCreds(auth, core.newIdentity(), "run-driver", {
       runDriver: { endpoint: "manager", runId, takeoverId: core.newTakeoverId(), instanceId: service.responder.instanceId, epoch: 1 },
     });
@@ -200,28 +203,31 @@ try {
       const observedSpecRevision = await core.createRunSpec(kv, "manager", runId, {
         pins: { seed: runId, startedAt: at, yieldEvery: 1, stepBudget: 1, effectCeiling: 1, languageVersion: "1" }, createdAt: at,
       });
-      await core.writeRunStatus(kv, "manager", runId, { observedSpecRevision, state: "completed", holder: `fixture.${runId}`, epoch: 1, fencingToken: 1, journalHigh: 1, at });
+      await core.writeRunStatus(kv, "manager", runId, { observedSpecRevision, state: "completed", holder: `fixture.${runId}${holderPad}`, epoch: 1, fencingToken: 1, journalHigh: 1, at });
     } finally { await writer.close(); }
+  };
+  // Published as raw bytes on purpose: createRunAdmission validates the record it is handed, and a
+  // record with no caller is one of the states under test.
+  const admitRaw = async (runId: string, extra: Record<string, unknown>): Promise<void> => {
+    const admitCreds = await core.mintCreds(auth, core.newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId } });
+    const admitNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: admitCreds, tls: false }), maxReconnectAttempts: 0 });
+    try {
+      const h = headers();
+      h.set("Nats-Expected-Last-Subject-Sequence", "0");
+      const body = JSON.stringify({
+        version: 1, space, endpoint: "manager", runId, instanceId: service.responder.instanceId,
+        ceiling: { publish: { allow: { mode: "none" }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } },
+        provenance: { kind: "operator", by: "run-status-program-identity.smoke", reason: "an admission fixture" },
+        admittedAt: Date.now(), ...extra,
+      });
+      await jetstream(admitNc).publish(`$KV.${core.admissionBucket(space)}.${core.admissionKey("manager", runId)}`, new TextEncoder().encode(body), { headers: h });
+    } finally { await admitNc.drain(); }
   };
   const unadmitted = "runnoadmission";
   const callerless = "runnocaller";
   await seedRun(unadmitted);
   await seedRun(callerless);
-  // Published as raw bytes on purpose: createRunAdmission validates the record it is handed, and a
-  // record with no caller is the state under test.
-  const admitCreds = await core.mintCreds(auth, core.newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId: callerless } });
-  const admitNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: admitCreds, tls: false }), maxReconnectAttempts: 0 });
-  try {
-    const h = headers();
-    h.set("Nats-Expected-Last-Subject-Sequence", "0");
-    const body = JSON.stringify({
-      version: 1, space, endpoint: "manager", runId: callerless, instanceId: service.responder.instanceId,
-      ceiling: { publish: { allow: { mode: "none" }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } },
-      provenance: { kind: "operator", by: "run-status-program-identity.smoke", reason: "a record with no caller" },
-      admittedAt: Date.now(),
-    });
-    await jetstream(admitNc).publish(`$KV.${core.admissionBucket(space)}.${core.admissionKey("manager", callerless)}`, new TextEncoder().encode(body), { headers: h });
-  } finally { await admitNc.drain(); }
+  await admitRaw(callerless, {});
 
   const mine = await status(runs.a);
   const myRows = await list();
@@ -247,6 +253,7 @@ try {
   const otherCaller = { owner: otherOwner, actor: otherIdentity.id, uid: otherUid, generation: otherIssued.generation } as EpCaller;
   let otherCreds: string | undefined;
   let mintRefusal: string | undefined;
+  let otherCall: ((command: string, args: Record<string, unknown>) => Promise<EndpointReply>) | undefined;
   try {
     otherCreds = await core.withIssuerSession({ servers, space, auth, tls: false }, (session) => core.mintCreds(auth, otherIdentity, "agent", {
       principal: { owner: otherOwner, actor: otherIdentity.id },
@@ -259,20 +266,19 @@ try {
       typeof mintRefusal === "string" && mintRefusal.length > 0, mintRefusal);
     console.log(`  cell c shows the mint refusal, not an absent field: ${mintRefusal}`);
   } else {
-    const otherNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: otherCreds, tls: false }), maxReconnectAttempts: 0 });
-    try {
-      const otherService = await core.resolveService(otherNc, space, "manager", otherCaller, { deadlineMs: 10_000 });
-      const otherCall = async (command: string, args: Record<string, unknown>): Promise<EndpointReply> =>
-        (await core.invokeCommand(otherNc, space, otherService, command, args, { deadlineMs: 30_000, currentEpoch: async () => 0 })).reply;
-      const otherStatus = await otherCall("run-status", { runId: runs.a });
-      const otherPs = await otherCall("run-ps", {});
-      const otherRow = otherPs.ok ? (otherPs.data as RunListRow[]).find((row) => row.runId === runs.a) : undefined;
-      c("c: a reader of another owner holding the same read grant gets both answers with no startedBy key at all",
-        otherStatus.ok && otherPs.ok && otherRow !== undefined
-          && !("startedBy" in (otherStatus.data as object)) && !("startedBy" in otherRow),
-        { status: otherStatus.ok ? Object.keys(otherStatus.data as object) : otherStatus.error, row: otherRow });
-      console.log("  cell c shows the absent field, not a mint refusal");
-    } finally { await otherNc.drain(); }
+    otherNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: otherCreds, tls: false }), maxReconnectAttempts: 0 });
+    const reader = otherNc;
+    const otherService = await core.resolveService(reader, space, "manager", otherCaller, { deadlineMs: 10_000 });
+    otherCall = async (command: string, args: Record<string, unknown>): Promise<EndpointReply> =>
+      (await core.invokeCommand(reader, space, otherService, command, args, { deadlineMs: 30_000, currentEpoch: async () => 0 })).reply;
+    const otherStatus = await otherCall("run-status", { runId: runs.a });
+    const otherPs = await otherCall("run-ps", {});
+    const otherRow = otherPs.ok ? (otherPs.data as RunListRow[]).find((row) => row.runId === runs.a) : undefined;
+    c("c: a reader of another owner holding the same read grant gets both answers with no startedBy key at all",
+      otherStatus.ok && otherPs.ok && otherRow !== undefined
+        && !("startedBy" in (otherStatus.data as object)) && !("startedBy" in otherRow),
+      { status: otherStatus.ok ? Object.keys(otherStatus.data as object) : otherStatus.error, row: otherRow });
+    console.log("  cell c shows the absent field, not a mint refusal");
   }
 
   const seeded = await list();
@@ -295,6 +301,52 @@ try {
       && Object.keys(startedRow).filter((k) => !baseRowFields.includes(k)).join() === "startedBy",
     { statusKeys: Object.keys(mine), rowKeys: Object.keys(startedRow) });
 
+  console.log("5. a diagnostic inventory page carries the same field, inside what the page measures");
+  // Rows wide enough that the page stops on bytes well before its row limit, each admitted to this
+  // reader, so the field rides every row the fit weighs rather than being added after it.
+  const fatRuns: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const runId = `runinventory${i}`;
+    await seedRun(runId, "p".repeat(15_000));
+    await admitRaw(runId, { caller: admitted });
+    fatRuns.push(runId);
+  }
+  const PAGE_CEILING = 65_536;
+  const bytesOf = (reply: unknown): number => Buffer.byteLength(JSON.stringify(reply));
+  const pageOf = async (invoke: typeof call, cursor?: string): Promise<EndpointReply> =>
+    await invoke("run-ps", { page: { limit: 16, ...(cursor !== undefined ? { cursor } : {}) } });
+  const myPageReply = await pageOf(call);
+  const myPage = myPageReply.ok ? (myPageReply.data as RunListPage) : undefined;
+  const itemOf = (p: RunListPage | undefined, runId: string): RunListPageRow | undefined => p?.items.find((row) => row.runId === runId);
+  c("f: a page item of a run this reader started carries the startedBy its full-listing row carries, and a run with no admission record carries none",
+    myPage !== undefined && same(itemOf(myPage, runs.a)?.startedBy)
+      && JSON.stringify(itemOf(myPage, runs.a)?.startedBy) === JSON.stringify(myRows.get(runs.a)?.startedBy)
+      && itemOf(myPage, unadmitted) !== undefined && !("startedBy" in itemOf(myPage, unadmitted)!)
+      && itemOf(myPage, callerless) !== undefined && !("startedBy" in itemOf(myPage, callerless)!),
+    { item: itemOf(myPage, runs.a)?.startedBy, row: myRows.get(runs.a)?.startedBy, unadmitted: itemOf(myPage, unadmitted) });
+
+  const nextReply = myPage?.nextCursor === undefined ? undefined : await pageOf(call, myPage.nextCursor);
+  const nextItem = nextReply?.ok === true ? (nextReply.data as RunListPage).items[0] : undefined;
+  const withOneMore = myPage === undefined || nextItem === undefined
+    ? undefined
+    : bytesOf({ ...myPageReply, data: { ...myPage, items: [...myPage.items, nextItem] } });
+  const fatItems = myPage === undefined ? [] : myPage.items.filter((row) => fatRuns.includes(row.runId));
+  c("g: the page holds the rows from its offset that fit WITH the field, keeps at least one while rows remain, and is never refused for carrying it",
+    myPageReply.ok && myPage !== undefined && myPage.stopReason === "bytes" && myPage.endObserved === false
+      && myPage.nextCursor !== undefined && myPage.items.length >= 1
+      && bytesOf(myPageReply) <= PAGE_CEILING && withOneMore !== undefined && withOneMore > PAGE_CEILING
+      && fatItems.length >= 1 && fatItems.every((row) => same(row.startedBy)),
+    { stopReason: myPage?.stopReason, items: myPage?.items.length, fat: fatItems.length, bytes: bytesOf(myPageReply), withOneMore });
+
+  const otherPageReply = otherCall === undefined ? undefined : await pageOf(otherCall);
+  const otherPage = otherPageReply?.ok === true ? (otherPageReply.data as RunListPage) : undefined;
+  if (otherPageReply === undefined) console.log("  cell h is not reached: no reader of another owner could be minted here");
+  else
+    c("h: the same page asked by a reader of another owner carries no startedBy on any item, and holds at least as many rows",
+      otherPage !== undefined && otherPage.items.length >= 1 && otherPage.items.every((row) => !("startedBy" in row))
+        && otherPage.items.length >= (myPage?.items.length ?? 0) && bytesOf(otherPageReply) <= PAGE_CEILING,
+      { mine: myPage?.items.length, other: otherPage?.items.length, bytes: bytesOf(otherPageReply) });
+
   // Each record is rewritten through that run's own driver row, the narrowest credential that can
   // write it; the manager's instance id pins it as it pins a real drive.
   const asDriver = async <T>(runId: string, view: RunStatusView, fn: (kv: Awaited<ReturnType<typeof core.openRecordsBucket>>, key: string) => Promise<T>): Promise<T> => {
@@ -308,7 +360,7 @@ try {
     } finally { await dnc.close(); }
   };
 
-  console.log("5. a run whose program record is gone has no programHash, in the list or the status");
+  console.log("6. a run whose program record is gone has no programHash, in the list or the status");
   await asDriver(runs.c, before.c, (kv, key) => kv.delete(key));
   const missing = await status(runs.c);
   const rowsAfterDelete = await list();
@@ -317,7 +369,7 @@ try {
     { status: missing.programHash, unreadable: missing.programUnreadable, row: rowsAfterDelete.get(runs.c) });
   c("run c: the rest of its view is unchanged", JSON.stringify({ ...missing }) === JSON.stringify((({ programHash: _h, ...rest }) => rest)(before.c)), { missing, before: before.c });
 
-  console.log("6. a garbled program record breaks the full list, but no other run's status reads it");
+  console.log("7. a garbled program record breaks the full list, but no other run's status reads it");
   await asDriver(runs.b, before.b, (kv, key) => kv.put(key, new TextEncoder().encode(JSON.stringify({ v: 1, run: runs.b, source: SOURCES.b, at: 1, extra: true }))));
   const ps = await call("run-ps", {});
   c("run-ps, which parses every run's program, now refuses internal on run b's record",
@@ -332,7 +384,7 @@ try {
     garbled.endpoint === "manager" && JSON.stringify(garbled.spec) === JSON.stringify(before.b.spec) && JSON.stringify(garbled.status) === JSON.stringify(before.b.status)
       && garbled.revoked === undefined && garbled.revocationUnreadable === undefined && JSON.stringify(garbled.journal) === JSON.stringify(before.b.journal));
 
-  console.log("7. no readable program, no outline; a program this Manager refuses is reported as such");
+  console.log("8. no readable program, no outline; a program this Manager refuses is reported as such");
   const missingAsked = await status(runs.c, { outline: true });
   c("run c, whose program record is gone: neither outline nor outlineUnreadable", !("outline" in missingAsked) && !("outlineUnreadable" in missingAsked), Object.keys(missingAsked));
   const garbledAsked = await status(runs.b, { outline: true });
@@ -343,13 +395,65 @@ try {
   c("run d, rewritten to a program the validator refuses: its hash, outlineUnreadable naming the refusal, and no outline",
     /^sha256:/.test(refused.programHash ?? "") && refused.programHash !== plain.programHash && !("outline" in refused) && typeof refused.outlineUnreadable === "string" && refused.outlineUnreadable.length > 0
       && refused.programUnreadable === undefined && JSON.stringify(refused.journal) === JSON.stringify(plain.journal), { hash: refused.programHash, unreadable: refused.outlineUnreadable });
+
+  // Last, because the padded record below is larger than one reply: every unpaged read of this run,
+  // and the full listing that carries its holder, is over the broker's limit from here on.
+  console.log("9. a journal page measures the field too, so its owner's reader is answered a smaller page and never refused");
+  const SLEEPS = `${program("e")}${Array.from({ length: 6 }, (_, i) => `await sleep("1ms", { name: "s${i}" });\n`).join("")}`;
+  const startedSleeps = await call("run-start", { source: SLEEPS, file: "e.cotal.js" });
+  if (!startedSleeps.ok) throw new Error(`run-start e: ${JSON.stringify(startedSleeps.error)}`);
+  const sleepRun = (startedSleeps.data as { runId: string }).runId;
+  await done(sleepRun);
+  const journalPageOf = async (invoke: typeof call): Promise<EndpointReply> => await invoke("run-status", { runId: sleepRun, journal: { offset: 0 } });
+  const minePre = await journalPageOf(call);
+  const otherPre = otherCall === undefined ? undefined : await journalPageOf(otherCall);
+  const basis = minePre.ok ? (minePre.data as RunStatusView) : undefined;
+  // The field's own byte cost, as the two readers' replies differ by it and by nothing else. The
+  // record is then padded to sit that much more than half a field under the ceiling, so the rows
+  // that fit without it are one more than the rows that fit with it.
+  const field = otherPre?.ok !== true || !minePre.ok ? undefined : bytesOf(minePre) - bytesOf(otherPre);
+  const ceiling = Math.min(1_048_576, nc?.info?.max_payload ?? 0);
+  const smallestRow = basis === undefined ? 0 : Math.min(...basis.journal.map((row) => bytesOf(row)));
+  if (otherPre === undefined || field === undefined || basis === undefined)
+    console.log("  cell i is not reached: no reader of another owner could be minted here");
+  else if (basis.journal.length < 2 || field <= 0 || smallestRow < field - Math.floor(field / 2) || ceiling <= bytesOf(otherPre))
+    console.log(`  cell i is not reached: ${JSON.stringify({ rows: basis.journal.length, field, smallestRow, ceiling, replyBytes: bytesOf(otherPre) })}`);
+  else {
+    const pad = ceiling - Math.floor(field / 2) - bytesOf(otherPre);
+    const driverCreds = await core.mintCreds(auth, core.newIdentity(), "run-driver", {
+      runDriver: { endpoint: "manager", runId: sleepRun, takeoverId: core.newTakeoverId(), instanceId: service.responder.instanceId, epoch: basis.status?.epoch ?? 0 },
+    });
+    const dnc = await connect({ servers, ...core.standaloneConnectOpts({ creds: driverCreds, tls: false }), maxReconnectAttempts: 0 });
+    try {
+      const kv = await core.openRecordsBucket(dnc, space);
+      const record = await core.readRunRecord(kv, "manager", sleepRun);
+      if (record?.status === undefined) throw new Error(`run ${sleepRun} has no status record to pad`);
+      const { v: _v, ...rest } = record.status.value;
+      await core.writeRunStatus(kv, "manager", sleepRun, { ...rest, holder: `${rest.holder}${"p".repeat(pad)}` }, record.status.revision);
+    } finally { await dnc.close(); }
+    const minePage = await journalPageOf(call);
+    const otherPage = await journalPageOf(otherCall!);
+    const mineView = minePage.ok ? (minePage.data as RunStatusView) : undefined;
+    const otherView = otherPage.ok ? (otherPage.data as RunStatusView) : undefined;
+    const oneRowMore = mineView === undefined
+      ? undefined
+      : bytesOf({ ...minePage, data: { ...mineView, journal: basis.journal.slice(0, mineView.journal.length + 1) } });
+    c("i: the owner's reader is answered the rows that fit WITH the field, never resource-exhausted, while the other owner's reply has no field and holds one row more",
+      minePage.ok && otherPage.ok && mineView !== undefined && otherView !== undefined
+        && same(mineView.startedBy) && !("startedBy" in otherView)
+        && mineView.journal.length >= 1 && otherView.journal.length === mineView.journal.length + 1
+        && mineView.journalTotal === otherView.journalTotal && mineView.journalTotal === basis.journal.length
+        && bytesOf(minePage) <= ceiling && oneRowMore !== undefined && oneRowMore > ceiling,
+      { mine: mineView?.journal.length, other: otherView?.journal.length, mineBytes: bytesOf(minePage), otherBytes: bytesOf(otherPage), oneRowMore, ceiling, field, pad,
+        error: minePage.ok ? undefined : minePage.error });
+  }
 } catch (e) {
   failed++;
   console.log("  ✗ FAIL: the suite threw", (e as Error).stack ?? String(e));
 } finally {
   console.error = realError;
   const cleanupErrors: unknown[] = [];
-  for (const stop of [() => nc?.close(), () => manager?.stop({ withAgents: true }), () => delivery?.stop(), () => killAndAwaitExit(broker)]) {
+  for (const stop of [() => nc?.close(), () => otherNc?.close(), () => manager?.stop({ withAgents: true }), () => delivery?.stop(), () => killAndAwaitExit(broker)]) {
     try { await stop(); } catch (error) { cleanupErrors.push(error); }
   }
   releaseBroker();

@@ -8,8 +8,11 @@
  *
  * The admission store allows no direct get, so each read is the leader-served point read the run
  * operator already holds on that stream: one for a single run's status, and one per listed row for
- * a listing, by that row's own key. A listing issues them {@link ADMISSION_READS_IN_FLIGHT} at a
- * time, so its cost is that many round trips fewer than one read after another.
+ * a listing, by that row's own key. The full listing is not measured against a reply limit, so it
+ * resolves its rows {@link ADMISSION_READS_IN_FLIGHT} at a time once the host has built them, and
+ * its cost is that many round trips fewer than one read after another. The two answers a host
+ * measures, a status journal page and an inventory page, instead take {@link runStarter} itself and
+ * ask it for a run before they measure it, so the field is inside what they fit.
  *
  * The field is positive evidence only. A run with no admission record, a record that does not
  * parse, and a read this reader could not complete all answer the same way, so a reader learns
@@ -26,7 +29,7 @@ import {
   type RunHostPlanes,
   type RunListRow,
   type RunStartedBy,
-  type RunStatusView,
+  type RunStarterReader,
 } from "@cotal-ai/core";
 
 /**
@@ -73,46 +76,45 @@ async function readStarter(admissions: KV, space: string, endpoint: string, runI
   }
 }
 
-/** A status view with `startedBy` when the run's admission names this reader's own owner. */
-export async function statusStartedBy(
-  planes: RunHostPlanes,
-  endpoint: string,
-  runId: string,
-  reader: EpCaller | undefined,
-  view: RunStatusView,
-): Promise<RunStatusView> {
-  if (reader === undefined) return view;
-  let caller: RunStartedBy | undefined;
-  try {
-    caller = await readStarter(await openAdmissions(planes), planes.space, endpoint, runId);
-  } catch {
-    return view;
-  }
-  return caller?.owner === reader.owner ? { ...view, startedBy: caller } : view;
+/**
+ * This reader's view of who started a run, for one served read: the admitted caller when the record
+ * names this reader's own owner, and nothing at all otherwise. Absent for a call with no reader.
+ *
+ * The store is opened once for the read that asks, and never held across requests. A failed open
+ * leaves every run without the field, as a failed point read leaves its own run without it, and
+ * neither refuses the answer the caller is building.
+ */
+export function runStarter(planes: RunHostPlanes, reader: EpCaller | undefined): RunStarterReader | undefined {
+  if (reader === undefined) return undefined;
+  let admissions: Promise<KV> | undefined;
+  return async (endpoint, runId) => {
+    admissions ??= openAdmissions(planes);
+    try {
+      const caller = await readStarter(await admissions, planes.space, endpoint, runId);
+      return caller?.owner === reader.owner ? caller : undefined;
+    } catch {
+      return undefined;
+    }
+  };
 }
 
 /** Run list rows, each with `startedBy` when its own admission names this reader's own owner. The
  *  rows keep their order and their other fields; a row is only ever replaced by itself plus the
- *  field. */
+ *  field. Nothing measures this answer, so the rows are resolved after the host has built them. */
 export async function listStartedBy(
   planes: RunHostPlanes,
   reader: EpCaller | undefined,
   rows: readonly RunListRow[],
 ): Promise<RunListRow[]> {
+  const starter = runStarter(planes, reader);
   const out = [...rows];
-  if (reader === undefined || out.length === 0) return out;
-  let admissions: KV;
-  try {
-    admissions = await openAdmissions(planes);
-  } catch {
-    return out;
-  }
+  if (starter === undefined || out.length === 0) return out;
   let next = 0;
   const read = async (): Promise<void> => {
     for (let at = next++; at < out.length; at = next++) {
       const row = out[at]!;
-      const caller = await readStarter(admissions, planes.space, row.endpoint, row.runId);
-      if (caller?.owner === reader.owner) out[at] = { ...row, startedBy: caller };
+      const caller = await starter(row.endpoint, row.runId);
+      if (caller !== undefined) out[at] = { ...row, startedBy: caller };
     }
   };
   await Promise.all(Array.from({ length: Math.min(ADMISSION_READS_IN_FLIGHT, out.length) }, read));

@@ -152,6 +152,8 @@ const RUN_PAGE_SCHEMA = {
           runId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" },
           specRevision: { type: "integer", minimum: 1 }, startedAt: { type: "number", minimum: 0 }, observedAt: { type: "number", minimum: 0 },
           status: { anyOf: [{ type: "null" }, RUN_PAGE_STATUS_SCHEMA] }, revocation: { enum: ["present", "not-observed"] },
+          // The same closed shape the full listing's row carries, under the same rule.
+          startedBy: RUN_ROW_SCHEMA.properties.startedBy,
         },
       },
     },

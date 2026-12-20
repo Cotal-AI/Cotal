@@ -1190,9 +1190,9 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  66 = `agent-apps` reads installed application versions from the owning service.
  *
- *  67 = a `run-ps` row and the `run-status` view carry `startedBy`, the run admission's `caller`,
- *  for a reader of that caller's own owner. Both output schemas are closed, so a revision-66
- *  contract rejects a reply that carries it. */
+ *  67 = a `run-ps` row, a diagnostic page item and the `run-status` view carry `startedBy`, the run
+ *  admission's `caller`, for a reader of that caller's own owner. Every one of those shapes is
+ *  closed, so a revision-66 contract rejects a reply that carries it. */
 export function managerClusterDocument(): ClusterDocument {
   return buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS);
 }
