@@ -98,6 +98,9 @@
   "implementations/cli/src/commands/up.ts": {
     "spawn(bin, natsArgs)": "Foreground broker attached to the invoking terminal."
   },
+  "implementations/cli/src/commands/update-linux-package.ts": {
+    "spawnSync(\"systemctl\", [\"--system\", \"--no-pager\", \"show\", ...args, UNIT(mode)])": "Linux-only package updater: systemd system-scope unit read."
+  },
   "implementations/cli/src/lib/broker-spawn.ts": {
     "spawn(program, args)": "Visibility is set by checked call sites; the detached broker is hidden and the foreground broker inherits the terminal."
   },
