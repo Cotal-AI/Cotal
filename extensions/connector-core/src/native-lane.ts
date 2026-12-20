@@ -54,11 +54,10 @@ export interface NativeReadQuery {
  *  change only with the view the lane holds. It is called with the page as receiver. `commit` is
  *  synchronous: if it throws, the page answers a fault with no cursor and the lane drops its view of
  *  that kind, since the lookup may be partly written; the next first page starts a fresh view. If it
- *  returns a thenable, the lane also fences the kind until that thenable settles, either way: every
- *  read of the kind meanwhile answers the same fault and keeps nothing, and one that never settles
- *  leaves the kind refused for the life of the lane. Work the callback starts without awaiting it is
- *  out of the lane's sight. The type cannot say "synchronous" (TypeScript lets an async function stand
- *  for `() => void`), so the lane checks. */
+ *  returns a thenable, the page faults the same way and the lane refuses that kind until the lane is
+ *  replaced (the agent restarts): the lane cannot know when a thenable's work is done, so it never
+ *  follows one. The type cannot say "synchronous" (TypeScript lets an async function stand for
+ *  `() => void`), so the lane checks. */
 export interface NativeReadPage {
   readonly snapshot: string;
   readonly items: readonly NativeRow[];
@@ -202,8 +201,8 @@ export class NativeLane {
   /** Per kind, the issue number of the newest first page whose view admission holds: an older first
    *  page that finishes later never replaces it. */
   private readonly viewTicket = new Map<NativeKind, number>();
-  /** Kinds whose last commit returned a thenable that has not settled: no read of them is admitted. */
-  private readonly fenced = new Set<NativeKind>();
+  /** Kinds whose commit returned a thenable: no read of them is admitted for the life of the lane. */
+  private readonly refusedKinds = new Set<NativeKind>();
   private ticket = 0;
   private readonly cursors = new Map<string, Cursor>();
   private readonly records = new Map<string, ActionRecord>();
@@ -317,7 +316,7 @@ export class NativeLane {
     }
     const kind = input.kind;
     if (!d.kinds.has(kind)) return fail("unimplemented", "this agent's connector does not read that kind");
-    if (this.fenced.has(kind)) return this.fault(UNSETTLED);
+    if (this.refusedKinds.has(kind)) return this.fault(KIND_REFUSED);
     const resourceId = "resourceId" in input ? input.resourceId : undefined;
     // History belongs to one row of the latest sessions view, and stays tied to that view.
     const parent = resourceId === undefined ? undefined : this.views.get("sessions");
@@ -364,7 +363,7 @@ export class NativeLane {
     const sized = page.next !== undefined ? { ...body, nextCursor: "c".repeat(96) } : body;
     if (c.fits && !c.fits(sized)) return fail("resource-exhausted", "the page does not fit one reply; read it with a smaller limit");
     // Only now is state committed: the admission view, the connector's lookups, then the cursor.
-    if (this.fenced.has(kind)) return this.fault(UNSETTLED);
+    if (this.refusedKinds.has(kind)) return this.fault(KIND_REFUSED);
     if (kind !== "history" && !this.remember(kind, revision, items, held === undefined, ticket)) {
       // A newer first page of this kind already holds admission, so this page is not the latest view.
       return fail("failed-precondition", "a newer view of this kind was read meanwhile; read from the first page");
@@ -376,38 +375,40 @@ export class NativeLane {
   }
 
   /** Run a page's commit, if it has one, with the page as receiver, and answer whether the page may be
-   *  admitted. It never throws: every touch of the page's commit and of what it returns is inside the
-   *  guard, so no connector text can escape into a reply. A commit that throws, is not a function, or
-   *  returns a thenable may have left the connector's lookup partly written, so the view of that kind
-   *  is dropped. A thenable also fences the kind until its outcome settles, either way, followed through
-   *  any thenable it resolves with; one whose `then` method throws when called cannot report settling,
-   *  so its fence stays. */
+   *  admitted. It never throws: every touch of the page's commit and of what it returns is inside a
+   *  guard, so no connector text can escape into a reply. A commit that throws or is not a function may
+   *  have left the connector's lookup partly written, so the view of that kind is dropped. A commit
+   *  whose result is a thenable, or whose result throws when its `then` is read, also refuses the kind
+   *  until the lane is replaced. */
   private committed(kind: NativeKind, page: NativeReadPage): boolean {
+    let returned: unknown;
     try {
       const commit: unknown = page.commit;
       if (commit === undefined) return true;
       if (typeof commit !== "function") throw new TypeError("not a function");
       // Read once and called with the page as receiver, as a method expects. Reflect.apply, not the
       // callable's own `call`, which a connector could replace.
-      const returned: unknown = Reflect.apply(commit, page, []);
-      if (returned === null || (typeof returned !== "object" && typeof returned !== "function")) return true;
-      const then: unknown = (returned as { then?: unknown }).then;
-      if (typeof then !== "function") return true;
-      this.views.delete(kind);
-      this.fenced.add(kind);
-      const lift = (): void => { this.fenced.delete(kind); };
-      // The outcome goes into a native promise through the `then` already read, so the fence lifts only
-      // when that promise settles: one resolved with a pending inner thenable follows it and stays up.
-      // Both outcomes are handled, so nothing surfaces as an unhandled rejection. A `then` that throws
-      // when called is caught here, not by the executor, so the promise stays pending and the fence stays.
-      new Promise<unknown>((resolve, reject) => {
-        try { Reflect.apply(then, returned, [resolve, reject]); } catch { /* the fence stays up */ }
-      }).then(lift, lift);
-      return false;
+      returned = Reflect.apply(commit, page, []);
     } catch {
       this.views.delete(kind);
       return false;
     }
+    if (returned === null || (typeof returned !== "object" && typeof returned !== "function")) return true;
+    let then: unknown;
+    try { then = (returned as { then?: unknown }).then; } catch { return this.refuseKind(kind); }
+    if (typeof then !== "function") return true;
+    // Called once with two no-op handlers, so a rejection is observed and never surfaces as unhandled.
+    // Nothing is resolved with the result, so no chain is followed and no cycle can form.
+    try { Reflect.apply(then, returned, [NOOP, NOOP]); } catch { /* the kind is refused either way */ }
+    return this.refuseKind(kind);
+  }
+
+  /** Drop the view of a kind whose commit broke the synchronous contract, and refuse that kind for the
+   *  life of the lane. Answers false, for `committed`. */
+  private refuseKind(kind: NativeKind): false {
+    this.views.delete(kind);
+    this.refusedKinds.add(kind);
+    return false;
   }
 
   /** A kind is writable when the connector carries out at least one of its actions other than the
@@ -694,7 +695,8 @@ const RESERVED_MCP = /^cotal(?:-|$)/;
 /** The one reason a refused state carries. The harness's own words stay with the connector, which
  *  may hold paths, accounts or secrets; the code says which kind of refusal it was. */
 const REFUSED_REASON = "the harness refused the action and nothing changed";
-const UNSETTLED = "an earlier page's commit of this kind has not settled";
+const KIND_REFUSED = "a page of this kind broke the commit contract; this kind is refused until the agent restarts";
+const NOOP = (): void => {};
 
 /** The admission copy of a validated row: its offers and, for a setting, its choices, frozen. */
 function admitted(row: NativeRow): Admitted {
