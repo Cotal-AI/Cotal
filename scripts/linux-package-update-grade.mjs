@@ -258,12 +258,38 @@ function queuedFailure(queued) {
   return queued.later === 'answered' ? undefined : `later turn: ${queued.later}`;
 }
 
-function continuityFailure(rows, queued) {
-  for (const row of rows) {
-    if (row.seatLifecycle !== 'same') return `seat lifecycle ${row.seatLifecycle} at ${row.at} s`;
-    if (row.seatAlive !== 'yes') return `seat not alive at ${row.at} s`;
+/** The seat's process pin (pid and start ticks) at a reading against the first reading's: same, changed (or gone), or unread. */
+export function seatPinWord(first, now) {
+  if (!first || now === undefined) return 'unread';
+  return now !== null && now.pid === first.pid && now.startTicks === first.startTicks ? 'same' : 'changed';
+}
+
+const gapWord = 'no-agents-field';
+
+/**
+ * Continuity over the sampled readings. A reading with no agents field says nothing about the lifecycle: it is bridged only when
+ * its process pin is the first reading's and the nearest readable readings before and after it are the same lifecycle. Returns
+ * a failure, a reason it is not proven, and how many readings were bridged.
+ */
+function continuity(rows, queued) {
+  let bridged = 0, unproven;
+  for (const [index, row] of rows.entries()) {
+    if (row.seatAlive !== 'yes') return { failed: `seat not alive at ${row.at} s`, bridged };
+    if (row.seatLifecycle !== gapWord) {
+      if (row.seatLifecycle !== 'same') return { failed: `seat lifecycle ${row.seatLifecycle} at ${row.at} s`, bridged };
+      continue;
+    }
+    if (row.seatPin === 'changed') return { failed: `seat process pin changed at ${row.at} s`, bridged };
+    const before = rows.slice(0, index).findLast(item => item.seatLifecycle !== gapWord);
+    const after = rows.slice(index + 1).find(item => item.seatLifecycle !== gapWord);
+    if (row.seatPin !== 'same') unproven ??= `no agents field at ${row.at} s, and the seat process pin was not read`;
+    else if (!before) unproven ??= `no agents field at ${row.at} s, with no readable seat reading before it`;
+    else if (!after) unproven ??= `no agents field at ${row.at} s, with no readable seat reading after it`;
+    // A neighbour that is not the same lifecycle fails on its own turn in this loop.
+    else if (before.seatLifecycle === 'same' && after.seatLifecycle === 'same') bridged++;
   }
-  return queuedFailure(queued);
+  // Each gap's nearest readable neighbours were checked; the later one fails above if it is not the same lifecycle.
+  return { failed: queuedFailure(queued), unproven, bridged };
 }
 
 function managerLine(row) {
@@ -347,14 +373,16 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   const switched = rows.filter(duringSwitch).length;
   lines.push(`readings during the switch: ${switched}`);
   lines.push(`readings whose status had no agents field: ${rows.filter(row => row.seatLifecycle === 'no-agents-field').length}`);
+  const kept = continuity(rows, queued);
+  lines.push(`bridged by process pin: ${kept.bridged}`);
   lines.push('reply source: stand-in reply, native conversation not exercised');
   if (queued) {
     lines.push(`queued message: released ${queued.releasedAfterTarget === true ? 'after' : 'before'} both reached the target; duplicates counted for ${queued.windowSeconds} s`);
     lines.push(`seat exit: ${queued.seatExit ?? 'unread'}`);
   }
   if (held) lines.push(`held delivery (not graded): replies ${held.replies}, delivery count ${held.deliveryCount ?? 'unread'}`);
-  const failed = continuityFailure(rows, queued);
-  const verdict = failed ? `FAIL (${failed})` : switched === 0 ? 'NOT PROVEN (no reading during the switch)' : 'PASS';
+  const verdict = kept.failed ? `FAIL (${kept.failed})` : kept.unproven ? `NOT PROVEN (${kept.unproven})`
+    : switched === 0 ? 'NOT PROVEN (no reading during the switch)' : 'PASS';
   lines.push(`(c) same seat at every sampled read, queued message received once by the same lifecycle: ${verdict}`);
   return lines;
 }

@@ -20,7 +20,7 @@ import {
 } from './deb-package-helpers.mjs';
 import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
 import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
-import { authorityWord, bearerFailures, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, managerReapCauses, seatEvents, seatExitWord, seatFaults, seatWord, timerFired } from './linux-package-update-grade.mjs';
+import { authorityWord, bearerFailures, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, managerReapCauses, seatEvents, seatExitWord, seatFaults, seatPinWord, seatWord, timerFired } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
@@ -153,6 +153,8 @@ function words(versions, before, now, withSeat) {
     managerInstance: !now.managerInstance ? 'unread' : now.managerInstance === before.managerInstance ? 'same' : 'new',
     seatLifecycle: withSeat ? now.seat : 'none', generation: now.generation,
     seatAlive: !withSeat ? 'none' : seatAlive === true ? 'yes' : seatAlive === false ? 'no' : 'unknown',
+    // The seat's pid and start ticks against the pin taken before the move: the one identity a status without agents leaves.
+    seatPin: !withSeat ? 'none' : seatPinWord(before.seat, before.seat ? processIdentity(before.seat.pid) : undefined),
     daemonPath: now.workerUnits > 0 ? 'worker' : 'plain',
   };
 }
