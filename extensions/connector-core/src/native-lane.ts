@@ -397,10 +397,12 @@ export class NativeLane {
     let then: unknown;
     try { then = (returned as { then?: unknown }).then; } catch { return this.refuseKind(kind); }
     if (typeof then !== "function") return true;
-    // Called once with two no-op handlers, so a rejection is observed and never surfaces as unhandled.
-    // Nothing is resolved with the result, so no chain is followed and no cycle can form.
-    try { Reflect.apply(then, returned, [NOOP, NOOP]); } catch { /* the kind is refused either way */ }
-    return this.refuseKind(kind);
+    // The kind is refused first, so connector code that runs inside `then` meets no view of it. Then
+    // `then` is called once with two no-op handlers, so a rejection is observed and never surfaces as
+    // unhandled. Nothing is resolved with the result, so no chain is followed and no cycle can form.
+    this.refuseKind(kind);
+    try { Reflect.apply(then, returned, [NOOP, NOOP]); } catch { /* the kind is refused already */ }
+    return false;
   }
 
   /** Drop the view of a kind whose commit broke the synchronous contract, and refuse that kind for the
