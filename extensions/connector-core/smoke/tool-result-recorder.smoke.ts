@@ -24,6 +24,7 @@
  * Run: pnpm smoke:tool-result-recorder
  */
 import { execFileSync } from "node:child_process";
+import ts from "typescript";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -69,11 +70,11 @@ const PRINCIPAL_KEY = "local.aaa";
 const SPACE = "main";
 const THREAD = "thread-1";
 const CONSENT = "consent-a";
-eventChannel(PRINCIPAL);
 /** A consent the entries below were never opened for: the reader outside every audience. */
 const OUTSIDER = "consent-z";
 /** An instance argument in the grammar the tool's own `instance` accepts, `[a-z0-9]{26,32}`. */
 const INSTANCE = "01hzzzinstance0000000000001";
+eventChannel(PRINCIPAL);
 
 /** Placed ONLY in a call's arguments. Its appearance in any entry is the §13.19.5 leak. */
 const MARK_ARGS = "SYNTHETIC-PLACEHOLDER-13-19-ARGUMENT-MARK-NOT-A-SECRET";
@@ -234,6 +235,84 @@ const recordOne = (journal: ToolResultJournal, id: string, result: string, args:
 /** Every drop reason except `expected`, summed: a cell naming one reason also asserts the rest. */
 const otherDrops = (recorder: ToolResultRecorder, expected: ToolResultDropReason): number =>
   TOOL_RESULT_DROP_REASONS.filter((reason) => reason !== expected).reduce((sum, reason) => sum + recorder.drops[reason], 0);
+
+/**
+ * What one `AguiEmitter.start` call site does with `recordToolResults`.
+ *
+ * `absent` is the option not being passed, which is what the unsupported adapters must do; passing
+ * it as anything this reader cannot resolve to the `true` literal is `unreadable`, including a
+ * `false` literal. That is deliberate: the rule for those adapters is that the option is not
+ * passed, so a start that passes it is a decision for a person to make rather than one a reader
+ * guesses at.
+ */
+type StartVerdict = "on" | "absent" | "unreadable";
+
+/**
+ * Every `AguiEmitter.start(...)` in one source, in order, and what each does with the option.
+ *
+ * The parser is TypeScript's own, so a mention inside a comment, a string or a type is not a call
+ * site, and a call site is found whatever surrounds it. `required-arg-seam.smoke.ts` reads its own
+ * population the same way and for the same reason: its first two cuts scanned text and ordinary
+ * code defeated both.
+ */
+const emitterStarts = (source: string, fileName: string): StartVerdict[] => {
+  const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const verdicts: StartVerdict[] = [];
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "start" &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === "AguiEmitter"
+    ) {
+      verdicts.push(startVerdict(node.arguments[0]));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return verdicts;
+};
+
+/**
+ * One start's verdict, read off its options argument in source order.
+ *
+ * Source order is what makes a spread answerable at all: a property after a spread overrides it, so
+ * a spread leaves the verdict unreadable only until a later `recordToolResults: true` settles it,
+ * and a spread AFTER that property unsettles it again. Anything that is not an object literal here
+ * is a variable this reader cannot follow.
+ */
+const startVerdict = (options: ts.Expression | undefined): StartVerdict => {
+  if (options === undefined) return "absent";
+  if (!ts.isObjectLiteralExpression(options)) return "unreadable";
+  let verdict: StartVerdict = "absent";
+  for (const property of options.properties) {
+    if (ts.isSpreadAssignment(property)) {
+      verdict = "unreadable";
+      continue;
+    }
+    if (property.name === undefined) continue;
+    if (ts.isComputedPropertyName(property.name)) {
+      if (!ts.isStringLiteral(property.name.expression)) verdict = "unreadable";
+      else if (property.name.expression.text === "recordToolResults") verdict = optionVerdict(property);
+      continue;
+    }
+    if (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name)) continue;
+    if (property.name.text === "recordToolResults") verdict = optionVerdict(property);
+  }
+  return verdict;
+};
+
+/** The option's own value: `on` for the `true` literal, and unreadable for every other form. */
+const optionVerdict = (property: ts.ObjectLiteralElementLike): StartVerdict =>
+  ts.isPropertyAssignment(property) && property.initializer.kind === ts.SyntaxKind.TrueKeyword ? "on" : "unreadable";
+
+/** The rule for an adapter that must record: it starts at least one emitter and every start is on. */
+const allOn = (verdicts: readonly StartVerdict[]): boolean => verdicts.length > 0 && verdicts.every((v) => v === "on");
+
+/** The rule for an adapter that must not: it starts at least one emitter and no start is passed
+ *  the option in any form. */
+const noneCarry = (verdicts: readonly StartVerdict[]): boolean => verdicts.length > 0 && verdicts.every((v) => v === "absent");
 
 const block = async (name: string, fn: () => Promise<void>): Promise<void> => {
   try {
@@ -837,85 +916,6 @@ try {
     );
   }
 
-  // ── THE HOST SWITCH: OFF BY DEFAULT ────────────────────────────────────────────────────────────
-  await block("host-switch", async () => {
-    // `fresh` passes the option explicitly, so build this one by hand: the DEFAULT is what is under
-    // test, and a suite that always passes the flag never measures it.
-    const d = join(dir, "host-default");
-    mkdirSync(d, { recursive: true });
-    const src = join(d, "session.jsonl");
-    writeFileSync(src, "");
-    const wal = await EventWal.open(join(d, "wal.json"), { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
-    const source = new JsonlFileSource<Rec>(src);
-    const em = await AguiEmitter.start({ endpoint: new FakeEndpoint(), wal, subjectFrontier: memorySubjectFrontier(), source, map: mapper });
-    await em.pump();
-    // Place the position through the raw frontier queue, so this measures the RECORDING and not the
-    // activation refusal 1.8 already covers.
-    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
-    append(src, ...call("t-off", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
-    await em.pump();
-    c("host-switch the recorder is OFF by default: a consent plus an invoke records nothing", em.readToolResult({ threadId: THREAD, toolCallId: "t-off", consentIds: [CONSENT] }).state === "missing");
-    c("host-switch the frontier was still placed, so the silence is the recorder's", em.eligibleAt(0).includes(CONSENT), em.eligibleAt(0));
-
-    // CONTROL: the identical sequence with the option on records.
-    const on = await fresh("host-on");
-    on.em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await on.source.end()), generation: () => 1 });
-    append(on.src, ...call("t-on", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
-    await on.em.pump();
-    c("host-switch CONTROL with the option on the identical sequence records", on.em.readToolResult({ threadId: THREAD, toolCallId: "t-on", consentIds: [CONSENT] }).state === "available");
-  });
-
-  // ── WHICH ADAPTERS PASS THE OPTION (SOURCE-READ, NOT EXERCISED) ────────────────────────────────
-  // A real adapter construction needs a connected mesh agent, a broker and a harness process, so
-  // these cells READ the construction sites. They are named so no reader mistakes them for a run.
-  {
-    const ON = [
-      "extensions/connector-claude-code/src/claude-events.ts",
-      "extensions/connector-opencode/src/event-holder.ts",
-      "extensions/connector-opencode/src/plugin2.ts",
-      "extensions/connector-opencode/src/personal-events2.ts",
-    ];
-    const OFF = [
-      "extensions/connector-claude-code/src/structured-events.ts",
-      "extensions/connector-codex/src/codex-events.ts",
-      "extensions/connector-codex/src/personal-events.ts",
-      "extensions/connector-hermes/src/events.ts",
-      "extensions/pi/src/events.ts",
-      "extensions/connector-jcode/src/event-plane.ts",
-    ];
-    const count = (text: string, needle: string): number => text.split(needle).length - 1;
-    for (const path of ON) {
-      const text = readFileSync(join(ROOT, path), "utf8");
-      const starts = count(text, "AguiEmitter.start");
-      const flags = count(text, "recordToolResults: true");
-      c(`adapter ON (source-read, not exercised) ${path} passes the option at every emitter it starts`, starts > 0 && starts === flags, { starts, flags });
-    }
-    for (const path of OFF) {
-      const text = readFileSync(join(ROOT, path), "utf8");
-      c(`adapter OFF (source-read, not exercised) ${path} starts an emitter and never passes the option`, count(text, "AguiEmitter.start") > 0 && !text.includes("recordToolResults"), {
-        starts: count(text, "AguiEmitter.start"),
-        mentions: count(text, "recordToolResults"),
-      });
-    }
-    // The "and nothing else" half: no other shipped source file names the option at all.
-    const named = execFileSync("git", ["grep", "-l", "recordToolResults", "--", "*/src/*.ts"], { cwd: ROOT, encoding: "utf8" })
-      .split("\n")
-      .filter((line) => line.length > 0)
-      .sort();
-    const expected = [...ON, "extensions/connector-core/src/agui-emitter.ts"].sort();
-    c("adapter census (source-read, not exercised) exactly the declared files name the option", named.join("\n") === expected.join("\n"), { named, expected });
-  }
-
-  // ── END TO END ON THE CLAUDE CODE TRANSCRIPT PATH (HAND-BUILT FIXTURE) ─────────────────────────
-  // The fixture is HAND-BUILT: no redacted capture in this repo holds a `cotal_invoke` call. The
-  // mapper is the adapter's real one, so the ids these records pair by are the transcript's own.
-  await block("end-to-end", async () => {
-    const d = join(dir, "claude-transcript");
-    mkdirSync(d, { recursive: true });
-    const src = join(d, "session.jsonl");
-    writeFileSync(src, "");
-    const wal = await EventWal.open(join(d, "wal.json"), { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
-    const source = new JsonlFileSource<ClaudeEntry>(src);
   // ── 5 THE COORDINATES ARE THE ONES THE TOOL ITSELF WOULD TAKE ─────────────────────────────────
   // The three coordinates are read out of a call the harness already ran, so each one is read under
   // the bound the tool's own schema puts on it (`extensions/connector-core/src/tool-specs.ts`:
@@ -1118,6 +1118,150 @@ try {
     }
   }
 
+  // ── THE HOST SWITCH: OFF BY DEFAULT ────────────────────────────────────────────────────────────
+  await block("host-switch", async () => {
+    // `fresh` passes the option explicitly, so build this one by hand: the DEFAULT is what is under
+    // test, and a suite that always passes the flag never measures it.
+    const d = join(dir, "host-default");
+    mkdirSync(d, { recursive: true });
+    const src = join(d, "session.jsonl");
+    writeFileSync(src, "");
+    const wal = await EventWal.open(join(d, "wal.json"), { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
+    const source = new JsonlFileSource<Rec>(src);
+    const em = await AguiEmitter.start({ endpoint: new FakeEndpoint(), wal, subjectFrontier: memorySubjectFrontier(), source, map: mapper });
+    await em.pump();
+    // Place the position through the raw frontier queue, so this measures the RECORDING and not the
+    // activation refusal 1.8 already covers.
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(src, ...call("t-off", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await em.pump();
+    c("host-switch the recorder is OFF by default: a consent plus an invoke records nothing", em.readToolResult({ threadId: THREAD, toolCallId: "t-off", consentIds: [CONSENT] }).state === "missing");
+    c("host-switch the frontier was still placed, so the silence is the recorder's", em.eligibleAt(0).includes(CONSENT), em.eligibleAt(0));
+
+    // CONTROL: the identical sequence with the option on records.
+    const on = await fresh("host-on");
+    on.em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await on.source.end()), generation: () => 1 });
+    append(on.src, ...call("t-on", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await on.em.pump();
+    c("host-switch CONTROL with the option on the identical sequence records", on.em.readToolResult({ threadId: THREAD, toolCallId: "t-on", consentIds: [CONSENT] }).state === "available");
+  });
+
+  // ── WHICH ADAPTERS PASS THE OPTION (SOURCE-READ, NOT EXERCISED) ────────────────────────────────
+  // A real adapter construction needs a connected mesh agent, a broker and a harness process, so
+  // these cells READ the construction sites. They are named so no reader mistakes them for a run.
+  {
+    const ON = [
+      "extensions/connector-claude-code/src/claude-events.ts",
+      "extensions/connector-opencode/src/event-holder.ts",
+      "extensions/connector-opencode/src/plugin2.ts",
+      "extensions/connector-opencode/src/personal-events2.ts",
+    ];
+    const OFF = [
+      "extensions/connector-claude-code/src/structured-events.ts",
+      "extensions/connector-codex/src/codex-events.ts",
+      "extensions/connector-codex/src/personal-events.ts",
+      "extensions/connector-hermes/src/events.ts",
+      "extensions/pi/src/events.ts",
+      "extensions/connector-jcode/src/event-plane.ts",
+    ];
+    // The reading is STRUCTURAL, through the TypeScript parser, the way `required-arg-seam.smoke.ts`
+    // reads its own call sites. Counting two substrings answers a different question: a file that
+    // starts two emitters and flags one of them twice has equal counts, and so does a file that
+    // starts one emitter with no option and names the option once in a comment. Both pass a count
+    // and both are a session recording without its host asking.
+    //
+    // A start whose options arrive through a spread or a variable is UNDECIDABLE, and both rules
+    // below treat that as a failure. This option decides who may read a session's private tool
+    // results, so a reader that cannot see the value must not answer the permissive thing for it.
+    for (const path of [...ON, ...OFF]) {
+      const verdicts = emitterStarts(readFileSync(join(ROOT, path), "utf8"), path);
+      const on = ON.includes(path);
+      c(
+        `adapter ${on ? "ON" : "OFF"} (source-read, not exercised) ${path} ${on ? "passes the option at every emitter it starts" : "starts an emitter and passes the option at none"}`,
+        on ? allOn(verdicts) : noneCarry(verdicts),
+        verdicts,
+      );
+    }
+
+    // The reader's own fixtures: in-memory sources, each with the verdict it must produce and the
+    // rule it must fail. No adapter is altered to test the reader, here or anywhere.
+    const fixtures: [string, string, StartVerdict[]][] = [
+      ["an object literal passing the option", "await AguiEmitter.start({ endpoint, wal, recordToolResults: true });", ["on"]],
+      ["an object literal without it", "await AguiEmitter.start({ endpoint, wal });", ["absent"]],
+      ["no options argument at all", "await AguiEmitter.start();", ["absent"]],
+      ["the option only in a comment", "// recordToolResults: true\nawait AguiEmitter.start({ endpoint });", ["absent"]],
+      ["the option only in a string", 'const s = "recordToolResults: true";\nawait AguiEmitter.start({ endpoint });', ["absent"]],
+      ["two starts with the option on one", "AguiEmitter.start({ recordToolResults: true });\nAguiEmitter.start({ endpoint });", ["on", "absent"]],
+      ["options reached through a spread", "AguiEmitter.start({ ...options, endpoint });", ["unreadable"]],
+      ["a spread after the option", "AguiEmitter.start({ recordToolResults: true, ...rest });", ["unreadable"]],
+      ["the option after a spread", "AguiEmitter.start({ ...rest, recordToolResults: true });", ["on"]],
+      ["the option from a variable", "AguiEmitter.start({ recordToolResults: flag });", ["unreadable"]],
+      ["the option as a shorthand", "AguiEmitter.start({ recordToolResults });", ["unreadable"]],
+      ["the option set to a false literal", "AguiEmitter.start({ recordToolResults: false });", ["unreadable"]],
+      ["a computed key", "AguiEmitter.start({ [k]: true, endpoint });", ["unreadable"]],
+      ["a whole options object from a variable", "AguiEmitter.start(options);", ["unreadable"]],
+      ["another type's start", "OtherThing.start({ endpoint });", []],
+      ["no start at all", "const x = 1;", []],
+    ];
+    for (const [what, source, expected] of fixtures) {
+      const verdicts = emitterStarts(source, "fixture.ts");
+      c(`adapter reader fixture: ${what} reads as ${expected.join("+") || "no start"}`, verdicts.join("+") === expected.join("+"), verdicts);
+    }
+    // The same two rules the adapters are judged by, over the fixtures that must fail them. A
+    // fixture is found by its name, so an added row cannot quietly move one of these onto another.
+    const fixture = (what: string): StartVerdict[] => {
+      const row = fixtures.find(([name]) => name === what);
+      if (row === undefined) throw new Error(`no fixture named ${what}`);
+      return emitterStarts(row[1], "fixture.ts");
+    };
+    c("adapter reader: a start lacking the option fails the ON rule", !allOn(fixture("two starts with the option on one")));
+    c("adapter reader: the option only in a comment fails the ON rule", !allOn(fixture("the option only in a comment")));
+    c("adapter reader: an unreadable start fails the ON rule", !allOn(fixture("options reached through a spread")));
+    c("adapter reader: an unreadable start fails the OFF rule", !noneCarry(fixture("options reached through a spread")));
+    c("adapter reader: a start passing a false literal fails the OFF rule", !noneCarry(fixture("the option set to a false literal")));
+    c("adapter reader: a start passing the option fails the OFF rule", !noneCarry(fixture("an object literal passing the option")));
+    c("adapter reader: a file that starts no emitter fails both rules", !allOn([]) && !noneCarry([]));
+    // THE RUNTIME HALF. Reading a source says which adapters pass the option; it cannot say the
+    // option still arms anything. So the verdict read from one enabled and one not-enabled adapter
+    // is applied to a REAL emitter, which then does or does not record a `cotal_invoke`. What this
+    // does NOT do is build the adapter's own emitter: that needs a connected mesh agent and a
+    // broker, and the holder keeps its emitter private (`agui-holder.ts:116`), so there is nothing
+    // to assert on from outside it.
+    const arming = async (path: string, name: string): Promise<{ verdict: StartVerdict; state: string }> => {
+      const [verdict = "unreadable"] = emitterStarts(readFileSync(join(ROOT, path), "utf8"), path);
+      const f = await fresh(name, { record: verdict === "on" });
+      f.em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await f.source.end()), generation: () => 1 });
+      append(f.src, ...call(`t-${name}`, INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+      await f.em.pump();
+      return { verdict, state: f.em.readToolResult({ threadId: THREAD, toolCallId: `t-${name}`, consentIds: [CONSENT] }).state };
+    };
+    const armed = await arming("extensions/connector-claude-code/src/claude-events.ts", "arm-on");
+    const unarmed = await arming("extensions/connector-claude-code/src/structured-events.ts", "arm-off");
+    c(
+      "adapter arming (each adapter's source verdict applied to a real emitter) the transcript path's option records a cotal_invoke and the structured stream's absence of it records nothing",
+      armed.verdict === "on" && armed.state === "available" && unarmed.verdict === "absent" && unarmed.state === "missing",
+      { armed, unarmed },
+    );
+
+    // The "and nothing else" half: no other shipped source file names the option at all.
+    const named = execFileSync("git", ["grep", "-l", "recordToolResults", "--", "*/src/*.ts"], { cwd: ROOT, encoding: "utf8" })
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .sort();
+    const expected = [...ON, "extensions/connector-core/src/agui-emitter.ts"].sort();
+    c("adapter census (source-read, not exercised) exactly the declared files name the option", named.join("\n") === expected.join("\n"), { named, expected });
+  }
+
+  // ── END TO END ON THE CLAUDE CODE TRANSCRIPT PATH (HAND-BUILT FIXTURE) ─────────────────────────
+  // The fixture is HAND-BUILT: no redacted capture in this repo holds a `cotal_invoke` call. The
+  // mapper is the adapter's real one, so the ids these records pair by are the transcript's own.
+  await block("end-to-end", async () => {
+    const d = join(dir, "claude-transcript");
+    mkdirSync(d, { recursive: true });
+    const src = join(d, "session.jsonl");
+    writeFileSync(src, "");
+    const wal = await EventWal.open(join(d, "wal.json"), { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
+    const source = new JsonlFileSource<ClaudeEntry>(src);
     const claude = createClaudeMapper({ threadId: THREAD, mintRunId: () => "run-claude-1" });
     const em = await AguiEmitter.start({ endpoint: new FakeEndpoint(), wal, subjectFrontier: memorySubjectFrontier(), source, map: claude.map, recordToolResults: true });
     await em.pump();
@@ -1160,7 +1304,7 @@ try {
 
   // A count floor, so a file that dies half-way cannot read as green: the harness prints the pass
   // tally either way, and "0 failed" from a run that executed nothing is the false green here.
-  const FLOOR = 140;
+  const FLOOR = 255;
   c(`the run executed at least ${FLOOR} cells`, pass >= FLOOR, pass);
 
   console.log(`tool-result-recorder smoke: ${pass} passed, ${fail} failed`);
