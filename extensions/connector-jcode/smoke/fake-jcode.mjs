@@ -140,6 +140,8 @@ let sessionWorkingDir;
 let orientationTurns = 0;
 let failOnceOn = process.env.FAKE_JCODE_FAIL_ONCE_ON_CONTENT;
 let heldSteer = false;
+let receiptSteer = false;
+let pickupTurn = false;
 // Busy model, opt-in via FAKE_JCODE_BUSY_MODEL=1 so every existing suite keeps its exact
 // behaviour. What it encodes was MEASURED against real jcode 0.81.5 (R1, 2026-09-09), not invented:
 // a plain send against a busy agent is accepted and QUEUED and still gets `message_accepted`
@@ -652,6 +654,44 @@ const server = createServer((socket) => {
             log({ ev: "steer_blackholed", session_id: frame.session_id });
             break;
           }
+          // Jcode v1.11.8's bridge forwards each request and reads the next without waiting for a reply
+          // (harness-api-server src/lib.rs:536-667 at the tag). The daemon acks a request before it
+          // handles it (client_lifecycle.rs:993-1004), and the bridge turns that ack into `ok`
+          // (translate.rs:2488-2514). On an idle session the handling then starts a turn for the
+          // words and names them at turn_start (client_lifecycle.rs:1189-1271), with no session_status
+          // or phase. The daemon handles requests in order, so a later one waits behind this handling,
+          // and a message it reads next is refused (client_processing.rs:220-227).
+          const receiptFile = process.env.FAKE_JCODE_STEER_RECEIPT_FILE;
+          const pickupEndFile = process.env.FAKE_JCODE_PICKUP_END_FILE;
+          if (!receiptSteer && receiptFile && pickupEndFile) {
+            receiptSteer = true;
+            holding = true;
+            log({ ev: "steer_receipt_held", session_id: frame.session_id });
+            const receipt = setInterval(() => {
+              if (!existsSync(receiptFile)) return;
+              clearInterval(receipt);
+              reply({ ev: "ok" });
+              turnBusy = true;
+              pickupTurn = true;
+              log({ ev: "steer_injected", point: "turn_start", client_ids: [frame.client_id], contents: [String(frame.content)] });
+              event({ ev: "soft_interrupt_injected", session_id: frame.session_id, client_ids: [frame.client_id], point: "turn_start" });
+              holding = false;
+              drain("");
+              const end = setInterval(() => {
+                if (!existsSync(pickupEndFile)) return;
+                clearInterval(end);
+                pickupTurn = false;
+                turnBusy = false;
+                log({ ev: "pickup_turn_done", session_id: frame.session_id });
+                event({ ev: "turn_done", session_id: frame.session_id, success: true });
+                const next = queuedTurns.shift();
+                if (next) next();
+              }, 10);
+              end.unref();
+            }, 10);
+            receipt.unref();
+            break;
+          }
           const releaseFile = process.env.FAKE_JCODE_STEER_RELEASE_FILE;
           const idleFile = process.env.FAKE_JCODE_STEER_IDLE_FILE;
           if (!heldSteer && releaseFile && idleFile) {
@@ -754,6 +794,18 @@ const server = createServer((socket) => {
               code: wrapped ? "internal" : "invalid_request",
               message: wrapped ? 'OpenAI-compatible chat request failed\n  endpoint: http://127.0.0.1:12345/v1/chat/completions\n  model: rejected-model-id\n  auth: PRIVATE_PROVIDER_CANARY\n  status: 404 Not Found\n  response: {"error":{"code":"model_not_found","param":"model","message":"PRIVATE_PROVIDER_CANARY"}}\nLocal endpoint hint: PRIVATE_PROVIDER_CANARY' : JSON.stringify({ error: { code: "model_not_found", message: "model parameter rejected-model-id was refused by provider" } }),
             });
+            break;
+          }
+          // Set only by FAKE_JCODE_STEER_RECEIPT_FILE. Jcode v1.11.8 acks the message before handling it
+          // (client_lifecycle.rs:993-1004), which the bridge reports as message_accepted
+          // (translate.rs:2494-2501). The handling refuses it while the pickup turn runs
+          // (client_processing.rs:220-227), and the bridge streams that error, then ends the turn as a
+          // failure (translate.rs:2532-2609).
+          if (pickupTurn && !frame.no_reply) {
+            log({ ev: "busy_message_refused", session_id: frame.session_id, content: String(frame.content ?? "") });
+            event({ ev: "message_accepted", session_id: frame.session_id });
+            event({ ev: "error", code: "internal", message: "Already processing a message" });
+            event({ ev: "turn_done", session_id: frame.session_id, success: false, stop_reason: "failure" });
             break;
           }
           if (busyModel && turnBusy) {

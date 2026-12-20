@@ -83,6 +83,18 @@ class FakeClient extends EventEmitter {
   /** The bridge never answers the next soft interrupts: the SDK's waiter times out, and the words
    *  are not queued. `lateReply` answers the last such request now, correlated by its id. */
   steerTimesOut = false;
+  /** Holds the next soft interrupt's reply until `releaseSteerReply`. Jcode v1.11.8's bridge writes each
+   *  request to the daemon and reads on without waiting for its reply (harness-api-server
+   *  src/lib.rs:536-667 at the tag), and the daemon acks a request only when its loop reaches it
+   *  (client_lifecycle.rs:993-1004). A turn another client starts fans out its echo meanwhile
+   *  (client_lifecycle.rs:1115-1160), so that echo and its phases can come before the reply. */
+  holdNextSteerReply = false;
+  private heldSteerReply?: () => void;
+  releaseSteerReply(): void {
+    const release = this.heldSteerReply;
+    this.heldSteerReply = undefined;
+    release?.();
+  }
   lastSteerId = 0;
   lateReply(reply: Record<string, unknown>): void {
     this.emit(reply.ev === "error" ? "harness_error" : String(reply.ev), { v: 1, reply_to: this.lastSteerId, ...reply });
@@ -92,6 +104,12 @@ class FakeClient extends EventEmitter {
       this.lastSteerId = this.nextId++;
       this.replies.capture?.(this.lastSteerId);
       if (this.steerTimesOut) throw new HarnessError("timeout", "no reply to soft_interrupt");
+      if (this.holdNextSteerReply) {
+        this.holdNextSteerReply = false;
+        return new Promise<Record<string, unknown>>((resolve) => {
+          this.heldSteerReply = () => { this.queuedSteers.set(req.client_id!, req.content ?? ""); resolve({ v: 1, ev: "ok" }); };
+        });
+      }
       this.queuedSteers.set(req.client_id!, req.content ?? "");
       return { v: 1, ev: "ok" };
     }
@@ -1991,6 +2009,58 @@ function echoSeat() {
   s.client.sent[0]?.finish();
   await tick();
   check("and acked once at its own clean end", s.acked.filter((k) => k === "Q").length === 1, s.acked);
+  s.stop();
+}
+
+console.log("a busy state that rests only on a late echo, and a native turn that starts while a host run waits on its steer");
+{
+  // Jcode v1.11.8 starts the turn before it fans out the echo (client_lifecycle.rs:1115-1160), so a
+  // short turn's terminal can come first, and then nothing more.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_done", { success: true });
+  s.frame("peer_user_message", { content: "native prompt" });
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  for (let waited = 0; waited < 5_000 && s.client.sent.length === 0; waited += 50) await tick(50);
+  await tick(60);
+  check("an echo after its own turn's end, then no frame: a queued owner prompt is dispatched once within 5 s, then started",
+    s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]',
+    { outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content), turnActive: s.hostState.turnActive });
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // The host run's turn_done, then a native prompt's echo and phases, all before the reply to the
+  // soft interrupt the run handed over.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("run-q");
+  void s.drive();
+  await tick();
+  s.dm("P");
+  s.client.holdNextSteerReply = true;
+  const steering = s.steer();
+  await tick();
+  s.client.sent[0]?.finish();
+  await tick();
+  s.frame("peer_user_message", { content: "native prompt" });
+  s.frame("connection_phase", { phase: "sending request" });
+  s.frame("connection_phase", { phase: "streaming" });
+  await tick();
+  s.queue({ text: "owner words", images: [] });
+  s.client.releaseSteerReply();
+  await steering;
+  await tick(60);
+  check("a native turn that starts between the host run's turn_done and its steer's reply keeps the seat busy: the owner prompt waits, unsent",
+    s.hostState.turnActive && s.client.sent.length === 1 && s.outcomes.length === 0,
+    { turnActive: s.hostState.turnActive, outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+  s.frame("turn_done", { success: true });
+  await tick(60);
+  s.client.sent.at(-1)?.finish();
+  await tick();
   s.stop();
 }
 
