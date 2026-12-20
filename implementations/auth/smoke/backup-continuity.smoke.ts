@@ -259,9 +259,12 @@ try {
 
   const duplicatePath = join(dir, "actors", managedName);
   const managedRow = JSON.parse(readFileSync(join(managedDir, managedName), "utf8")) as Record<string, unknown>;
-  // A valid interactive row carries neither the agent token hash nor managed custody.
+  // A valid interactive row carries none of the managed-only fields: the agent token hash, managed
+  // custody, or the start chain. Leaving one in makes the reader refuse that field instead, and the
+  // duplicate-principal rule under test is never reached.
   delete managedRow.tokenHash;
   delete managedRow.custody;
+  delete managedRow.startChain;
   writeFileSync(duplicatePath, JSON.stringify(managedRow, null, 2));
   await rejects(
     "the same principal in both ledger spaces is refused",
