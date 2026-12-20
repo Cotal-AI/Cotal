@@ -192,12 +192,41 @@ function noAgentLines({ adminInstall, packageAfter, disable, automaticOff }) {
   ];
 }
 
+/**
+ * The hosted Manager's own seat lines, as it writes them to <space>/manager/manager.log (never the journal): the name, the
+ * Manager source file under implementations/manager/src, and the fixed text it writes there once.
+ */
+export const managerLogSources = [
+  ['adopted', 'seat-custody.ts', 'adopted the seat its previous manager left ('],
+  ['seat reaped', 'seat-stop.ts', '`seat reaped: ${'],
+  ['released seat refused', 'preservation.ts', "the released seat's lifecycle was refused ("],
+  ['late join', 'preserved-resume.ts', ': joined after its readiness window, but '],
+];
+// Each line as it lands in the log: after the Manager's timestamp, a seat line names the seat first ("! <name>: ...").
+const managerLogPatterns = {
+  adopted: /^(?:\S+ )?! [^:\s]+: adopted the seat its previous manager left \(/,
+  'seat reaped': /^(?:\S+ )?seat reaped: \S/,
+  'released seat refused': /^(?:\S+ )?! [^:\s]+: the released seat's lifecycle was refused \(/,
+  'late join': /^(?:\S+ )?! [^:\s]+: joined after its readiness window, but /,
+};
+
+/** Counts of the Manager's seat lines from its current and rotated logs. A log that exists but cannot be read is unread. */
+export function managerLogCounts({ current, rotated }) {
+  if (typeof current !== 'string' || rotated === undefined) return 'unread';
+  const rows = [...(rotated ?? '').split('\n'), ...current.split('\n')];
+  return Object.fromEntries(managerLogSources.map(([name]) => [name, rows.filter(row => managerLogPatterns[name].test(row)).length]));
+}
+
+function managerLogLine(counts) {
+  return `manager log (not graded): ${counts === 'unread' ? 'unread' : Object.entries(counts).map(([name, total]) => `${name} ${total}`).join(', ')}`;
+}
+
 function journalLine(journal) {
   return `log evidence (not graded): ${Object.entries(journal).map(([name, total]) => `${name} ${total}${total === 0 ? ' (absent)' : ''}`).join(', ')}`;
 }
 
 /** The receipt's lines, in order: (a) and its scope, (b) with its Manager and connector lines, then (c). */
-export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal }) {
+export function gradeReceipt({ route, authority, install, rows, queued, held, noAgent, journal, managerLog }) {
   const lines = [];
   if (route === 'timer') {
     lines.push('timer schedule: shortened by a drop-in for this proof; the shipped calendar was not exercised');
@@ -209,6 +238,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   lines.push(managerLine(rows.at(-1)));
   lines.push(`connector: NOT CLAIMED (${liveMoveReason})`);
   if (journal) lines.push(journalLine(journal));
+  if (managerLog) lines.push(managerLogLine(managerLog));
   if (route !== 'timer') {
     lines.push('(c) continuity: NOT GRADED (no seat on this route)');
     return lines;

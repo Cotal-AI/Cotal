@@ -20,7 +20,7 @@ import {
 } from './deb-package-helpers.mjs';
 import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
 import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
-import { authorityWord, generationWord, gradeReceipt, laterTurnWord, seatEvents, seatExitWord, seatWord, timerFired } from './linux-package-update-grade.mjs';
+import { authorityWord, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, seatEvents, seatExitWord, seatWord, timerFired } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
@@ -268,6 +268,17 @@ async function countJournal(call, since, say) {
   return counts;
 }
 
+/**
+ * The hosted Manager's own log for this space, as the daemon keeps it (bin/daemon/manager-root.ts, manager-unit-log.ts), read on
+ * the runner and reduced to counts. A rotated log that is absent is empty; one that exists and cannot be read is unread.
+ */
+function countManagerLog(cotalHome, space) {
+  const file = join(cotalHome, 'daemon', `space.${Buffer.from(space, 'utf8').toString('hex')}`, 'manager', 'manager.log');
+  const read = path => { try { return readFileSync(path, 'utf8'); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
+  const current = read(file), rotated = read(`${file}.1`);
+  return managerLogCounts({ current: current ?? undefined, rotated });
+}
+
 /** The administrator install and the switch started as the runner's user with no polkit agent. Neither may change anything. */
 async function noAgentStarts(call, say) {
   const marker = () => existsSync('/var/lib/cotal-package-update/automatic-off');
@@ -475,8 +486,9 @@ async function prove(context) {
     }
     setStage('count the daemon journal');
     const journal = await countJournal(call, since, say);
+    const managerLog = countManagerLog(env.COTAL_HOME, space);
     say('branch 2 (activation blocked): not observable from the log');
-    const graded = gradeReceipt({ route, authority, install, rows, queued, journal, ...(moved.noAgent ? { noAgent: moved.noAgent } : {}) });
+    const graded = gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(moved.noAgent ? { noAgent: moved.noAgent } : {}) });
     for (const text of graded) say(text);
     if (graded.some(text => /: FAIL/.test(text))) process.exitCode = 1;
   } finally {
