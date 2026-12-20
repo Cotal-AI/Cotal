@@ -1,4 +1,4 @@
-import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken } from "./subject-grammar.js";
+import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, isDerivedOwner } from "./subject-grammar.js";
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 const AGENT_UID = /^ag_[a-z2-7]{26}$/;
@@ -97,6 +97,49 @@ export function parseAgentIdentityRecord(key: string, raw: unknown): AgentIdenti
     throw new TypeError("Expected a derived owner token in the agent identity record.");
   }
   return raw as unknown as AgentIdentityRecord;
+}
+
+export function agentChainKey(agentUid: string): string {
+  return `agentchain.${parseAgentUid(agentUid)}`;
+}
+
+/** One starter of an agent: an agent by permanent ID, or a person by person key. */
+export type AgentChainEntry = { kind: "agent"; id: string } | { kind: "person"; id: string };
+
+/** The closed, create-only `agentchain.<agentUid>` v1 record: the chain recorded at the first committed link. */
+export interface AgentChainRecord {
+  v: 1;
+  agentUid: string;
+  startChain: AgentChainEntry[];
+}
+
+function validChainEntry(entry: unknown): entry is AgentChainEntry {
+  if (!closed(entry, ["kind", "id"]) || typeof entry.id !== "string") return false;
+  if (entry.kind === "agent") return AGENT_UID.test(entry.id);
+  return entry.kind === "person" && isDerivedOwner(entry.id);
+}
+
+/**
+ * Read a recorded chain: nearest starter first, a person only last, no entity twice, never the
+ * agent itself. Anything else is an error, since a chain that breaks this is unreadable.
+ */
+export function parseAgentStartChain(value: unknown, agentUid: string): AgentChainEntry[] {
+  if (!Array.isArray(value) || !value.every(validChainEntry)) throw new TypeError("Expected a list of closed start chain entries.");
+  const keys = value.map(entry => `${entry.kind}:${entry.id}`);
+  if (new Set(keys).size !== keys.length || keys.includes(`agent:${agentUid}`) ||
+    value.some((entry, i) => entry.kind === "person" && i !== value.length - 1)) {
+    throw new TypeError("Expected a start chain with no repeat, no self and a person only last.");
+  }
+  return value;
+}
+
+/** Read a v1 chain record against its storage key. Unknown fields or versions are errors. */
+export function parseAgentChainRecord(key: string, raw: unknown): AgentChainRecord {
+  if (!closed(raw, ["v", "agentUid", "startChain"]) || raw.v !== 1 || typeof raw.agentUid !== "string" ||
+    key !== agentChainKey(raw.agentUid)) {
+    throw new TypeError("Expected a closed v1 agent chain record matching its key.");
+  }
+  return { v: 1, agentUid: raw.agentUid, startChain: parseAgentStartChain(raw.startChain, raw.agentUid) };
 }
 
 /** Facts resolved by the authority. These are not client inputs or proof of authorization. */

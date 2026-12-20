@@ -13,8 +13,8 @@
  */
 import assert from "node:assert/strict";
 import {
-  agentIdentityKey, decideAgentLink, isLinkOperationId, mintAgentUid, parseAgentIdentityRecord, parseAgentUid,
-  type AgentIdentityRecord, type AgentLinkRequest,
+  agentChainKey, agentIdentityKey, decideAgentLink, isLinkOperationId, mintAgentUid, parseAgentChainRecord, parseAgentIdentityRecord,
+  parseAgentStartChain, parseAgentUid, type AgentIdentityRecord, type AgentLinkRequest,
 } from "../src/index.js";
 import { assertValidOwnerToken, principalKey } from "../src/subjects.js";
 
@@ -201,6 +201,46 @@ for (const [o, a] of pairs) {
   assert.equal(decideAgentLink({ ...record, linkSeq: Number.MAX_SAFE_INTEGER }, req).kind, "refuse");
   assert.equal(record.current, first);
   console.log("✓ permanent agent ID grammar, closed records and link decisions");
+}
+
+// The chain record: a closed, create-only v1 record keyed by permanent ID. Each case below is
+// repeated in the auth link cells against the chain check a managed row is held to.
+{
+  const uid = `ag_${"a".repeat(26)}`, other = `ag_${"b".repeat(26)}`, third = `ag_${"c".repeat(26)}`;
+  const person = `u_${"d".repeat(26)}`, otherPerson = `u_${"e".repeat(26)}`;
+  const agent = (id: string) => ({ kind: "agent", id }), human = (id: string) => ({ kind: "person", id });
+  const cases: [string, unknown, boolean][] = [
+    ["agents then a person last", [agent(other), agent(third), human(person)], true],
+    ["the empty chain", [], true],
+    ["a person alone", [human(person)], true],
+    ["a person before the last entry", [human(person), agent(other)], false],
+    ["a repeated agent", [agent(other), agent(other)], false],
+    ["a repeated person", [human(person), human(person)], false],
+    ["the record's own agent", [agent(other), agent(uid)], false],
+    ["an entry with an extra field", [{ ...agent(other), note: "x" }], false],
+    ["an entry with no id", [{ kind: "agent" }], false],
+    ["an unknown entry kind", [{ kind: "service", id: other }], false],
+    ["an agent entry with a malformed ID", [agent("ag_short")], false],
+    ["a person entry with an alias", [human("alice")], false],
+    ["an entry whose id is not a string", [{ kind: "agent", id: 7 }], false],
+    ["a chain that is not a list", { 0: agent(other) }, false],
+    ["a person entry naming an agent ID", [human(other)], false],
+    ["an agent entry naming a person key", [agent(person)], false],
+  ];
+  for (const [name, chain, accepted] of cases) {
+    check(`chain case: ${name} is ${accepted ? "accepted" : "refused"}`, throws(() => parseAgentStartChain(chain, uid)) === !accepted);
+  }
+  const record = { v: 1, agentUid: uid, startChain: [agent(other), human(otherPerson)] };
+  const key = agentChainKey(uid);
+  check("chain record: a valid record parses to its input", JSON.stringify(parseAgentChainRecord(key, record)) === JSON.stringify(record));
+  check("chain record: another agent's key is refused", throws(() => parseAgentChainRecord(agentChainKey(other), record)));
+  check("chain record: an extra field is refused", throws(() => parseAgentChainRecord(key, { ...record, owner: person })));
+  check("chain record: a missing chain is refused", throws(() => parseAgentChainRecord(key, { v: 1, agentUid: uid })));
+  check("chain record: another version is refused", throws(() => parseAgentChainRecord(key, { ...record, v: 2 })));
+  const entry = (proto: object | null) => Object.create(proto, { kind: { value: "agent", enumerable: true }, id: { value: other, enumerable: true } });
+  check("chain record: an entry with a plain prototype is accepted", !throws(() => parseAgentChainRecord(key, { ...record, startChain: [entry(Object.prototype)] })));
+  check("chain record: an entry that is not a plain object is refused", throws(() => parseAgentChainRecord(key, { ...record, startChain: [entry({})] })));
+  check("chain record: the key is agentchain.<uid>, and a malformed ID has none", key === `agentchain.${uid}` && throws(() => agentChainKey(`${uid}.next`)));
 }
 
 if (failures) {
