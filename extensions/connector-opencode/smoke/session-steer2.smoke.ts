@@ -839,7 +839,7 @@ function deliverySeat() {
   check("control: no deferred end, no write: the gate holds no prompt", !gate.holdsEnd(() => {}));
 }
 
-// ── a prompt waiting for a deferred end is dropped when that end is not one to post after (AA4) ──
+// ── a prompt waiting for a deferred end is dropped when that end is not one to post after ──
 {
   // A once task waits for A's deferred end, then the session is deleted: A's end is written before
   // offline, and the waiting drive never runs, so nothing is claimed or posted into the deleted session.

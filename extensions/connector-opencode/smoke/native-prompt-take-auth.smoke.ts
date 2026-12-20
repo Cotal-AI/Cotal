@@ -276,7 +276,7 @@ try {
     return inFlight;
   };
 
-  // AA1: an anycast role request that arrives while the end is deferred is not taken.
+  // An anycast role request that arrives while the end is deferred is not taken.
   const text5 = "role request sent while a turn end is deferred";
   const deferred5 = await deferEnd();
   const sent5 = await sender.anycastAttributed("steerer", text5);
@@ -300,7 +300,7 @@ try {
   check("4c control: with nothing deferred, the role request is taken and posted at once", drove6 && taken6.state === "taken" && posts(text6) === 1, { taken6, order });
   await endAll();
 
-  // AA3: an owner's turn queued while the end is deferred waits for the end too.
+  // An owner's turn queued while the end is deferred waits for the end too.
   const text7 = "the owner's turn while an end is deferred";
   const deferred7 = await deferEnd();
   const turn7 = callOwner("turn", { text: text7 });
