@@ -94,7 +94,7 @@ export class McpLane {
   private readonly consent: () => McpConsent;
   private readonly now: () => number;
   private dispatcher: McpDispatcher | undefined;
-  private sealed = false;
+  private sealed: () => boolean = () => false;
   private attached = 0;
   private busy = false;
   private stuck = false;
@@ -109,9 +109,9 @@ export class McpLane {
     this.runtime ??= { id: runtime.id, startedAt: runtime.startedAt };
   }
 
-  /** `sealed`: the connection authenticates the owner and is protected (TLS, or loopback only). Only
-   *  then is anything served. */
-  attach(dispatcher: McpDispatcher | undefined, sealed: boolean): () => void {
+  /** `sealed`: whether the connection authenticates the owner and its live hop is protected now. It is
+   *  read on every request, so a reconnect to an unprotected server stops serving. */
+  attach(dispatcher: McpDispatcher | undefined, sealed: () => boolean): () => void {
     this.attached++;
     this.dispatcher = dispatcher;
     this.sealed = sealed;
@@ -123,7 +123,7 @@ export class McpLane {
 
   /** Whether this runtime serves MCP changes now. */
   get served(): boolean {
-    return this.sealed && this.dispatcher !== undefined;
+    return this.dispatcher !== undefined && this.sealed();
   }
 
   private gate(c: NativeCaller, runtimeId: string): McpFailure | undefined {

@@ -1,6 +1,5 @@
 import { EventEmitter } from "node:events";
 import {
-  protectedBroker,
   AGENT_LABEL_META_KEY,
   AGENT_NAMING_META_KEY,
   resolvePeer as resolvePeerInRoster,
@@ -640,7 +639,6 @@ export class MeshAgent extends EventEmitter {
         showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
         policed: this.config.modelPolicy,
         authed: isAuthed(this.config),
-        brokerProtected: protectedBroker(this.config.servers, this.config.tls),
         mcpConsent: this.options.mcpConsent ?? "off",
         dispatcher: this.options.commands,
         onQueued: () => {
