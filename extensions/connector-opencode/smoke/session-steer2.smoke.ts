@@ -3,16 +3,17 @@
  * the stable-release fence, attachment before serving, a fresh message id recorded before the `POST`,
  * `queued` only from the reply or the enqueue event naming that id in the owned session, `changed`
  * compared by native field, pre-hook refusals told apart from everything else (a late session not
- * found is unknown), the seat busy until OpenCode answers the POST or reports the session idle, quiesce
- * waiting for it, the pass-through held until the POST settles, the hook's latch ahead of the
- * pass-through, and a deleted session switching the command off. No OpenCode.
+ * found is unknown), the seat busy and working until OpenCode answers the POST or reports the session
+ * idle, quiesce refusing while one is in flight, a stop waiting at most 1 s, the pass-through held
+ * with the busy hold and checked ahead of the sleep latch, and a deleted session switching the
+ * command off. No OpenCode.
  *
  * Run: tsx extensions/connector-opencode/smoke/session-steer2.smoke.ts
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { OpenCodeHttpError, type OpenCodeApi } from "../src/opencode2-http.js";
-import { quiesceSeat } from "../src/sleep-gate.js";
-import { admittedChanged, IdleGate, opencodeSessionSteer, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
+import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
+import { admittedChanged, IdleGate, opencodeSessionSteer, SESSION_STEER_STOP_MS, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } from "@cotal-ai/connector-core";
 
 const { check, finish } = createSuite();
@@ -168,15 +169,36 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   r.setReply(async () => { throw new OpenCodeHttpError(500, "UnknownError", undefined, "boom"); });
   await send(r).p.catch(() => undefined);
   await flush();
-  check("a POST that fails releases its count too", r.seat.hooks === 0, r.seat.hooks);
+  check("a POST OpenCode answers with an HTTP error releases its count too", r.seat.hooks === 0, r.seat.hooks);
 }
 
-// ── the prompt hook: the latch comes before the pass-through ──
+// ── only an HTTP answer releases the hold (S2) ──
+{
+  const r = rig();
+  r.attach("ses_1");
+  r.setReply(async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } }); });
+  await send(r).p.catch(() => undefined);
+  await flush();
+  check("a socket closed after the body went, with no answer, keeps the hold until the idle report", r.seat.hooks === 1);
+  r.seat.idle = true;
+  const alive = setTimeout(() => {}, 3_000);
+  await new Promise((res) => setTimeout(res, 2_100));
+  clearTimeout(alive);
+  await flush();
+  check("control: the idle report then releases it", r.seat.hooks === 0);
+  r.setReply(async () => { throw new OpenCodeHttpError(409, "ConflictError", undefined, "Prompt message ID conflicts"); });
+  await send(r).p.catch(() => undefined);
+  await flush();
+  check("control: an HTTP 409 answer releases it at once", r.seat.hooks === 0);
+}
+
+// ── the prompt hook: a registered id passes before the sleep latch (S1) ──
 {
   const ids = new Set(["msg_steer"]);
-  const thrown = (() => { try { promptHookPassThrough(ids, "msg_steer", true); return false; } catch { return true; } })();
-  check("after the latch the hook throws for a pass-through id, so OpenCode stores nothing", thrown);
-  check("control: awake, the same id passes through, and another id does not",
+  check("a registered id passes through while the latch is up", promptHookPassThrough(ids, "msg_steer", true));
+  const thrown = (() => { try { promptHookPassThrough(ids, "msg_other", true); return false; } catch { return true; } })();
+  check("control: another message throws while the latch is up, so OpenCode stores nothing", thrown);
+  check("control: awake, the registered id passes and another does not",
     promptHookPassThrough(ids, "msg_steer", false) && !promptHookPassThrough(ids, "msg_other", false));
 }
 
@@ -236,10 +258,13 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   const lost = await send(r).p.catch((e: unknown) => e);
   await flush();
   check("a POST whose own time limit passed is unknown, and the count stays held", lost instanceof Error && !(lost instanceof SessionSteerRefused) && r.seat.hooks === 1);
+  const id = r.posts.at(-1)!.body.id;
+  check("after the POST timed out, Cotal's prompt hook still passes that id through", promptHookPassThrough(r.passThrough, id, false));
   r.seat.idle = true;
   await new Promise((res) => setTimeout(res, 2_100));
   await flush();
-  check("control: OpenCode's idle report releases it", r.seat.hooks === 0 && r.seat.idleAsks >= 1);
+  check("control: OpenCode's idle report releases the count, and the id is no longer passed through",
+    r.seat.hooks === 0 && r.seat.idleAsks >= 1 && !promptHookPassThrough(r.passThrough, id, false));
 }
 {
   const r = rig();
@@ -247,10 +272,14 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   r.setReply(() => new Promise(() => {}));
   send(r);
   await flush();
-  check("settled with a POST that never answers gives up at its bound", (await r.s.settled(50)) === false && r.seat.hooks === 1);
+  // `settled` unrefs its timer, so a referenced one keeps this process alive across the await (S4).
+  const alive = setTimeout(() => {}, 1_000);
+  const gaveUp = await r.s.settled(50);
+  clearTimeout(alive);
+  check("settled with a POST that never answers gives up at its bound", gaveUp === false && r.seat.hooks === 1);
 }
 
-// ── quiesce waits for a POST in flight, with the latch up (E2) ──
+// ── quiesce refuses at once while a POST is in flight, and raises no latch (S1) ──
 {
   const r = rig();
   r.attach("ses_1");
@@ -258,27 +287,57 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   r.setReply(() => new Promise((res) => (answer = res)));
   send(r);
   await flush();
+  const id = r.posts.at(-1)!.body.id;
   const agent = { quiesced: false, queuedCommands: 0, prompts: { waiting: 0 }, quiesceTurnRefusalReason: () => undefined, quiesce() { this.quiesced = true; } };
   const quiescing = { value: false };
-  let latchedDuringWait = false;
+  let latched = false;
   const seatState = {
-    sessionId: () => "ses_1", inFlight: () => undefined, nativeHook: () => r.seat.hooks > 0, confirmIdle: async () => true, quiescing,
-    settle: async () => { latchedDuringWait = quiescing.value; return r.s.settled(5_000); },
+    sessionId: () => "ses_1", nativeHook: () => false, confirmIdle: async () => true,
+    quiescing: { get value() { return quiescing.value; }, set value(v: boolean) { if (v) latched = true; quiescing.value = v; } },
+    inFlight: () => reasonWhenInFlight(agent as never, { turnOrBatch: false, submitting: false, bootPending: false, sessionSteer: r.s.inFlight() > 0 }),
   };
-  let reply: { ok: boolean } | undefined;
-  void Promise.resolve(quiesceSeat(agent as never, () => false, seatState, undefined)).then((v) => (reply = v));
-  await flush();
-  check("quiesce waits for a session-steer POST in flight, with the latch up", reply === undefined && latchedDuringWait && !agent.quiesced);
+  const refused = await quiesceSeat(agent as never, () => false, seatState, undefined);
+  check("quiesce with a steer in flight refuses at once, names it, and raises no latch",
+    !refused.ok && "reason" in refused && refused.reason.includes("session steer") && !latched && !agent.quiesced, refused);
+  check("the registered id's prompt hook passes while that quiesce is refused", promptHookPassThrough(r.passThrough, id, quiescing.value));
   answer({ data: {} });
-  for (let i = 0; i < 5; i++) await flush();
-  check("control: once OpenCode answers, quiesce goes on and the seat sleeps", reply?.ok === true && agent.quiesced, reply);
+  await flush();
+  const slept = await quiesceSeat(agent as never, () => false, seatState, undefined);
+  check("control: with nothing in flight, quiesce goes on and the seat sleeps", slept.ok && agent.quiesced, slept);
+}
+
+// ── a stop waits at most 1 s for a POST (Q3) ──
+{
+  check("a stop waits at most 1 s", SESSION_STEER_STOP_MS === 1_000);
+  const r = rig();
+  r.attach("ses_1");
+  r.setReply(() => new Promise(() => {}));
+  send(r);
+  await flush();
+  const alive = setTimeout(() => {}, 3_000);
+  const began = performance.now();
+  const stopped = await r.s.settled(SESSION_STEER_STOP_MS);
+  clearTimeout(alive);
+  const took = performance.now() - began;
+  check("a stop with a POST that never answers goes on to its teardown within 1.5 s", stopped === false && took < 1_500, took);
+}
+
+// ── writing a steer shows the seat working (S3) ──
+{
+  const published: string[] = [];
+  let inFlight = 0;
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => { published.push("working"); });
+  inFlight = 1;
+  gate.acquired();
+  await flush();
+  check("an idle seat that writes a steer publishes working", JSON.stringify(published) === '["working"]', published);
 }
 
 // ── no idle publish while a POST is in flight (E2) ──
 {
   let inFlight = 1;
   const published: string[] = [];
-  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); });
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => {});
   await gate.turnEnded();
   check("a turn that ends while a session-steer POST is in flight publishes no idle", published.length === 0);
   inFlight = 0;

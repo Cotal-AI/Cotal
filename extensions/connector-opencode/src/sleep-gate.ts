@@ -11,9 +11,9 @@
  *     the state file. The gate is already held and the id already proven.
  *  3. A held workflow turn or an in-flight turn pull refuses. A trapped turn under a gated seat has
  *     no yield path until `unquiesce`, which a refusal never triggers.
- *  4. Work already handed to the harness is waited for, within its bound, with the latch up so no new
- *     work is handed over. Then the seat-local in-flight checks (turn, batch, submission, command,
- *     ask, boot prompt, a native hook still inside its await) refuse and leave the seat live.
+ *  4. The seat-local in-flight checks (turn, batch, submission, command, ask, boot prompt, a session
+ *     steer OpenCode has not answered, a native hook still inside its await) refuse at once, before
+ *     the latch rises, and leave the seat live.
  *  5. The attached TUI is detached, then the native server is asked whether the session is idle.
  *     Local state alone can return success after a prompt was admitted and before the busy event.
  *  6. Every local check is read again. A refusal reattaches the TUI and leaves the gate down.
@@ -39,9 +39,6 @@ export interface QuiesceSeatState {
   tui?: { call(op: TuiControlOp, sessionId: string): Promise<void> };
   /** Held true from the first idle check until the gate is up or the refusal is answered. */
   quiescing?: { value: boolean };
-  /** Waits, within its own bound, for work already handed to the harness to be answered. Work still
-   *  unanswered after it keeps the seat busy, so the checks below refuse. */
-  settle?(): Promise<unknown>;
   credentialCustody?: boolean;
 }
 
@@ -49,10 +46,11 @@ export interface QuiesceSeatState {
  *  reason wins. Undefined when all idle. */
 export function reasonWhenInFlight(
   agent: MeshAgent,
-  sources: { turnOrBatch: boolean; submitting: boolean; bootPending: boolean; nativeHook?: boolean },
+  sources: { turnOrBatch: boolean; submitting: boolean; bootPending: boolean; nativeHook?: boolean; sessionSteer?: boolean },
 ): string | undefined {
   return sources.turnOrBatch ? "an opencode turn is still in flight"
     : sources.submitting ? "a connector-submitted prompt is still in flight"
+    : sources.sessionSteer ? "a session steer OpenCode has not answered is in flight"
     : agent.queuedCommands > 0 ? "an owner command is in flight"
     : (agent.prompts?.waiting ?? 0) > 0 ? "a permission ask is still open"
     : sources.bootPending ? "the launch prompt has not been submitted yet"
@@ -104,15 +102,6 @@ async function finishQuiesce(
   seat: QuiesceSeatState,
   statePath: string | undefined,
 ): Promise<QuiesceReply> {
-  if (seat.settle) {
-    // Raise the latch so nothing new is handed over, and wait for what already was.
-    if (seat.quiescing) seat.quiescing.value = true;
-    try {
-      await seat.settle();
-    } finally {
-      if (seat.quiescing) seat.quiescing.value = false;
-    }
-  }
   const first = localRefusal(agent, stopping(), seat);
   if (first?.ok !== true && first) return first;
   if (first?.ok) return first;

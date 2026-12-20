@@ -168,7 +168,7 @@ check("control: a row claiming steer alone is trusted for steer and its word", s
   seat.answer = () => { throw new CallRefused("no reply", "deadline-exceeded", "unknown"); };
   const lost = await s.sessionSteer("late words");
   const pin = { uid: UID, runtimeId: "rt1" };
-  seat.answer = () => { throw new CallRefused("this agent has no record of that key; nothing was sent", "not-found", "not-executed", pin); };
+  seat.answer = () => { throw new CallRefused("this agent has no record of that key, so whether the words arrived is not known", "not-found", "not-executed", pin); };
   const looked = await s.sessionSteer("late words", lost.key);
   check("a lookup the agent answers not-found shows \"Not known if it arrived. The agent has no record of it.\", never \"Not sent\"",
     looked.shown === "not-known" && sessionSteerLabel(looked) === "Not known if it arrived. The agent has no record of it." && looked.noRecord === true, looked);
