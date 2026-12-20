@@ -1202,23 +1202,25 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
   try {
     process.env.COTAL_HOME = live.cotalHome;
     process.env.XDG_CONFIG_HOME = sharedXdgHome;
-    // A daemon whose predecessor's shard-0 lease has not expired is running with its responder
-    // unbound, which `ensureDelivery` reports and does not wait out, so "bound" is the row with
-    // neither of the two unbound texts in it.
-    const responderBound = (text: string) =>
-      text.includes("Delivery responder") && !text.includes("NOT BOUND") && !text.includes("holds no lease");
-    const statusText = async () => {
-      const r = await runCliAsync([distCli, "status", "--space", "cut_live_dlv"], {
+    // The responder axis is the shard-0 lease: ready, and held by the daemon this workspace
+    // launched. `status --components` grades on that lease alone. Bare `status` grades the same
+    // lease and then downgrades a bound responder to stale when the stack journal's recorded
+    // delivery member names a stopped process, which the fence's local stop leaves behind on a
+    // controller-owned stack, so it answers a different question than this cell asks. Both are read
+    // and the bare row travels in the detail.
+    const statusText = async (args: string[]) => {
+      const r = await runCliAsync([distCli, "status", ...args, "--space", "cut_live_dlv"], {
         cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome), timeoutMs: 60_000,
       });
       return `${r.stdout}\n${r.stderr}`;
     };
+    const responderServing = (text: string) => /^\s*delivery\s+serving\b/m.test(text);
     // THE CONTROL, inside the cell: the responder is observed answering BEFORE the cut, so
     // "answers after" cannot pass on a daemon that was never the one under test.
-    const beforeText = await statusText();
-    const boundBefore = responderBound(beforeText);
+    const beforeText = await statusText(["--components"]);
+    const boundBefore = responderServing(beforeText);
     if (!boundBefore) {
-      noteNotReached(name, `delivery-responder-not-bound-before-the-cut:${beforeText.replace(/\s+/g, " ").slice(-180)}`);
+      noteNotReached(name, `delivery-responder-not-serving-before-the-cut:${(beforeText.match(/^\s*delivery\s+.*/m)?.[0] ?? beforeText.slice(-180)).replace(/\s+/g, " ")}`);
       return;
     }
 
@@ -1245,10 +1247,11 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     let afterText = "";
     let boundAfter = false;
     for (let i = 0; i < 18 && !boundAfter; i++) {
-      afterText = await statusText();
-      boundAfter = responderBound(afterText);
+      afterText = await statusText(["--components"]);
+      boundAfter = responderServing(afterText);
       if (!boundAfter) await new Promise((done) => setTimeout(done, 5_000));
     }
+    const bareRow = (await statusText([])).match(/Delivery responder[^\n]*/)?.[0] ?? "absent";
     // The defect's exact signature in the replacement Manager's own log. Its absence is the
     // ordering claim on real processes: the daemon answered when the Manager registered. Both
     // writers are read, because a stack whose manager is not a controller instance logs to the
@@ -1281,7 +1284,7 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     record(
       name,
       ok,
-      `rc=${String(cliRun.status)} deliveryBefore=${String(beforePid)} boundBefore=${boundBefore} deliveryAfter=${String(afterPid)} alive=${deliveryAlive} replaced=${deliveryReplaced} boundAfter=${boundAfter} logs=${logFiles.length} railMissed=${railMissed} noStay=${noStayLine} noRefusal=${noOldManagerRefusal} managerVersion=${managerVersion || "none"} cliVersion=${cliVersion}${boundAfter ? "" : ` responderRow=${(afterText.match(/Delivery responder[^\n]*/)?.[0] ?? "absent").replace(/\s+/g, " ").slice(0, 160)}`}`,
+      `rc=${String(cliRun.status)} deliveryBefore=${String(beforePid)} boundBefore=${boundBefore} deliveryAfter=${String(afterPid)} alive=${deliveryAlive} replaced=${deliveryReplaced} boundAfter=${boundAfter} logs=${logFiles.length} railMissed=${railMissed} noStay=${noStayLine} noRefusal=${noOldManagerRefusal} managerVersion=${managerVersion || "none"} cliVersion=${cliVersion} componentRow=${(afterText.match(/^\s*delivery\s+.*/m)?.[0] ?? "absent").trim().replace(/\s+/g, " ").slice(0, 150)} bareRow=${bareRow.replace(/\s+/g, " ").slice(0, 110)}`,
     );
   } finally {
     process.chdir(prevCwd);
