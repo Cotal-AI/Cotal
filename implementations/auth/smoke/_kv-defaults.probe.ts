@@ -11,7 +11,7 @@
  * Run (after `pnpm install && pnpm build`, from the repo root):
  *   pnpm exec tsx implementations/auth/smoke/_kv-defaults.probe.ts
  */
-import { jetstreamManager, RetentionPolicy, StorageType, type StreamInfo } from "@nats-io/jetstream";
+import { DeliverPolicy, jetstream, jetstreamManager, RetentionPolicy, StorageType, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { AUTHORITY_STORE_IMMUTABLE_FLAGS, ensureAuthorityStores, epAuthBucket, recordsBucket, WRITE_ONCE_PER_KEY } from "@cotal-ai/core";
 import { authorityWriterGrants, openAuthorityClient } from "../src/authority-client.js";
@@ -49,6 +49,24 @@ function describeError(e: unknown): string {
   const message = e instanceof Error ? e.message : String(e);
   if (e instanceof Error && "code" in e) return `refused (code=${JSON.stringify(e.code)}): ${message}`;
   return `refused: ${message}`;
+}
+
+/** The stored last message of one subject, as the broker holds it: sequence, body length and
+ *  every header. Read by the stream's message-get, which the writer profile is granted. */
+async function printLast(jsm: JetStreamManager, stream: string, label: string, subject: string): Promise<void> {
+  try {
+    const stored = await jsm.streams.getMessage(stream, { last_by_subj: subject });
+    if (!stored) { console.log(`${label}: no message`); return; }
+    console.log(`${label}: seq=${stored.seq} bodyBytes=${stored.data.length} stored=${stored.timestamp}`);
+    const names: string[] = [];
+    if (stored.header) {
+      for (const [name, values] of stored.header) {
+        names.push(name);
+        console.log(`${label}: header ${name} = ${JSON.stringify(values)}`);
+      }
+    }
+    console.log(`${label}: headerNames=${JSON.stringify(names)}`);
+  } catch (e) { console.log(`${label}: ${describeError(e)}`); }
 }
 
 async function attempt(label: string, action: () => Promise<unknown>): Promise<void> {
@@ -98,6 +116,32 @@ try {
       const recordsStream = `KV_${recordsBucket(account.space)}`;
       printStreamInfo(authStream, await jsm.streams.info(authStream));
       printStreamInfo(recordsStream, await jsm.streams.info(recordsStream));
+
+      // The marker a per-key expiry leaves, as THIS broker writes it and not as a test forges it:
+      // one credential-family row with a 2 s message TTL, read before and after it expires, beside
+      // a control row with no TTL.
+      const js = jetstream(writer.nc);
+      const prefix = `$KV.${epAuthBucket(account.space)}`;
+      const liveSubject = `${prefix}.cred.uprobe.live`;
+      const ttlSubject = `${prefix}.cred.uprobe.ttl`;
+      await attempt("LIVE ROW PUT", () => js.publish(liveSubject, "live-row"));
+      await attempt("TTL ROW PUT (Nats-TTL 2s)", () => js.publish(ttlSubject, "ttl-row", { ttl: "2s" }));
+      await printLast(jsm, authStream, "TTL ROW BEFORE EXPIRY", ttlSubject);
+      await new Promise((resolve) => setTimeout(resolve, 6000));
+      await printLast(jsm, authStream, "TTL ROW AFTER EXPIRY", ttlSubject);
+      await printLast(jsm, authStream, "CONTROL LIVE ROW", liveSubject);
+      // The same two subjects as a LastPerSubject consumer delivers them, which is how the sealed
+      // scanner reads. The writer profile may hold no consumer grant; a refusal is printed as one.
+      await attempt("CONSUMER VIEW", async () => {
+        const consumer = await js.consumers.get(authStream, {
+          filter_subjects: [`${prefix}.cred.uprobe.>`], deliver_policy: DeliverPolicy.LastPerSubject,
+        });
+        const batch = await consumer.fetch({ max_messages: 2, expires: 3000 });
+        for await (const message of batch) {
+          const headers = message.headers ? [...message.headers].map(([name, values]) => `${name}=${JSON.stringify(values)}`) : [];
+          console.log(`CONSUMER VIEW: subject=${message.subject.slice(prefix.length + 1)} seq=${message.seq} bodyBytes=${message.data.length} headers=[${headers.join(", ")}]`);
+        }
+      });
     } catch (e) {
       fatal = true;
       console.log(`FATAL ensureAuthorityStores/streams.info: ${e instanceof Error ? e.message : String(e)}`);
