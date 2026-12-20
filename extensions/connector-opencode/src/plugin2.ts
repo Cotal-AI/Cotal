@@ -33,7 +33,6 @@ import {
   type InboxItem,
   type Merged,
   type PrincipalLock,
-  launchConsent,
 } from "@cotal-ai/connector-core";
 import { modelRefusalSentence, SurfacedBatch, settleWithin } from "./plugin.js";
 import type { OpenCode2Context, OpenCode2Event } from "./opencode2-types.js";
@@ -414,9 +413,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       }),
     },
     naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt, model: () => pinnedModelRef(config) }),
-    // A seat Cotal launched on its own server reads its launch env. A root bound on a shared server
-    // reads the shared server's env, not a seat launch's, so it carries no consent.
-    mcpConsent: bind ? "off" : launchConsent(process.env),
+    // The consent comes from this seat's own Cotal launch (opencode2-launch.ts). A root bound on a
+    // shared server has no launch of its own, so it carries none.
+    mcpConsent: bind ? "off" : launch.mcpConsent,
   });
 
   const asks = opencode2Asks({ desk: () => agent.prompts, warn: log, send: askSender(opencodeApi), session: () => sessionID });
