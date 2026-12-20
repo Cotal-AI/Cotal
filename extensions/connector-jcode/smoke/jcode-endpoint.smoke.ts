@@ -1707,9 +1707,9 @@ console.log("a cancel's answer is matched to the cancel it answers (AN3)");
 
 console.log("a same-daemon recovery watches before it attaches (AG4)");
 /** A bridge on a real socket, read by the SDK's own decoder: it answers hello and attach_session, and
- *  answers every cancel not_queued. `sameRead` writes the frame with the `attached` reply, in one write;
+ *  answers every cancel not_queued. `sameRead` writes its frames with the `attached` reply, in one write;
  *  `beforeReply` writes its frames ahead of the reply in that same write. `status` is the attach's snapshot. */
-async function fakeBridge(sameRead?: Record<string, unknown>, beforeReply?: Record<string, unknown> | Record<string, unknown>[], status = "busy") {
+async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, unknown>[], beforeReply?: Record<string, unknown> | Record<string, unknown>[], status = "busy") {
   const dir = mkdtempSync(join(tmpdir(), "jcode-endpoint-"));
   const path = join(dir, "api.sock");
   let conn: Socket | undefined;
@@ -1724,7 +1724,7 @@ async function fakeBridge(sameRead?: Record<string, unknown>, beforeReply?: Reco
         buffer = buffer.slice(at + 1);
         if (frame.req === "hello") send({ reply_to: frame.id, ev: "hello_ok", version: 1, server: "fake-bridge", capabilities: ["soft_interrupt_ids"] });
         else if (frame.req === "attach_session")
-          send(...[beforeReply ?? []].flat(), { reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status } }, ...(sameRead ? [sameRead] : []));
+          send(...[beforeReply ?? []].flat(), { reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status } }, ...[sameRead ?? []].flat());
         else if (frame.req === "cancel_soft_interrupts") send({ reply_to: frame.id, ev: "soft_interrupts_cancelled", cancelled: [], not_queued: frame.client_ids ?? [] });
       }
     });
@@ -1845,7 +1845,7 @@ for (const c of [
 
 console.log("the attach snapshot does not override newer activity (AN1)");
 {
-  const cases: Array<{ name: string; status: string; after?: Record<string, unknown>; before?: Record<string, unknown>; busy: boolean }> = [
+  const cases: Array<{ name: string; status: string; after?: Record<string, unknown> | Record<string, unknown>[]; before?: Record<string, unknown>; busy: boolean }> = [
     { name: "an idle attach followed by native streaming in the same read: busy at redrive", status: "idle", after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
     { name: "a processing attach followed by a clean turn_done in the same read: idle at redrive", status: "processing", after: { ev: "turn_done", session_id: SESSION, success: true }, busy: false },
     { name: "control: an unchanged idle attach stays idle", status: "idle", busy: false },
@@ -1857,6 +1857,11 @@ console.log("the attach snapshot does not override newer activity (AN1)");
       before: { ev: "session_status", session_id: SESSION, status: "attached" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
     { name: "a running status before an idle reply, then streaming after it: busy at redrive", status: "idle",
       before: { ev: "session_status", session_id: SESSION, status: "running" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
+    // AP2: a native prompt Jcode confirmed for the bound session is activity; one for another session is not.
+    { name: "an idle reply, then attached, then a same-session peer_user_message in the same read: busy at redrive", status: "idle",
+      after: [{ ev: "session_status", session_id: SESSION, status: "attached" }, { ev: "peer_user_message", session_id: SESSION, content: "native prompt" }], busy: true },
+    { name: "control: an idle reply, then attached, then a peer_user_message naming another session: idle at redrive", status: "idle",
+      after: [{ ev: "session_status", session_id: SESSION, status: "attached" }, { ev: "peer_user_message", session_id: "session_other", content: "native prompt" }], busy: false },
   ];
   for (const c of cases) {
     const s = seat();
@@ -1889,6 +1894,30 @@ console.log("the attach snapshot does not override newer activity (AN1)");
   await s.drive();
   await tick();
   check("control: and the queued host work is driven", s.hostState.driving && s.client.sent.some((x) => x.content.includes("Q")), s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+for (const session of [SESSION, "session_other"]) {
+  // AP2, no recovery: a same-session native prompt on an idle seat is busy until its turn_done.
+  const same = session === SESSION;
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("Q");
+  s.frame("peer_user_message", { session_id: session, content: "native prompt" });
+  await tick();
+  check(same ? "a same-session peer_user_message on an idle seat: busy" : "control: a peer_user_message naming another session is ignored",
+    s.hostState.turnActive === same && (s.hostState.nativeTurn === true) === same, { turnActive: s.hostState.turnActive, nativeTurn: s.hostState.nativeTurn });
+  await s.drive();
+  await tick();
+  check(same ? "and the queued host work waits" : "control: and the queued host work is driven",
+    s.client.sent.some((x) => x.content.includes("Q")) === !same, s.client.sent.map((x) => x.content));
+  if (same) {
+    s.frame("turn_done", { success: true });
+    await tick();
+    check("its turn_done: idle, and the queued host work is driven", s.hostState.driving && s.hostState.nativeTurn !== true &&
+      s.client.sent.some((x) => x.content.includes("Q")), { driving: s.hostState.driving, sent: s.client.sent.map((x) => x.content) });
+  }
   s.client.sent[0]?.finish();
   await tick();
   s.stop();

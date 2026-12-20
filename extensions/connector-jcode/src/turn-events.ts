@@ -59,6 +59,13 @@ export function watchTurnEvents(
         phase === "waiting for response" || phase === "streaming" ||
         (typeof phase === "string" && phase.startsWith("retrying ("))) busy();
   });
+  // Jcode forwards a native prompt it accepted with the bound session's id, possibly before any
+  // phase. The daemon refuses another message while that turn runs, so it is activity.
+  connected.on("peer_user_message", (event: AnyApiEvent) => {
+    if (event.ev !== "peer_user_message" || !hostState.sessionId || event.session_id !== hostState.sessionId ||
+        connected !== hostState.client || hostState.hostRun) return;
+    busy();
+  });
   // A terminal turn can fail or stop without a busy status. The stop names the session even when the
   // following error does not. Keep it until turn_done, without changing admission state.
   connected.on("turn_stopped", (event: AnyApiEvent) => {
