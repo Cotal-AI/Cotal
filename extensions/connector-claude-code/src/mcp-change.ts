@@ -13,13 +13,15 @@
  * Code's dynamic servers read the CLI's environment, which the seat filters.
  *
  * An interactive seat offers no MCP change, and a saved change is not offered: the saved form needs
- * a seat-owned config file, which this release does not have.
+ * a seat-owned config file, which this release does not have. A seat launched with exclusive MCP
+ * runs only the servers its launch names, so it takes no server added from Cloud.
  */
 import type { McpChangeCell, McpDefinition, McpEvidence, McpSlot, McpTemplate } from "@cotal-ai/core";
 import { McpRefused, type McpApplyRequest, type McpDispatcher } from "@cotal-ai/connector-core";
 
 const SESSION = { value: "session", effect: "now" } as const;
 const NO_TOGGLE = "Claude Code keeps enable and disable per project, so they are not offered here";
+const EXCLUSIVE = "This seat runs only the MCP servers its launch names (exclusive MCP), so saved servers are not offered";
 const RESERVED = /^cotal(?:-|$)/;
 
 /** One row of the seat's live MCP inventory: its native name and scope. */
@@ -63,13 +65,16 @@ export interface ClaudeMcpOptions {
   readonly row: (resourceId: string) => LiveServer | undefined;
   /** The seat's live MCP inventory now, or undefined when Claude Code did not report one. */
   readonly live: () => Promise<readonly LiveServer[] | undefined>;
+  /** The seat runs only the servers its launch names: it takes no server added from Cloud. */
+  readonly exclusive?: boolean;
 }
 
 /** The MCP dispatcher of a structured Claude Code seat. */
 export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): ReadonlySet<string> } {
   const owned = new Map<string, Record<string, unknown>>();
-  const template = (transport: McpTemplate["transport"]): McpTemplate =>
-    ({ transport, persistence: [SESSION], fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: false }, availability: "enabled" });
+  const template = (transport: McpTemplate["transport"]): McpTemplate => o.exclusive
+    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: false }, availability: { locked: EXCLUSIVE } }
+    : { transport, persistence: [SESSION], fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: false }, availability: "enabled" };
   const toggle = (op: "enable" | "disable"): McpChangeCell => ({ op, persistence: [], availability: { locked: NO_TOGGLE } });
   const send = async (r: McpApplyRequest, next: Map<string, Record<string, unknown>>, name: string) => {
     r.fence();
@@ -120,6 +125,7 @@ export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): Reado
     }),
     async apply(r: McpApplyRequest): Promise<McpEvidence> {
       if (r.persistence !== "session" || r.op === "enable" || r.op === "disable") throw new McpRefused("locked");
+      if (o.exclusive && r.op === "create") throw new McpRefused("locked");
       return r.op === "create" ? create(r) : remove(r);
     },
   };

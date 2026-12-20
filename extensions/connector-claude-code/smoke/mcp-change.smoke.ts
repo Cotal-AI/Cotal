@@ -45,9 +45,10 @@ function fakeClaude(loaded: LiveServer[] = []) {
   };
   return h;
 }
-function seat(loaded: LiveServer[] = []) {
+function seat(loaded: LiveServer[] = [], exclusive = false) {
   const f = fakeClaude(loaded);
   const d = claudeMcp({
+    exclusive,
     ask: (r) => f.ask(r),
     row: (id) => f.rows.get(id),
     live: async () => mcpInventory(await f.ask({ subtype: "mcp_status" })),
@@ -118,6 +119,17 @@ console.log("\nclaude session");
   const shut = await refusal(d.apply(create("late", undefined, () => { throw new McpRefused("shared-account"); })));
   check("the fence runs after the inventory read and before mcp_set_servers: a refusing fence sends nothing",
     shut === "shared-account" && f.sent.length === 0 && !d.owned().has("late"), shut);
+}
+
+{
+  const excl = seat([], true);
+  const r = await refusal(excl.d.apply(create("blocked")));
+  const ordinary = seat();
+  const ok = await ordinary.d.apply(create("allowed"));
+  check("an exclusive structured seat takes no server added from Cloud: create is locked with the exclusive-MCP reason and nothing is sent; control: a non-exclusive seat creates",
+    r === "locked" && excl.f.sent.length === 0
+    && excl.d.cells().templates.every((t) => typeof t.availability === "object" && /exclusive MCP/.test(t.availability.locked) && t.persistence.length === 0)
+    && ok.live === "proved" && ordinary.d.cells().templates.every((t) => t.availability === "enabled"), { r, sent: excl.f.sent.length });
 }
 
 console.log("\nclaude cells");

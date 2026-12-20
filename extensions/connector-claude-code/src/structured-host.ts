@@ -91,7 +91,8 @@ async function runStructuredHost(): Promise<void> {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
   };
-  const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, live: async () => mcpInventory(await askSeat({ subtype: "mcp_status" })) });
+  const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, live: async () => mcpInventory(await askSeat({ subtype: "mcp_status" })),
+    exclusive: plan.args.includes("--strict-mcp-config") });
   const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native, {
     cells: mcp.cells,
     apply: async (r) => { try { return await mcp.apply(r); } finally { native.changed(); } },
