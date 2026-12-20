@@ -621,7 +621,10 @@ From then on, an owner's turn or command is refused `unavailable` because the se
 takes it `offline`, last, and never back to `idle`, also when the deletion arrives before the seat has
 adopted that session; a deletion of any other session changes nothing. The seat keeps at most 16
 deletions from before adoption; if more arrive, it can't show the adopted session is alive, so it goes
-`offline` and `session-steer` refuses with "the OpenCode session's status could not be verified". The reply's status line is OpenCode's answer and ends the hold when it arrives, even when its
+`offline` and `session-steer` refuses with "the OpenCode session's status could not be verified". An
+owner's turn or command, queued or later, is then refused `unavailable` with "this agent's OpenCode
+session's status could not be verified", and after a deletion with "this agent's OpenCode session was
+deleted". The reply's status line is OpenCode's answer and ends the hold when it arrives, even when its
 body is lost or still coming; for a 2xx the admission event then decides. When the post fails without an HTTP answer, by its own 10 s limit or a closed connection, the
 seat stays busy until OpenCode reports the session idle or deletes it. An idle report ends the
 hold only; it says nothing about whether the words arrived, so that send's answer stays unknown.
