@@ -321,6 +321,16 @@ const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "r
     !readFileSync(new URL("../src/user-mcp.ts", import.meta.url), "utf8").includes("seat-mcp-file")
     && !readFileSync(new URL("../src/setup.ts", import.meta.url), "utf8").includes("seat-mcp-file"));
 }
+{
+  const { path, d } = fileSeat();
+  let runs: boolean | undefined;
+  const fence = (o?: { runs?: boolean }) => { runs = o?.runs; if (o?.runs) throw new McpRefused("shared-account"); };
+  const off = await refusal(d.apply(savedCreate("noconsent", undefined, fence)));
+  const on = await d.apply(savedCreate("consented"));
+  check("a saved create asks the fence whether a server may run, so consent off refuses it and the file is unchanged; control: with consent it is written",
+    off === "shared-account" && runs === true && !("noconsent" in readSeatMcp(path).servers) && on.durable === "proved", { off, runs });
+}
+
 console.log("\nclaude exclusive launch");
 {
   const root = mkdtempSync(join(tmpdir(), "cotal-claude-excl-"));
