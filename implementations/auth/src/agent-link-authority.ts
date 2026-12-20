@@ -1,7 +1,8 @@
 import type { KV } from "@nats-io/kv";
 import {
-  agentIdentityKey, canonicalJson, contractDigest, createRowByteIdempotent, credRowKey, decideAgentLink, EpEnvelopeError, isCasLoss,
-  parseAgentIdentityRecord, parseLedgerRow, principalKey, readRecordLeader, uidReservationKey, type AgentIdentityRecord, type AgentLinkRequest,
+  agentChainKey, agentIdentityKey, canonicalJson, contractDigest, createRowByteIdempotent, credRowKey, decideAgentLink, EpEnvelopeError, isCasLoss,
+  parseAgentIdentityRecord, parseAgentStartChain, parseLedgerRow, principalKey, readRecordLeader, uidReservationKey,
+  type AgentChainEntry, type AgentIdentityRecord, type AgentLinkRequest,
 } from "@cotal-ai/core";
 import {
   assertServiceInstanceSpace, linkCustody, linkPlan, linkTarget, parseLinkJournal, refuseLink, releasePins,
@@ -377,10 +378,28 @@ async function currentPins(reg: LifecycleRegistry, row: LinkJournal, identityRev
   return releasePins({ rootId, identityRevision, headRevision: head.revision, gateRevision: gate.revision, rootRevision: root.revision });
 }
 
+/** Create `agentchain.<agentUid>`. It is never rewritten: a retry is byte-identical, any other content conflicts. */
+function createChain(kv: KV, agentUid: string, startChain: AgentChainEntry[]): Promise<number> {
+  return createExact(kv, agentChainKey(agentUid), { v: 1, agentUid, startChain });
+}
+
+/**
+ * Record the chain of a permanent ID whose first link committed before chain records existed, from
+ * its managed row's chain. Only the current committed first link may; any other link refuses.
+ */
+export async function copyAgentChain(reg: LifecycleRegistry, run: Run, startChain: unknown): Promise<number> {
+  const link = await committedLinkOf(reg, run);
+  if (link?.linkSeq !== 1) return refuseLink("copies a chain only while its first link is the current committed link");
+  let chain: AgentChainEntry[];
+  try { chain = parseAgentStartChain(startChain, link.agentUid); } catch { return refuseLink("has an unreadable start chain"); }
+  return createChain(registryStores(reg).authKv, link.agentUid, chain);
+}
+
 /**
  * Commit the bound lifecycle's link after its root is stamped and before any bearer is signed:
- * the identity record, then the release pins and the winner. Each step is create-only or
- * revision-pinned, so a crash between them is finished by an exact retry or refused.
+ * the chain record of a first link, then the identity record, then the release pins and the winner.
+ * Each step is create-only or revision-pinned, so a crash between them is finished by an exact
+ * retry or refused. The chain goes first, so an identity record never exists without its chain.
  */
 export async function commitAgentLinkAtRootMint(reg: LifecycleRegistry, run: Run, now: number): Promise<number> {
   if (!Number.isSafeInteger(now) || now < 1) return refuseLink("requires a valid authority clock");
@@ -388,6 +407,7 @@ export async function commitAgentLinkAtRootMint(reg: LifecycleRegistry, run: Run
   const { target, journal } = await boundJournal(reg, run);
   const committed = await committedWinner(authKv, journal.row);
   if (committed !== undefined) return committed;
+  if (journal.row.startChain !== undefined) await createChain(authKv, journal.row.agentUid, journal.row.startChain);
   const identityRevision = await commitIdentity(reg, journal.row, now);
   // A prepared release keeps its pins; recordAgentLinkWinner refuses unless they still hold.
   const pins = journal.row.stage === "release-prepared" ? journal.row.pins : await currentPins(reg, journal.row, identityRevision);

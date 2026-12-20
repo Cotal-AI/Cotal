@@ -1,6 +1,6 @@
 import {
   EpEnvelopeError, assertDerivedOwnerToken, assertIssuedSpace, assertLifecycleToken, assertValidOwnerToken,
-  isContractDigest, isLinkOperationId, parseAgentUid,
+  isContractDigest, isLinkOperationId, parseAgentStartChain, parseAgentUid, type AgentChainEntry,
 } from "@cotal-ai/core";
 
 export interface LinkTarget {
@@ -48,6 +48,8 @@ export type LinkPlan = LinkTarget & {
   custody: LinkCustody;
   expectedIdentityRevision: number;
   linkSeq: number;
+  /** The chain a first link records beside its identity record. Absent records none. */
+  startChain?: AgentChainEntry[];
 };
 
 export type LinkJournal = LinkPlan & { v: 1 } & (
@@ -172,8 +174,16 @@ export function linkPlan(value: LinkPlan, space: string): LinkPlan {
   }
   revision(value.expectedIdentityRevision, 0);
   revision(value.linkSeq);
-  return { ...linkTarget(value, space), authorization: auth, custody,
+  const target = linkTarget(value, space);
+  const plan = { ...target, authorization: auth, custody,
     expectedIdentityRevision: value.expectedIdentityRevision, linkSeq: value.linkSeq };
+  if (!Object.hasOwn(value, "startChain")) return plan;
+  if (value.linkSeq !== 1) return refuseLink("carries a start chain past its first link");
+  try {
+    return { ...plan, startChain: parseAgentStartChain(value.startChain, target.agentUid) };
+  } catch {
+    return refuseLink("has an unreadable start chain");
+  }
 }
 
 // Owner question 2: private rows are closed and versioned from their first write.
@@ -183,7 +193,7 @@ export function parseLinkJournal(value: unknown, target: LinkTarget): LinkJourna
     "authorization", "custody", "expectedIdentityRevision", "linkSeq", "stage"];
   if (stage === "bound" || stage === "release-prepared") fields.push("bindingRevision");
   if (stage === "release-prepared") fields.push("pins");
-  const row = exact(value, fields) as unknown as LinkJournal;
+  const row = exact(value, fields, ["startChain"]) as unknown as LinkJournal;
   if (row.v !== 1 || row.agentUid !== target.agentUid || row.operationId !== target.operationId ||
       row.owner !== target.owner || row.actor !== target.actor || row.lifecycleUid !== target.lifecycleUid ||
       (stage !== "reserved" && stage !== "bound" && stage !== "release-prepared")) return refuseLink("journal does not match the exact target");

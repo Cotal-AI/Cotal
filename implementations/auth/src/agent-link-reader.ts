@@ -1,5 +1,9 @@
-import { agentIdentityKey, EpEnvelopeError, parseAgentIdentityRecord } from "@cotal-ai/core";
+import {
+  agentChainKey, agentIdentityKey, EpEnvelopeError, parseAgentChainRecord, parseAgentIdentityRecord,
+  type AgentChainEntry, type AgentIdentityRecord,
+} from "@cotal-ai/core";
 import { committedLinkOf } from "./agent-link-authority.js";
+import { sameStartChain } from "./spawner-chain.js";
 import { observeGate, readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 
 /** One lifecycle of one agent: the coordinates a bearer and its grant row name. */
@@ -57,6 +61,38 @@ export function registryLinkReader(reg: LifecycleRegistry): LinkReader {
       }
     },
   };
+}
+
+/**
+ * An agent's identity record and its recorded chain, read by permanent ID: the chain record is
+ * written before the identity record, so an identity that exists has its chain visible. The chain
+ * is kept after the identity is revoked. Undefined when no identity record exists; `startChain` is
+ * undefined for an ID that records none. A deleted or unparsable row throws {@link LinkUnreadable}.
+ */
+export async function readAgentChain(reg: LifecycleRegistry, agentUid: string):
+  Promise<{ identity: AgentIdentityRecord; startChain: AgentChainEntry[] | undefined } | undefined> {
+  const { authKv } = registryStores(reg);
+  try {
+    const identityKey = agentIdentityKey(agentUid), chainKey = agentChainKey(agentUid);
+    const identity = await authKv.get(identityKey);
+    const chain = await authKv.get(chainKey);
+    if ((identity && identity.operation !== "PUT") || (chain && chain.operation !== "PUT")) throw new Error("deleted private row");
+    if (!identity) return undefined;
+    const parse = (value: Uint8Array): unknown => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(value));
+    return {
+      identity: parseAgentIdentityRecord(identityKey, parse(identity.value)),
+      startChain: chain ? parseAgentChainRecord(chainKey, parse(chain.value)).startChain : undefined,
+    };
+  } catch (error) {
+    throw new LinkUnreadable(error);
+  }
+}
+
+/** A managed row whose chain differs from the recorded chain is an unreadable record. */
+export function assertChainAgrees(recorded: readonly AgentChainEntry[], rowChain: readonly unknown[] | undefined): void {
+  if (!sameStartChain(rowChain, recorded)) {
+    throw new EpEnvelopeError("unavailable", "The managed row's start chain differs from the chain recorded for its permanent agent ID.");
+  }
 }
 
 /** Admit a linked principal only while its link holds. `claimed` is the agent ID the bearer or grant
