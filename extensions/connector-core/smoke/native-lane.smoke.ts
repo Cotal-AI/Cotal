@@ -565,6 +565,37 @@ console.log("\ncold read");
     newerPage.ok && verdict(olderPage) === "failed-precondition/not-executed"
     && status(await p.l.act(action(newerRev, "mcp-reconnect", id("mcp0"), key(61)), budget(), caller())) === "applied"
     && olderRev === "", [verdict(newerPage), verdict(olderPage)]);
+  {
+    // Of two overlapping first pages, the newer returns the held revision and the older another one:
+    // the newer still takes the admission ticket, so the older finishing last is refused.
+    const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+    const r = open(k);
+    const plain = k.read.bind(k);
+    const held = await firstPage(r.l, "mcp");
+    const waits: (() => void)[] = [];
+    let other = true;
+    k.read = async (q) => {
+      const page = await plain(q);
+      const snapshot = other ? `${page.snapshot}-other` : page.snapshot;
+      await new Promise<void>((res) => waits.push(res));
+      return { ...page, snapshot };
+    };
+    const olderRead = r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    await flush();
+    other = false;
+    const newerRead = r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    await flush();
+    waits[1]!();
+    const newerSame = await newerRead;
+    waits[0]!();
+    const olderOther = await olderRead;
+    k.read = plain;
+    const sameRev = newerSame.ok ? (newerSame.data as { revision: string }).revision : "";
+    check("F1 of two overlapping first pages where the newer returns the held revision, the newer still holds admission and the older is refused (control: the reverse order above)",
+      newerSame.ok && sameRev === held.revision && verdict(olderOther) === "failed-precondition/not-executed"
+      && status(await r.l.act(action(sameRev, "mcp-reconnect", id("mcp0"), key(901)), budget(), caller())) === "applied",
+      [verdict(newerSame), verdict(olderOther), sameRev === held.revision]);
+  }
   const h = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
   const q = open(h);
   const before = await firstPage(q.l, "mcp");

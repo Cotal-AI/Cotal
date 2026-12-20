@@ -408,16 +408,21 @@ export class NativeLane {
     return token;
   }
 
-  /** Keep frozen admission copies of the latest revision of a kind. A first page starts the view
-   *  unless a newer first page already did; a later page adds to it only while it is still the
-   *  latest. Answers whether the page belongs to the view admission now holds. */
+  /** Keep frozen admission copies of the latest revision of a kind. A first page started before the
+   *  latest first page is refused; any other first page takes the admission ticket, whether or not its
+   *  revision changed, and starts a new view only when the revision differs. A later page adds to the
+   *  view only while it is still the latest. Answers whether the page belongs to the view admission
+   *  now holds. */
   private remember(kind: NativeKind, revision: string, rows: readonly NativeRow[], first: boolean, ticket: number): boolean {
     let view = this.views.get(kind);
+    if (first) {
+      if (ticket < (this.viewTicket.get(kind) ?? 0)) return false;
+      this.viewTicket.set(kind, ticket);
+    }
     if (!view || view.revision !== revision) {
-      if (!first || ticket < (this.viewTicket.get(kind) ?? 0)) return false;
+      if (!first) return false;
       view = { revision, rows: new Map() };
       this.views.set(kind, view);
-      this.viewTicket.set(kind, ticket);
     }
     for (const row of rows) {
       view.rows.delete(row.id);
