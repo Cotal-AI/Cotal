@@ -102,12 +102,13 @@ fn control_a_proven_install_is_not_unresolved() {
 /// admin-install, so no other mode can be reached through it.
 #[test]
 fn the_resolve_command_asks_only_for_the_administrator_install_and_takes_no_arguments() {
-    let source = include_str!("updater.rs");
+    // A Windows checkout has CRLF line endings.
+    let source = include_str!("updater.rs").replace("\r\n", "\n");
     let start = source.find("pub async fn app_update_resolve(").expect("updater.rs declares app_update_resolve");
     let body = &source[start..start + source[start..].find("\n}\n").expect("the command's body ends")];
     let signature = &body[..body.find('{').unwrap()];
-    assert_eq!(signature.matches(':').count(), 2, "only the app handle (app: tauri::AppHandle): {signature}");
-    assert!(signature.contains("app: tauri::AppHandle"), "{signature}");
+    let parameters = &signature[signature.find('(').unwrap() + 1..signature.find(')').unwrap()];
+    assert_eq!(parameters, "app: tauri::AppHandle", "only the app handle: {signature}");
     assert!(body.contains("request(\"admin-install\")"), "it asks for the administrator install");
     for other in ["\"install\"", "\"scheduled\"", "\"check\"", "\"enable\"", "\"disable\"", "apply_request"] {
         assert!(!body.contains(other), "it names nothing else: {other}");
@@ -125,7 +126,8 @@ const ACL_RULE: &str = "tauri 2.12.5 crates/tauri/src/webview/mod.rs:2051-2080 (
 #[test]
 fn the_resolve_command_is_reachable_only_from_the_apps_own_local_window() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lock = fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+    // A Windows checkout has CRLF line endings.
+    let lock = fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock").replace("\r\n", "\n");
     let tauri = lock.split("\n[[package]]\n").find(|entry| entry.starts_with("name = \"tauri\"\n")).expect("tauri in Cargo.lock");
     assert!(tauri.contains("\nversion = \"2.12.5\"\n"), "the Tauri version moved: {ACL_RULE}");
     assert!(include_str!("../build.rs").contains("tauri_build::build()"), "the app gained an ACL manifest, which changes the rule: {ACL_RULE}");
