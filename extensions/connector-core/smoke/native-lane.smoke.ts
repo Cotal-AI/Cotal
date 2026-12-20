@@ -743,7 +743,8 @@ console.log("\ncold read");
   {
     // P40 under P42: the lane never follows a thenable. One whose then calls its fulfil handler at once
     // leaves the kind refused. A cyclic thenable, whose then fulfils with itself, faults its read and
-    // a timer still fires after it, so nothing loops. A thenable whose then throws when called faults and
+    // the event loop still moves on after it (setImmediate: the suite mocks setTimeout, and an
+    // immediate also runs only after the microtask queue drains), so nothing loops. A thenable whose then throws when called faults and
     // its kind stays refused. Control: a read of another kind admits.
     // Each served kind's fixture rows offer only actions the fake carries out, so the control can pass.
     const k = fake(["mcp", "settings", "accounts", "checkpoints"],
@@ -758,7 +759,7 @@ console.log("\ncold read");
     const eagerFirst = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
     const cyclicFirst = await r.l.read({ runtimeId: RID, kind: "settings" }, budget(), caller());
     const throwFirst = await r.l.read({ runtimeId: RID, kind: "accounts" }, budget(), caller());
-    const fired = await new Promise<boolean>((res) => setTimeout(() => res(true), 0));
+    const fired = await new Promise<boolean>((res) => setImmediate(() => res(true)));
     k.read = plain;
     await flush();
     const eagerAfter = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
@@ -769,6 +770,33 @@ console.log("\ncold read");
     check("P40 a thenable commit result is never followed: an eager one, a cyclic one and one whose then throws each fault, a timer still fires, and each kind stays refused (control: another kind admits)",
       [eagerFirst, cyclicFirst, throwFirst, eagerAfter, cyclicAfter, throwAfter].every(faulted) && fired && other.ok,
       [verdict(eagerFirst), verdict(cyclicFirst), verdict(throwFirst), fired, verdict(eagerAfter), verdict(cyclicAfter), verdict(throwAfter), verdict(other)]);
+  }
+  {
+    // P44: the kind is refused before the result's then is called. The then re-enters the lane with an
+    // action on a row of the page being refused and a read of the kind; both are refused while then
+    // runs, and nothing reaches the connector. The fixture is the fake's mcp view: its rows pass the
+    // schema and offer only mcp-reconnect (enabled) and mcp-disable (locked), both of which the fake
+    // carries out, so rulesFault passes. Control: the same action on the same revision, sent before,
+    // applies, so the refusal comes from the order, not the fixture.
+    const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+    const r = open(k);
+    const plain = k.read.bind(k);
+    const held = await firstPage(r.l, "mcp");
+    const before = status(await r.l.act(action(held.revision, "mcp-reconnect", id("mcp1"), key(909)), budget(), caller()));
+    const actedBefore = k.acted.length;
+    let inside: [Promise<NativeAnswer<unknown>>, Promise<NativeAnswer<unknown>>] | undefined;
+    const reentrant = { then() {
+      k.read = plain;
+      inside = [r.l.act(action(held.revision, "mcp-reconnect", id("mcp0"), key(908)), budget(), caller()),
+        r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller())];
+    } };
+    k.read = async (q) => ({ ...(await plain(q)), commit: (() => reentrant) as unknown as () => void });
+    const outer = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    const [actInside, readInside] = inside ? await Promise.all(inside) : [undefined, undefined];
+    check("P44 a then that re-enters the lane finds the kind already refused: its action on the refused page's row and its read of the kind are both refused, and nothing reaches the connector (control: the same action sent before applies)",
+      before === "applied" && !outer.ok && actInside !== undefined && !actInside.ok && actInside.code === "failed-precondition"
+      && readInside !== undefined && !readInside.ok && readInside.code === "internal" && k.acted.length === actedBefore,
+      [before, verdict(outer), actInside && verdict(actInside), readInside && verdict(readInside), k.acted.length - actedBefore]);
   }
   {
     // P41: the commit is called with Reflect.apply, not its own call property. A commit function whose
