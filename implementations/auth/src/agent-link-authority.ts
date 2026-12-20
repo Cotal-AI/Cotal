@@ -1,7 +1,7 @@
 import type { KV } from "@nats-io/kv";
 import {
   agentChainKey, agentIdentityKey, canonicalJson, contractDigest, createRowByteIdempotent, credRowKey, decideAgentLink, EpEnvelopeError, isCasLoss,
-  parseAgentIdentityRecord, parseAgentStartChain, parseLedgerRow, principalKey, readRecordLeader, uidReservationKey,
+  parseAgentIdentityRecord, parseLedgerRow, principalKey, readRecordLeader, uidReservationKey,
   type AgentChainEntry, type AgentIdentityRecord, type AgentLinkRequest,
 } from "@cotal-ai/core";
 import {
@@ -306,15 +306,20 @@ async function occupyingWinner(kv: KV, agentUid: string): Promise<AgentLinkWinne
   return { state: "occupied", operationId: row.operationId, actor: row.actor, lifecycleUid: row.lifecycleUid };
 }
 
+/** The identity record a first link writes at `now`. */
+function firstIdentity(row: LinkJournal, now: number): AgentIdentityRecord {
+  return {
+    v: 1, agentUid: row.agentUid, owner: row.owner, state: "active", linkSeq: 1,
+    current: { lifecycleUid: row.lifecycleUid, actor: row.actor, linkedAt: now, via: row.authorization.kind }, createdAt: now,
+  };
+}
+
 /** The record this journal may commit, decided against the observed record and predecessor. */
 async function nextIdentity(reg: LifecycleRegistry, row: LinkJournal, observed: { record: AgentIdentityRecord; revision: number } | null,
   now: number): Promise<AgentIdentityRecord> {
   if (!observed) {
     if (row.linkSeq !== 1 || row.expectedIdentityRevision !== 0) return refuseLink("expects an identity record that is absent");
-    return {
-      v: 1, agentUid: row.agentUid, owner: row.owner, state: "active", linkSeq: 1,
-      current: { lifecycleUid: row.lifecycleUid, actor: row.actor, linkedAt: now, via: row.authorization.kind }, createdAt: now,
-    };
+    return firstIdentity(row, now);
   }
   const predecessor = await predecessorSettlement(reg, observed.record);
   const decision = decideAgentLink(observed.record, {
@@ -384,20 +389,30 @@ function createChain(kv: KV, agentUid: string, startChain: AgentChainEntry[]): P
 }
 
 /**
- * Record the chain of a permanent ID whose first link committed before chain records existed, from
- * its managed row's chain. Only the current committed first link may; any other link refuses.
+ * Refuse a first link that is not the one its permanent ID reserved, before it writes anything. The
+ * reservation must name this target, `agentid.<agentUid>` must be absent or the row this journal
+ * itself wrote (an exact retry), and a link that records no chain finds none at the chain key.
  */
-export async function copyAgentChain(reg: LifecycleRegistry, run: Run, startChain: unknown): Promise<number> {
-  const link = await committedLinkOf(reg, run);
-  if (link?.linkSeq !== 1) return refuseLink("copies a chain only while its first link is the current committed link");
-  let chain: AgentChainEntry[];
-  try { chain = parseAgentStartChain(startChain, link.agentUid); } catch { return refuseLink("has an unreadable start chain"); }
-  return createChain(registryStores(reg).authKv, link.agentUid, chain);
+async function fenceFirstLink(kv: KV, target: LinkTarget, row: LinkJournal): Promise<void> {
+  const identityKey = agentIdentityKey(row.agentUid);
+  const [reserved, identity, chain] = await Promise.all([
+    entry(kv, `agentlinkreserve.${row.agentUid}`), entry(kv, identityKey), entry(kv, agentChainKey(row.agentUid)),
+  ]);
+  if (!reserved || canonicalJson(readJson(reserved.value)) !== canonicalJson({ v: 1, ...target })) {
+    return refuseLink("is not the link this permanent ID reserved");
+  }
+  if (identity) {
+    let stored: AgentIdentityRecord;
+    try { stored = parseAgentIdentityRecord(identityKey, readJson(identity.value)); } catch { return refuseLink("finds an unreadable identity record"); }
+    if (canonicalJson(stored) !== canonicalJson(firstIdentity(row, stored.createdAt))) return refuseLink("finds another identity record for this permanent ID");
+  }
+  if (row.startChain === undefined && chain) return refuseLink("records no chain where this permanent ID holds a chain record");
 }
 
 /**
  * Commit the bound lifecycle's link after its root is stamped and before any bearer is signed:
  * the chain record of a first link, then the identity record, then the release pins and the winner.
+ * A first link is fenced first, so nothing is written for one that is not its ID's reserved link.
  * Each step is create-only or revision-pinned, so a crash between them is finished by an exact
  * retry or refused. The chain goes first, so an identity record never exists without its chain.
  */
@@ -407,6 +422,7 @@ export async function commitAgentLinkAtRootMint(reg: LifecycleRegistry, run: Run
   const { target, journal } = await boundJournal(reg, run);
   const committed = await committedWinner(authKv, journal.row);
   if (committed !== undefined) return committed;
+  if (journal.row.linkSeq === 1) await fenceFirstLink(authKv, target, journal.row);
   if (journal.row.startChain !== undefined) await createChain(authKv, journal.row.agentUid, journal.row.startChain);
   const identityRevision = await commitIdentity(reg, journal.row, now);
   // A prepared release keeps its pins; recordAgentLinkWinner refuses unless they still hold.

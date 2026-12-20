@@ -1,9 +1,8 @@
 import {
-  agentChainKey, agentIdentityKey, EpEnvelopeError, parseAgentChainRecord, parseAgentIdentityRecord,
+  agentChainKey, agentIdentityKey, canonicalJson, EpEnvelopeError, parseAgentChainRecord, parseAgentIdentityRecord, parseAgentStartChain,
   type AgentChainEntry, type AgentIdentityRecord,
 } from "@cotal-ai/core";
 import { committedLinkOf } from "./agent-link-authority.js";
-import { sameStartChain } from "./spawner-chain.js";
 import { observeGate, readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 
 /** One lifecycle of one agent: the coordinates a bearer and its grant row name. */
@@ -64,33 +63,56 @@ export function registryLinkReader(reg: LifecycleRegistry): LinkReader {
 }
 
 /**
- * An agent's identity record and its recorded chain, read by permanent ID: the chain record is
- * written before the identity record, so an identity that exists has its chain visible. The chain
- * is kept after the identity is revoked. Undefined when no identity record exists; `startChain` is
- * undefined for an ID that records none. A deleted or unparsable row throws {@link LinkUnreadable}.
+ * An agent's identity record and its recorded chain, read by permanent ID, for a committed link
+ * only. A link is committed once `agentlinkwinner.<agentUid>` exists, and the chain record and the
+ * identity record are written before it. Undefined when no winner exists, whatever else is stored:
+ * the first link has not committed. `startChain` is undefined for an ID that records none. The
+ * chain is kept after the identity is revoked.
+ *
+ * Throws {@link LinkUnreadable} when a row is deleted or unparsable, and when the identity record's
+ * current link is not the winner's run. The identity record moves before the winner does, so that
+ * holds while a successor link is mid-commit, and it holds for good for a successor that can never
+ * finish, such as one whose gate retired. Neither the earlier run's view nor the successor's is
+ * returned then. This is a residual of that write order: the read fails closed.
  */
 export async function readAgentChain(reg: LifecycleRegistry, agentUid: string):
   Promise<{ identity: AgentIdentityRecord; startChain: AgentChainEntry[] | undefined } | undefined> {
   const { authKv } = registryStores(reg);
   try {
     const identityKey = agentIdentityKey(agentUid), chainKey = agentChainKey(agentUid);
-    const identity = await authKv.get(identityKey);
-    const chain = await authKv.get(chainKey);
-    if ((identity && identity.operation !== "PUT") || (chain && chain.operation !== "PUT")) throw new Error("deleted private row");
-    if (!identity) return undefined;
     const parse = (value: Uint8Array): unknown => JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(value));
-    return {
-      identity: parseAgentIdentityRecord(identityKey, parse(identity.value)),
-      startChain: chain ? parseAgentChainRecord(chainKey, parse(chain.value)).startChain : undefined,
+    const stored = async (key: string) => {
+      const found = await authKv.get(key);
+      if (found && found.operation !== "PUT") throw new Error("deleted private row");
+      return found;
     };
+    // The write order is chain, identity, winner, so the reads run the other way round.
+    const winner = await stored(`agentlinkwinner.${agentUid}`);
+    if (!winner) return undefined;
+    const identity = await stored(identityKey);
+    const chain = await stored(chainKey);
+    const run = parse(winner.value);
+    const field = (name: string): unknown => typeof run === "object" && run !== null ? Reflect.get(run, name) : undefined;
+    if (!identity || field("agentUid") !== agentUid) throw new Error("winner row has no identity record");
+    const record = parseAgentIdentityRecord(identityKey, parse(identity.value));
+    if (field("lifecycleUid") !== record.current.lifecycleUid || field("actor") !== record.current.actor) {
+      throw new Error("identity record names a link the winner row does not");
+    }
+    return { identity: record, startChain: chain ? parseAgentChainRecord(chainKey, parse(chain.value)).startChain : undefined };
   } catch (error) {
     throw new LinkUnreadable(error);
   }
 }
 
-/** A managed row whose chain differs from the recorded chain is an unreadable record. */
-export function assertChainAgrees(recorded: readonly AgentChainEntry[], rowChain: readonly unknown[] | undefined): void {
-  if (!sameStartChain(rowChain, recorded)) {
+/**
+ * A managed row whose chain differs from the recorded chain of `agentUid` is an unreadable record.
+ * The row's chain is read by the same parser as the record, so a hole, an extra field, an inherited
+ * field or a getter is unreadable, and only then is it compared by canonical JSON.
+ */
+export function assertChainAgrees(agentUid: string, recorded: readonly AgentChainEntry[], rowChain: unknown): void {
+  let row: AgentChainEntry[] | undefined;
+  try { row = parseAgentStartChain(rowChain, agentUid); } catch { row = undefined; }
+  if (row === undefined || canonicalJson(row) !== canonicalJson(recorded)) {
     throw new EpEnvelopeError("unavailable", "The managed row's start chain differs from the chain recorded for its permanent agent ID.");
   }
 }

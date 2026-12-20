@@ -174,6 +174,9 @@ export function linkPlan(value: LinkPlan, space: string): LinkPlan {
   }
   revision(value.expectedIdentityRevision, 0);
   revision(value.linkSeq);
+  if ((value.linkSeq === 1) !== (value.expectedIdentityRevision === 0)) {
+    return refuseLink("has a link sequence and an expected identity revision that disagree");
+  }
   const target = linkTarget(value, space);
   const plan = { ...target, authorization: auth, custody,
     expectedIdentityRevision: value.expectedIdentityRevision, linkSeq: value.linkSeq };
