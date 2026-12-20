@@ -79,8 +79,9 @@ export interface SessionSteer2Deps {
   hook(): () => void;
   /** Whether OpenCode reports `session` idle now. */
   idle(session: string): Promise<boolean>;
-  /** The attached session was deleted: its holds end without restoring presence. */
-  deleted?(): void;
+  /** The attached session was deleted: its holds end without restoring presence. A turn end it
+   *  deferred is published before the deletion's `offline`. */
+  deleted?(): Promise<void>;
 }
 
 export interface SessionSteer2 {
@@ -124,7 +125,7 @@ export class IdleGate {
     if (this.inFlight() > 0) this.deferred = true;
     else await this.turnEnd();
   }
-  /** A send settled. `running` says a turn is submitted or runs, which publishes its own end. */
+  /** A send settled. `running` says a turn runs, which publishes its own end. */
   settled(running: boolean): void {
     if (this.inFlight() > 0 || this.gone) return;
     const { deferred, raised } = this;
@@ -133,10 +134,14 @@ export class IdleGate {
     if (deferred) void this.turnEnd();
     else if (raised) void this.show("idle");
   }
-  /** The session was deleted: whatever settles after, the gate publishes nothing. */
-  sessionGone(): void {
+  /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
+   *  publishes nothing. A turn end it already deferred is a real one: it goes out now, as a turn end,
+   *  before the seat's `offline`, which stays last. */
+  sessionGone(): Promise<void> {
     this.gone = true;
+    const deferred = this.deferred;
     this.deferred = this.raised = false;
+    return deferred ? this.turnEnd() : Promise.resolve();
   }
 }
 
@@ -203,7 +208,7 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
           deleted = id;
           // A deleted session ends its holds: the probe, the pass-through id and the hook count. Its
           // `offline` decides presence, so the release restores nothing.
-          deps.deleted?.();
+          void deps.deleted?.();
           for (const h of [...held]) if (h.session === id) h.release();
           notify();
         }

@@ -412,7 +412,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
         if (!held) return;
         held = false;
         activeNativeHooks--;
-        idleGate.settled(execution !== undefined);
+        // The same owner rule as acquire: a submitted prompt that has not started publishes nothing.
+        idleGate.settled(execution === "running");
       };
     },
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
@@ -1020,8 +1021,8 @@ async function runOpencode2Events(ctx: OpenCode2Context, signal: AbortSignal, se
   }
 }
 
-/** One 2.x event: adopt a session, track an execution, or report presence. */
-async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, unknown>, seat: {
+/** One 2.x event: adopt a session, track an execution, or report presence. Exported for its smoke. */
+export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, unknown>, seat: {
   agent: MeshAgent;
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
   completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
@@ -1074,8 +1075,10 @@ async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, u
       if (data.sessionID === state.sessionID && state.execution === "running") await seat.safeStatus("working");
       break;
     case "session.deleted": {
+      // Only the session this seat has bound; with none bound, a deletion is another session's.
       const id = (data as { sessionID?: string }).sessionID;
-      if (id && (!state.sessionID || id === state.sessionID)) await seat.safeStatus("offline");
+      // The steer's handler ran first and queued any turn end it had deferred, so `offline` is last.
+      if (id && state.sessionID && id === state.sessionID) await seat.safeStatus("offline");
       break;
     }
   }
