@@ -30,7 +30,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   eventChannel, EpEnvelopeError, parseToolResultEnvelope, TOOL_RESULT_MAX_CONTENT_BYTES,
-  type Part, type ToolResultEnvelope,
+  TOOL_RESULT_MAX_ENTRIES, type Part, type ToolResultEnvelope,
 } from "@cotal-ai/core";
 import { memorySubjectFrontier, type MemorySubjectFrontier } from "@cotal-ai/smoke-kit";
 import {
@@ -43,7 +43,9 @@ import {
   type AguiEvent,
 } from "../src/agui.js";
 import { AguiEmitter } from "../src/agui-emitter.js";
-import { ToolResultRecorder, TOOL_RESULT_ARGS_MAX_BYTES } from "../src/tool-result-recorder.js";
+import {
+  ToolResultRecorder, TOOL_RESULT_ARGS_MAX_BYTES, TOOL_RESULT_DROP_REASONS, type ToolResultDropReason,
+} from "../src/tool-result-recorder.js";
 import { ToolResultJournal } from "../src/tool-result-journal.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
@@ -199,6 +201,35 @@ const envelopeOf = (answer: { state: string; content?: string }): ToolResultEnve
     return undefined;
   }
 };
+
+/** The coordinates every direct-construction cell below calls with, as the tool's own arguments. */
+const COORDINATES = JSON.stringify({ endpoint: "com.example.orders", command: "list" });
+
+/**
+ * Drive one whole call through a recorder of its own, outside the emitter.
+ *
+ * The bound, the pending map and the drop counters belong to the recorder, so a cell about any of
+ * them needs no pump, no WAL and no frontier: the eligible set is handed in directly. `args` is the
+ * raw ARGS delta, so a cell can hand over text that does not parse.
+ */
+const recordOne = (journal: ToolResultJournal, id: string, result: string, args: string = COORDINATES) => {
+  const recorder = new ToolResultRecorder({ threadId: THREAD, journal });
+  recorder.observe(
+    [
+      toolCallStart({ toolCallId: id, toolCallName: INVOKE, timestamp: 2 }),
+      toolCallArgs({ toolCallId: id, delta: args, timestamp: 3 }),
+      toolCallEnd({ toolCallId: id, timestamp: 4 }),
+      toolCallResult({ messageId: `${id}#m`, toolCallId: id, content: result, timestamp: 5 }),
+    ],
+    `cursor-${id}`,
+    () => [CONSENT],
+  );
+  return { recorder, answer: recorder.read({ threadId: THREAD, toolCallId: id, consentIds: [CONSENT] }) };
+};
+
+/** Every drop reason except `expected`, summed: a cell naming one reason also asserts the rest. */
+const otherDrops = (recorder: ToolResultRecorder, expected: ToolResultDropReason): number =>
+  TOOL_RESULT_DROP_REASONS.filter((reason) => reason !== expected).reduce((sum, reason) => sum + recorder.drops[reason], 0);
 
 const block = async (name: string, fn: () => Promise<void>): Promise<void> => {
   try {
@@ -653,23 +684,9 @@ try {
   // recorder reads the bound off the journal it writes to, and these cells drive the same recorder
   // code over two journals with different bounds.
   {
-    const coordinates = { endpoint: "com.example.orders", command: "list" };
     // 4 bytes per character, so it is far past any bound here and a byte cut lands inside one.
     const wide = "😀".repeat(TOOL_RESULT_MAX_CONTENT_BYTES);
-    const record = (journal: ToolResultJournal, id: string, result: string) => {
-      const recorder = new ToolResultRecorder({ threadId: THREAD, journal });
-      recorder.observe(
-        [
-          toolCallStart({ toolCallId: id, toolCallName: INVOKE, timestamp: 2 }),
-          toolCallArgs({ toolCallId: id, delta: JSON.stringify(coordinates), timestamp: 3 }),
-          toolCallEnd({ toolCallId: id, timestamp: 4 }),
-          toolCallResult({ messageId: `${id}#m`, toolCallId: id, content: result, timestamp: 5 }),
-        ],
-        `cursor-${id}`,
-        () => [CONSENT],
-      );
-      return recorder.read({ threadId: THREAD, toolCallId: id, consentIds: [CONSENT] });
-    };
+    const record = (journal: ToolResultJournal, id: string, result: string) => recordOne(journal, id, result).answer;
 
     const TIGHT = 400;
     const tightJournal = new ToolResultJournal({ maxContentBytes: TIGHT });
@@ -714,6 +731,106 @@ try {
     const source = readFileSync(join(ROOT, "extensions/connector-core/src/tool-result-recorder.ts"), "utf8");
     const constructorLine = source.split("\n").find((line) => line.includes("constructor(o: {")) ?? "";
     c("3 (source-read, not exercised) the recorder's constructor takes no content bound of its own", constructorLine.length > 0 && !constructorLine.includes("maxContentBytes"), constructorLine.trim());
+  }
+
+  // ── 4 EVERY DROP IS COUNTED BY REASON ──────────────────────────────────────────────────────────
+  // A call an entry was opened for can still end with nothing stored. Those are the cases where an
+  // eligible holder is shown `pending` for a call that finished, and a count by reason is the only
+  // trace of them. The counts carry no call, tool, endpoint or text, so each cell asserts the one
+  // reason it drives and that every other reason stayed at zero.
+  {
+    const wide = "😀".repeat(1000);
+    // The bound that admits nothing, derived from the guard in `toolResultEnvelope`: it gives up
+    // when the document holding an EMPTY result is already over the bound, so one byte under that
+    // document's own length is the largest bound that admits nothing at all.
+    const emptyDocument = JSON.stringify({ endpoint: "com.example.orders", instance: null, operation: "list", result: "", resultBytes: bytes(wide), resultTruncated: true });
+    const tiny = bytes(emptyDocument) - 1;
+    const { recorder, answer } = recordOne(new ToolResultJournal({ maxContentBytes: tiny }), "t-41", wide);
+    c("4 a bound too small for any document stores nothing", answer.state === "pending" && !("content" in answer), answer.state);
+    c("4 the holder is left with the state a call with no result gives, pending", answer.state === "pending", answer.state);
+    c("4 the drop is counted as envelope-too-large", recorder.drops["envelope-too-large"] === 1, recorder.drops);
+    c("4 and no other reason was counted", otherDrops(recorder, "envelope-too-large") === 0, recorder.drops);
+    c("4 the counts are a frozen copy a caller cannot edit", Object.isFrozen(recorder.drops) && recorder.drops !== recorder.drops);
+
+    // CONTROL, same group: the small-but-sufficient journal of group 3 stores a fitting document,
+    // the answer's truncated flag is false, and nothing is counted as a drop.
+    const fits = recordOne(new ToolResultJournal({ maxContentBytes: 400 }), "t-42", "ok");
+    c("4 CONTROL a fitting document over a sufficient bound is stored", fits.answer.state === "available" && envelopeOf(fits.answer)?.result === "ok");
+    c("4 CONTROL the answer's truncated flag is false", fits.answer.state === "available" && fits.answer.truncated === false);
+    c("4 CONTROL no drop is counted for it", TOOL_RESULT_DROP_REASONS.every((reason) => fits.recorder.drops[reason] === 0), fits.recorder.drops);
+
+    // Arguments past the bound.
+    const big = recordOne(new ToolResultJournal(), "t-43", "ok", "x".repeat(TOOL_RESULT_ARGS_MAX_BYTES + 1));
+    c("4 an argument stream past the bound is counted as arguments-too-large", big.recorder.drops["arguments-too-large"] === 1, big.recorder.drops);
+    c("4 and no other reason was counted for it", otherDrops(big.recorder, "arguments-too-large") === 0, big.recorder.drops);
+
+    // Arguments that do not parse.
+    const unreadable = recordOne(new ToolResultJournal(), "t-44", "ok", "{not json");
+    c("4 unreadable arguments are counted as coordinates-unreadable", unreadable.recorder.drops["coordinates-unreadable"] === 1, unreadable.recorder.drops);
+    c("4 and no other reason was counted for them", otherDrops(unreadable.recorder, "coordinates-unreadable") === 0, unreadable.recorder.drops);
+
+    // More calls open at once than the recorder tracks: the oldest pending call is evicted.
+    {
+      const many = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
+      for (let i = 0; i <= TOOL_RESULT_MAX_ENTRIES; i++) {
+        many.observe([toolCallStart({ toolCallId: `t-45-${i}`, toolCallName: INVOKE, timestamp: 2 })], `cursor-45-${i}`, () => [CONSENT]);
+      }
+      c("4 one call past the tracked set is counted as pending-evicted", many.drops["pending-evicted"] === 1, many.drops);
+      c("4 and no other reason was counted while they opened", otherDrops(many, "pending-evicted") === 0, many.drops);
+    }
+
+    // The journal's own bounds take the entry while the call is still running, so the capture it was
+    // opened for is refused. A one-entry journal loses the first entry when the second START opens.
+    {
+      const narrow = new ToolResultJournal({ maxEntries: 1 });
+      const late = new ToolResultRecorder({ threadId: THREAD, journal: narrow });
+      late.observe([toolCallStart({ toolCallId: "t-46", toolCallName: INVOKE, timestamp: 2 })], "cursor-46a", () => [CONSENT]);
+      late.observe([toolCallStart({ toolCallId: "t-47", toolCallName: INVOKE, timestamp: 2 })], "cursor-46b", () => [CONSENT]);
+      late.observe(
+        [
+          toolCallArgs({ toolCallId: "t-46", delta: COORDINATES, timestamp: 3 }),
+          toolCallEnd({ toolCallId: "t-46", timestamp: 4 }),
+          toolCallResult({ messageId: "t-46#m", toolCallId: "t-46", content: "ok", timestamp: 5 }),
+        ],
+        "cursor-46c",
+        () => [CONSENT],
+      );
+      c("4 a capture whose entry is gone from the journal is counted as capture-refused", late.drops["capture-refused"] === 1, late.drops);
+      c("4 and no other reason was counted for it", otherDrops(late, "capture-refused") === 0, late.drops);
+      c(
+        "4 CONTROL the entry that survived still records",
+        late.read({ threadId: THREAD, toolCallId: "t-47", consentIds: [CONSENT] }).state === "pending",
+      );
+    }
+
+    // An ordinary non-recorded call is NOT a drop: no entry was ever opened for it.
+    const bash = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
+    bash.observe(
+      [
+        toolCallStart({ toolCallId: "t-48", toolCallName: "Bash", timestamp: 2 }),
+        toolCallArgs({ toolCallId: "t-48", delta: "{not json", timestamp: 3 }),
+        toolCallResult({ messageId: "t-48#m", toolCallId: "t-48", content: "ok", timestamp: 5 }),
+      ],
+      "cursor-48",
+      () => [CONSENT],
+    );
+    c("4 CONTROL a tool outside the two counts no drop", TOOL_RESULT_DROP_REASONS.every((reason) => bash.drops[reason] === 0), bash.drops);
+    // Nor is a recorded call no consent admits: no entry was opened, so nothing was dropped.
+    const noConsent = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
+    noConsent.observe(
+      [
+        toolCallStart({ toolCallId: "t-50", toolCallName: INVOKE, timestamp: 2 }),
+        toolCallArgs({ toolCallId: "t-50", delta: COORDINATES, timestamp: 3 }),
+        toolCallResult({ messageId: "t-50#m", toolCallId: "t-50", content: "ok", timestamp: 5 }),
+      ],
+      "cursor-50",
+      () => [],
+    );
+    c("4 CONTROL a recorded call no consent admits counts no drop", TOOL_RESULT_DROP_REASONS.every((reason) => noConsent.drops[reason] === 0), noConsent.drops);
+    c(
+      "4 CONTROL and it stored nothing either",
+      noConsent.read({ threadId: THREAD, toolCallId: "t-50", consentIds: [CONSENT] }).state === "missing",
+    );
   }
 
   // ── THE HOST SWITCH: OFF BY DEFAULT ────────────────────────────────────────────────────────────
@@ -837,7 +954,7 @@ try {
 
   // A count floor, so a file that dies half-way cannot read as green: the harness prints the pass
   // tally either way, and "0 failed" from a run that executed nothing is the false green here.
-  const FLOOR = 120;
+  const FLOOR = 140;
   c(`the run executed at least ${FLOOR} cells`, pass >= FLOOR, pass);
 
   console.log(`tool-result-recorder smoke: ${pass} passed, ${fail} failed`);

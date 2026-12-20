@@ -59,6 +59,33 @@ const RECORDED: ReadonlyMap<string, boolean> = new Map([
  */
 export const TOOL_RESULT_ARGS_MAX_BYTES = 4 * TOOL_RESULT_MAX_CONTENT_BYTES;
 
+/**
+ * Why a call an entry was opened for ended with nothing stored.
+ *
+ * Closed, and deliberately coarse: each one is a COUNT of calls and a fixed string, never the call,
+ * its tool, its endpoint or a byte of its arguments or result. A drop is interesting as a rate, and
+ * a per-call record of it would be a second place the private material lives, with none of the
+ * consent gating the journal has.
+ *
+ * A call no entry was opened for is not here. Those are the ordinary cases: a tool outside §13.19's
+ * two, and a call whose durable position no consent's frontier admits. Neither was ever going to be
+ * stored, so counting them would bury the five below in the traffic of a normal session.
+ */
+export const TOOL_RESULT_DROP_REASONS = [
+  /** The call's argument stream passed {@link TOOL_RESULT_ARGS_MAX_BYTES}. */
+  "arguments-too-large",
+  /** More calls were open at once than the recorder tracks, and this one was the oldest. */
+  "pending-evicted",
+  /** The arguments did not parse as a JSON object, or named no endpoint. */
+  "coordinates-unreadable",
+  /** Not even an empty result fits beside the coordinates inside the journal's content bound. */
+  "envelope-too-large",
+  /** The journal refused the capture: the entry the START opened is gone from it. */
+  "capture-refused",
+] as const;
+
+export type ToolResultDropReason = (typeof TOOL_RESULT_DROP_REASONS)[number];
+
 /** A call the frontier admitted at START, with the argument text seen since. */
 interface PendingCall {
   /** Whether this tool's arguments name an operation, from {@link RECORDED}. */
@@ -148,6 +175,8 @@ export class ToolResultRecorder {
    *  Bounded by one batch: {@link consumed} empties it when no record of it can be read again. */
   readonly #applied = new Set<string>();
   readonly #maxArgBytes: number;
+  readonly #drops: Record<ToolResultDropReason, number> =
+    Object.fromEntries(TOOL_RESULT_DROP_REASONS.map((reason) => [reason, 0])) as Record<ToolResultDropReason, number>;
 
   /**
    * **The content bound comes from the journal and from nowhere else.** The recorder shortens the
@@ -195,6 +224,17 @@ export class ToolResultRecorder {
     this.#applied.clear();
   }
 
+  /**
+   * How many calls an entry was opened for ended with nothing stored, by reason.
+   *
+   * A copy, and frozen: a caller holding the live record could reset a count or invent one, and
+   * these numbers are the only sign that an eligible holder is being shown `pending` for a call that
+   * finished. Counts only. Nothing here names a call, a tool, an endpoint or any of its text.
+   */
+  get drops(): Readonly<Record<ToolResultDropReason, number>> {
+    return Object.freeze({ ...this.#drops });
+  }
+
   #apply(event: AguiEvent, eligible: () => readonly string[]): void {
     if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) {
       const operation = RECORDED.get(bareCotalToolName(event.toolCallName));
@@ -206,6 +246,7 @@ export class ToolResultRecorder {
         const oldest = this.#pending.keys().next();
         if (oldest.done === true) break;
         this.#pending.delete(oldest.value);
+        this.#drops["pending-evicted"] += 1;
       }
       return;
     }
@@ -217,6 +258,7 @@ export class ToolResultRecorder {
       call.argBytes += byteLength(event.delta);
       if (call.argBytes > this.#maxArgBytes) {
         this.#pending.delete(event.toolCallId);
+        this.#drops["arguments-too-large"] += 1;
         return;
       }
       call.args += event.delta;
@@ -229,17 +271,29 @@ export class ToolResultRecorder {
     // nothing: they are read for coordinates and are not kept past the call they belong to.
     this.#pending.delete(event.toolCallId);
     const coordinates = coordinatesIn(call.args, call.operation);
-    if (!coordinates) return;
+    if (!coordinates) {
+      this.#drops["coordinates-unreadable"] += 1;
+      return;
+    }
     // Shortened to the journal's own bound, so `capture` stores the document whole and reports it
     // untruncated: the answer's truncated flag belongs to the document, which is never cut.
     const content = toolResultEnvelope(coordinates, event.content, this.#journal.maxContentBytes);
-    if (content === undefined) return;
-    this.#journal.capture({
+    if (content === undefined) {
+      this.#drops["envelope-too-large"] += 1;
+      return;
+    }
+    // The outcome is read, not assumed. `no-entry` means the journal's own bounds took the entry
+    // this call's START opened, by eviction or by retention, while the call was still running: an
+    // eligible holder will be shown nothing for a call that finished, and the count is the only
+    // trace of it. A call no entry was EVER opened for never reaches here, because it is not in
+    // `#pending`.
+    const outcome = this.#journal.capture({
       threadId: this.#threadId,
       toolCallId: event.toolCallId,
       content,
       error: (event as { cotal?: { isError?: boolean } }).cotal?.isError === true,
     });
+    if (outcome !== "captured") this.#drops["capture-refused"] += 1;
   }
 
   /** Drop a consent from every entry (§13.19.3). Answers how many entries it emptied and deleted. */
