@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, personalAgentOptions, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
@@ -298,7 +298,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       const desk = h.conn.agent.prompts;
       return desk ? { id: h.conn.id, desk } : undefined;
     };
-    const server = await serveLinkedPrompts({ session: binding.session, transcript: binding.path, space, name: label, live, warn, ...(images ? { images } : {}) });
+    const server = await serveLinkedPrompts({ session: binding.session, transcript: binding.path, space, name: label, live, warn, ...(images ? { images } : {}),
+      claudeVersion: () => o.commands?.claudeVersion?.() });
     const current = held.get(id);
     if (current && !current.closing) current.prompts = server;
     else server.close();
@@ -380,7 +381,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       // conversation reads them with `cotal_turn_images` on this connection alone.
       const images = o.commands ? new TurnImageStore() : undefined;
       agent = new MeshAgent(config, env, {
-        withholdProcessCwd: true,
+        ...personalAgentOptions(),
         ...(o.commands ? { commands: claudeSessionCommands({
           env, armed: eventPlaneArmed(config, env), warn, feed: () => o.commands, agent: () => agent!,
           interrupting: () => hooks?.interrupting(agent!), publishes: () => plane?.events !== undefined, openTurn: () => plane?.openTurn(),

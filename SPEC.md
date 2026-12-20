@@ -7864,6 +7864,14 @@ or reads back what it sent. The owner
 calls from an interactive session on a user-auth space and from its `agent-caller` on a static space;
 on an open mesh any client calls (§13.21).
 
+An agent for a conversation its owner connected themselves serves `prompts`, `prompt` and
+`prompt-answer` to `owner` only. A `grant` caller gets `permission-denied`, `not-executed`. The agent
+decides this from how it was started, never from the request. An agent Cotal launched serves both
+words. This holds where the mesh authenticates callers. On an open mesh the authority word is
+self-asserted (§13.21), so anyone who reaches the broker can claim `owner`, as for every other
+command. The rule covers these three commands only: the conversation's transcript events, which can
+show a tool's input and result, follow the event grants of §13.21.
+
 Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, revision 3 adds
 `interrupt`, revision 4 adds `set-name`, revision 5 adds `turn` and `usage`, revision 6 adds
 `set-model`, revision 7 adds `set-label`, revision 8 adds `sent` and `sent-item`, revision 9 adds
@@ -8957,8 +8965,11 @@ consumes the value and never passes it to the harness as an argument.
   dirty it calls `prompts`: when it first reads presence, on every presence event, and after it
   reconnects. A failed call leaves it dirty, and it shows the list as stale, never as empty. It takes
   a list only when its `seq` is not below the highest it already took for that `runtime.id`, and
-  drops a reply from a runtime presence no longer shows for the agent. A process that exits takes
-  its prompts with it; a reader derives that from presence or from `unavailable` on a call.
+  drops a reply from a runtime presence no longer shows for the agent. Presence that stops showing
+  the agent's prompts, or `unavailable` on a call, means the reader can no longer reach those prompts;
+  neither proves a process exited, and the same runtime may list them again. Presence under another
+  runtime means Cotal's connection to the agent was replaced: a runtime id names the endpoint process
+  and the lifecycle (§6), so a new one proves neither a restart nor an exit.
 - A reader of `sent` keeps, per runtime, the list with the highest `seq`, drops a lower one, and
   starts over on a list with another `runtime.id`. A list at an equal `seq` with other content is the
   agent's fault: the reader keeps the first and reads again. An item it showed and a later valid list
@@ -11830,6 +11841,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |
 | 2026-12-19 | **A serving instance writes its session rows under its own key, and its ledger credential is pinned there (§13.6, §13.9, §13.12).** A manager's redemption writes `session.<instanceId>.<sessionId>`, and its `session-ledger` credential grants `$KV.cotal_sessions_<space>.session.<instanceId>.*` for the instance it was minted for, so no manager CAS-writes a peer's scoped row. The credential REQUIRES that pin, so no unpinned ledger credential exists; the pin is taken from the registration's own instance, never from a request field, so a manager of an earlier release asks for nothing new. The one-token `session.*` stays beside it until the bare key is removed, because such a manager writes that key and this auth service answers its registration too. The session claim the exchange stamps carries the row's own serving instance, never the caller's, so the callout re-checks the row the exchange read. A row written by an earlier release stays at the bare key and is still read there. |
 | 2026-12-19 | **A session row is read under the serving instance's own key (§13.6, §13.12), additive.** The session ledger row has a second key shape, `session.<instanceId>.<sessionId>`, under the instance that serves the session. A reader that knows the serving instance, from the presented grant at the exchange or from the claim at the callout, reads that key first and reads the bare `session.<sessionId>` only where the scoped key has never been written; a deletion marker there is present, so the session is gone. A row read at a scoped key must name that key's instance. The `session-caller` claim gains the optional `instanceId`. A reader of an older release reads the bare key alone, and this release writes only that key, so no session is read or refused differently yet. |

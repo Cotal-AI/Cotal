@@ -165,8 +165,8 @@ async function seat(w: Who): Promise<Seat> {
 }
 const warns: string[] = [];
 const desks: AgentEndpoint[] = [];
-async function deskOn(ep: CotalEndpoint, label: string): Promise<AgentEndpoint> {
-  const desk = await openAgentEndpoint(ep, { warn: (m) => warns.push(`${label}: ${m}`) });
+async function deskOn(ep: CotalEndpoint, label: string, promptAnswerers?: "owner" | "owner-or-grant"): Promise<AgentEndpoint> {
+  const desk = await openAgentEndpoint(ep, { warn: (m) => warns.push(`${label}: ${m}`), ...(promptAnswerers ? { promptAnswerers } : {}) });
   desks.push(desk);
   return desk;
 }
@@ -1083,6 +1083,37 @@ try {
     let closedReason = "";
     try { openFake(desk6, "after close"); } catch (e) { closedReason = (e as PromptRefused).reason; }
     check("open on a closed desk is refused closed, so the harness answers that dialog", closedReason === "closed", closedReason);
+  }
+
+  // ── a personally connected conversation: the prompt commands are the owner's alone ──
+  console.log("\nowner-only desk: a grant caller is refused, the owner is served, and a default desk still serves the grant");
+  for (const answerers of ["owner", "owner-or-grant"] as const) {
+    const desk = await deskOn(coderEp, `desk ${answerers}`, answerers);
+    await until(() => roster(W.coder)?.prompts !== undefined, 8000);
+    const f = openFake(desk, `answerers ${answerers}`);
+    const asGrant = { ep: builderEp, authority: "grant" as const };
+    const prompts = await call(builderEp, "prompts", {}, { authority: "grant" });
+    const prompt = await call(builderEp, "prompt", { id: f.id }, { authority: "grant" });
+    const pending = answer(f, "deny", { note: "from the grantee" }, asGrant);
+    // A served answer waits for its hand-over; the fake confirms it once deliver holds it.
+    if (await until(() => f.verdicts.length > 0, 3000)) f.delivered({ kind: "confirmed" });
+    const byGrant = { prompts, prompt, answer: await pending };
+    if (answerers === "owner") {
+      check("owner-only: bob.builder's grant gets permission-denied, not-executed, for prompts, prompt and prompt-answer, with the owner-only message",
+        Object.values(byGrant).every((r) => refusedAs(r, "permission-denied") && !r.ok && /owner-only/.test(r.error.message)),
+        Object.fromEntries(Object.entries(byGrant).map(([k, r]) => [k, verdictOf(r)])));
+      check("...the refused answer reached no harness: no check, no deliver, and the prompt is still open",
+        f.checks === 0 && f.verdicts.length === 0 && show(await stateOf(f)) === "open", { checks: f.checks, verdicts: f.verdicts.length });
+      const own = (await accept(f, "allow")).reply;
+      f.delivered({ kind: "confirmed" });
+      check("...and alice.web, under the owner word, reads and answers it", show(stateIn(await own)) === "closed/answered" && f.verdicts[0]?.by.authority === "owner", f.verdicts[0]?.by);
+    } else {
+      check("control, default desk in the same run: bob.builder's grant is served prompts and prompt, and its answer is accepted",
+        byGrant.prompts.ok && byGrant.prompt.ok && show(stateIn(byGrant.answer)) === "closed/answered" && f.verdicts.length === 1 && f.verdicts[0]?.by.authority === "grant",
+        Object.fromEntries(Object.entries(byGrant).map(([k, r]) => [k, verdictOf(r)])));
+    }
+    await desk.close();
+    await until(() => roster(W.coder) !== undefined && roster(W.coder)!.prompts === undefined, 8000);
   }
 
   // ── a serve that fails on a reconnect ──

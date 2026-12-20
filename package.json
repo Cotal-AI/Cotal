@@ -820,6 +820,7 @@
     "smoke:principal-route": "tsx packages/core/smoke/principal-route.smoke.ts",
     "smoke:principal-route:auth": "tsx implementations/auth/smoke/principal-route-auth.smoke.ts",
     "smoke:prompt-desk": "tsx extensions/connector-core/smoke/prompt-desk.smoke.ts",
+    "smoke:personal-answerers": "tsx extensions/connector-core/smoke/personal-answerers.smoke.ts",
     "smoke:prompt-desk:auth": "tsx extensions/connector-core/smoke/prompt-desk-auth.smoke.ts",
     "smoke:hook-relay-hold": "tsx extensions/connector-core/smoke/hook-relay-hold.smoke.ts",
     "smoke:claude-permission-prompts": "tsx extensions/connector-claude-code/smoke/permission-prompts.smoke.ts",
