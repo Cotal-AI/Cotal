@@ -13,7 +13,7 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 import { Confidential, McpRefused } from "@cotal-ai/connector-core";
 import { claudeMcp, claudeServerConfig, setServersVerdict, type LiveServer } from "../src/mcp-change.js";
 import { mcpInventory, structuredNative } from "../src/structured-native.js";
-import { SEAT_MCP_FILE_MAX_BYTES, readSeatMcp, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
+import { SEAT_MCP_FILE_MAX_BYTES, SeatMcpUnsafe, readSeatMcp, seatMcpPath, writeSeatMcp } from "../src/seat-mcp-file.js";
 import { SEAT_MCP_EXCLUSIVE_ENV, SEAT_MCP_FILE_ENV, seatMcpAbsence, seatMcpFromEnv, seatMcpLaunch } from "../src/seat-mcp-launch.js";
 import { savedMcpRows, type SavedServer } from "../src/seat-mcp-rows.js";
 import { storedEntryVerdict } from "../src/claude-mcp-config.js";
@@ -227,6 +227,13 @@ const savedCreate = (name = "docs", replace?: string, fence: (o?: { runs?: boole
   ({ key: key(3), op: "create" as const, persistence: "saved" as const, definition: new Confidential({ ...defn(name), ...(server ? { server } : {}) } as never), fence, expired: () => false, ...(replace ? { replace } : {}) });
 const savedRemove = (resourceId: string, fence = open) => ({ key: key(4), op: "remove" as const, persistence: "saved" as const, resourceId, fence, expired: () => false });
 const held = (path: string) => readSeatMcp(path).servers;
+/** Write a fixture's raw bytes as the seat file, making the seat's private folders first with the
+ *  modes the reader requires, so a case reaches its assertions. */
+const plant = (path: string, text: string) => {
+  mkdirSync(join(path, "..", ".."), { recursive: true, mode: 0o700 });
+  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+  writeFileSync(path, text, { mode: 0o600 });
+};
 {
   const s = fileSeat();
   check("a launch with no saved servers writes no seat file and passes no copy; the seat env names the seat file",
@@ -500,7 +507,7 @@ console.log("\nclaude stored entries, scopes and views");
   writeSeatMcp(s.path, "good", { type: "stdio", command: "srv", args: [] }, hooksFor());
   const raw = JSON.parse(readFileSync(s.path, "utf8")) as { mcpServers: Record<string, unknown> };
   const text = JSON.stringify({ mcpServers: { ...raw.mcpServers, "bad value": 7 } }).replace('"mcpServers":{', '"mcpServers":{"__proto__":{"type":"stdio","command":"x","args":[]},');
-  writeFileSync(s.path, text);
+  plant(s.path, text);
   const artifacts: string[] = [];
   const launch = seatMcpLaunch({ workspaceRoot: s.root, lifecycleUid: UID, envAllow: [], childEnv: {}, exclusive: false, consent: true, operator: ["cotal"] }, artifacts)!;
   const copy = launch.args.length ? Object.keys(JSON.parse(readFileSync(launch.args[1]!, "utf8")).mcpServers).join() : "";
@@ -626,7 +633,7 @@ console.log("\nclaude stored entries, scopes and views");
   // Each 1e20 is 4 bytes in the file and 21 in the compact form a write produces.
   for (let i = 0; i < 200; i++) bloat[`b${i}`] = { type: "stdio", command: "c", args: [], n: Array(240).fill(0) };
   const rawText = JSON.stringify({ mcpServers: bloat }).replace(/\b0\b/g, "1e20");
-  writeFileSync(s.path, rawText);
+  plant(s.path, rawText);
   const encoded = Buffer.byteLength(JSON.stringify(JSON.parse(rawText)));
   let swollen = "read";
   try { readSeatMcp(s.path); } catch { swollen = "refused"; }
@@ -640,6 +647,47 @@ console.log("\nclaude stored entries, scopes and views");
   check("a file under the cap whose compact form is over it is refused at read with no copy (control: a file under the cap in both forms passes, and removing an entry succeeds)",
     rawText.length <= SEAT_MCP_FILE_MAX_BYTES && encoded > SEAT_MCP_FILE_MAX_BYTES && swollen === "refused" && swollenLaunch.args.length === 0
     && removed.durable === "proved", { raw: rawText.length, encoded, swollen });
+}
+{
+  // P12: every successful policy read updates the catalog, not only the first probe.
+  const s = fileSeat();
+  const viaPage = async (through: "page" | "live") => {
+    let fail = true;
+    const feed = { unsupported: () => undefined, awaiting: () => false, watch: () => () => {}, stream: () => {},
+      request: async (a: { op: string; id?: string }) => {
+        if (fail) throw new Error("first probe failed");
+        return { id: a.id, op: "policy", effective: {}, rules: [], hooks: [], session: "s", servers: [], serversComplete: true };
+      } };
+    const native = interactiveNative(() => feed as never, undefined, s.saved);
+    native.watchNative?.(() => {});
+    await new Promise((r) => setTimeout(r, 20));
+    const before = [...native.kinds].join();
+    fail = false;
+    if (through === "page") await native.read({ kind: "mcp", limit: 5 });
+    else await native.mcpLive();
+    return { before, after: native.kinds, complete: native.mcpComplete() };
+  };
+  const page = await viaPage("page"), live = await viaPage("live");
+  const base = ["sessions", "rules", "hooks", "settings"];
+  check("after a failed first probe, a successful MCP page read, and a successful mcpLive(), offer the base kinds again with completeness from the same reply",
+    page.before === "mcp" && base.every((k) => page.after.has(k as never)) && page.complete
+    && live.before === "mcp" && base.every((k) => live.after.has(k as never)) && live.complete, { page: [...page.after], live: [...live.after] });
+}
+{
+  // P13: a file whose compact form Cotal cannot produce is refused whole.
+  const s = fileSeat();
+  let deep = "0";
+  for (let i = 0; i < 20_000; i++) deep = `[${deep}]`;
+  plant(s.path, `{"mcpServers":{"deep":${deep},"ok":{"type":"stdio","command":"c","args":[]}}}`);
+  let error: unknown;
+  try { readSeatMcp(s.path); } catch (e) { error = e; }
+  const launch = s.launched();
+  const shallow = fileSeat();
+  plant(shallow.path, JSON.stringify({ mcpServers: { bad: [[1]], also: "x", ok: { type: "stdio", command: "c", args: [] } } }));
+  const shallowLaunch = shallow.launched();
+  const copy = shallowLaunch.args.length ? Object.keys(JSON.parse(readFileSync(shallowLaunch.args[1]!, "utf8")).mcpServers).join() : "";
+  check("a file with one deeply nested entry under the byte cap is refused at read as unsafe and gives no copy (control: shallow malformed siblings are skipped per entry)",
+    error instanceof SeatMcpUnsafe && launch.args.length === 0 && copy === "ok", { error: String(error), copy });
 }
 {
   // P9: the structured seat's saved create follows its last mcp_status read.
@@ -661,11 +709,11 @@ console.log("\nclaude stored entries, scopes and views");
   const s = fileSeat();
   const entries: Record<string, unknown> = {};
   for (let i = 0; i < 256; i++) entries[`s${i}`] = { type: "stdio", command: "c", args: [] };
-  writeFileSync(s.path, JSON.stringify({ mcpServers: entries }));
+  plant(s.path, JSON.stringify({ mcpServers: entries }));
   const r257 = await refusal(s.d.apply(savedCreate("one-more", undefined, open, { transport: "stdio", command: "c" })));
   check("a saved create that would add a 257th entry refuses full (control: the file of 256 reads)", r257 === "full" && Object.keys(readSeatMcp(s.path).servers).length === 256, r257);
   entries.s256 = { type: "stdio", command: "c", args: [] };
-  writeFileSync(s.path, JSON.stringify({ mcpServers: entries }));
+  plant(s.path, JSON.stringify({ mcpServers: entries }));
   let over = "read";
   try { readSeatMcp(s.path); } catch { over = "refused"; }
   const overLaunch = s.launched();
@@ -675,7 +723,7 @@ console.log("\nclaude stored entries, scopes and views");
   const nameLen = Math.floor((SEAT_MCP_FILE_MAX_BYTES - 64) / 256) - 8;
   for (let i = 0; i < 256; i++) worst[`${String(i).padStart(3, "0")}${"n".repeat(nameLen - 3)}`] = 0;
   const text = JSON.stringify({ mcpServers: worst });
-  writeFileSync(s.path, text);
+  plant(s.path, text);
   const artifacts: string[] = [];
   const launch = seatMcpLaunch({ workspaceRoot: s.root, lifecycleUid: UID, envAllow: [], childEnv: {}, exclusive: false, consent: true, operator: ["cotal"] }, artifacts)!;
   const report = seatMcpFromEnv({ ...launch.env, COTAL_WORKSPACE_ROOT: s.root, COTAL_LIFECYCLE_UID: UID })!.report;
@@ -686,7 +734,7 @@ console.log("\nclaude stored entries, scopes and views");
   const near: Record<string, unknown> = { broken: 1 };
   const big = "x".repeat(4000);
   for (let i = 0; Buffer.byteLength(JSON.stringify({ mcpServers: near })) < SEAT_MCP_FILE_MAX_BYTES - 5000; i++) near[`f${i}`] = { type: "stdio", command: big, args: [] };
-  writeFileSync(s.path, JSON.stringify({ mcpServers: near }));
+  plant(s.path, JSON.stringify({ mcpServers: near }));
   const ids = new Map<string, SavedServer>();
   const rows = savedMcpRows({ path: s.path }, [], Buffer.alloc(32, 9), ids);
   const brokenRow = rows.find((r) => [...ids.entries()].some(([id, v]) => id === r.id && v.name === "broken"))!;

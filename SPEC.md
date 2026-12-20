@@ -8856,13 +8856,14 @@ file changed is `stale`. A saved create is offered only while the seat's last re
 live list was complete, and any failed read clears that. A saved create refuses a name the file, that
 list or the launch holds, and is refused `locked`, writing nothing, when it cannot read the list
 itself; a session create refuses a name the file holds. A write that would take the file over 256 KiB
-or 256 entries is refused `full`; writes are compact, so removing an entry never grows the file.
-`durable: proved` means the entry was read back from the checked file after a flushed rename; it does
-not prove that Claude Code loads the server or that it connects. A seat launched with exclusive MCP, a
-`--strict-mcp-config` passthrough included, has no file. Saved servers are not offered on Windows. A
-`stdio` server runs as the computer account with the seat's environment, which holds more than
-`spawn.env`; the variable check is not secret isolation, and Claude Code's own settings can set the
-same variable.
+or 256 entries is refused `full`; writes are compact, and a file whose compact form is over 256 KiB, or
+cannot be produced, is refused whole, so removing an entry from a readable file never takes it over the
+cap. `durable: proved` means the entry was read back from the checked file after a flushed rename; it
+does not prove that Claude Code loads the server or that it connects. A seat launched with exclusive
+MCP, a `--strict-mcp-config` passthrough included, has no file. Saved servers are not offered on
+Windows. A `stdio` server runs as the computer account with the seat's environment, which holds more
+than `spawn.env`; the variable check is not secret isolation, and Claude Code's own settings can set
+the same variable.
 
 **Change states.** `McpChangeState` is `pending`, `applying`, `applied`,
 `{ status: "refused", reason, executed }` or `{ status: "unknown", final }`. `evidence` says what the
