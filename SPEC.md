@@ -10047,6 +10047,17 @@ It is absent when the run has no readable recorded program. A recorded program t
 host reads but refuses to parse MUST be reported as `outlineUnreadable: string` beside its
 `programHash`, with no `outline`, and never as an empty outline.
 
+Each run list row and the `run-status` view also carry optional
+`startedBy: { owner, actor, uid, generation? }`, the run admission's `caller`, copied from the
+record and read from nothing else. A serving host MUST NOT derive it from the program, a timestamp,
+a spawn row or its environment, and MUST carry no other member of the admission beside it. The host
+answers it only when the requesting reader's own broker-authenticated owner equals that
+`caller.owner`, taken from the request subject the command's authorization already rests on and
+never from the request body. For every other reader the field is absent, with no placeholder, null
+or partial value. It is also absent for a run with no admission record and for a record whose
+caller the host cannot read. Its absence therefore states nothing about a run or about who started
+it.
+
 An open checkpoint's journal step row MAY carry `schema`, the uninterpreted value recorded with
 its question. A status reader MUST preserve a recorded schema, including an empty record or
 `null`, and MUST NOT infer one from the program when the entry recorded none. This field provides

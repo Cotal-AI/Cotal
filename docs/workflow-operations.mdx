@@ -244,7 +244,9 @@ run's program identity needs no full run list. It is absent when the run has no 
 and `programUnreadable` replaces it when the program record cannot be read. A `run-status` request
 with `outline: true` also gets `outline`: every step the recorded program's source writes, nested as
 step keys nest, so a viewer can draw the whole program and mark on it what the journal has reached.
-`outlineUnreadable` replaces it when the answering Manager refuses to parse the recorded program. A released record without a marker can
+`outlineUnreadable` replaces it when the answering Manager refuses to parse the recorded program.
+The same reply carries `startedBy` under the rule the run list section below states.
+A released record without a marker can
 be resumed under its original admission; a released record with a marker cannot. The human
 `run show` view displays admission revocation separately from recorded state. An unreadable marker
 produces a partial result with exit 4, in human and JSON output, as it does in the run list.
@@ -328,13 +330,20 @@ stderr. The listing is then a partial result and exits 4 once every row is print
 `run-ps` rows carry the marker as `revoked` (`by` and `reason`) or a failed read as
 `revocationUnreadable`, beside the record's own `state`.
 
+Each `run-ps` row and the `run-status` reply also carry `startedBy`, the run admission's `caller`:
+its `owner`, `actor`, `uid` and, for a credential issued on the versioned rail, its `generation`.
+A Manager answers it only to a reader whose own authenticated owner is that owner, so a reader of
+another owner gets a row without the key. A run with no admission record, and one whose record the
+Manager cannot read, carry none either, so an absent `startedBy` says nothing about who started a
+run. Nothing else the admission holds, such as the run's channel ceiling, rides with it.
+
 Inventory record reads use batched Direct Get requests. The list-only operator credential permits
 that read on the records stream; single-run reads and checkpoint answers keep their existing
 permissions. Endpoint names and filters use the endpoint's name, including its dots. Record
 validation still applies, and a status ahead of its spec triggers the bounded consistency read.
-Revocation markers remain leader-served point reads, so an inventory with many markers can still
-exceed a request budget. Use the diagnostic page mode below for a bounded view; it is not a complete
-inventory or authority to retire runs.
+Revocation markers and admission records remain leader-served point reads, so an inventory with
+many runs can still exceed a request budget. Use the diagnostic page mode below for a bounded view;
+it is not a complete inventory or authority to retire runs.
 
 ## Refused steps [#refused-steps-and-timer-expiry]
 

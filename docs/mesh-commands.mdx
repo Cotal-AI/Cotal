@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 66. 49 commands.
+Cluster `ai.cotal.manager`, revision 67. 49 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -3620,7 +3620,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:0408f2436dfd2120f2b2ac6e097b23fdb83707dc6b49b35adb1c2657da90756f",
-  "outputDigest": "sha256:48c721db1d5da8242367f711a42887cbf84bf26797cf37b113298667d3438d8f"
+  "outputDigest": "sha256:50be949a577e3f0804073eb98fbceb002e7a0ee9de0758f3e6ce442378abed22"
 }
 ```
 
@@ -3705,6 +3705,29 @@ Output schema:
     },
     "programUnreadable": {
       "type": "string"
+    },
+    "startedBy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owner",
+        "actor",
+        "uid"
+      ],
+      "properties": {
+        "owner": {
+          "type": "string"
+        },
+        "actor": {
+          "type": "string"
+        },
+        "uid": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "string"
+        }
+      }
     },
     "outline": {
       "type": "array",
@@ -3887,7 +3910,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:dffa73003c2d1326c8b5f388133795b1413a51859d792f54faa88247951f5f4c",
-  "outputDigest": "sha256:b8fb0446dd0c7f7656a874b6e703aa1130702642dc9ee646682a0440c3fa0237"
+  "outputDigest": "sha256:b45b221c73850ba99b2f85c6905542f7446a250f6e52f68536ab5eefd26c509b"
 }
 ```
 
@@ -4020,6 +4043,29 @@ Output schema:
           },
           "revocationUnreadable": {
             "type": "string"
+          },
+          "startedBy": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "owner",
+              "actor",
+              "uid"
+            ],
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "actor": {
+                "type": "string"
+              },
+              "uid": {
+                "type": "string"
+              },
+              "generation": {
+                "type": "string"
+              }
+            }
           }
         }
       }
