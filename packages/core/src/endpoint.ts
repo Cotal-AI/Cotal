@@ -1902,7 +1902,7 @@ export class CotalEndpoint extends EventEmitter {
   cancelAnycast(seq: number, id?: string): Promise<AnycastStatus> { return this.anycastRail.cancelAnycast(seq, id); }
 
   /** The role queue of an on-demand holder, see {@link EndpointOptions.taskConsume}. */
-  get roleQueue(): Pick<EndpointConsumers, "pullRole" | "taskPending" | "useOnDemandTasks"> { return this.consumers; }
+  get roleQueue(): Pick<EndpointConsumers, "pullRole" | "taskPending"> { return this.consumers; }
 
   /** The boot durable self-join and its reconcile, and the membership read the leave path uses, of
    *  this endpoint. Every dependency is read when it is used, and every endpoint method is looked up

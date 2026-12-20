@@ -13,21 +13,19 @@ import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-
 import { ackWaitOf, durableDelivery, isRecord, recordBound, type BoundConsumer } from "./endpoint-inbound.js";
 import { authenticatedMessage, kindFromParsed, isUsableMessageId, isFromSubjectSender, dmOnlyDelivery } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError, type EndpointOptions } from "./endpoint-options.js";
+import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from "./endpoint-options.js";
 import { pulledMsg } from "./endpoint-pull-msg.js";
 import { isConsumerNotFound, isJetStreamMissing, isStreamNotFound } from "./jetstream-missing.js";
 import { taskDurableConfig } from "./streams.js";
 import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, subjectMatches } from "./subjects.js";
 import type { AnycastTakeOutcome, MessageMeta, CotalMessage, Delivery } from "./types.js";
 import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
-import { PermissionViolationError, createInbox, type NatsConnection } from "@nats-io/transport-node";
+import { PermissionViolationError, createInbox, millis, type NatsConnection } from "@nats-io/transport-node";
 
 const PLUGIN_RECENT_RECEIPTS = 8192;
 /** How many role copies an on-demand holder remembers having asked to take. Past this the oldest is evicted,
  *  and a copy that was evicted can be returned to the queue again. */
 const TAKES_ASKED_MAX = 4096;
-/** How long a claim that found nothing hides another holder's unacked copy from {@link EndpointConsumers.taskPending}. */
-const EMPTY_CLAIM_MS = 10_000;
 
 type TaskPull = { consumer: Consumer; bound: BoundConsumer; ackWaitMs: number; nc: NatsConnection; role: string };
 
@@ -71,15 +69,6 @@ export class EndpointConsumers {
    *  refusal to the refused subscription's callback and then dispatches that same instance on the
    *  connection status, so the callback owns it (see {@link EndpointConsumers.subscribeChat}) and watchStatus skips it. */
   private readonly chatSubRefusals = new WeakSet<PermissionViolationError>();
-  /** Set when a host switched a continuous holder to on-demand claims after it started. The mode itself is
-   *  {@link EndpointOptions.taskConsume}, read from the endpoint's settings at every bind, so a reconnect keeps it. */
-  private switchedToOnDemand = false;
-  /** The standing pull of a continuous role holder, so a switch to on-demand can end it. */
-  private taskMsgs?: ConsumerMessages;
-  /** The standing pull a bind is opening now, so a switch to on-demand waits for it to finish opening. */
-  private standingStart?: Promise<void>;
-  /** The switch from a standing pull to on-demand claims, while it runs. */
-  private switching?: Promise<void>;
   /** How many takes this on-demand holder asked for each role copy, by {@link roleCopyKey}. A take may have been
    *  recorded and the request shown, so no delivery of one is ever returned to the queue by this holder. A take
    *  that provably never ran, or was refused, forgets its copy only when it is the one take asked for it: another
@@ -89,7 +78,7 @@ export class EndpointConsumers {
    *  another holder's. Each leaves when it is acked or returned, or when its ack wait runs out unrenewed, and
    *  all leave when the consumer is bound again as another incarnation. */
   private readonly ownUnacked = new Map<string, RoleCopy>();
-  /** The consumer's delivery sequence at the last claim that found nothing, and until when it holds. */
+  /** The consumer's delivery sequence at the last claim that found nothing, and until when it holds: one ack wait. */
   private emptyClaim?: { seq: number; until: number };
   /** The bound role consumer of an on-demand holder, and the connection that bound it. */
   private taskPull?: TaskPull;
@@ -98,7 +87,7 @@ export class EndpointConsumers {
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly delivery: DeliveryState, private readonly deps: EndpointConsumersDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "bootMemberships" | "deliveryPlane" | "durable" | "history" | "provisioning">) {}
 
-  private get onDemand(): boolean { return this.switchedToOnDemand || this.identity.taskConsume === "on-demand"; }
+  private get onDemand(): boolean { return this.identity.taskConsume === "on-demand"; }
 
   /** Whether this holder claims role requests on demand, read at stop to scope the release of its copies. A
    *  conversation with no role claims nothing and has no role copy to release. */
@@ -206,17 +195,8 @@ export class EndpointConsumers {
       }
       const role = this.identity.card.role;
       if (this.onDemand) await this.bindOnDemand(role);
-      else await this.startStanding(role);
+      else await this.pump(taskStream(this.identity.space), taskDurable(role), this.authed ? { takeRole: role } : {});
     }
-  }
-
-  /** Open the standing pull of a continuous holder. A switch to on-demand that arrives while it opens ends
-   *  it as soon as it is open, so no pull is left running over an on-demand holder. */
-  private async startStanding(role: string): Promise<void> {
-    const start = this.pump(taskStream(this.identity.space), taskDurable(role), this.authed ? { takeRole: role } : {}).then((msgs) => { this.taskMsgs = msgs; });
-    this.standingStart = start;
-    try { await start; } finally { if (this.standingStart === start) this.standingStart = undefined; }
-    if (this.onDemand) await this.endStandingPull();
   }
 
   rememberPluginHistory(channel: string, frontier: number): void {
@@ -371,7 +351,7 @@ export class EndpointConsumers {
         this.returnRoleCopy(copy);
       });
       if (outcome.taken) return outcome;
-      if (outcome.drop) copy.dropped = true;
+      if (outcome.drop) { copy.dropped = true; settle(); }
       if (outcome.drop || outcome.notExecuted) forgetIfOnly();
       return outcome;
     };
@@ -408,35 +388,15 @@ export class EndpointConsumers {
     this.taskPull = { consumer, bound, ackWaitMs, nc, role };
   }
 
-  /** Switch this holder to on-demand claims, ending a standing pull it already opened or is opening. A
-   *  copy that pull delivered stays with the host, which releases it. Returns whether it switched. */
-  async useOnDemandTasks(): Promise<boolean> {
-    if (this.onDemand) return false;
-    this.switchedToOnDemand = true;
-    await this.standingStart?.catch(() => {});
-    await this.endStandingPull();
-    return true;
-  }
-
-  private endStandingPull(): Promise<void> {
-    return this.switching ??= (async () => {
-      const standing = this.taskMsgs;
-      this.taskMsgs = undefined;
-      if (!standing) return;
-      await withDeadline(standing.close().catch(() => {}), 2_000, () => new Error("the role pull did not close")).catch(() => {});
-      const role = this.identity.card.role;
-      if (role && this.conn.nc && !this.lifecycle.stopped) await this.bindOnDemand(role);
-    })().finally(() => { this.switching = undefined; });
-  }
-
   /** How many requests wait on the role queue for a claim, or undefined when this holder is not on-demand
    *  or holds no role. It reads `CONSUMER.INFO` and nothing else: it pulls nothing and returns nothing.
    *  `num_pending` counts requests never delivered. A request a holder returned with a -NAK, or whose ack wait
    *  ran out, is in `num_ack_pending` like one still held, and no field tells the two apart (see the 2.15
    *  evidence in the smoke). A standing pull anywhere (`num_waiting`) receives a returned request at once, so
    *  with none, what is unacked and not this holder's own is counted as waiting. A claim that then finds
-   *  nothing means it is another holder's, and hides it for {@link EMPTY_CLAIM_MS} unless the consumer
-   *  delivers something meanwhile. */
+   *  nothing means it is another holder's, and hides it for one ack wait of the consumer, as it read it
+   *  at the bind, unless the consumer delivers something meanwhile. A request never delivered
+   *  (`num_pending`) is never hidden. */
   async taskPending(): Promise<number | undefined> {
     const t = this.taskPull;
     if (!t || this.conn.nc !== t.nc || this.lifecycle.stopped) return undefined;
@@ -473,6 +433,7 @@ export class EndpointConsumers {
           this.returnRoleCopy({ key: roleCopyKey(m), release: () => m.nak() });
         } else {
           arrived++;
+          this.followHidden(m);
           this.deliverCopy(m, t.ackWaitMs, t.bound, t.nc, this.authed ? t.role : undefined, true);
         }
         if (++seen >= max) break;
@@ -481,13 +442,21 @@ export class EndpointConsumers {
       sub.unsubscribe();
     }
     if (arrived === 0) await this.noteEmptyClaim(t);
-    else this.emptyClaim = undefined;
     return arrived;
+  }
+
+  /** A copy this claim delivered moves the consumer's delivery sequence by one. When that is the only move
+   *  since the claim that found nothing, the unacked copy it hid is still another holder's and stays hidden
+   *  for the rest of its ack wait. Any other move may be that copy coming back, so it shows again. */
+  private followHidden(m: JsMsg): void {
+    const hidden = this.emptyClaim;
+    if (hidden && m.info.deliverySequence === hidden.seq + 1) hidden.seq = m.info.deliverySequence;
+    else this.emptyClaim = undefined;
   }
 
   private async noteEmptyClaim(t: TaskPull): Promise<void> {
     const info = await t.consumer.info().catch(() => undefined);
-    this.emptyClaim = info ? { seq: info.delivered.consumer_seq, until: Date.now() + EMPTY_CLAIM_MS } : undefined;
+    this.emptyClaim = info ? { seq: info.delivered.consumer_seq, until: Date.now() + millis(info.config.ack_wait!) } : undefined;
   }
 
   /** Wait for the claims in flight to end, up to `ms`. A stop closes their pulls first, so each ends with

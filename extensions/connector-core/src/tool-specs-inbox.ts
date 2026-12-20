@@ -269,6 +269,7 @@ async function takeRounds(
       const claim = await claimRole(agent, scope, room);
       for (const k of claim.keys) claimed.add(k);
       if (claim.error) claimErrors.push(claim.error);
+      if (signal?.aborted) break;
     }
     const got = await agent.takeChosen(scope, (p) => {
       // A read carries only what was pending when it began, so mail arriving meanwhile cannot push

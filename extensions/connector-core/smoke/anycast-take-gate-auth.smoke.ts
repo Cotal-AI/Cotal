@@ -112,11 +112,11 @@ try {
   };
   let daemon = await startDaemon();
 
-  const mkAgent = async (name: string, role?: string, channels: string[] = [], via = servers) => {
+  const mkAgent = async (name: string, role?: string, channels: string[] = [], via = servers, onDemand = false) => {
     const ident = newIdentity();
     const uid = mintLifecycleUid();
     const creds = await provisionAgent(mgr, auth, ident, { subscribe: channels, allowSubscribe: channels, allowPublish: channels, role, lifecycleUid: uid });
-    const config: AgentConfig = { space, name, role, servers: via, creds, subscribe: channels, allowSubscribe: channels, allowPublish: channels, kind: "agent", tls: false, id: ident.id, lifecycleUid: uid };
+    const config: AgentConfig = { space, name, role, servers: via, creds, subscribe: channels, allowSubscribe: channels, allowPublish: channels, kind: "agent", tls: false, id: ident.id, lifecycleUid: uid, ...(onDemand ? { taskConsume: "on-demand" as const } : {}) };
     const agent = new MeshAgent(config);
     agent.on("error", () => {});
     const incoming: InboxItem[] = [];
@@ -323,7 +323,7 @@ try {
   // once per arrival and rearms on a read, so a second announcement during the read would leave
   // the reader signalled over an empty inbox and the next DM would wake nobody.
   console.log("[10] a take a read waits on is not announced again; one that lands after the read is");
-  const gw = await mkAgent("gw_holder", "gwrole");
+  const gw = await mkAgent("gw_holder", "gwrole", [], servers, true);
   await until(() => sender.agent.ep.getRoster().some((p) => p.card.id === gw.id), 8000);
   const signals: number[] = [];
   const gwConn: GatewayConnection = { id: "conn-gw", agent: gw.agent, config: gw.config };
@@ -540,13 +540,13 @@ try {
       return { ms: Date.now() - started, text: (r.content as { text?: string }[]).map((c) => c.text ?? "").join("\n") };
     };
   };
-  const holderOf = async (name: string, role: string, channels: string[] = [], via = servers) => {
-    const h = await mkAgent(name, role, channels, via);
+  const holderOf = async (name: string, role: string, channels: string[] = [], via = servers, onDemand = false) => {
+    const h = await mkAgent(name, role, channels, via, onDemand);
     await until(() => sender.agent.ep.getRoster().some((p) => p.card.id === h.id), 8000);
     return h;
   };
 
-  const overviewHolder = await holderOf("overview_holder", "overviewrole");
+  const overviewHolder = await holderOf("overview_holder", "overviewrole", [], servers, true);
   const overviewCall = await gatewayFor(overviewHolder);
   for (const attention of ["open", "focus"] as const) {
     await overviewHolder.agent.setAttention(attention);
@@ -574,7 +574,7 @@ try {
 
   // ── 13. a held request waiting out its retry wakes nothing ────────────────────────────────
   console.log("[13] a role request waiting out a take nobody could decide wakes nothing and is pulled by nothing until the wait ends");
-  const backoff = await holderOf("backoff_holder", "backoffrole");
+  const backoff = await holderOf("backoff_holder", "backoffrole", [], servers, true);
   const backoffCall = await gatewayFor(backoff);
   const backoffNc = (backoff.agent.ep as unknown as { consumers: { taskPull: { nc: { publish(...a: unknown[]): void } } } }).consumers.taskPull.nc;
   const realBackoffPublish = backoffNc.publish.bind(backoffNc);
@@ -602,7 +602,7 @@ try {
   // A short ack wait and one delivery on this role's queue, so the copy runs out within the cell and
   // nothing redelivers it. The holder binds again to read the new ack wait.
   console.log("[14] a held copy whose ack wait ran out wakes nothing and is named nowhere; an unclaimed request never burns its ack wait");
-  const lapse = await holderOf("lapse_holder", "lapserole");
+  const lapse = await holderOf("lapse_holder", "lapserole", [], servers, true);
   const lapseCall = await gatewayFor(lapse);
   const provIdent = newIdentity();
   const provNc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(auth, provIdent, "provisioner"))), inboxPrefix: `_INBOX_${provIdent.id}`, maxReconnectAttempts: 0 });
@@ -629,7 +629,7 @@ try {
   // The first read waits on a take nothing answers; the second queues behind it, and its caller
   // leaves before it runs.
   console.log("[15] a read whose caller left before it ran takes nothing");
-  const abandoned = await holderOf("abandon_holder", "abandonrole");
+  const abandoned = await holderOf("abandon_holder", "abandonrole", [], servers, true);
   const abandonCall = await gatewayFor(abandoned);
   await stopDaemon();
   const rail15 = await silentResponder(takeServeFilter(space), TAKE_ROUTE, () => true);
@@ -654,7 +654,7 @@ try {
 
   // ── 16. the held note is read after the read's takes ──────────────────────────────────────
   console.log("[16] a read reports the requests its own takes left held");
-  const noted = await holderOf("noted_holder", "notedrole");
+  const noted = await holderOf("noted_holder", "notedrole", [], servers, true);
   const notedCall = await gatewayFor(noted);
   await stopDaemon();
   await sender.agent.ep.anycastAttributed("notedrole", "held beside a dm");
@@ -663,7 +663,7 @@ try {
   await until(() => noted.agent.peekInbox().some((i) => i.text === "a dm beside it"));
   const read16 = await notedCall("cotal_inbox");
   check("16a a read that shows a DM names the request its take left held", read16.text.includes("a dm beside it") && read16.text.includes("1 role request is held and not shown"), read16.text);
-  const focused = await holderOf("focused_holder", "focusedrole");
+  const focused = await holderOf("focused_holder", "focusedrole", [], servers, true);
   const focusedCall = await gatewayFor(focused);
   await focused.agent.setAttention("focus");
   await sender.agent.ep.anycastAttributed("focusedrole", "held in focus");
@@ -676,7 +676,7 @@ try {
   // A role request too big to share a reply with the channel post behind it, whose take nothing
   // answers.
   console.log("[17] a read whose take is still undecided carries what needs no take");
-  const slow = await holderOf("slow_holder", "slowrole", ["team"]);
+  const slow = await holderOf("slow_holder", "slowrole", ["team"], servers, true);
   const slowCall = await gatewayFor(slow);
   const poster = await mkAgent("poster", undefined, ["team"]);
   await stopDaemon();
@@ -704,7 +704,7 @@ try {
     { ms: wait17.ms, text: wait17.text });
   // A role request that fits a reply, whose take nothing answers, with one too big for any reply
   // behind it whose take the read never asks for.
-  const behind = await holderOf("behind_holder", "behindrole");
+  const behind = await holderOf("behind_holder", "behindrole", [], servers, true);
   const behindCall = await gatewayFor(behind);
   const sent17c = await sender.agent.ep.anycastAttributed("behindrole", `fits one reply ${"f".repeat(45_000)}`);
   const sent17d = await sender.agent.ep.anycastAttributed("behindrole", `too big for any reply ${"t".repeat(60_000)}`);
@@ -836,7 +836,7 @@ try {
   await railNc20.flush();
   const buffered = (h: Awaited<ReturnType<typeof mkAgent>>, text: string) => h.agent.peekInbox().some((i) => i.text === text);
   // A read queued behind one whose take waits shows a DM that arrived while it was queued.
-  const queued = await holderOf("queued_reader", "queuedrole");
+  const queued = await holderOf("queued_reader", "queuedrole", [], servers, true);
   const queuedSignals: number[] = [];
   const queuedCall = await gatewayFor(queued, queuedSignals);
   await sender.agent.ep.anycastAttributed("queuedrole", "a role request the first read takes");
@@ -858,7 +858,7 @@ try {
     { signals: queuedSignals.length, signalsAfterReads, shownA: shownA.text.slice(0, 160), shownB: shownB.text.slice(0, 160) },
   );
   // A DM that arrives after a read chose what it shows stays buffered and is signalled after the read.
-  const late = await holderOf("late_reader", "laterole");
+  const late = await holderOf("late_reader", "laterole", [], servers, true);
   const lateSignals: number[] = [];
   const lateCall = await gatewayFor(late, lateSignals);
   await sender.agent.ep.anycastAttributed("laterole", "a role request the read takes");

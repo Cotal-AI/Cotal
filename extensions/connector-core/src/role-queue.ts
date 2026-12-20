@@ -8,7 +8,6 @@ import { ok, type ToolResult } from "./tool-specs-shared.js";
 const queued = new WeakMap<object, number>();
 const looks = new WeakMap<MeshAgent, Promise<number>>();
 const delays = new WeakMap<MeshAgent, number>();
-const switches = new WeakMap<MeshAgent, Promise<void>>();
 const emptyReads = new WeakSet<object>();
 
 /** How often a woken-by-queue connection looks at its role queue while something waits or a read just
@@ -25,24 +24,16 @@ const ROLE_ROOM_CHARS = 300;
 
 const resetDelay = (agent: MeshAgent): void => { delays.delete(agent); };
 
-/** Make `agent` claim role requests on demand from now on, ending a standing pull it opened and
- *  returning any request that pull had delivered and nobody took. On demand is the agent's own
- *  configuration (`AgentConfig.taskConsume`), so a connection that already says so, as a host's rehydrated
- *  one does, is left as it is; one that does not is switched, wherever it was found. A conversation that
- *  holds no role has nothing to claim. The switch runs once: every call made while it runs waits for it. */
-export function adoptOnDemandRole(agent: MeshAgent): Promise<void> {
-  if (agent.config.role === undefined || claimsOnDemand(agent)) return Promise.resolve();
-  let running = switches.get(agent);
-  if (!running) {
-    resetDelay(agent);
-    running = (async () => {
-      const switched = await logicPortOf(agent).call.useOnDemandRole();
-      agent.config.taskConsume = "on-demand";
-      if (switched) agent.releaseHeldRoles();
-    })().finally(() => switches.delete(agent));
-    switches.set(agent, running);
-  }
-  return running;
+/** The refusal for a connection a host handed over that holds a role without claiming it on demand, or
+ *  undefined when it is fine. Its standing pull may already hold a copy another holder of the role could take,
+ *  so it is stopped as a handoff stop does, which returns every copy at once, and then closed by its host. A
+ *  conversation that holds no role claims nothing. */
+export async function onDemandRefusal(close: () => Promise<unknown>, agent: MeshAgent): Promise<string | undefined> {
+  if (agent.config.role === undefined || claimsOnDemand(agent)) return undefined;
+  await agent.suspendForHandoff().catch(() => {});
+  await close().catch(() => {});
+  return `this connection holds the role "${agent.config.role}" but its AgentConfig.taskConsume is not "on-demand". ` +
+    'A GatewayHost must set taskConsume: "on-demand" in the configuration of every connection it opens or finds with a role. The connection was disconnected.';
 }
 
 /** Whether `agent` is a role holder that claims on demand, as its configuration says. */

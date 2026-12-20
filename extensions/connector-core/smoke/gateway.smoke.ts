@@ -82,7 +82,7 @@ const configFor = (name: string): AgentConfig => {
   return {
   space: name.startsWith("overview_") ? "gatewayoverview" : space,
   name,
-  ...(name === "overview_reader" ? { role: "overview_review" } : {}),
+  ...(name === "overview_reader" ? { role: "overview_review", taskConsume: "on-demand" as const } : {}),
   servers: name.startsWith("severed") ? severedServers : servers,
   subscribe: [channel],
   allowSubscribe: [channel],

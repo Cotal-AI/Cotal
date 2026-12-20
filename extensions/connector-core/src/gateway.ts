@@ -33,7 +33,7 @@ import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortf
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
-import { adoptOnDemandRole, claimForWake, claimsOnDemand, isEmptyRead, queuedRole, refreshQueued, watchQueue } from "./role-queue.js";
+import { claimForWake, claimsOnDemand, isEmptyRead, onDemandRefusal, queuedRole, refreshQueued, watchQueue } from "./role-queue.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
 
@@ -482,6 +482,7 @@ async function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): P
   // A request waiting on the role queue ends the wait only once it is claimed: the count can belong to a
   // copy another holder still holds, which a claim finds out at once and a wake would not.
   if (onDemand && await claimForWake(agent, { wanted: () => !signal.aborted })) return true;
+  if (signal.aborted || agent.stopping) return false;
   return new Promise((resolve) => {
     let ended: boolean | undefined;
     let claiming: Promise<void> | undefined;
@@ -615,7 +616,8 @@ function registerRoutedGatewayTools(
         }
         const c = await host.find(account, connection_id);
         if (!c) return connectionRequired(host, account);
-        await adoptOnDemandRole(c.agent);
+        const refused = await onDemandRefusal(() => host.close(account, c.id), c.agent);
+        if (refused) return refuse(refused);
         // A tool the host did not grant this connection, or whose capability its credential lacks.
         const own = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === spec.name);
         if (!own) return refuse(`${spec.name} is not available on this connection.`);
@@ -812,7 +814,8 @@ export function registerCotalGatewayTools(
           for (;;) {
             try {
               const c = await host.open(account, candidate, context, neither ? CONVERSATION_BASELINE : selection, resumeId, space, suggest);
-              await adoptOnDemandRole(c.agent);
+              const refused = await onDemandRefusal(() => host.close(account, c.id), c.agent);
+              if (refused) throw new Error(refused);
               watch(c);
               const renamed = candidate === name ? "" : ` (${JSON.stringify(name)} was taken)`;
               const listening = wake ? `\n${wake.listening(c)}` : "";
@@ -888,9 +891,9 @@ export function registerCotalGatewayTools(
       } catch (e) {
         return refuse(`not authenticated: ${errorText(e)}`);
       }
-      // A connection a host found again, whose first call this is, still holds a standing pull and its copies.
       const found = await host.find(account, connection_id).catch(() => undefined);
-      if (found) await adoptOnDemandRole(found.agent).catch(() => {});
+      const refused = found && await onDemandRefusal(() => host.close(account, found.id), found.agent);
+      if (refused) return refuse(refused);
       return (await host.close(account, connection_id))
         ? toContent({ text: `Disconnected ${connection_id}.` })
         : connectionRequired(host, account);
@@ -911,7 +914,8 @@ export function registerCotalGatewayTools(
       catch (e) { return refuse(`not authenticated: ${errorText(e)}`); }
       const connection = await host.find(account, connection_id);
       if (!connection) return connectionRequired(host, account);
-      await adoptOnDemandRole(connection.agent);
+      const refused = await onDemandRefusal(() => host.close(account, connection.id), connection.agent);
+      if (refused) return refuse(refused);
       if (!connection.tools?.has("cotal_turn_participate")) return refuse("cotal_turn_participate is not available on this connection.");
       try {
         const lease = await host.participate!(account, connection);
@@ -953,7 +957,8 @@ export function registerCotalGatewayTools(
       }
       const c = await host.find(account, connection_id);
       if (!c) return connectionRequired(host, account);
-      await adoptOnDemandRole(c.agent);
+      const refused = await onDemandRefusal(() => host.close(account, c.id), c.agent);
+      if (refused) return refuse(refused);
       const inbox = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === "cotal_inbox");
       if (!inbox) return refuse("cotal_wait is not available on this connection.");
       const limit = seconds ?? waitSeconds;

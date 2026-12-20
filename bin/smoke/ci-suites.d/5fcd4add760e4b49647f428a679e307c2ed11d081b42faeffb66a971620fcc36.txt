@@ -1,0 +1,2 @@
+# Every shipped host that opens a role-holding gateway connection hands it over on-demand: cotal mcp, Claude Code, Codex and OpenCode connect, are never refused, and hold no copy of a request on their role.
+smoke:role-hosts-on-demand

@@ -18,8 +18,8 @@
  *       not returned to the queue, by disconnect, by a release or by a rebind.
  * GAL10 a request a holder returned to the queue is seen by the sole other holder: it is woken and its
  *       cotal_wait returns the request, and the consumer's own counts do not show it as waiting.
- * GAL11 a connection a host found again, without a connect, claims on demand, and a switch that races the
- *       opening of a standing pull ends with no standing pull.
+ * GAL11 a connection that holds a role without taskConsume "on-demand" is refused at open, names the field and
+ *       the fix, is closed by its host, and returns the copy its standing pull held.
  * GAL12 the queue look backs off while nothing waits, never overlaps itself, and starts over on a request.
  * GAL13 a claim waits for nothing when another holder holds the only copy, a pull ends with its endpoint,
  *       a refused head does not read as an empty queue, and an open-mesh copy can be returned.
@@ -29,20 +29,19 @@
  *       returns it unseen, naming neither its sender nor its size.
  * GAL16 looking at the queue claims and returns nothing: a returned request is delivered once more, to the
  *       reader that claims it, however often an idle conversation looks.
- * GAL17 a found connection's first call can be a disconnect that returns its copy, a refused head in focus
+ * GAL17 a connection that is not on-demand is refused on a first disconnect too, a refused head in focus
  *       mode is followed by the next request, and a conversation with no role returns no direct message.
  * GAL18 a stop that meets a redelivery of a request this conversation took returns nothing.
  * GAL19 a take the daemon answered busy, and a take whose answer was lost, keep the request with the
  *       conversation, and a later read asks again and shows it. A take that was refused but may have
  *       run is renewed with the copy, which stays counted as the conversation's own.
  * GAL20 a request that arrives while a wait is claiming is returned when the wait ends first.
- * GAL21 two calls that meet a found connection's switch to on demand both wait for it, and its copy is returned once.
+ * GAL21 two calls on a connection that is not on-demand are both refused, and its copy is returned once.
  * GAL22 a request taken before the queue was recreated does not pin a different request at the same sequence.
  * GAL23 a claim refused as a mismatch leaves nothing counted as held, and a reconnect keeps what is still held.
  * GAL24 a wake behind a cancelled head keeps waiting for the rest of its seconds.
  * GAL25 a peek looks at the queue once.
- * GAL26 an idle reader claims nothing for another holder's copy, and a copy its holder renews is not read as
- *       waiting work.
+ * GAL26 an empty claim hides another holder's unacked copy for the consumer's ack wait and a new request never.
  * GAL27 a handoff stop of an on-demand conversation returns its untaken role copy, a direct message and a
  *       channel post, and keeps the role copy it took.
  * GAL28 a read that throws after claiming returns the copy it claimed and keeps the copy an earlier read took.
@@ -51,6 +50,8 @@
  * GAL31 a request that arrives during cotal_wait is read in that wait, as its first delivery, with no -NAK.
  * GAL32 a release whose -NAK cannot be sent while the connection is down keeps the copy, and a later release returns it.
  * GAL33 two takes of one copy in flight together, the first not executed and the second lost, keep the copy.
+ * GAL34 a take answered cancelled or gone settles its copy, so a request another holder returned is seen at once.
+ * GAL35 an aborted wait or read, aborted while its claim is in flight, listens to nothing and asks no take.
  *
  * Run: pnpm smoke:gateway-anycast-liveness:auth   (needs `nats-server` 2.15 or newer on PATH; local-only)
  */
@@ -69,7 +70,7 @@ import {
   seedChannelRegistry, serverConfig, setupSpaceStreams, taskDurable, taskStream,
 } from "../../../packages/core/dist/index.js";
 import { MeshAgent, type InboxItem } from "../src/agent.js";
-import { adoptOnDemandRole, refreshQueued } from "../src/role-queue.js";
+import { refreshQueued } from "../src/role-queue.js";
 import type { AgentConfig } from "../src/config.js";
 import { cotalToolSpecs, type CotalToolSpec } from "../src/tool-specs.js";
 import { registerCotalGatewayTools, type GatewayConnection, type GatewayWake } from "../src/gateway.js";
@@ -156,27 +157,30 @@ try {
   };
 
   // A gateway conversation over a real MCP client, on an in-memory transport.
-  // `found` is a connection a host looked up again and never connected through here: its configuration says
-  // nothing about on-demand, and the first tool call is its first contact with the gateway.
-  const mkConversation = async (name: string, wake?: Partial<GatewayWake> & { signals?: number[] }, role: string | null = ROLE, found = false, beforeStart?: (agent: MeshAgent) => void, channels: string[] = []) => {
-    const seat = await mkSeat(name, role ?? undefined, found ? undefined : "on-demand", beforeStart, channels);
+  // `continuous` is a connection whose host forgot `taskConsume: "on-demand"`: it holds a standing pull from
+  // birth, and nothing connects it here, so the cell makes the first call.
+  const mkConversation = async (name: string, wake?: Partial<GatewayWake> & { signals?: number[] }, role: string | null = ROLE, continuous = false, beforeStart?: (agent: MeshAgent) => void, channels: string[] = []) => {
+    const seat = await mkSeat(name, role ?? undefined, continuous ? undefined : "on-demand", beforeStart, channels);
     const conn: GatewayConnection = { id: `conn-${name}`, agent: seat.agent, config: seat.config };
+    let closes = 0;
     const server = new McpServer({ name, version: "0" });
     const signals: number[] = wake?.signals ?? [];
     registerCotalGatewayTools(server, {
-      account: () => "acc", open: async () => conn, find: async (_a, id) => (id === conn.id ? conn : undefined), close: async () => { await seat.agent.stop(); return true; },
+      account: () => "acc", open: async () => conn, find: async (_a, id) => (id === conn.id ? conn : undefined), close: async () => { closes++; await seat.agent.stop(); return true; },
     }, "gateway", wake === undefined ? {} : { wake: { listening: () => "listening", signal: (_c, preview) => { signals.push(preview.unread); return true; }, ...wake } });
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "smoke", version: "0" });
     await server.connect(serverSide);
     await client.connect(clientSide);
     stops.push(() => client.close());
-    if (!found) await client.callTool({ name: "cotal_connect", arguments: { name } });
-    const call = async (tool: string, args: Record<string, unknown> = {}) => {
-      const r = await client.callTool({ name: tool, arguments: { connection_id: conn.id, ...args } });
-      return (r.content as { text?: string }[]).map((c) => c.text ?? "").join("\n");
+    const text = (r: Awaited<ReturnType<typeof client.callTool>>) => (r.content as { text?: string }[]).map((c) => c.text ?? "").join("\n");
+    const connect = async () => text(await client.callTool({ name: "cotal_connect", arguments: { name } }));
+    if (!continuous) await connect();
+    const call = async (tool: string, args: Record<string, unknown> = {}, signal?: AbortSignal) => {
+      const r = await client.callTool({ name: tool, arguments: { connection_id: conn.id, ...args } }, undefined, signal ? { signal } : undefined);
+      return text(r);
     };
-    return { ...seat, conn, signals, call };
+    return { ...seat, conn, signals, call, connect, closes: () => closes };
   };
 
 
@@ -483,45 +487,34 @@ try {
   await holderA.agent.stop();
   await holderB.agent.stop();
 
-  // ── GAL11: on demand is the agent's configuration, and a switch cannot lose to a pull that is opening
-  console.log("[GAL11] a connection found again keeps on-demand, and a switch during a pull's opening ends the pull");
-  const R11 = "gal_found";
-  const found = await mkConversation("gal_found", undefined, R11, true);
+  // ── GAL11: a connection that holds a role without on-demand is refused at open ──────────────
+  console.log("[GAL11] a host that hands back a role connection that is not on-demand: refused at open, its copy returned, nothing held");
+  const R11 = "gal_not_on_demand";
+  const continuous = await mkConversation("gal_continuous", undefined, R11, true);
   const sent11 = await send("held by a standing pull", R11);
-  await until(() => found.agent.inboxCount() === 1 || undefined);
-  const peek11 = await found.call("cotal_inbox", { peek: true });
-  check("GAL11a the first call on a found connection switches it: on-demand in its configuration, the request counted as waiting", found.config.taskConsume === "on-demand" && peek11.includes(`1 request for @${R11} wait`), { taskConsume: found.config.taskConsume, peek11 });
+  await until(() => continuous.agent.inboxCount() === 1 || undefined);
+  const wire11 = wire(continuous.agent);
+  const rail11 = railOf(continuous.agent);
+  const take11 = rail11.takeAnycast.bind(rail11);
+  let asked11 = 0;
+  rail11.takeAnycast = (...a: unknown[]) => { asked11++; return take11(...a); };
+  const connected11 = await continuous.connect();
+  check("GAL11a the connect is refused at open, names taskConsume and the fix, and gives no connection_id; the host closed the connection",
+    connected11.includes("taskConsume") && connected11.includes('"on-demand"') && connected11.includes("GatewayHost") && !connected11.includes("connection_id:") && continuous.closes() === 1 && continuous.agent.stopping,
+    { connected11: connected11.slice(0, 300), closes: continuous.closes() });
   taken.length = 0;
   const worker11 = await mkWorker("gal_worker11", R11);
   const got11 = await until(() => taken.find((t) => t.text === "held by a standing pull"), 8_000);
   const note11 = await until(() => notices(sent11.ack.seq) === 1 || undefined);
-  check("GAL11b the copy its standing pull held was returned, and a worker takes it within the bound", got11 !== undefined && note11 === true, { notices: notices(sent11.ack.seq) });
+  check("GAL11b the copy its standing pull had was returned at once with one -NAK and no take was asked: a worker takes it within the bound, and its sender got one take notice, from the worker",
+    got11 !== undefined && note11 === true && wire11.naks === 1 && asked11 === 0, { naks: wire11.naks, asked: asked11, notices: notices(sent11.ack.seq) });
+  await until(async () => (await queue(R11)).ackPending === 0 || undefined);
   await worker11.agent.stop();
-  await sleep(500);
-  const sent11c = await send("after the switch", R11);
+  const buffered11 = continuous.agent.inboxCount();
+  await send("after the refusal", R11);
   await sleep(2_000);
   const q11 = await queue(R11);
-  check("GAL11c after the switch a new request waits unclaimed: no standing pull holds it", q11.pending === 1 && q11.ackPending === 0 && found.agent.inboxCount() === 0, { q11, sent: sent11c.ack.seq });
-  await found.agent.stop();
-
-  const R11b = "gal_racing";
-  let switching: Promise<void> | undefined;
-  const racer = await mkSeat("gal_racer", R11b, undefined, (agent) => {
-    const consumers = (agent.ep as unknown as { consumers: { pump(...a: unknown[]): Promise<unknown> } }).consumers;
-    const pump = consumers.pump.bind(consumers);
-    consumers.pump = async (...a: unknown[]) => {
-      const msgs = await pump(...a);
-      if (String(a[1]).startsWith("svc_")) { switching = adoptOnDemandRole(agent); await sleep(800); }
-      return msgs;
-    };
-  });
-  check("GAL11d the switch was made while the standing pull was opening", switching !== undefined);
-  await switching;
-  await send("after the racing switch", R11b);
-  await sleep(2_000);
-  const q11b = await queue(R11b);
-  check("GAL11e a switch that arrived while the pull was opening ended it: the request waits unclaimed", q11b.pending === 1 && q11b.ackPending === 0 && racer.agent.inboxCount() === 0, q11b);
-  await racer.agent.stop();
+  check("GAL11c after the refusal a new request waits unclaimed: the refused connection pulls nothing", q11.pending === 1 && q11.ackPending === 0 && continuous.agent.inboxCount() === buffered11, { q11, buffered11, now: continuous.agent.inboxCount() });
 
   // ── GAL12: the queue look backs off while nothing waits and never overlaps ──────────────────
   console.log("[GAL12] the CONSUMER.INFO look over an idle window, and under a slow broker");
@@ -725,10 +718,11 @@ try {
   await until(() => first.agent.inboxCount() === 1 || undefined);
   taken.length = 0;
   const left17 = Date.now();
-  await first.call("cotal_disconnect");
+  const bye17 = await first.call("cotal_disconnect");
   const worker17 = await mkWorker("gal_worker17", R17);
   const got17 = await until(() => taken.find((t) => t.text === "held by a standing pull until the first call"), 8_000);
-  check("GAL17a a found connection whose first call is cotal_disconnect returns its copy at once: a worker takes it within the bound", got17 !== undefined && got17.at - left17 < FAST * 3, { ms: got17 && got17.at - left17 });
+  check("GAL17a a found connection that holds a role without on-demand, whose first call is cotal_disconnect, is refused and closed: its copy goes back at once and a worker takes it within the bound",
+    bye17.includes("taskConsume") && first.closes() === 1 && got17 !== undefined && got17.at - left17 < FAST * 3, { bye17: bye17.slice(0, 120), ms: got17 && got17.at - left17 });
   await worker17.agent.stop();
 
   const R17b = "gal_focus";
@@ -836,20 +830,17 @@ try {
   await worker20.agent.stop();
   await waiter.agent.stop();
 
-  // ── GAL21: concurrent calls meet one switch to on demand ──────────────────────────────────
-  console.log("[GAL21] two calls on a found connection that holds a copy both wait for the switch, and the copy is returned once");
+  // ── GAL21: concurrent first calls on a connection that is not on-demand ──────────────────────
+  console.log("[GAL21] two calls on a found connection that holds a copy are both refused, and the copy is returned once");
   const R21 = "gal_two_calls";
   const twin = await mkConversation("gal_twin", undefined, R21, true);
   await send("held by a standing pull, two calls", R21);
   await until(() => twin.agent.inboxCount() === 1 || undefined);
   const twinWire = wire(twin.agent);
-  const releases: number[] = [];
-  const releaseHeld = twin.agent.releaseHeldRoles.bind(twin.agent);
-  twin.agent.releaseHeldRoles = () => { releases.push(Date.now()); releaseHeld(); };
   const [overview21, bye21] = await Promise.all([twin.call("cotal_overview"), twin.call("cotal_disconnect")]);
   const q21 = await queue(R21);
-  check("GAL21a the disconnect that met the switch waited for it: the copy was returned once and not stranded, with the switch counted once",
-    releases.length === 1 && twinWire.naks === 1 && q21.ackPending + q21.pending === 1 && bye21.startsWith("Disconnected"), { releases: releases.length, naks: twinWire.naks, q21, overview21: overview21.slice(0, 60) });
+  check("GAL21a both calls were refused naming taskConsume, the copy was returned once and not stranded",
+    overview21.includes("taskConsume") && bye21.includes("taskConsume") && twinWire.naks === 1 && q21.ackPending + q21.pending === 1, { naks: twinWire.naks, q21, overview21: overview21.slice(0, 60), bye21: bye21.slice(0, 60) });
   taken.length = 0;
   const worker21 = await mkWorker("gal_worker21", R21);
   const got21 = await until(() => taken.find((t) => t.text === "held by a standing pull, two calls"), 8_000);
@@ -1147,13 +1138,21 @@ try {
   check("GAL25a a peek of an empty queue and a peek of a waiting request each make one INFO call, and the second says one waits", empty25 === 1 && infoCalls.length === 1 && peeked25.includes("1 request for @gal_peek_looks wait"), { empty25, calls: infoCalls.length, peeked25: peeked25.slice(0, 120) });
   await peeker.agent.stop();
 
-  // ── GAL26: the background wake claims nothing, and a copy its holder renews stays its own ────────
-  console.log("[GAL26] an idle reader claims nothing for another holder's copy, whether the copy is unacked or renewed by its holder");
+  // ── GAL26: an empty claim hides another holder's copy for one ack wait, and nothing else ─────
+  console.log("[GAL26] an idle reader's empty claim hides another holder's unacked copy for the consumer's ack wait, not longer or shorter, and never a new request");
   const R26 = "gal_background";
+  const ACK26 = 6_000;
   const holder26 = await mkConversation("gal_holder26", undefined, R26);
   const signals26: number[] = [];
-  const watcher = await mkConversation("gal_watcher26", { signals: signals26, ready: () => true }, R26);
-  await jsm.consumers.update(taskStream(space), taskDurable(R26), { ack_wait: nanos(2_000) });
+  const reads26: string[] = [];
+  let reader26: { call(tool: string, args?: Record<string, unknown>): Promise<string> } | undefined;
+  const watcher = await mkConversation("gal_watcher26", { signals: signals26, ready: () => true, signal: (_c, preview) => {
+    signals26.push(preview.unread);
+    void reader26!.call("cotal_inbox").then((t) => reads26.push(t));
+    return true;
+  } }, R26);
+  reader26 = watcher;
+  await jsm.consumers.update(taskStream(space), taskDurable(R26), { ack_wait: nanos(ACK26) });
   await holder26.agent.reconnect();
   await watcher.agent.reconnect();
   await until(() => holder26.agent.connected && watcher.agent.connected || undefined, 10_000);
@@ -1163,15 +1162,109 @@ try {
   const item26 = holder26.agent.peekInbox().find((i) => i.text.includes("held in parts"));
   holder26.agent.holdInFlight([item26!.recvKey]);
   const watchWire = wire(watcher.agent);
-  await sleep(6_500);
-  const q26 = await queue(R26);
+  const woke26 = await until(() => reads26.length === 1 || undefined, 8_000);
+  const emptied = Date.now();
+  const hiddenAt = async (ms: number) => { await sleep(Math.max(emptied + ms - Date.now(), 0)); return watcher.agent.ep.roleQueue.taskPending(); };
+  const early26 = await hiddenAt(2_000);
+  const late26 = await hiddenAt(ACK26 - 1_500);
+  const signalsBefore = signals26.length;
+  const back26 = await until(async () => (await watcher.agent.ep.roleQueue.taskPending())! > 0 ? Date.now() - emptied : undefined, 20_000);
   const ownPending26 = await holder26.agent.ep.roleQueue.taskPending();
-  check("GAL26b the holder's own copy, renewed for three ack waits, is still not counted as waiting work by the holder", ownPending26 === 0, { ownPending26, own: ownUnacked(holder26.agent) });
-  check("GAL26a another holder keeps a part-read copy and renews it for six seconds, three of its ack waits: the idle reader is woken at most once, as a request returned to the queue would wake it, and pulls nothing, returns nothing and holds nothing, and the queue holds the copy unacked once",
-    part26.includes("held in parts") && ownUnacked(holder26.agent) === 1 && signals26.length <= 1 && watchWire.naks === 0 && watchWire.nexts === 0 && ownUnacked(watcher.agent) === 0 && watcher.agent.overviewInbox().heldRoles === 0 && q26.ackPending === 1 && q26.redelivered === 0,
-    { signals: signals26, nexts: watchWire.nexts, naks: watchWire.naks, own: ownUnacked(holder26.agent), watcherOwn: ownUnacked(watcher.agent), q26 });
+  check("GAL26a the reader was woken once for the other holder's copy, and its read of the inbox claimed nothing and said empty",
+    woke26 === true && signalsBefore === 1 && reads26[0]!.includes("Inbox empty") && watchWire.naks === 0 && ownUnacked(watcher.agent) === 0 && watcher.agent.overviewInbox().heldRoles === 0, { signals: signals26, reads: reads26.map((t) => t.slice(0, 40)), naks: watchWire.naks });
+  check("GAL26b the copy stays hidden from the reader's count for the whole ack wait the consumer reports (6 s, set on the consumer), and is counted again right after it",
+    part26.includes("held in parts") && early26 === 0 && late26 === 0 && back26 !== undefined && back26 >= ACK26 - 1_000 && back26 <= ACK26 + 2_500, { early26, late26, back26 });
+  check("GAL26c the holder's own copy, renewed for the whole time, is never counted as waiting work by the holder", ownPending26 === 0 && ownUnacked(holder26.agent) === 1 && (await queue(R26)).ackPending === 1, { ownPending26, own: ownUnacked(holder26.agent), q: await queue(R26) });
+  await until(() => reads26.length === 2 || undefined, 12_000);
+  const wasted26 = reads26.filter((t) => t.includes("Inbox empty")).length;
+  check("GAL26d past the first window the reader was woken once more, for the same copy: two wasted wakes in all, one per ack wait", wasted26 === 2 && signals26.length === 2, { wasted26, signals: signals26.length, reads: reads26.map((t) => t.slice(0, 40)) });
+  const sent26 = await send("new request while the old copy is hidden", R26);
+  const pendingNew26 = await watcher.agent.ep.roleQueue.taskPending();
+  const woke26b = await until(() => signals26.length === 3 || undefined, 6_000);
+  const read26b = await until(() => reads26.length === 3 || undefined, 6_000);
+  const signalsAtRead26 = signals26.length;
+  check("GAL26e a new request is counted at once even while another holder's copy is hidden, wakes the reader, and its read shows it",
+    pendingNew26 === 1 && woke26b === true && read26b === true && signalsAtRead26 === 3 && reads26[2]!.includes("new request while the old copy is hidden"), { pendingNew26, signals: signalsAtRead26, read: reads26[2]?.slice(0, 80), sent: sent26.ack.seq });
   await watcher.agent.stop();
   await holder26.agent.stop();
+
+  // ── GAL34: a take answered cancelled or gone settles its copy ───────────────────────────────
+  console.log("[GAL34] a take answered cancelled or gone leaves nothing counted as held, so a request another holder returned is seen at once");
+  for (const reason of ["cancelled", "gone"] as const) {
+    const R34 = `gal_drop_${reason}`;
+    const dropper = await mkConversation(`gal_dropper_${reason}`, undefined, R34);
+    const other = await mkConversation(`gal_other_${reason}`, undefined, R34);
+    const wire34 = wire(dropper.agent);
+    const head34 = await send(`head that will be ${reason}`, R34);
+    await until(async () => (await queue(R34)).pending === 1 || undefined);
+    await dropper.agent.ep.roleQueue.pullRole(1);
+    const held34 = ownUnacked(dropper.agent);
+    if (reason === "cancelled") await sender.tool("cotal_anycast").run(sender.agent, sender.config, { seq: head34.ack.seq, cancel: true });
+    else await (await (daemon as unknown as { consumers: { manager(): Promise<JetStreamManager> } }).consumers.manager()).streams.deleteMessage(taskStream(space), head34.ack.seq);
+    await until(async () => (await queue(R34)).ackPending === 0 || undefined);
+    const read34 = await dropper.call("cotal_inbox");
+    const own34 = ownUnacked(dropper.agent);
+    await send(`returned by another holder after ${reason}`, R34);
+    await until(async () => (await queue(R34)).pending === 1 || undefined);
+    await other.agent.ep.roleQueue.pullRole(1);
+    other.agent.releaseHeldRoles();
+    const q34 = await until(async () => { const q = await queue(R34); return q.pending === 0 && q.ackPending === 1 ? q : undefined; });
+    const counted34 = await dropper.agent.ep.roleQueue.taskPending();
+    const begun34 = Date.now();
+    const waited34 = await dropper.call("cotal_wait", { seconds: 6 });
+    const ms34 = Date.now() - begun34;
+    check(`GAL34${reason === "gone" ? "b" : "a"} a take answered ${reason} settled its copy: nothing is counted as held, and a request another holder returned is counted and read by cotal_wait at once, not after the 60 s ack wait`,
+      held34 === 1 && read34.includes("Inbox empty") && own34 === 0 && wire34.naks === 0 && q34 !== undefined && counted34 === 1 && waited34.includes(`returned by another holder after ${reason}`) && ms34 < 4_000,
+      { held34, read34: read34.slice(0, 60), own34, naks: wire34.naks, q34, counted34, ms34, waited34: waited34.slice(0, 80) });
+    await other.agent.stop();
+    await dropper.agent.stop();
+  }
+
+  // ── GAL35: an aborted wait or read takes nothing and holds nothing ───────────────────────────
+  console.log("[GAL35] a wait aborted while its claim is in flight stops listening, and a read aborted while its claim is in flight asks no take");
+  const R35 = "gal_aborted_wait";
+  const abortee = await mkConversation("gal_abortee", undefined, R35);
+  const infoCalls35: number[] = [];
+  const pull35 = consumersOf(abortee.agent).taskPull as { consumer: { info(c?: boolean): Promise<unknown> } };
+  const info35 = pull35.consumer.info.bind(pull35.consumer);
+  pull35.consumer.info = async (cached?: boolean) => { if (!cached) infoCalls35.push(Date.now()); return info35(cached); };
+  const wire35 = wire(abortee.agent);
+  await send("claimed as the wait is aborted", R35);
+  await until(async () => (await queue(R35)).pending === 1 || undefined);
+  delayNext(abortee.agent, 1_200);
+  const abort35 = new AbortController();
+  const waiting35 = abortee.call("cotal_wait", { seconds: 10 }, abort35.signal).catch(() => "aborted");
+  await sleep(400);
+  abort35.abort();
+  await waiting35;
+  await sleep(1_800);
+  const settled35 = infoCalls35.length;
+  await sleep(3_000);
+  const q35 = await queue(R35);
+  check("GAL35a a wait aborted while its claim was in flight ended with the claim: it made no look at the queue for the rest of its 10 s, and the copy it claimed went back with one -NAK",
+    infoCalls35.length === settled35 && wire35.naks === 1 && abortee.agent.overviewInbox().heldRoles === 0 && q35.ackPending + q35.pending === 1, { looksAfter: infoCalls35.length - settled35, naks: wire35.naks, q35 });
+  await abortee.agent.stop();
+
+  const R35b = "gal_aborted_read";
+  const reader35 = await mkConversation("gal_reader35", undefined, R35b);
+  const rail35 = railOf(reader35.agent);
+  const take35 = rail35.takeAnycast.bind(rail35);
+  let takes35 = 0;
+  rail35.takeAnycast = (...a: unknown[]) => { takes35++; return take35(...a); };
+  const wire35b = wire(reader35.agent);
+  const sent35 = await send("claimed as the read is aborted", R35b);
+  await until(async () => (await queue(R35b)).pending === 1 || undefined);
+  delayNext(reader35.agent, 1_200);
+  const abortRead = new AbortController();
+  const reading35 = reader35.call("cotal_inbox", {}, abortRead.signal).catch(() => "aborted");
+  await sleep(400);
+  abortRead.abort();
+  await reading35;
+  await sleep(2_500);
+  const q35b = await queue(R35b);
+  check("GAL35b a read aborted while its claim was in flight asked no take, so its sender got no take notice, and returned the copy with one -NAK",
+    takes35 === 0 && notices(sent35.ack.seq) === 0 && wire35b.naks === 1 && reader35.agent.overviewInbox().heldRoles === 0 && q35b.ackPending + q35b.pending === 1, { takes35, notices: notices(sent35.ack.seq), naks: wire35b.naks, q35b });
+  await reader35.agent.stop();
 
   // ── GAL14a: a redelivery of a taken request whose second take meets no daemon ───────────────
   console.log("[GAL14a] a part-read request is redelivered, its next take meets no daemon, and nothing is returned");
