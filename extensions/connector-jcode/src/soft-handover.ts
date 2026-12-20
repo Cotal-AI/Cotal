@@ -44,6 +44,8 @@ export class SoftHandovers {
   private hostTaken = new Set<string>();
   /** The ids of cancels not answered yet. */
   private readonly asked = new Set<string>();
+  /** Deliveries an injection named before a replacement's attach reply, while one is awaited. */
+  private beforeAttach?: { h: Handover; point: unknown }[];
   constructor(private readonly host: Ledgers) {}
 
   /** A `soft_interrupt` under `id` carries `keys`, reserved until `release`. */
@@ -73,16 +75,44 @@ export class SoftHandovers {
    *  the wire. Ids of other senders are not this host's. */
   injected(clientIds: unknown, point?: unknown): void {
     if (!Array.isArray(clientIds)) return;
-    const toHostRun = point !== "turn_start" && this.host.hostTurnOpen === true;
     for (const id of clientIds) {
       const h = typeof id === "string" ? this.open.get(id) : undefined;
       if (!h) continue;
       this.open.delete(id);
       this.asked.delete(id);
       h.dispose?.();
-      if (toHostRun) for (const key of h.keys) this.hostTaken.add(key);
-      promoteAccepted(this.host, h.keys, toHostRun);
-      h.release();
+      if (this.beforeAttach) this.beforeAttach.push({ h, point });
+      else this.join(h, point);
+    }
+  }
+
+  private join(h: Handover, point: unknown): void {
+    const toHostRun = point !== "turn_start" && this.host.hostTurnOpen === true;
+    if (toHostRun) for (const key of h.keys) this.hostTaken.add(key);
+    promoteAccepted(this.host, h.keys, toHostRun);
+    h.release();
+  }
+
+  /** A replacement connection's attach is about to be sent. Jcode's bridge counts a turn's end only
+   *  once its session is set, so a turn that took a delivery named before the attach reply may end
+   *  unseen. Such deliveries are held apart until `attachReplied`. */
+  attaching(): void {
+    this.beforeAttach = [];
+  }
+
+  /** The attach reply was read, before any frame after it, with the session's `status`; `undefined`
+   *  when the attach failed. An `idle` snapshot means the turn that took a held delivery ended
+   *  unseen, so it is released unacked and redriven, whatever activity follows the reply. A
+   *  `processing` snapshot keeps it with the running turn, whose end settles it.
+   *  Known limit: the injection frame carries no turn identity, so on `processing` the pickup's turn
+   *  cannot be told from a later one. If the pickup's turn ended unseen and another was already
+   *  running, that turn's end settles it. */
+  attachReplied(status: string | undefined): void {
+    const held = this.beforeAttach ?? [];
+    this.beforeAttach = undefined;
+    for (const { h, point } of held) {
+      if (status === undefined || status === "idle") h.release();
+      else this.join(h, point);
     }
   }
 

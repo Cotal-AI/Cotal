@@ -5,7 +5,7 @@ interface AttachMark {
   id?: number;
   /** The read so far after its last newline, while the reply is awaited. */
   tail: string;
-  reply(): void;
+  reply(frame: ServerFrame): void;
 }
 interface SteerReplies {
   capture?: (id: number) => void;
@@ -56,11 +56,12 @@ function splitAtAttachReply(state: SteerReplies, chunk: Buffer | string, read: (
   const lines = attach.tail + text;
   let start = 0;
   for (let end = lines.indexOf("\n"); end !== -1; start = end + 1, end = lines.indexOf("\n", start)) {
-    if (!isReplyTo(lines.slice(start, end), attach.id)) continue;
+    const frame = replyTo(lines.slice(start, end), attach.id);
+    if (!frame) continue;
     const cut = end + 1 - attach.tail.length;
     state.attach = undefined;
     read(text.slice(0, cut));
-    attach.reply();
+    attach.reply(frame);
     if (cut < text.length) read(text.slice(cut));
     return;
   }
@@ -68,19 +69,20 @@ function splitAtAttachReply(state: SteerReplies, chunk: Buffer | string, read: (
   read(text);
 }
 
-function isReplyTo(line: string, id: number): boolean {
-  if (!line.includes("\"reply_to\"")) return false;
+function replyTo(line: string, id: number): ServerFrame | undefined {
+  if (!line.includes("\"reply_to\"")) return undefined;
   try {
-    return (JSON.parse(line) as { reply_to?: unknown }).reply_to === id;
+    const frame = JSON.parse(line) as ServerFrame;
+    return frame.reply_to === id ? frame : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-/** Call `reply` when the reply to `client`'s next `attach_session` is read, between the frames read
+/** Call `reply` with the reply to `client`'s next `attach_session` when it is read, between the frames read
  *  before it and those read after it. A client its transport does not observe never calls it. The
  *  returned function disarms it. */
-export function onAttachReply(client: JcodeClient, reply: () => void): () => void {
+export function onAttachReply(client: JcodeClient, reply: (frame: ServerFrame) => void): () => void {
   const state = replies.get(client);
   if (!state) return () => {};
   const attach: AttachMark = { tail: "", reply };

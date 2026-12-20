@@ -1781,6 +1781,38 @@ for (const sessionId of ["", "session_other"]) {
   bridge.close();
 }
 
+console.log("a pickup before the attach reply is settled by the attach result (AO2)");
+for (const c of [
+  { status: "idle", end: undefined, acked: false, name: "an idle reply: the pickup's turn ended unseen, so it is released unacked at recovery" },
+  { status: "processing", end: true, acked: true, name: "a processing reply, then a clean turn_done: acked once" },
+  { status: "processing", end: false, acked: false, name: "a processing reply, then a failed turn: released unacked" },
+]) {
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  const bridge = await fakeBridge(undefined, { ev: "soft_interrupt_injected", session_id: "", client_ids: [id], point: "D" }, c.status);
+  s.hostState.instance = { socketPath: bridge.path } as never;
+  s.hostState.replyLost!(s.hostState.client!);
+  await tick(150);
+  const replacement = s.hostState.client as unknown as JcodeClient;
+  check(`control: the recovery attached a replacement connection (${c.status} reply, pre-reply pickup)`,
+    replacement !== (s.client as unknown) && !s.hostState.reconnecting && s.named("P"));
+  if (c.end === undefined) {
+    check(c.name, s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.hostState.native.ids.includes("P"), { acked: s.acked, released: s.releasedKeys, native: s.hostState.native.ids });
+    check("and it is redriven on the idle seat", s.hostState.driving, { driving: s.hostState.driving });
+    // The redriven run's send is never answered here, so its own settlement cannot run in this cell.
+    bridge.send({ ev: "session_status", session_id: SESSION, status: "busy" }, { ev: "turn_done", session_id: SESSION, success: true });
+    await tick(20);
+    check("and a later clean terminal does not ack it from the native ledger", !s.hostState.native.ids.includes("P") && !s.acked.includes("P"), { acked: s.acked });
+  } else {
+    bridge.send({ ev: "turn_done", session_id: SESSION, success: c.end });
+    await tick(20);
+    check(c.name, c.acked ? s.acked.filter((k) => k === "P").length === 1 : !s.acked.includes("P") && s.releasedKeys.includes("P"), { acked: s.acked, released: s.releasedKeys });
+  }
+  s.stop();
+  await replacement.close();
+  bridge.close();
+}
+
 console.log("the attach snapshot does not override newer activity (AN1)");
 {
   const cases: Array<{ name: string; status: string; after?: Record<string, unknown>; before?: Record<string, unknown>; busy: boolean }> = [
