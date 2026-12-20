@@ -1789,6 +1789,12 @@ console.log("the attach snapshot does not override newer activity (AN1)");
     { name: "control: an unchanged idle attach stays idle", status: "idle", busy: false },
     { name: "control: an unchanged processing attach stays busy", status: "processing", busy: true },
     { name: "control: a state frame before the reply does not beat the idle snapshot", status: "idle", before: { ev: "session_status", session_id: SESSION, status: "busy" }, busy: false },
+    // AO1: the subscribe notice `attached` is no activity, and a frame before the reply cannot hide a later phase.
+    { name: "an idle reply followed by an attached notice: idle at redrive", status: "idle", after: { ev: "session_status", session_id: SESSION, status: "attached" }, busy: false },
+    { name: "an attached notice before an idle reply, then streaming after it: busy at redrive", status: "idle",
+      before: { ev: "session_status", session_id: SESSION, status: "attached" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
+    { name: "a running status before an idle reply, then streaming after it: busy at redrive", status: "idle",
+      before: { ev: "session_status", session_id: SESSION, status: "running" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
   ];
   for (const c of cases) {
     const s = seat();
@@ -1808,6 +1814,22 @@ console.log("the attach snapshot does not override newer activity (AN1)");
     await replacement.close();
     bridge.close();
   }
+}
+{
+  // Control, no recovery: an `attached` notice on an idle seat leaves it idle, and queued work is driven.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("Q");
+  s.frame("session_status", { status: "attached" });
+  await tick();
+  check("control: an attached notice on an idle seat leaves it idle", !s.hostState.turnActive && s.hostState.nativeTurn !== true,
+    { turnActive: s.hostState.turnActive, nativeTurn: s.hostState.nativeTurn });
+  await s.drive();
+  await tick();
+  check("control: and the queued host work is driven", s.hostState.driving && s.client.sent.some((x) => x.content.includes("Q")), s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);

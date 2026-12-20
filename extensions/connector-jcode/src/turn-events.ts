@@ -40,6 +40,9 @@ export function watchTurnEvents(
   };
   connected.on("session_status", (event: ApiEvent) => {
     if (event.ev !== "session_status" || event.session_id !== hostState.sessionId) return;
+    // Jcode's bridge turns the daemon's subscribe notice into `attached`, apart from the attach
+    // reply and in either order with it. It says nothing about a turn.
+    if (event.status === "attached") return;
     if (event.status === "idle") idle();
     else busy();
   });

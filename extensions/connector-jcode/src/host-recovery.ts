@@ -28,10 +28,15 @@ const endingLineOf = (lastTurnError: string | undefined, reason: string, recover
 
 /** Attach `client` to the host session within `deadline`. `newer` says whether the turn watcher
  *  applied a native busy or idle change from a frame read after the `attached` reply, which the SDK
- *  can deliver in the same read before this await resumes. */
+ *  can deliver in the same read before this await resumes. The snapshot supersedes what a frame
+ *  before the reply set, so that frame's native turn is cleared at the reply: a phase after it then
+ *  counts as newer activity. */
 async function attachWithin(client: JcodeClient, hostState: HostTurnState, deadline: number): Promise<{ status: string; newer: boolean }> {
   let atReply: number | undefined;
-  const disarm = onAttachReply(client, () => { atReply = hostState.nativeStateChanges ?? 0; });
+  const disarm = onAttachReply(client, () => {
+    atReply = hostState.nativeStateChanges ?? 0;
+    hostState.nativeTurn = false;
+  });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const attached = await Promise.race([
