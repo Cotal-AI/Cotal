@@ -6,7 +6,7 @@ import { loadAgentFile, processRuntime, type PresenceCondition } from "@cotal-ai
 import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type ShortSocketHome } from "./private-state.js";
 import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
 import { jcodeDaemonCheck } from "./daemon-peer.js";
-import { steerSettleMs } from "./session-steer.js";
+import { SESSION_STEER_STOP_MS } from "./session-steer.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
 import { jcodeForkSource } from "./fork-source.js";
@@ -571,8 +571,8 @@ export async function runJcodeHost(): Promise<void> {
     if (hostState.stopping) return;
     hostState.stopping = true;
     // A session steer already written may still be admitted: wait for the bridge's answer, within a
-    // bound that a signal-driven stop keeps inside the runtime's grace before it escalates.
-    if (await hostState.sessionSteerHold?.settled(steerSettleMs(signal)) === false)
+    // bound every stop keeps inside the runtime's grace before it escalates.
+    if (await hostState.sessionSteerHold?.settled(SESSION_STEER_STOP_MS) === false)
       writeJcodeDiagnostic("[cotal-jcode] a session steer was still unanswered at shutdown\n");
     // The private tree goes first for every seat, right after the TUI that would restart it. A
     // runtime stop SIGTERMs the seat and SIGKILLs it after a short grace, and the event drain or the

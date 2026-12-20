@@ -327,8 +327,8 @@ connector waits the full 10 s: the SDK's own request timeout is not an answer. O
 bridge answers it, even after the 10 s answer, and until then the seat counts as busy and its
 presence does not show `idle`. When the SDK's own request time passes unanswered, the seat stays busy
 until Jcode reports the correlated reply, the session idle or the connection closes. Queued work
-waits while a request is unanswered. A stop waits for requests already written: at most 1 s when a
-signal drives it, so the ordered teardown fits the runtime's grace, and up to 12 s otherwise. A repeat under a key is a lookup and sends nothing. The words show in
+waits while a request is unanswered. A stop waits at most 1 s for requests already written, so the
+ordered teardown fits the runtime's grace. A repeat under a key is a lookup and sends nothing. The words show in
 Jcode's record as the owner's own message.
 
 Words still queued when a turn ends wait for the next turn and do not start one. Before 1.9.0, a

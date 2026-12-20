@@ -17,7 +17,7 @@ import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } fr
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { jcodeDaemonCheck, type DaemonPeerProbe } from "../src/daemon-peer.js";
 import { captureProcessIdentity, launchIdentityEnv } from "../src/private-lifecycle.js";
-import { injectedState, jcodeSessionSteer, jcodeSteerReach, refusedByBridge, replyState, steerSettleMs, type JcodeSessionSteerHost } from "../src/session-steer.js";
+import { injectedState, jcodeSessionSteer, jcodeSteerReach, refusedByBridge, replyState, SESSION_STEER_STOP_MS, type JcodeSessionSteerHost } from "../src/session-steer.js";
 
 const { check, finish } = createSuite();
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
@@ -285,20 +285,19 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   check("control: its settlement tells presence again", changes === 2 && r.s.inFlight() === 0);
 }
 
-// ── a signal-driven stop waits at most 1 s (J4) ──
+// ── every stop waits at most 1 s (J4) ──
 {
-  check("a signal-driven stop waits at most 1 s for in-flight steers; a stop no signal drives keeps 12 s",
-    steerSettleMs("SIGTERM") === 1_000 && steerSettleMs(undefined) === 12_000);
+  check("every stop waits at most 1 s for in-flight steers", SESSION_STEER_STOP_MS === 1_000);
   const r = rig();
   r.client.reply = () => new Promise(() => {});
   send(r);
   await flush();
   const alive = setTimeout(() => {}, 3_000);
   const began = performance.now();
-  const ok = await r.s.settled(steerSettleMs("SIGTERM"));
+  const ok = await r.s.settled(SESSION_STEER_STOP_MS);
   clearTimeout(alive);
   const took = performance.now() - began;
-  check("a SIGTERM stop with a steer that never answers goes on within 1.5 s", ok === false && took < 1_500, took);
+  check("a stop with a steer that never answers goes on within 1.5 s", ok === false && took < 1_500, took);
 }
 
 // ── a stopping seat (D4) ──

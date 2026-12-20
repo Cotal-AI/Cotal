@@ -64,9 +64,9 @@ export function replyState(reply: unknown): "ok" | { refused: string } | { unkno
 /** An SDK request timeout: the SDK stopped waiting, and the connection may still be open. */
 const timedOut = (e: unknown): boolean => e instanceof HarnessError && e.code === "timeout";
 
-/** How long a stop waits for session-steer requests already written. A signal-driven stop is killed
- *  after the runtime's 3 s grace, so it waits at most 1 s and keeps its ordered teardown. */
-export const steerSettleMs = (signal: string | undefined): number => (signal ? 1_000 : 12_000);
+/** How long any stop waits for session-steer requests already written. Every stop ends with the
+ *  runtime's escalation after its 3 s grace, so it waits at most 1 s and keeps its ordered teardown. */
+export const SESSION_STEER_STOP_MS = 1_000;
 
 /** The seat state the dispatcher reads at each call: a bridge recovery replaces the client. */
 export interface JcodeSessionSteerHost {
