@@ -172,7 +172,7 @@ export class SessionSteerLane {
     // A bound key answers from its record, even once the connector stops serving or the agent stops.
     const bound = this.keys.get(req.key);
     if (bound) return this.repeat(bound, req);
-    if (req.lookup) return Promise.resolve(refuse("not-found", "this agent has no record of that key; nothing was sent"));
+    if (req.lookup) return Promise.resolve(refuse("not-found", "this agent has no record of that key, so whether the words arrived is not known"));
     const cause = a.dispatcher?.unsupported();
     if (!a.dispatcher || cause !== undefined)
       return Promise.resolve(refuse("unimplemented", `this agent's connector serves no session steer${cause ? ` now: ${cause}` : ""}`));
