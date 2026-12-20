@@ -13,7 +13,7 @@
 import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import {
-  SESSION_STEER_KEEP_MS, SESSION_STEER_KEYS_MAX, SESSION_STEER_SIGNAL_MS, SESSION_STEER_WAITERS_MAX, SessionSteerLane, SessionSteerRefused,
+  SESSION_STEER_KEEP_MS, SESSION_STEER_KEYS_MAX, SESSION_STEER_SIGNAL_MS, SESSION_STEER_WAITERS_MAX, SessionSteerLane, SessionSteerRefused, SessionSteerUnserved,
   type SessionSteerAnswer, type SessionSteerDispatcher, type SessionSteerRequest, type SessionSteerSignal,
 } from "../src/session-steer-lane.js";
 import { steerLaneFor } from "../src/agent-steer.js";
@@ -281,6 +281,81 @@ const settle = async (p: Promise<SessionSteerAnswer>) => { await flush(); return
     await handler(c).then(() => ok++, () => refused++);
   }
   check("24 completed calls, cached replies and refusals included, leave no listener", listeners === 0 && f.sends.length === 1 && ok === 18 && refused === 6, { listeners, ok, refused, sends: f.sends.length });
+}
+
+// ── 15. a lookup never dispatches (E1) ──
+{
+  const l = lane(), f = fake(), a = l.attach(f, true);
+  const unknown = await settle(a.send(req({ lookup: true })));
+  check("a lookup for an unknown key: not-found, not-executed, nothing bound and nothing sent",
+    !unknown.ok && unknown.code === "not-found" && unknown.outcome === "not-executed" && l.held === 0 && f.sends.length === 0, unknown);
+  const r = req();
+  const first = await settle(a.send(r));
+  const looked = await settle(a.send({ ...r, receivedAt: now(), lookup: true }));
+  check("a lookup for a bound key replays the first id, with one dispatch", first.ok && looked.ok && looked.output.id === first.output.id && f.sends.length === 1, { first, looked });
+  const fresh = await settle(a.send(req()));
+  check("control: a fresh send under a new key dispatches", fresh.ok && f.sends.length === 2, fresh);
+}
+{
+  // A delayed lookup that arrives after its record was reclaimed: not-found, and zero dispatches.
+  const l = lane(), f = fake(), a = l.attach(f, true);
+  const oldKey = KEY();
+  const r = req({ key: oldKey });
+  await settle(a.send(r));
+  for (let i = 1; i < SESSION_STEER_KEYS_MAX; i++) await settle(a.send(req()));
+  await tick(SESSION_STEER_KEEP_MS);
+  await settle(a.send(req()));
+  const sends = f.sends.length;
+  const late = await settle(a.send({ ...r, receivedAt: now(), lookup: true }));
+  check("a lookup arriving after its record was reclaimed: not-found, zero dispatches", !late.ok && late.code === "not-found" && f.sends.length === sends, late);
+  const plain = await settle(a.send({ ...r, receivedAt: now() }));
+  check("control: the same key without lookup is a new send", plain.ok && f.sends.length === sends + 1, plain);
+}
+{
+  // A lookup before the original: not-found, then the original dispatches once.
+  const l = lane(), f = fake(), a = l.attach(f, true);
+  const r = req();
+  const early = await settle(a.send({ ...r, lookup: true }));
+  const original = await settle(a.send({ ...r, receivedAt: now() }));
+  check("a lookup that arrives before the original is not-found, and the original then dispatches once, one dispatch in all",
+    !early.ok && early.code === "not-found" && original.ok && f.sends.length === 1, { early, original });
+}
+
+// ── 16. a bound key replays after the connector stops serving or the agent stops (E3) ──
+{
+  const l = lane(), f = fake(), a = l.attach(f, true);
+  const r = req();
+  const first = await settle(a.send(r));
+  f.cause = "the OpenCode session was deleted";
+  const after = await settle(a.send({ ...r, receivedAt: now(), lookup: true }));
+  check("a retained queued key still replays after the connector stops serving", first.ok && after.ok && after.output.id === first.output.id && f.sends.length === 1, after);
+  const fresh = await settle(a.send(req()));
+  check("control: a new key is refused unimplemented while it does not serve", !fresh.ok && fresh.code === "unimplemented" && fresh.outcome === "not-executed", fresh);
+  a.detach();
+  const stopped = await settle(a.send({ ...r, receivedAt: now() }));
+  check("a bound key still replays once the serve has stopped", stopped.ok && stopped.output.id === (first.ok ? first.output.id : ""), stopped);
+}
+
+// ── 17. presence steerAs comes from the dispatcher (R2) ──
+{
+  const l = lane(), f = fake();
+  const a = l.attach(f, true);
+  check("a dispatcher that says nothing about steerAs shows none", a.as() === undefined);
+  f.as = () => "user";
+  check("control: a dispatcher that says user shows user", a.as() === "user");
+  f.cause = "off";
+  check("an unserved dispatcher shows none", a.as() === undefined);
+}
+
+// ── 18. a connector that finds at the send that it does not serve answers the SPEC's code (R4) ──
+{
+  const l = lane(), f = fake(), a = l.attach(f, true);
+  f.next = async () => { throw new SessionSteerUnserved("the OpenCode session is not attached"); };
+  const r1 = await settle(a.send(req()));
+  check("a connector unserved at the send: unimplemented, not-executed", !r1.ok && r1.code === "unimplemented" && r1.outcome === "not-executed", r1);
+  f.next = async () => { throw new SessionSteerRefused("closed"); };
+  const r2 = await settle(a.send(req()));
+  check("control: a harness refusal is failed-precondition", !r2.ok && r2.code === "failed-precondition", r2);
 }
 
 mock.timers.reset();

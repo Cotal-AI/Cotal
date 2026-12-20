@@ -32,6 +32,7 @@ export function sessionSteerHandler(lane: () => SessionSteerAttachment): EpPrinc
         caller: `${ctx.caller.owner}.${ctx.caller.actor}`, lifecycle: p.uid, runtime: p.runtimeId,
         self: ctx.caller.owner === p.owner && ctx.caller.actor === p.actor,
         deadlineMs: ctx.request.deadlineMs ?? 30_000, receivedAt: ctx.receivedAtMonotonicMs,
+        ...(args.lookup === true ? { lookup: true } : {}),
       }, ctx.signal);
       // A dispatch already made is answered by the lane; a serve that stops first answers unknown.
       // The listener goes when the race settles, whichever side wins, so finished calls leave none.
