@@ -504,9 +504,11 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   `replaced` ("Cotal's connection to this agent was replaced. ...") once presence shows another
   runtime, also one that serves no prompts yet. A runtime id names Cotal's endpoint process and the
   seat's lifecycle, so a new one proves neither a restart nor an exit. `state().promptsClosed` lists
-  the prompts whose outcome the session knows, each with its state and its outcome words: those a
-  list names closed, and kept ones that closed before their runtime listed them again. At most 32 are
-  kept, oldest first; a later list never takes one back to open. `promptOutcomeLabel(state)` gives the
+  the prompts whose outcome the session knows, each with its state and its outcome words, derived
+  each time: first the closed prompts the current list names, in the list's order, then the known
+  outcomes for prompts that list does not name (a replaced runtime's prompt, one a reply closed),
+  newest first. At most 32. Re-reading an unchanged list gives the same rows, and a later list never
+  takes a known outcome back to open. `promptOutcomeLabel(state)` gives the
   words: `withdrawn` reads "Closed with no answer from Cotal.", and a state that carries an accepted
   answer never reads as withdrawn. The settings and the read-back list
   follow the same rule, and a read-back list that contradicts the one held is read again. A read a

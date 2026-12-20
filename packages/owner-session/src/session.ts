@@ -79,10 +79,10 @@ export interface SessionState {
    *  reader shows for them: can't be reached, or Cotal's connection to the agent was replaced. Each
    *  state follows later replies about it. None is offered for an answer. Absent when there are none. */
   readonly promptsUnreachable?: readonly UnreachablePrompt[];
-  /** Prompts whose outcome the session knows, with the outcome words: closed in a list, closed by a
-   *  reply about a listed prompt, or closed while their runtime could not be reached and listed
-   *  again. A known outcome is never dropped from view in favour of nothing. Absent when there are
-   *  none; at most 32, oldest dropped first. */
+  /** Prompts whose outcome the session knows, with the outcome words, derived each time: first the
+   *  closed prompts the current list names, in the list's order, then known outcomes for prompts it
+   *  does not name (a replaced runtime's prompt, one a reply closed), newest first. Absent when there
+   *  are none; at most 32. Re-reading an unchanged list gives the same rows. */
   readonly promptsClosed?: readonly ClosedPrompt[];
   /** Why the prompt list may be out of date. Never shown as an empty list. */
   readonly promptsStale?: string;

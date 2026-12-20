@@ -836,8 +836,9 @@ presence shows the agent under another runtime, also before that runtime serves 
 shows "Cotal's connection to this agent was replaced. If it is still asking, answer where it runs." A
 runtime id names Cotal's endpoint process and the seat's lifecycle, so a new one proves neither a
 restart nor an exit. A prompt whose outcome the reader knows is shown in `promptsClosed` with its
-outcome words: a list named it closed, or it closed while kept and its runtime listed it again. A
-later list never takes such a prompt back to open, and a known outcome is never dropped from view.
+outcome words: first the closed prompts the current list names, in its order, then known outcomes the
+list does not name, such as a replaced runtime's prompt, newest first, at most 32. A later list
+never takes such a prompt back to open.
 The reader does not rebuild a prompt it never read.
 
 What a hook can answer from Cloud depends on Claude:
