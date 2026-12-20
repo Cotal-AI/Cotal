@@ -71,6 +71,8 @@ const MARK_RESULT = "SYNTHETIC-PLACEHOLDER-13-19-RESULT-MARK-NOT-A-SECRET";
 /** The bare Cotal tool name as a real MCP server presents it (§13.19: the bare name decides). */
 const INVOKE = "mcp__cotal__cotal_invoke";
 const DESCRIBE = "mcp__cotal__cotal_describe";
+/** What this suite expects the recorder's argument bound to be, stated independently of it. */
+const ARGS_BOUND = 4 * TOOL_RESULT_MAX_CONTENT_BYTES;
 
 interface Envelope {
   endpoint: string;
@@ -146,11 +148,30 @@ const fresh = async (name: string, o?: { record?: boolean; frontier?: MemorySubj
   const wal = await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
   const source = new JsonlFileSource<Rec>(src);
   const subjectFrontier = o?.frontier ?? memorySubjectFrontier();
-  const em = await AguiEmitter.start({ endpoint: new FakeEndpoint(), wal, subjectFrontier, source, map: mapper, recordToolResults: o?.record !== false });
+  const ep = new FakeEndpoint();
+  const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier, source, map: mapper, recordToolResults: o?.record !== false });
   // Fix the adopt point on the EMPTY source, as the frontier suite does: a first pump over records
   // that already exist adopts from the end and reads none of them.
   await em.pump();
-  return { d, src, walPath, source, em, subjectFrontier };
+  return { d, src, walPath, source, em, ep, subjectFrontier };
+};
+
+/**
+ * Pump, answering the error instead of throwing.
+ *
+ * A pump that throws after the records were classified and before the frames froze leaves the
+ * cursor where it was, so the NEXT pump reads those records again. That re-read is what the two
+ * cells below are about, and `packUnits` refusing an oversized unit is the way they reach it: it
+ * fails after `classifyToolEvents` and `placeFrontiers` have run over the whole read, before any
+ * publish, and leaves no pending frame behind to recover.
+ */
+const pumpError = async (em: { pump(): Promise<unknown> }): Promise<string> => {
+  try {
+    await em.pump();
+    return "";
+  } catch (e) {
+    return (e as Error).message;
+  }
 };
 
 /** Reopen the same log and start a second emitter over it: one process's restart, or a swap. */
@@ -455,6 +476,163 @@ try {
     c("1.10 it answers the defined not-held state, missing", answer?.state === "missing", answer?.state);
   });
 
+  // ── 2.1 A RE-READ MUST NOT MAKE A PRE-FRONTIER CALL ELIGIBLE ───────────────────────────────────
+  // The leak: a frontier placed at index `before` inside one read, and then treated as covering
+  // EVERY record of the next read. That is only true once the committed cursor is at or past `P`.
+  // A pump that threw leaves the cursor behind `P`, so the next read holds the records in front of
+  // `P` again, and a START the first pass correctly refused becomes eligible on the second.
+  await block("2.1", async () => {
+    const { src, source, em, ep } = await fresh("2-1-reread");
+    append(src, ...call("t-before", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    const P = await source.end();
+    em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(P), generation: () => 1 });
+    append(src, ...call("t-after", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    // One read now holds a call in front of `P` and a call behind it. Refuse the batch after it is
+    // classified and before it is published.
+    ep.maxPayload = 200;
+    const first = await pumpError(em);
+    c("2.1 the first pump was refused after classification and before any publish", first.includes("does not fit in one frame"), first);
+    c("2.1 the refused pump published nothing", ep.publishes.length === 0, ep.publishes.length);
+    ep.maxPayload = 65536;
+    const second = await pumpError(em);
+    c("2.1 the re-read pump succeeds", second === "", second);
+    const before = em.readToolResult({ threadId: THREAD, toolCallId: "t-before", consentIds: [CONSENT] });
+    c("2.1 the call that started before the frontier has NO entry after the re-read", before.state === "missing", before.state);
+    c("2.1 its result reached no entry", !JSON.stringify(before).includes(MARK_RESULT));
+    c(
+      "2.1 the call that started after the frontier is still recorded",
+      em.readToolResult({ threadId: THREAD, toolCallId: "t-after", consentIds: [CONSENT] }).state === "available",
+    );
+
+    // CONTROL: the identical script with no refused pump gives the same two answers.
+    const ok = await fresh("2-1-control");
+    append(ok.src, ...call("t-before", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    ok.em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await ok.source.end()), generation: () => 1 });
+    append(ok.src, ...call("t-after", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await ok.em.pump();
+    c(
+      "2.1 CONTROL with no refused pump the pre-frontier call has no entry",
+      ok.em.readToolResult({ threadId: THREAD, toolCallId: "t-before", consentIds: [CONSENT] }).state === "missing",
+    );
+    c(
+      "2.1 CONTROL and the post-frontier call is recorded",
+      ok.em.readToolResult({ threadId: THREAD, toolCallId: "t-after", consentIds: [CONSENT] }).state === "available",
+    );
+  });
+
+  // ── 2.2 THE SAME, WHERE THE BATCH IS REFUSED BY BRACKET VALIDATION ─────────────────────────────
+  // The other pre-publish refusal: a vocabulary violation in the batch. Every pump then throws, and
+  // the entries the classification left behind are all there is to read.
+  await block("2.2", async () => {
+    const { src, source, em } = await fresh("2-2-brackets");
+    append(src, ...call("t-before", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(
+      src,
+      ...call("t-after", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT),
+      // A tool call END for a call nothing opened: the bracket machine refuses the batch.
+      { run: "run-bad", open: true, end: "never-started", close: true },
+    );
+    const first = await pumpError(em);
+    c("2.2 the batch is refused by validation", first.length > 0, first);
+    const second = await pumpError(em);
+    c("2.2 the re-read is refused the same way", second.length > 0, second);
+    const before = em.readToolResult({ threadId: THREAD, toolCallId: "t-before", consentIds: [CONSENT] });
+    c("2.2 the pre-frontier call still has no entry", before.state === "missing", before.state);
+    c(
+      "2.2 CONTROL the post-frontier call of the same batch is recorded",
+      em.readToolResult({ threadId: THREAD, toolCallId: "t-after", consentIds: [CONSENT] }).state === "available",
+    );
+  });
+
+  // ── 2.3 A RE-READ MUST NOT CHANGE WHAT IS RECORDED ─────────────────────────────────────────────
+  // The loss: the arguments of a call whose START and ARGS were seen twice are appended twice, the
+  // doubled text does not parse, and an eligible call records nothing.
+  await block("2.3", async () => {
+    const { src, source, em, ep } = await fresh("2-3-reread-args");
+    em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(
+      src,
+      { run: "run-23", open: true, start: { id: "t-23", name: INVOKE } },
+      { run: "run-23", args: { id: "t-23", delta: JSON.stringify({ endpoint: "com.example.orders", command: "list" }) } },
+    );
+    ep.maxPayload = 200;
+    const first = await pumpError(em);
+    c("2.3 the first pump over START and ARGS is refused", first.includes("does not fit in one frame"), first);
+    ep.maxPayload = 65536;
+    c("2.3 the re-read pump succeeds", (await pumpError(em)) === "", "threw");
+    append(src, { run: "run-23", end: "t-23", result: { id: "t-23", content: MARK_RESULT }, close: true });
+    await em.pump();
+    const answer = em.readToolResult({ threadId: THREAD, toolCallId: "t-23", consentIds: [CONSENT] });
+    const env = envelopeOf(answer);
+    c("2.3 the re-read call is still recorded", answer.state === "available", answer.state);
+    c("2.3 its coordinates survived the re-read", env?.endpoint === "com.example.orders" && env?.operation === "list", env);
+    c("2.3 its result is stored once", env?.result === MARK_RESULT, env?.result);
+
+    // CONTROL: the identical script with no refused pump.
+    const ok = await fresh("2-3-control");
+    ok.em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await ok.source.end()), generation: () => 1 });
+    append(
+      ok.src,
+      { run: "run-23", open: true, start: { id: "t-23", name: INVOKE } },
+      { run: "run-23", args: { id: "t-23", delta: JSON.stringify({ endpoint: "com.example.orders", command: "list" }) } },
+    );
+    await ok.em.pump();
+    append(ok.src, { run: "run-23", end: "t-23", result: { id: "t-23", content: MARK_RESULT }, close: true });
+    await ok.em.pump();
+    const control = envelopeOf(ok.em.readToolResult({ threadId: THREAD, toolCallId: "t-23", consentIds: [CONSENT] }));
+    c("2.3 CONTROL with no re-read the same entry is recorded", control?.endpoint === "com.example.orders" && control?.result === MARK_RESULT, control);
+  });
+
+  // ── 2.4 A WHOLE CALL SEEN TWICE IS RECORDED ONCE AND UNCHANGED ─────────────────────────────────
+  await block("2.4", async () => {
+    const { src, source, em, ep } = await fresh("2-4-reread-whole");
+    em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(src, ...call("t-24", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    ep.maxPayload = 200;
+    c("2.4 the first pump over the whole call is refused", (await pumpError(em)).includes("does not fit in one frame"));
+    const firstRead = em.readToolResult({ threadId: THREAD, toolCallId: "t-24", consentIds: [CONSENT] });
+    c("2.4 the refused pass still recorded the call", firstRead.state === "available", firstRead.state);
+    ep.maxPayload = 65536;
+    c("2.4 the re-read pump succeeds", (await pumpError(em)) === "", "threw");
+    const second = em.readToolResult({ threadId: THREAD, toolCallId: "t-24", consentIds: [CONSENT] });
+    c(
+      "2.4 the entry's content is unchanged by the re-read",
+      firstRead.state === "available" && second.state === "available" && second.content === firstRead.content,
+      second.state,
+    );
+    c(
+      "2.4 the capture was not taken a second time",
+      firstRead.state === "available" && second.state === "available" && second.capturedAt === firstRead.capturedAt,
+    );
+    c(
+      "2.4 CONTROL its audience did not grow: another consent still cannot read it",
+      em.readToolResult({ threadId: THREAD, toolCallId: "t-24", consentIds: ["consent-other"] }).state === "not-shared",
+    );
+  });
+
+  // ── 2.5 AN ARGUMENT STREAM PAST THE BOUND RECORDS NOTHING ──────────────────────────────────────
+  await block("2.5", async () => {
+    const { src, source, em } = await fresh("2-5-arg-bound");
+    em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    const over = { endpoint: "com.example.orders", command: "list", args: { pad: "x".repeat(ARGS_BOUND) } };
+    const under = { endpoint: "com.example.orders", command: "list", args: { pad: "x".repeat(1024) } };
+    append(
+      src,
+      ...call("t-over", INVOKE, over, MARK_RESULT),
+      ...call("t-under", INVOKE, under, MARK_RESULT),
+    );
+    await em.pump();
+    const big = em.readToolResult({ threadId: THREAD, toolCallId: "t-over", consentIds: [CONSENT] });
+    c("2.5 an argument stream past the bound records no result", big.state === "pending" && !("content" in big), big.state);
+    c("2.5 none of its arguments reached an entry", !JSON.stringify(big).includes("xxxx"));
+
+    // CONTROL: a large argument stream inside the bound records.
+    const small = envelopeOf(em.readToolResult({ threadId: THREAD, toolCallId: "t-under", consentIds: [CONSENT] }));
+    c("2.5 CONTROL a large stream inside the bound records", small?.result === MARK_RESULT, small?.result);
+    c("2.5 CONTROL and the recorded entry still carries no argument text", !JSON.stringify(small).includes("xxxx"));
+  });
+
   // ── THE HOST SWITCH: OFF BY DEFAULT ────────────────────────────────────────────────────────────
   await block("host-switch", async () => {
     // `fresh` passes the option explicitly, so build this one by hand: the DEFAULT is what is under
@@ -576,7 +754,7 @@ try {
 
   // A count floor, so a file that dies half-way cannot read as green: the harness prints the pass
   // tally either way, and "0 failed" from a run that executed nothing is the false green here.
-  const FLOOR = 60;
+  const FLOOR = 100;
   c(`the run executed at least ${FLOOR} cells`, pass >= FLOOR, pass);
 
   console.log(`tool-result-recorder smoke: ${pass} passed, ${fail} failed`);
