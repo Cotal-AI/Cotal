@@ -60,11 +60,23 @@ export interface ToolResultEnvelope {
   resultTruncated: boolean;
 }
 
+/**
+ * How much argument text one call may accumulate before it is dropped and records nothing.
+ *
+ * Four times the content bound. The arguments are held only between a call's START and its RESULT
+ * and only to read three strings out of, so the bound is about memory on a long-lived connector
+ * rather than about what an entry holds. Dropping the call is the fail-closed answer: an entry whose
+ * coordinates came from a buffer that stopped early would say where the call went by guessing.
+ */
+export const TOOL_RESULT_ARGS_MAX_BYTES = 4 * TOOL_RESULT_MAX_CONTENT_BYTES;
+
 /** A call the frontier admitted at START, with the argument text seen since. */
 interface PendingCall {
   /** Whether this tool's arguments name an operation, from {@link RECORDED}. */
   operation: boolean;
   args: string;
+  /** UTF-8 length of `args`, carried so the bound costs one encode per delta and not one per call. */
+  argBytes: number;
 }
 
 const byteLength = (text: string): number => new TextEncoder().encode(text).length;
@@ -139,28 +151,59 @@ export class ToolResultRecorder {
   readonly #threadId: string;
   /** Calls admitted at START and not yet answered, oldest first, bounded like the journal. */
   readonly #pending = new Map<string, PendingCall>();
+  /** The cursors of the records applied since the last consumed read, so a re-read changes nothing.
+   *  Bounded by one batch: {@link consumed} empties it when no record of it can be read again. */
+  readonly #applied = new Set<string>();
   readonly #maxContentBytes: number;
+  readonly #maxArgBytes: number;
 
-  constructor(o: { threadId: string; journal?: ToolResultJournal; maxContentBytes?: number }) {
+  constructor(o: { threadId: string; journal?: ToolResultJournal; maxContentBytes?: number; maxArgBytes?: number }) {
     this.#threadId = o.threadId;
     this.#journal = o.journal ?? new ToolResultJournal();
     this.#maxContentBytes = o.maxContentBytes ?? TOOL_RESULT_MAX_CONTENT_BYTES;
+    this.#maxArgBytes = o.maxArgBytes ?? TOOL_RESULT_ARGS_MAX_BYTES;
   }
 
   /**
-   * Observe one event of the record at the position `eligible` answers for.
+   * Observe one source record's events, at `cursor`, for the consents `eligible` answers.
    *
-   * `eligible` is asked ONLY at START, which is where §13.19.2 fixes the audience: the consents a
-   * record at that durable position lies after. It is a callback rather than a value so the
-   * position is read at the START and not for every event of the stream.
+   * **One call per RECORD, and `cursor` is why.** A pump that throws after classification leaves the
+   * cursor where it was, so the next pump reads those records again and this method sees a call's
+   * events twice. Replaying them is not harmless: a second pass that appends the argument text
+   * again leaves text that does not parse, so an eligible call records nothing. A record is
+   * therefore applied once, keyed by the durable position it ends at, which is stable across a
+   * re-read and distinct for every record. Applying at the record rather than per event is what
+   * makes that key usable at all.
+   *
+   * Keeping the first pass rather than redoing the work also keeps §13.19.3: the audience is decided
+   * from the START's position in the pass that recorded it, and no later pass can widen it.
+   *
+   * `eligible` is asked ONLY at START, which is where §13.19.2 fixes that audience. It is a callback
+   * rather than a value so the position is read at the START and not for every record of the stream.
    */
-  observe(event: AguiEvent, eligible: () => readonly string[]): void {
+  observe(events: readonly AguiEvent[], cursor: string, eligible: () => readonly string[]): void {
+    if (this.#applied.has(cursor)) return;
+    this.#applied.add(cursor);
+    for (const event of events) this.#apply(event, eligible);
+  }
+
+  /**
+   * The pump consumed its read to the end, so no record of it can be read again.
+   *
+   * The applied set exists only to recognise a re-read, and a consumed read cannot be re-read, so
+   * the set is emptied here. That is what bounds it to one batch instead of one session.
+   */
+  consumed(): void {
+    this.#applied.clear();
+  }
+
+  #apply(event: AguiEvent, eligible: () => readonly string[]): void {
     if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) {
       const operation = RECORDED.get(bareCotalToolName(event.toolCallName));
       if (operation === undefined) return;
       // An entry the journal refused has no audience, so there is nothing to carry arguments for.
       if (!this.#journal.start({ threadId: this.#threadId, toolCallId: event.toolCallId, consentIds: eligible() })) return;
-      this.#pending.set(event.toolCallId, { operation, args: "" });
+      this.#pending.set(event.toolCallId, { operation, args: "", argBytes: 0 });
       while (this.#pending.size > TOOL_RESULT_MAX_ENTRIES) {
         const oldest = this.#pending.keys().next();
         if (oldest.done === true) break;
@@ -172,7 +215,13 @@ export class ToolResultRecorder {
     // at the RESULT and nowhere else, so a call still running holds no result of any kind.
     if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS) {
       const call = this.#pending.get(event.toolCallId);
-      if (call) call.args += event.delta;
+      if (!call) return;
+      call.argBytes += byteLength(event.delta);
+      if (call.argBytes > this.#maxArgBytes) {
+        this.#pending.delete(event.toolCallId);
+        return;
+      }
+      call.args += event.delta;
       return;
     }
     if (event.type !== AGUI_EVENT_TYPE.TOOL_CALL_RESULT) return;

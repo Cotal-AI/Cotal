@@ -39,11 +39,13 @@ import { eventChannelForSession } from "./launch.js";
 import { isCotalPayloadExcludedTool, isCotalRunTool } from "./event-payload-policy.js";
 import { runStartedIn } from "./run-started.js";
 import { ToolResultRecorder } from "./tool-result-recorder.js";
+import { ConsentFrontiers, type ConsentFrontier, type QueuedPosition } from "./consent-frontiers.js";
 import { FileSubjectFrontier, type SubjectFrontier } from "./subject-frontier.js";
 import { haltCause } from "./agui-halt-cause.js";
 import type { EmitterEndpoint } from "./emitter-endpoint.js";
 
 export type { EmitterEndpoint } from "./emitter-endpoint.js";
+export type { ConsentFrontier } from "./consent-frontiers.js";
 
 /**
  * One source record's worth of events, with the cursor that resumes AFTER that record.
@@ -87,38 +89,6 @@ export interface HeldTerminal {
 export interface ReportedTerminal {
   terminal: HeldTerminal;
   at: Promise<string>;
-}
-
-/**
- * A durable position waiting to be placed against a read, and what to do when it cannot be.
- *
- * Two kinds of position queue here — a reported turn terminal and a consent's §13.19.2 capture
- * frontier — and they share ONE comparison, {@link AguiEmitter.boundary}. The comparison is the
- * delicate part: it reads positions through the source rather than off the cursor string, and the
- * paragraph above it is the record of why. A second copy for the frontier is a second place for
- * that reasoning to drift, and the two copies would disagree exactly where it matters, so the
- * kind-specific parts are pushed out here instead: `what` names the position in a drop message,
- * and `drop` removes it from whichever queue holds it.
- */
-interface QueuedPosition {
-  at: Promise<string>;
-  what: string;
-  drop: () => void;
-}
-
-/**
- * A consent's §13.19.2 capture frontier: the position `P` the connector sampled with the source's
- * end operation after verifying the consent, and the life generation the consent held then.
- *
- * `generation` is re-read, not captured: §13.19.2 requires the generation be compared again after
- * every asynchronous step, and placement is asynchronous. A revoke or replacement advances it, and
- * an in-flight activation for a superseded generation must commit nothing — so the emitter asks for
- * it at the moment of commit rather than trusting the number it was handed when the consent arrived.
- */
-export interface ConsentFrontier {
-  consentId: string;
-  at: Promise<string>;
-  generation: () => number;
 }
 
 /**
@@ -330,12 +300,8 @@ export class AguiEmitter<T> {
   private owed = new Map<string, ReportedTerminal>();
   /** Terminals reported at a position no pump has read up to yet, in the order they arrived. */
   private queued: ReportedTerminal[] = [];
-  /** Frontiers no read has placed yet. An unresolved frontier grants NO eligibility (§13.19.2). */
-  private frontiers: { frontier: ConsentFrontier; generation: number }[] = [];
-  /** Consents whose frontier a previous read placed: every record from this read on is after `P`. */
-  private settled = new Set<string>();
-  /** Consents placed inside the CURRENT read, at the index from which their records are after `P`. */
-  private placing = new Map<string, number>();
+  /** The §13.19.2 capture frontiers placed on this emitter, and which records each consent sees. */
+  private readonly consents = new ConsentFrontiers();
   /** The §13.19 result recorder, present only where a host switched it on. Absent is the default
    *  and means this emitter records nothing, whatever consent is placed on it. */
   private recorder?: ToolResultRecorder;
@@ -558,7 +524,7 @@ export class AguiEmitter<T> {
     // Frontiers are placed with the terminals, against the same read and the same comparison, and
     // BEFORE any record of this read is turned into a unit: §13.19.2's eligibility is a property of
     // a record's position, so it has to be known before the loop that walks those positions.
-    await this.placeFrontiers(read);
+    await this.consents.place((position) => this.boundary(position, read));
 
     // Units the mapper dropped are not errors and not frames. Their cursor folds FORWARD into the
     // preceding unit, so consuming that frame consumes them too and they are never re-read. A drop
@@ -604,7 +570,7 @@ export class AguiEmitter<T> {
       // WRITE-PATH POLICY, before packing and therefore before beginSend. Disk and wire then agree.
       // A record that mapped only to forbidden kinds becomes a drop: its cursor folds forward like
       // any other drop, and packUnits never sees an empty unit.
-      const { raw, payloadEvents } = this.classifyToolEvents(owedUnit ? owedUnit.rest : m.events, payloadCalls, runCalls, i);
+      const { raw, payloadEvents } = this.classifyToolEvents(owedUnit ? owedUnit.rest : m.events, payloadCalls, runCalls, { index: i, cursor: rec.cursor });
       const events = applyAguiEgressPolicy(raw);
       for (const e of m.events) if (e.type === AGUI_EVENT_TYPE.RUN_STARTED) turns.push(e.runId);
       if (events.length === 0) {
@@ -638,6 +604,7 @@ export class AguiEmitter<T> {
     if (units.length === 0) {
       if (read.cursor !== this.wal.frontier.sourceCursor) await this.wal.advanceCursorOnly(read.cursor);
       this.committed([], turns);
+      this.consumedRead();
       return { frames: 0, events: 0 };
     }
 
@@ -682,8 +649,18 @@ export class AguiEmitter<T> {
     // they began were committed with it, so nothing is left to advance or commit here.
     if (read.cursor !== this.wal.frontier.sourceCursor) await this.wal.advanceCursorOnly(read.cursor);
     this.committed([], turns);
-
+    this.consumedRead();
     return { frames: frames.length, events };
+  }
+
+  /**
+   * The read was consumed to its end: the cursor is past every frontier it placed and no record of
+   * it is read again, so the frontier bookkeeping and the recorder may both move on. A pump that
+   * throws before here leaves both holding what the next pump will read again.
+   */
+  private consumedRead(): void {
+    this.consents.consumed();
+    this.recorder?.consumed();
   }
 
   /**
@@ -943,56 +920,12 @@ export class AguiEmitter<T> {
    */
   queueFrontier(frontier: ConsentFrontier): void {
     if (this.halted) throw this.halted;
-    // A position that could not be read is reported by the pump that meets it, not as an unhandled
-    // rejection before any pump has — the same reason {@link queueTerminal} does this.
-    frontier.at.catch(() => undefined);
-    this.frontiers.push({ frontier, generation: frontier.generation() });
+    this.consents.queue(frontier);
   }
 
-  /**
-   * Place every queued frontier the read has reached, and retire the ones a previous read placed.
-   *
-   * Retiring first is what makes {@link eligibleAt} cheap and correct: a frontier placed in an
-   * EARLIER read is behind every record of this one, so it needs no index, and only frontiers
-   * placed inside this read carry a boundary to compare against.
-   */
-  private async placeFrontiers(read: SourceRead<T>): Promise<void> {
-    for (const consentId of this.placing.keys()) this.settled.add(consentId);
-    this.placing.clear();
-    for (const entry of [...this.frontiers]) {
-      const before = await this.boundary(
-        {
-          at: entry.frontier.at,
-          what: `the capture frontier for consent ${entry.frontier.consentId}`,
-          drop: () => {
-            this.frontiers = this.frontiers.filter((f) => f !== entry);
-          },
-        },
-        read,
-      );
-      // Past this read: the frontier stays queued, and grants nothing in the meantime.
-      if (before === undefined) continue;
-      this.frontiers = this.frontiers.filter((f) => f !== entry);
-      // THE LIFETIME FENCE, immediately before the commit and after the asynchronous placement.
-      // A superseded generation commits nothing at all — not a narrowed frontier, not a frontier
-      // starting here. The consent is simply gone.
-      if (entry.frontier.generation() !== entry.generation) continue;
-      this.placing.set(entry.frontier.consentId, before);
-    }
-  }
-
-  /**
-   * The consents a START at index `i` of the current read is eligible for (§13.19.2/.3).
-   *
-   * A record is eligible for a consent when its durable position lies AFTER that consent's `P`:
-   * either the frontier was placed in an earlier read, or it was placed in this one at a boundary
-   * this record is at or past. The answer is a fresh set so a caller cannot widen the emitter's
-   * own state by holding onto it — an audience that grows is the §13.19.3 leak.
-   */
+  /** The consents a START at index `i` of the current read is eligible for (§13.19.2/.3). */
   eligibleAt(i: number): string[] {
-    const out = [...this.settled];
-    for (const [consentId, before] of this.placing) if (i >= before) out.push(consentId);
-    return out;
+    return this.consents.eligibleAt(i);
   }
 
   /**
@@ -1022,9 +955,7 @@ export class AguiEmitter<T> {
    * the consent on the next START, which is the §13.19.3 audience growing back after a revoke.
    */
   revokeToolResultConsent(consentId: string): number {
-    this.frontiers = this.frontiers.filter((f) => f.frontier.consentId !== consentId);
-    this.settled.delete(consentId);
-    this.placing.delete(consentId);
+    this.consents.revoke(consentId);
     return this.recorder?.revoke(consentId) ?? 0;
   }
 
@@ -1039,7 +970,7 @@ export class AguiEmitter<T> {
 
   /** How many frontiers no pump has placed yet. One that is still waiting grants no eligibility. */
   get waitingFrontiers(): number {
-    return this.frontiers.length;
+    return this.consents.waiting;
   }
 
   /** How many terminals no pump has placed yet. A pump places every one the read reaches. */
@@ -1147,16 +1078,18 @@ export class AguiEmitter<T> {
    * known by its tool identity, and the run id is the only thing read from the result, which the
    * egress policy then drops as for any tool.
    *
-   * `index` is the record's position in the current read, which is what §13.19.2 decides a capture
-   * frontier against. The recorder sees every event and publishes none of them: it writes into the
-   * private journal only, which is why it hangs off the classification rather than the egress.
+   * `at` is the record's position in the current read, which is what §13.19.2 decides a capture
+   * frontier against, and the durable cursor it ends at, which is how the recorder recognises a
+   * record a failed pump makes it see twice. The recorder sees every event and publishes none of
+   * them: it writes into the private journal only, which is why it hangs off the classification
+   * rather than the egress.
    */
-  private classifyToolEvents(events: readonly AguiEvent[], payloadCalls: Record<string, boolean>, runCalls: Set<string>, index: number): { raw: AguiEvent[]; payloadEvents: AguiEvent[] } {
+  private classifyToolEvents(events: readonly AguiEvent[], payloadCalls: Record<string, boolean>, runCalls: Set<string>, at: { index: number; cursor: string }): { raw: AguiEvent[]; payloadEvents: AguiEvent[] } {
     const raw: AguiEvent[] = [];
     const payloadEvents: AguiEvent[] = [];
+    this.recorder?.observe(events, at.cursor, () => this.eligibleAt(at.index));
     for (const event of events) {
       raw.push(event);
-      this.recorder?.observe(event, () => this.eligibleAt(index));
       if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) {
         payloadCalls[event.toolCallId] = !isCotalPayloadExcludedTool(event.toolCallName);
         if (isCotalRunTool(event.toolCallName)) runCalls.add(event.toolCallId);

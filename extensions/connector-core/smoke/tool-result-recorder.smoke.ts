@@ -40,6 +40,7 @@ import {
   type AguiEvent,
 } from "../src/agui.js";
 import { AguiEmitter } from "../src/agui-emitter.js";
+import { TOOL_RESULT_ARGS_MAX_BYTES } from "../src/tool-result-recorder.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
 import { createClaudeMapper, type ClaudeEntry } from "../../connector-claude-code/src/agui-map.js";
@@ -622,6 +623,7 @@ try {
       ...call("t-over", INVOKE, over, MARK_RESULT),
       ...call("t-under", INVOKE, under, MARK_RESULT),
     );
+    c("2.5 the shipped bound is four times the content bound", TOOL_RESULT_ARGS_MAX_BYTES === ARGS_BOUND, TOOL_RESULT_ARGS_MAX_BYTES);
     await em.pump();
     const big = em.readToolResult({ threadId: THREAD, toolCallId: "t-over", consentIds: [CONSENT] });
     c("2.5 an argument stream past the bound records no result", big.state === "pending" && !("content" in big), big.state);
@@ -754,7 +756,7 @@ try {
 
   // A count floor, so a file that dies half-way cannot read as green: the harness prints the pass
   // tally either way, and "0 failed" from a run that executed nothing is the false green here.
-  const FLOOR = 100;
+  const FLOOR = 105;
   c(`the run executed at least ${FLOOR} cells`, pass >= FLOOR, pass);
 
   console.log(`tool-result-recorder smoke: ${pass} passed, ${fail} failed`);
