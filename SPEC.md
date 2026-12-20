@@ -8589,11 +8589,14 @@ so `changed` reports other hooks only. A send commits a revert the person has st
 session, as any prompt they type does. A person's own connected OpenCode chat is not served yet.
 Jcode, on releases 1.0.0 to 1.11.8 of a daemon the seat launched in this generation: `turn-started`
 from the idle pickup event naming the id, `inserted` from the same event at a history insertion
-point, and `handed-over` on the bridge's reply. Words still waiting when a turn ends wait for the next
-turn; they do not start one. A daemon counts as the seat's own while the bridge it launched still
-runs and each live daemon the private Jcode home's `servers.json` records carries that launch's own
-environment token; otherwise `session-steer` is off until the next launch. A person's own connected
-Jcode chat is not served: the Jcode Harness API does not say which daemon version is behind it.
+point, and `handed-over` on the bridge's reply. Only a bridge reply of kind `error` refuses. Words
+still waiting when a turn ends wait for the next turn; they do not start one. Before every send the
+connector checks the process listening on the daemon socket its bridge uses: it must carry the
+launch's own environment token, and its own executable must report a release in the range. Where the
+connector cannot find that process, `session-steer` is off. Presence follows at the next connect,
+attach or recovery, so a send can be refused while presence still shows it. A stopping seat refuses
+before it writes. A person's own connected Jcode chat is not served: the Jcode Harness API does not
+say which daemon version is behind it.
 Each later release is off until Cotal widens the range.
 
 Taking back a queued message is a separate native control, not part of this command.

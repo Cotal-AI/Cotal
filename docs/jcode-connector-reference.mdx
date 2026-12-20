@@ -317,22 +317,32 @@ one its user stopped, and the host closes that turn on its usual path.
 expected-turn guard, so a steer racing a turn's end can start a new turn in Jcode or enter the next
 one. Presence keeps `steer` false and `steer` calls answer `unimplemented`.
 
-It serves `session-steer` instead, on Jcode 1.0.0 to 1.11.8 as `jcode --version` reads the binary
-the seat launched, once the session is attached. Each send is one `soft_interrupt` that carries the
-request's id as `client_id`. The answer is `turn-started` when `soft_interrupt_injected` names that id
-in the session at `point: "turn_start"`, `inserted` when it names it at `B`, `C` or `D`, and
-`handed-over` when only the bridge's reply came within 10 s. The bridge's own `unknown_session` reply
-is a refusal; every other error is unknown. Words still queued when a turn ends wait for the next
-turn and do not start one. From 1.9.0 they can join after a tool call, and earlier at the next
-model request.
+It serves `session-steer` instead, on Jcode 1.0.0 to 1.11.8, once the session is attached. Each send
+is one `soft_interrupt` that carries the request's id as `client_id`. The answer is `turn-started`
+when `soft_interrupt_injected` names that id in the session at `point: "turn_start"`, `inserted` when
+it names it at `B`, `C` or `D`, and `handed-over` when only the bridge's reply came within 10 s. The
+connector waits the full 10 s: the SDK's own request timeout is not an answer. Only a reply of kind
+`error` with code `unknown_session` is a refusal; every other error, and any other reply that is not
+`ok`, is unknown. A seat that is stopping refuses before it writes.
 
-The connector serves it only on a daemon it launched. Before each send it checks that the bridge it
-spawned still runs and that every live daemon `servers.json` records in the private `JCODE_HOME`
-carries the launch's own `JCODE_COTAL_LAUNCH_IDENTITY` value. A daemon that was already running,
-which Jcode's bridge accepts when its own spawn fails, carries none, so `session-steer` answers
-`unimplemented` until the next launch and presence shows `sessionSteer` false from its next write. A bridge recovery turns it off until the session is
-attached again. A person's own connected Jcode chat does not serve it: the Harness API does not
-say which daemon version is behind it.
+Words still queued when a turn ends wait for the next turn and do not start one. Before 1.9.0, a
+queued message that is not urgent joins after all of a turn's tool calls, just before the next model
+request. From 1.9.0 it can also join between tool calls.
+
+The connector serves it only on a daemon it launched. Before every send it finds the process
+listening on the daemon socket its bridge connects to, from `/proc/net/unix` and the processes' open
+socket descriptors, and checks three things: the bridge it spawned still runs, that process carries
+the launch's own `JCODE_COTAL_LAUNCH_IDENTITY` value, and that process's own executable reports a
+release from 1.0.0 to 1.11.8. The release read is cached for that process. Jcode's bridge can start
+its daemon from a binary in the private home's `builds/` folder rather than the one the seat
+launched, and no Jcode setting is known to prevent that, so the release that counts is the daemon's own. A
+check that fails answers `unimplemented` with the reason. On a platform other than Linux the
+connector cannot find that process, so `session-steer` is off there.
+
+Presence follows the check at the next connect, attach or recovery, so a send can still be refused
+`not-executed` while presence shows `sessionSteer` true. A bridge recovery turns it off until the
+session is attached again. A person's own connected Jcode chat does not serve it: the Harness API
+does not say which daemon version is behind it.
 
 Jcode interactive sessions have no tool approval gate or permission mode: its safety queue serves
 ambient background runs only, and its bridge issues no permission prompts. The connector therefore
