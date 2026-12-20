@@ -1007,6 +1007,85 @@ test('continuity is not proven when no reading fell inside the switch', () => {
   assert.match(line(lines, 'c'), /: NOT PROVEN \(no reading during the switch\)$/);
 });
 
+// The fixed grid can miss the switch: run 50619586751 read "waiting other" at 30 s and "waiting none" at 60 s. One status-watch,
+// opened before the timer can fire, gets a push on every generation change (server.ts notifyStatusWatchers), so the switch is
+// seen as it happens. Its switch rows are kept apart from the fixed rows: (b) never sees them, and (c) grades them by its rule.
+const pushed = (at, extra = {}) => ({ at, service: 'old', generation: 'none', seatLifecycle: 'same', seatAlive: 'yes', seatPin: 'same', ...extra });
+const quiet = steady.map(item => ({ ...item, generation: item.at >= 60 ? 'none' : item.at >= 30 ? 'other' : item.generation === 'preparing' || item.generation === 'verifying' ? 'none' : item.generation }));
+test('the switch watch keeps only its preparing and verifying pushes and says whether it held, dropped or was unread', async () => {
+  const { switchWatch } = await grade();
+  const held = switchWatch();
+  for (const row of [pushed(-20), pushed(-3, { generation: 'preparing' }), pushed(-1, { generation: 'verifying' }), pushed(2, { service: 'new' })]) held.push(row);
+  held.stop();
+  assert.deepEqual(held.result(), { word: 'watch held', rows: [pushed(-3, { generation: 'preparing' }), pushed(-1, { generation: 'verifying' })] });
+  held.closed();
+  assert.equal(held.result().word, 'watch held', 'our own close after the stop is not a drop');
+  const dropped = switchWatch();
+  dropped.push(pushed(-20)); dropped.push(pushed(-3, { generation: 'preparing' })); dropped.closed(); dropped.stop();
+  assert.deepEqual(dropped.result(), { word: 'watch dropped', rows: [pushed(-3, { generation: 'preparing' })] });
+  const never = switchWatch();
+  never.closed();
+  assert.deepEqual(never.result(), { word: 'unread', rows: [] }, 'no first push: the watch never opened');
+  const unfinished = switchWatch();
+  unfinished.push(pushed(-20)); unfinished.push(pushed(-3, { generation: 'preparing' })); unfinished.stop();
+  assert.equal(unfinished.result().word, 'unread', 'held to the end, but its last push was not the service on N+1 with no generation waiting');
+  const late = switchWatch();
+  late.stop(); late.push(pushed(1, { generation: 'preparing' }));
+  assert.deepEqual(late.result().rows, [], 'nothing is kept after the stop');
+});
+
+test('a switch only the watch saw proves (c), and the fixed lines and (b) stay as they were', async () => {
+  const watch = { word: 'watch held', rows: [pushed(-3, { generation: 'preparing' }), pushed(-1, { generation: 'verifying' })] };
+  const without = gradeReceipt(timer({ rows: quiet }));
+  const lines = gradeReceipt(timer({ rows: quiet, watch }));
+  assert.match(line(without, 'c'), /: NOT PROVEN \(no reading during the switch\)$/);
+  assert.match(line(lines, 'c'), /: PASS$/);
+  assert.equal(line(lines, 'b'), line(without, 'b'), '(b) never sees the watch rows');
+  assert.ok(lines.includes('readings during the switch: 0'));
+  assert.ok(lines.includes('switch readings: 2 (watch)'));
+  assert.ok(lines.includes('switch watch: watch held'));
+  assert.ok(lines.includes('watch switch rows: same 2, bridged by process pin 0'));
+  assert.ok(lines.includes('seat readings: same 7'), 'the fixed seat count is unchanged');
+});
+
+test('watch rows are graded by the (c) rule: a changed seat fails, and a cached row with no agents field passes only when bridged', async () => {
+  const rows = [pushed(-3, { generation: 'preparing' }), pushed(-2, { generation: 'verifying', seatLifecycle: 'no-agents-field' }), pushed(-1, { generation: 'verifying' })];
+  const bridged = gradeReceipt(timer({ rows: quiet, watch: { word: 'watch held', rows } }));
+  assert.match(line(bridged, 'c'), /: PASS$/);
+  assert.ok(bridged.includes('watch switch rows: same 2, bridged by process pin 1'), 'a pass built on bridged rows shows');
+  const unpinned = rows.map((item, index) => index === 1 ? { ...item, seatPin: 'unread' } : item);
+  assert.match(line(gradeReceipt(timer({ rows: quiet, watch: { word: 'watch held', rows: unpinned } })), 'c'),
+    /: NOT PROVEN \(no agents field at -2 s \(watch\), and the seat process pin was not read\)$/);
+  const changed = rows.map((item, index) => index === 0 ? { ...item, seatLifecycle: 'changed' } : item);
+  assert.match(line(gradeReceipt(timer({ rows: quiet, watch: { word: 'watch held', rows: changed } })), 'c'), failing('seat lifecycle changed at -3 s (watch)'));
+  const gone = rows.map((item, index) => index === 2 ? { ...item, seatAlive: 'no' } : item);
+  assert.match(line(gradeReceipt(timer({ rows: quiet, watch: { word: 'watch held', rows: gone } })), 'c'), failing('seat not alive at -1 s (watch)'));
+});
+
+test('a watch that dropped or was unread before any switch push keeps (c) NOT PROVEN, even when a fixed reading caught the switch', async () => {
+  for (const word of ['watch dropped', 'unread']) {
+    const lines = gradeReceipt(timer({ watch: { word, rows: [] } }));
+    assert.ok(lines.includes('readings during the switch: 2'));
+    assert.match(line(lines, 'c'), new RegExp(`: NOT PROVEN \\(switch watch ${word === 'unread' ? 'unread' : 'dropped'} before any switch push\\)$`));
+    assert.ok(lines.includes(`switch watch: ${word}`));
+  }
+  const after = gradeReceipt(timer({ rows: quiet, watch: { word: 'watch dropped', rows: [pushed(-3, { generation: 'preparing' })] } }));
+  assert.match(line(after, 'c'), /: PASS$/, 'a drop after a switch push is recorded and graded by its rows');
+  assert.ok(after.includes('switch watch: watch dropped'));
+  assert.match(line(gradeReceipt(timer()), 'c'), /: PASS$/, 'a receipt with no watch grades as before');
+});
+
+test('the proof opens the watch before the move can start, stops it after the fixed grid, and hands its rows to the grade', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  const opened = proof.indexOf('const watch = await openSwitchWatch(');
+  assert.ok(opened > 0 && opened < proof.indexOf('const authority = await move(route'), 'opened before the timer is shortened');
+  const grid = proof.indexOf('for (const seconds of readingTimes)');
+  assert.ok(proof.indexOf('watch.stop();') > grid, 'held through the fixed grid');
+  assert.ok(proof.includes("op: 'status-watch'"));
+  assert.ok(proof.includes('gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults, watch: watch.result() } : {})'));
+});
+
 // A status answer that carried no agents field is counted on its own line, apart from continuity, so its return shows.
 test('the readings whose status had no agents field are counted on their own line', () => {
   assert.ok(gradeReceipt(timer()).includes('readings whose status had no agents field: 0'));
