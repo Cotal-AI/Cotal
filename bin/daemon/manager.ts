@@ -7,7 +7,7 @@ import { launchPinned, supervisorLaunchArgs } from "./manager-supervisor.js";
 import { linuxSupervisorPins } from "./manager-host-linux.js";
 import { ManagerStartProgress, managerStartupSilenceMs } from "./manager-start-progress.js";
 import { retainedManagerRuntime } from "./manager-runtime-node.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff } from "./manager-adoption.js";
 import { hostedAgentInventory, preparedEvidence, prepareHostedHandoff, prepareHostedManagerCleanup, prepareHostedManagerRoot, recoverHostedManagerCleanup, repairHostedManagerCleanup, refreshHostedConnectors, retainedManagerSpaces, retryHostedManagerAdoption } from "./manager-hosted-ops.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
@@ -1247,6 +1247,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     prepareHandoff: () => prepareHostedHandoff(independentUnits, () => generationPending,
       () => { handoffPending = generationPending = true; }, () => { handoffPending = false; resumeGenerationActivity(); }, live, blockedUnits),
     abortHandoff() { handoffPending = false; resumeGenerationActivity(); },
+    verifyHandoff: () => verifyHostedHandoff(live, blockedUnits),
     start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && (child instanceof ManagerUnit ? child.connected : child.exitCode === null && child.signalCode === null); },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),

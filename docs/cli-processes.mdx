@@ -1817,6 +1817,17 @@ The daemon replies with a `status` event carrying the request `id` and the statu
 Manager state, hosted agent inventory, update status or pending generation changes. The stream
 ends when the connection closes.
 
+A Windows setup that finds live seats can stop the service and keep its hosted Managers running for
+the new service to adopt. It sends `daemon-retain-stop` on one connection. That request checks that
+every hosted Manager is a separate unit the next service can adopt, and holds that handoff on the
+connection for up to 120 seconds. `daemon-retain-stop` with `commit: true` on the same connection
+checks the handoff again and closes the service with the Managers left running. A refusal leaves the
+service running: `HANDOFF_UNAVAILABLE` when the Managers cannot be kept or another connection holds
+the handoff, `HANDOFF_NOT_HELD` for a commit on a connection without a hold, and `HANDOFF_CHANGED`
+when the second check fails. Closing the connection releases the hold. Like `daemon-stop`, it is
+refused by a daemon without a verified native launch. Setup reports code 20 with outcome
+`agents-not-kept` when the service cannot keep the agents, and changes nothing.
+
 An updater can send `managers-prepare-restart` with `checkWorkflowsOnly: true` before asking to stop
 agents. This request reads the hosted Managers and acquires no restart fence. A live or recovering
 workflow replies `GENERATION_PENDING`. Its message and remedy identify the workflow and space.

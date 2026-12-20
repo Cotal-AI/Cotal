@@ -456,6 +456,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     },
     generationSeats: managers.generationSeats,
     prepareHostedHandoff: async () => { await resumed; return managers.prepareHandoff(); },
+    verifyHeldHandoff: () => managers.verifyHandoff(),
     abortHostedHandoff: managers.abortHandoff,
     generationPending(installed: string | undefined, waiting = "preparing activation", meta?: DaemonGenerationMeta) {
       if (!installed) { generation = undefined; notifyStatusWatchers(); return; }

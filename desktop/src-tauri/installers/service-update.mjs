@@ -48,6 +48,9 @@ let modules;
 let prepared = false;
 let committed = false;
 let paused = false;
+// The live seats that refused a full stop, and whether the stop that keeps their Managers has begun.
+let keeping = 0;
+let retaining = false;
 let skippedProcesses = [];
 let executableNames = [];
 function outcome(code, message, name = code === 0 ? 'updated' : 'refused', activeAgents = 0) {
@@ -120,7 +123,7 @@ function createServiceRequester(socket) {
       const timer = setTimeout(() => {
         expired.add(id);
         pending.finish(new Error("timed out waiting for the daemon's reply"));
-      }, op === 'daemon-stop' && !commit ? 70_000 : 25_000);
+      }, (op === 'daemon-stop' || op === 'daemon-retain-stop') && !commit ? 70_000 : 25_000);
       pending = { id, finish: (error, value) => {
         clearTimeout(timer);
         pending = undefined;
@@ -407,10 +410,16 @@ try {
         state.oldBirth = modules.lifetime.processBirth(status.pid);
         if (!state.oldBirth || !native.enabled) throw new Error('The service lifetime or enabled state could not be confirmed.');
         prepared = true;
-        await request('managers-prepare-restart');
+        try { await request('managers-prepare-restart'); }
+        catch (error) {
+          if (error.code !== 'SEATS_ACTIVE') throw error;
+          keeping = Number(/holds (\d+) active seat/.exec(error.message)?.[1] ?? 1);
+        }
         census(status.pid);
-        // Unsupported old versions refuse rather than substituting task termination.
-        await request('daemon-stop');
+        // Unsupported old versions refuse rather than substituting task termination. Live seats are kept
+        // only by a stop that retains their Managers; a service that cannot do that is refused, never stopped.
+        retaining = keeping > 0;
+        await request(retaining ? 'daemon-retain-stop' : 'daemon-stop');
         state.running = true;
       } else {
         census();
@@ -421,7 +430,12 @@ try {
       task('disable');
       if (socket) {
         committed = true;
-        await request('daemon-stop', true);
+        try { await request(retaining ? 'daemon-retain-stop' : 'daemon-stop', true); }
+        catch (error) {
+          // A coded refusal is the service's answer that it did not stop; a lost reply proves nothing.
+          if (retaining && typeof error.code === 'string') committed = false;
+          throw error;
+        }
         socket.destroy(); socket = undefined;
         await waitDead();
       }
@@ -438,11 +452,13 @@ try {
   const active = error.code === 'SEATS_ACTIVE' ? Number(/holds (\d+) active seat/.exec(error.message)?.[1] ?? 1) : 0;
   let recovery = '';
   try {
-    if (prepared && !committed && socket) await request('managers-abort-restart');
+    // A refused prepare already released its fence, and a retaining stop's hold ends with this connection.
+    if (prepared && !committed && socket && !keeping) await request('managers-abort-restart');
     if (paused && !committed && state.taskEnabled) task('enable');
     if (!committed && state?.phase === 'preparing') rmSync(stateFile, { force: true });
     if (committed && mode === 'prepare') { await waitDead(); await finish(true); recovery = ' The previous service was restored.'; }
   } catch (rollback) { recovery = ` Recovery was not confirmed: ${rollback.message}. Run the installer again.`; }
   const unsupported = error.code === 'UNKNOWN_OP' ? ' This older service has no graceful stop request. After stopping its agents, run cotal daemon uninstall --yes with the old installed CLI, then run setup again.' : '';
-  outcome(active ? 20 : committed ? 22 : 21, `${active ? `${active} agent(s) are running. Stop them and choose Retry. ` : ''}${error.message}${unsupported}${recovery}`,'refused',active);
+  if (retaining && !committed) outcome(20, `${keeping} agent(s) are running, and this update couldn't keep them running. Nothing was changed. Stop them and choose Retry. Details: ${error.message}${recovery}`, 'agents-not-kept', keeping);
+  else outcome(active ? 20 : committed ? 22 : 21, `${active ? `${active} agent(s) are running. Stop them and choose Retry. ` : ''}${error.message}${unsupported}${recovery}`,'refused',active);
 } finally { socket?.destroy(); }

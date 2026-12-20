@@ -304,6 +304,7 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (updateStoppedPartway(receipt)) return `Cotal ${receipt.target} stopped partway through installing, so its background service is off. Choose Install again to finish.`;
   if (receipt.phase === "failed" && (receipt.code === 20 || receipt.code === undefined && /^Setup code 20:/.test(receipt.reason ?? ""))) {
     if (receipt.outcome === "agents-unreadable") return "This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.";
+    if (receipt.outcome === "agents-not-kept") return `Cotal ${receipt.target} wasn't installed because the update couldn't keep your running agents going. Nothing changed. ${automatic === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running."}`;
     const names = receipt.blocking?.filter(item => item.kind === "agent").map(item => item.name) ?? [];
     const cause = names.length === 1 ? `${names[0]} was` : names.length > 1 ? `${names.length} agents (${names.join(", ")}) were` : "an agent was";
     return `Cotal ${receipt.target} wasn't installed because ${cause} using files it replaces. Nothing changed. ${automatic === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running."}`;
