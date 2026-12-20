@@ -839,6 +839,52 @@ function deliverySeat() {
   check("control: no deferred end, no write: the gate holds no prompt", !gate.holdsEnd(() => {}));
 }
 
+// ── a prompt waiting for a deferred end is dropped when that end is not one to post after (AA4) ──
+{
+  // A once task waits for A's deferred end, then the session is deleted: A's end is written before
+  // offline, and the waiting drive never runs, so nothing is claimed or posted into the deleted session.
+  const d = deletionSeat();
+  await d.presence.setStatus("working");
+  d.setInFlight(1);
+  d.gate.acquired("running");
+  await d.gate.turnEnded();
+  const posted: string[] = [];
+  check("the once task's drive meets the deferred end and waits", d.gate.holdsEnd(() => { posted.push("once-B"); }));
+  await d.event({ type: "session.deleted", data: { sessionID: "ses_1" } }, { sessionID: "ses_1" });
+  check("the session's deletion writes A's end before offline and runs no waiting drive",
+    JSON.stringify(d.published) === '["working","idle","offline"]' && JSON.stringify(d.yielded) === '["goal-1:done"]' && posted.length === 0,
+    { published: d.published, yielded: d.yielded, posted });
+}
+{
+  // A deferred end dropped by a start: its waiter is dropped too, and a later end does not run it.
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, async () => {}, async () => {});
+  await gate.turnEnded();
+  let ran = 0;
+  gate.holdsEnd(() => { ran++; });
+  gate.executionStarted();
+  check("a start drops the deferred end, and the gate holds nothing after it", !gate.holdsEnd(() => {}));
+  await gate.turnEnded();
+  inFlight = 0;
+  gate.settled(undefined);
+  await settleAll();
+  check("the waiter of the dropped end does not run at a later end's write", ran === 0, ran);
+}
+{
+  // Control: an end written normally runs its waiters once.
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, async () => {}, async () => {});
+  await gate.turnEnded();
+  let ran = 0;
+  gate.holdsEnd(() => { ran++; });
+  inFlight = 0;
+  gate.settled(undefined);
+  await settleAll();
+  gate.settled(undefined);
+  await settleAll();
+  check("control: an end written normally runs its waiter once", ran === 1, ran);
+}
+
 // ── a delivered prompt is sent, whatever its POST answer (Z3) ──
 {
   // As plugin2's commit: the delivery clears the boot text or the mention flag of the prompt it sent.

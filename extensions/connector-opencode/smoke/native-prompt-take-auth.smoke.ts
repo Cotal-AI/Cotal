@@ -5,7 +5,9 @@
  * and driven nowhere. The user's next prompt takes it and carries it, and the end of that turn acks
  * it, so no later turn carries it again. On 2.x, a turn that ends while that prompt is taking the
  * request does not drive it a second time, and a prompt the host refuses after its hook does not keep
- * the next arrival from being driven.
+ * the next arrival from being driven. While a turn end waits for a session steer's answer, the
+ * plugin's own drive takes no role request and posts no owner's turn; both go out once the end is
+ * written, and with nothing waiting they go out at once.
  *
  * Run: pnpm smoke:opencode-native-prompt-take:auth   (needs `nats-server` on PATH; local-only)
  * Graded: node scripts/mutation-proof.mjs --config extensions/connector-opencode/smoke/mutations/native-prompt-take-auth.json
@@ -13,17 +15,19 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AGENT_ENDPOINT,
   CotalEndpoint,
   createSpaceAuth,
   isReachable,
   mintCreds,
   mintLifecycleUid,
   newIdentity,
+  processRuntime,
   provisionAgent,
   serverConfig,
   setupSpaceStreams,
@@ -55,6 +59,15 @@ const basic = `Basic ${Buffer.from("opencode:smoke-secret").toString("base64")}`
 const driven: string[] = [];
 const driven2: string[] = [];
 let session2 = false;
+const steers: { body: { id?: string; text?: string }; res: ServerResponse }[] = [];
+const order: string[] = []; // steer answers, the seat's presence and prompt posts, in the order seen
+const answerSteer = (): void => {
+  const s = steers.shift();
+  if (!s) return;
+  order.push("steer-answered");
+  s.res.writeHead(200, { "content-type": "application/json" })
+    .end(JSON.stringify({ data: { id: s.body.id, sessionID: SID2, type: "user", delivery: "steer", payload: { text: s.body.text } } }));
+};
 const oc = createServer((req, res) => {
   if (req.headers.authorization !== basic) return void res.writeHead(401).end();
   let raw = "";
@@ -72,7 +85,11 @@ const oc = createServer((req, res) => {
       return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: SID2 } }));
     }
     if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
-      driven2.push(raw ? ((JSON.parse(raw) as { text?: string }).text ?? "") : "");
+      const body = raw ? (JSON.parse(raw) as { id?: string; text?: string; delivery?: string }) : {};
+      // A session steer is held unanswered, so it stays in flight until the cell answers it.
+      if (body.delivery === "steer") return void steers.push({ body, res });
+      driven2.push(body.text ?? "");
+      order.push(`post:${body.text ?? ""}`);
       res.writeHead(204).end();
       return void deliverPrompt(SID2, raw ? JSON.parse(raw) : undefined);
     }
@@ -207,6 +224,101 @@ try {
     drove4 && driven2.some((t) => t.includes(text4) && t.includes(text3)),
     { driven: driven2.slice(before3), status: await sender.anycastStatus(sent4.ack.seq) },
   );
+  await dispose2?.();
+  dispose2 = undefined;
+  ctx2.end();
+
+  // ── 4. a turn end deferred by a session steer holds every prompt, the take and an owner's turn included ──
+  // A seat that serves session-steer, through the shipped plugin. Its owner's static caller sends a
+  // steer that OpenCode leaves unanswered, so a turn that ends meanwhile is deferred until the answer.
+  console.log("[4] on 2.x, a turn end deferred by a session steer holds the take and the owner's turn until it is written");
+  const ident3 = newIdentity();
+  const uid3 = mintLifecycleUid();
+  const credsFile3 = join(dir, "holder3.creds");
+  writeFileSync(credsFile3, await provisionAgent(mgr, auth, ident3, { subscribe: [], allowSubscribe: [], allowPublish: [], role: "steerer", lifecycleUid: uid3 }), { mode: 0o600 });
+  launchEnv("oc2_steerer", ident3.id, uid3, "steerer", credsFile3);
+  process.env.COTAL_OPENCODE_VERSION = "opencode v2.4.3";
+  delete (globalThis as { __cotalOpencodeSetup?: boolean }).__cotalOpencodeSetup;
+  const ctx3 = fakeOpenCode2Context();
+  ctx2 = ctx3;
+  dispose2 = await bootPlugin2(ctx3);
+  const seatRow = () => sender.getRoster().find((p) => p.card.name === "oc2_steerer");
+  check("4 precondition: the seat advertises session-steer", await until(() => seatRow()?.agentEndpoint?.sessionSteer === true, 15_000), seatRow()?.agentEndpoint);
+  const ownerUid = mintLifecycleUid();
+  const ownerIdent = newIdentity();
+  const owner = new CotalEndpoint({ space, servers, lifecycleUid: ownerUid,
+    creds: () => mintCreds(auth, ownerIdent, "agent-caller", { lifecycleUid: ownerUid }),
+    card: { id: ownerIdent.id, name: "owner-caller", kind: "endpoint" }, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false });
+  owner.on("error", () => {});
+  await owner.start();
+  stops.push(() => owner.stop());
+  const row = seatRow()!;
+  const at = { owner: row.card.owner ?? "local", actor: ident3.id, uid: uid3, runtimeId: row.runtime?.id ?? processRuntime(uid3).id };
+  const callOwner = (command: string, args: Record<string, unknown>) =>
+    owner.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: at, command, authority: "owner", args, deadlineMs: 20_000 }).catch((e: unknown) => e);
+  let seq3 = 0;
+  const feed3 = (type: string) => ctx3.feed({ type, durable: { aggregateID: SID2, seq: ++seq3 }, data: { sessionID: SID2 } });
+  const posts = (t: string) => order.filter((o) => o.startsWith("post:") && o.includes(t)).length;
+  const steerKey = () => randomUUID().replace(/-/g, "");
+  // Ends the running turn and the one re-prompt a role request's turn earns when it sent no reply.
+  const endAll = async (): Promise<void> => {
+    for (let i = 0; i < 4; i++) { feed3("session.execution.succeeded"); await sleep(400); }
+  };
+  // A native turn runs, a steer goes out and stays unanswered, and the turn ends: its end is deferred.
+  const deferEnd = async (): Promise<boolean> => {
+    const before = steers.length;
+    feed3("session.execution.started");
+    await sleep(200);
+    void callOwner("session-steer", { text: "steer while the turn runs", key: steerKey() });
+    const inFlight = await until(() => steers.length > before, 8000);
+    feed3("session.execution.succeeded");
+    await sleep(300);
+    return inFlight;
+  };
+
+  // AA1: an anycast role request that arrives while the end is deferred is not taken.
+  const text5 = "role request sent while a turn end is deferred";
+  const deferred5 = await deferEnd();
+  const sent5 = await sender.anycastAttributed("steerer", text5);
+  await sleep(1500);
+  const held5 = await sender.anycastStatus(sent5.ack.seq);
+  check("4a while the end is deferred, the role request is not taken and no prompt carries it",
+    deferred5 && held5.state === "waiting" && posts(text5) === 0, { deferred5, held5, order });
+  answerSteer();
+  const drove5 = await until(() => posts(text5) > 0, 8000);
+  await sleep(500);
+  const taken5 = await sender.anycastStatus(sent5.ack.seq);
+  check("4b once the steer is answered and the end written, the request is taken and posted once, after the answer",
+    drove5 && taken5.state === "taken" && posts(text5) === 1 && order.indexOf("steer-answered") < order.findIndex((o) => o.includes(text5)), { taken5, order });
+
+  // Control: with nothing deferred, the take and the post happen as before.
+  await endAll();
+  const text6 = "role request sent with nothing deferred";
+  const sent6 = await sender.anycastAttributed("steerer", text6);
+  const drove6 = await until(() => posts(text6) > 0, 8000);
+  const taken6 = await sender.anycastStatus(sent6.ack.seq);
+  check("4c control: with nothing deferred, the role request is taken and posted at once", drove6 && taken6.state === "taken" && posts(text6) === 1, { taken6, order });
+  await endAll();
+
+  // AA3: an owner's turn queued while the end is deferred waits for the end too.
+  const text7 = "the owner's turn while an end is deferred";
+  const deferred7 = await deferEnd();
+  const turn7 = callOwner("turn", { text: text7 });
+  await sleep(1500);
+  check("4d while the end is deferred, the owner's queued turn is not posted", deferred7 && posts(text7) === 0, { deferred7, order });
+  const answeredAt = order.length;
+  answerSteer();
+  const drove7 = await until(() => posts(text7) > 0, 8000);
+  await sleep(500);
+  check("4e once the end is written, the owner's turn is posted once, after the steer's answer",
+    drove7 && posts(text7) === 1 && order.findIndex((o) => o.includes(text7)) > answeredAt, { order, turn: await turn7 });
+
+  // Control: with nothing deferred, the owner's turn is dispatched as before.
+  feed3("session.execution.started");
+  await endAll();
+  const text8 = "the owner's turn with nothing deferred";
+  void callOwner("turn", { text: text8 });
+  check("4f control: with nothing deferred, the owner's turn is posted at once", await until(() => posts(text8) === 1, 8000), order);
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {
@@ -214,6 +326,7 @@ try {
   await dispose2?.().catch(() => {});
   ctx2?.end();
   for (const stop of stops.reverse()) { try { await stop(); } catch { /* ignore */ } }
+  oc.closeAllConnections();
   oc.close();
   srv.kill("SIGKILL");
   rmSync(dir, { recursive: true, force: true });

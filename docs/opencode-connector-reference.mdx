@@ -612,8 +612,10 @@ under its own id, and the prompt counts as taken only when OpenCode delivers tha
 (`session.inbox.delivered`): an answered post means only that OpenCode admitted it, and an
 execution's start covers the whole session. If OpenCode cancels the item (`session.inbox.cancelled`)
 or the session is deleted before delivery, the prompt is abandoned as a failed post: its workflow
-turns are released and never end `done`, and the waiting end goes out. The next prompt is posted
-only once that end is written. Deleting the seat's own session
+turns are released and never end `done`, and the waiting end goes out. While an end waits or is
+being written, the seat posts nothing, an owner's turn or command included, and takes no role
+request from its inbox; it goes on once the end is written. A deleted session drops what waited, so
+nothing is posted into it. Deleting the seat's own session
 takes it `offline`, last, and never back to `idle`, also when the deletion arrives before the seat has
 adopted that session; a deletion of any other session changes nothing. The seat keeps at most 16
 deletions from before adoption; if more arrive, it can't show the adopted session is alive, so it goes
