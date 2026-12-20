@@ -1371,7 +1371,8 @@ try {
     // THE COUNT IS THE JOURNAL'S. Two evictions fit this journal's bound of two; the third pushes
     // the first call out of the shadow of its evicted entry, and its START opens again.
     {
-      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 2 }) });
+      const journal = new ToolResultJournal({ maxEntries: 2 });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
       for (const id of ["s-94", "s-94-b", "s-94-c"]) r.observe([start(id)], `s94-${id}`, () => [CONSENT]);
       r.observe([start("s-94")], "s94-under", widened);
       const under = later(r, "s-94").state;
@@ -1383,7 +1384,99 @@ try {
         under === "missing" && over === "pending",
         { under, over },
       );
-      c("9 CONTROL and that journal still holds only its two entries", r.read({ threadId: THREAD, toolCallId: "s-94-e", consentIds: [CONSENT] }).state === "pending");
+      // The shadows are held BESIDE the entries, so the entry count is still the built one. Read
+      // as a count, not as one call's state: a journal holding three or three hundred answers
+      // `pending` for that one call just the same.
+      const held = journal.size();
+      const roomier = new ToolResultJournal({ maxEntries: 3 });
+      const roomierRecorder = new ToolResultRecorder({ threadId: THREAD, journal: roomier });
+      for (const id of ["s-95", "s-95-b", "s-95-c"]) roomierRecorder.observe([start(id)], `s95-${id}`, () => [CONSENT]);
+      c(
+        "9 the shadows are not entries: a journal built for two holds exactly two full entries after all of it, and one built for three holds exactly three",
+        held === 2 && roomier.size() === 3,
+        { held, roomier: roomier.size() },
+      );
+    }
+
+    // EVERY REMOVAL BEFORE RETENTION LEAVES SOMETHING THAT REFUSES A REPEATED START. The three
+    // ways an entry can go early are the count, a revocation that empties its audience, and a
+    // drop that marks it spent. Each is driven here against the same claim, with the one removal
+    // that must NOT refuse, retention, as the control inside the cell.
+    {
+      let clock = 1_000;
+      const now = () => clock;
+      const journal = new ToolResultJournal({ maxEntries: 2, retentionMs: 10_000, now });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
+      const reopened = (id: string, tag: string): string => {
+        r.observe([start(id)], tag, widened);
+        return later(r, id).state;
+      };
+      // Count: a third call evicts the first.
+      r.observe([start("x-count")], "x-count-a", () => [CONSENT]);
+      r.observe([start("x-count-b")], "x-count-b", () => [CONSENT]);
+      r.observe([start("x-count-c")], "x-count-c", () => [CONSENT]);
+      const afterCount = reopened("x-count", "x-count-again");
+      // Revocation: the only consent on a running call is revoked. It is a consent of its own, so
+      // the count below is this one call and the other entries are left alone.
+      r.observe([start("x-revoked")], "x-revoked-a", () => ["consent-only-here"]);
+      const removed = r.revoke("consent-only-here");
+      const afterRevoke = reopened("x-revoked", "x-revoked-again");
+      // Abandon: a dropped call whose entry is still there is marked spent.
+      r.observe([start("x-spent")], "x-spent-a", () => [CONSENT]);
+      r.observe([toolCallArgs({ toolCallId: "x-spent", delta: "{not json", timestamp: 3 }), toolCallResult({ messageId: "x-spent#m", toolCallId: "x-spent", content: MARK_RESULT, timestamp: 5 })], "x-spent-b", () => [CONSENT]);
+      const afterSpent = reopened("x-spent", "x-spent-again");
+      // CONTROL, the removal that must NOT refuse: past retention the call is let go.
+      r.observe([start("x-aged")], "x-aged-a", () => [CONSENT]);
+      clock += 10_001;
+      const afterRetention = reopened("x-aged", "x-aged-again");
+      c(
+        "9 every removal before retention leaves a repeat of the START refused and the call missing, by the count, by a revocation and by a spent mark alike, while past retention the call opens again",
+        afterCount === "missing" && afterRevoke === "missing" && afterSpent === "missing" && afterRetention === "pending",
+        { afterCount, afterRevoke, afterSpent, afterRetention, removed },
+      );
+      c("9 and the revocation reported the entry it deleted", removed === 1, removed);
+    }
+
+    // THE REVOCATION ORDERING IN FULL: a running call, its only consent revoked, a second consent
+    // placed, then the call's START replayed before its arguments and result arrive.
+    {
+      const journal = new ToolResultJournal();
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
+      r.observe([start("v-1")], "v1-a", () => [CONSENT]);
+      c("9 revocation: the call is live for its own consent first", r.read({ threadId: THREAD, toolCallId: "v-1", consentIds: [CONSENT] }).state === "pending");
+      r.revoke(CONSENT);
+      // The later consent's frontier admits the replayed START, and the journal refuses it anyway.
+      r.observe([start("v-1")], "v1-replay", () => [OUTSIDER]);
+      r.observe([toolCallArgs({ toolCallId: "v-1", delta: COORDINATES, timestamp: 3 }), toolCallResult({ messageId: "v-1#m", toolCallId: "v-1", content: MARK_RESULT, timestamp: 5 })], "v1-result", () => [OUTSIDER]);
+      const toLater = r.read({ threadId: THREAD, toolCallId: "v-1", consentIds: [OUTSIDER] });
+      const toRevoked = r.read({ threadId: THREAD, toolCallId: "v-1", consentIds: [CONSENT] });
+      // CONTROL: a call that never existed opens for the later consent in the same recorder.
+      r.observe([start("v-2")], "v2-a", () => [OUTSIDER]);
+      const fresh = r.read({ threadId: THREAD, toolCallId: "v-2", consentIds: [OUTSIDER] }).state;
+      c(
+        "9 revocation: a START replayed after a later consent's frontier opens nothing, that consent never reads the result, the revoked consent reads missing too, and a call that never existed still opens",
+        toLater.state === "missing" && !JSON.stringify(toLater).includes(MARK_RESULT) && toRevoked.state === "missing" && fresh === "pending",
+        { toLater: toLater.state, toRevoked: toRevoked.state, fresh },
+      );
+      c("9 revocation: neither answer carries anything beyond the state", Object.keys(toLater).join(",") === "state" && Object.keys(toRevoked).join(",") === "state", { toLater: Object.keys(toLater), toRevoked: Object.keys(toRevoked) });
+    }
+
+    // The class is closed by construction: every removal of an entry goes through one of the two
+    // named paths, so a removal added later cannot quietly skip the shadow. Source-read, because
+    // what it checks is that no THIRD removal site exists.
+    {
+      const source = readFileSync(join(ROOT, "extensions/connector-core/src/tool-result-journal.ts"), "utf8");
+      const lines = source.split("\n");
+      const removals = lines.map((line, i) => ({ line: line.trim(), n: i + 1 })).filter((l) => l.line.includes("#entries.delete("));
+      const inside = (n: number): boolean => {
+        const header = lines.slice(0, n).reverse().find((l) => /^\s{2}#\w+\(/.test(l)) ?? "";
+        return header.trim().startsWith("#retire(") || header.trim().startsWith("#expire(");
+      };
+      c(
+        "9 (source-read, not exercised) every entry removal is inside #retire or #expire, so no third site can drop an entry without deciding about the shadow",
+        removals.length === 2 && removals.every((r2) => inside(r2.n)),
+        removals,
+      );
     }
   }
 
