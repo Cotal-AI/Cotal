@@ -9,7 +9,7 @@ import { mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { MCP_CONSENT_ENV, mcpConsent, mcpConsentEnv, mcpConsentPath, setMcpConsent, withoutMcpConsent } from "../src/mcp-consent.js";
+import { MCP_CONSENT_ENV, decideLaunchConsent, mcpConsent, mcpConsentEnv, mcpConsentPath, setMcpConsent, withoutMcpConsent } from "../src/mcp-consent.js";
 
 const { check, finish } = createSuite();
 const home = mkdtempSync(join(tmpdir(), "cotal-mcp-consent-"));
@@ -30,4 +30,17 @@ setMcpConsent(true, home);
 check("a foreground launch from an env carrying 1 pins 0, with the setting on (control: a Manager launch with the setting on pins 1)",
   withoutMcpConsent({ [MCP_CONSENT_ENV]: "1", KEEP: "x" })[MCP_CONSENT_ENV] === "0" && withoutMcpConsent({ KEEP: "x" }).KEEP === "x"
   && withoutMcpConsent(undefined)[MCP_CONSENT_ENV] === "0" && mcpConsentEnv(home)[MCP_CONSENT_ENV] === "1");
+{
+  // One decision per launch: prepared options that carried true, materialized after the consent
+  // turned off, pass no copy and pin 0; the value in the options and the pin always agree.
+  setMcpConsent(true, home);
+  const prepared = decideLaunchConsent({ role: "x" } as { role: string; mcpFromCloud?: boolean }, home).opts;
+  setMcpConsent(false, home);
+  const late = decideLaunchConsent(prepared, home);
+  setMcpConsent(true, home);
+  const same = decideLaunchConsent(prepared, home);
+  check("a launch prepared with the consent on and materialized after it turned off passes no copy and pins 0 (control: unchanged consent passes the copy and pins 1)",
+    prepared.mcpFromCloud === true && late.opts.mcpFromCloud === false && late.env[MCP_CONSENT_ENV] === "0"
+    && same.opts.mcpFromCloud === true && same.env[MCP_CONSENT_ENV] === "1" && same.opts.role === "x");
+}
 finish();

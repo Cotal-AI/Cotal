@@ -41,7 +41,20 @@ export function setMcpConsent(allow: boolean, home: string = homeCotalDir()): vo
 
 /** The seat env the Manager adds at launch: the consent as it reads now. */
 export function mcpConsentEnv(home: string = homeCotalDir()): Record<string, string> {
-  return { [MCP_CONSENT_ENV]: mcpConsent(home) ? "1" : "0" };
+  return consentPin(mcpConsent(home));
+}
+
+/** The seat env for one consent value. */
+export function consentPin(allowed: boolean): Record<string, string> {
+  return { [MCP_CONSENT_ENV]: allowed ? "1" : "0" };
+}
+
+/** One consent decision for one launch: read the setting once, at final materialization, and give
+ *  the same value to the launch options (which decide the launch copy of saved servers) and to the
+ *  seat env pin, so the two can never disagree. */
+export function decideLaunchConsent<T extends { mcpFromCloud?: boolean }>(opts: T, home: string = homeCotalDir()): { opts: T; env: Record<string, string> } {
+  const allowed = mcpConsent(home);
+  return { opts: { ...opts, mcpFromCloud: allowed }, env: consentPin(allowed) };
 }
 
 /** A launch with no Manager: the seat env with the consent set off, so a value inherited from the

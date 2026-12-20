@@ -1,7 +1,7 @@
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { mcpConsent, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
+import { preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -151,7 +151,7 @@ export class HarnessResolution {
     agent: string,
     shareTools: readonly string[] | undefined,
     harness: { binaries?: Readonly<Record<string, string>>; path?: string },
-  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "mcpFromCloud" | "envAllow" | "resolvedBinaries" | "resolvedPath" | "eventsRequired" | "eventPayloads" | "workspaceRoot"> {
+  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "resolvedPath" | "eventsRequired" | "eventPayloads" | "workspaceRoot"> {
     return {
       space: this.config.space,
       servers: this.config.servers,
@@ -159,8 +159,6 @@ export class HarnessResolution {
       // restricts sharing. An empty selection is deliberate isolation, not the default.
       mcpServers: connectorServers(cotalConfig, agent, shareTools),
       mcpServersExclusive: shareTools !== undefined,
-      // Read at each launch, as the seat env's consent key is, so a launch built now carries the setting now.
-      mcpFromCloud: mcpConsent(),
       // The operator's spawn-env policy travels the same route: absent means no extras (the OS
       // allow-list + operator knobs + connector-declared inputs), present means those names too.
       // A connector never reads the config itself.

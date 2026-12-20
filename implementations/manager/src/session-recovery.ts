@@ -6,7 +6,7 @@ import {
   type AttachSession, type CotalEndpoint, type LaunchOpts, type LaunchSpec, type RuntimeReference,
 } from "@cotal-ai/core";
 import type { ControlEndpoint } from "@cotal-ai/core";
-import { isTrustedProject, mcpConsent, mcpConsentEnv } from "@cotal-ai/workspace";
+import { decideLaunchConsent, isTrustedProject } from "@cotal-ai/workspace";
 import type { ForkProvenance, FreeSlotCause, ManagedAgent, ManagerResumeAgent } from "./manager.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { writeContinuityAssignment } from "./launch.js";
@@ -404,19 +404,21 @@ export class SessionRecovery {
         // launch, and on the model it runs, which `set-model` may have switched. A seat labels itself
         // at its first launch only.
         // The host fields are this read's, never the ones the record kept: a read that has none removes them.
-        const named = { ...restart.opts, mcpFromCloud: mcpConsent(), resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
+        const named = { ...restart.opts, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
         const opts: LaunchOpts = {
           ...named,
           ...(named.userAuth && { userAuth: attestLaunchOwner(named.userAuth, this.config.remoteAuthority) }),
           ...(continueSession !== undefined && { continueSession }),
         };
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);
-        const spec = await connector.buildLaunch(opts);
+        // One consent decision, read now, feeds both the launch copy and the seat's env pin.
+        const consent = decideLaunchConsent(opts);
+        const spec = await connector.buildLaunch(consent.opts);
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") {
           discardLaunchArtifacts(spec.artifacts);
           return;
         }
-        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...policyEnv, ...mcpConsentEnv() };
+        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...policyEnv, ...consent.env };
         const wanted = this.deps.managedPrincipal(a);
         const joinedAfter = this.deps.endpoint().getRoster()
           .filter((p) => p.card.id === wanted && p.lifecycleUid === a.lifecycleUid)
