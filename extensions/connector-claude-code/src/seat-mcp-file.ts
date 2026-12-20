@@ -1,31 +1,41 @@
 /**
- * The seat-owned MCP file of a Claude Code seat Cotal launches (SPEC 13.22, revision 17): the one
- * place a saved `mcp-change` writes. It lives in the seat's private store, which belongs to its
- * lifecycle and is removed with it, so a change never reaches the person's own Claude config, another
- * seat, or a later seat of the same name.
+ * The seat MCP file of a Claude Code seat Cotal launches (SPEC 13.22, revision 17): Cotal's record
+ * of the servers the owner saved for this seat. It lives in the seat's private store, which belongs
+ * to its lifecycle and is removed with it, so a change never reaches the person's own Claude config,
+ * another seat, or a later seat of the same name. Claude Code never reads it: each launch passes a
+ * checked copy (`seat-mcp-launch.ts`).
  *
- * The file is a regular file at 0600 in a 0700 folder, opened without following links and read up to
- * a size cap. Only Cotal writes it, through a temporary file in the same folder and a rename, under a
- * per-seat lock, after it checks the file has not changed since it was read. The launch passes it with
- * `--mcp-config`; it never reads it as operator declarations, never pulls a variable in for it, and
- * `cotal setup` never reads it. A reference in it names a variable of the seat's approved `spawn.env`.
+ * The file is private to the computer account, not to Cotal. Other processes of that account can
+ * change it, so every read checks it again: each folder from `seat-stores` down is a real folder this
+ * user owns that no group or other user can write, the seat's own folder is 0700, and the file is a
+ * regular file this user owns, 0600, with one link, at most 256 KiB. Anything else is refused, never repaired. The one writer is the locked
+ * write below: an exclusive temporary file, flushed, renamed over the file when the file is still the
+ * one it read, then the folder flushed. Saved changes are not offered on Windows.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
-import { mkSecretDir, writeSecretFile } from "@cotal-ai/core/secret-fs";
+import { createPrivateRecord } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 
-/** The env name that carries the seat file's path into the seat. */
-export const SEAT_MCP_FILE_ENV = "COTAL_CLAUDE_SEAT_MCP";
-/** Set to `1` when the seat was launched with exclusive MCP and therefore has no seat file. */
-export const SEAT_MCP_EXCLUSIVE_ENV = "COTAL_CLAUDE_SEAT_MCP_EXCLUSIVE";
-/** The env name that carries the seat's approved `spawn.env` names, as a JSON array. */
-export const SEAT_MCP_REFS_ENV = "COTAL_CLAUDE_SEAT_MCP_REFS";
-/** The seat file is at most this many bytes. */
+/** The seat file is at most this many bytes, checked before a write as well as at each read. */
 export const SEAT_MCP_FILE_MAX_BYTES = 256 * 1024;
 const FILE_NAME = "claude-mcp.json";
+/** Fixed text for a store or file Cotal will not use. */
+export const SEAT_MCP_UNSAFE = "This seat's saved MCP file or its folder is not private, or the file cannot be read; on the agent's computer, remove the file or make its folders private to that user";
+export const SEAT_MCP_WINDOWS = "Saved MCP servers are not offered on Windows";
+
+/** A store or file that fails the checks. Nothing was written. */
+export class SeatMcpUnsafe extends Error {
+  override readonly name = "SeatMcpUnsafe";
+  constructor() { super(SEAT_MCP_UNSAFE); }
+}
+
+/** Whether this platform offers saved servers. */
+export function seatMcpSupported(): boolean {
+  return process.platform !== "win32";
+}
 
 /** The seat file's path under the seat's private store, or undefined when the launch has none. */
 export function seatMcpPath(workspaceRoot: string | undefined, lifecycleUid: string | undefined): string | undefined {
@@ -33,110 +43,177 @@ export function seatMcpPath(workspaceRoot: string | undefined, lifecycleUid: str
   return join(seatStoreDir(workspaceRoot, lifecycleUid), FILE_NAME);
 }
 
-/** What the file holds now: its servers and the digest of its bytes. A missing file is empty. */
-export interface SeatMcpSnapshot { readonly servers: Record<string, Record<string, unknown>>; readonly digest: string }
+/** The servers a file holds, in an object with no prototype, the digest of its bytes and its identity.
+ *  A missing file is an empty record. */
+export interface SeatMcpSnapshot {
+  readonly servers: Record<string, Record<string, unknown>>;
+  readonly digest: string;
+  readonly identity: string;
+}
 
-/** Read the file without following a link, refusing anything but a regular file this size or less. */
+const EMPTY_DIGEST = "absent";
+
+function empty(): SeatMcpSnapshot {
+  return { servers: Object.create(null) as SeatMcpSnapshot["servers"], digest: EMPTY_DIGEST, identity: EMPTY_DIGEST };
+}
+
+/** The store folders a seat file sits in: `seat-stores`, then the seat's own folder. */
+function storeChain(path: string): [string, string] {
+  const store = dirname(resolve(path));
+  return [dirname(store), store];
+}
+
+/** Whether `dir` is a real folder this user owns whose mode has none of `forbidden`; undefined when
+ *  missing. Replacing or redirecting an entry needs write access, which is what the shared folder's
+ *  check guards; the seat's own folder is private outright. */
+function guardedDir(dir: string, forbidden: number): boolean | undefined {
+  let info;
+  try { info = lstatSync(dir); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new SeatMcpUnsafe();
+  }
+  return info.isDirectory() && !info.isSymbolicLink() && info.uid === process.getuid!() && (info.mode & forbidden) === 0;
+}
+
+/** `seat-stores` may be readable by others (OpenCode makes it 0755) but never writable by them. */
+const FORBIDDEN = [0o022, 0o077] as const;
+
+/** Check the store chain. Answers false when a folder is missing; throws when one is not private. */
+function chainPresent(path: string): boolean {
+  for (const [i, dir] of storeChain(path).entries()) {
+    const ok = guardedDir(dir, FORBIDDEN[i]!);
+    if (ok === undefined) return false;
+    if (!ok) throw new SeatMcpUnsafe();
+  }
+  return true;
+}
+
+/** Make the missing store folders 0700, one at a time, then check the whole chain. */
+function ensureChain(path: string): void {
+  const [stores] = storeChain(path);
+  mkdirSync(dirname(stores), { recursive: true, mode: 0o700 });
+  // In order, so nothing is made beneath a folder that fails its check, a link included.
+  for (const [i, dir] of storeChain(path).entries()) {
+    const ok = guardedDir(dir, FORBIDDEN[i]!);
+    if (ok === false) throw new SeatMcpUnsafe();
+    if (ok) continue;
+    try { mkdirSync(dir, { mode: 0o700 }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new SeatMcpUnsafe(); }
+  }
+  if (!chainPresent(path)) throw new SeatMcpUnsafe();
+}
+
+function readAll(fd: number, size: number): Buffer {
+  const buf = Buffer.alloc(size);
+  let read = 0;
+  while (read < size) {
+    const n = readSync(fd, buf, read, size - read, read);
+    if (n === 0) break;
+    read += n;
+  }
+  return buf.subarray(0, read);
+}
+
+/** The server map of a parsed file, copied into an object with no prototype. */
+function serverMap(bytes: Buffer): SeatMcpSnapshot["servers"] {
+  let parsed: unknown;
+  try { parsed = JSON.parse(bytes.toString("utf8")); } catch { throw new SeatMcpUnsafe(); }
+  const servers = (parsed as { mcpServers?: unknown } | null)?.mcpServers;
+  if (typeof servers !== "object" || servers === null || Array.isArray(servers)) throw new SeatMcpUnsafe();
+  const out = Object.create(null) as SeatMcpSnapshot["servers"];
+  for (const [name, entry] of Object.entries(servers)) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new SeatMcpUnsafe();
+    out[name] = entry as Record<string, unknown>;
+  }
+  return out;
+}
+
+/** Read the file after checking its folders, on the open descriptor: a regular file this user owns,
+ *  no group or other bits, one link, within the cap. Throws {@link SeatMcpUnsafe} otherwise. */
 export function readSeatMcp(path: string): SeatMcpSnapshot {
+  if (!seatMcpSupported()) throw new SeatMcpUnsafe();
+  const absent = empty();
+  if (!chainPresent(path)) return absent;
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK));
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { servers: {}, digest: "absent" };
-    throw new Error("the seat's MCP file cannot be opened");
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return absent;
+    throw new SeatMcpUnsafe();
   }
   try {
     const info = fstatSync(fd);
-    if (!info.isFile()) throw new Error("the seat's MCP file is not a regular file");
-    if (info.size > SEAT_MCP_FILE_MAX_BYTES) throw new Error("the seat's MCP file is over its size cap");
-    const buf = Buffer.alloc(info.size);
-    let read = 0;
-    while (read < info.size) {
-      const n = readSync(fd, buf, read, info.size - read, read);
-      if (n === 0) break;
-      read += n;
-    }
-    const bytes = buf.subarray(0, read);
-    const parsed = JSON.parse(bytes.toString("utf8")) as { mcpServers?: unknown };
-    const servers = parsed?.mcpServers;
-    if (typeof servers !== "object" || servers === null || Array.isArray(servers)) throw new Error("the seat's MCP file has no server map");
-    return { servers: servers as SeatMcpSnapshot["servers"], digest: createHash("sha256").update(bytes).digest("hex") };
+    if (!info.isFile() || info.uid !== process.getuid!() || (info.mode & 0o077) !== 0 || info.nlink !== 1 || info.size > SEAT_MCP_FILE_MAX_BYTES)
+      throw new SeatMcpUnsafe();
+    const bytes = readAll(fd, info.size);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    return { servers: serverMap(bytes), digest, identity: `${info.dev}:${info.ino}:${bytes.length}:${digest}` };
   } finally {
     closeSync(fd);
   }
 }
 
-/** Whether the folder and the file are private: a 0700 folder and a 0600 regular file this user owns. */
-export function seatMcpPrivate(path: string): boolean {
-  if (process.platform === "win32") return true;
-  const uid = process.getuid?.();
-  const dir = statSync(join(path, ".."));
-  if (!dir.isDirectory() || (dir.mode & 0o077) !== 0 || (uid !== undefined && dir.uid !== uid)) return false;
-  const file = lstatSync(path);
-  return file.isFile() && (file.mode & 0o077) === 0 && (uid === undefined || file.uid === uid);
+/** Hold the seat file's lock while `run` reads or writes it. */
+export function withSeatMcpLock<T>(path: string, run: () => T): T {
+  const lock = acquireLock(`${path}.lock`, { waitMs: 2_000, label: "the seat's MCP file" });
+  try { return run(); } finally { lock.release(); }
+}
+
+/** Read the file under its lock, as a launch does. A missing store is an empty record and is not made. */
+export function readSeatMcpLocked(path: string): SeatMcpSnapshot {
+  if (!seatMcpSupported()) throw new SeatMcpUnsafe();
+  if (!chainPresent(path)) return empty();
+  return withSeatMcpLock(path, () => readSeatMcp(path));
+}
+
+function flush(path: string, flags: number): void {
+  const fd = openSync(path, flags);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+/** What a write answers: the snapshot read back after the rename, or undefined when that read failed. */
+export interface SeatMcpWrite { readonly after?: SeatMcpSnapshot }
+
+export interface SeatMcpWriteHooks {
+  /** Runs on the snapshot read under the lock and may refuse. */
+  check(before: SeatMcpSnapshot): void;
+  /** Runs immediately before the rename. */
+  fence(): void;
+  busy(): Error;
+  full(): Error;
 }
 
 /**
  * Change one entry of the seat file: set `name` to `entry`, or remove it when `entry` is undefined.
- * `check` runs on the snapshot read under the lock and may refuse. The file is written to a temporary
- * file in the same folder; then the snapshot is read again and the write is refused when it changed
- * (`busy`), `fence` runs, and the rename publishes it. Answers the snapshot read back after the rename.
+ * The new file is measured against the cap before anything is written, then written to an exclusive
+ * temporary file and flushed. The write is refused `busy` when the file is no longer the one read
+ * (device, inode, size and digest). Once the rename is done the new bytes are published, so nothing
+ * after it throws: a failed read back answers no snapshot, and a failed cleanup is ignored.
  */
-export function writeSeatMcp(path: string, name: string, entry: Record<string, unknown> | undefined,
-  check: (before: SeatMcpSnapshot) => void, fence: () => void, busy: () => Error): SeatMcpSnapshot {
-  const dir = join(path, "..");
-  mkSecretDir(dir);
-  const lock = acquireLock(`${path}.lock`, { waitMs: 2_000, label: "the seat's MCP file" });
-  const temp = join(dir, `.${FILE_NAME}.${randomBytes(6).toString("hex")}.tmp`);
-  try {
+export function writeSeatMcp(path: string, name: string, entry: Record<string, unknown> | undefined, hooks: SeatMcpWriteHooks): SeatMcpWrite {
+  if (!seatMcpSupported()) throw new SeatMcpUnsafe();
+  ensureChain(path);
+  const dir = dirname(path);
+  return withSeatMcpLock(path, () => {
     const before = readSeatMcp(path);
-    check(before);
-    const servers = { ...before.servers };
+    hooks.check(before);
+    const servers = Object.assign(Object.create(null), before.servers) as SeatMcpSnapshot["servers"];
     if (entry === undefined) delete servers[name];
     else servers[name] = entry;
-    writeSecretFile(temp, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`);
-    if (readSeatMcp(path).digest !== before.digest) throw busy();
-    fence();
-    renameSync(temp, path);
-    return readSeatMcp(path);
-  } finally {
-    rmSync(temp, { force: true });
-    lock.release();
-  }
-}
-
-const REF_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-
-/** What a launch adds for the seat file: the file, created empty when it is missing, the env that
- *  names it and the references it may hold to the seat, and the `--mcp-config` value. A launch with no
- *  lifecycle or workspace keeps no seat file. An exclusive launch (only the servers the launch names)
- *  passes none either, and its env says so, so the seat names that reason. The references are the
- *  approved `spawn.env` names; nothing is read from the file. */
-export function prepareSeatMcp(workspaceRoot: string | undefined, lifecycleUid: string | undefined, envAllow: readonly string[] = [], exclusive = false):
-  { path?: string; env: Record<string, string> } | undefined {
-  if (exclusive) return { env: { [SEAT_MCP_EXCLUSIVE_ENV]: "1" } };
-  const path = seatMcpPath(workspaceRoot, lifecycleUid);
-  if (!path) return undefined;
-  mkSecretDir(join(path, ".."));
-  if (readSeatMcp(path).digest === "absent") writeSecretFile(path, `${JSON.stringify({ mcpServers: {} }, null, 2)}\n`);
-  const refs = [...new Set(envAllow.filter((n) => REF_NAME.test(n) && !n.toUpperCase().startsWith("COTAL_")))];
-  return { path, env: { [SEAT_MCP_FILE_ENV]: path, [SEAT_MCP_REFS_ENV]: JSON.stringify(refs) } };
-}
-
-/** Why a seat with this env has no seat file, as fixed text for a locked cell, or undefined. */
-export function seatMcpAbsence(env: NodeJS.ProcessEnv): string | undefined {
-  if (env[SEAT_MCP_FILE_ENV]?.trim()) return undefined;
-  return env[SEAT_MCP_EXCLUSIVE_ENV] === "1"
-    ? "This seat runs only the MCP servers its launch names (exclusive MCP), so saved servers are not offered"
-    : "This Claude Code was not launched by Cotal, so it has no seat file for saved servers";
-}
-
-/** The seat file and its allowed references as the seat reads them from its env, or undefined. */
-export function seatMcpFromEnv(env: NodeJS.ProcessEnv): { path: string; refs: ReadonlySet<string> } | undefined {
-  const path = env[SEAT_MCP_FILE_ENV]?.trim();
-  if (!path) return undefined;
-  let refs: unknown;
-  try { refs = JSON.parse(env[SEAT_MCP_REFS_ENV] ?? "[]"); } catch { refs = []; }
-  const names = Array.isArray(refs) ? refs.filter((n): n is string => typeof n === "string" && REF_NAME.test(n)) : [];
-  return { path, refs: new Set(names) };
+    const body = Buffer.from(`${JSON.stringify({ mcpServers: servers }, null, 2)}\n`);
+    if (body.length > SEAT_MCP_FILE_MAX_BYTES) throw hooks.full();
+    const temp = join(dir, `.${FILE_NAME}.${randomBytes(8).toString("hex")}.tmp`);
+    createPrivateRecord(temp, body);
+    let renamed = false;
+    try {
+      flush(temp, constants.O_RDWR);
+      if (readSeatMcp(path).identity !== before.identity) throw hooks.busy();
+      hooks.fence();
+      renameSync(temp, path);
+      renamed = true;
+    } finally {
+      if (!renamed) try { rmSync(temp, { force: true }); } catch { /* the refusal stands */ }
+    }
+    try { flush(dir, constants.O_RDONLY); } catch { return {}; }
+    try { return { after: readSeatMcp(path) }; } catch { return {}; }
+  });
 }
