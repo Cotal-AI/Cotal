@@ -122,6 +122,73 @@ export function laterState(held: PromptState | undefined, next: PromptState): Pr
   return held !== undefined && rank(held) >= rank(next) ? held : next;
 }
 
+/** What a reader shows for a prompt it can no longer reach: presence stopped showing the agent's
+ *  prompts, or a call answered `unavailable`. Neither says anything about the agent's process, and
+ *  the same runtime may come back with the prompt still open. The words are the same on every harness. */
+export const PROMPT_UNREACHABLE_LABEL = "This agent's prompts can't be reached right now. If it is still asking, answer where it runs.";
+/** What a reader shows once presence shows the agent under another runtime. A runtime id names Cotal's
+ *  endpoint process and the seat's lifecycle together (SPEC 6), and changes when either changes, also
+ *  while the harness process keeps running. So a new one proves neither a restart nor an exit: only
+ *  that Cotal's connection to the agent was replaced. */
+export const PROMPT_REPLACED_LABEL = "Cotal's connection to this agent was replaced. If it is still asking, answer where it runs.";
+
+/**
+ * The words a reader shows for a closed prompt's outcome. Each says only what the state carries: an
+ * accepted answer is never shown as withdrawn; no label names where an answer was given, since a
+ * harness's own answer may come from a terminal, an app or a rule; no label orders two answers; and
+ * none says "your", since the answerer may be another owner session or a grantee. Undefined for a prompt still `open`
+ * or `sent`, which a reader draws as such.
+ */
+export function promptOutcomeLabel(state: PromptState): string | undefined {
+  if (state.kind !== "closed") return undefined;
+  switch (state.outcome.kind) {
+    case "answered": return "Answered.";
+    case "unconfirmed": return "Submitted. The agent did not confirm it applied.";
+    case "undelivered": return "Cotal accepted the answer but could not pass it on.";
+    case "local": return state.outcome.late ? "Answered outside Cotal. The answer sent from Cotal was not used." : "Answered outside Cotal.";
+    case "expired": return "Expired.";
+    case "withdrawn": return "Closed with no answer from Cotal.";
+  }
+}
+
+/** A prompt that was `open` or `sent` when the reader lost the agent's prompts, kept with the words
+ *  that say what is known. Its state follows every later state seen for it, so an answer accepted
+ *  while it was away shows. It is not offered for an answer from here. */
+export interface UnreachablePrompt {
+  readonly id: string;
+  readonly title: string;
+  readonly runtime: string;
+  /** The most advanced state the reader has seen for it (`laterState`). */
+  readonly state: PromptState;
+  /** `unreachable` until presence shows another runtime, then `replaced`. */
+  readonly why: "unreachable" | "replaced";
+  /** {@link PROMPT_UNREACHABLE_LABEL} or {@link PROMPT_REPLACED_LABEL}. */
+  readonly label: string;
+}
+
+/** A prompt whose outcome the reader knows: a list named it closed, or its kept state closed. */
+export interface ClosedPrompt {
+  readonly id: string;
+  readonly title: string;
+  readonly runtime: string;
+  /** Its closed state, the most advanced one seen (`laterState`). */
+  readonly state: PromptState;
+  /** {@link promptOutcomeLabel} of `state`. */
+  readonly label: string;
+}
+
+/** At most this many closed prompts are kept, the oldest dropped first: the number of closed prompts
+ *  a seat keeps in its own lists (SPEC 13.22). */
+export const CLOSED_PROMPTS_MAX = 32;
+/** At most this many known outcomes are remembered for prompts the last list taken does not name.
+ *  An outcome for a prompt that list names is always kept, so the memory holds at most this many plus
+ *  one list. Past the bound, the outcome that closed earliest (by `at`, learning order breaking a tie)
+ *  is forgotten first. */
+export const OUTCOMES_KEPT_MAX = 256;
+
+/** At most this many unreachable prompts are kept, the oldest dropped first. */
+export const UNREACHABLE_PROMPTS_MAX = 32;
+
 /** A `(runtime.id, seq)` pair from presence or from a `prompts` reply. */
 export interface PromptCursor {
   readonly runtime: string;
@@ -167,6 +234,17 @@ export class PromptList {
    *  it back from `closed` (SPEC 13.22). One per prompt such a read is out for, so there is no cap to
    *  overflow: a tombstone goes only when the last read that needs it ends. */
   private readonly tombstones = new Map<string, { state: PromptState; after: number }>();
+  /** Prompts that were open or sent when the list on hand was dropped, by id. */
+  private readonly away = new Map<string, UnreachablePrompt>();
+  /** Every known closed state, by id, oldest learned first, with what a shown row needs. It is rank
+   *  memory, kept past a dropped list, so a later list or reply always ranks against it and a closed
+   *  prompt never shows open again. An outcome for a prompt the last list taken names is always kept;
+   *  of the others, the {@link OUTCOMES_KEPT_MAX} most recently closed. What is shown is derived from it
+   *  and the current list by {@link closed}. */
+  private readonly outcomes = new Map<string, { state: PromptState; title: string; runtime: string }>();
+  /** The ids the last list taken named, open or closed. It survives a presence gap, and only the next
+   *  list taken replaces it: an outcome for one of these is never forgotten. */
+  private lastNamed = new Set<string>();
 
   /** The runtime the prompts on hand belong to: the one presence shows, which is the newest the
    *  reader has seen, else the list's. */
@@ -208,21 +286,24 @@ export class PromptList {
     return runtime === this.current && this.holdsRead(runtime, ticket);
   }
 
-  /** Record what presence shows now; undefined while the seat serves no prompts. A process that
-   *  exits takes its prompts with it (SPEC 13.22): presence that shows no prompts, or another
-   *  runtime, drops the list on hand, so no prompt of a process that is gone stays shown as open. */
-  presence(cursor: PromptCursor | undefined): void {
+  /** Record what presence shows now; `cursor` is undefined while the seat serves no prompts, and
+   *  `runtime` is the runtime presence shows whether or not it serves prompts. Presence that shows no
+   *  prompts, or another runtime, drops the list on hand: the reader can no longer reach those
+   *  prompts (SPEC 13.22). */
+  presence(cursor: PromptCursor | undefined, runtime: string | undefined = cursor?.runtime): void {
     this.shown = cursor;
-    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop();
-    // A gap in presence is no proof the process restarted: it may come back at the same runtime and
+    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop(runtime);
+    // Another runtime means Cotal's connection was replaced, also before it serves prompts again.
+    if (runtime !== undefined) this.replaced(runtime);
+    // A gap in presence says nothing about the runtime: it may come back at the same runtime and
     // counter (SPEC 13.22). What was dropped for the gap is read again then, so the cursor goes too.
     if (!cursor) this.read = undefined;
   }
 
-  /** A call to `runtime` answered `unavailable`: that process is gone and takes its prompts with it
-   *  (SPEC 13.22). Only that runtime's prompts go: a refusal from a process presence has already
-   *  replaced changes nothing the current one shows. A list read of that runtime already out when it
-   *  went is not taken when it lands. */
+  /** A call to `runtime` answered `unavailable`: the reader can't reach that runtime's prompts now
+   *  (SPEC 13.22). It is no evidence that a process exited. Only that runtime's prompts are dropped: a
+   *  refusal from a runtime presence has already replaced changes nothing the current one shows. The
+   *  list ticket is retired, so a list read of that runtime already out is not taken when it lands. */
   gone(runtime: string, why: string): void {
     if (this.current !== runtime) return;
     this.drop();
@@ -233,10 +314,59 @@ export class PromptList {
     this.failedRead = why;
   }
 
+  /** Presence shows `runtime`: Cotal's connection to every kept prompt of another runtime was
+   *  replaced. */
+  private replaced(runtime: string): void {
+    for (const [id, row] of this.away) if (row.runtime !== runtime && row.why !== "replaced")
+      this.away.set(id, { ...row, why: "replaced", label: PROMPT_REPLACED_LABEL });
+  }
+
+  /** Remember a known outcome for ranking. A closed state is final, so an outcome already known is
+   *  left as it is, in its place. */
+  private closedSeen(id: string, title: string, runtime: string, state: PromptState): void {
+    if (state.kind !== "closed" || this.outcomes.has(id)) return;
+    this.outcomes.set(id, { state, title, runtime });
+    this.boundOutcomes();
+  }
+
+  /** Apply the bound to the outcomes the last list taken does not name: past it, forget the one that
+   *  closed earliest, the earliest learned among equals. An outcome the last list names is never
+   *  forgotten, so a prompt that list still shows can never reopen. */
+  private boundOutcomes(): void {
+    let unnamed = 0;
+    for (const id of this.outcomes.keys()) if (!this.lastNamed.has(id)) unnamed++;
+    while (unnamed > OUTCOMES_KEPT_MAX) {
+      let first: string | undefined, firstAt = "";
+      for (const [key, known] of this.outcomes) {
+        if (this.lastNamed.has(key)) continue;
+        const at = known.state.kind === "closed" ? known.state.at : "";
+        if (first === undefined || at < firstAt) { first = key; firstAt = at; }
+      }
+      this.outcomes.delete(first!);
+      unnamed--;
+    }
+  }
+
+  /** `state` ranked with the outcome known for `id`, if any. */
+  private withKnown(id: string, state: PromptState | undefined): PromptState | undefined {
+    const known = this.outcomes.get(id)?.state;
+    return known === undefined ? state : laterState(state, known);
+  }
+
   /** Drop the list on hand. The rank of a prompt with a read of it still out is kept as a tombstone,
    *  as when a list leaves the prompt out: that read may land once presence shows the same process
    *  again, and must not take the prompt back from `closed` (SPEC 13.22). */
-  private drop(): void {
+  private drop(shownRuntime?: string): void {
+    // A prompt still open or sent is not dropped from view: the reader lost it, and nothing says how
+    // its native dialog ended. It stays, not offered for an answer, until its runtime lists it again.
+    const runtime = this.list?.runtime.id;
+    if (runtime !== undefined) for (const p of this.open()) {
+      const kept = laterState(this.away.get(p.id)?.state, p.state);
+      this.away.delete(p.id);
+      this.away.set(p.id, { id: p.id, title: p.title, runtime, state: kept, why: "unreachable", label: PROMPT_UNREACHABLE_LABEL });
+    }
+    while (this.away.size > UNREACHABLE_PROMPTS_MAX) this.away.delete(this.away.keys().next().value!);
+    if (shownRuntime !== undefined) this.replaced(shownRuntime);
     this.list = undefined;
     for (const [id, state] of this.states) this.tombstone(id, state);
     this.states.clear();
@@ -298,13 +428,31 @@ export class PromptList {
     // States are kept for the prompts this list names. A prompt the list does not name has left the
     // seat's lists, and its state is not needed to rank a later snapshot of it.
     const named = new Set([...reply.open, ...reply.closed].map((s) => s.id));
+    // The ids this list names replace the last list's: an outcome for one of them is never forgotten,
+    // and the bound applies to the rest, here and whenever an outcome is learned.
+    this.lastNamed = named;
     for (const [id, state] of [...this.states]) if (!named.has(id)) {
       this.states.delete(id);
       // A read of it started before now may still bring an older snapshot of it.
       this.tombstone(id, state);
     }
-    for (const s of [...reply.open, ...reply.closed]) this.states.set(s.id, laterState(this.states.get(s.id), s.state));
+    // The same runtime came back and listed its prompts. A prompt kept while it was away keeps the
+    // most advanced state seen for it: an older list never takes it back from `sent` or `closed`. One
+    // that closed meanwhile is kept as a known outcome, never dropped from view.
+    for (const [id, row] of [...this.away]) if (row.runtime === reply.runtime.id) {
+      this.states.set(id, laterState(this.states.get(id), row.state));
+      this.away.delete(id);
+      this.closedSeen(id, row.title, row.runtime, this.states.get(id)!);
+    }
+    // An outcome already known for a listed prompt outranks any older snapshot, also after a dropped
+    // list cleared the ranks.
+    for (const s of [...reply.open, ...reply.closed]) {
+      const kept = this.withKnown(s.id, laterState(this.states.get(s.id), s.state))!;
+      this.states.set(s.id, kept);
+      this.closedSeen(s.id, s.title, reply.runtime.id, kept);
+    }
     this.list = reply;
+    this.boundOutcomes();
     return true;
   }
 
@@ -313,10 +461,32 @@ export class PromptList {
     this.failedRead = why;
   }
 
+  /** Record a valid state from a reply of `runtime` about a prompt the reader keeps while it can't
+   *  reach that runtime, so an answer accepted meanwhile shows on the kept row, and the runtime
+   *  listing it again restores that state. A kept row whose state becomes closed is a known outcome:
+   *  it moves to the closed rows at once, since a replaced runtime never lists it again. It answers
+   *  nothing: whether the state is the agent's current one is {@link observe}'s decision. A reply of
+   *  another runtime changes nothing. */
+  record(id: string, state: unknown, runtime: string): void {
+    if (promptStateDefect(state) !== undefined) return;
+    const row = this.away.get(id);
+    if (row === undefined || row.runtime !== runtime) return;
+    const kept = laterState(row.state, state as PromptState);
+    const tomb = this.tombstones.get(id);
+    if (tomb) tomb.state = laterState(tomb.state, kept);
+    if (kept.kind === "closed") {
+      this.away.delete(id);
+      this.closedSeen(id, row.title, row.runtime, kept);
+      return;
+    }
+    this.away.set(id, { ...row, state: kept });
+  }
+
   /** Take a state from any other reply about one prompt: `prompt`, `prompt-answer`, or the details
    *  of a `conflict` or `failed-precondition`, from the process at `runtime`. A value that is not a
-   *  prompt state, or a state from a runtime other than the one whose prompts are on hand, is dropped.
-   *  Returns the state kept for the prompt, the most advanced one seen (SPEC 13.22). */
+   *  prompt state, or a state from a runtime other than the one whose prompts are on hand, is dropped,
+   *  and nothing is returned for it. Returns the state kept for the prompt, the most advanced one seen
+   *  (SPEC 13.22). A caller that also wants a kept row to follow the reply calls {@link record} first. */
   observe(id: string, state: unknown, runtime?: string, ticket?: number, read?: number): PromptState | undefined {
     // A declined reply says nothing about the prompts on hand, and nothing is returned for it.
     if (promptStateDefect(state) !== undefined) return undefined;
@@ -325,19 +495,69 @@ export class PromptList {
     if (!this.states.has(id) && tomb && read !== undefined && read <= tomb.after) {
       // The prompt left the lists while this read was out: its reply ranks against the state it had
       // then, the rank is kept for the next read still out, and the prompt is not listed again.
-      tomb.state = laterState(tomb.state, state as PromptState);
+      tomb.state = this.withKnown(id, laterState(tomb.state, state as PromptState))!;
       return tomb.state;
     }
-    const kept = laterState(this.states.get(id), state as PromptState);
+    // A kept row of this same runtime, not listed again yet, holds the rank this reply meets.
+    const row = this.away.get(id);
+    const base = row?.runtime === this.current && row !== undefined ? laterState(this.states.get(id), row.state) : this.states.get(id);
+    const kept = this.withKnown(id, laterState(base, state as PromptState))!;
     this.states.set(id, kept);
+    const listed = [...(this.list?.open ?? []), ...(this.list?.closed ?? [])].find((s) => s.id === id);
+    if (listed && this.list) this.closedSeen(id, listed.title, this.list.runtime.id, kept);
     return kept;
   }
 
-  /** The prompts the last reply listed as open whose kept state is still open or sent. */
+  /** The prompts the last reply listed as open whose kept state is still open or sent. A prompt whose
+   *  outcome is known is never among them. */
   open(): { id: string; digest: string; title: string; state: PromptState }[] {
     return (this.list?.open ?? [])
+      .filter((s) => !this.outcomes.has(s.id))
       .map((s) => ({ id: s.id, digest: s.digest, title: s.title, state: this.states.get(s.id) ?? s.state }))
       .filter((s) => s.state.kind !== "closed");
+  }
+
+  /** The prompts that were open or sent when the reader lost them, oldest first, each with the words
+   *  for what is known. A reader shows them and offers no answer. */
+  unreachable(): UnreachablePrompt[] {
+    return [...this.away.values()];
+  }
+
+  /** The prompts whose outcome the reader knows, each with its outcome words, derived each time and
+   *  at most {@link CLOSED_PROMPTS_MAX}. First the closed prompts the current list names, in the list's
+   *  order (the seat lists them oldest closed first), each ranked with what is known, followed by those
+   *  it still names open whose outcome a reply has since made known, which closed after that list; when
+   *  these exceed the bound, the oldest go. Then, while room is left, the known outcomes for prompts the
+   *  current list does not name (a replaced runtime's kept prompt, a reply that closed a prompt), newest
+   *  closed first by the closed state's `at`, the order they were learned in breaking a tie. Learning
+   *  older outcomes later, as from a delayed list, never pushes a newer one out. `outcomes` decides
+   *  only ranks and this order, never which row a list's own rows lose to: re-reading an unchanged
+   *  list gives the same rows. */
+  closed(): ClosedPrompt[] {
+    const fromList: ClosedPrompt[] = [];
+    const named = new Set<string>();
+    const row = (id: string, title: string, runtime: string, state: PromptState): ClosedPrompt =>
+      ({ id, title, runtime, state, label: promptOutcomeLabel(state)! });
+    const list = this.list;
+    if (list) {
+      for (const s of [...list.closed, ...list.open]) named.add(s.id);
+      for (const s of list.closed) fromList.push(row(s.id, s.title, list.runtime.id, this.withKnown(s.id, laterState(this.states.get(s.id), s.state))!));
+      for (const s of list.open) {
+        const known = this.outcomes.get(s.id);
+        if (known) fromList.push(row(s.id, s.title, list.runtime.id, known.state));
+      }
+    }
+    const rows = fromList.slice(-CLOSED_PROMPTS_MAX);
+    // Newest closed first. `at` is one fixed-width UTC form (SPEC 13.22), so it sorts as text; a tie
+    // keeps the later-learned outcome first.
+    const closedAt = (st: PromptState): string => (st.kind === "closed" ? st.at : "");
+    const rest = [...this.outcomes].map(([id, known], order) => ({ id, known, order })).filter((x) => !named.has(x.id))
+      .sort((a, b) => (closedAt(a.known.state) < closedAt(b.known.state) ? 1 : closedAt(a.known.state) > closedAt(b.known.state) ? -1 : b.order - a.order));
+    for (const { id, known } of rest) {
+      if (rows.length >= CLOSED_PROMPTS_MAX) break;
+      rows.push(row(id, known.title, known.runtime, known.state));
+    }
+    return rows;
   }
 
   /** The runtime the list belongs to. */

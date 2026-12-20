@@ -3,27 +3,24 @@
  *
  * A `PermissionRequest` opens a prompt that an authorized person or agent can answer over the
  * agent's `agent` endpoint, while Claude's own dialog stays open in the terminal. The module takes
- * four inputs and reads nothing else of a hook event:
+ * three inputs and reads nothing else of a hook event:
  *
  * - hold: a tool permission and the held exchange of its hook (one write, its receipt, a close signal);
- * - batch: the calls a scope ran, each as its tool name and the digest of its input;
  * - turn end: a scope's turn ended;
  * - session end: every scope ended.
  *
  * Claude names no tool call in a `PermissionRequest`, so nothing Claude sends later can be tied to one
- * prompt. The module keeps a match key per prompt (the scope, the tool name and the SHA-256 of the RFC
- * 8785 canonical JSON of the tool input) and reports only what that key can show: a batch with the key
- * is a sighting tied to the subject, a turn end and a closed hook connection show nothing. It never
- * reports `confirmed`, `local` or a sighting tied to the prompt. A batch also lists a call that a deny
- * refused, with the deny's message as its result, so an entry whose result is a deny this module wrote
- * for that scope and key is the refused call and no sighting.
+ * prompt. A `PostToolBatch` lists calls by name and input, and a call with the same name and input
+ * can belong to another request, so the module settles nothing from a batch. A turn end and a closed
+ * hook connection show nothing either: an answered prompt settles `unconfirmed`, and one with no
+ * answer closes `withdrawn`. It never reports `confirmed`, `local` or a sighting.
  *
  * {@link launchedSessionHooks} is the hook transport of a session Cotal launched: the control server's
  * held exchange, and every other event handed on, whole and once, to the existing consumer.
  */
-import { createHash } from "node:crypto";
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type PromptContent, type PromptInput, type PromptOption } from "@cotal-ai/core";
 import type { Delivery, HookEvent, HookHandle, MeshAgent, PromptDesk, PromptHold, PromptVerdict } from "@cotal-ai/connector-core";
+import { CLAUDE_FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
 import { permissionDecision } from "./permission-wire.js";
 import { DISMISSED, answeredInput, questionContent, submitted } from "./question-prompt.js";
 
@@ -31,14 +28,23 @@ import { DISMISSED, answeredInput, questionContent, submitted } from "./question
 const OPEN_MS = 7 * 24 * 60 * 60 * 1000;
 /** How long an answered prompt waits for a batch or a turn end before it closes with nothing seen. */
 const SETTLE_MS = 15 * 60 * 1000;
-/** The dialog the terminal keeps: a plan needs more than allow and deny. */
-const LEFT_TO_TERMINAL: ReadonlySet<string> = new Set(["ExitPlanMode"]);
-/** The message of a deny with no note. Claude gives a refused call this message as its result, and the
- *  module has to know the text to tell that call from one that ran. */
+/** The tool that presents a plan for approval. Claude injects the plan into its hook input. */
+const PLAN_TOOL = "ExitPlanMode";
+/** Whether a plan card may open for Claude Code reporting `version`: an exact release at or above
+ *  the one floor the command mod uses ({@link claudeReleaseRefusal}). */
+export function plansServed(version: string | undefined): boolean {
+  return version !== undefined && claudeReleaseRefusal(version) === undefined;
+}
+
+/** Why a plan stays with Claude: no connected command mod reported a version. */
+const PLAN_NO_MOD = "Cotal's command mod is not connected, so Cotal makes no decision on this plan and Claude handles it";
+/** Why a plan stays with Claude: the connected mod reported a version that is not an exact release at
+ *  or above the floor. */
+const planBadVersion = (version: string): string =>
+  `Cotal's command mod reported Claude Code ${version}, which is not an exact release at or above ${CLAUDE_FLOOR_TEXT}, so Cotal makes no decision on this plan and Claude handles it`;
+
+/** The message of a deny with no note. */
 const DENIED = "Permission denied.";
-/** How many refused calls the module recognizes, the oldest forgotten first. A batch can arrive after
- *  its prompt closed, while a new prompt with the same key waits. */
-const REFUSALS_KEPT = 256;
 
 /** The hook's `agent_id`: a subagent's id, or undefined for the main thread. */
 export type Scope = string | undefined;
@@ -53,14 +59,6 @@ export interface ToolPermission {
   server?: string;
 }
 
-/** One call a batch lists: its tool name, the digest of its input, and the SHA-256 of its result when
- *  Claude gave the result as a string. */
-export interface ToolCallKey {
-  tool: string;
-  digest: string;
-  result?: string;
-}
-
 /** The accepted answer one hook output carries. A transport that rebuilds the output at its far end
  *  sends this instead of the output, so nothing it sends can widen a permission. */
 export interface HeldAnswer {
@@ -69,6 +67,9 @@ export interface HeldAnswer {
   message?: string;
   /** The form values of an answered `AskUserQuestion`, for an allow of that tool alone. */
   values?: PromptVerdict["values"];
+  /** An approved plan: the allow carries Claude's own input back as `updatedInput`, for
+   *  `ExitPlanMode` alone. */
+  plan?: true;
 }
 
 /** The held hook connection of one tool permission. */
@@ -80,24 +81,11 @@ export interface HeldExchange {
   write(output: Record<string, unknown>, answer?: HeldAnswer): Promise<void>;
 }
 
-/** The module's four inputs. */
+/** The module's three inputs. */
 export interface ClaudePrompts {
   hold(permission: ToolPermission, exchange: HeldExchange): void;
-  batch(scope: Scope, calls: readonly ToolCallKey[]): void;
   turnEnd(scope: Scope): void;
   sessionEnd(): void;
-}
-
-const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
-
-/** The SHA-256 of the RFC 8785 canonical JSON of a tool input, or undefined for a value that is not
- *  interchangeable JSON. */
-function inputDigest(input: unknown): string | undefined {
-  try {
-    return sha256(canonicalJson(input));
-  } catch {
-    return undefined;
-  }
 }
 
 const ALLOW: PromptOption = { id: "allow", label: "Allow", effect: "proceed" };
@@ -113,19 +101,19 @@ function permissionContent(p: ToolPermission, input: PromptInput, options: Promp
   };
 }
 
-/** The message Claude gets for a deny, and later gives the refused call as its result. */
+/** The message Claude gets for a deny. */
 const denyMessage = (verdict: PromptVerdict): string => verdict.note || DENIED;
 
-/** What one permission asks on the desk, and what each answer hands Claude: the hook output, the
- *  answer behind it, and the message of a refusal. */
+/** What one permission asks on the desk, and what each answer hands Claude: the hook output and the
+ *  answer behind it. */
 interface Ask {
   content: PromptContent;
-  answer(verdict: PromptVerdict): { output: Record<string, unknown>; answer: HeldAnswer; refusal?: string };
+  answer(verdict: PromptVerdict): { output: Record<string, unknown>; answer: HeldAnswer };
 }
 
 /** One deny, as both transports carry it. */
-function denied(message: string): { output: Record<string, unknown>; answer: HeldAnswer; refusal: string } {
-  return { output: permissionDecision({ behavior: "deny", message }), answer: { decision: "deny", message }, refusal: message };
+function denied(message: string): { output: Record<string, unknown>; answer: HeldAnswer } {
+  return { output: permissionDecision({ behavior: "deny", message }), answer: { decision: "deny", message } };
 }
 
 /** A tool permission: allow or deny, or deny alone for an input over the content limit. */
@@ -158,19 +146,44 @@ function questionAsk(p: ToolPermission): Ask | string {
   };
 }
 
+const APPROVE: PromptOption = { id: "approve", label: "Approve the plan", effect: "proceed" };
+const KEEP_PLANNING: PromptOption = { id: "keep-planning", label: "Keep planning", effect: "refuse", note: "required" };
+
+/** An `ExitPlanMode`: the plan Claude injected, approved as it stands or sent back with a note. Claude
+ *  needs `updatedInput` on the allow, and gets its own input back, so an answer changes no plan. */
+function planAsk(p: ToolPermission): Ask | string {
+  const plan = (p.input as { plan?: unknown } | null | undefined)?.plan;
+  if (typeof plan !== "string" || plan.trim() === "") return "it carries no plan";
+  const content: PromptContent = {
+    kind: "plan",
+    title: "Approve Claude's plan?",
+    body: { format: "markdown", text: plan },
+    options: [APPROVE, KEEP_PLANNING],
+    source: { harness: "claude-code", ...(p.scope !== undefined ? { scope: p.scope } : {}) },
+  };
+  if (Buffer.byteLength(canonicalJson(content)) > AGENT_PROMPT_CONTENT_MAX_BYTES) return "its plan is over the content limit";
+  return {
+    content,
+    answer: (v) => (v.option === APPROVE.id
+      ? { output: permissionDecision({ behavior: "allow", updatedInput: p.input }), answer: { decision: "allow", plan: true } }
+      : denied(denyMessage(v))),
+  };
+}
+
+/** The plan card, or why there is none, judged once, when Claude asks. A card already open is not
+ *  checked again: the answer goes to Claude's own waiting permission request. */
+function planWhen(version: string | undefined, p: ToolPermission): Ask | string {
+  if (version === undefined) return PLAN_NO_MOD;
+  if (!plansServed(version)) return planBadVersion(version);
+  return planAsk(p);
+}
+
 /** One prompt the module holds, from `open` to the desk's `end`. */
 interface Live {
   readonly scope: Scope;
-  /** The tool name and the input digest. The scope is compared on its own. A batch lists an answered
-   *  question with the input Claude asked it with, not the answers it ran with. */
-  readonly key: string;
   /** `deliver` ran: the prompt is `sent`, and what its connection does next shows nothing. */
   answered: boolean;
 }
-
-const keyOf = (tool: string, digest: string): string => `${tool}\0${digest}`;
-/** A call refused in `scope` with `key`, whose result is a message with SHA-256 `result`. */
-const refusalOf = (scope: Scope, key: string, result: string): string => `${scope ?? ""}\0${key}\0${result}`;
 
 /**
  * The prompt module over `desk`, which reads the agent's desk when a permission arrives: undefined
@@ -181,26 +194,20 @@ export function createClaudePrompts(opts: {
   desk(): PromptDesk | undefined;
   warn(msg: string): void;
   platform?: NodeJS.Platform;
+  /** The Claude Code version the connected command mod reported, or undefined while none is
+   *  connected. A plan opens a card only with an exact release at or above the plan floor. */
+  claudeVersion?(): string | undefined;
 }): ClaudePrompts {
   const gated = (opts.platform ?? process.platform) === "win32";
   if (gated)
     opts.warn("tool permissions are not served on the agent endpoint on Windows yet, so Claude's own dialog answers each one");
   const live = new Map<Live, PromptHold>();
-  const refusals = new Set<string>();
-  const refused = (r: string): void => {
-    refusals.add(r);
-    if (refusals.size > REFUSALS_KEPT) refusals.delete(refusals.values().next().value!);
-  };
-  /** Report to every live prompt of `scope` (of every scope for `null`): a sighting tied to the
-   *  subject for each whose key is in `ran`, or, with no `ran`, that the scope's turn ended. */
-  const report = (scope: Scope | null, ran?: ReadonlySet<string>): void => {
+  /** Report to every live prompt of `scope` (of every scope for `null`) that the scope's turn ended:
+   *  an answered prompt settles `unconfirmed`, one with no answer closes `withdrawn`. */
+  const report = (scope: Scope | null): void => {
     for (const [p, hold] of [...live]) {
       if (scope !== null && p.scope !== scope) continue;
-      if (ran) {
-        if (ran.has(p.key)) hold.settle({ kind: "observed", seen: { tie: "subject", effect: "proceed" } });
-      } else {
-        hold.settle(p.answered ? { kind: "observed", seen: { tie: "none" } } : { kind: "withdrawn" });
-      }
+      hold.settle(p.answered ? { kind: "observed", seen: { tie: "none" } } : { kind: "withdrawn" });
     }
   };
   return {
@@ -208,17 +215,19 @@ export function createClaudePrompts(opts: {
       const leave = (): void => {
         if (!exchange.closed.aborted) void exchange.write({});
       };
-      if (gated || LEFT_TO_TERMINAL.has(permission.tool) || exchange.closed.aborted) return leave();
+      if (gated || exchange.closed.aborted) return leave();
       const desk = opts.desk();
       if (!desk) return leave();
       let p: Live;
       let hold: PromptHold;
       try {
         const input = canonicalJson(permission.input);
-        p = { scope: permission.scope, key: keyOf(permission.tool, sha256(input)), answered: false };
-        const ask = permission.tool === "AskUserQuestion" ? questionAsk(permission) : toolAsk(permission, input);
+        p = { scope: permission.scope, answered: false };
+        const ask = permission.tool === "AskUserQuestion" ? questionAsk(permission)
+          : permission.tool === PLAN_TOOL ? planWhen(opts.claudeVersion?.(), permission)
+          : toolAsk(permission, input);
         if (typeof ask === "string") {
-          opts.warn(`Claude's own dialog asks this AskUserQuestion: ${ask}`);
+          opts.warn(permission.tool === PLAN_TOOL ? `no card for this ExitPlanMode: ${ask}` : `Claude's own dialog asks this ${permission.tool}: ${ask}`);
           return leave();
         }
         hold = desk.open({ content: ask.content, openMs: OPEN_MS, settleMs: SETTLE_MS }, {
@@ -226,7 +235,6 @@ export function createClaudePrompts(opts: {
             if (exchange.closed.aborted) return Promise.resolve({ kind: "gone" });
             p.answered = true;
             const answer = ask.answer(verdict);
-            if (answer.refusal !== undefined) refused(refusalOf(p.scope, p.key, sha256(answer.refusal)));
             return exchange.write(answer.output, answer.answer).then(() => ({ kind: "delivered" }));
           },
           end: ({ attempted }) => {
@@ -242,10 +250,6 @@ export function createClaudePrompts(opts: {
       exchange.closed.addEventListener("abort", () => {
         if (live.has(p) && !p.answered) hold.settle({ kind: "withdrawn" });
       }, { once: true });
-    },
-    batch(scope, calls) {
-      const ran = calls.filter((c) => c.result === undefined || !refusals.has(refusalOf(scope, keyOf(c.tool, c.digest), c.result)));
-      report(scope, new Set(ran.map((c) => keyOf(c.tool, c.digest))));
     },
     turnEnd(scope) {
       report(scope);
@@ -273,12 +277,10 @@ export function toolPermissionOf(ev: HookEvent): ToolPermission | undefined {
   };
 }
 
-/** Report what one event shows about the prompts `prompts` holds: the calls a batch ran, a scope's
- *  turn end, the session end. Every other event shows nothing. */
+/** Report what one event shows about the prompts `prompts` holds: a scope's turn end, the session
+ *  end. Every other event, a `PostToolBatch` included, shows nothing. */
 export function reportPromptEvidence(prompts: ClaudePrompts, ev: HookEvent): void {
   switch (ev.hook_event_name) {
-    case "PostToolBatch":
-      return prompts.batch(scopeOf(ev), toolCalls(ev));
     case "Stop":
     case "StopFailure":
     case "SubagentStop":
@@ -286,18 +288,6 @@ export function reportPromptEvidence(prompts: ClaudePrompts, ev: HookEvent): voi
     case "SessionEnd":
       return prompts.sessionEnd();
   }
-}
-
-/** A `PostToolBatch`'s calls: one per element of `tool_calls` with a string `tool_name` and an input
- *  that is interchangeable JSON, with the digest of a string `tool_response`. */
-function toolCalls(ev: HookEvent): ToolCallKey[] {
-  if (!Array.isArray(ev.tool_calls)) return [];
-  return ev.tool_calls.flatMap((c: { tool_name?: unknown; tool_input?: unknown; tool_response?: unknown } | null) => {
-    if (typeof c?.tool_name !== "string") return [];
-    const digest = inputDigest(c.tool_input);
-    if (digest === undefined) return [];
-    return [{ tool: c.tool_name, digest, ...(typeof c.tool_response === "string" ? { result: sha256(c.tool_response) } : {}) }];
-  });
 }
 
 // ---- the launched session's hook transport ----------------------------------------------------

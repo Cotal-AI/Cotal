@@ -1,5 +1,43 @@
 # @cotal-ai/core
 
+## 0.214.0
+
+### Minor Changes
+
+- 987541f: A signed-in Claude Code, Codex or personal OpenCode conversation that leaves `capabilities` out of `cotal_connect` now asks the approval page to show spawn and run already ticked. The plugin sends a new advisory `suggested: ["run", "spawn"]` beside `selection` on a new request, only to a mesh that advertises `cloudCapabilities.conversationIdentitySuggestions` version 1, and never on a resume. On a signed-in mesh, an explicit empty `capabilities` list with no channels and no role asks for neither: it opens a request with no selection and no suggestion. It is never a grant: the person can untick either item, and the issued grant is what they approved. The gateway option `suggest` is off by default, so other embedders are unchanged, and `suggested` is bound into the resume commitment only when it is present. `cotal app-identity provision` takes `--suggest`, and core exports `CONVERSATION_SUGGESTED` and `checkConversationSuggested`.
+
+## 0.213.2
+
+### Patch Changes
+
+- f1b7f41: Report a plugin-channel loss that sits behind the reader's own post. `recallChannel` decided whether
+  a channel had lost anything above the caller's saved position by comparing that position to the first
+  message of the UNFILTERED list, while the rows it returns are built a few statements later by
+  discarding the reader's own echoes, malformed envelopes and stored-origin headers. A discarded
+  message landing right above the watermark therefore satisfied the completeness test on behalf of a
+  window the caller never saw, and a peer's message evicted above it was reported as no loss at all.
+  The test now reads the first position the caller is actually given, and reports possibly-incomplete
+  when nothing above the watermark survived the filter. A new live-broker suite,
+  `pnpm smoke:plugin-channel-recall`, covers both directions.
+- d72df61: Report a plugin-channel loss that falls inside a recalled window, not only at its head. The previous
+  change made `recallChannel` test the first position the caller is given; that test still looked only
+  at the head, so the same eviction was reported or hidden depending on where it fell. A message of the
+  channel's own, evicted between two messages the caller does receive, came back as no loss: the read
+  returned positions 2, 4 and 5 with 3 gone and answered `dropped: false`. The test now holds for the
+  whole window, which is intact only when the returned positions run from the caller's mark upward with
+  nothing missing.
+  
+  The gap this reports is one it cannot attribute. A plugin channel shares one stream with every other
+  plugin channel in its space, so a missing position may be a sibling's message rather than a loss of
+  this channel's. Over-reporting was already the behaviour at the head and is the safe direction; the
+  unsafe one is answering `false` over a gap.
+  
+  Because that makes a plugin channel report an unaccounted position on most reads, the one caller that
+  turns it into words now says it once per channel per focus episode instead of once per read. The
+  wording is unchanged, there is no exemption for plugin channels, and the mark is taken where the
+  warning is rendered rather than where the recall runs, so a programmatic `recallAmbient` cannot
+  consume a reader's only telling. `droppedChannels` itself stays complete for every caller.
+
 ## 0.213.1
 
 ### Patch Changes

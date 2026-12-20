@@ -125,7 +125,7 @@ async function serveLocal(desktop: boolean): Promise<void> {
     connectContext: !desktop,
     space: !desktop,
     // A signed-in Code conversation asks for its own grant and calls with it; see the host.
-    ...(desktop ? {} : { tools: CODE_GATEWAY_TOOLS, selection: true }),
+    ...(desktop ? {} : { tools: CODE_GATEWAY_TOOLS, selection: true, suggest: true }),
     ...(feed
       ? {
           instructions: `${GATEWAY_CONNECTING} ${LOCAL} ${CODE_LISTENING}`,

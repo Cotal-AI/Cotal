@@ -341,7 +341,13 @@ export function issuedRailSourceCensus(root: string): { files: string[]; unexpec
     "packages/core/src/endpoint-serve.ts", "packages/core/src/issued-authority.ts",
     // The registry's coverage projection labels the issued rail but builds its requests through
     // epRequestSubject; its output schema names the same rail in an enum. Neither builds a grant.
-    "packages/core/src/endpoint-coverage.ts", "packages/core/src/registry-contract.ts"]);
+    "packages/core/src/endpoint-coverage.ts", "packages/core/src/registry-contract.ts",
+    // Projected-call checks pick the registry form whose rail matches the caller's kind. The
+    // selection only narrows which forms a call may use and refuses locally when none covers it;
+    // it never reaches a grant. endpoint-discovery's one epRequestGrantRows call computes the
+    // registry resolve row to compare with the caller's own presented permissions, and is
+    // independent of that rail selection.
+    "packages/core/src/endpoint-call.ts", "packages/core/src/endpoint-discovery.ts"]);
   const files = shippedSources(root);
   const unexpected = files.filter((file) => relative(root, file).split("\\").join("/") !== "extensions/connector-core/src/docs-bundle.generated.ts"
     && hasIssuedRailLiteral(readFileSync(file, "utf8")))
