@@ -21,7 +21,8 @@ import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { jcodeCommands } from "../src/commands.js";
 import { createHostTurns, type HostTurnDeps, type HostTurnState } from "../src/host-turns.js";
 import { beginStop, retireOnLostReply, steerGate } from "../src/session-steer-host.js";
-import { promoteAccepted, type NativeLedger } from "../src/turn-ledgers.js";
+import { acceptedKey, promoteAccepted } from "../src/turn-ledgers.js";
+import { SoftHandovers } from "../src/soft-handover.js";
 import { JcodeDeltaStream } from "../src/stream-deltas.js";
 
 let passed = 0;
@@ -52,7 +53,15 @@ class FakeClient extends EventEmitter {
   }
   async setReasoningEffort(): Promise<void> {}
   /** The capabilities the bridge advertised. Jcode 0.99.0's lists `runtime_commands` (measured). */
-  capabilities = ["sessions", "streaming", "runtime_info", "runtime_commands"];
+  capabilities = ["sessions", "streaming", "runtime_info", "runtime_commands", "soft_interrupt_ids"];
+  /** Soft interrupts the bridge took and no turn has named yet, by client id, and the cancels asked. */
+  readonly queuedSteers = new Map<string, string>();
+  readonly cancels: string[][] = [];
+  /** Jcode adds the queued words to a turn, and names their ids: what `soft_interrupt_injected` says. */
+  inject(point: string, ids: string[] = [...this.queuedSteers.keys()]): void {
+    for (const id of ids) this.queuedSteers.delete(id);
+    this.emit("soft_interrupt_injected", { ev: "soft_interrupt_injected", session_id: "session_1", client_ids: ids, point });
+  }
   supports(capability: string): boolean {
     return this.capabilities.includes(capability);
   }
@@ -62,7 +71,20 @@ class FakeClient extends EventEmitter {
   infoModel = "claude-haiku-5-5";
   infoBusy = false;
   readonly infoAsked: string[] = [];
-  async request(req: { req?: string; session_id?: string; command?: string }): Promise<Record<string, unknown>> {
+  async requestOk(req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request(req);
+  }
+  async request(req: { req?: string; session_id?: string; command?: string; content?: string; client_id?: string; client_ids?: string[] }): Promise<Record<string, unknown>> {
+    if (req.req === "soft_interrupt") {
+      this.queuedSteers.set(req.client_id!, req.content ?? "");
+      return { v: 1, ev: "ok" };
+    }
+    if (req.req === "cancel_soft_interrupts") {
+      const ids = req.client_ids ?? [];
+      this.cancels.push(ids);
+      const cancelled = ids.filter((id) => this.queuedSteers.delete(id));
+      return { v: 1, ev: "soft_interrupts_cancelled", cancelled, not_queued: ids.filter((id) => !cancelled.includes(id)) };
+    }
     if (req.req === "runtime_command") {
       this.infoAsked.push(`${req.session_id}:${req.command}`);
       if (this.infoBusy) return { v: 1, ev: "error", code: "internal", message: "Session is busy. Retry this runtime command after the current turn." };
@@ -133,7 +155,9 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
       }
       return "dispatched";
     },
-    takeChosen: async () => [],
+    // As the agent's: the chooser picks among the automatic inbox, and the pick is returned. The drive
+    // calls it only to record takes, and reads the inbox itself.
+    takeChosen: async (_scope: string, choose: (preview: InboxItem[]) => InboxItem[]) => choose(inbox),
     peekInbox: () => inbox,
     inboxPreview: () => inbox,
     peekPendingTurns: () => pendingTurn,
@@ -160,12 +184,19 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
   const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.parkedPrompt !== undefined || jobs.length > 0 || inbox.length > 0;
   const sessionBusy = (): boolean => hostState.driving || hostState.turnActive || (hostState.sessionSteerHold?.inFlight() ?? 0) > 0;
+  const handovers = new SoftHandovers(hostState, agent);
   const deps = {
     agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
     closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
-    unansweredSteers: new Set(), releaseUnansweredSteers: () => {}, oweAcceptanceDebt: () => {},
+    handovers, oweAcceptanceDebt: () => {},
+    // As the host's: what no turn was named for is cancelled by id and released, then driven again.
+    releaseUnansweredSteers: () => void handovers.cancelUnnamed(hostState.client, hostState.sessionId)
+      .then((released) => { if (released && !sessionBusy() && !hostState.reconnecting && hasDriveWork()) void turns.drive(); }),
     withExclusiveDispatch: gate, onceAccepted,
-    heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: (keys: string[], into?: NativeLedger) => promoteAccepted(hostState, agent, keys, into), reserveForHandover: () => () => {},
+    heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: (keys: string[]) => promoteAccepted(hostState, keys), reserveForHandover: (keys: string[]) => {
+      for (const k of keys) hostState.reservedIds.add(k);
+      return () => { for (const k of keys) hostState.reservedIds.delete(k); agent.releaseInFlight(keys.filter((k) => !acceptedKey(hostState, k))); };
+    },
     stopPrivateJcode: refuseCall, launchPrivateJcode: refuseCall, shutdown: refuseCall,
     ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition: () => {}, BRIDGE_RECOVERY_RETRY_MS: 1_000,
     sleep: tick, scheduleErrorRetry: () => {}, hasDriveWork, sessionBusy,
@@ -196,10 +227,12 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
   const refuseClaims = () => { claims = false; };
   /** A once task this seat pulled, which the next drive carries. */
   const onceTask = () => { pendingTurn = { text: "ONCE TASK", goalIds: ["once-1"] }; };
-  /** The soft interrupt's acceptance, through the shipped ledger rule, into the turn it was written
-   *  into: the current native turn unless `into` names an earlier one. */
-  const accept = (key: string, into?: NativeLedger) => promoteAccepted(hostState, agent, [key], into);
-  return { client, outcomes, closes, activity, acked, releasedKeys, accept, refuseClaims, onceTask, hostState, dispatcher, drive: turns.drive, turnBusy: turns.turnBusy, queue, dm, stop, frame };
+  /** A delivery Jcode names as injected into the turn running now, through the shipped handover:
+   *  handed over under an id of its own, then named. */
+  const accept = (key: string) => { const id = `cell-${key}`; handovers.add(id, [key], () => agent.releaseInFlight([key].filter((k) => !acceptedKey(hostState, k)))); handovers.injected([id]); };
+  /** The host hands the waiting inbox to the running turn, as the steer path does. */
+  const steer = () => turns.steerPending();
+  return { client, outcomes, closes, activity, acked, releasedKeys, accept, steer, refuseClaims, onceTask, hostState, dispatcher, drive: turns.drive, turnBusy: turns.turnBusy, queue, dm, stop, frame };
 }
 
 console.log("Jcode owner's turn");
@@ -1114,53 +1147,6 @@ console.log("a native turn's end acks only when clean and complete, and each del
   s.stop();
 }
 {
-  // Y12: A clean with one soft interrupt still queued; the next native turn ends clean with none.
-  const s = seat();
-  s.dm("P");
-  s.frame("session_status", { status: "busy" });
-  s.accept("P");
-  s.frame("turn_done", { success: true, pending_soft_interrupts: 1 });
-  await tick();
-  check("a clean end with a soft interrupt still queued acks nothing, and P stays held", !s.acked.includes("P") && !s.releasedKeys.includes("P") && s.hostState.native.ids.includes("P"), s.hostState.native);
-  s.frame("session_status", { status: "busy" });
-  s.frame("turn_done", { success: true });
-  await tick();
-  check("the next native turn's clean end acks P once", s.acked.filter((k) => k === "P").length === 1, s.acked);
-  s.stop();
-}
-{
-  // Y13: A clean, then B starts and fails before A's settlement could run, with A's steer still pending.
-  const s = seat();
-  s.dm("P");
-  s.frame("session_status", { status: "busy" });
-  const a = s.hostState.native;
-  s.frame("turn_done", { success: true });
-  s.frame("session_status", { status: "busy" });
-  s.frame("error", { code: "internal", message: "B failed" });
-  // A's steer answers only now: it was written into A, which ended clean with nothing queued.
-  s.accept("P", a);
-  s.frame("turn_done");
-  await tick();
-  check("A clean, B failing first, A's steer answering late: P is acked once and never released",
-    s.acked.filter((k) => k === "P").length === 1 && s.releasedKeys.filter((k) => k === "P").length === 1 && !s.hostState.native.ids.includes("P"), { acked: s.acked, released: s.releasedKeys });
-  s.stop();
-}
-{
-  // Y13: the same, with A's acceptance in place and every frame in one synchronous chunk.
-  const s = seat();
-  s.dm("P");
-  s.frame("session_status", { status: "busy" });
-  s.accept("P");
-  s.frame("turn_done", { success: true });
-  s.frame("session_status", { status: "busy" });
-  s.frame("error", { code: "internal", message: "B failed" });
-  s.frame("turn_done");
-  await tick();
-  check("A clean then B failing in one chunk: P is acked once, and B's failure does not release it unacked",
-    s.acked.filter((k) => k === "P").length === 1 && s.releasedKeys.filter((k) => k === "P").length === 1, { acked: s.acked, released: s.releasedKeys });
-  s.stop();
-}
-{
   // Controls: an ordinary native failure releases P unacked; a plain clean end acks P once.
   const f = seat();
   f.dm("P");
@@ -1181,53 +1167,133 @@ console.log("a native turn's end acks only when clean and complete, and each del
   c.stop();
 }
 
-console.log("a carry goes to the session's next turn, whoever starts it (Y14)");
-/** A seat whose native turn ended clean with one soft interrupt still queued: `carried-P` is held. */
-async function carrySeat() {
+console.log("each turn settles exactly the deliveries Jcode names it took (Y15)");
+/** A seat in a native turn, with P handed over as a soft interrupt that no turn has taken yet. */
+async function handedSeat() {
   const s = seat();
   s.hostState.briefed = true;
-  s.dm("carried-P");
+  s.dm("P");
   s.frame("session_status", { status: "busy" });
-  s.accept("carried-P");
-  s.frame("turn_done", { success: true, pending_soft_interrupts: 1 });
-  await tick(20);
+  await s.steer();
+  await tick();
   return s;
 }
 {
-  const s = await carrySeat();
-  check("after the carry, the drive sends nothing: the carried key is still queued in Jcode", s.client.sent.length === 0 && s.hostState.native.ids.includes("carried-P"));
-  s.dm("fresh-Q");
-  void s.drive();
-  await tick(20);
-  const text = s.client.sent[0]?.content ?? "";
-  check("a new message drives a host run whose prompt holds it and not the carried key", s.client.sent.length === 1 && text.includes("fresh-Q") && !text.includes("carried-P"), text);
+  // H1: written during A, A ends clean before any turn took it, B's turn_start takes it, B fails.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0];
+  check("a handover goes out as a soft_interrupt under a client_id of its own", typeof id === "string" && s.client.queuedSteers.get(id!)!.includes("P"));
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("A's clean end, which no injection named P for, acks nothing and cancels P by id",
+    !s.acked.includes("P") && s.client.cancels.some((c) => c.includes(id!)), { acked: s.acked, cancels: s.client.cancels });
+  check("H2: P cancelled before any turn took it is released unacked, so the drive sends it once as a prompt",
+    s.releasedKeys.includes("P") && s.client.sent.filter((x) => x.content.includes("P")).length === 1, { released: s.releasedKeys, sent: s.client.sent.map((x) => x.content) });
   s.client.sent[0]?.finish();
-  await tick(20);
-  check("that run ends clean with nothing queued: the carried key and the new one are each acked once",
-    s.acked.filter((k) => k === "carried-P").length === 1 && s.acked.filter((k) => k === "fresh-Q").length === 1, s.acked);
+  await tick();
   s.stop();
 }
 {
-  const s = await carrySeat();
-  s.dm("fresh-Q");
-  void s.drive();
-  await tick(20);
-  s.frame("turn_done", { success: true, pending_soft_interrupts: 1 });
-  s.client.sent[0]?.end();
-  await tick(20);
-  check("a host run holding the carried key ends clean with one still queued: it is not acked and stays held",
-    !s.acked.includes("carried-P") && !s.releasedKeys.includes("carried-P") && s.hostState.native.ids.includes("carried-P") && s.acked.includes("fresh-Q"), { acked: s.acked, native: s.hostState.native.ids });
+  // H1: written during A; Jcode starts B for it at turn_start, and B fails: P is released, never acked by A.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  // Jcode starts B for P at turn_start before the host's cancel of P is answered.
+  s.frame("turn_done", { success: true });
+  s.frame("session_status", { status: "busy" });
+  s.client.inject("turn_start", [id]);
+  s.frame("error", { code: "internal", message: "B failed" });
+  s.frame("turn_done");
+  await tick();
+  check("H1: P injected at B's turn_start, B fails: released unacked, never acked by A", !s.acked.includes("P") && s.releasedKeys.includes("P"), { acked: s.acked, released: s.releasedKeys });
   s.stop();
 }
 {
-  // Control: a failed host run holding the carried key releases it unacked.
-  const s = await carrySeat();
-  s.dm("fresh-Q");
-  void s.drive();
+  // H1 inverse: A fails; B takes P and ends clean.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  s.client.inject("D", [id]);
+  s.frame("error", { code: "internal", message: "A failed" });
+  s.frame("turn_done");
+  await tick();
+  check("a turn that took P and failed releases it unacked", s.releasedKeys.includes("P") && !s.acked.includes("P"));
+  s.stop();
+  // Inverse of H1: A fails before any turn took P; B takes P and ends clean: P is acked once.
+  const r = await handedSeat();
+  const rid = [...r.client.queuedSteers.keys()][0]!;
+  // A fails; before the host's cancel of P is answered, Jcode starts B for P at turn_start.
+  r.frame("error", { code: "internal", message: "A failed" });
+  r.frame("turn_done");
+  r.frame("session_status", { status: "busy" });
+  r.client.inject("turn_start", [rid]);
+  r.frame("turn_done", { success: true });
+  await tick();
+  check("H1 inverse: A fails, B takes P and ends clean: P is acked once", r.acked.filter((k) => k === "P").length === 1 && !r.client.cancels.some((c) => c.includes(rid)), { acked: r.acked, cancels: r.client.cancels });
+  r.stop();
+}
+{
+  // M: P injected into B, B ends clean; C then fails.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  s.client.inject("D", [id]);
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("M: P injected into B, B's clean end acks P once", s.acked.filter((k) => k === "P").length === 1, s.acked);
+  s.frame("session_status", { status: "busy" });
+  s.frame("error", { code: "internal", message: "C failed" });
+  s.frame("turn_done");
+  await tick();
+  check("and C's failure does not touch P", s.acked.filter((k) => k === "P").length === 1 && s.releasedKeys.filter((k) => k === "P").length === 1, { acked: s.acked, released: s.releasedKeys });
+  s.stop();
+}
+{
+  // An owner turn Jcode reports took P acks P once at its clean end; one that took no P leaves it.
+  const o = seat();
+  o.hostState.briefed = true;
+  o.queue({ text: "owner words", images: [] });
+  void o.drive();
+  await tick();
+  o.dm("P");
+  await o.steer();
+  const oid = [...o.client.queuedSteers.keys()][0]!;
+  o.client.inject("D", [oid]);
+  o.client.sent[0]?.finish();
   await tick(20);
-  s.client.sent[0]?.fail("internal", "provider failed");
+  check("an owner turn that Jcode reports took P acks P once at its clean end", o.acked.filter((k) => k === "P").length === 1, o.acked);
+  o.stop();
+  const n = seat();
+  n.hostState.briefed = true;
+  n.queue({ text: "owner words", images: [] });
+  void n.drive();
+  await tick();
+  n.client.sent[0]?.finish();
   await tick(20);
-  check("control: a failed host run holding the carried key releases it unacked", s.releasedKeys.includes("carried-P") && !s.acked.includes("carried-P"), { acked: s.acked, released: s.releasedKeys });
+  check("an owner turn that took no P leaves P untouched", !n.acked.includes("P") && !n.releasedKeys.includes("P"));
+  n.stop();
+}
+{
+  // Control: an interrupted turn that took P releases it.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  s.client.inject("D", [id]);
+  s.frame("turn_stopped", { reason: "interrupted" });
+  s.frame("turn_done", { success: false, stop_reason: "interrupted" });
+  await tick();
+  check("control: an interrupted turn that took P releases it unacked", s.releasedKeys.includes("P") && !s.acked.includes("P"), { acked: s.acked });
+  s.stop();
+}
+{
+  // Control: a bridge without soft_interrupt_ids gets no mid-turn handoff.
+  const s = seat();
+  s.client.capabilities = s.client.capabilities.filter((c) => c !== "soft_interrupt_ids");
+  s.dm("P");
+  s.frame("session_status", { status: "busy" });
+  await s.steer();
+  check("control: without soft_interrupt_ids, nothing is handed over mid-turn", s.client.queuedSteers.size === 0);
+  s.frame("turn_done");
+  await tick(20);
+  check("and P goes out once the turn ends, as a host run", s.client.sent.filter((x) => x.content.includes("P")).length === 1, s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
   s.stop();
 }
 
