@@ -5,7 +5,7 @@
  * launched-session transport against the shipped prompt desk. An answer is a `prompt-answer` call on
  * the desk's own handler, a hook's connection closing is its close signal aborting, and the relay's
  * receipt is the control server's `onReply`. Covered: every row of the report table, that no
- * `PostToolBatch` settles a prompt, the scopes, Claude's questions as forms, a plan as a card (offered only through a command-feed hello reporting an exact release), an
+ * `PostToolBatch` settles a prompt, the scopes, Claude's questions as forms, a plan as a card (offered only through a command-feed hello reporting an exact release at the 2.1.330 floor, and still answerable once that reader leaves), an
  * input over the content limit, a full desk, no desk, the Windows gate, the session end, and the
  * existing hook consumer getting every other event whole and once.
  *
@@ -491,35 +491,75 @@ const exitPlan = (input: unknown = PLAN_INPUT, extra: Record<string, unknown> = 
   check("... with a note it denies, and the note is the message Claude reads", isDeepStrictEqual(h.output, denyOut("split step 2 into unit and e2e")), h.output);
 }
 // The version the plan card reads comes only from the command mod's hello on the real command feed.
-// Each case opens the feed, says hello the way the mod's reader does (or says nothing), and then
-// fires the plan's permission at a module that reads its version from that feed.
+// Each case opens the feed, says hello the way the mod's reader does (or says nothing), proves the
+// hello reached the feed, and then fires the plan's permission at a module that reads its version
+// from that feed. The feed and the plan card share one exact-release parser and one 2.1.330 floor, so
+// a prerelease or a fourth part is refused at the hello itself.
 {
-  const helloOn = async (feed: CommandFeed, claude: string): Promise<void> => {
+  const helloOn = async (feed: CommandFeed, claude: string) => {
     const sock = createConnection(commandSocketPath(process.pid));
     await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
     sock.write(`${JSON.stringify({ op: "hello", mod: CONNECTOR_VERSION, claude })}\n`);
-    for (let i = 0; i < 100 && feed.awaiting(); i++) await wait(10);
+    for (let i = 0; i < 200 && feed.awaiting(); i++) await wait(10);
     await wait(20);
+    return sock;
   };
   for (const [label, claude, card] of [
     ["no reader has said hello", undefined, false],
     ["the reader reports 2.1.330-rc.1", "2.1.330-rc.1", false],
     ["the reader reports 2.1.330.1", "2.1.330.1", false],
+    ["the reader reports 2.1.329", "2.1.329", false],
     ["the reader reports 2.1.330", "2.1.330", true],
   ] as const) {
     const feed = await openCommandFeed(process.pid, { warn: () => {} });
     try {
-      if (claude !== undefined) await helloOn(feed, claude);
+      const sock = claude === undefined ? undefined : await helloOn(feed, claude);
+      if (claude === undefined) check(`plan, through a command-feed hello: ${label}: the feed is still waiting for a reader`, feed.awaiting() && feed.claudeVersion?.() === undefined);
+      else if (card) check(`plan, through a command-feed hello: ${label}: the feed is ready and reports exactly that version`,
+        !feed.awaiting() && feed.unsupported() === undefined && feed.claudeVersion?.() === claude, { unsupported: feed.unsupported(), reported: feed.claudeVersion?.() });
+      else check(`plan, through a command-feed hello: ${label}: the hello reached the feed, which refused it naming that exact version, and reports none`,
+        !feed.awaiting() && (feed.unsupported() ?? "").includes(claude) && feed.claudeVersion?.() === undefined, { unsupported: feed.unsupported(), reported: feed.claudeVersion?.() });
       const w = world({ claude: null, claudeVersion: () => feed.claudeVersion?.() });
       const h = fire(w, exitPlan());
       await flush();
-      if (card) check(`plan, through a command-feed hello: ${label}: the feed reports it, and a plan card opens`,
-        feed.claudeVersion?.() === claude && list(w).open.length === 1 && h.output === undefined, { reported: feed.claudeVersion?.(), open: list(w).open.length });
-      else check(`plan, through a command-feed hello: ${label}: {} at once and no card, so the plan stays in Claude's dialog`,
-        isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("command mod")), { reported: feed.claudeVersion?.(), out: h.output, warnings: w.moduleWarnings });
+      if (card) check(`plan, through a command-feed hello: ${label}: a plan card opens`, list(w).open.length === 1 && h.output === undefined, { open: list(w).open.length });
+      else check(`plan, through a command-feed hello: ${label}: {} at once and no card, and the warning says no mod is connected`,
+        isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("command mod is not connected")), { out: h.output, warnings: w.moduleWarnings });
+      sock?.destroy();
     } finally {
       feed.close();
     }
+  }
+  {
+    // A card already open stays answerable while its permission exchange is live, also once the
+    // reader that let it open disconnects.
+    const feed = await openCommandFeed(process.pid, { warn: () => {} });
+    try {
+      const sock = await helloOn(feed, "2.1.330");
+      const w = world({ claude: null, claudeVersion: () => feed.claudeVersion?.() });
+      const { h, id } = await hold(w, exitPlan());
+      sock.destroy();
+      for (let i = 0; i < 100 && feed.claudeVersion?.() !== undefined; i++) await wait(10);
+      check("a plan card is open, and then the reader disconnects: the feed reports no version", feed.claudeVersion?.() === undefined && isOpen(state(w, id)), { reported: feed.claudeVersion?.(), st: state(w, id) });
+      void answer(w, id, "approve");
+      await flush();
+      check("... the card still takes an approval, and Claude gets the allow with its own input",
+        isDeepStrictEqual(h.output, { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: PLAN_INPUT } } }), h.output);
+      const later = fire(w, exitPlan());
+      await flush();
+      check("... control: a new plan after the disconnect gets no card", isDeepStrictEqual(later.output, {}) && list(w).open.length === 0, later.output);
+    } finally {
+      feed.close();
+    }
+  }
+  {
+    // The second refusal, for a version the plan gate itself refuses. The feed refuses every such
+    // hello, so this stands in for a feed that reports one.
+    const w = world({ claude: null, claudeVersion: () => "2.1.330+vendor" });
+    const h = fire(w, exitPlan());
+    await flush();
+    check("a connected mod reporting a version that is not an exact release: no card, and the warning names that version",
+      isDeepStrictEqual(h.output, {}) && w.moduleWarnings.some((m) => m.includes("reported Claude Code 2.1.330+vendor") && m.includes("not an exact release")), w.moduleWarnings);
   }
 }
 for (const [label, input] of [["no plan", {}], ["an empty plan", { plan: "  " }], ["a plan over the content limit", { plan: "x".repeat(300_000) }]] as const) {

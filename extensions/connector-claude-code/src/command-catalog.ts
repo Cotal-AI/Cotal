@@ -8,7 +8,7 @@
 import type { CommandCatalog, CommandEntry, CommandListOpts } from "@cotal-ai/core";
 import { refusal } from "../hooks/commands.js";
 import { claudeInitialize } from "./claude-initialize.js";
-import { claudeFloorRefusal } from "./command-feed.js";
+import { CLAUDE_FLOOR, CLAUDE_FLOOR_TEXT } from "./claude-release.js";
 
 interface ClaudeCommand {
   name?: unknown;
@@ -35,6 +35,19 @@ function entries(rows: unknown): CommandEntry[] {
   }));
 }
 
+/** Why the catalog's `claude` is older than the command mod's floor, or undefined when it is not. The
+ *  initialize reply's version may carry trailing words (`2.1.300 (Claude Code)`), so the catalog
+ *  reads its leading release; the command feed and the plan card read an exact release only. */
+function catalogFloorRefusal(claude: string): string | undefined {
+  const release = /^(\d+)\.(\d+)\.(\d+)/.exec(claude);
+  if (!release) return `Claude Code reported version ${claude}, which does not start with a release number`;
+  for (const [i, floor] of CLAUDE_FLOOR.entries()) {
+    const part = Number(release[i + 1]);
+    if (part !== floor) return part < floor ? `Claude Code ${claude} is older than ${CLAUDE_FLOOR_TEXT}` : undefined;
+  }
+  return undefined;
+}
+
 /** `env` is the environment a seat's `claude` gets, so the list comes from the same configuration. */
 export async function claudeCommandCatalog(opts: CommandListOpts, env: Record<string, string>): Promise<CommandCatalog> {
   const bin = opts.resolvedBinaries?.claude ?? "claude";
@@ -42,7 +55,7 @@ export async function claudeCommandCatalog(opts: CommandListOpts, env: Record<st
   if ("failed" in answer) throw new Error(answer.failed);
   const version = answer.response.claude_code_version;
   if (typeof version !== "string") throw new Error("claude answered without its version");
-  const tooOld = claudeFloorRefusal(version);
+  const tooOld = catalogFloorRefusal(version);
   if (tooOld) return { supported: false, reason: `${tooOld}, so its seats run no agent commands` };
   return { supported: true, commands: entries(answer.response.commands) };
 }

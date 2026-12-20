@@ -14,10 +14,7 @@ import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 import {
   MAX_LINE_BYTES, MAX_REQUEST_BYTES, parseModFrame, type CommandAsk, type CommandRequest, type ModAnswer, type ModCompaction, type ModDelta, type ModHello, type StreamRequest,
 } from "./command-frames.js";
-
-/** The oldest Claude Code with the mod API the command mod uses. */
-const CLAUDE_FLOOR = [2, 1, 330] as const;
-const FLOOR_TEXT = CLAUDE_FLOOR.join(".");
+import { CLAUDE_FLOOR_TEXT as FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
 
 const NO_READER =
   `the command mod is not running in this Claude Code session; it needs Claude Code ${FLOOR_TEXT} or later with mods on ` +
@@ -74,15 +71,9 @@ function removeDeadSockets(): void {
 }
 
 /** Why a Claude Code that reports `claude` as its version runs no agent commands, or undefined when
- *  it runs them. */
+ *  it runs them: the one exact-release parser and floor the plan card also reads. */
 export function claudeFloorRefusal(claude: string): string | undefined {
-  const release = /^(\d+)\.(\d+)\.(\d+)/.exec(claude);
-  if (!release) return `Claude Code reported version ${claude}, which does not start with a release number`;
-  for (const [i, floor] of CLAUDE_FLOOR.entries()) {
-    const part = Number(release[i + 1]);
-    if (part !== floor) return part < floor ? `Claude Code ${claude} is older than ${FLOOR_TEXT}` : undefined;
-  }
-  return undefined;
+  return claudeReleaseRefusal(claude);
 }
 
 /** Why the server refuses a reader's hello, or undefined when it accepts it. */

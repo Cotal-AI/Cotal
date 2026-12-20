@@ -20,6 +20,7 @@
  */
 import { AGENT_PROMPT_CONTENT_MAX_BYTES, canonicalJson, type PromptContent, type PromptInput, type PromptOption } from "@cotal-ai/core";
 import type { Delivery, HookEvent, HookHandle, MeshAgent, PromptDesk, PromptHold, PromptVerdict } from "@cotal-ai/connector-core";
+import { CLAUDE_FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
 import { permissionDecision } from "./permission-wire.js";
 import { DISMISSED, answeredInput, questionContent, submitted } from "./question-prompt.js";
 
@@ -29,23 +30,18 @@ const OPEN_MS = 7 * 24 * 60 * 60 * 1000;
 const SETTLE_MS = 15 * 60 * 1000;
 /** The tool that presents a plan for approval. Claude injects the plan into its hook input. */
 const PLAN_TOOL = "ExitPlanMode";
-/** The first Claude Code release whose hooks get the plan of the same response (its changelog records
- *  the fix of a missing or outdated plan in hooks there). The version comes only from the command
- *  mod's hello, and the mod needs 2.1.330 or later, which includes this fix: in practice the plan card
- *  is offered while Cotal's command mod is connected. This check stays as a second guard. */
-const PLAN_FLOOR = [2, 1, 285] as const;
-
-/** Whether `version` is exactly a `major.minor.patch` Claude Code release at or above
- *  {@link PLAN_FLOOR}. A prerelease, a build suffix, a fourth part or an unknown version fails. */
+/** Whether a plan card may open for Claude Code reporting `version`: an exact release at or above
+ *  the one floor the command mod uses ({@link claudeReleaseRefusal}). */
 export function plansServed(version: string | undefined): boolean {
-  const release = version === undefined ? null : /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version);
-  if (!release) return false;
-  for (const [i, floor] of PLAN_FLOOR.entries()) {
-    const part = Number(release[i + 1]);
-    if (part !== floor) return part > floor;
-  }
-  return true;
+  return version !== undefined && claudeReleaseRefusal(version) === undefined;
 }
+
+/** Why a plan stays with Claude: no connected command mod reported a version. */
+const PLAN_NO_MOD = "Cotal's command mod is not connected, so Cotal makes no decision on this plan and Claude handles it";
+/** Why a plan stays with Claude: the connected mod reported a version that is not an exact release at
+ *  or above the floor. */
+const planBadVersion = (version: string): string =>
+  `Cotal's command mod reported Claude Code ${version}, which is not an exact release at or above ${CLAUDE_FLOOR_TEXT}, so Cotal makes no decision on this plan and Claude handles it`;
 
 /** The message of a deny with no note. */
 const DENIED = "Permission denied.";
@@ -174,6 +170,14 @@ function planAsk(p: ToolPermission): Ask | string {
   };
 }
 
+/** The plan card, or why there is none, judged once, when Claude asks. A card already open is not
+ *  checked again: the answer goes to Claude's own waiting permission request. */
+function planWhen(version: string | undefined, p: ToolPermission): Ask | string {
+  if (version === undefined) return PLAN_NO_MOD;
+  if (!plansServed(version)) return planBadVersion(version);
+  return planAsk(p);
+}
+
 /** One prompt the module holds, from `open` to the desk's `end`. */
 interface Live {
   readonly scope: Scope;
@@ -220,11 +224,10 @@ export function createClaudePrompts(opts: {
         const input = canonicalJson(permission.input);
         p = { scope: permission.scope, answered: false };
         const ask = permission.tool === "AskUserQuestion" ? questionAsk(permission)
-          : permission.tool === PLAN_TOOL ? (plansServed(opts.claudeVersion?.()) ? planAsk(permission)
-            : "Cotal's command mod is not connected with a known Claude Code release, so the plan stays in Claude's dialog")
+          : permission.tool === PLAN_TOOL ? planWhen(opts.claudeVersion?.(), permission)
           : toolAsk(permission, input);
         if (typeof ask === "string") {
-          opts.warn(`Claude's own dialog asks this ${permission.tool}: ${ask}`);
+          opts.warn(permission.tool === PLAN_TOOL ? `no plan card: ${ask}` : `Claude's own dialog asks this ${permission.tool}: ${ask}`);
           return leave();
         }
         hold = desk.open({ content: ask.content, openMs: OPEN_MS, settleMs: SETTLE_MS }, {
