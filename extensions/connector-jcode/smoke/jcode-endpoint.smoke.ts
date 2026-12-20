@@ -101,6 +101,8 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
   const closes: string[] = [];
   const activity: boolean[] = [];
   const jobs: (AgentTurn | AgentCommand)[] = [];
+  const acked: string[] = [];
+  const releasedKeys: string[] = [];
   let inbox: InboxItem[] = [];
   const hostState = {
     client: client as unknown as JcodeClient, sessionId: SESSION, initialized: true, stopping: false, reconnecting: false,
@@ -134,8 +136,8 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
     peekPendingTurns: () => undefined,
     channelBriefing: () => "BRIEFING",
     holdInFlight: () => true,
-    drainInboxDeliveries: (keys: string[]) => { inbox = inbox.filter((item) => !keys.includes(item.recvKey)); },
-    releaseInFlight: () => {},
+    drainInboxDeliveries: (keys: string[]) => { acked.push(...keys); inbox = inbox.filter((item) => !keys.includes(item.recvKey)); },
+    releaseInFlight: (keys: string[]) => { releasedKeys.push(...keys); },
     claimTurns: () => true,
     releaseTurns: () => {},
     commitSurfacedTurns: () => {},
@@ -151,6 +153,8 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
     on.on("message_accepted", listener);
   });
   const refuseCall = () => { throw new Error("not reached in this smoke"); };
+  const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.parkedPrompt !== undefined || jobs.length > 0 || inbox.length > 0;
+  const sessionBusy = (): boolean => hostState.driving || hostState.turnActive || (hostState.sessionSteerHold?.inFlight() ?? 0) > 0;
   const deps = {
     agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
     closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
@@ -159,9 +163,19 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
     heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: () => {}, reserveForHandover: () => () => {},
     stopPrivateJcode: refuseCall, launchPrivateJcode: refuseCall, shutdown: refuseCall,
     ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition: () => {}, BRIDGE_RECOVERY_RETRY_MS: 1_000,
-    sleep: tick, hasDriveWork: () => jobs.length > 0 || inbox.length > 0, scheduleErrorRetry: () => {},
-    sessionBusy: () => hostState.driving || hostState.turnActive || (hostState.sessionSteerHold?.inFlight() ?? 0) > 0,
-    publishInboundHealth: () => activity.push(hostState.driving || hostState.turnActive), finishHostIdleTurn: async () => {},
+    sleep: tick, scheduleErrorRetry: () => {}, hasDriveWork, sessionBusy,
+    publishInboundHealth: () => activity.push(hostState.driving || hostState.turnActive),
+    // As the host's: a native turn's end acks what it took in, then drives what waited for it.
+    finishHostIdleTurn: async () => {
+      await hostState.steerSettled;
+      if (!hostState.driving && hostState.surfacedIds.length) {
+        const committed = hostState.surfacedIds;
+        hostState.surfacedIds = [];
+        agent.drainInboxDeliveries(committed);
+        agent.releaseInFlight(committed);
+      }
+      if (!sessionBusy() && !hostState.reconnecting && hasDriveWork()) void turns.drive();
+    },
   } as unknown as HostTurnDeps;
   const turns = createHostTurns(hostState, deps);
   startTurn = turns.runOwnerTurn;
@@ -172,7 +186,7 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
   const dm = (text: string) => inbox.push({ id: text, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, activity, hostState, dispatcher, drive: turns.drive, turnBusy: turns.turnBusy, queue, dm, stop, frame };
+  return { client, outcomes, closes, activity, acked, releasedKeys, hostState, dispatcher, drive: turns.drive, turnBusy: turns.turnBusy, queue, dm, stop, frame };
 }
 
 console.log("Jcode owner's turn");
@@ -728,21 +742,30 @@ console.log("the gate writes only on the current, trusted client and never into 
   check("a native turn reported while a host prompt waits at the gate: nothing is sent", s.client.sent.length === 0);
   s.frame("turn_done");
   await tick(60);
-  check("after its turn_done the prompt runs once", s.client.sent.length === 1, s.client.sent.map((x) => x.content));
+  check("after its turn_done the prompt runs once, driven by the idle end's redrive", s.client.sent.length === 1, s.client.sent.map((x) => x.content));
   s.client.sent[0]?.finish();
   await tick();
   s.stop();
 }
 {
   // Y6: the reply lands between the gate's answer and giveBack; the kickoff is sent once, unprompted.
-  let held = 1;
-  const s = seat(false, async (operation) => { const r = await operation(); held = 0; return r; });
+  // The hold is taken inside the gate, so the gate answers held; it ends before giveBack runs, and the
+  // hold's own settle callback never drives, so only giveBack's redrive can send the kickoff.
+  let held = 0;
+  const answers: unknown[] = [];
+  const s = seat(false, async (operation) => {
+    // Only the first send meets the hold.
+    if (answers.length === 0) held = 1;
+    const r = await operation();
+    answers.push(r);
+    held = 0;
+    return r;
+  });
   s.hostState.sessionSteerHold = { inFlight: () => held, idle: () => {}, onChange: () => {}, settled: async () => held === 0 };
   s.hostState.pendingKickoff = "KICKOFF";
-  held = 0;
   void s.drive();
-  held = 1;
   await tick(80);
+  check("the gate answered held for the first send", JSON.stringify(answers[0]) === '{"held":true}', answers);
   check("a hold that ends between the gate's answer and giving back still gets the kickoff sent once", s.client.sent.length === 1 && s.client.sent[0]!.content.includes("KICKOFF"),
     s.client.sent.map((x) => x.content));
   s.client.sent[0]?.finish();
@@ -823,6 +846,114 @@ console.log("the gate writes only on the current, trusted client and never into 
   host.bridgeRecoveryUsed = true;
   host.replyLost!(host.client!);
   check("a lost reply with the recovery spent ends the seat", ended === 1 && recovered.length === 1);
+}
+
+console.log("one recovery per connection, own ids at give-back, a stopping seat parks nothing, native phases at the gate (Y6-Y9, next round)");
+{
+  // Y6: two lost replies on the same client before the replacement attaches: one recovery, no shutdown.
+  const host = { client: { id: "old" }, acceptanceSuspectUntilBridgeReplaced: false, bridgeRecoveryUsed: false, stopping: false, reconnecting: false } as unknown as HostTurnState;
+  const recovered: unknown[] = [];
+  let ended = 0;
+  // As recoverBridge does: the recovery is spent and the connection is being replaced before any await.
+  retireOnLostReply(host, async (lost) => { recovered.push(lost); host.bridgeRecoveryUsed = true; host.reconnecting = true; }, async () => { ended++; });
+  const old = host.client!;
+  host.replyLost!(old);
+  host.replyLost!(old);
+  check("two lost replies on one client before its replacement: one recovery, and the seat does not end", recovered.length === 1 && ended === 0, { recovered: recovered.length, ended });
+  host.client = { id: "fresh" } as never;
+  host.reconnecting = false;
+  host.replyLost!(host.client!);
+  check("control: a lost reply on the replacement, with the recovery spent, ends the seat", ended === 1 && recovered.length === 1);
+}
+{
+  // Y7: an owner prompt waits at the gate; a native turn starts and takes a peer delivery in; the gate
+  // gives the prompt back. The delivery is the native turn's: acked once at its end, never sent again.
+  const { s, open } = gatedSeat();
+  s.dm("peer delivery");
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  s.frame("session_status", { status: "busy" });
+  // As the soft interrupt's acceptance does: the delivery is promoted into the containing turn's ledger.
+  s.hostState.surfacedIds.push("peer delivery");
+  open();
+  await tick();
+  check("the owner prompt goes back unsent, and the native turn keeps the delivery", s.client.sent.length === 0 && s.hostState.surfacedIds.includes("peer delivery"), s.hostState.surfacedIds);
+  s.frame("turn_done");
+  await tick(60);
+  check("the delivery is acked once at the native turn's end, and its hold released",
+    s.acked.filter((k) => k === "peer delivery").length === 1 && s.releasedKeys.includes("peer delivery"), { acked: s.acked, released: s.releasedKeys });
+  s.client.sent[0]?.finish();
+  await tick(60);
+  s.client.sent[1]?.finish();
+  await tick();
+  check("the parked owner turn runs once, and the delivery is never sent again",
+    s.client.sent.filter((x) => x.content.endsWith("owner words")).length === 1 && !s.client.sent.some((x) => x.content.includes("peer delivery")), s.client.sent.map((x) => x.content));
+  s.stop();
+}
+{
+  // Y8: stop starts while an owner turn waits at the gate under a hold.
+  const { s, hold, open } = gatedSeat();
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  hold.held = 1;
+  s.stop();
+  open();
+  await tick();
+  check("stop while an owner turn waits at the gate: failed-precondition, nothing written, nothing parked",
+    s.client.sent.length === 0 && s.hostState.parkedPrompt === undefined && s.outcomes.some((o) => o.startsWith("refused failed-precondition: the seat stopped")), s.outcomes);
+}
+{
+  // Y8: stop starts between the gate's answer and giveBack.
+  let held = 0;
+  let stopNow = (): void => {};
+  const s = seat(false, async (operation) => {
+    held = 1;
+    const r = await operation();
+    stopNow();
+    held = 0;
+    return r;
+  });
+  stopNow = () => s.stop();
+  s.hostState.sessionSteerHold = { inFlight: () => held, idle: () => {}, onChange: () => {}, settled: async () => held === 0 };
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick(60);
+  check("stop between the gate's answer and giving back: failed-precondition, nothing written, nothing parked",
+    s.client.sent.length === 0 && s.hostState.parkedPrompt === undefined && s.outcomes.some((o) => o.startsWith("refused failed-precondition: the seat stopped")), s.outcomes);
+}
+{
+  // Y9: a native "sending request" phase, with no session_status, while a host prompt waits at the gate.
+  const { s, open } = gatedSeat();
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  s.frame("connection_phase", { phase: "sending request" });
+  check("a native phase while a host prompt waits at the gate marks a native turn", s.hostState.nativeTurn === true);
+  open();
+  await tick();
+  check("nothing is written while that native turn runs", s.client.sent.length === 0);
+  s.frame("turn_done");
+  await tick(60);
+  check("after its end the prompt runs once", s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words"), s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // Control (Y9): the phases of the host's own dispatched run mark no native turn.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  s.frame("connection_phase", { phase: "sending request" });
+  s.frame("connection_phase", { phase: "streaming" });
+  check("control: the host's own run's phases mark no native turn", s.client.sent.length === 1 && s.hostState.hostRun && s.hostState.nativeTurn !== true);
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);
