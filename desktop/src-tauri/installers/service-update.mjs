@@ -182,7 +182,7 @@ function census(servicePid) {
     for (const row of rows) if (allowed.has(row.parentPid) && !allowed.has(row.pid)) { allowed.add(row.pid); changed = true; }
   } while (changed);
   const foreign = rows.filter(row => !allowed.has(row.pid));
-  if (foreign.length) throw new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`);
+  if (foreign.length) throw Object.assign(new Error(`Close programs using this installation before retrying: ${foreign.map(row => `${row.name} (${row.pid})`).join(', ')}. No files were replaced.`), { foreign });
   // The app and its bridges are allowed to run now, but they must be gone before any file is replaced.
   // Only the app's own bridges are ever recorded for drain to end: the installation's node.exe whose
   // parent is the app window process (an installed cotal-desktop.exe that is not the service launcher).
@@ -461,6 +461,9 @@ try {
     if (committed && mode === 'prepare') { await waitDead(); await finish(true); recovery = ' The previous service was restored.'; }
   } catch (rollback) { recovery = ` Recovery was not confirmed: ${rollback.message}. Run the installer again.`; }
   const unsupported = error.code === 'UNKNOWN_OP' ? ' This older service has no graceful stop request. After stopping its agents, run cotal daemon uninstall --yes with the old installed CLI, then run setup again.' : '';
-  if (retaining && !committed) outcome(20, `${keeping} agent(s) are running, and this update couldn't keep them running. Nothing was changed. Stop them and choose Retry. Details: ${error.message}${recovery}`, 'agents-not-kept', keeping);
+  // "Nothing was changed" only when the rollback confirmed it; a failed one says so instead.
+  const unchanged = recovery ? '' : ' Nothing was changed.';
+  if (keeping && !retaining && error.foreign) outcome(20, `${keeping} agent(s) are running, and this update can't keep them running while their programs run from this installation: ${error.foreign.map(row => `${row.name} (${row.pid})`).join(', ')}.${unchanged} Stop them and choose Retry.${recovery}`, 'agents-not-kept', keeping);
+  else if (retaining && !committed) outcome(20, `${keeping} agent(s) are running, and this update couldn't keep them running.${unchanged} Stop them and choose Retry. Details: ${error.message}${recovery}`, 'agents-not-kept', keeping);
   else outcome(active ? 20 : committed ? 22 : 21, `${active ? `${active} agent(s) are running. Stop them and choose Retry. ` : ''}${error.message}${unsupported}${recovery}`,'refused',active);
 } finally { socket?.destroy(); }

@@ -1820,13 +1820,18 @@ ends when the connection closes.
 A Windows setup that finds live seats can stop the service and keep its hosted Managers running for
 the new service to adopt. It sends `daemon-retain-stop` on one connection. That request checks that
 every hosted Manager is a separate unit the next service can adopt, and holds that handoff on the
-connection for up to 120 seconds. `daemon-retain-stop` with `commit: true` on the same connection
-checks the handoff again and closes the service with the Managers left running. A refusal leaves the
+connection for up to 120 seconds. If that check takes more than 60 seconds, the request is refused
+with `HANDOFF_UNAVAILABLE` saying the check did not finish, and a later request is refused until the
+check ends. `daemon-retain-stop` with `commit: true` on the same connection checks the handoff again
+and closes the service with the Managers left running. If the second check takes more than 20 seconds,
+the commit is refused with `HANDOFF_CHANGED` saying the check did not finish, the hold is released and
+the service keeps running. A refusal leaves the
 service running: `HANDOFF_UNAVAILABLE` when the Managers cannot be kept or another connection holds
 the handoff, `HANDOFF_NOT_HELD` for a commit on a connection without a hold, and `HANDOFF_CHANGED`
 when the second check fails. Closing the connection releases the hold. Like `daemon-stop`, it is
 refused by a daemon without a verified native launch. Setup reports code 20 with outcome
-`agents-not-kept` when the service cannot keep the agents, and changes nothing.
+`agents-not-kept` when the service cannot keep the agents, or when an agent's program runs from the
+Cotal installation, and changes nothing.
 
 An updater can send `managers-prepare-restart` with `checkWorkflowsOnly: true` before asking to stop
 agents. This request reads the hosted Managers and acquires no restart fence. A live or recovering
