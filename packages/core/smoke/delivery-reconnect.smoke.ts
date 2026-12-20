@@ -699,6 +699,196 @@ async function checkOpenBrokerShutdown(dir: string, space: string): Promise<void
   }
 }
 
+/** What one consuming endpoint saw: the highest delivery count per message text, and the total
+ *  number of copies handed to the handler. The text is the key because a redelivery of a message
+ *  carries the same id, and these cells ask which MESSAGE came back rather than how many copies did. */
+interface UnsettledSeen { byText: Map<string, number>; copies: number }
+
+/** The endpoint's own record of the copies a handoff stop still has to NAK. Read through the `conn`
+ *  field: `private` is compile-time only, and `.size` touches nothing. */
+const unsettledEntries = (ep: CotalEndpoint): number =>
+  (ep as unknown as { conn: ConnectionState }).conn.pendingDurableNaks.size;
+
+/** A consuming endpoint on the open bookkeeping broker, with `ackWaitMs` setting how soon the broker
+ *  redelivers a copy this one does not settle. `settle` decides what the handler does with each copy;
+ *  the handler keeps no reference to a copy it does not settle, so anything still reachable after it
+ *  returns is the endpoint's. */
+function unsettledReceiver(space: string, servers: string, actor: string, lifecycleUid: string, ackWaitMs: number,
+  settle: (text: string, d: Delivery) => void): { ep: CotalEndpoint; seen: UnsettledSeen; transport: () => NatsConnection | undefined } {
+  const seen: UnsettledSeen = { byText: new Map(), copies: 0 };
+  let transport: NatsConnection | undefined;
+  const ep = new CotalEndpoint({
+    space, servers, channels: [], consume: true, lifecycleUid, ackWaitMs,
+    registerPresence: false, watchPresence: false, watchChannels: false,
+    card: { name: actor, kind: "agent", owner: DEV_OWNER, actor },
+    onConnection: (connection) => { transport = connection; },
+  });
+  ep.on("error", () => {});
+  ep.on("warning", () => {});
+  ep.on("message", (m: CotalMessage, d: Delivery) => {
+    const text = m.parts.map((p) => (p.kind === "text" ? p.text : "")).join("");
+    seen.copies++;
+    seen.byText.set(text, Math.max(seen.byText.get(text) ?? 0, d.redelivery?.deliveryCount ?? 0));
+    settle(text, d);
+  });
+  return { ep, seen, transport: () => transport };
+}
+
+/** Cell: redeliveries of one unsettled message are one entry, not one per delivery.
+ *
+ *  The cell reads the bound only after every message has been delivered three times, and asserts
+ *  that count, so a run where the broker happened not to redeliver cannot pass it. The control is
+ *  the same traffic acked: its bookkeeping is empty and nothing comes back. */
+async function checkUnsettledBound(space: string, servers: string, sender: CotalEndpoint): Promise<void> {
+  const messages = 6;
+  const rounds = 3;
+  const hold = unsettledReceiver(space, servers, "unsettled_hold", mintLifecycleUid(), 1_200, () => {});
+  const acked = unsettledReceiver(space, servers, "unsettled_ack", mintLifecycleUid(), 1_200, (_t, d) => { d.ack(); });
+  try {
+    await hold.ep.start();
+    await acked.ep.start();
+    for (let i = 0; i < messages; i++) {
+      await sender.unicast(hold.ep.card.id, `hold-${i}`);
+      await sender.unicast(acked.ep.card.id, `ack-${i}`);
+    }
+    const delivered = (seen: UnsettledSeen) => seen.byText.size === messages && [...seen.byText.values()].every((n) => n >= rounds);
+    await until(() => delivered(hold.seen), 300);
+    const held = { entries: unsettledEntries(hold.ep), texts: hold.seen.byText.size, copies: hold.seen.copies, counts: [...hold.seen.byText.values()] };
+    check("every unsettled message came back twice before the bound is read", delivered(hold.seen) && held.copies >= messages * rounds, held);
+    check("the unsettled bookkeeping holds one entry per message, not one per delivery",
+      held.entries === messages && held.entries < held.copies, held);
+    const settled = { entries: unsettledEntries(acked.ep), texts: acked.seen.byText.size, copies: acked.seen.copies, counts: [...acked.seen.byText.values()] };
+    check("acking every copy leaves the bookkeeping empty and brings none of them back",
+      settled.entries === 0 && settled.texts === messages && settled.copies === messages, settled);
+  } finally {
+    await hold.ep.stop().catch(() => {});
+    await acked.ep.stop().catch(() => {});
+  }
+}
+
+/** Cell: a handoff stop still NAKs what is unsettled, so the next bind on the same durable gets it
+ *  long before the ack wait would have expired. The control is a copy acked before the stop, which
+ *  the same bind must not see.
+ *
+ *  The ack wait is a minute and the whole cell runs in seconds, so an arrival inside the window is
+ *  the stop's NAK and cannot be the broker's own redelivery timer. */
+async function checkUnsettledStopNak(space: string, servers: string, sender: CotalEndpoint): Promise<void> {
+  const lifecycleUid = mintLifecycleUid();
+  const first = unsettledReceiver(space, servers, "unsettled_handoff", lifecycleUid, 60_000,
+    (text, d) => { if (text === "handoff-acked") d.ack(); });
+  const next = unsettledReceiver(space, servers, "unsettled_handoff", lifecycleUid, 60_000, (_t, d) => { d.ack(); });
+  try {
+    await first.ep.start();
+    await sender.unicast(first.ep.card.id, "handoff-held");
+    await sender.unicast(first.ep.card.id, "handoff-acked");
+    await until(() => first.seen.byText.size >= 2, 300);
+    check("the endpoint holds only the copy its host left unsettled",
+      first.seen.byText.size === 2 && unsettledEntries(first.ep) === 1, { entries: unsettledEntries(first.ep), texts: [...first.seen.byText.keys()] });
+    await first.ep.stop({ publishOffline: false });
+    check("the handoff stop drains the bookkeeping it NAKed", unsettledEntries(first.ep) === 0, unsettledEntries(first.ep));
+    await next.ep.start();
+    const back = await until(() => next.seen.byText.has("handoff-held"), 80);
+    await wait(1_000); // the acked copy gets the same chance to appear before the control is read
+    const seen = [...next.seen.byText.keys()];
+    check("a copy left unsettled at a handoff stop reaches the next bind inside four seconds", back, seen);
+    check("the copy acked before the stop is not redelivered to the next bind", !next.seen.byText.has("handoff-acked"), seen);
+  } finally {
+    await first.ep.stop({ publishOffline: false }).catch(() => {});
+    await next.ep.stop().catch(() => {});
+  }
+}
+
+/** Cell: `ack` on a Delivery the host held across an in-place reconnect of the resident connection
+ *  still settles its copy, which is what a bearer renewal's `nc.reconnect()` does to a held copy. The
+ *  control is a copy held across the same reconnect and never acked: the broker brings that one back,
+ *  so a quiet run cannot read as a successful ack.
+ *
+ *  The ack wait is long enough that the reconnect and the ack both land inside the first delivery,
+ *  which the cell asserts: the handle being acked has to be one the host received before the
+ *  reconnect, and the entry it clears has to be the one that delivery registered. */
+async function checkUnsettledAckAcrossReconnect(space: string, servers: string, sender: CotalEndpoint): Promise<void> {
+  const ackWaitMs = 8_000;
+  const handles = new Map<string, Delivery>();
+  const r = unsettledReceiver(space, servers, "unsettled_reconnect", mintLifecycleUid(), ackWaitMs,
+    (text, d) => { if (!handles.has(text)) handles.set(text, d); });
+  try {
+    await r.ep.start();
+    await sender.unicast(r.ep.card.id, "reconnect-acked");
+    await sender.unicast(r.ep.card.id, "reconnect-held");
+    await until(() => handles.size >= 2, 300);
+    const transport = r.transport();
+    if (!transport) throw new Error("fixture did not open a transport for the reconnect cell");
+    let transports = 0;
+    r.ep.on("transport", (state: { connected: boolean }) => { if (state.connected) transports++; });
+    await transport.reconnect();
+    await until(() => transports > 0, 200);
+    const sameConnection = transport === (r.ep as unknown as { conn: ConnectionState }).conn.nc;
+    const afterReconnect = unsettledEntries(r.ep);
+    const roundsFrom = (text: string) => r.seen.byText.get(text) ?? 0;
+    // Read both counts at the moment of the ack, so a redelivery that beat it cannot read as one the
+    // ack failed to stop, and the control is measured over the same window.
+    const ackedAtAck = roundsFrom("reconnect-acked");
+    const heldAtAck = roundsFrom("reconnect-held");
+    let threw: unknown;
+    try { handles.get("reconnect-acked")!.ack(); } catch (e) { threw = e; }
+    await until(() => roundsFrom("reconnect-held") >= heldAtAck + 1, 300);
+    check("an in-place reconnect keeps the resident connection and one entry per unsettled message",
+      sameConnection && transports > 0 && afterReconnect === 2, { sameConnection, transports, afterReconnect });
+    check("the reconnect and the ack both land inside the acked copy's first delivery",
+      ackedAtAck === 1 && heldAtAck === 1, { ackedAtAck, heldAtAck });
+    check("acking a copy held across an in-place reconnect does not throw and stops its redelivery",
+      threw === undefined && roundsFrom("reconnect-acked") === ackedAtAck,
+      { threw: (threw as Error | undefined)?.message, ackedAtAck, rounds: [...r.seen.byText] });
+    check("the copy held across the same reconnect and never acked keeps coming back",
+      roundsFrom("reconnect-held") >= heldAtAck + 1, { heldAtAck, rounds: [...r.seen.byText] });
+    check("settling the acked copy leaves only the unsettled one in the bookkeeping",
+      unsettledEntries(r.ep) === 1, { entries: unsettledEntries(r.ep), rounds: [...r.seen.byText] });
+  } finally {
+    await r.ep.stop().catch(() => {});
+  }
+}
+
+/** A durable copy the host neither acks nor naks, and what the endpoint itself keeps for it.
+ *
+ *  `ConnectionState.pendingDurableNaks` records the copies a handoff stop still has to NAK. It used
+ *  to hold one entry per DELIVERY, each closing over the delivered message, so every redelivery of
+ *  the same unsettled copy added another entry and another payload. The cells below assert the bound
+ *  it holds now, one entry per unsettled message however often the broker redelivered it, and the
+ *  three behaviours that record exists for.
+ *
+ *  They do not weigh the retained bytes. That reading needs a forced collection, and the gate runs
+ *  every suite as plain `tsx <file>` with no `--expose-gc`, so the structural bound is what a suite
+ *  can assert and the memory measurement belongs to a run of its own.
+ *
+ *  An open broker, so the receiver's own `ackWaitMs` sets how soon the broker redelivers. */
+async function checkUnsettledDurableBookkeeping(dir: string, space: string): Promise<void> {
+  const port = await pickFreePort();
+  const servers = `nats://127.0.0.1:${port}`;
+  const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", join(dir, "unsettled")], { stdio: "ignore" });
+  const release = teardownOnSignal(broker);
+  // Everything after the spawn is inside the try, the endpoint construction included. A throw above
+  // the try leaves this broker running, and a live child keeps the suite's process alive until the
+  // step's own time limit kills it, which reads as a hang rather than as the throw it was.
+  let sender: CotalEndpoint | undefined;
+  try {
+    sender = new CotalEndpoint({
+      space, servers, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+      card: { name: "unsettled_sender", kind: "endpoint", owner: DEV_OWNER, actor: "unsettled_sender" },
+    });
+    sender.on("error", () => {});
+    await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
+    await setupSpaceStreams({ servers, space });
+    await sender.start();
+    await checkUnsettledBound(space, servers, sender);
+    await checkUnsettledStopNak(space, servers, sender);
+    await checkUnsettledAckAcrossReconnect(space, servers, sender);
+  } finally {
+    await sender?.stop().catch(() => {});
+    await killAndAwaitExit(broker);
+    release();
+  }
+}
+
 async function checkOffOnlyDeliveryCredential() {
   const fixture = await startEnabledPluginSpace();
   const { channel, chatChannel, endpoint, jsm, mintAgent, space } = fixture;
@@ -1346,6 +1536,9 @@ try {
   await checkOffOnlyDeliveryCredential();
   await checkConflictingPluginFanout();
   await checkLateDeliveryAuthority();
+  // Last: this one owns a broker of its own, and a throw inside it would otherwise end the run
+  // before the cells below it, which reads as a shorter suite instead of a failure.
+  await checkUnsettledDurableBookkeeping(dir, space);
 
   console.log(`\nDELIVERY-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
   if (fail) process.exitCode = 1;

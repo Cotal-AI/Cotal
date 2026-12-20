@@ -241,20 +241,27 @@ export class EndpointConsumers {
     const msgs = await consumer.consume();
     this.delivery.streamMsgs.push(msgs);
     if (opts.inbox) this.watchInbox(msgs, stream, durable);
+    // Hoisted out of the loop: a closure built in the loop body belongs to that iteration's scope, and
+    // V8 puts a variable in that scope only when some closure there names it. Anything the endpoint
+    // keeps past the handler would otherwise reach this copy through a sibling closure's scope and
+    // hold its payload, so no closure below names `m`.
+    const stopped = () => this.lifecycle.stopped;
     void (async () => {
       for await (const m of msgs) {
         if (this.conn.nc !== nc) break;
         const authed = this.authenticateStreamMsg(m);
         if (!authed) continue;
         const { msg, parsed } = authed;
-        const delivery = durableDelivery(m, ackWaitMs, this.conn, bound, nc, () => this.lifecycle.stopped);
+        const delivery = durableDelivery(m, ackWaitMs, this.conn, bound, nc, stopped);
         // On an auth mesh a role request carries its take: the holder records it with the delivery
         // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
         // The copy carries the creation time of the stream it came from, read at bind.
         const role = opts.takeRole;
         if (role !== undefined) {
           const epoch = this.taskEpoch!;
-          delivery.take = () => this.parts.anycastRail.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, delivery.nak);
+          const seq = m.seq;
+          const deliveryCount = m.info.deliveryCount;
+          delivery.take = () => this.parts.anycastRail.takeAnycast(role, seq, msg.id, deliveryCount, epoch, delivery.nak);
         }
         this.emit("message", authenticatedMessage(msg, parsed), delivery, {
           historical: false,
