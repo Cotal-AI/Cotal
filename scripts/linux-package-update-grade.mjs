@@ -297,6 +297,31 @@ export function refusalWords(error, routes = cotalRouteFamilies) {
 const refusalOperations = new Set(['publish', 'subscription', 'other']);
 const refusalFamilies = new Set(['inbox', 'jetstream api', 'jetstream ack', 'jetstream flow control', 'kv write', 'other', ...Object.values(cotalRouteFamilies)]);
 
+// The status events a NATS connection reports (nats-core 3.4.0: protocol.js `disconnect`, `reconnect`, `reconnecting`, `error`,
+// and others such as `ping`, `staleConnection`, `ldm`, `update`, `slowConsumer`, `forceReconnect`, `close`). A grant changes only
+// when a connection re-authenticates, so these say whether a re-mint could have happened.
+const connectionCounts = ['connections', 'disconnect', 'reconnect', 'reconnecting', 'error', 'other'];
+
+/** A counter the seat runs on each status event: the four named types by name, every other type as "other". Counts only. */
+export function seatStatusCounter(counts) {
+  return status => {
+    const type = status && typeof status === 'object' ? status.type : undefined;
+    const key = type === 'disconnect' || type === 'reconnect' || type === 'reconnecting' || type === 'error' ? type : 'other';
+    counts[key] = (counts[key] ?? 0) + 1;
+  };
+}
+
+/** The seat's connection counts from its own record: the six fields exactly, each a count, or "unread". */
+export function seatConnectionWord(raw) {
+  let record;
+  try { record = JSON.parse(raw); } catch { return 'unread'; }
+  const c = record?.connection;
+  if (!c || typeof c !== 'object') return 'unread';
+  const keys = Object.keys(c);
+  if (keys.length !== connectionCounts.length || !connectionCounts.every(key => count(c[key]))) return 'unread';
+  return connectionCounts.map(key => `${key} ${c[key]}`).join(', ');
+}
+
 function frameWord(frame, allowed = seatFrameFiles) {
   if (frame === null || frame === undefined) return 'none';
   const files = Object.hasOwn(allowed, frame?.pkg) ? allowed[frame.pkg] : undefined;
@@ -308,7 +333,7 @@ export function seatFaults(raw) {
   let record;
   try { record = JSON.parse(raw); } catch { return { crash: 'unread', emitted: 'unread' }; }
   if (seatEvents(raw).state !== 'read') return { crash: 'unread', emitted: 'unread' };
-  return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted), maker: makerWord(record.crash) };
+  return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted), maker: makerWord(record.crash), connection: seatConnectionWord(raw) };
 }
 
 function crashWord(crash) {
@@ -568,6 +593,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   if (reapCauses) lines.push(`seat reaped causes (not graded): ${reapCauses}`);
   if (faults) lines.push(`seat crash (not graded): ${faults.crash}`, `seat emitted errors (not graded): ${faults.emitted}`);
   if (faults?.maker) lines.push(`seat crash maker (not graded): ${faults.maker}`);
+  if (faults?.connection) lines.push(`seat connection (not graded): ${faults.connection}`);
   if (route !== 'timer') {
     lines.push('(c) continuity: NOT GRADED (no seat on this route)');
     return lines;
