@@ -863,7 +863,8 @@ proof: try {
   // w1b (new): a seat with no program under the installation, which is not today's Claude Code seat, is kept through
   // Hop 2's explicit install. Its node is a copy outside the installation, so setup finds nothing of the installation running.
   const hop1Manager = hop1Service.result.managers.find(item => item.space === fixture.space);
-  const outsideSeat = await installFixtureSeat({ root: join(root, 'outside'), runtime, node: outsideNode(), env, cwd: fixture.participant, space: fixture.space, echo: true });
+  // Its own connector name: the N1 Manager may be the one that already loaded the first seat's connector.
+  const outsideSeat = await installFixtureSeat({ root: join(root, 'outside'), runtime, node: outsideNode(), env, cwd: fixture.participant, space: fixture.space, echo: true, harness: 'fixture-seat-outside' });
   // Cleanup stops the current seat on the current Manager.
   seat = outsideSeat;
   manager = hop1Manager;
