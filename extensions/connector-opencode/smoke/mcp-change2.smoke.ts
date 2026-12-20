@@ -157,4 +157,13 @@ console.log("\nopencode");
     && [...shared.d.cells().templates, ...shared.d.cells().changes].every((c) => typeof c.availability === "object" && /shares its OpenCode server/.test(c.availability.locked))
     && ok.live === "proved", { r, calls: shared.f.calls.length });
 }
+{
+  // A change the lane gave up while it waited for the writer makes no call at all once it gets it.
+  const gone = seat();
+  const r = await refusal(gone.d.apply({ ...create("late"), expired: () => true }));
+  const live = seat();
+  const ok = await live.d.apply({ ...create("late"), expired: () => false });
+  check("apply with expired() true is refused busy with no snapshot read and no write (control: expired() false applies)",
+    r === "busy" && gone.f.calls.length === 0 && ok.live === "proved" && live.f.calls.some((c) => c.method === "PUT"), { r, calls: gone.f.calls.length });
+}
 finish();

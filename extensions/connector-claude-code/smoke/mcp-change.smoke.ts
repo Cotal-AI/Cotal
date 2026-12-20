@@ -185,4 +185,20 @@ console.log("\nclaude cells");
     setServersVerdict({ added: ["a"], removed: [], errors: { a: "x" } }, "a") === "error" && setServersVerdict({ added: ["a"], removed: [] }, "a") === "added"
     && setServersVerdict({ added: [], removed: ["a"] }, "a") === "removed" && setServersVerdict({}, "a") === "silent");
 }
+{
+  // A change the lane gave up before it was handed over makes no native call at all.
+  const counted = (expired: boolean) => {
+    const f = fakeClaude();
+    let calls = 0;
+    const ask = (r: { subtype: string } & Record<string, unknown>) => { calls++; return f.ask(r); };
+    const d = claudeMcp({ ask, row: (id) => f.rows.get(id), live: async () => mcpInventory(await ask({ subtype: "mcp_status" })) });
+    return { d, f, calls: () => calls, request: { ...create("late"), expired: () => expired } };
+  };
+  const gone = counted(true);
+  const r = await refusal(gone.d.apply(gone.request));
+  const live = counted(false);
+  const ok = await live.d.apply(live.request);
+  check("a session create with expired() true is refused busy with no mcp_status read and no mcp_set_servers (control: expired() false applies)",
+    r === "busy" && gone.calls() === 0 && gone.f.sent.length === 0 && ok.live === "proved" && live.f.sent.length === 1, { r, calls: gone.calls() });
+}
 finish();
