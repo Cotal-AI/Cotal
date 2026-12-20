@@ -1,6 +1,6 @@
 /**
  * What the session needs to send the owner's words to the agent's harness session (SPEC 13.22
- * `session-steer`, agent cluster revision 17): one key per send, the process it went to, and what a
+ * `session-steer`, agent cluster revision 18): one key per send, the process it went to, and what a
  * page says about the answer.
  *
  * The agent dispatches a key at most once and keeps its answer at least 15 minutes, on the runtime

@@ -113,7 +113,7 @@ check("the builder writes authorities, and a row without it writes none",
   buildClusterDocument("ai.cotal.test", 1, [{ name: "a", targeted: false, authorities: ["owner"], capability: "x.y", input: {}, output: {} },
     { name: "b", targeted: false, capability: "x.y", input: {}, output: {} }]).commands.map((c) => c.authorities?.join() ?? "-").join("|") === "owner|-");
 
-// ── the `agent` cluster, revision 17 (SPEC 13.22) ──
+// ── the `agent` cluster, revision 18 (SPEC 13.22) ──
 const agentDoc = parseClusterDocument(structuredClone(AGENT_CLUSTER));
 check("the agent cluster is ai.cotal.agent revision 18 with the queue, MCP change and session-steer commands",
   agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 18

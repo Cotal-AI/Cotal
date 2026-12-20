@@ -128,7 +128,7 @@ export interface CommandDispatcher {
    *  expected-turn guard and native evidence that a success means the words were enqueued and that a
    *  refusal means they were not. Without it, `steer` is `unimplemented`. */
   readonly steer?: SteerDispatcher;
-  /** What the connector provides to serve `session-steer` (SPEC 13.22, revision 17): one hand-over
+  /** What the connector provides to serve `session-steer` (SPEC 13.22, revision 18): one hand-over
    *  of the owner's words to the harness session, answered at the first native signal. A connector
    *  provides at most one of `steer` and `sessionSteer`. Without it, `session-steer` is
    *  `unimplemented`. */
@@ -143,7 +143,7 @@ export interface CommandDispatcher {
    *  the owner. Without it, all three are `unimplemented`. */
   readonly native?: NativeDispatcher;
   /** What the connector provides to serve `mcp-templates`, `mcp-change` and `mcp-change-state`
-   *  (SPEC 13.22, revision 17). Served only where the mesh authenticates the owner over TLS or loopback.
+   *  (SPEC 13.22, revision 18). Served only where the mesh authenticates the owner over TLS or loopback.
    *  Without it, all three are `unimplemented`. */
   readonly mcp?: McpDispatcher;
 }

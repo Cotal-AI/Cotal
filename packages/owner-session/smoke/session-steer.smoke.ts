@@ -1,5 +1,5 @@
 /**
- * `session-steer` on `openSession` (SPEC 13.22, agent cluster revision 17), over a fake transport.
+ * `session-steer` on `openSession` (SPEC 13.22, agent cluster revision 18), over a fake transport.
  * Each cell carries its control: the flag and its timing words, a send pinned to the process presence
  * shows with a 15 s request time, a repeat carried to the first process after presence moved, the
  * reader labels for each answer, and no repeat after a not-executed refusal or past 15 minutes. A

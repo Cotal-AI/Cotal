@@ -1,5 +1,5 @@
 /**
- * `session-steer` (SPEC 13.22, revision 17): the owner's words handed once to the agent's harness
+ * `session-steer` (SPEC 13.22, revision 18): the owner's words handed once to the agent's harness
  * session, where the harness cannot pin them to one turn. Node-free, as the rest of the contract.
  */
 export const AGENT_CMD_SESSION_STEER = "session-steer";

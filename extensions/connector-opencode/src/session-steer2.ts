@@ -1,5 +1,5 @@
 /**
- * `session-steer` on the OpenCode 2.x seat (SPEC 13.22, revision 17): the owner's words handed once
+ * `session-steer` on the OpenCode 2.x seat (SPEC 13.22, revision 18): the owner's words handed once
  * to the owned session as a `steer` delivery, answered `queued` at the first native signal that names
  * the message id Cotal chose.
  *
