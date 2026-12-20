@@ -1499,9 +1499,13 @@ try {
       const source = readFileSync(join(ROOT, "extensions/connector-core/src/tool-result-journal.ts"), "utf8");
       const lines = source.split("\n");
       const removals = lines.map((line, i) => ({ line: line.trim(), n: i + 1 })).filter((l) => l.line.includes("#entries.delete("));
+      // The nearest member header above the line, PUBLIC ONES INCLUDED. Walking back to the nearest
+      // private one would read a delete inside a public method as belonging to whichever private
+      // method happened to sit above it in the file.
+      const header = /^ {2}(?:static |get |set |async )*(?:constructor|#?[A-Za-z][\w$]*)\(/;
       const inside = (n: number): boolean => {
-        const header = lines.slice(0, n).reverse().find((l) => /^\s{2}#\w+\(/.test(l)) ?? "";
-        return header.trim().startsWith("#retire(") || header.trim().startsWith("#expire(");
+        const found = lines.slice(0, n).reverse().find((l) => header.test(l))?.trim() ?? "";
+        return found.startsWith("#retire(") || found.startsWith("#expire(");
       };
       c(
         "9 (source-read, not exercised) every entry removal is inside #retire or #expire, so no third site can drop an entry without deciding about the shadow",
