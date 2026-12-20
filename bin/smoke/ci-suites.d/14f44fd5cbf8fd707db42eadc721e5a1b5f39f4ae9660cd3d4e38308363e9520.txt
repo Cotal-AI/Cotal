@@ -1,0 +1,4 @@
+# The §13.19 result recorder on the emitter: only the two Cotal endpoint tools are recorded, the
+# coordinates come from the arguments and the arguments are then dropped, and a call that started
+# before a consent's frontier has no entry. Each cell runs with its control in the same run.
+smoke:tool-result-recorder

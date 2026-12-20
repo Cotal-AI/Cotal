@@ -1,0 +1,593 @@
+/**
+ * THE §13.19 RECORDER WRITES COORDINATES AND A RESULT, AND NEVER AN ARGUMENT.
+ *
+ * The journal's own suite proves the storage rules. This one drives the EMITTER, which is where the
+ * three decisions that can leak are actually made:
+ *
+ * 1. **Which calls are recorded at all.** The decision is taken at START, the only event that names
+ *    the tool, and carried per call id. A recorder that decided at the result would have to read the
+ *    tool's identity out of the result text, which §13.19 forbids by name.
+ * 2. **Where the entry's coordinates come from.** `endpoint`, `instance` and `operation` are read
+ *    out of the call's ARGUMENTS and the arguments are then dropped: §13.19.5 says the journal "MUST
+ *    NOT store arguments", so a marker placed only in the arguments must appear in no entry, and the
+ *    control places the same marker in the result to prove the dump can see content at all.
+ * 3. **Which records a consent reaches.** A call that STARTED before the consent's frontier has no
+ *    entry even when its result arrives after it (§13.19.2), and an emitter swap takes the entries
+ *    and the placements with it.
+ *
+ * Every cell has its control in this same run, because a recorder that records NOTHING passes every
+ * leak cell in the file.
+ *
+ * The host switch and the per-adapter cells are SOURCE-READ, and say so in their names: a real
+ * adapter construction needs a connected mesh agent and a broker, which this suite has neither of.
+ *
+ * Run: pnpm smoke:tool-result-recorder
+ */
+import { execFileSync } from "node:child_process";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { eventChannel, EpEnvelopeError, TOOL_RESULT_MAX_CONTENT_BYTES, type Part } from "@cotal-ai/core";
+import { memorySubjectFrontier, type MemorySubjectFrontier } from "@cotal-ai/smoke-kit";
+import {
+  runFinished,
+  runStarted,
+  toolCallArgs,
+  toolCallEnd,
+  toolCallResult,
+  toolCallStart,
+  type AguiEvent,
+} from "../src/agui.js";
+import { AguiEmitter } from "../src/agui-emitter.js";
+import { JsonlFileSource } from "../src/durable-source.js";
+import { EventWal } from "../src/event-wal.js";
+import { createClaudeMapper, type ClaudeEntry } from "../../connector-claude-code/src/agui-map.js";
+
+let pass = 0;
+let fail = 0;
+const c = (n: string, v: boolean, extra?: unknown): void => {
+  if (v) {
+    pass += 1;
+    console.log(`  ✓ ${n}`);
+    return;
+  }
+  fail += 1;
+  console.error(`  ✗ FAIL: ${n}${extra === undefined ? "" : ` ${JSON.stringify(extra)}`}`);
+};
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const PRINCIPAL = { owner: "local", actor: "aaa" };
+const PRINCIPAL_KEY = "local.aaa";
+const SPACE = "main";
+const THREAD = "thread-1";
+const CONSENT = "consent-a";
+eventChannel(PRINCIPAL);
+
+/** Placed ONLY in a call's arguments. Its appearance in any entry is the §13.19.5 leak. */
+const MARK_ARGS = "SYNTHETIC-PLACEHOLDER-13-19-ARGUMENT-MARK-NOT-A-SECRET";
+/** Placed in a result, so the same dump that must not see the one above provably sees this. */
+const MARK_RESULT = "SYNTHETIC-PLACEHOLDER-13-19-RESULT-MARK-NOT-A-SECRET";
+/** The bare Cotal tool name as a real MCP server presents it (§13.19: the bare name decides). */
+const INVOKE = "mcp__cotal__cotal_invoke";
+const DESCRIBE = "mcp__cotal__cotal_describe";
+
+interface Envelope {
+  endpoint: string;
+  instance: string | null;
+  operation: string | null;
+  result: string;
+  resultBytes: number;
+  resultTruncated: boolean;
+}
+
+class FakeEndpoint {
+  readonly principal = PRINCIPAL;
+  readonly actorIsEphemeral = false;
+  maxPayload = 65536;
+  publishes: { parts: Part[] }[] = [];
+  /** The sequence the shared subject already stands at. A restart's endpoint continues the stream
+   *  rather than starting it again, because the subject frontier only ever moves forward. */
+  constructor(private readonly startSeq = 0) {}
+  async assertExpectationSemantics(): Promise<void> {}
+  encodedSize(o: { channel: string; parts: Part[]; id: string; expectedLastSubjectSeq: number }): number {
+    return Buffer.byteLength(JSON.stringify(o), "utf8") + 64;
+  }
+  async multicastExpecting(o: { channel: string; parts: Part[] }): Promise<{ ack: { seq: number; duplicate: boolean } }> {
+    this.publishes.push({ parts: o.parts });
+    return { ack: { seq: this.startSeq + this.publishes.length, duplicate: false } };
+  }
+}
+
+/** One source record as a tiny script of the events a harness's mapper would produce for it. */
+interface Rec {
+  run: string;
+  open?: boolean;
+  start?: { id: string; name: string };
+  args?: { id: string; delta: string };
+  end?: string;
+  result?: { id: string; content: string; error?: boolean };
+  close?: boolean;
+}
+
+const mapper = (r: Rec) => {
+  const events: AguiEvent[] = [];
+  if (r.open === true) events.push(runStarted({ threadId: THREAD, runId: r.run, timestamp: 1 }));
+  if (r.start) events.push(toolCallStart({ toolCallId: r.start.id, toolCallName: r.start.name, timestamp: 2 }));
+  if (r.args) events.push(toolCallArgs({ toolCallId: r.args.id, delta: r.args.delta, timestamp: 3 }));
+  if (r.end !== undefined) events.push(toolCallEnd({ toolCallId: r.end, timestamp: 4 }));
+  if (r.result)
+    events.push(
+      toolCallResult({
+        messageId: `${r.result.id}#m`,
+        toolCallId: r.result.id,
+        content: r.result.content,
+        timestamp: 5,
+        ...(r.result.error === true ? { cotal: { isError: true } } : {}),
+      }),
+    );
+  if (r.close === true) events.push(runFinished({ threadId: THREAD, runId: r.run, timestamp: 6 }));
+  return { runId: r.run, events };
+};
+
+/** A whole call in one record: START, its arguments, END and its result. */
+const call = (id: string, name: string, args: unknown, result: string, error?: boolean): Rec[] => [
+  { run: `run-${id}`, open: true, start: { id, name }, args: { id, delta: JSON.stringify(args) }, end: id, result: { id, content: result, ...(error === true ? { error } : {}) }, close: true },
+];
+
+const dir = mkdtempSync(join(tmpdir(), "tool-result-recorder-"));
+
+const fresh = async (name: string, o?: { record?: boolean; frontier?: MemorySubjectFrontier }) => {
+  const d = join(dir, name);
+  mkdirSync(d, { recursive: true });
+  const src = join(d, "session.jsonl");
+  const walPath = join(d, "wal.json");
+  writeFileSync(src, "");
+  const wal = await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
+  const source = new JsonlFileSource<Rec>(src);
+  const subjectFrontier = o?.frontier ?? memorySubjectFrontier();
+  const em = await AguiEmitter.start({ endpoint: new FakeEndpoint(), wal, subjectFrontier, source, map: mapper, recordToolResults: o?.record !== false });
+  // Fix the adopt point on the EMPTY source, as the frontier suite does: a first pump over records
+  // that already exist adopts from the end and reads none of them.
+  await em.pump();
+  return { d, src, walPath, source, em, subjectFrontier };
+};
+
+/** Reopen the same log and start a second emitter over it: one process's restart, or a swap. */
+const restart = async (f: { walPath: string; source: JsonlFileSource<Rec>; subjectFrontier: MemorySubjectFrontier }) => {
+  const wal = await EventWal.open(f.walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: true });
+  return AguiEmitter.start({ endpoint: new FakeEndpoint(f.subjectFrontier.tip), wal, subjectFrontier: f.subjectFrontier, source: f.source, map: mapper, recordToolResults: true });
+};
+
+const append = (path: string, ...recs: Rec[]): void => {
+  appendFileSync(path, recs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+};
+
+const bytes = (text: string): number => new TextEncoder().encode(text).length;
+
+/** The envelope an entry holds, or `undefined` when the answer carries no content. */
+const envelopeOf = (answer: { state: string; content?: string }): Envelope | undefined => {
+  if (answer.state !== "available" || answer.content === undefined) return undefined;
+  try {
+    return JSON.parse(answer.content) as Envelope;
+  } catch {
+    return undefined;
+  }
+};
+
+const block = async (name: string, fn: () => Promise<void>): Promise<void> => {
+  try {
+    await fn();
+  } catch (e) {
+    c(`${name} (block crashed)`, false, String(e));
+  }
+};
+
+try {
+  // ── 1.1 AN INVOKE AFTER A FRONTIER IS ONE ENTRY HOLDING THE ENVELOPE ───────────────────────────
+  await block("1.1", async () => {
+    const { src, source, em } = await fresh("1-1-recorded");
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(src, ...call("t-1", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await em.pump();
+    const answer = em.readToolResult({ threadId: THREAD, toolCallId: "t-1", consentIds: [CONSENT] });
+    c("1.1 an invoke after the frontier is available to the consent", answer.state === "available", answer.state);
+    const env = envelopeOf(answer);
+    c("1.1 the entry's content parses as the envelope", env !== undefined);
+    c("1.1 the envelope names the endpoint from the arguments", env?.endpoint === "com.example.orders", env?.endpoint);
+    c("1.1 the envelope names the operation from the arguments", env?.operation === "list", env?.operation);
+    c("1.1 an unpinned call records a null instance", env?.instance === null, env?.instance);
+    c("1.1 the envelope carries the result", env?.result === MARK_RESULT);
+    c("1.1 the envelope reports the result's byte count", env?.resultBytes === bytes(MARK_RESULT), env?.resultBytes);
+    c("1.1 a result inside the limit is not truncated", env?.resultTruncated === false);
+    c(
+      "1.1 the envelope holds these six fields and nothing else",
+      env !== undefined && Object.keys(env).sort().join(",") === "endpoint,instance,operation,result,resultBytes,resultTruncated",
+      env === undefined ? undefined : Object.keys(env),
+    );
+
+    // CONTROL A: the same call with NO consent placed. Nothing is eligible, so nothing is recorded.
+    const none = await fresh("1-1-no-consent");
+    append(none.src, ...call("t-1", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await none.em.pump();
+    const noneAnswer = none.em.readToolResult({ threadId: THREAD, toolCallId: "t-1", consentIds: [CONSENT] });
+    c("1.1 CONTROL with no consent the same call records nothing", noneAnswer.state === "missing", noneAnswer.state);
+
+    // CONTROL B: another tool, with the consent in place. Only §13.19's two tools are recorded.
+    const other = await fresh("1-1-other-tool");
+    other.em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await other.source.end()), generation: () => 1 });
+    append(other.src, ...call("t-bash", "Bash", { command: "ls" }, MARK_RESULT));
+    await other.em.pump();
+    const otherAnswer = other.em.readToolResult({ threadId: THREAD, toolCallId: "t-bash", consentIds: [CONSENT] });
+    c("1.1 CONTROL a Bash call with a consent records nothing", otherAnswer.state === "missing", otherAnswer.state);
+  });
+
+  // ── 1.2 A MARK IN THE ARGUMENTS REACHES NO ENTRY ───────────────────────────────────────────────
+  await block("1.2", async () => {
+    const { src, source, em } = await fresh("1-2-arguments");
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(src, ...call("t-2", INVOKE, { endpoint: "com.example.orders", command: "list", args: { note: MARK_ARGS } }, "ok"));
+    await em.pump();
+    const answer = em.readToolResult({ threadId: THREAD, toolCallId: "t-2", consentIds: [CONSENT] });
+    c("1.2 the call was recorded, so the dump is not empty", answer.state === "available", answer.state);
+    c("1.2 the argument mark appears nowhere in the entry", !JSON.stringify(answer).includes(MARK_ARGS));
+    c("1.2 no `args` key rode along into the envelope", envelopeOf(answer)?.result === "ok");
+
+    // CONTROL: the same mark in the RESULT does appear, so the assertion above is reading content.
+    const inResult = await fresh("1-2-result");
+    inResult.em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await inResult.source.end()), generation: () => 1 });
+    append(inResult.src, ...call("t-2", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_ARGS));
+    await inResult.em.pump();
+    const resultAnswer = inResult.em.readToolResult({ threadId: THREAD, toolCallId: "t-2", consentIds: [CONSENT] });
+    c("1.2 CONTROL the same mark placed in the RESULT is visible in the entry", JSON.stringify(resultAnswer).includes(MARK_ARGS), resultAnswer.state);
+  });
+
+  // ── 1.3 AN ARGS EVENT CHANGES NO ENTRY; THE RESULT SETS ITS CONTENT ────────────────────────────
+  await block("1.3", async () => {
+    const { src, source, em } = await fresh("1-3-args");
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(
+      src,
+      { run: "run-3", open: true, start: { id: "t-3", name: INVOKE } },
+      { run: "run-3", args: { id: "t-3", delta: JSON.stringify({ endpoint: "com.example.orders", command: "list" }) } },
+    );
+    await em.pump();
+    const mid = em.readToolResult({ threadId: THREAD, toolCallId: "t-3", consentIds: [CONSENT] });
+    c("1.3 after START and ARGS the entry is pending", mid.state === "pending", mid.state);
+    c("1.3 an ARGS event set no content", !("content" in mid));
+
+    // CONTROL: the RESULT, and only the RESULT, sets the content.
+    append(src, { run: "run-3", end: "t-3", result: { id: "t-3", content: MARK_RESULT }, close: true });
+    await em.pump();
+    const after = em.readToolResult({ threadId: THREAD, toolCallId: "t-3", consentIds: [CONSENT] });
+    c("1.3 CONTROL the RESULT sets the content", after.state === "available" && envelopeOf(after)?.result === MARK_RESULT, after.state);
+  });
+
+  // ── 1.4 ARGUMENTS THAT DO NOT PARSE, OR NAME NO ENDPOINT, RECORD NOTHING ───────────────────────
+  await block("1.4", async () => {
+    const { src, source, em } = await fresh("1-4-arguments");
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(
+      src,
+      { run: "run-4a", open: true, start: { id: "t-bad", name: INVOKE }, args: { id: "t-bad", delta: "{not json" }, end: "t-bad", result: { id: "t-bad", content: MARK_RESULT }, close: true },
+      { run: "run-4b", open: true, start: { id: "t-noep", name: INVOKE }, args: { id: "t-noep", delta: JSON.stringify({ command: "list" }) }, end: "t-noep", result: { id: "t-noep", content: MARK_RESULT }, close: true },
+      ...call("t-good", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT),
+    );
+    await em.pump();
+    const bad = em.readToolResult({ threadId: THREAD, toolCallId: "t-bad", consentIds: [CONSENT] });
+    const noEndpoint = em.readToolResult({ threadId: THREAD, toolCallId: "t-noep", consentIds: [CONSENT] });
+    c("1.4 arguments that do not parse record no result", bad.state === "pending" && !("content" in bad), bad);
+    c("1.4 the unparsed arguments reached no entry", !JSON.stringify(bad).includes(MARK_RESULT));
+    c("1.4 arguments naming no endpoint record no result", noEndpoint.state === "pending" && !("content" in noEndpoint), noEndpoint);
+    c("1.4 the endpointless call's result reached no entry", !JSON.stringify(noEndpoint).includes(MARK_RESULT));
+
+    // CONTROL: well-formed arguments in the SAME run of the same emitter do record.
+    const good = em.readToolResult({ threadId: THREAD, toolCallId: "t-good", consentIds: [CONSENT] });
+    c("1.4 CONTROL well-formed arguments record the result", good.state === "available" && envelopeOf(good)?.result === MARK_RESULT, good.state);
+  });
+
+  // ── 1.5 A CALL THAT STARTED BEFORE THE FRONTIER HAS NO ENTRY ───────────────────────────────────
+  await block("1.5", async () => {
+    const { src, source, em } = await fresh("1-5-frontier");
+    // The call STARTS before the consent is verified, and its result arrives long after.
+    append(src, { run: "run-5", open: true, start: { id: "t-early", name: INVOKE }, args: { id: "t-early", delta: JSON.stringify({ endpoint: "com.example.orders", command: "list" }) } });
+    await em.pump();
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(
+      src,
+      { run: "run-5", end: "t-early", result: { id: "t-early", content: MARK_RESULT } },
+      { run: "run-5", start: { id: "t-late", name: INVOKE }, args: { id: "t-late", delta: JSON.stringify({ endpoint: "com.example.orders", command: "list" }) }, end: "t-late", result: { id: "t-late", content: MARK_RESULT }, close: true },
+    );
+    await em.pump();
+    const early = em.readToolResult({ threadId: THREAD, toolCallId: "t-early", consentIds: [CONSENT] });
+    c("1.5 a call started before the frontier has no entry", early.state === "missing", early.state);
+    c("1.5 its result, which arrived after the frontier, reached no entry", !JSON.stringify(early).includes(MARK_RESULT));
+
+    // CONTROL: the call that started AFTER the frontier, in the same read, does have one.
+    const late = em.readToolResult({ threadId: THREAD, toolCallId: "t-late", consentIds: [CONSENT] });
+    c("1.5 CONTROL a call started after the frontier has an entry", late.state === "available", late.state);
+  });
+
+  // ── 1.6 DESCRIBE HAS NO OPERATION, AND A PIN IS RECORDED AS GIVEN ──────────────────────────────
+  await block("1.6", async () => {
+    const { src, source, em } = await fresh("1-6-coordinates");
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(
+      src,
+      ...call("t-desc", DESCRIBE, { endpoint: "com.example.orders" }, "ok"),
+      ...call("t-pinned", INVOKE, { endpoint: "com.example.orders", instance: "01hzzzinstance0000000000001", command: "list" }, "ok"),
+      ...call("t-free", INVOKE, { endpoint: "com.example.orders", command: "list" }, "ok"),
+    );
+    await em.pump();
+    const desc = envelopeOf(em.readToolResult({ threadId: THREAD, toolCallId: "t-desc", consentIds: [CONSENT] }));
+    c("1.6 describe records a null operation", desc?.operation === null, desc?.operation);
+    c("1.6 describe still records its endpoint", desc?.endpoint === "com.example.orders", desc?.endpoint);
+    const pinned = envelopeOf(em.readToolResult({ threadId: THREAD, toolCallId: "t-pinned", consentIds: [CONSENT] }));
+    c("1.6 CONTROL a pinned invoke records the instance the caller pinned", pinned?.instance === "01hzzzinstance0000000000001", pinned?.instance);
+    const free = envelopeOf(em.readToolResult({ threadId: THREAD, toolCallId: "t-free", consentIds: [CONSENT] }));
+    c("1.6 an unpinned invoke records a null instance", free?.instance === null, free?.instance);
+    c("1.6 the unpinned invoke still records its operation", free?.operation === "list", free?.operation);
+  });
+
+  // ── 1.7 AN OVERSIZED RESULT IS CUT IN THE ENVELOPE, NOT THROUGH IT ─────────────────────────────
+  await block("1.7", async () => {
+    const { src, source, em } = await fresh("1-7-size");
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    // Every character is 4 bytes, so a byte-exact cut at the limit necessarily lands inside one.
+    const wide = "😀".repeat(TOOL_RESULT_MAX_CONTENT_BYTES);
+    append(src, ...call("t-big", INVOKE, { endpoint: "com.example.orders", command: "list" }, wide));
+    append(src, ...call("t-small", INVOKE, { endpoint: "com.example.orders", command: "list" }, "😀 small"));
+    await em.pump();
+    const answer = em.readToolResult({ threadId: THREAD, toolCallId: "t-big", consentIds: [CONSENT] });
+    const env = envelopeOf(answer);
+    c("1.7 an oversized result still yields an envelope that PARSES", env !== undefined, answer.state);
+    c("1.7 it is flagged truncated", env?.resultTruncated === true);
+    c("1.7 resultBytes is the FULL original size", env?.resultBytes === bytes(wide), { got: env?.resultBytes, want: bytes(wide) });
+    c(
+      "1.7 the whole stored document is within the byte limit",
+      answer.state === "available" && bytes(answer.content) <= TOOL_RESULT_MAX_CONTENT_BYTES,
+      answer.state === "available" ? bytes(answer.content) : undefined,
+    );
+    c("1.7 the journal did not have to cut the document itself", answer.state === "available" && answer.truncated === false);
+    c("1.7 the stored result is a prefix of the original", env !== undefined && wide.startsWith(env.result));
+    c("1.7 no character was split into replacement junk", env !== undefined && !env.result.includes("�"));
+    c(
+      "1.7 the stored text is valid UTF-8 with no lone surrogate",
+      env !== undefined && /^(?:😀)+$/.test(env.result) && env.result.length > 0,
+      env === undefined ? undefined : env.result.length,
+    );
+
+    // CONTROL: a small result is stored whole and says so.
+    const small = envelopeOf(em.readToolResult({ threadId: THREAD, toolCallId: "t-small", consentIds: [CONSENT] }));
+    c("1.7 CONTROL a small result is not truncated", small?.resultTruncated === false && small?.result === "😀 small", small?.result);
+    c("1.7 CONTROL its resultBytes is its own byte length", small?.resultBytes === bytes("😀 small"), small?.resultBytes);
+  });
+
+  // ── 1.8 AN UNARMED EMITTER REFUSES THE FRONTIER AS failed-precondition ─────────────────────────
+  await block("1.8", async () => {
+    const off = await fresh("1-8-unarmed", { record: false });
+    let refusal: unknown;
+    try {
+      off.em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await off.source.end()), generation: () => 1 });
+    } catch (e) {
+      refusal = e;
+    }
+    c("1.8 an unarmed emitter refuses the frontier", refusal instanceof EpEnvelopeError, String(refusal));
+    c("1.8 the refusal code is failed-precondition", refusal instanceof EpEnvelopeError && refusal.code === "failed-precondition", refusal instanceof EpEnvelopeError ? refusal.code : undefined);
+    c("1.8 the refusal says the effect did not run", refusal instanceof EpEnvelopeError && refusal.outcome === "not-executed");
+    c("1.8 nothing was queued by the refused placement", off.em.waitingFrontiers === 0, off.em.waitingFrontiers);
+
+    // CONTROL: the same placement on an armed emitter is accepted and placed.
+    const on = await fresh("1-8-armed");
+    on.em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await on.source.end()), generation: () => 1 });
+    c("1.8 CONTROL an armed emitter queues the frontier", on.em.waitingFrontiers === 1, on.em.waitingFrontiers);
+    append(on.src, ...call("t-8", INVOKE, { endpoint: "com.example.orders", command: "list" }, "ok"));
+    await on.em.pump();
+    c("1.8 CONTROL the pump places it", on.em.waitingFrontiers === 0 && on.em.eligibleAt(0).includes(CONSENT), on.em.eligibleAt(0));
+    c(
+      "1.8 CONTROL and the call it admits is recorded",
+      on.em.readToolResult({ threadId: THREAD, toolCallId: "t-8", consentIds: [CONSENT] }).state === "available",
+    );
+  });
+
+  // ── 1.9 AN EMITTER SWAP TAKES THE CONSENT AND ITS ENTRIES WITH IT ──────────────────────────────
+  await block("1.9", async () => {
+    const f = await fresh("1-9-swap");
+    f.em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await f.source.end()), generation: () => 1 });
+    append(f.src, ...call("t-9", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await f.em.pump();
+    // CONTROL: with no swap, the entry reads available on the emitter that recorded it.
+    c(
+      "1.9 CONTROL with no swap the entry reads available",
+      f.em.readToolResult({ threadId: THREAD, toolCallId: "t-9", consentIds: [CONSENT] }).state === "available",
+    );
+
+    const next = await restart(f);
+    const swapped = next.readToolResult({ threadId: THREAD, toolCallId: "t-9", consentIds: [CONSENT] });
+    c("1.9 after the swap the old entry is gone", swapped.state === "missing", swapped.state);
+    c("1.9 the swapped-in emitter holds none of its content", !JSON.stringify(swapped).includes(MARK_RESULT));
+    // The consent is revoked, not merely entry-less: the new emitter grants it no eligibility, so a
+    // call it would have admitted records nothing until a frontier is placed again.
+    append(f.src, ...call("t-9b", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await next.pump();
+    c("1.9 the swapped-in emitter admits no record for the old consent", next.eligibleAt(0).length === 0, next.eligibleAt(0));
+    c(
+      "1.9 so a later call records nothing for it either",
+      next.readToolResult({ threadId: THREAD, toolCallId: "t-9b", consentIds: [CONSENT] }).state === "missing",
+    );
+
+    // An explicit revoke on a live emitter does the same thing in place.
+    const live = await fresh("1-9-revoke");
+    live.em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await live.source.end()), generation: () => 1 });
+    append(live.src, ...call("t-9c", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await live.em.pump();
+    c("1.9 the revoke deletes the entry it empties", live.em.revokeToolResultConsent(CONSENT) === 1);
+    c(
+      "1.9 the revoked consent reads missing",
+      live.em.readToolResult({ threadId: THREAD, toolCallId: "t-9c", consentIds: [CONSENT] }).state === "missing",
+    );
+    append(live.src, ...call("t-9d", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await live.em.pump();
+    c("1.9 and the revoke forgot its placement, so no later record is eligible", live.em.eligibleAt(0).length === 0, live.em.eligibleAt(0));
+  });
+
+  // ── 1.10 A FRESH JOURNAL AFTER A RESTART ANSWERS missing, NOT AN ERROR ─────────────────────────
+  await block("1.10", async () => {
+    const f = await fresh("1-10-restart");
+    f.em.placeToolResultFrontier({ consentId: CONSENT, at: Promise.resolve(await f.source.end()), generation: () => 1 });
+    append(f.src, ...call("t-10", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await f.em.pump();
+    // CONTROL: before the restart the same read is available.
+    c(
+      "1.10 CONTROL before the restart the read is available",
+      f.em.readToolResult({ threadId: THREAD, toolCallId: "t-10", consentIds: [CONSENT] }).state === "available",
+    );
+
+    const next = await restart(f);
+    let threw: unknown;
+    let answer: { state: string } | undefined;
+    try {
+      answer = next.readToolResult({ threadId: THREAD, toolCallId: "t-10", consentIds: [CONSENT] });
+    } catch (e) {
+      threw = e;
+    }
+    c("1.10 the read after a restart does not throw", threw === undefined, String(threw));
+    c("1.10 it answers the defined not-held state, missing", answer?.state === "missing", answer?.state);
+  });
+
+  // ── THE HOST SWITCH: OFF BY DEFAULT ────────────────────────────────────────────────────────────
+  await block("host-switch", async () => {
+    // `fresh` passes the option explicitly, so build this one by hand: the DEFAULT is what is under
+    // test, and a suite that always passes the flag never measures it.
+    const d = join(dir, "host-default");
+    mkdirSync(d, { recursive: true });
+    const src = join(d, "session.jsonl");
+    writeFileSync(src, "");
+    const wal = await EventWal.open(join(d, "wal.json"), { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
+    const source = new JsonlFileSource<Rec>(src);
+    const em = await AguiEmitter.start({ endpoint: new FakeEndpoint(), wal, subjectFrontier: memorySubjectFrontier(), source, map: mapper });
+    await em.pump();
+    // Place the position through the raw frontier queue, so this measures the RECORDING and not the
+    // activation refusal 1.8 already covers.
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    append(src, ...call("t-off", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await em.pump();
+    c("host-switch the recorder is OFF by default: a consent plus an invoke records nothing", em.readToolResult({ threadId: THREAD, toolCallId: "t-off", consentIds: [CONSENT] }).state === "missing");
+    c("host-switch the frontier was still placed, so the silence is the recorder's", em.eligibleAt(0).includes(CONSENT), em.eligibleAt(0));
+
+    // CONTROL: the identical sequence with the option on records.
+    const on = await fresh("host-on");
+    on.em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await on.source.end()), generation: () => 1 });
+    append(on.src, ...call("t-on", INVOKE, { endpoint: "com.example.orders", command: "list" }, MARK_RESULT));
+    await on.em.pump();
+    c("host-switch CONTROL with the option on the identical sequence records", on.em.readToolResult({ threadId: THREAD, toolCallId: "t-on", consentIds: [CONSENT] }).state === "available");
+  });
+
+  // ── WHICH ADAPTERS PASS THE OPTION (SOURCE-READ, NOT EXERCISED) ────────────────────────────────
+  // A real adapter construction needs a connected mesh agent, a broker and a harness process, so
+  // these cells READ the construction sites. They are named so no reader mistakes them for a run.
+  {
+    const ON = [
+      "extensions/connector-claude-code/src/claude-events.ts",
+      "extensions/connector-opencode/src/event-holder.ts",
+      "extensions/connector-opencode/src/plugin2.ts",
+      "extensions/connector-opencode/src/personal-events2.ts",
+    ];
+    const OFF = [
+      "extensions/connector-claude-code/src/structured-events.ts",
+      "extensions/connector-codex/src/codex-events.ts",
+      "extensions/connector-codex/src/personal-events.ts",
+      "extensions/connector-hermes/src/events.ts",
+      "extensions/pi/src/events.ts",
+      "extensions/connector-jcode/src/event-plane.ts",
+    ];
+    const count = (text: string, needle: string): number => text.split(needle).length - 1;
+    for (const path of ON) {
+      const text = readFileSync(join(ROOT, path), "utf8");
+      const starts = count(text, "AguiEmitter.start");
+      const flags = count(text, "recordToolResults: true");
+      c(`adapter ON (source-read, not exercised) ${path} passes the option at every emitter it starts`, starts > 0 && starts === flags, { starts, flags });
+    }
+    for (const path of OFF) {
+      const text = readFileSync(join(ROOT, path), "utf8");
+      c(`adapter OFF (source-read, not exercised) ${path} starts an emitter and never passes the option`, count(text, "AguiEmitter.start") > 0 && !text.includes("recordToolResults"), {
+        starts: count(text, "AguiEmitter.start"),
+        mentions: count(text, "recordToolResults"),
+      });
+    }
+    // The "and nothing else" half: no other shipped source file names the option at all.
+    const named = execFileSync("git", ["grep", "-l", "recordToolResults", "--", "*/src/*.ts"], { cwd: ROOT, encoding: "utf8" })
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .sort();
+    const expected = [...ON, "extensions/connector-core/src/agui-emitter.ts"].sort();
+    c("adapter census (source-read, not exercised) exactly the declared files name the option", named.join("\n") === expected.join("\n"), { named, expected });
+  }
+
+  // ── END TO END ON THE CLAUDE CODE TRANSCRIPT PATH (HAND-BUILT FIXTURE) ─────────────────────────
+  // The fixture is HAND-BUILT: no redacted capture in this repo holds a `cotal_invoke` call. The
+  // mapper is the adapter's real one, so the ids these records pair by are the transcript's own.
+  await block("end-to-end", async () => {
+    const d = join(dir, "claude-transcript");
+    mkdirSync(d, { recursive: true });
+    const src = join(d, "session.jsonl");
+    writeFileSync(src, "");
+    const wal = await EventWal.open(join(d, "wal.json"), { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: false });
+    const source = new JsonlFileSource<ClaudeEntry>(src);
+    const claude = createClaudeMapper({ threadId: THREAD, mintRunId: () => "run-claude-1" });
+    const em = await AguiEmitter.start({ endpoint: new FakeEndpoint(), wal, subjectFrontier: memorySubjectFrontier(), source, map: claude.map, recordToolResults: true });
+    await em.pump();
+    em.queueFrontier({ consentId: CONSENT, at: Promise.resolve(await source.end()), generation: () => 1 });
+    const records: Partial<ClaudeEntry>[] = [
+      {
+        uuid: "tr-prompt",
+        type: "user",
+        timestamp: "2026-12-20T00:00:00.000Z",
+        origin: { kind: "human" },
+        message: { role: "user", content: "call the endpoint" } as ClaudeEntry["message"],
+      },
+      {
+        uuid: "tr-call",
+        type: "assistant",
+        timestamp: "2026-12-20T00:00:01.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_tr1", name: INVOKE, input: { endpoint: "com.example.orders", instance: "01hzzzinstance0000000000001", command: "list", args: { note: MARK_ARGS } } }],
+        } as ClaudeEntry["message"],
+      },
+      {
+        uuid: "tr-result",
+        type: "user",
+        timestamp: "2026-12-20T00:00:02.000Z",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_tr1", content: MARK_RESULT }] } as ClaudeEntry["message"],
+      },
+    ];
+    appendFileSync(src, records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await em.pump();
+    const answer = em.readToolResult({ threadId: THREAD, toolCallId: "toolu_tr1", consentIds: [CONSENT] });
+    const env = envelopeOf(answer);
+    c("end-to-end (hand-built fixture) the transcript's cotal_invoke is recorded", answer.state === "available", answer.state);
+    c("end-to-end (hand-built fixture) the envelope names the endpoint", env?.endpoint === "com.example.orders", env?.endpoint);
+    c("end-to-end (hand-built fixture) the envelope names the operation", env?.operation === "list", env?.operation);
+    c("end-to-end (hand-built fixture) the envelope names the pinned instance", env?.instance === "01hzzzinstance0000000000001", env?.instance);
+    c("end-to-end (hand-built fixture) the result is the transcript's tool_result", env?.result === MARK_RESULT);
+    c("end-to-end (hand-built fixture) the transcript's arguments reached no entry", !JSON.stringify(answer).includes(MARK_ARGS));
+  });
+
+  // A count floor, so a file that dies half-way cannot read as green: the harness prints the pass
+  // tally either way, and "0 failed" from a run that executed nothing is the false green here.
+  const FLOOR = 60;
+  c(`the run executed at least ${FLOOR} cells`, pass >= FLOOR, pass);
+
+  console.log(`tool-result-recorder smoke: ${pass} passed, ${fail} failed`);
+  if (fail > 0) process.exit(1);
+} catch (e) {
+  console.error("FATAL:", e);
+  process.exit(1);
+} finally {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* ignore */
+  }
+}
