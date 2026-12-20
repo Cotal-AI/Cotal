@@ -647,6 +647,13 @@ Two changes to that activity were added after 0.192.0:
 - If a Cotal-owned turn fails while work remains queued, the host adds `previous Cotal turn failed`.
   A successful Cotal-owned turn clears the note.
 
+Each soft interrupt carries a `client_id` of its own, and the host makes the handover only on a
+bridge that advertises `soft_interrupt_ids`. Without it, a directed message that arrives during a turn
+waits for that turn's end and goes out as a host run. The turn that `soft_interrupt_injected` names the
+id in takes the message, whether Jcode added it to a running turn or started a turn for it. At each
+turn's end, the host cancels by id every soft interrupt no injection has named yet, and releases the
+ones still unnamed when the cancel answers, so the next host run sends them once as an ordinary prompt.
+
 The host acknowledges each initial or soft-interrupted inbox id only after the turn containing it
 succeeds. It holds the batch in flight and restarts its native JetStream
 ack wait while the handover or containing turn is active, so a healthy long turn does not hand the

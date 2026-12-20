@@ -249,7 +249,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     else {
       // Excludes reserved keys for the same reason the steer and fallback readers do: an item whose
       // handover is in flight is already being delivered, and selecting it here delivers it twice.
-      // So are keys a ledger holds: a carried soft interrupt is still queued in Jcode.
+      // So are keys a ledger holds: a turn Jcode named for them settles them at its end.
       const inbox = unserved(agent.peekInbox("automatic"));
       const injection = formatInjection(inbox);
       if (!injection && !turnPeek && !mentionWake) {
