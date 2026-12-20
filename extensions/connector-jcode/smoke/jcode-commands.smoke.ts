@@ -20,7 +20,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError, JcodeClient } from "@1jehuang/jcode-sdk";
-import { CommandRefused, OptionLane, optionFlags, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
+import { CommandRefused, OptionLane, optionFlags, SessionSteerUnserved, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
 import { emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { SessionSteerLane } from "../../connector-core/src/session-steer-lane.js";
 import { jcodeCommands, JCODE_OPTIONS_UNSUPPORTED } from "../src/commands.js";
@@ -352,11 +352,17 @@ console.log("Jcode session-steer through the shipped command adapter");
     && okAnswer.ok && okAnswer.output.state === "turn-started", { served: ok.served, sent, okAnswer });
   check("its request settled: the seat holds nothing", lastSeat?.sessionSteerHold?.inFlight() === 0);
 
-  // An unregistered client is refused, and no hold is left.
+  // An unregistered client is refused, and no hold is left. The dispatcher is asked directly: the lane
+  // above is connector-core's source, while jcode's source takes SessionSteerUnserved from the built
+  // package, so the lane's `instanceof` would compare two copies of the class. The lane's mapping of
+  // that refusal to `unimplemented`, not-executed, is connector-core's own smoke.
   const stray = new SteerClient();
-  const strayAnswer = await (await steer(proved, "key-000000000009", stray)).answer;
-  check("a client with no request observer is refused before any write, and no hold is left",
-    !strayAnswer.ok && strayAnswer.code === "unimplemented" && stray.written.length === 0 && lastSeat?.sessionSteerHold?.inFlight() === 0, strayAnswer);
+  const straySeat = { ...seat(proved), client: stray } as unknown as Parameters<typeof jcodeCommands>[0];
+  const strayRefusal = await jcodeCommands(straySeat, async () => {}).sessionSteer!
+    .send({ id: "steer-stray", text: "look at the tests too" }, () => {}, new AbortController().signal)
+    .then(() => undefined, (e: unknown) => e);
+  check("a client with no request observer is refused as unserved before any write, and no hold is left",
+    strayRefusal instanceof SessionSteerUnserved && stray.written.length === 0 && straySeat.sessionSteerHold?.inFlight() === 0, String(strayRefusal));
 
   const mark = steerClient.written.length;
   const bad = await steer(foreign, "key-000000000002");
