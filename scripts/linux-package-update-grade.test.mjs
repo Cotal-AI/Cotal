@@ -258,6 +258,54 @@ test('a seat gone at the reply names how it ended, in (c) and on its own line', 
   assert.ok(gradeReceipt(timer({ queued: { ...queued, seatProcessAtReply: 'gone' } })).includes('seat exit: unread'), 'an older record reads unread');
 });
 
+// The hosted Manager writes its own lines to <space>/manager/manager.log, never to the journal (bin/daemon/manager-unit-log.ts),
+// so the seat's stops are counted from that file on the runner. Only counts leave it.
+const managerLog = lines => lines.map(text => `2026-12-20T00:00:00.000Z ${text}`).join('\n') + '\n';
+const managerLogText = managerLog([
+  '! deb_proof_worker: adopted the seat its previous manager left (pty:abc)',
+  'seat reaped: deb_proof_worker (u_x.y, uid l1, pid 7) - this manager stopped it on manager shutdown; exit code 0',
+  'seat reaped: other (u_x.z, uid l2) - its own process exited and this manager did not stop it; exit code 1',
+  "! deb_proof_worker: the released seat's lifecycle was refused (revoked); stopping and retiring it",
+  '! deb_proof_worker: joined after its readiness window, but it could not be armed',
+  'seat offline on the mesh: deb_proof_worker (u_x.y, uid l1, pid 7) - last heartbeat unknown; process running',
+  'the words adopted the seat its previous manager left without the name before them',
+]);
+
+test('the Manager log counts its fixed seat lines, in both the current and the rotated file', async () => {
+  const { managerLogCounts } = await grade();
+  assert.deepEqual(managerLogCounts({ current: managerLogText, rotated: null }), { adopted: 1, 'seat reaped': 2, 'released seat refused': 1, 'late join': 1 });
+  assert.deepEqual(managerLogCounts({ current: managerLog(['seat reaped: a (b, uid c) - x; exit code 0']), rotated: managerLogText }),
+    { adopted: 1, 'seat reaped': 3, 'released seat refused': 1, 'late join': 1 });
+  assert.deepEqual(managerLogCounts({ current: '', rotated: null }), { adopted: 0, 'seat reaped': 0, 'released seat refused': 0, 'late join': 0 });
+});
+
+test('a missing or unreadable Manager log is unread, never zero', async () => {
+  const { managerLogCounts } = await grade();
+  assert.equal(managerLogCounts({ current: undefined, rotated: null }), 'unread', 'no current log');
+  assert.equal(managerLogCounts({ current: managerLogText, rotated: undefined }), 'unread', 'a rotated log that could not be read');
+});
+
+test('the Manager log line prints counts only, and never grades', async () => {
+  const { managerLogCounts } = await grade();
+  const lines = gradeReceipt(timer({ managerLog: managerLogCounts({ current: managerLogText, rotated: null }) }));
+  assert.ok(lines.includes('manager log (not graded): adopted 1, seat reaped 2, released seat refused 1, late join 1'));
+  assert.ok(gradeReceipt(timer({ managerLog: 'unread' })).includes('manager log (not graded): unread'));
+  assert.ok(!lines.some(text => /deb_proof_worker|u_x|uid l1|pty:abc/.test(text)), 'no name, id or reference reaches the receipt');
+  assert.match(line(lines, 'c'), /: PASS$/);
+});
+
+// Each counted line is matched by the Manager's own fixed text. If that text changes, the counter would read 0 for ever, so the
+// source must still hold it.
+test('each counted Manager line is still the text the Manager writes', async () => {
+  const { managerLogSources } = await grade();
+  const { readFileSync } = await import('node:fs');
+  assert.deepEqual(managerLogSources.map(([name]) => name), ['adopted', 'seat reaped', 'released seat refused', 'late join']);
+  for (const [name, file, text] of managerLogSources) {
+    const source = readFileSync(new URL(`../implementations/manager/src/${file}`, import.meta.url), 'utf8');
+    assert.equal(source.split(text).length - 1, 1, `${name}: ${file} writes "${text}" exactly once`);
+  }
+});
+
 test('the daemon log lines are printed as evidence and never decide a grade', () => {
   const journal = { 'generation changed': 1, 'activated worker': 0 };
   const lines = gradeReceipt(timer({ journal }));
