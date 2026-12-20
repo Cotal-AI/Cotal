@@ -33,6 +33,7 @@ import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortf
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
+import { adoptOnDemandRole, claimsOnDemand, queuedRole, refreshQueued, ROLE_POLL_MS } from "./role-queue.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
 
@@ -224,8 +225,9 @@ const selectionText = (suggest: boolean): string =>
   "task needs, a role it should answer, and spawn or run if it will start agents or workflow runs. On a signed-in mesh, the person " +
   "then approves one request instead of a second one later. " +
   (suggest
-    ? "On a signed-in mesh, if you leave capabilities out of a new request, the person sees spawn and run already ticked " +
-      "(only the ones they can grant) and can untick either before approving. Pass an empty capabilities list to ask for neither. "
+    ? "On a signed-in mesh, if you leave capabilities out of a new request, the person sees spawn and run, and the default role " +
+      "if you named no role, already ticked (only the ones they can grant) and can untick any of them before approving. " +
+      "Pass an empty capabilities list to ask for none of them. "
     : "") +
   "Channels, role and capabilities are a proposal for the person to review, edit and approve in Cotal, " +
   "not permission to connect. Without them the proposal has no ordinary channel access or role, but still " +
@@ -238,7 +240,8 @@ const selectionShape = (suggest: boolean) => ({
     .max(SELECTION_MAX_ITEMS)
     .optional()
     .describe("Channels this connection may join and read, or read and post to. A pattern such as team.* or team.> covers every matching channel, including ones created later."),
-  role: z.string().min(1).optional().describe("A role to hold, so role requests (cotal_anycast) reach this connection."),
+  role: z.string().min(1).optional().describe("A role to hold, so role requests (cotal_anycast) reach this connection." +
+    (suggest ? " Leave it and capabilities out to have the default role ticked when the person reviews a new request, or pass an empty capabilities list for no role." : "")),
   capabilities: z
     .array(z.enum(["spawn", "run", "artifacts"]))
     .optional()
@@ -253,8 +256,8 @@ function selectionOf(input: Record<string, unknown>): ConversationSelection | un
   return conversationSelection({ channels, role, capabilities });
 }
 
-/** Whether a call asks the approval page to tick spawn and run: only when it left `capabilities` out,
- *  which is not the same as passing an empty list. */
+/** Whether a call asks the approval page to tick spawn, run and the default role: only when it left
+ *  `capabilities` out, which is not the same as passing an empty list. */
 const suggestsOf = (input: Record<string, unknown>): boolean => input.capabilities === undefined;
 
 /** An explicit empty `capabilities` list with no channels and no role, on a host that suggests, asks
@@ -299,7 +302,7 @@ export interface GatewayOptions {
    *  within the person's own access, and hands the canonical selection to {@link GatewayHost.open}. */
   selection?: boolean;
   /** With `selection`, a `cotal_connect` call that leaves `capabilities` out tells {@link GatewayHost.open}
-   *  to suggest spawn and run on a new request, and the tool says so. Off by default: only a host that
+   *  to suggest spawn, run and the default role on a new request, and the tool says so. Off by default: only a host that
    *  passes the suggestion on to an authority that shows it should turn it on. */
   suggest?: boolean;
   /** Let `cotal_connect` name a space and pass it to {@link GatewayHost.open}. A hosted embedder
@@ -330,6 +333,9 @@ export interface GatewayWake {
   /** What `cotal_connect` adds about listening, read when the connection opens: whether this
    *  client will be woken. */
   listening(connection: GatewayConnection): string;
+  /** Whether a reader is attached to this connection right now. A connection that holds a role looks at
+   *  its role queue for the wake only while this is true, or when it is absent. */
+  ready?(connection: GatewayConnection): boolean;
   /** Whether other tool results should recommend an inbox read. A full-content native reader can
    *  suppress that advice while it owns delivery; notification-only clients keep the default. */
   inboxNotice?(connection: GatewayConnection): boolean;
@@ -443,7 +449,7 @@ function mentionsOf(agent: MeshAgent): { count: number } {
  *  follows (direct messages, role requests and @mentions always, other channel traffic only in
  *  `open`), plus the focus @mentions it has not read. */
 function wakeCount(agent: MeshAgent): number {
-  return agent.inboxWake() + mentionsOf(agent).count;
+  return agent.inboxWake() + mentionsOf(agent).count + queuedRole(agent);
 }
 
 /** Resolves true when `signal` aborts, false when `ms` elapses. */
@@ -465,9 +471,11 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
  * host first, so the signal can already be aborted and the agent already stopped here, and neither
  * then fires an event.
  */
-function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted || agent.stopping) return Promise.resolve(false);
-  if (wakeCount(agent) > 0) return Promise.resolve(true);
+async function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted || agent.stopping) return false;
+  const onDemand = claimsOnDemand(agent);
+  if (onDemand) await refreshQueued(agent);
+  if (wakeCount(agent) > 0) return true;
   return new Promise((resolve) => {
     const check = () => {
       if (wakeCount(agent) > 0) finish(true);
@@ -476,8 +484,10 @@ function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): Promise
     const stopped = () => finish(false);
     const abort = () => finish(false);
     const timer = setTimeout(() => finish(false), ms);
+    const looking = onDemand ? setInterval(() => void refreshQueued(agent).then(check), ROLE_POLL_MS) : undefined;
     function finish(woke: boolean) {
       clearTimeout(timer);
+      clearInterval(looking);
       agent.off("incoming", check);
       agent.off("mention-wake", mentioned);
       agent.off("stopping", stopped);
@@ -558,6 +568,7 @@ function registerRoutedGatewayTools(
             return refuse(errorText(e));
           }
         };
+        if (spec.name !== "cotal_inbox") await refreshQueued(c.agent);
         const result = spec.name === "cotal_inbox" ? await holdFor(c, run) : await run();
         // Inbox and overview describe their own unread counts.
         const notice = overview || spec.name === "cotal_inbox" ? undefined : waitingNotice(c.agent, wake?.inboxNotice?.(c) === false);
@@ -622,8 +633,16 @@ export function registerCotalGatewayTools(
         missed.add(c.agent);
         return;
       }
-      if (wake.signal(c, renderInboxPreview(c.agent.inboxSnapshot()))) signalled.add(c.agent);
+      const snapshot = c.agent.inboxSnapshot();
+      if (wake.signal(c, renderInboxPreview({ ...snapshot, unread: snapshot.unread + queuedRole(c.agent) }))) signalled.add(c.agent);
     };
+    // A role holder claims nothing until its reader reads, so the queue itself is what wakes it: looked
+    // at while a reader is attached and no read or wait holds the connection, and never claimed here.
+    const looking = c.config.role === undefined ? undefined : setInterval(() => {
+      if (c.agent.stopping || signalled.has(c.agent) || (holding.get(c.agent) ?? 0) > 0 || wake.ready?.(c) === false) return;
+      void refreshQueued(c.agent).then(fire);
+    }, ROLE_POLL_MS);
+    looking?.unref();
     const replay = (fireNow = true) => {
       // A previous reader may have exited, or an inline handoff has settled.
       signalled.delete(c.agent);
@@ -634,6 +653,7 @@ export function registerCotalGatewayTools(
     c.agent.on("incoming", fire);
     c.agent.on("mention-wake", fire);
     c.agent.once("stopping", () => {
+      clearInterval(looking);
       watched.delete(c);
       c.agent.off("incoming", fire);
       c.agent.off("mention-wake", fire);
@@ -737,6 +757,7 @@ export function registerCotalGatewayTools(
           for (;;) {
             try {
               const c = await host.open(account, candidate, context, neither ? CONVERSATION_BASELINE : selection, resumeId, space, suggest);
+              await adoptOnDemandRole(c.agent);
               watch(c);
               const renamed = candidate === name ? "" : ` (${JSON.stringify(name)} was taken)`;
               const listening = wake ? `\n${wake.listening(c)}` : "";

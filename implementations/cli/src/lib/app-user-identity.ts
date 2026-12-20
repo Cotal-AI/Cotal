@@ -4,7 +4,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
-  CONVERSATION_SUGGESTED, checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
+  checkConversationSelection, checkConversationSuggested, conversationApprovalRefusal, conversationGrant, conversationSuggestedFor, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection, type ConversationSuggested,
 } from "@cotal-ai/core";
@@ -121,8 +121,10 @@ function creationBody(record: SavedIdentity) {
 }
 
 /** Only a creation request the host asked to suggest for, at an authority that advertises
- *  suggestions v1, carries `suggested`. A resume or an exact replay never builds one. */
-const suggestedFor = (authority: ConversationAuthority, suggest: boolean): boolean => suggest && authority.suggestions;
+ *  suggestions v1, carries `suggested`. It names the `default` role only at an authority that also
+ *  advertises role suggestions v1. A resume or an exact replay never builds one. */
+const suggestedFor = (authority: ConversationAuthority, suggest: boolean, selection?: ConversationSelection): ConversationSuggested | undefined =>
+  suggest && authority.suggestions ? conversationSuggestedFor(selection, authority.roleSuggestion) : undefined;
 
 /** An issued answer must carry the person's decision on the approval the request saw. Only the exact
  *  replay of an identity saved as issued before connection approval may carry none. */
@@ -384,7 +386,7 @@ async function provisionRequest(
   const root = identityRoot();
   mkSecretDir(root);
   privateDir(root);
-  const expected = { name, session, trust: trust(target), selection, suggested: authority && suggestedFor(authority, suggest) ? CONVERSATION_SUGGESTED : undefined };
+  const expected = { name, session, trust: trust(target), selection, suggested: authority && suggestedFor(authority, suggest, selection) };
   const prepared = await prepareSavedIdentity(dir, expected, authority);
   if (target !== registered && prepared.resumed !== saved?.requestId) throw new Error(RESUME_UNAVAILABLE);
   const chain = await walkReplacementChain({ root, dir, name, session, expected, authority, prepared, saved });
@@ -426,11 +428,12 @@ async function provisionRequest(
       privateDir(dir);
       if (readdirSync(dir).length) throw new Error("conversation identity state is incomplete; it was retained for recovery");
       const token = randomBytes(32).toString("base64url");
+      const suggested = suggestedFor(authority, suggest && !replaces, selection);
       record = {
         v: 1, space: target.space, root: target.root, trust: trust(target), retirementTarget: { space: target.space, root: target.root, server: target.server,
           tlsRequired: target.tlsRequired, userAuth: target.userAuth }, session,
         requestId: randomBytes(24).toString("base64url"), ...(replaces ? { replaces } : {}), label: name, token, state: "creating",
-        consumer: { pid: process.ppid, start: processStartToken(process.ppid) }, ...(selection ? { selection } : {}), ...(suggestedFor(authority, suggest && !replaces) ? { suggested: CONVERSATION_SUGGESTED } : {}),
+        consumer: { pid: process.ppid, start: processStartToken(process.ppid) }, ...(selection ? { selection } : {}), ...(suggested ? { suggested } : {}),
         remote: { url: authority.url, idpUrl: target.userAuth!.idp.url, approval: {} },
       };
       attachResumeProof(record, authority, accountKey);

@@ -525,7 +525,8 @@ async function overviewMail(client: Client, conn: GatewayConnection, sender: Cot
     const timeout = AbortSignal.timeout(6_000);
     await Promise.race([mentionWake, new Promise<never>((_, reject) => timeout.addEventListener("abort", () => reject(timeout.reason), { once: true }))]);
   }
-  for (let i = 0; conn.agent.inboxCount() < (focus ? 11 : 12) && i < 60; i++) await sleep(100);
+  // The role request waits on the queue until a read claims it, so only the DMs and the mention buffer.
+  for (let i = 0; conn.agent.inboxCount() < (focus ? 10 : 11) && i < 60; i++) await sleep(100);
   const buffered = conn.agent.inboxKeys();
   const recall = conn.agent.recallAmbient;
   conn.agent.recallAmbient = async () => { throw new Error("overview must not recall channel history"); };

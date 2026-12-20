@@ -1087,17 +1087,11 @@ export class EndpointConnection {
       watch.rejectStop = undefined;
     }
     this.conn.membershipFeedWatches.clear();
-    if (!publishOffline) {
-      await Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close()));
-    } else {
+    await withDeadline(Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close())), 2_000, () => new Error("pull close")).catch(() => {
       for (const msgs of this.delivery.streamMsgs) {
-        try {
-          msgs.stop();
-        } catch {
-          /* already closed */
-        }
+        try { msgs.stop(); } catch { /* already closed */ }
       }
-    }
+    });
     this.parts.presence.retireWatch();
     if (this.conn.channelWatchIter) this.retireKvWatch(this.conn.channelWatchIter);
     this.conn.channelWatchIter = undefined;
@@ -1119,15 +1113,20 @@ export class EndpointConnection {
       dmOnlyUnsettled = await withDeadline(this.delivery.dmOnlyInFlight.then(() => false), settleMs, () => new Error("unsettled"))
         .catch(() => true);
     }
-    if (!publishOffline && this.conn.nc && !this.conn.nc.isClosed()) {
+    // Every copy this endpoint holds unsettled goes back to its queue now, so a role holder that leaves
+    // does not keep a request from the others for the ack wait. A DM-only copy whose handler did not
+    // settle is the exception: it stays unacked, because that handler may still be working on it.
+    const nc = this.conn.nc;
+    if (nc && !nc.isClosed() && this.conn.nativeBound && !dmOnlyUnsettled) {
       // Flush UNSUBs from closed pull consumers before sending -NAK so nats-server cannot re-deliver to this socket.
-      await this.conn.nc.flush().catch(() => {});
+      const flush = () => withDeadline(nc.flush(), 2_000, () => new Error("flush")).catch(() => {});
+      await flush();
       const naks = [...this.conn.pendingDurableNaks];
       this.conn.pendingDurableNaks.clear();
       for (const nak of naks) {
         try { nak(); } catch { /* closing */ }
       }
-      if (naks.length > 0) await this.conn.nc.flush().catch(() => {});
+      if (naks.length > 0) await flush();
     } else {
       this.conn.pendingDurableNaks.clear();
     }

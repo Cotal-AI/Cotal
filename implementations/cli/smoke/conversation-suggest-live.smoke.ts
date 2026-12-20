@@ -1,4 +1,4 @@
-/** Conversation identity suggestions v1 over real HTTPS discovery and provider authentication. The
+/** Conversation identity suggestions v1, and the separate role suggestion v1 key, over real HTTPS discovery and provider authentication. The
  * authority and the person who decides are isolated fixtures that answer the frozen contract, so
  * this does not claim hosted acceptance.
  *
@@ -18,7 +18,7 @@ const home = mkdtempSync(join(tmpdir(), "cotal-conversation-suggest-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
 process.env.HOME = home;
-const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection, CONVERSATION_BASELINE, CONVERSATION_SUGGESTED, checkConversationSuggested } = await import("@cotal-ai/core");
+const { canonicalJson, eventChannel, mintLifecycleUid, conversationSelection, CONVERSATION_BASELINE, CONVERSATION_SUGGESTED, checkConversationSuggested, conversationSuggestedFor } = await import("@cotal-ai/core");
 const { recordMesh, resolveTargetOrThrow } = await import("@cotal-ai/workspace");
 await import("@cotal-ai/auth");
 const { saveIdpSession } = await import("../../auth/src/login.js");
@@ -36,7 +36,8 @@ type Selection = { v: 1; channels: { channel: string; access: string }[]; role: 
 type Entry = { id: string; expiresAt: string; proposed: unknown; approved?: Selection; decidedAt?: string; material?: Record<string, any> };
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 const selectionWith = (capabilities: string[]): Selection => ({ v: 1, channels: [], role: null, capabilities, endpoints: [] });
-let base = "", suggestions: "v1" | "absent" | "old" = "v1", authenticated = 0, exchanges = 0;
+const selectionWithRole = (): Selection => ({ v: 1, channels: [], role: "default", capabilities: ["role:default", "run", "spawn"], endpoints: [] });
+let base = "", suggestions: "v1" | "absent" | "old" = "v1", roleSuggestion: "v1" | "absent" | "old" = "v1", authenticated = 0, exchanges = 0;
 const posts: Record<string, any>[] = [];
 const requests = new Map<string, Entry>();
 const token = (n: number) => Array.from(randomBytes(n), (byte) => "abcdefghijklmnopqrstuvwxyz234567"[byte % 32]).join("");
@@ -48,7 +49,8 @@ const bundle = () => ({ space: SPACE, server: "nats://127.0.0.1:1", tlsRequired:
   policy: { events: "required" as const }, sentinelCreds: "fixture-sentinel",
   cloudCapabilities: { conversationIdentity: { version: 1, url: `${base}/api/spaces/${SPACE}/conversation-identities` }, connectionApproval: { version: 1 },
     conversationIdentitySelection: { version: 1 }, conversationResume: { version: 1 },
-    ...(suggestions === "absent" ? {} : { conversationIdentitySuggestions: { version: suggestions === "old" ? 2 : 1 } }) } });
+    ...(suggestions === "absent" ? {} : { conversationIdentitySuggestions: { version: suggestions === "old" ? 2 : 1 } }),
+    ...(roleSuggestion === "absent" ? {} : { conversationIdentityRoleSuggestion: { version: roleSuggestion === "old" ? 2 : 1 } }) } });
 const approve = (requestId: string, approved: Selection) => Object.assign(requests.get(requestId)!, { approved, decidedAt: new Date().toISOString() });
 const server = createServer({ key, cert: ca }, async (req, res) => {
   const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
@@ -123,6 +125,7 @@ try {
     });
   }
   suggestions = "v1";
+  roleSuggestion = "absent";
   const plain = await connect("plain", "session-plain", selectionWith([]), false);
   await check("an advertised authority gets no suggested field from a host that did not opt in", () => {
     assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
@@ -130,7 +133,7 @@ try {
   const asked = await first("sugg", "session-sugg", true);
   assert("pending" in asked, "a new request waits for the person");
   const { pending } = asked;
-  await check("a new request from an opted-in host sends exactly run and spawn beside no selection", () => {
+  await check("a new request from an opted-in host at an authority with no role key sends exactly run and spawn beside no selection", () => {
     assert.deepEqual(posts.at(-1)!.suggested, ["run", "spawn"]);
     assert.deepEqual(Object.keys(posts.at(-1)!).sort(), ["label", "requestId", "suggested", "tokenHash", "v"]);
     assert.equal(pending.proposed, null);
@@ -304,7 +307,105 @@ try {
     for (const bad of [[], ["spawn", "run"], ["run", "run"], ["artifacts"], ["run", "spawn", "spawn"], "run", null, {}, [1]])
       assert.throws(() => checkConversationSuggested(bad), /suggested/);
   });
-  assert.equal(assertions, 20);
+  const ROLE = ["role:default", "run", "spawn"];
+  roleSuggestion = "v1";
+  await check("CSL-role-plain: a plain request at an authority advertising the role key sends role:default, run and spawn beside no selection", async () => {
+    const asked = await first("role_plain", "session-role-plain", true);
+    assert("pending" in asked);
+    assert.deepEqual(posts.at(-1)!.suggested, ROLE);
+    assert.equal(posts.at(-1)!.selection, undefined);
+    assert.equal(asked.pending.proposed, null);
+    assert.equal(posts.filter((p) => p.suggested?.includes("role:default")).length, 1, "exactly one request named the role");
+  });
+  await check("CSL-role-grant: the grant is what the person approved, with or without the role ticked", async () => {
+    const ticked = await connect("role_on", "session-role-on", selectionWithRole(), true);
+    assert.equal(ticked.env.COTAL_ROLE, "default");
+    assert.equal(ticked.env.COTAL_CAPABILITIES, "role:default,run,spawn");
+    const unticked = await connect("role_off", "session-role-off", selectionWith(["run", "spawn"]), true);
+    assert.equal(unticked.env.COTAL_ROLE, undefined);
+    assert.equal(unticked.env.COTAL_CAPABILITIES, "run,spawn");
+  });
+  await check("CSL-role-channels-only: channels alone still suggest the role beside the selection", async () => {
+    const proposal = conversationSelection({ channels: [{ channel: "team.beta", access: "read" }] });
+    const asked = await provisionUserApp(target, "role_chan", "session-role-chan", true, proposal, false, true);
+    assert("pending" in asked);
+    assert.deepEqual(posts.at(-1)!.selection, proposal);
+    assert.deepEqual(posts.at(-1)!.suggested, ROLE);
+  });
+  await check("CSL-role-named: a call that named a role sends run and spawn only", async () => {
+    const proposal = conversationSelection({ role: "worker" });
+    const asked = await provisionUserApp(target, "role_named", "session-role-named", true, proposal, false, true);
+    assert("pending" in asked);
+    assert.deepEqual(posts.at(-1)!.selection, proposal);
+    assert.deepEqual(posts.at(-1)!.suggested, ["run", "spawn"]);
+  });
+  await check("CSL-role-absent-key (condition 5a): at an authority without the role key the same client sends run and spawn, no role, no error", async () => {
+    for (const mode of ["absent", "old"] as const) {
+      roleSuggestion = mode;
+      const asked = await first(`no_role_${mode}`, `session-no-role-${mode}`, true);
+      assert("pending" in asked);
+      assert.deepEqual(posts.at(-1)!.suggested, ["run", "spawn"]);
+    }
+    roleSuggestion = "v1";
+  });
+  await check("CSL-role-v1-authority: an authority without the base suggestions key gets no suggested field even with the role key", async () => {
+    suggestions = "absent";
+    const asked = await first("no_base", "session-no-base", true);
+    assert("pending" in asked);
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+    suggestions = "v1";
+  });
+  await check("CSL-old-style (condition 5b): a request made the old way is approved with no role and never grants role:default", async () => {
+    roleSuggestion = "absent";
+    const held = await connect("old_style", "session-old-style", selectionWith(["run", "spawn"]), true);
+    assert.deepEqual(savedOf(held.retire.dir).suggested, ["run", "spawn"]);
+    assert.equal(held.env.COTAL_ROLE, undefined);
+    assert(!held.grant.scope.includes("role:default"));
+    roleSuggestion = "v1";
+  });
+  await check("CSL-resume-no-post: a saved run-and-spawn record resumes without a request or a role, once the authority offers the role key", async () => {
+    const before = posts.length;
+    const resumed = await first("sugg", "session-sugg", true);
+    assert(!("pending" in resumed));
+    assert.equal(posts.length, before, "nothing was sent");
+    assert.equal(resumed.env.COTAL_ROLE, undefined);
+    assert.deepEqual(savedOf(resumed.retire.dir).suggested, ["run", "spawn"]);
+  });
+  await check("CSL-replacement-no-suggest: a request that replaces a saved approval carries no suggested field at an authority with the role key", async () => {
+    const replacement = await first("sugg_other_2", "session-sugg", true);
+    assert("pending" in replacement);
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+  });
+  await check("CSL-baseline-no-role: the baseline request sends no selection and no suggested field at an authority with the role key", async () => {
+    const reply = await baselineRun("base_role", "session-base-role");
+    assert.equal(reply.pending, true);
+    assert.deepEqual(Object.keys(posts.at(-1)!).sort(), BODY_KEYS);
+  });
+  await check("CSL-open-ignores-suggest: a local mesh answers a suggesting host as it answers any other, role key or not", async () => {
+    const before = authenticated;
+    const plainReply = await run({ name: "open_role", space: "open_fixture" });
+    assert.deepEqual(await run({ name: "open_role", space: "open_fixture", suggest: true }), plainReply);
+    assert.equal(authenticated, before);
+  });
+  await check("CSL-resume-saved-v1: a saved record written before the role key still reads and resumes after it", async () => {
+    const record = savedOf(sugg.retire.dir);
+    assert.deepEqual(record.suggested, ["run", "spawn"]);
+    assert.equal(matchesResumeBinding(record, record.proof), true);
+  });
+  await check("CSL-grammar: suggested is one grammar: a non-empty ascending subset of role:default, run and spawn", () => {
+    for (const ok of [["role:default"], ["run"], ["spawn"], ["role:default", "run"], ["role:default", "spawn"], ["run", "spawn"], ["role:default", "run", "spawn"]])
+      assert.deepEqual(checkConversationSuggested(ok), ok);
+    for (const bad of [[], ["run", "role:default"], ["spawn", "run"], ["default"], ["role:reviewer"], ["role:default", "role:default"], ["artifacts"], "role:default", null, {}, [1]])
+      assert.throws(() => checkConversationSuggested(bad), /suggested/);
+  });
+  await check("CSL-suggested-for: the list names the role only with the key and no named role", () => {
+    const named = conversationSelection({ role: "worker" });
+    assert.deepEqual(conversationSuggestedFor(undefined, true), ROLE);
+    assert.deepEqual(conversationSuggestedFor(undefined, false), ["run", "spawn"]);
+    assert.deepEqual(conversationSuggestedFor(named, true), ["run", "spawn"]);
+    assert.deepEqual(conversationSuggestedFor(conversationSelection({ channels: [{ channel: "a", access: "read" }] }), true), ROLE);
+  });
+  assert.equal(assertions, 34);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

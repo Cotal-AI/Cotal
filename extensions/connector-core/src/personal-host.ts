@@ -318,6 +318,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       config.turnRelay = false;
       if (eventPlaneArmed(config, env) && !facts.path) throw new Error(`this mesh requires the conversation's activity, and ${label} keeps no record of this conversation`);
       const commands = o.commands?.(thread, facts);
+      config.taskConsume = "on-demand";
       agent = new MeshAgent(config, env, { withholdProcessCwd: true, ...(commands ? { commands } : {}) });
       agent.on("error", () => process.stderr.write(`[cotal-${connector}] personal connection error; inspect cotal_connection_status\n`));
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.

@@ -1,0 +1,3 @@
+# A gateway conversation that holds a role claims a request only when it reads: with no reader it holds no
+# copy, an idle one does not delay a worker of the role, and a disconnect returns what it held at once.
+smoke:gateway-anycast-liveness:auth

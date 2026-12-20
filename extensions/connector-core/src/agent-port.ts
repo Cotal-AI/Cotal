@@ -121,9 +121,15 @@ export interface LogicPort {
     recallChannel(channel: string, sinceSeq: number): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }>;
     /** The broker's live message limit. Throws when not connected. */
     maxPayload(): number;
+    /** Requests waiting unclaimed on this holder's role queue, or undefined when it claims none on demand. */
+    rolePending(): Promise<number | undefined>;
   };
 
   readonly call: {
+    /** Claim up to `max` waiting role requests, which then arrive like any delivery. Returns how many came. */
+    pullRole(max?: number): Promise<number>;
+    /** Claim role requests on demand from now on instead of keeping a pull open. */
+    useOnDemandRole(): Promise<void>;
     readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined>;
     joinChannel(channel: string): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }>;
     leaveChannel(channel: string, legacyDiscoveryMessage?: string): Promise<{ left: boolean }>;

@@ -10,7 +10,7 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { withDeadline } from "./deadline.js";
 import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-route.js";
-import { ackWaitOf, durableDelivery, isRecord, recordBound } from "./endpoint-inbound.js";
+import { ackWaitOf, durableDelivery, isRecord, recordBound, type BoundConsumer } from "./endpoint-inbound.js";
 import { authenticatedMessage, kindFromParsed, isUsableMessageId, isFromSubjectSender, dmOnlyDelivery } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from "./endpoint-options.js";
@@ -19,7 +19,7 @@ import { taskDurableConfig } from "./streams.js";
 import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, subjectMatches } from "./subjects.js";
 import type { MessageMeta, CotalMessage, Delivery } from "./types.js";
 import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
-import { PermissionViolationError } from "@nats-io/transport-node";
+import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 
 const PLUGIN_RECENT_RECEIPTS = 8192;
 
@@ -55,8 +55,17 @@ export class EndpointConsumers {
    *  refusal to the refused subscription's callback and then dispatches that same instance on the
    *  connection status, so the callback owns it (see {@link EndpointConsumers.subscribeChat}) and watchStatus skips it. */
   private readonly chatSubRefusals = new WeakSet<PermissionViolationError>();
+  /** Whether this holder claims role requests on demand ({@link EndpointOptions.taskConsume}) rather than
+   *  keeping a pull open. Read at every bind, so a reconnect keeps the mode. */
+  private onDemand: boolean;
+  /** The standing pull of a continuous role holder, so a switch to on-demand can end it. */
+  private taskMsgs?: ConsumerMessages;
+  /** The bound role consumer of an on-demand holder, and the connection that bound it. */
+  private taskPull?: { consumer: Consumer; bound: BoundConsumer; ackWaitMs: number; nc: NatsConnection; role: string };
 
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly delivery: DeliveryState, private readonly deps: EndpointConsumersDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "bootMemberships" | "deliveryPlane" | "durable" | "history" | "provisioning">) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly delivery: DeliveryState, private readonly deps: EndpointConsumersDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "bootMemberships" | "deliveryPlane" | "durable" | "history" | "provisioning">) {
+    this.onDemand = identity.taskConsume === "on-demand";
+  }
 
   private get authed() { return this.deps.authed(); }
   private notLiveMsg(): string { return this.deps.notLiveMsg(); }
@@ -158,7 +167,9 @@ export class EndpointConsumers {
           taskDurableConfig(this.identity.space, this.identity.card.role, { ackWaitMs: this.identity.ackWaitMs }),
         );
       }
-      await this.pump(taskStream(this.identity.space), taskDurable(this.identity.card.role), this.authed ? { takeRole: this.identity.card.role } : {});
+      const role = this.identity.card.role;
+      if (this.onDemand) await this.bindOnDemand(role);
+      else this.taskMsgs = await this.pump(taskStream(this.identity.space), taskDurable(role), this.authed ? { takeRole: role } : {});
     }
   }
 
@@ -230,7 +241,7 @@ export class EndpointConsumers {
   /** Drive one consumer: decode and hand each message to listeners with ack control. Our own sends are
    *  delivered too: on the DM inbox and the role queue they were addressed to us, so none is an echo,
    *  and acking one unseen on the work queue would delete the only copy of the request. */
-  private async pump(stream: string, durable: string, opts: { inbox?: boolean; takeRole?: string } = {}): Promise<void> {
+  private async pump(stream: string, durable: string, opts: { inbox?: boolean; takeRole?: string } = {}): Promise<ConsumerMessages> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     const nc = this.conn.nc;
     const consumer = opts.takeRole === undefined
@@ -244,26 +255,84 @@ export class EndpointConsumers {
     void (async () => {
       for await (const m of msgs) {
         if (this.conn.nc !== nc) break;
-        const authed = this.authenticateStreamMsg(m);
-        if (!authed) continue;
-        const { msg, parsed } = authed;
-        const delivery = durableDelivery(m, ackWaitMs, this.conn, bound, nc, () => this.lifecycle.stopped);
-        // On an auth mesh a role request carries its take: the holder records it with the delivery
-        // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
-        // The copy carries the creation time of the stream it came from, read at bind.
-        const role = opts.takeRole;
-        if (role !== undefined) {
-          const epoch = this.taskEpoch!;
-          delivery.take = () => this.parts.anycastRail.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, delivery.nak);
-        }
-        this.emit("message", authenticatedMessage(msg, parsed), delivery, {
-          historical: false,
-          kind: kindFromParsed(parsed.kind),
-        } satisfies MessageMeta);
+        this.deliverCopy(m, ackWaitMs, bound, nc, opts.takeRole);
       }
     })().catch((e) => {
       if (!this.lifecycle.stopped) this.emit("error", e as Error);
     });
+    return msgs;
+  }
+
+  /** Hand one stream copy to listeners with its ack control. */
+  private deliverCopy(m: JsMsg, ackWaitMs: number, bound: BoundConsumer, nc: NatsConnection | undefined, takeRole: string | undefined): void {
+    const authed = this.authenticateStreamMsg(m);
+    if (!authed) return;
+    const { msg, parsed } = authed;
+    const delivery = durableDelivery(m, ackWaitMs, this.conn, bound, nc, () => this.lifecycle.stopped);
+    // On an auth mesh a role request carries its take: the holder records it with the delivery
+    // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
+    // The copy carries the creation time of the stream it came from, read at bind.
+    if (takeRole !== undefined) {
+      const epoch = this.taskEpoch!;
+      delivery.take = () => this.parts.anycastRail.takeAnycast(takeRole, m.seq, msg.id, m.info.deliveryCount, epoch, delivery.nak);
+    }
+    this.emit("message", authenticatedMessage(msg, parsed), delivery, {
+      historical: false,
+      kind: kindFromParsed(parsed.kind),
+    } satisfies MessageMeta);
+  }
+
+  /** Bind the role consumer and open no pull: {@link pullRole} claims a request when the reader is ready. */
+  private async bindOnDemand(role: string): Promise<void> {
+    if (!this.conn.js) throw new Error(this.notLiveMsg());
+    const nc = this.conn.nc;
+    if (!nc) throw new Error(this.notLiveMsg());
+    const consumer = await this.bindTaskConsumer(taskStream(this.identity.space), taskDurable(role));
+    const ackWaitMs = await ackWaitOf(consumer);
+    this.taskPull = { consumer, bound: await recordBound(this.conn, nc, consumer), ackWaitMs, nc, role };
+  }
+
+  /** Switch this holder to on-demand claims, ending a standing pull it already opened. A copy that pull
+   *  delivered stays with the host, which releases it. */
+  async useOnDemandTasks(): Promise<void> {
+    if (this.onDemand) return;
+    this.onDemand = true;
+    const standing = this.taskMsgs;
+    this.taskMsgs = undefined;
+    if (!standing) return;
+    await withDeadline(standing.close().catch(() => {}), 2_000, () => new Error("the role pull did not close")).catch(() => {});
+    const role = this.identity.card.role;
+    if (role && this.conn.nc && !this.lifecycle.stopped) await this.bindOnDemand(role);
+  }
+
+  /** How many requests never delivered wait on the role queue, or undefined when this holder is not
+   *  on-demand or holds no role. One CONSUMER.INFO; it claims nothing. A request returned to the queue
+   *  is not counted here until a claim delivers it again. */
+  async taskPending(): Promise<number | undefined> {
+    const t = this.taskPull;
+    if (!t || this.conn.nc !== t.nc || this.lifecycle.stopped) return undefined;
+    return (await t.consumer.info()).num_pending;
+  }
+
+  /** Claim up to `max` waiting role requests and hand each to listeners like a standing pull would. A
+   *  claim waits at most one second for a request another holder took first, and always lets that wait
+   *  end, so no pull is left open for a copy to arrive on a closed subscription. Returns how many
+   *  copies arrived. */
+  async pullRole(max = 1): Promise<number> {
+    const t = this.taskPull;
+    if (!t || this.conn.nc !== t.nc || this.lifecycle.stopped) return 0;
+    // A request a holder returned waits in the redelivery queue, which the broker counts as unacked, so
+    // nothing waiting means neither count has anything.
+    const { num_pending, num_ack_pending } = await t.consumer.info();
+    if (num_pending === 0 && num_ack_pending === 0) return 0;
+    const msgs = await t.consumer.fetch({ max_messages: max, expires: 1_000 });
+    let arrived = 0;
+    for await (const m of msgs) {
+      if (this.conn.nc !== t.nc) break;
+      arrived++;
+      this.deliverCopy(m, t.ackWaitMs, t.bound, t.nc, this.authed ? t.role : undefined);
+    }
+    return arrived;
   }
 
   /** Bind the role consumer and read the TASK stream's creation time on both sides of the bind, so

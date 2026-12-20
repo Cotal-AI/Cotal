@@ -119,20 +119,29 @@ export const CONVERSATION_BASELINE: ConversationSelection = { v: 1, channels: []
 
 export const isConversationBaseline = (value: unknown): boolean => JSON.stringify(value) === JSON.stringify(CONVERSATION_BASELINE);
 
-/** The capabilities a plain connect may suggest to the approval page. A suggestion is advisory: it is
- *  never part of a {@link ConversationSelection}, never a grant, and never refused for lack of access. */
-export type ConversationSuggested = readonly ("run" | "spawn")[];
+/** What a plain connect may suggest to the approval page: the `default` role (`role:default`), run and
+ *  spawn. A suggestion is advisory: it is never part of a {@link ConversationSelection}, never a grant,
+ *  and never refused for lack of access. */
+export type ConversationSuggested = readonly ("role:default" | "run" | "spawn")[];
 
-/** The one list stock sends: both items, ascending. */
+/** Run and spawn, the list stock sends without a role suggestion. */
 export const CONVERSATION_SUGGESTED: ConversationSuggested = ["run", "spawn"];
 
-/** Accept only a non-empty, strictly ascending list of `run` and `spawn`, so the wire grammar is one
- *  rule: `["run"]`, `["spawn"]` or `["run","spawn"]`. An authority answers anything else with 400. */
+/** The list a creation request carries: the `default` role is added only when the authority advertises
+ *  role suggestions and the call named no role. A named role is already the person's to review. */
+export function conversationSuggestedFor(selection: ConversationSelection | undefined, roleSuggestion: boolean): ConversationSuggested {
+  return roleSuggestion && !selection?.role ? ["role:default", ...CONVERSATION_SUGGESTED] : CONVERSATION_SUGGESTED;
+}
+
+const SUGGESTABLE = new Set(["role:default", "run", "spawn"]);
+
+/** Accept only a non-empty, strictly ascending list of `role:default`, `run` and `spawn`, so the wire
+ *  grammar is one rule. An authority answers anything else with 400. */
 export function checkConversationSuggested(value: unknown): ConversationSuggested {
   if (!Array.isArray(value) || !value.length) fail("suggested must be a non-empty list");
   const items = value.map((item) => {
-    if (item !== "run" && item !== "spawn") fail(`suggested ${JSON.stringify(item)} is not run or spawn`);
-    return item as "run" | "spawn";
+    if (typeof item !== "string" || !SUGGESTABLE.has(item)) fail(`suggested ${JSON.stringify(item)} is not role:default, run or spawn`);
+    return item as "role:default" | "run" | "spawn";
   });
   for (let i = 1; i < items.length; i++)
     if (order(items[i - 1]!, items[i]!) >= 0) fail("suggested must be unique and in ascending order");

@@ -132,6 +132,10 @@ async function serveLocal(desktop: boolean): Promise<void> {
           // The decision notice names the approval_id the conversation finishes with.
           approvalResume: true,
           wake: {
+            ready(c) {
+              const session = host.sessionFor(c.id);
+              return session !== undefined && feed.watched(session);
+            },
             signal(c, preview) {
               const session = host.sessionFor(c.id);
               if (session && feed.supportsInline(session)) {

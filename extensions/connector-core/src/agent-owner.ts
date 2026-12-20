@@ -318,8 +318,11 @@ export class AgentOwner {
         channelFrontier: (channel) => ep().channelFrontier(channel),
         recallChannel: (channel, sinceSeq) => ep().recallChannel(channel, sinceSeq),
         maxPayload: () => ep().maxPayload,
+        rolePending: () => ep().roleQueue.taskPending(),
       },
       call: {
+        pullRole: (max) => ep().roleQueue.pullRole(max),
+        useOnDemandRole: () => ep().roleQueue.useOnDemandTasks(),
         readPluginMentionHistory: (pointer) => ep().readPluginMentionHistory(pointer),
         joinChannel: (channel) => ep().joinChannel(channel),
         leaveChannel: (channel, legacy) => ep().leaveChannel(channel, legacy),
@@ -345,7 +348,7 @@ const ASYNC_MEMBERS = new Set([
   "presence.setStatus", "presence.setActivity", "presence.setCondition", "presence.setCardModel", "presence.setCardCwd",
   "presence.setCardMeta", "presence.setAttention", "presence.setChannelModes", "presence.republish",
   "read.readRoster", "read.refreshChannels", "read.listChannels", "read.memberships", "read.deliveryLease",
-  "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel",
-  "call.readPluginMentionHistory", "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
+  "read.deliveryLeaseHolder", "read.chatFrontier", "read.channelFrontier", "read.recallChannel", "read.rolePending",
+  "call.pullRole", "call.useOnDemandRole", "call.readPluginMentionHistory", "call.joinChannel", "call.leaveChannel", "call.invokeService", "call.followServiceGoal",
   "call.listEndpoints", "call.describeService",
 ]);

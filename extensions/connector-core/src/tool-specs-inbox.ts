@@ -5,6 +5,7 @@ import { z } from "zod";
 import { afterRecallMark, AUTOMATIC_QUEUE_STALL_MS, type MeshAgent, type InboxItem, type InboxScope } from "./agent.js";
 import { attributionSafe, fmtDeliveryItem, fmtFrom } from "./framing.js";
 import type { AgentConfig } from "./config.js";
+import { readRole } from "./role-queue.js";
 import { ok, type CotalToolSpecDecl, type ToolCall, type ToolResult } from "./tool-specs-shared.js";
 
 /** A notice that does not take, hold, or acknowledge any queued delivery. */
@@ -558,11 +559,11 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         // reply exists and its caller is still there. A recall that throws or a caller that goes keeps it.
         const storedSeen = agent.storedCopiesFull;
         const omittedSeen = agent.omittedChannelPosts;
-        const lossNotes = [storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : ""].filter(Boolean).join("\n");
+        const { release, notes: lossNotes } = await readRole(agent, !keeps() && inboxScope !== "pull-only", peek === true, [storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : ""]);
         const reply = (text: string): ToolResult => {
           if (storedSeen && !keeps()) agent.clearStoredCopiesFull(storedSeen);
           if (omittedSeen && !keeps()) agent.clearOmittedChannelPosts(omittedSeen);
-          return ok(text);
+          release(); return ok(text);
         };
         if (agent.attention !== "focus") {
           // A peek shows bodies too, so a peek takes what it shows like any read.
