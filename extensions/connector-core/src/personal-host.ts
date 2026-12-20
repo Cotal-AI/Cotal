@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import type { CommandDispatcher } from "./agent-commands.js";
 import { MeshAgent } from "./agent.js";
+import { personalAgentOptions } from "./agent-support.js";
 import { configFromEnv, eventPlaneArmed, type AgentConfig } from "./config.js";
 import { JsonlFileSource } from "./durable-source.js";
 import { appIdentityDiagnostic, ApprovalRequired, GATEWAY_TOOLS, NameTaken, type GatewayConnection, type GatewayHost } from "./gateway.js";
@@ -104,6 +105,7 @@ interface Watch {
   name: string;
   space?: string;
   selection?: ConversationSelection;
+  suggest?: boolean;
   args: string[];
   cwd: string;
   approval: ConversationApprovalPending;
@@ -256,7 +258,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     next.timer = setTimeout(() => replay(thread, next), watch.pollMs);
     next.timer.unref();
   };
-  const open = async (thread: string, name: string, selection?: ConversationSelection, approvalId?: string, space?: string): Promise<GatewayConnection> => {
+  const open = async (thread: string, name: string, selection?: ConversationSelection, approvalId?: string, space?: string, suggest = false): Promise<GatewayConnection> => {
     const refusal = refusals.get(thread);
     if (approvalId !== undefined && refusal) {
       if (refusal.id !== approvalId || refusal.name !== name) throw new Error("approval_id does not name this conversation's refused request");
@@ -279,10 +281,11 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     // Restore omitted choices only for the request whose decision reached this thread.
     if (approvalId !== undefined && watched && facts.cwd === watched.cwd) {
       space ??= watched.space;
-      selection ??= watched.selection;
+      // A call naming a selection is compared whole. One that names none resumes the request as it was made.
+      if (selection === undefined && watched.selection !== undefined) { selection = watched.selection; suggest = watched.suggest === true; }
     }
     const args = ["provision", "--require-approval", "--name", name, ...(space === undefined ? [] : ["--space", space]), "--session", thread,
-      ...(facts.path ? ["--events"] : []), ...(selection ? ["--selection", JSON.stringify(selection)] : [])];
+      ...(facts.path ? ["--events"] : []), ...(selection ? ["--selection", JSON.stringify(selection)] : []), ...(suggest ? ["--suggest"] : [])];
     if (watched && JSON.stringify(watched.args) !== JSON.stringify(args)) {
       if (approvalId !== undefined) throw new Error("approval_id resumes only the unchanged request; omit it to replace the pending name or permissions");
       stopWatch(thread);
@@ -296,7 +299,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     const reply = await plumbing(args, facts.cwd);
     if (!reply.ok) {
       if (reply.pending) {
-        startWatch(thread, { name, args, space, selection, cwd: facts.cwd, approval: reply.approval, watchOnly: reply.watchOnly });
+        startWatch(thread, { name, args, space, selection, suggest, cwd: facts.cwd, approval: reply.approval, watchOnly: reply.watchOnly });
         throw new ApprovalRequired({ requestId: reply.requestId, approval: reply.approval, proposed: reply.proposed }, space, reply.error);
       }
       if (reply.refused || reply.retryable === false) stopWatch(thread);
@@ -316,7 +319,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       config.turnRelay = false;
       if (eventPlaneArmed(config, env) && !facts.path) throw new Error(`this mesh requires the conversation's activity, and ${label} keeps no record of this conversation`);
       const commands = o.commands?.(thread, facts);
-      agent = new MeshAgent(config, env, { withholdProcessCwd: true, ...(commands ? { commands } : {}) });
+      agent = new MeshAgent(config, env, { ...personalAgentOptions(), ...(commands ? { commands } : {}) });
       agent.on("error", () => process.stderr.write(`[cotal-${connector}] personal connection error; inspect cotal_connection_status\n`));
       void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
@@ -363,7 +366,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
   };
   return {
     account: (_auth, meta) => accountOf(meta),
-    open: (account, name, _context, selection, approvalId, space) => serial(() => open(account, name, selection, approvalId, space)),
+    open: (account, name, _context, selection, approvalId, space, suggest) => serial(() => open(account, name, selection, approvalId, space, suggest)),
     async find(account, id) {
       const h = owned(account, id);
       if (h?.stopped) throw new Error(h.closing ? "This conversation is disconnecting from the mesh." : unfinished(id, h.unfinished ?? "it was interrupted"));

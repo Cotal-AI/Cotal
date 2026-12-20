@@ -1342,13 +1342,27 @@ export class EndpointHistory {
       // `packages/core/smoke/plugin-channel-recall.smoke.ts` (section B), where the reader's own
       // post takes `sinceSeq + 1` and an evicted peer post above it returns `dropped: false`.
       //
+      // THE WHOLE WINDOW IS TESTED, NOT ITS HEAD. A head-only test reports a gap before the first
+      // returned message and says nothing about a gap between the second and the third, so the same
+      // eviction was reported or hidden depending on where it fell. Measured: with the watermark at
+      // 1 and this channel's own message at 3 evicted, the read returned `seqs [2,4,5]` and
+      // `dropped: false`, every control green. The window is intact only when the returned
+      // positions run `sinceSeq + 1 ..` with nothing missing, which is `seqs` being that many
+      // consecutive numbers.
+      //
+      // This reports a gap it cannot attribute. A plugin channel shares one stream with every other
+      // plugin channel in its space, so a position missing from this window may be another
+      // channel's message rather than a loss of this one. Over-reporting was already this read's
+      // behaviour at the head and it is the safe direction; the unsafe one is answering `false`
+      // over a gap, which is what this replaces. Attribution needs the daemon-side interval walk.
+      //
       // `seqs` is empty with a non-empty `raw` when everything above the watermark was discarded.
       // Nothing there can establish the window, so that case reports possibly-incomplete rather
       // than borrowing a position the caller cannot see. An empty `raw` keeps its old meaning:
       // nothing retained above the watermark, nothing claimed about it beyond today's answer.
       dropped = route.kind === "chat"
         ? await this.chatMayHaveLost(subject, sinceSeq)
-        : seqs.length > 0 ? seqs[0]! > sinceSeq + 1 : raw.length > 0;
+        : seqs.length > 0 ? seqs[seqs.length - 1]! !== sinceSeq + seqs.length : raw.length > 0;
     } catch (e) {
       // Completeness could not be read, so the read is reported as unanswered: nothing settles on it.
       this.deps.emit("error", e as Error);

@@ -12,6 +12,7 @@ import {
   deprovisionAgent,
   dialerFor,
   eventChannel,
+  isConversationBaseline,
   isReachable,
   loadAgentFile,
   mintCreds,
@@ -70,6 +71,7 @@ export const appIdentityFlags = [
   { name: "events", type: "boolean", description: "provision: a real native transcript source is bound" },
   { name: "watch-approval", type: "boolean", description: "provision: check an approval without claiming issued material" },
   { name: "selection", type: "string", value: "<json>", description: "provision: channels, role and capabilities to request within your own grant" },
+  { name: "suggest", type: "boolean", description: "provision: on a signed-in mesh whose authority offers suggestions, a new request suggests spawn and run" },
   // Every provision on a signed-in mesh needs a person's approval, with or without this flag. A caller
   // passes it so that an earlier CLI, which opened signed-in identities without approval, refuses
   // the unknown flag first.
@@ -157,7 +159,9 @@ function target(space: string | undefined): Promise<MeshTarget> {
 async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<AppIdentityReply> {
   const name = values.name?.trim();
   if (!name) return { ok: false, error: "provision needs --name <name>" };
-  const selection = values.selection === undefined ? undefined : checkConversationSelection(JSON.parse(values.selection));
+  const requested: unknown = values.selection === undefined ? undefined : JSON.parse(values.selection);
+  const baseline = isConversationBaseline(requested);
+  const selection = requested === undefined || baseline ? undefined : checkConversationSelection(requested);
   let t: MeshTarget;
   try { t = await target(values.space); }
   catch (error) {
@@ -177,9 +181,11 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
     }
   }
   if (t.mode === "user") {
-    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true);
+    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true, values.suggest === true && !baseline, baseline);
     return "pending" in connection ? { ok: false, pending: true, watchOnly: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
   }
+  // An empty request opens only where a person approves it; here it would become the default persona's grant.
+  if (baseline) return { ok: false, error: `an empty capabilities list asks for neither only on a signed-in mesh; on "${t.space}" leave capabilities out or name what you need. Nothing was opened` };
   // What a host that died without retiring left behind is retired first.
   const retired = await retireOrphans();
   return provisionLocal(t, name, values.session, values.events === true, selection, retired);

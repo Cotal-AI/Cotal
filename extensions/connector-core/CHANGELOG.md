@@ -1,5 +1,44 @@
 # @cotal-ai/connector-core
 
+## 0.214.0
+
+### Minor Changes
+
+- 987541f: A signed-in Claude Code, Codex or personal OpenCode conversation that leaves `capabilities` out of `cotal_connect` now asks the approval page to show spawn and run already ticked. The plugin sends a new advisory `suggested: ["run", "spawn"]` beside `selection` on a new request, only to a mesh that advertises `cloudCapabilities.conversationIdentitySuggestions` version 1, and never on a resume. On a signed-in mesh, an explicit empty `capabilities` list with no channels and no role asks for neither: it opens a request with no selection and no suggestion. It is never a grant: the person can untick either item, and the issued grant is what they approved. The gateway option `suggest` is off by default, so other embedders are unchanged, and `suggested` is bound into the resume commitment only when it is present. `cotal app-identity provision` takes `--suggest`, and core exports `CONVERSATION_SUGGESTED` and `checkConversationSuggested`.
+
+### Patch Changes
+
+- 51ed929: The bundled schema now explains that the queue counter also advances when the queue view changes.
+  
+  `spec/cotal.schema.json` is checked in and `scripts/generate-docs-bundle.mjs` reads it into the docs
+  the connector ships, so the description an agent reads came from whatever was last committed rather
+  than from the current source. It had drifted: the source said the store's `seq` moves on every change
+  `sent` or `queue` would show, and the committed schema still said `sent` alone. Regenerating it brings
+  the shipped text back in line. No wire shape changes.
+
+## 0.213.2
+
+### Patch Changes
+
+- d72df61: Report a plugin-channel loss that falls inside a recalled window, not only at its head. The previous
+  change made `recallChannel` test the first position the caller is given; that test still looked only
+  at the head, so the same eviction was reported or hidden depending on where it fell. A message of the
+  channel's own, evicted between two messages the caller does receive, came back as no loss: the read
+  returned positions 2, 4 and 5 with 3 gone and answered `dropped: false`. The test now holds for the
+  whole window, which is intact only when the returned positions run from the caller's mark upward with
+  nothing missing.
+  
+  The gap this reports is one it cannot attribute. A plugin channel shares one stream with every other
+  plugin channel in its space, so a missing position may be a sibling's message rather than a loss of
+  this channel's. Over-reporting was already the behaviour at the head and is the safe direction; the
+  unsafe one is answering `false` over a gap.
+  
+  Because that makes a plugin channel report an unaccounted position on most reads, the one caller that
+  turns it into words now says it once per channel per focus episode instead of once per read. The
+  wording is unchanged, there is no exemption for plugin channels, and the mark is taken where the
+  warning is rendered rather than where the recall runs, so a programmatic `recallAmbient` cannot
+  consume a reader's only telling. `droppedChannels` itself stays complete for every caller.
+
 ## 0.213.1
 
 No changes in this release.

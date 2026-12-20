@@ -22,10 +22,15 @@ The host implements `GatewayHost`:
 
 - `account(auth)` returns the account the request authenticated as, read from the SDK's `AuthInfo`.
   It throws when the request has none, and the tool then runs nothing.
-- `open(account, name, context?, selection?, approvalId?, space?)` starts a connection only after the person
+- `open(account, name, context?, selection?, approvalId?, space?, suggest?)` starts a connection only after the person
   approves its permissions. `selection` is a proposal. Throw `ApprovalRequired` with the request ID,
   approval page, expiry and proposal while they decide. The tool returns a structured pending result
-  and a readable link, with no connection handle. `approvalId` resumes one unchanged request when
+  and a readable link, with no connection handle. `suggest` is true only when `options.suggest` is on
+  and the call left `capabilities` out. It is advice for the approval page, never part of `selection`
+  and never a grant. With `suggest` on, an explicit empty `capabilities` list with no channels and no
+  role arrives as the empty baseline selection, `CONVERSATION_BASELINE`, with `suggest` false. A host
+  that opted in passes it on, and the CLI opens it only on a signed-in mesh and only for a conversation
+  with no saved approval. `approvalId` resumes one unchanged request, suggestion included, when
   `options.approvalResume` is enabled. It conveys no authority. Bind it to the authenticated account,
   space, name and request generation. An issued approval cannot grant a replacement connection.
   Throw `NameTaken` only for an authoritative name collision. A new request tries `name_2` and later
@@ -123,6 +128,7 @@ serves one HTTP request to the endpoint with the package's own MCP server, so th
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
 as `body`. `selection` turns on the permission request described above for a hosted endpoint.
+The HTTP adapter does not suggest: it has no `suggest` option, and every `open` it makes passes none.
 Set `space: true` to offer the optional `space` argument on `cotal_connect`. Otherwise the tool
 does not accept it. The argument selects a target for this connection without changing the default.
 The endpoint is stateless: each POST gets a fresh server and a JSON response, and every other method
@@ -493,7 +499,27 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
 - Prompts follow the reader rules of SPEC 13.22: the digest is recomputed with Web Crypto, a reply
   for another prompt or with a malformed state is refused, states never go back from `closed`, the
   list is read again when presence moves and after a reconnect, and a failed read leaves it stale
-  rather than empty. `unavailable` retires the prompts shown. The settings and the read-back list
+  rather than empty. `unavailable` drops the prompts shown and retires the list ticket; it is no
+  evidence that a process exited. A prompt that was open or sent when the session lost the agent's
+  prompts stays in `state().promptsUnreachable`, not offered for an answer in that row, until that
+  runtime lists its prompts again; at most 32 are kept. Every later valid reply about it from its own
+  runtime updates its state (`laterState`): an `answer()` receipt and a full `prompt()` read, also
+  one the session refuses as not shown. `answer()` fills `current` only while presence still shows
+  the runtime that answered. Its `why` is `unreachable` ("This agent's prompts can't be reached right
+  now. If it is still asking, answer where it runs.") after a presence gap or `unavailable`, and
+  `replaced` ("Cotal's connection to this agent was replaced. ...") once presence shows another
+  runtime, also one that serves no prompts yet. A runtime id names Cotal's endpoint process and the
+  seat's lifecycle, so a new one proves neither a restart nor an exit. `state().promptsClosed` lists
+  the prompts whose outcome the session knows, each with its state and its outcome words, derived
+  each time: first the closed prompts the current list names, in the list's order, then the known
+  outcomes for prompts that list does not name (a replaced runtime's prompt, one a reply closed),
+  newest closed first by the closed state's `at`. At most 32. The session always remembers the outcome
+  of a prompt the last list it took names, also across a presence gap, so a later list never takes
+  that prompt back to open. Of the other outcomes it remembers the 256 most recently closed
+  (`OUTCOMES_KEPT_MAX`), forgetting the earliest closed first; among those, learning older outcomes
+  later never pushes a newer one out. Re-reading an unchanged list gives the same rows. `promptOutcomeLabel(state)` gives the
+  words: `withdrawn` reads "Closed with no answer from Cotal.", and a state that carries an accepted
+  answer never reads as withdrawn. The settings and the read-back list
   follow the same rule, and a read-back list that contradicts the one held is read again. A read a
   reconnect or a second presence move overtook is read again, up to four reads.
 - Every reply is judged against the newest runtime and counter the session has seen, also while a
@@ -564,7 +590,7 @@ asks one Manager instance for a harness's saved sessions before launch
 ([`harness-sessions`](control-discovery.mdx#harness-sessions)) and rejects with `AgentCallFailed` when
 that Manager does not list them.
 
-`decodeFrame`, `FrameLog`, `PromptList`, `SentTracker`, `SentList`, `OptionList` and the option
+`decodeFrame`, `FrameLog`, `PromptList`, `promptOutcomeLabel`, `SentTracker`, `SentList`, `OptionList` and the option
 helpers are exported for a reader that keeps its own state. On this machine,
 `@cotal-ai/workspace/owner-session` reads a space over NATS for the ACP bridge and the CLI console.
 

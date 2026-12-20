@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { CONTROL_PROTOCOL_VERSION, serverExchange } from "@cotal-ai/core";
+import { AGENT_PROMPT_ANSWER_INPUT_SCHEMA, CONTROL_PROTOCOL_VERSION, compileContractSchema, serverExchange } from "@cotal-ai/core";
 import { writeControlReply } from "@cotal-ai/connector-core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { linkedPermission } from "../src/linked-permission.js";
@@ -138,6 +138,22 @@ function theReply(): void {
     check(`${label} prints nothing`, printed === "", printed);
   }
 
+  // A note is the deny's message. The desk's schema bounds it at 2000 code points, and the hook
+  // counts the same way, so a note the desk accepts is always printed and one it refuses never is.
+  const desk = compileContractSchema({ root: AGENT_PROMPT_ANSWER_INPUT_SCHEMA });
+  const answerOf = (note: string) => ({ id: "a".repeat(26), digest: `sha256:${"0".repeat(64)}`, option: "keep-planning", note });
+  for (const [label, note, accepted] of [
+    ["2000 code points of supplementary characters (4000 UTF-16 units)", "\u{1F600}".repeat(2000), true],
+    ["1999 ASCII characters and one supplementary character", `${"x".repeat(1999)}\u{1F600}`, true],
+    ["2001 code points of supplementary characters", "\u{1F600}".repeat(2001), false],
+    ["2001 ASCII characters", "x".repeat(2001), false],
+  ] as const) {
+    const deskTakes = desk(answerOf(note));
+    const printed = holdOf("ExitPlanMode", { plan: "p" })!.printed({ decision: "deny", message: note });
+    check(`${label}: the desk ${accepted ? "accepts" : "refuses"} the note, and the hook ${accepted ? "prints it as the deny's message" : "prints nothing"}`,
+      deskTakes === accepted && (accepted ? printed === JSON.stringify(denyOut(note)) : printed === ""), { deskTakes, printed: printed.slice(0, 80) });
+  }
+
   const reused = holdOf("Bash", BASH_INPUT)!;
   check("the first reply this hook reads prints its decision", reused.printed({ decision: "allow" }) === JSON.stringify(allowOut));
   check("...and a reply used a second time prints nothing", reused.printed({ decision: "allow" }) === "");
@@ -178,6 +194,22 @@ function theQuestion(): void {
   const h = asked();
   check("a digest mismatch on a question reply is dropped",
     h.raw({ prompt: h.sent.prompt, digest: "0".repeat(64), decision: "allow", values }) === "");
+}
+
+function thePlan(): void {
+  console.log("\nClaude's plan, approved by the owner");
+  const input = { plan: "## Ship it\n1. edit", planFilePath: "/home/u/.claude/plans/p.md" };
+  check("an approved plan allows ExitPlanMode with updatedInput equal to the input this hook holds",
+    holdOf("ExitPlanMode", input)!.printed({ decision: "allow", plan: true }) ===
+      JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: input } } }));
+  check("...keep planning is a deny with the owner's note", holdOf("ExitPlanMode", input)!.printed({ decision: "deny", message: "split it" }) ===
+    JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message: "split it" } } }));
+  for (const [label, tool, body] of [
+    ["a plan approval for another tool", "Bash", { decision: "allow", plan: true }],
+    ["a plan approval whose flag is not true", "ExitPlanMode", { decision: "allow", plan: "yes" }],
+    ["a plan approval that also carries values", "ExitPlanMode", { decision: "allow", plan: true, values: { q0: "Red" } }],
+    ["a plan approval on a deny", "ExitPlanMode", { decision: "deny", message: "no", plan: true }],
+  ] as const) check(`${label} prints nothing`, holdOf(tool, tool === "Bash" ? BASH_INPUT : input)!.printed(body) === "");
 }
 
 // ---- the real hook, against a stand-in server that holds the key ----------------------------------
@@ -287,6 +319,7 @@ try {
   theLookup();
   theReply();
   theQuestion();
+  thePlan();
   await theWire();
 } catch (e) {
   check("the suite ran to its end", false, (e as Error).stack);
