@@ -88,7 +88,7 @@ export interface HostTurnState {
   /** Tells presence that what `session-steer` serves may have changed. */
   sessionSteerChanged?: () => void;
   /** The `soft_interrupt` requests of `session-steer` the bridge has not answered: they keep the seat busy. */
-  sessionSteerHold?: Pick<JcodeSessionSteer, "inFlight" | "settled" | "idle" | "onSettled">;
+  sessionSteerHold?: Pick<JcodeSessionSteer, "inFlight" | "settled" | "idle" | "onChange">;
   /** The seat's private Jcode home directory, whose `mcp.json` holds its configured MCP servers. */
   jcodeHome?: string;
   /** Tool count of the seat's proven `cotal` MCP server, for Jcode bridges that predate `mcp_ready`. */
@@ -163,6 +163,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     sessionBusy,
     publishInboundHealth,
   } = deps;
+  /** A session steer the bridge has not answered holds the session: `driving` alone is this drive's own. */
+  const steerHeld = (): boolean => (hostState.sessionSteerHold?.inFlight() ?? 0) > 0;
   /** Counts the owner's turns started, so a drive that dispatched one knows the turn now owns `driving`. */
   let ownerTurnsStarted = 0;
 
@@ -187,21 +189,30 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   };
 
   const drive = async (): Promise<void> => {
-    if (hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive || !hostState.client || !hostState.sessionId) return;
+    // `sessionBusy()` includes a session steer the bridge has not answered: queued work waits for it.
+    if (hostState.stopping || hostState.reconnecting || !hostState.initialized || sessionBusy() || !hostState.client || !hostState.sessionId) return;
     if (events) {
       await ensureEventsBound();
       await events.settled();
-      // Another drive, or a model switch, may have claimed the session during those awaits.
-      if (hostState.stopping || hostState.driving || hostState.turnActive) return;
+      // Another drive, a model switch or a session steer may have claimed the session during those awaits.
+      if (hostState.stopping || sessionBusy()) return;
     }
     hostState.driving = true;
     if (hostState.pendingKickoff !== undefined && hostState.steering)
       writeJcodeDiagnostic("[cotal-jcode] startup kickoff waiting for in-flight steering\n");
     await hostState.steerSettled;
+    if (steerHeld()) {
+      hostState.driving = false;
+      return;
+    }
     // Queued agent-endpoint commands are session operations that start no turn. Each runs to its
     // answer here, while `driving` keeps a turn out, before the inbox turn. A queued owner's turn
     // starts a turn of its own instead, whose end releases `driving` and drives again.
     while (hostState.pendingKickoff === undefined && agent.queuedCommands > 0 && !hostState.stopping && !hostState.reconnecting && !hostState.turnActive) {
+      if (steerHeld()) {
+        hostState.driving = false;
+        return;
+      }
       const started = ownerTurnsStarted;
       await agent.dispatchNextCommand();
       if (ownerTurnsStarted !== started) return;
@@ -214,6 +225,10 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     if (hostState.stopping || hostState.reconnecting || hostState.turnActive || !hostState.client || !hostState.sessionId) {
       hostState.driving = false;
       writeJcodeDiagnostic("[cotal-jcode] deferred turn after steering: native session unavailable\n");
+      return;
+    }
+    if (steerHeld()) {
+      hostState.driving = false;
       return;
     }
     closeTurnBoundary();

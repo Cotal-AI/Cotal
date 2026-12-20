@@ -6,6 +6,7 @@ import { loadAgentFile, processRuntime, type PresenceCondition } from "@cotal-ai
 import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type ShortSocketHome } from "./private-state.js";
 import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
 import { jcodeDaemonCheck } from "./daemon-peer.js";
+import { steerSettleMs } from "./session-steer.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
 import { jcodeForkSource } from "./fork-source.js";
@@ -110,8 +111,6 @@ function prepareJcodePrivateState(home: string, cwd: string, resumeSource: strin
   return { fork, socketHome };
 }
 
-/** How long shutdown waits for session-steer requests already written. */
-const SESSION_STEER_SETTLE_MS = 12_000;
 
 export async function runJcodeHost(): Promise<void> {
   const config = configFromEnv();
@@ -571,8 +570,9 @@ export async function runJcodeHost(): Promise<void> {
   const shutdown = async (code = 0, signal?: "SIGINT" | "SIGTERM" | "SIGHUP"): Promise<void> => {
     if (hostState.stopping) return;
     hostState.stopping = true;
-    // A session steer already written may still be admitted: wait for the bridge's answer, within a bound.
-    if (await hostState.sessionSteerHold?.settled(SESSION_STEER_SETTLE_MS) === false)
+    // A session steer already written may still be admitted: wait for the bridge's answer, within a
+    // bound that a signal-driven stop keeps inside the runtime's grace before it escalates.
+    if (await hostState.sessionSteerHold?.settled(steerSettleMs(signal)) === false)
       writeJcodeDiagnostic("[cotal-jcode] a session steer was still unanswered at shutdown\n");
     // The private tree goes first for every seat, right after the TUI that would restart it. A
     // runtime stop SIGTERMs the seat and SIGKILLs it after a short grace, and the event drain or the
@@ -745,8 +745,8 @@ export async function runJcodeHost(): Promise<void> {
     publishInboundHealth,
     finishHostIdleTurn,
   });
-  // A settled session steer may release the seat: show it, and drive what waited.
-  hostState.sessionSteerHold?.onSettled(() => {
+  // A session steer written or settled changes whether the seat is busy: show it, and drive what waited.
+  hostState.sessionSteerHold?.onChange(() => {
     publishInboundHealth();
     if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
   });

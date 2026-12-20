@@ -61,7 +61,8 @@ function libraryPath(exe: string): NodeJS.ProcessEnv {
 
 /** `__SO_ACCEPTCON`: the socket listens. */
 const ACCEPTING = 0x10000;
-const isPid = (pid: unknown): pid is number => Number.isSafeInteger(pid) && (pid as number) > 1;
+/** Every positive pid, 1 included: `/proc` always lists it. */
+const isPid = (pid: unknown): pid is number => Number.isSafeInteger(pid) && (pid as number) > 0;
 
 /** The inodes of the sockets listening at `socket`'s path. */
 export function listeningInodes(table: string, socket: string, realpath: (p: string) => string): string[] {
@@ -115,6 +116,7 @@ interface Peer {
   start: string;
 }
 
+/** Whether `pid` holds `target`. A pid whose fds cannot be read is skipped, not a refusal. */
 const holds = (probe: DaemonPeerProbe, pid: number, target: string): boolean => {
   try {
     return probe.fds(pid).includes(target);

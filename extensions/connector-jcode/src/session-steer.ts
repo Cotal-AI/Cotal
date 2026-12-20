@@ -14,6 +14,7 @@
  * launch started and runs a served release itself ({@link JcodeDaemon}).
  */
 import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
+import { withLateReply } from "./steer-replies.js";
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerDispatcher, type SessionSteerSignal } from "@cotal-ai/connector-core";
 
 /** The published Jcode releases read for this command: 1.0.0 to 1.11.8. */
@@ -63,6 +64,10 @@ export function replyState(reply: unknown): "ok" | { refused: string } | { unkno
 /** An SDK request timeout: the SDK stopped waiting, and the connection may still be open. */
 const timedOut = (e: unknown): boolean => e instanceof HarnessError && e.code === "timeout";
 
+/** How long a stop waits for session-steer requests already written. A signal-driven stop is killed
+ *  after the runtime's 3 s grace, so it waits at most 1 s and keeps its ordered teardown. */
+export const steerSettleMs = (signal: string | undefined): number => (signal ? 1_000 : 12_000);
+
 /** The seat state the dispatcher reads at each call: a bridge recovery replaces the client. */
 export interface JcodeSessionSteerHost {
   client: JcodeClient | undefined;
@@ -88,14 +93,15 @@ export interface JcodeSessionSteer {
   inFlight(): number;
   /** Resolves true once the bridge answered every request, or false when `ms` passes first. */
   settled(ms: number): Promise<boolean>;
-  /** Called each time a request settles. */
-  onSettled(f: () => void): void;
+  /** Called each time a request is written or settles, so presence and queued work can follow. */
+  onChange(f: () => void): void;
   /** Jcode reported the session idle: a request the SDK stopped waiting for is settled. */
   idle(): void;
 }
 
-/** `daemon` checks the daemon on the bridge's socket before every send. */
-export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaemon): JcodeSessionSteer {
+/** `daemon` checks the daemon on the bridge's socket before every send. `lateReply` writes the
+ *  request and hands its correlated reply after the SDK's own timeout to the caller. */
+export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaemon, lateReply: typeof withLateReply = withLateReply): JcodeSessionSteer {
   let notify = (): void => {};
   const requests = new InFlight();
   const unsupported = (): string | undefined => {
@@ -139,25 +145,31 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
       client.once("close", onClose);
       signal.addEventListener("abort", end, { once: true });
       // The request runs until the bridge answers it, whatever the lane does; it holds the seat busy.
-      // An SDK timeout is not an answer: the request stays held until Jcode next reports the session
-      // idle, or the connection closes.
+      // An SDK timeout is not an answer: the request stays held until its correlated reply comes,
+      // Jcode next reports the session idle, or the connection closes.
       const settle = requests.add();
-      const written = client.request({ req: "soft_interrupt", session_id: session, content: text, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]);
-      written.then(settle, (e: unknown) => {
-        if (!timedOut(e)) return settle();
-        requests.unanswered(settle);
-        client.once("close", settle);
-      });
-      written.then(
-        (reply) => {
-          if (done) return;
-          const r = replyState(reply);
-          if (r === "ok") { handed = true; return handedOver(); }
-          end();
-          reject("refused" in r ? new SessionSteerRefused(r.refused) : r.unknown);
+      const answered = (reply: unknown): void => {
+        if (done) return;
+        const r = replyState(reply);
+        if (r === "ok") { handed = true; return handedOver(); }
+        end();
+        reject("refused" in r ? new SessionSteerRefused(r.refused) : r.unknown);
+      };
+      const { request, dispose } = lateReply(client,
+        () => client.request({ req: "soft_interrupt", session_id: session, content: text, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]),
+        (reply) => { settle(); answered(reply); });
+      requests.onRelease(settle, dispose);
+      request.then(
+        (reply) => { settle(); answered(reply); },
+        (e: unknown) => {
+          if (!timedOut(e)) {
+            settle();
+            if (!done) { end(); reject(e); }
+            return;
+          }
+          requests.unanswered(settle);
+          client.once("close", settle);
         },
-        // The SDK's own request timeout is not an answer: keep listening until the lane stops.
-        (e: unknown) => { if (!done && !timedOut(e)) { end(); reject(e); } },
       );
     }),
   };
@@ -166,7 +178,7 @@ export function jcodeSessionSteer(host: JcodeSessionSteerHost, daemon: JcodeDaem
     changed: () => notify(),
     inFlight: () => requests.count,
     settled: (ms) => requests.settled(ms),
-    onSettled: (f) => requests.onSettled(f),
+    onChange: (f) => requests.onChange(f),
     idle: () => requests.idle(),
   };
 }
@@ -177,7 +189,10 @@ class InFlight {
   private readonly waiters = new Set<() => void>();
   private readonly stale = new Set<() => void>();
   private listener = (): void => {};
+  private readonly disposers = new Map<() => void, () => void>();
   unanswered(settle: () => void): void { this.stale.add(settle); }
+  /** Run `dispose` once `settle` has run. */
+  onRelease(settle: () => void, dispose: () => void): void { this.disposers.set(settle, dispose); }
   idle(): void {
     const all = [...this.stale];
     this.stale.clear();
@@ -185,16 +200,21 @@ class InFlight {
   }
   add(): () => void {
     this.count++;
+    this.listener();
     let open = true;
-    return () => {
+    const settle = (): void => {
       if (!open) return;
       open = false;
+      this.stale.delete(settle);
+      this.disposers.get(settle)?.();
+      this.disposers.delete(settle);
       this.count--;
       this.listener();
       if (this.count === 0) for (const w of [...this.waiters]) w();
     };
+    return settle;
   }
-  onSettled(f: () => void): void { this.listener = f; }
+  onChange(f: () => void): void { this.listener = f; }
   settled(ms: number): Promise<boolean> {
     if (this.count === 0) return Promise.resolve(true);
     return new Promise((resolve) => {

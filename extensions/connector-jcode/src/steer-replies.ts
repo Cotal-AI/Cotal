@@ -3,7 +3,7 @@ import { recordMcpReadyEvents } from "./native-mcp.js";
 
 interface SteerReplies {
   capture?: (id: number) => void;
-  late: Map<number, (accepted: boolean) => void>;
+  late: Map<number, (reply: ServerFrame) => void>;
 }
 const replies = new WeakMap<JcodeClient, SteerReplies>();
 
@@ -40,7 +40,7 @@ export async function connectSteerClient(socketPath: string, requestTimeoutMs?: 
     const settle = state.late.get(frame.reply_to);
     if (!settle) return;
     state.late.delete(frame.reply_to);
-    settle(frame.ev === "ok");
+    settle(frame);
   });
   client.on("close", () => state.late.clear());
   return client;
@@ -53,14 +53,24 @@ export function softInterruptWithLateReply(
   content: string,
   settle: (accepted: boolean) => void,
 ): { request: Promise<void>; dispose: () => void } {
+  return withLateReply(client, () => client.softInterrupt(session, content, false), (reply) => settle(reply.ev === "ok"));
+}
+
+/** Write one `soft_interrupt` through `write`, and after the SDK's own timeout hand its correlated
+ *  reply frame to `settle`, until `dispose`. */
+export function withLateReply<T>(
+  client: JcodeClient,
+  write: () => Promise<T>,
+  settle: (reply: ServerFrame) => void,
+): { request: Promise<T>; dispose: () => void } {
   const state = replies.get(client);
   if (!state) throw new Error("jcode connector: steer client has no request observer");
   let id: number | undefined;
   state.capture = (value) => { id = value; };
-  let request: Promise<void>;
+  let request: Promise<T>;
   try {
-    // softInterrupt writes synchronously through the SDK transport before returning its promise.
-    request = client.softInterrupt(session, content, false);
+    // The SDK writes synchronously through its transport before returning the request's promise.
+    request = write();
   } finally {
     state.capture = undefined;
   }
