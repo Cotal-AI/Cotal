@@ -8,28 +8,33 @@
  *  - losing the prompts (presence shows none, or a call answers `unavailable`) keeps each open or sent
  *    prompt with the can't-be-reached words, and a gap with the same runtime then restores the very
  *    prompt that was open;
- *  - a kept prompt follows every later state seen for it: an answer accepted during the gap shows on
- *    the row, a delayed older list never brings it back to open, and a newer list does update it;
- *  - presence under another runtime, also one that serves no prompts yet, shows the restarted words;
+ *  - presence under another runtime, also one that serves no prompts yet, shows the replaced words;
  *    a prompt the process had closed is never kept;
- *  - the kept rows are bounded.
+ *  - the kept rows are bounded;
+ *  - through `OwnerSession`'s public state: a kept prompt follows every later valid reply of its own
+ *    runtime (an answer, a full read), an answer from a replaced runtime never fills `current`, and a
+ *    known outcome shows in `promptsClosed` with its words, never in `prompts` and never gone, also
+ *    when a delayed older list still names the prompt open.
  *
  * Run: pnpm --filter @cotal-ai/owner-session test
  */
-import type { PromptState, PromptSummary, PromptsOutput } from "@cotal-ai/core/agent-contract";
+import { agentPromptDigestAsync, type AgentPrompt, type PromptContent, type PromptState, type PromptSummary, type PromptsOutput } from "@cotal-ai/core/agent-contract";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { PROMPT_RESTARTED_LABEL, PROMPT_UNREACHABLE_LABEL, PromptList, UNREACHABLE_PROMPTS_MAX, promptOutcomeLabel } from "../src/prompts.js";
+import type { SessionFrame } from "../src/frames.js";
+import { PROMPT_REPLACED_LABEL, PROMPT_UNREACHABLE_LABEL, PromptList, UNREACHABLE_PROMPTS_MAX, promptOutcomeLabel } from "../src/prompts.js";
+import { openSession } from "../src/session.js";
+import { CallRefused, type CallAnswer, type ProcessPin, type RailRead, type SeatPresence, type SessionTransport } from "../src/transport.js";
 
 const { check, finish } = createSuite();
-const at = "2026-12-19T00:00:00.000Z";
-const answer = { by: { id: "u_alice.web", uid: "w".repeat(26), authority: "owner" as const }, option: "allow", effect: "proceed" as const, at };
+const TS = "2026-12-19T00:00:00.000Z";
+const answer = { by: { id: "u_alice.web", uid: "w".repeat(26), authority: "owner" as const }, option: "allow", effect: "proceed" as const, at: TS };
 const NONE = { tie: "none" as const };
 const id = (n: number) => String.fromCharCode(97 + (n % 26)).repeat(25) + String.fromCharCode(97 + Math.floor(n / 26));
 const summary = (n: number, state: PromptState): PromptSummary =>
-  ({ id: id(n), digest: `sha256:${"0".repeat(64)}`, openedAt: at, expiresAt: at, state, kind: "permission", title: `Allow ${n}?`, contentBytes: 10 });
+  ({ id: id(n), digest: `sha256:${"0".repeat(64)}`, openedAt: TS, expiresAt: TS, state, kind: "permission", title: `Allow ${n}?`, contentBytes: 10 });
 const list = (runtime: string, seq: number, open: PromptSummary[], closed: PromptSummary[] = []): PromptsOutput =>
   ({ runtime: { id: runtime, startedAt: 1 }, seq, open, closed });
-const closedAs = (outcome: unknown): PromptState => ({ kind: "closed", at, outcome } as PromptState);
+const closedAs = (outcome: unknown): PromptState => ({ kind: "closed", at: TS, outcome } as PromptState);
 
 console.log("\nthe outcome labels");
 {
@@ -45,7 +50,8 @@ console.log("\nthe outcome labels");
     ["withdrawn", closedAs({ kind: "withdrawn", seen: NONE }), "Closed with no answer from Cotal."],
   ];
   for (const [name, state, want] of cases) check(`${name}: ${JSON.stringify(want)}`, promptOutcomeLabel(state) === want, promptOutcomeLabel(state));
-  const labels = [...cases.map(([, s]) => promptOutcomeLabel(s) ?? ""), PROMPT_UNREACHABLE_LABEL, PROMPT_RESTARTED_LABEL];
+  const labels = [...cases.map(([, s]) => promptOutcomeLabel(s) ?? ""), PROMPT_UNREACHABLE_LABEL, PROMPT_REPLACED_LABEL];
+  check("no label claims a restart, an exit or that a process stopped", labels.every((l) => !/restart|exit|stopped|gone/i.test(l)), labels);
   check("no outcome with an accepted answer reads as withdrawn or closed with no answer",
     cases.filter(([, s]) => s.kind === "closed" && "answer" in (s.outcome as object)).every(([, s]) => !/withdrawn|no answer/i.test(promptOutcomeLabel(s)!)));
   check("no label names the terminal, a harness, or claims the conversation ended",
@@ -83,7 +89,7 @@ for (const how of ["presence shows no prompts", "a call answers unavailable"] as
   check(`${how}: control, none of them shows as open`, l.open().length === 0, l.open());
   // The same process comes back at the same runtime and counter, and lists its prompts again.
   l.presence({ runtime: "r1", seq: 3 });
-  check(`${how}: presence with the same runtime proves nothing stopped, so the words stay can't-be-reached`,
+  check(`${how}: presence with the same runtime proves nothing more, so the words stay can't-be-reached`,
     l.unreachable().every((r) => r.why === "unreachable"), l.unreachable());
   l.take(list("r1", 3, [open, sent]));
   check(`${how}: the same runtime lists again, the very prompt that was open shows open, and nothing is kept`,
@@ -95,15 +101,15 @@ for (const how of ["presence shows no prompts", "a call answers unavailable"] as
   l.presence(undefined);
   check("a gap first: can't be reached", l.unreachable().every((r) => r.why === "unreachable") && l.unreachable().length === 2);
   l.presence({ runtime: "r2", seq: 0 });
-  check("then presence under another runtime: the restarted words show",
-    l.unreachable().length === 2 && l.unreachable().every((r) => r.why === "restarted" && r.label === PROMPT_RESTARTED_LABEL), l.unreachable());
+  check("then presence under another runtime: the replaced words show",
+    l.unreachable().length === 2 && l.unreachable().every((r) => r.why === "replaced" && r.label === PROMPT_REPLACED_LABEL), l.unreachable());
 }
 {
   const l = new PromptList();
   take(l, "r1", 3);
   l.presence({ runtime: "r2", seq: 0 });
-  check("presence moving straight to another runtime: kept with the restarted words",
-    l.unreachable().length === 2 && l.unreachable().every((r) => r.why === "restarted" && r.label === PROMPT_RESTARTED_LABEL), l.unreachable());
+  check("presence moving straight to another runtime: kept with the replaced words",
+    l.unreachable().length === 2 && l.unreachable().every((r) => r.why === "replaced" && r.label === PROMPT_REPLACED_LABEL), l.unreachable());
 }
 {
   const l = new PromptList();
@@ -111,50 +117,134 @@ for (const how of ["presence shows no prompts", "a call answers unavailable"] as
   l.presence(undefined, "r1");
   check("control: presence with no prompts field and the same runtime stays can't-be-reached", l.unreachable().every((r) => r.why === "unreachable"), l.unreachable());
   l.presence(undefined, "r2");
-  check("presence that shows another runtime and no prompts field yet already shows the restarted words",
-    l.unreachable().length === 2 && l.unreachable().every((r) => r.why === "restarted"), l.unreachable());
+  check("presence that shows another runtime and no prompts field yet already shows the replaced words",
+    l.unreachable().length === 2 && l.unreachable().every((r) => r.why === "replaced"), l.unreachable());
 }
 
-console.log("\na kept prompt follows every later state");
-{
-  const l = new PromptList();
-  const { open } = take(l, "r1", 3);
-  l.presence(undefined);
-  const sentState: PromptState = { kind: "sent", answer, delivery: "delivered" };
-  const closedState = closedAs({ kind: "answered", answer });
-  // An answer that was already out lands in the gap: first `sent`, then `closed`.
-  const r1 = l.observe(open.id, sentState, "r1");
-  const row1 = l.unreachable().find((r) => r.id === open.id);
-  check("an answer accepted during a gap: the row shows sent, and the call gets sent back", row1?.state.kind === "sent" && r1?.kind === "sent", { row1, r1 });
-  l.observe(open.id, closedState, "r1");
-  check("... then closed", l.unreachable().find((r) => r.id === open.id)?.state.kind === "closed", l.unreachable());
-  l.observe(open.id, { kind: "open" }, "r1");
-  check("... and a later snapshot of open does not take it back", l.unreachable().find((r) => r.id === open.id)?.state.kind === "closed");
-  // The same runtime comes back and lists at the old counter, with the prompt still open in that list.
-  l.presence({ runtime: "r1", seq: 3 });
-  const takenOld = l.take(list("r1", 3, [open]));
-  check("a delayed list at the old counter is taken but does not restore open: the prompt stays closed and is not listed as open",
-    takenOld && l.open().every((p) => p.id !== open.id) && l.unreachable().length === 0, { open: l.open(), kept: l.unreachable() });
-  check("... and its kept state is closed", l.observe(open.id, { kind: "open" }, "r1")?.kind === "closed");
+console.log("\nthrough OwnerSession: a kept prompt follows its own runtime, and a known outcome is never hidden");
+const UID = "l".repeat(26);
+const P1 = id(1);
+class FakeSeat implements SessionTransport {
+  readonly seat = { owner: "u_alice", actor: "coder" };
+  presenceNow: SeatPresence | undefined;
+  answers = new Map<string, (pin: ProcessPin | undefined) => unknown>();
+  private listeners = new Set<() => void>();
+  async call(command: string, _args: Record<string, unknown>, pin?: ProcessPin): Promise<CallAnswer> {
+    const a = this.answers.get(command);
+    if (!a) throw new CallRefused(`no handler for ${command}`, "unimplemented", "not-executed", pin);
+    return { data: await a(pin), process: pin! };
+  }
+  presence() { return this.presenceNow; }
+  watchPresence(on: () => void) { this.listeners.add(on); return () => void this.listeners.delete(on); }
+  frames(_on: (f: SessionFrame) => void) { return () => {}; }
+  async history(): Promise<{ events: RailRead; payloads: RailRead }> { return { events: { frames: [] }, payloads: { frames: [] } }; }
+  setPresence(p: SeatPresence | undefined) { this.presenceNow = p; for (const l of this.listeners) l(); }
+}
+const ENDPOINT = { interrupt: false, turn: false, images: false, usage: false };
+/** Presence at `runtime`, serving prompts at `seq`, or serving none (a gap) when `seq` is undefined. */
+const at = (runtime: string, seq?: number): SeatPresence =>
+  ({ status: "idle", lifecycleUid: UID, runtime: { id: runtime }, agentEndpoint: ENDPOINT, ...(seq === undefined ? {} : { prompts: { open: 1, seq } }) } as SeatPresence);
+function held<T>() {
+  let release!: (v: T) => void;
+  const p = new Promise<T>((r) => { release = r; });
+  return { wait: () => p, release };
+}
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const settle = async () => { for (let i = 0; i < 14; i++) await tick(); };
+const content: PromptContent = { kind: "permission", title: "Allow 1?", options: [{ id: "allow", label: "Allow", effect: "proceed" }] };
+const fullOf = async (state: PromptState = { kind: "open" }): Promise<AgentPrompt> =>
+  ({ id: P1, digest: await agentPromptDigestAsync(content), openedAt: TS, expiresAt: TS, state, content } as AgentPrompt);
+const sentState: PromptState = { kind: "sent", answer, delivery: "delivered" };
+const closedState = closedAs({ kind: "unconfirmed", answer, seen: NONE });
+const outcome = (p: Promise<unknown>) => p.then((v) => v, (e: unknown) => e);
+/** A session on runtime r1 listing P1 open at seq 1, with the answer and full read held by the test. */
+async function onR1() {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("r1", 1);
+  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 1, [summary(1, { kind: "open" })]));
+  const s = openSession(seat);
+  await settle();
+  return { seat, s };
 }
 {
-  const l = new PromptList();
-  const { open } = take(l, "r1", 3);
-  l.presence(undefined);
-  l.observe(open.id, { kind: "sent", answer, delivery: "unconfirmed" }, "r1");
-  l.presence({ runtime: "r1", seq: 5 });
-  l.take(list("r1", 5, [], [summary(1, closedAs({ kind: "unconfirmed", answer, seen: NONE }))]));
-  check("a list that is truly newer updates the prompt: sent moves on to closed",
-    l.observe(open.id, { kind: "open" }, "r1")?.kind === "closed" && l.open().every((p) => p.id !== open.id), l.open());
+  // G1: an answer from a replaced runtime never fills `current`.
+  const { seat, s } = await onR1();
+  const reply = held<unknown>();
+  seat.answers.set("prompt-answer", () => reply.wait());
+  const answered = outcome(s.answer(await fullOf(), "allow"));
+  await settle();
+  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 1, []));
+  seat.setPresence(at("r2", 1));
+  await settle();
+  reply.release({ state: sentState });
+  const receipt = await answered as { process?: { runtimeId?: string }; state?: PromptState; current?: PromptState } | Error;
+  await settle();
+  const row = s.state().promptsUnreachable?.find((r) => r.id === P1);
+  check("an answer from r1 that lands once presence shows r2: the kept r1 row moves to sent, with the replaced words",
+    row?.state.kind === "sent" && row.runtime === "r1" && row.why === "replaced" && row.label === PROMPT_REPLACED_LABEL, row);
+  check("... and the receipt is r1's, with its state and no current", !(receipt instanceof Error) && receipt.process?.runtimeId === "r1" && receipt.state?.kind === "sent" && receipt.current === undefined, receipt);
+  s.close();
 }
 {
-  const l = new PromptList();
-  const { open } = take(l, "r1", 3);
-  l.presence(undefined);
-  l.observe(open.id, { kind: "open" }, "r1");
-  l.presence({ runtime: "r1", seq: 3 });
-  l.take(list("r1", 3, [open]));
-  check("control: with no answer in the gap, the same list restores the prompt as open", l.open().some((p) => p.id === open.id && p.state.kind === "open"), l.open());
+  // Control: with presence still on r1, `current` is the answer's state.
+  const { seat, s } = await onR1();
+  seat.answers.set("prompt-answer", () => ({ state: sentState }));
+  const receipt = await s.answer(await fullOf(), "allow");
+  check("control: with presence still on r1, current is sent", receipt.current?.kind === "sent", receipt);
+  s.close();
+}
+{
+  // G2, full read: a valid reply that is not shown is still recorded on its kept row.
+  const { seat, s } = await onR1();
+  const reply = held<unknown>();
+  seat.answers.set("prompt", () => reply.wait());
+  const read = outcome(s.prompt(P1));
+  await settle();
+  seat.setPresence(at("r1"));
+  await settle();
+  reply.release({ prompt: await fullOf(sentState) });
+  const out = await read;
+  await settle();
+  check("a full read that lands in a gap is refused as not shown", out instanceof Error && /not shown/.test((out as Error).message), out);
+  check("... and its valid state is recorded on the kept row: sent", s.state().promptsUnreachable?.find((r) => r.id === P1)?.state.kind === "sent", s.state().promptsUnreachable);
+  s.close();
+}
+for (const back of ["the same runtime lists the prompt as closed", "a delayed older list still names it open"] as const) {
+  // G2: a closed outcome learned in a gap stays shown once the runtime lists again.
+  const { seat, s } = await onR1();
+  const reply = held<unknown>();
+  seat.answers.set("prompt-answer", () => reply.wait());
+  const answered = outcome(s.answer(await fullOf(), "allow"));
+  await settle();
+  seat.setPresence(at("r1"));
+  await settle();
+  reply.release({ state: closedState });
+  await answered;
+  await settle();
+  check(`${back}: in the gap the kept row shows the closed outcome`, s.state().promptsUnreachable?.find((r) => r.id === P1)?.state.kind === "closed", s.state().promptsUnreachable);
+  seat.answers.set("prompts", (pin) => back === "the same runtime lists the prompt as closed"
+    ? list(pin!.runtimeId, 2, [], [summary(1, closedState)])
+    : list(pin!.runtimeId, 1, [summary(1, { kind: "open" })]));
+  seat.setPresence(at("r1", back === "the same runtime lists the prompt as closed" ? 2 : 1));
+  await settle();
+  const st = s.state();
+  const shown = st.promptsClosed?.find((c) => c.id === P1);
+  check(`${back}: the prompt shows in promptsClosed with its outcome words, and nowhere as open or kept`,
+    shown?.state.kind === "closed" && shown.label === promptOutcomeLabel(closedState) && !st.prompts.some((p) => p.id === P1) && !st.promptsUnreachable?.some((r) => r.id === P1),
+    { closed: st.promptsClosed, prompts: st.prompts, kept: st.promptsUnreachable });
+  s.close();
+}
+{
+  // Control: a prompt that was open and is still open shows in `prompts`.
+  const { seat, s } = await onR1();
+  seat.setPresence(at("r1"));
+  await settle();
+  seat.setPresence(at("r1", 1));
+  await settle();
+  const st = s.state();
+  check("control: a prompt open before the gap and still open after shows in prompts, not in promptsClosed",
+    st.prompts.some((p) => p.id === P1 && p.state.kind === "open") && !st.promptsClosed?.some((c) => c.id === P1), { prompts: st.prompts, closed: st.promptsClosed });
+  s.close();
 }
 {
   const l = new PromptList();
