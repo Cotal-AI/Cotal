@@ -342,31 +342,26 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     });
 
   // Scan the server's output for the plugin's session handshake, and keep it in the private boot log
-  // until the TUI takes over the terminal.
+  // until the handshake; after it, nothing of it is kept or shown, in headless mode too. No line of it
+  // is repeated in a startup error: the native process writes both pipes, so any line could be its.
   let sessionId: string | undefined;
   let attached = false;
   let onSession: ((id: string) => void) | undefined;
-  // The plugin's last line before the handshake. A host shows only the launcher's final row as the
-  // cause of a failed launch (the Manager's `last output`), so the exit line below repeats it.
-  let connectorLine: string | undefined;
   const scanner = (): ((d: Buffer) => void) => {
     const decoder = new StringDecoder("utf8");
     let partial = "";
     return (d) => {
-      if (!attached) bootLogOnly(d);
       if (sessionId) return;
+      bootLogOnly(d);
       const lines = (partial + decoder.write(d)).split("\n");
       partial = lines.pop() ?? "";
       for (const line of lines) {
         const session = /\[cotal-session\] (\S+)/.exec(line);
         if (session) {
           sessionId = session[1];
-          connectorLine = undefined;
           onSession?.(sessionId);
           return;
         }
-        const message = /^\[cotal-connector\] (.+)$/.exec(line.trimEnd());
-        if (message) connectorLine = message[1];
       }
     };
   };
@@ -402,7 +397,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     }
     if (!bootFailed && !stopping) bootOutput(
       `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${code ?? signal}); boot log: ${bootLog}. ` +
-        (connectorLine ? `Last connector message: ${connectorLine}\n` : "Read the boot log for the server's output.\n"),
+        "Read the boot log for the server's output.\n",
     );
     process.exit(bootFailed || cleanupFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
   });

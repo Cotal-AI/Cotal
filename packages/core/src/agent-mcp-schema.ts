@@ -159,6 +159,8 @@ export const AGENT_MCP_CHANGE_OUTPUT_SCHEMA = freeze(closed(["runtime", "key", "
 export const AGENT_MCP_CHANGE_STATE_INPUT_SCHEMA = freeze(closed(["runtimeId", "key"], { runtimeId: RUNTIME_ID, key: KEY }));
 export const AGENT_MCP_CHANGE_STATE_OUTPUT_SCHEMA = AGENT_MCP_CHANGE_OUTPUT_SCHEMA;
 
+const LOOPBACK_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
+
 /** Why a definition breaks a rule the schema cannot state, or undefined. Never quotes the definition:
  *  the answer names the rule only. */
 export function mcpDefinitionDefect(definition: McpDefinition): string | undefined {
@@ -178,6 +180,8 @@ export function mcpDefinitionDefect(definition: McpDefinition): string | undefin
     let url: URL;
     try { url = new URL(s.url); } catch { return "the URL does not parse"; }
     if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.hash) return "the URL is not a plain http or https address";
+    // Headers and query values cross the network in clear text over http, so http stays on this computer.
+    if (url.protocol === "http:" && !LOOPBACK_HOST.test(url.hostname)) return "an http URL must name this computer; use https";
     names = Object.keys(s.headers ?? {});
     const lower = names.map((n) => n.toLowerCase());
     if (new Set(lower).size !== names.length) return "two header names differ only by case";
