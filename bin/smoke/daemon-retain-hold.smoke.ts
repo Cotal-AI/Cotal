@@ -370,7 +370,7 @@ const recording = (hold: () => Promise<void> = async () => {}) => (calls: string
 });
 
 if (process.platform === "linux") {
-  // m15: a service that cannot both hold and release its Managers' new seats refuses the probe before any check.
+  // m15: a service that cannot both hold and release its Managers' new seats refuses the probe before the handoff check.
   const outcomes: Record<string, { probe?: Reply; calls: string[] }> = {};
   for (const [label, seats] of [
     ["both", recording()],
@@ -384,7 +384,7 @@ if (process.platform === "linux") {
   }
   const refusedBeforeCheck = (label: string) => outcomes[label]?.probe?.ok === false && outcomes[label]?.probe?.error?.code === "HANDOFF_UNAVAILABLE"
     && !outcomes[label]!.calls.includes("prepare");
-  check("m15: a service with only the seat hold, only the seat release, or neither, refuses the probe HANDOFF_UNAVAILABLE before any check",
+  check("m15: a service with only the seat hold, only the seat release, or neither, refuses the probe HANDOFF_UNAVAILABLE before the handoff check",
     refusedBeforeCheck("hold-only") && refusedBeforeCheck("release-only") && refusedBeforeCheck("neither"), outcomes);
   check("m15 control: a service with both seat callbacks holds the handoff and the seats",
     outcomes.both?.probe?.ok === true && outcomes.both.calls.includes("prepare") && outcomes.both.calls.includes("hold-seats"), outcomes.both);
@@ -397,13 +397,14 @@ if (process.platform === "linux") {
     await settle();
   });
   check("m4: the probe holds the seats after the handoff, and a verified commit keeps that hold: no release, no abort, a retaining close",
-    probe?.ok === true && commit?.ok === true && committed.indexOf("prepare") < committed.indexOf("hold-seats")
+    probe?.ok === true && commit?.ok === true && committed.includes("prepare") && committed.indexOf("prepare") < committed.indexOf("hold-seats")
+      && committed.includes("verify") && committed.indexOf("verify") < committed.indexOf("close:true")
       && !committed.includes("release-seats") && !committed.includes("abort") && committed.includes("close:true"), committed);
 
-  // m4's control: the close itself gives the seats back. The op is driven directly, so the close is a call this cell
-  // makes, and what it causes is read around that call: the abort during it, the queued release in the microtasks
-  // right after it, and nothing more once a timer turn has passed. A give-back the op scheduled on its own runs on
-  // none of these, so it cannot pass for one the close caused.
+  // m4's control: the close itself gives back the seats the probe held. The op is driven directly, so the close is a
+  // call this cell makes. Before it, the seats are held after the handoff check and nothing is given back; during it,
+  // the handoff is aborted; in the microtasks right after it, the seats are released; one timer turn later, nothing
+  // more. A give-back the op started on its own would show as a release before the close or as an extra one after.
   const closeCalls: string[] = [];
   const op = createRetainStop({
     prepare: async () => { closeCalls.push("prepare"); return true; },
@@ -420,7 +421,8 @@ if (process.platform === "linux") {
   connection.handle({ id: "probe" });
   for (let i = 0; i < 200 && held === undefined; i++) await new Promise(resolve => setTimeout(resolve, 10));
   const count = (call: string) => closeCalls.filter(entry => entry === call).length;
-  const beforeClose = { release: count("release-seats"), abort: count("abort") };
+  const beforeClose = { hold: count("hold-seats"), checkedFirst: closeCalls.includes("prepare") && closeCalls.indexOf("prepare") < closeCalls.indexOf("hold-seats"),
+    release: count("release-seats"), abort: count("abort") };
   connection.closed();
   const duringClose = { abort: count("abort") - beforeClose.abort };
   await Promise.resolve();
@@ -429,7 +431,7 @@ if (process.platform === "linux") {
   await new Promise(resolve => setTimeout(resolve, 0));
   const afterTimer = { release: count("release-seats"), abort: count("abort") };
   check("m4 control: closing the connection gives the seats back, from the close itself",
-    held?.ok === true && beforeClose.release === 0 && beforeClose.abort === 0 && duringClose.abort === 1
+    held?.ok === true && beforeClose.hold === 1 && beforeClose.checkedFirst && beforeClose.release === 0 && beforeClose.abort === 0 && duringClose.abort === 1
       && afterMicrotasks.release === 1 && afterTimer.release === 1 && afterTimer.abort === 1,
     { held, beforeClose, duringClose, afterMicrotasks, afterTimer, calls: closeCalls });
 
