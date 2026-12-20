@@ -741,7 +741,7 @@ console.log("\nclaude stored entries, scopes and views");
     let notifies = 0;
     native.watchNative?.(() => { notifies++; });
     await new Promise((r) => setTimeout(r, 20));
-    const served = [...native.kinds].join(), servedActions = native.actions.size;
+    const served = [...native.kinds].join(), servedActions = native.actions?.size ?? 0;
     // A probe is running when the reader leaves: the watcher queues another, then the request fails.
     pending = { reject: () => {} };
     watcher?.();
@@ -756,8 +756,8 @@ console.log("\nclaude stored entries, scopes and views");
     await new Promise((r) => setTimeout(r, 20));
     check("a saved-file seat whose reader disconnects during a running probe ends at mcp alone with no actions, and the reset itself notifies (control: the served catalog had the base kinds and actions, and the watcher's own notify still saw them)",
       served.includes("sessions") && servedActions > 0 && kindsAtWatch.includes("sessions")
-      && [...native.kinds].join() === "mcp" && native.actions.size === 0 && notifies > afterWatch,
-      { served, kindsAtWatch, kinds: [...native.kinds], actions: [...native.actions], resetNotifies: notifies - afterWatch });
+      && [...native.kinds].join() === "mcp" && (native.actions?.size ?? 0) === 0 && notifies > afterWatch,
+      { served, kindsAtWatch, kinds: [...native.kinds], actions: [...(native.actions ?? [])], resetNotifies: notifies - afterWatch });
   }
 }
 {
