@@ -724,6 +724,15 @@ function watchLines(watch) {
     `watch switch rows: same ${same}, bridged by process pin ${seatContinuity(watch.rows, ' (watch)').bridged}`];
 }
 
+/** What the switch watch could not see, said beside (c) whenever (c) was graded from its rows. Text only; never a verdict. */
+function watchNotes(watch) {
+  if (!watch?.rows.length) return [];
+  if (watch.word === 'watch held')
+    return ['(c) note: the watch reports one push per generation state change; a seat replaced and restored within a single state would not be observed'];
+  if (watch.word === 'watch dropped') return [`(c) note: the watch dropped after ${watch.rows.length} switch push(es); nothing after the drop was observed`];
+  return [];
+}
+
 /** (c)'s verdict over the fixed rows and, when given, the switch watch's rows, which count as switch readings. */
 function continuityVerdict(kept, switched, watch) {
   const watched = watch ? seatContinuity(watch.rows, ' (watch)') : undefined;
@@ -842,6 +851,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   if (held) lines.push(`held delivery (not graded): replies ${held.replies}, delivery count ${held.deliveryCount ?? 'unread'}`);
   const verdict = continuityVerdict(kept, switched, watch);
   lines.push(`(c) same seat at every sampled read, queued message received once by the same lifecycle: ${verdict}`);
+  lines.push(...watchNotes(watch));
   if (verdict === 'PASS' && faults?.cardRole === 'no role (bind skipped)')
     lines.push('(c) note: the role bind was not exercised (no role on the card, so the seat skipped the TASK bind); this PASS does not cover it');
   return lines;
