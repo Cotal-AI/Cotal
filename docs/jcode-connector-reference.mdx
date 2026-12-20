@@ -194,8 +194,11 @@ must be added to the explicit classifier and its exact-count regression.
 An unacknowledged queued message does not prove an attached TUI's native turn has stopped.
 If that turn is busy, the connector tries a new API connection to the same private bridge and
 attaches the same session with its reported native busy state. When both steps succeed within the
-60-second recovery window, the server and running tool are preserved. Messages the native session
-already accepted stay owned by that session rather than being sent again after reattach. A
+60-second recovery window, the server and running tool are preserved. A message an injection names
+before the reattach reply is released without acknowledgement and sent again, whatever the snapshot,
+because the bridge reports neither that turn's stop nor its end before the attach, so it can arrive
+twice. Other messages the native session already accepted stay owned by that session rather than
+being sent again after reattach. A
 soft-interrupt timeout keeps those items reserved through the busy turn, including before recovery;
 it does not prove rejection. A late positive reply for that request records native acceptance, and
 the containing turn's successful boundary still owns acknowledgement. Replies are matched by request
@@ -665,8 +668,11 @@ for an injection to name it, a connection replacement or the seat's stop. A soft
 request timed out stays held too, and a refusal that arrives later for that request releases it.
 When the host reconnects to the same daemon, the daemon's queue survives, so held messages stay held
 and are cancelled by id on the new connection. The host watches the new connection before it
-attaches the session, so an injection that arrives with the attach reply is not missed. Held
-messages are released at once only when the daemon itself is replaced.
+attaches the session, so an injection that arrives with the attach reply is not missed. A message an
+injection names before the attach reply is released at that reply without acknowledgement and sent
+again, whatever the snapshot, because the bridge reports neither that turn's stop nor its end before
+the attach, so it can arrive twice. Other held messages are released at once only when the daemon
+itself is replaced.
 
 The host acknowledges each initial or soft-interrupted inbox id only after the turn containing it
 succeeds. It holds the batch in flight and restarts its native JetStream
