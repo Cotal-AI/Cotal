@@ -73,6 +73,8 @@ export const linuxUpdateScenarios = [
       const got = await counters(page);
       assert.equal(got.resolves, 1, "the button asks for the administrator install once");
       assert.deepEqual(got.applies, [], "it never goes through the Update button's apply");
+      // invoke("app_update_resolve") from @tauri-apps/api/core sends its default {}: one call, carrying no arguments.
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appResolveArgs), [{}], "the administrator install takes no arguments");
     },
   },
   {
