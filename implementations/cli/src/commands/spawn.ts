@@ -72,7 +72,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
-import { resolvedWindowsCodex } from "@cotal-ai/workspace";
+import { resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
@@ -966,7 +966,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", rejectionText(error), { target: { space, path } }));
     }
     applyHandoffManagerInstance(spec, handoffManagerInstanceId);
-    spec.env = { ...spec.env, ...modelPolicyEnv(cotalConfig, role) };
+    // A foreground launch has no Manager, so it never carries the consent, whatever this shell holds.
+    spec.env = withoutMcpConsent({ ...spec.env, ...modelPolicyEnv(cotalConfig, role) });
     artifacts = spec.artifacts;
     scrubEnrollmentEnv(spec.env);
 

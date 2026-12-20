@@ -1,6 +1,6 @@
 import { hostname } from "node:os";
 import {
-  AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, BASELINE_LIFECYCLE_ENDPOINT, type CotalEndpoint, type DmDurableMissingError, type Presence,
+  AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, BASELINE_LIFECYCLE_ENDPOINT, type CotalEndpoint, type DmDurableMissingError, type McpConsent, type Presence,
 } from "@cotal-ai/core";
 import { isLocalServer } from "./agent-channels.js";
 import { eventPlaneArmed, type AgentConfig } from "./config.js";
@@ -88,6 +88,10 @@ export interface MeshAgentOptions {
   writeDiagnostic?: (line: string) => void;
   /** Opaque handoff state returned by {@link MeshAgent.suspendForHandoff} for an in-process worker swap. */
   handoff?: unknown;
+  /** Whether the computer's user allows MCP servers from Cloud for this seat. Only a connector that
+   *  runs a seat Cotal launched passes it, read with `launchConsent` from that launch's env. Absent:
+   *  off, as for every personal or linked connect. */
+  mcpConsent?: McpConsent;
 }
 
 /** Host-authorized participation for one native personal connection. The connector validates the

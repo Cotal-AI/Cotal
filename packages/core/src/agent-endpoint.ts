@@ -16,7 +16,8 @@
  * change the harness's session settings. `native-controls` reads the harness's native controls (its
  * MCP servers, extensions, saved sessions and the like) as closed typed rows, `native-action` acts on
  * one row, and `native-action-state` reads how far an action got. `model-choices` searches the
- * model and variant IDs available to the running harness.
+ * model and variant IDs available to the running harness. `mcp-templates`, `mcp-change` and
+ * `mcp-change-state` add, enable, disable and remove an MCP server of any transport.
  *
  * The names, bounds, types and schemas live in the node-free `agent-endpoint-schema.ts`; this module
  * adds what needs Node's hashing: the synchronous prompt digest, the compiled contracts, the cluster

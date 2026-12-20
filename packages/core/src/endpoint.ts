@@ -61,6 +61,7 @@ import type {
   MembershipSnapshot,
 } from "./types.js";
 import type { DeliveryLeaseInfo, ManagerLeaseInfo } from "./lease.js";
+import { protectedConnection } from "./broker-protected.js";
 import { EndpointDeliveryLease } from "./endpoint-delivery-lease.js";
 import { EndpointDeliveryPlane, type MaybePromise } from "./endpoint-delivery-plane.js";
 import { EndpointControlPlane } from "./endpoint-control-plane.js";
@@ -238,6 +239,13 @@ export class CotalEndpoint extends EventEmitter {
    *  as one runtime keys on it. */
   get runtimeId(): string {
     return processRuntime(this.identity.ownLifecycleUid).id;
+  }
+
+  /** Whether the live connection protects what it carries now (SPEC 13.22): its transport reports an
+   *  encrypted socket, or the server it uses is a loopback address. Read again on each call, so a
+   *  reconnect to another server is seen. False with no connection. */
+  connectionProtected(): boolean {
+    return protectedConnection(this.conn.nc);
   }
 
   /** The endpoint's own lifecycle UID, REQUIRED for every lifecycle-keyed messaging resource; absent

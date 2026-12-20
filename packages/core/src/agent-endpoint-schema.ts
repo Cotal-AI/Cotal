@@ -19,6 +19,11 @@ import {
 
 export * from "./agent-native-schema.js";
 import {
+  AGENT_CMD_MCP_CHANGE, AGENT_CMD_MCP_CHANGE_STATE, AGENT_CMD_MCP_TEMPLATES, AGENT_MCP_CHANGE_INPUT_SCHEMA, AGENT_MCP_CHANGE_OUTPUT_SCHEMA,
+  AGENT_MCP_CHANGE_STATE_INPUT_SCHEMA, AGENT_MCP_CHANGE_STATE_OUTPUT_SCHEMA, AGENT_MCP_TEMPLATES_INPUT_SCHEMA, AGENT_MCP_TEMPLATES_OUTPUT_SCHEMA,
+} from "./agent-mcp-schema.js";
+export * from "./agent-mcp-schema.js";
+import {
   AGENT_CMD_QUEUE, AGENT_CMD_QUEUE_MOVE, AGENT_QUEUE_INPUT_SCHEMA, AGENT_QUEUE_OUTPUT_SCHEMA,
   AGENT_QUEUE_MOVE_INPUT_SCHEMA, AGENT_QUEUE_MOVE_OUTPUT_SCHEMA,
 } from "./agent-queue-schema.js";
@@ -895,4 +900,7 @@ export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_TURN_NOW, capability: "agent.turn.now", authorities: ["owner"], input: AGENT_TURN_NOW_INPUT_SCHEMA, output: AGENT_TURN_NOW_OUTPUT_SCHEMA },
   { name: AGENT_CMD_QUEUE, capability: "agent.sent.read", authorities: ["owner"], input: AGENT_QUEUE_INPUT_SCHEMA, output: AGENT_QUEUE_OUTPUT_SCHEMA },
   { name: AGENT_CMD_QUEUE_MOVE, capability: "agent.commands.run", authorities: ["owner"], input: AGENT_QUEUE_MOVE_INPUT_SCHEMA, output: AGENT_QUEUE_MOVE_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_MCP_TEMPLATES, capability: "agent.native.read", authorities: ["owner"], input: AGENT_MCP_TEMPLATES_INPUT_SCHEMA, output: AGENT_MCP_TEMPLATES_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_MCP_CHANGE, capability: "agent.native.write", authorities: ["owner"], input: AGENT_MCP_CHANGE_INPUT_SCHEMA, output: AGENT_MCP_CHANGE_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_MCP_CHANGE_STATE, capability: "agent.native.read", authorities: ["owner"], input: AGENT_MCP_CHANGE_STATE_INPUT_SCHEMA, output: AGENT_MCP_CHANGE_STATE_OUTPUT_SCHEMA },
 ].map((row) => ({ ...row, targeted: false, authorities: row.authorities as PrincipalAuthority[] })));

@@ -61,6 +61,7 @@ export * from "./prompt-input.js";
 export * from "./provenance.js";
 export * from "./mesh-registry.js";
 export * from "./cotal-home.js";
+export * from "./mcp-consent.js";
 export * from "./prepared-spaces.js";
 export * from "./trusted-projects.js";
 export * from "./join-target.js";

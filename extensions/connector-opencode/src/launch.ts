@@ -28,7 +28,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, withoutCredentialEnv } from "./seat-own-env.js";
-import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
+import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
@@ -284,7 +284,8 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   if (!custody && lifecycleUid && credentialStorePresent(agentHome))
     throw new Error(`OpenCode cannot reopen the private credential store: ${refusalText ?? "this launch has no proven owner and lifecycle"}. Restore custody to retain the session, or remove the store at ${agentHome} to start fresh (this discards its local session history).`);
   mkdirSync(agentHome, { recursive: true });
-  mkdirSync(bootDir, { recursive: true });
+  // The boot log can hold the server's own output, so its folder is private like the log itself.
+  mkSecretDir(bootDir);
   reserveForkDatabase(versionRaw, dbPath);
   const privateData = custody ? await claimCredentialStore(agentHome, dbPath, lifecycleUid, uid) : undefined;
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that
@@ -296,6 +297,9 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const bootLog = join(bootDir, `${name}.${launchToken}.log`);
   const bootFd = openPrivateAppend(bootLog);
   process.on("exit", () => closeSync(bootFd));
+  // The server's own output can repeat an MCP server's command, URL or error text, so it goes to the
+  // private boot log only. The launcher's own lines go to both.
+  const bootLogOnly = (d: Buffer | string): void => { writeFileSync(bootFd, d); };
   const bootOutput = (d: Buffer | string): void => {
     writeFileSync(bootFd, d);
     process.stderr.write(d);
@@ -337,36 +341,27 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       viewer?.close();
     });
 
-  // Scan the server's output for the plugin's session handshake; forward boot logs to our stderr
-  // until the TUI takes over the terminal (after that, drop them so they can't corrupt its display).
+  // Scan the server's output for the plugin's session handshake, and keep it in the private boot log
+  // until the handshake; after it, nothing of it is kept or shown, in headless mode too. No line of it
+  // is repeated in a startup error: the native process writes both pipes, so any line could be its.
   let sessionId: string | undefined;
   let attached = false;
   let onSession: ((id: string) => void) | undefined;
-  // The plugin's last line before the handshake. A host shows only the launcher's final row as the
-  // cause of a failed launch (the Manager's `last output`), so the exit line below repeats it.
-  let connectorLine: string | undefined;
-  let lastOutput = "";
   const scanner = (): ((d: Buffer) => void) => {
     const decoder = new StringDecoder("utf8");
     let partial = "";
     return (d) => {
-      if (!attached) {
-        lastOutput = (lastOutput + d.toString()).slice(-4000);
-        bootOutput(d);
-      }
       if (sessionId) return;
+      bootLogOnly(d);
       const lines = (partial + decoder.write(d)).split("\n");
       partial = lines.pop() ?? "";
       for (const line of lines) {
         const session = /\[cotal-session\] (\S+)/.exec(line);
         if (session) {
           sessionId = session[1];
-          connectorLine = undefined;
           onSession?.(sessionId);
           return;
         }
-        const message = /^\[cotal-connector\] (.+)$/.exec(line.trimEnd());
-        if (message) connectorLine = message[1];
       }
     };
   };
@@ -402,8 +397,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     }
     if (!bootFailed && !stopping) bootOutput(
       `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${code ?? signal}); boot log: ${bootLog}. ` +
-        (connectorLine ? `Last connector message: ${connectorLine}. ` : "") +
-        (lastOutput.trim() ? `Last output: ${lastOutput.trim().split(/\r?\n/).slice(-2).join(" | ")}\n` : "\n"),
+        "Read the boot log for the server's output.\n",
     );
     process.exit(bootFailed || cleanupFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
   });

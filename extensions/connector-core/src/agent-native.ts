@@ -8,12 +8,26 @@
  * and two runtimes in one process never share keys, revisions or cursors.
  */
 import {
-  AGENT_CONTRACTS, AGENT_NATIVE_REPLY_MAX_BYTES, EpEnvelopeError, processRuntime,
-  type EpPrincipalCommandDef, type EpPrincipalServeContext, type NativeActionInput, type NativeActionStateInput, type NativeControlsInput,
+  AGENT_CONTRACTS, AGENT_MCP_CHANGE_DETAIL, AGENT_NATIVE_REPLY_MAX_BYTES, EpEnvelopeError, processRuntime,
+  type EpPrincipalCommandDef, type EpPrincipalServeContext, type McpChangeInput, type McpConsent, type NativeActionInput, type NativeActionStateInput, type NativeControlsInput,
 } from "@cotal-ai/core";
+import { McpLane, type McpAnswer } from "./mcp-lane.js";
 import { NativeLane, type NativeAnswer, type NativeCaller } from "./native-lane.js";
 
 const lanes = new Map<string, NativeLane>();
+const mcpLanes = new Map<string, McpLane>();
+
+/** The MCP change lane of runtime `runtimeId`, made on first use beside its native lane. `consent` is
+ *  the connector's value for this launch; the lane reads no env. */
+export function mcpLaneFor(runtimeId: string, native: NativeLane, o: { warn(m: string): void; consent: McpConsent }): McpLane {
+  let lane = mcpLanes.get(runtimeId);
+  if (!lane) {
+    const consent = o.consent;
+    lane = new McpLane(native, { warn: o.warn, consent: () => consent });
+    mcpLanes.set(runtimeId, lane);
+  }
+  return lane;
+}
 
 /** The native lane of runtime `runtimeId`, made on first use. It lives as long as the process, as the
  *  runtime id does. */
@@ -41,6 +55,31 @@ const bind = (lane: NativeLane, ctx: EpPrincipalServeContext): void =>
 function reply<T>(a: NativeAnswer<T>): T {
   if (a.ok) return a.data;
   throw new EpEnvelopeError(a.code, a.message, undefined, a.outcome);
+}
+
+/** An MCP refusal carries only its fixed reason (SPEC 13.22). */
+function mcpReply<T>(a: McpAnswer<T>): T {
+  if (a.ok) return a.data;
+  throw new EpEnvelopeError(a.code, "refused", [{ kind: AGENT_MCP_CHANGE_DETAIL, reason: a.reason }], a.outcome);
+}
+
+/** The three revision 17 commands for one served endpoint, wired to `lane`. */
+export function mcpHandlers(lane: McpLane): EpPrincipalCommandDef[] {
+  const pin = (ctx: EpPrincipalServeContext): void => lane.bindRuntime({ id: ctx.principal.runtimeId, startedAt: processRuntime(ctx.principal.uid).startedAt });
+  return [
+    { command: "mcp-templates", contract: AGENT_CONTRACTS["mcp-templates"], handler: (ctx) => {
+      pin(ctx);
+      return mcpReply(lane.templates(ctx.request.args as { runtimeId: string }, caller(ctx)));
+    } },
+    { command: "mcp-change", contract: AGENT_CONTRACTS["mcp-change"], handler: async (ctx) => {
+      pin(ctx);
+      return mcpReply(await lane.change(ctx.request.args as unknown as McpChangeInput, budget(ctx), caller(ctx)));
+    } },
+    { command: "mcp-change-state", contract: AGENT_CONTRACTS["mcp-change-state"], handler: (ctx) => {
+      pin(ctx);
+      return mcpReply(lane.state(ctx.request.args as { runtimeId: string; key: string }, caller(ctx)));
+    } },
+  ];
 }
 
 /** The three revision 11 commands for one served endpoint, wired to `lane`. */

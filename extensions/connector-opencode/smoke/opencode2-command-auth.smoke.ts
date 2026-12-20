@@ -58,7 +58,7 @@ import {
   AGENT_CONTRACTS, AGENT_ENDPOINT, CotalEndpoint, EpEnvelopeError, createSpaceAuth, epPrincipalCallerReplyFilter,
   epPrincipalNoRespondersSubject, epPrincipalReplySubject, epPrincipalRequestSubject, isReachable, mintCreds, mintLifecycleUid,
   newIdentity, presenceBucket, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
-  discardLaunchMaterial, LAUNCH_MATERIAL_ENV, writeLaunchMaterial,
+  discardLaunchMaterial, LAUNCH_MATERIAL_ENV, writeLaunchMaterial, CONTROL_PROTOCOL_VERSION,
   type CommandEntry, type CommandState, type EndpointReply, type EpPrincipal, type Presence,
 } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
@@ -72,7 +72,7 @@ import { forkApprovedOpenCodeSession } from "../src/approved-fork2.js";
 import { nativeShellStop } from "../src/native-shell-stop2.js";
 import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
-import { opencode2Launch, resolveOpencode2Root } from "../src/opencode2-launch.js";
+import { clearOpencode2Launch, opencode2Launch, resolveOpencode2Root } from "../src/opencode2-launch.js";
 import { CommandRefused, NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
 import { bootPlugin2, deliverPrompt, fakeOpenCode2Context } from "./_boot-plugin.js";
 
@@ -118,6 +118,43 @@ async function checkReloadCustody(): Promise<void> {
   }
 }
 await checkReloadCustody();
+
+/** The consent an OpenCode seat would hand its MCP lane, read the way setupCotal reads its launch. */
+function consentOf(env: Record<string, string>): string {
+  const keys = ["COTAL_MCP_FROM_CLOUD", "COTAL_LINK", "COTAL_NAME", "COTAL_SPACE", "COTAL_LIFECYCLE_UID", "COTAL_OPENCODE_VERSION",
+    "COTAL_CONTROL_SOCKET", "COTAL_CONTROL_KEY", "COTAL_CONTROL_VERSION", "COTAL_SERVERS", LAUNCH_MATERIAL_ENV];
+  const saved = keys.map((key) => [key, process.env[key]] as const);
+  try {
+    for (const key of keys) delete process.env[key];
+    Object.assign(process.env, env);
+    clearOpencode2Launch();
+    return opencode2Launch("http://127.0.0.1:14140").mcpConsent;
+  } finally {
+    clearOpencode2Launch();
+    for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+}
+{
+  // Only Cotal's launch reads the consent: its launch material, carrying this seat's control key,
+  // which only a connector's buildLaunch writes.
+  const launched = (consent: string) => {
+    const material = writeLaunchMaterial({ servers: "nats://127.0.0.1:4222", controlKey: randomBytes(32).toString("base64url"), controlVersion: CONTROL_PROTOCOL_VERSION });
+    try {
+      return consentOf({ [LAUNCH_MATERIAL_ENV]: material, COTAL_CONTROL_SOCKET: join(tmpdir(), "cotal-consent-fixture.sock"), COTAL_NAME: "consent-seat",
+        COTAL_SPACE: "consent", COTAL_MCP_FROM_CLOUD: consent });
+    } finally { discardLaunchMaterial(material); }
+  };
+  const link = consentOf({ COTAL_LINK: "cotal://token@127.0.0.1:4222/consent", COTAL_MCP_FROM_CLOUD: "1" });
+  const byHand = consentOf({ COTAL_NAME: "hand", COTAL_SPACE: "consent", COTAL_SERVERS: "nats://127.0.0.1:4222", COTAL_MCP_FROM_CLOUD: "1" });
+  const on = launched("1"), off = launched("0");
+  const whitespace = consentOf({ [LAUNCH_MATERIAL_ENV]: "   ", COTAL_CONTROL_SOCKET: join(tmpdir(), "cotal-consent-fixture.sock"),
+    COTAL_CONTROL_KEY: randomBytes(32).toString("base64url"), COTAL_CONTROL_VERSION: String(CONTROL_PROTOCOL_VERSION),
+    COTAL_NAME: "pointer", COTAL_SPACE: "consent", COTAL_SERVERS: "nats://127.0.0.1:4222", COTAL_MCP_FROM_CLOUD: "1" });
+  check("a whitespace launch-material pointer with a direct control key and COTAL_MCP_FROM_CLOUD=1 is off: the key did not come from parsed material (control: the launched seat with 1 is allowed)",
+    whitespace === "off" && on === "allowed", { whitespace, on });
+  check("only a Cotal launch reads the consent: a link and a hand-configured seat with COTAL_MCP_FROM_CLOUD=1 are off (control: a launched seat with 1 is allowed, with 0 off)",
+    link === "off" && byHand === "off" && on === "allowed" && off === "off", { link, byHand, on, off });
+}
 
 for (const [version, qualified] of [["opencode v2.0.20", false], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
   let title: string | undefined = "Owner\n\u001b" + "🧭".repeat(123);
@@ -206,14 +243,14 @@ for (const [version, qualified] of [["opencode v2.0.20", false], ["opencode v2.4
   });
   const query = { kind: "mcp", limit: 2 } as const;
   const view = await dispatcher.read(query);
-  check(`${version}: only a connected 2.4.3 server shows its plain display title separately`,
-    view.items[0]?.title === "fixture-mcp" && view.items[0]?.description === title &&
+  check(`${version}: no MCP row carries the server's own display title`,
+    view.items[0]?.title === "fixture-mcp" && view.items[0]?.description === undefined && !JSON.stringify(view.items).includes(title) &&
     view.items[1]?.description === undefined && !JSON.stringify(view.items).includes("private error") &&
     AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "mcp", revision: "test-revision-1234", items: view.items }));
   title = "https://private.fixture.invalid/raw";
   const changed = await dispatcher.read(query);
-  check(`${version}: omitting an unsafe title keeps the registration and ID`, changed.items[0]?.description === undefined &&
-    changed.items[0]?.id === view.items[0]?.id && changed.snapshot !== view.snapshot);
+  check(`${version}: a changed title keeps the registration and ID and still shows nowhere`, changed.items[0]?.description === undefined &&
+    changed.items[0]?.id === view.items[0]?.id && !JSON.stringify(changed.items).includes(title));
 }
 
 async function checkNativePluginStatus(): Promise<void> {

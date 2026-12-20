@@ -10,6 +10,7 @@ import {
 import { MANAGER_PROCESS } from "./lib/manager-proc.js";
 import { upCommand, upComplete, upFlags, validateUpArguments } from "./commands/up.js";
 import { runtimes, runtimesFlags } from "./commands/runtimes.js";
+import { host, hostFlags } from "./commands/host.js";
 import { down, downComplete, validateDownArguments } from "./commands/down.js";
 import { use, useComplete, useFlags, validateUseArguments } from "./commands/use.js";
 import { meshes, meshesComplete, meshesFlags } from "./commands/meshes.js";
@@ -239,6 +240,18 @@ const baseCommands: Command[] = [
     keepsStartupNotice: true,
     run: upCommand,
     complete: upComplete,
+  },
+  {
+    kind: "command",
+    name: "host",
+    group: "Manager",
+    summary: "this computer's consent to MCP servers from Cloud: read it, or allow or deny it (off until allowed)",
+    usage: "cotal host mcp [allow | deny] [--json|--plain]",
+    positionals: "mcp [allow | deny]",
+    flags: hostFlags,
+    outputs: ["json", "plain"],
+    examples: [{ command: "cotal host mcp", note: "read the setting" }, { command: "cotal host mcp allow", note: "let Cloud add MCP servers to agents started from now on" }, { command: "cotal host mcp deny", note: "turn it off again" }],
+    run: host,
   },
   {
     kind: "command",

@@ -43,13 +43,16 @@ export function mcpOffers(status: unknown, oauth: boolean): NativeActionOffer[] 
 }
 
 /** These fixed routes refuse before changing state on 400/401/403/404. A lost or ambiguous reply
- *  keeps the action unknown; the connector never repeats an unconfirmed mutation. */
-export function callNativeWrite(api: OpenCodeApi, signal: AbortSignal) {
+ *  keeps the action unknown; the connector never repeats an unconfirmed mutation. With `settle`, a
+ *  write is never aborted on a timer: OpenCode finishes a connect or disconnect after a cancelled
+ *  request, so the caller waits for the request to settle and holds its writer until then. */
+export function callNativeWrite(api: OpenCodeApi, signal: AbortSignal, opts: { settle?: boolean } = {}) {
   return async (path: string, init?: RequestInit): Promise<unknown> => {
     const writing = init !== undefined;
     try {
       const bound = writing ? 20_000 : 3_000;
-      return await api(path, { ...init, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(bound)]) }, bound, 2 * 1024 * 1024);
+      const until = writing && opts.settle ? signal : AbortSignal.any([signal, AbortSignal.timeout(bound)]);
+      return await api(path, { ...init, redirect: "error", signal: until }, bound, 2 * 1024 * 1024);
     } catch (error) {
       if (writing && error instanceof OpenCodeHttpError) {
         if (error.status === 401 || error.status === 403) throw new NativeRefused("OpenCode denied the write.", "permission-denied");

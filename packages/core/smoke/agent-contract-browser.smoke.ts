@@ -136,7 +136,7 @@ check("both refuse a lone surrogate, with the same reason", syncRefuses && async
 
 // ── 4. the browser contract source for the agent cluster ──
 const source = agentBrowserContractSource();
-const afterRevision11 = new Set(["model-choices", "turn-now", "queue", "queue-move", "session-steer"]);
+const afterRevision11 = new Set(["model-choices", "turn-now", "queue", "queue-move", "session-steer", "mcp-templates", "mcp-change", "mcp-change-state"]);
 const previousCommands = AGENT_COMMANDS.filter(c => !afterRevision11.has(c.name))
   .map(c => c.name === "native-controls" ? { ...c, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } : c);
 const previous = buildClusterArtifacts(buildClusterDocument(AGENT_CLUSTER.urn, 11, previousCommands));
