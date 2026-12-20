@@ -31,7 +31,7 @@ import { createBridgeRecovery } from "./host-recovery.js";
 import { watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 import type { JcodeDaemon, JcodeSessionSteer } from "./session-steer.js";
-import { retireOnLostReply, steerGate } from "./session-steer-host.js";
+import { retireOnLostReply, steerGate, stoppedBeforeTurn } from "./session-steer-host.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -290,6 +290,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   // awaits the turn outside the gate.
   const dispatchRun = async (turnClient: JcodeClient, prompt: HostPrompt): Promise<{ dispatched: Promise<TurnResult>; ownSend: number } | { held: true }> => {
     const { turnIds } = prompt;
+    if (hostState.stopping && prompt.accepted) throw stoppedBeforeTurn();
     if (steers.blocked(turnClient)) return { held: true };
     // Read before this send exists: while a lapsed send is still open, an acknowledgement may
     // be that send's, and it cannot prove the Harness took these run turns.

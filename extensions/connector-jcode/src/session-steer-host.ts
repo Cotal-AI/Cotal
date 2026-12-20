@@ -15,7 +15,11 @@ import type { JcodeClient } from "@1jehuang/jcode-sdk";
 type SteerHost = Pick<HostTurnState, "ownDaemon" | "sessionSteerChanged" | "sessionSteerHold" | "driving" | "turnActive" | "stopping">;
 type GateHost = SteerHost & Pick<HostTurnState, "nativeTurn" | "hostRun" | "parkedPrompt" | "surfacedIds" | "unsettledLapsedDispatches" | "acceptanceSuspectUntilBridgeReplaced" | "reconnecting" | "client" | "briefed">;
 type Prompt = NonNullable<HostTurnState["parkedPrompt"]>;
-type ReplyHost = Pick<HostTurnState, "replyLost" | "client" | "acceptanceSuspectUntilBridgeReplaced" | "bridgeRecoveryUsed" | "stopping">;
+type ReplyHost = Pick<HostTurnState, "replyLost" | "client" | "acceptanceSuspectUntilBridgeReplaced" | "bridgeRecoveryUsed" | "stopping" | "reconnecting">;
+
+/** An owner turn the seat's stop reached before Jcode took it: refused, with nothing sent. */
+export const stoppedBeforeTurn = (): CommandRefused =>
+  new CommandRefused("failed-precondition", "the seat stopped before Jcode took the turn; nothing was sent");
 
 /** Set the daemon check for the launch whose bridge is `bridge`, and return that bridge. The process
  *  on `socket` must carry `identity` and run a served release itself. Its first release read starts
@@ -38,7 +42,7 @@ export async function beginStop(host: SteerHost & Pick<HostTurnState, "parkedPro
   host.stopping = true;
   const parked = host.parkedPrompt;
   host.parkedPrompt = undefined;
-  parked?.accepted?.(new CommandRefused("failed-precondition", "the seat stopped before Jcode took the turn; nothing was sent"));
+  parked?.accepted?.(stoppedBeforeTurn());
   if (await host.sessionSteerHold?.settled(SESSION_STEER_STOP_MS) === false)
     writeJcodeDiagnostic("[cotal-jcode] a session steer was still unanswered at shutdown\n");
 }
@@ -94,16 +98,21 @@ export function steerGate(host: GateHost, agent: Pick<MeshAgent, "releaseInFligh
      *  be attributed, and no session steer took the hold meanwhile. */
     mayWrite: (): boolean => host.unsettledLapsedDispatches === 0 && !host.acceptanceSuspectUntilBridgeReplaced && (host.sessionSteerHold?.inFlight() ?? 0) === 0,
     turnBusy: (): boolean => host.nativeTurn === true || host.hostRun,
-    /** A prompt that met a hold at the gate goes back unsent: its deliveries are released for the
-     *  next selection, an owner turn waits in `parkedPrompt` for `drive`, the kickoff stays pending,
-     *  and the turn state stays as the watcher has it. The hold's settle callback drives again. */
+    /** A prompt that met a hold at the gate goes back unsent: its own deliveries are released for
+     *  the next selection, an owner turn waits in `parkedPrompt` for `drive` (or is refused if the
+     *  seat is stopping), the kickoff stays pending, and the turn state stays as the watcher has it.
+     *  The hold's settle callback drives again. */
     giveBack(prompt: Prompt): void {
       gaveBack.add(prompt);
       agent.releaseInFlight(prompt.ids);
-      host.surfacedIds = [];
+      // Only this prompt's own ids: a delivery a native turn promoted meanwhile is that turn's, and
+      // its boundary acks it.
+      const own = new Set(prompt.ids);
+      host.surfacedIds = host.surfacedIds.filter((id) => !own.has(id));
       // A parked owner turn keeps its composed text, briefing included; only a prompt that will be
-      // composed again leaves the briefing owed.
-      if (prompt.accepted) host.parkedPrompt = prompt;
+      // composed again leaves the briefing owed. A stopping seat parks nothing.
+      if (prompt.accepted && host.stopping) prompt.accepted(stoppedBeforeTurn());
+      else if (prompt.accepted) host.parkedPrompt = prompt;
       else if (prompt.briefing) host.briefed = false;
       host.turnActive = host.nativeTurn === true;
       host.driving = false;
@@ -126,7 +135,8 @@ export function retireOnLostReply(
   end: () => Promise<void>,
 ): void {
   host.replyLost = (lost) => {
-    if (lost !== host.client || host.stopping) return;
+    // A recovery already retiring this connection answers every reply lost on it.
+    if (lost !== host.client || host.stopping || host.reconnecting) return;
     host.acceptanceSuspectUntilBridgeReplaced = true;
     // Once the one recovery is spent, that client can no longer be trusted for `run()`: the seat
     // ends, as a second bridge close does, and its private tree stops like every other seat exit.

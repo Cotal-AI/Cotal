@@ -331,8 +331,8 @@ closes. An idle report ends the hold only; it says nothing about whether the wor
 correlated reply inside the 10 s answer still hands over, and a later one still ends the hold. A
 request the idle report released with no reply retires its API connection: the seat reconnects to the
 same bridge and session before its next send, so that reply cannot reach a later turn. That uses the
-seat's one connection recovery; once it is spent, a lost reply ends the seat, as a second bridge close
-does. A send that waited at the dispatch gate writes nothing while the connection is being replaced or
+seat's one connection recovery, once however many replies are lost on that connection before its
+replacement attaches; once it is spent, a lost reply ends the seat, as a second bridge close does. A send that waited at the dispatch gate writes nothing while the connection is being replaced or
 a native turn runs, and runs once the seat is free; a first automatic prompt sent back keeps the
 channel briefing owed, and an owner turn sent back keeps the briefing it carries. When the seat stops, an owner turn still waiting there is refused with
 nothing sent. Queued work,
