@@ -1859,11 +1859,9 @@ console.log("the attach snapshot does not override newer activity (AN1)");
       before: { ev: "session_status", session_id: SESSION, status: "attached" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
     { name: "a running status before an idle reply, then streaming after it: busy at redrive", status: "idle",
       before: { ev: "session_status", session_id: SESSION, status: "running" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
-    // AP2: a native prompt Jcode confirmed for the bound session is activity; one for another session is not.
-    { name: "an idle reply, then attached, then a same-session peer_user_message in the same read: busy at redrive", status: "idle",
-      after: [{ ev: "session_status", session_id: SESSION, status: "attached" }, { ev: "peer_user_message", session_id: SESSION, content: "native prompt" }], busy: true },
-    { name: "control: an idle reply, then attached, then a peer_user_message naming another session: idle at redrive", status: "idle",
-      after: [{ ev: "session_status", session_id: SESSION, status: "attached" }, { ev: "peer_user_message", session_id: "session_other", content: "native prompt" }], busy: false },
+    // A prompt echo carries no turn identity and can follow its turn's terminal, so it is not activity.
+    { name: "an idle reply, then attached, then a same-session peer_user_message in the same read: idle at redrive", status: "idle",
+      after: [{ ev: "session_status", session_id: SESSION, status: "attached" }, { ev: "peer_user_message", session_id: SESSION, content: "native prompt" }], busy: false },
   ];
   for (const c of cases) {
     const s = seat();
@@ -1904,28 +1902,19 @@ console.log("the attach snapshot does not override newer activity (AN1)");
   await tick();
   s.stop();
 }
-for (const session of [SESSION, "session_other"]) {
-  // AP2, no recovery: a same-session native prompt on an idle seat is busy until its turn_done.
-  const same = session === SESSION;
+{
+  // A host send into a native turn the seat did not see is refused as busy: not delivered, offered again.
   const s = seat();
   s.hostState.briefed = true;
   s.dm("Q");
-  s.frame("peer_user_message", { session_id: session, content: "native prompt" });
-  await tick();
-  check(same ? "a same-session peer_user_message on an idle seat: busy" : "control: a peer_user_message naming another session is ignored",
-    s.hostState.turnActive === same && (s.hostState.nativeTurn === true) === same, { turnActive: s.hostState.turnActive, nativeTurn: s.hostState.nativeTurn });
   await s.drive();
   await tick();
-  check(same ? "and the queued host work waits" : "control: and the queued host work is driven",
-    s.client.sent.some((x) => x.content.includes("Q")) === !same, s.client.sent.map((x) => x.content));
-  if (same) {
-    s.frame("turn_done", { success: true });
-    await tick();
-    check("its turn_done: idle, and the queued host work is driven", s.hostState.driving && s.hostState.nativeTurn !== true &&
-      s.client.sent.some((x) => x.content.includes("Q")), { driving: s.hostState.driving, sent: s.client.sent.map((x) => x.content) });
-  }
-  s.client.sent[0]?.finish();
+  check("control: the queued host work is sent and acknowledged", s.client.sent.some((x) => x.content.includes("Q")) && s.hostState.driving, s.client.sent.map((x) => x.content));
+  // As Jcode refuses a send while its session runs a turn: a session error with no reply_to.
+  s.frame("error", { code: "internal", message: "Already processing a message" });
   await tick();
+  check("a host send answered \"Already processing a message\" releases its batch unacked and acks nothing",
+    s.releasedKeys.includes("Q") && s.acked.length === 0 && s.hostState.surfacedIds.length === 0, { acked: s.acked, released: s.releasedKeys });
   s.stop();
 }
 
