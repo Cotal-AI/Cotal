@@ -160,8 +160,8 @@ jobs:
               "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$name" -o "$name"
             printf '%s  %s\n' "$checksum" "$name" | sha256sum --check -
           done <<'RELEASES'
-          0.208.0 FILL_IN_SHA256_OF_Cotal_0.208.0_amd64.deb
-          0.214.0 FILL_IN_SHA256_OF_Cotal_0.214.0_amd64.deb
+          0.208.0 f350d827172ade4c85ceb31f59785e8b0fd31dbf9fea3a54bda594b562f3b63d
+          0.214.0 e95dcf9d267b9019fc0bb8f9a17734c1b20f085504d3029229ca92f3ce983c79
           RELEASES
       - name: Prepare the disposable user manager and package dependencies
         shell: bash
