@@ -108,6 +108,11 @@ class FakeClient extends EventEmitter {
   compact(): Promise<string> {
     return new Promise((resolve) => this.compacts.push(() => resolve("compaction scheduled")));
   }
+  /** The sessions each `cancel` named, as the owner's interrupt sends it. */
+  readonly cancelled: string[] = [];
+  async cancel(sessionId: string): Promise<void> {
+    this.cancelled.push(sessionId);
+  }
   /** As the SDK's `ingest`: every frame reaches `event` first, then its own kind's listeners. */
   override emit(name: string | symbol, ...args: any[]): boolean {
     const frame = args[0] as { ev?: unknown } | undefined;
@@ -1859,9 +1864,11 @@ console.log("the attach snapshot does not override newer activity (AN1)");
       before: { ev: "session_status", session_id: SESSION, status: "attached" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
     { name: "a running status before an idle reply, then streaming after it: busy at redrive", status: "idle",
       before: { ev: "session_status", session_id: SESSION, status: "running" }, after: { ev: "connection_phase", session_id: SESSION, phase: "streaming" }, busy: true },
-    // A prompt echo carries no turn identity and can follow its turn's terminal, so it is not activity.
-    { name: "an idle reply, then attached, then a same-session peer_user_message in the same read: idle at redrive", status: "idle",
-      after: [{ ev: "session_status", session_id: SESSION, status: "attached" }, { ev: "peer_user_message", session_id: SESSION, content: "native prompt" }], busy: false },
+    // A native prompt Jcode confirmed for the bound session is activity; one for another session is not.
+    { name: "an idle reply, then attached, then a same-session peer_user_message in the same read: busy at redrive", status: "idle",
+      after: [{ ev: "session_status", session_id: SESSION, status: "attached" }, { ev: "peer_user_message", session_id: SESSION, content: "native prompt" }], busy: true },
+    { name: "control: an idle reply, then attached, then a peer_user_message naming another session: idle at redrive", status: "idle",
+      after: [{ ev: "session_status", session_id: SESSION, status: "attached" }, { ev: "peer_user_message", session_id: "session_other", content: "native prompt" }], busy: false },
   ];
   for (const c of cases) {
     const s = seat();
@@ -1915,6 +1922,75 @@ console.log("the attach snapshot does not override newer activity (AN1)");
   await tick();
   check("a host send answered \"Already processing a message\" releases its batch unacked and acks nothing",
     s.releasedKeys.includes("Q") && s.acked.length === 0 && s.hostState.surfacedIds.length === 0, { acked: s.acked, released: s.releasedKeys });
+  s.stop();
+}
+
+console.log("a same-session prompt echo holds the seat until Jcode's next status or turn end");
+/** A seat in the echo window: an idle snapshot, then a same-session `peer_user_message`, and no
+ *  status or phase after it. */
+function echoSeat() {
+  const s = seat();
+  s.hostState.briefed = true;
+  s.frame("session_status", { status: "idle" });
+  s.frame("peer_user_message", { content: "native prompt" });
+  return s;
+}
+{
+  const s = echoSeat();
+  s.dm("Q");
+  void s.drive();
+  await tick();
+  check("an inbox DM in the echo window sends nothing before the native turn_done", s.client.sent.length === 0 && s.hostState.turnActive,
+    { sent: s.client.sent.map((x) => x.content), turnActive: s.hostState.turnActive });
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("the native turn_done acks nothing from the inbox, and the host send follows it", !s.acked.includes("Q") &&
+    s.client.sent.length === 1 && s.client.sent[0]!.content.includes("Q"), { acked: s.acked, sent: s.client.sent.map((x) => x.content) });
+  s.client.sent[0]?.finish();
+  await tick();
+  check("the host send is acked once, at its own clean end", s.acked.filter((k) => k === "Q").length === 1, s.acked);
+  s.stop();
+}
+{
+  const s = echoSeat();
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  check("an owner prompt in the echo window does not resolve, and the lane records no started", s.client.sent.length === 0 && s.outcomes.length === 0, s.outcomes);
+  s.frame("turn_done", { success: true });
+  await tick(60);
+  check("after the native turn_done the owner prompt is dispatched once, then started", s.client.sent.length === 1 &&
+    s.client.sent[0]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]', { outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  const s = echoSeat();
+  const answer = await s.dispatcher.interrupt!();
+  check("an interrupt in the echo window sends one cancel and returns interrupted", answer === "interrupted" &&
+    JSON.stringify(s.client.cancelled) === JSON.stringify([SESSION]), { answer, cancelled: s.client.cancelled });
+  s.stop();
+}
+{
+  // The stated limit: an echo that arrives after its own turn's turn_done holds the seat until the next one.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_done", { success: true });
+  s.frame("peer_user_message", { content: "native prompt" });
+  s.dm("Q");
+  void s.drive();
+  await tick();
+  check("an echo after a turn_done holds queued work: nothing sent, nothing acked", s.client.sent.length === 0 && s.acked.length === 0 && s.hostState.turnActive,
+    { sent: s.client.sent.map((x) => x.content), acked: s.acked });
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("at the next turn_done the queued work is driven, not yet acked", s.client.sent.length === 1 && s.client.sent[0]!.content.includes("Q") && !s.acked.includes("Q"),
+    { acked: s.acked, sent: s.client.sent.map((x) => x.content) });
+  s.client.sent[0]?.finish();
+  await tick();
+  check("and acked once at its own clean end", s.acked.filter((k) => k === "Q").length === 1, s.acked);
   s.stop();
 }
 
