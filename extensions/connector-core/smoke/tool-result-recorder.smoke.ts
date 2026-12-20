@@ -1193,20 +1193,55 @@ try {
         { inside, outside },
       );
     }
+    // The retention bound, measured FROM THE CALL'S START, which is the journal's own origin. The
+    // clock moves between the START and the drop, and the two reads straddle one hour after the
+    // START rather than one hour after the drop: an id aged from the drop would still be held at
+    // the second read, so `outside` is the assertion that tells the two origins apart.
+    {
+      const half = Math.floor(TOOL_RESULT_MAX_RETENTION_MS / 2);
+      let clock = 1_000_000;
+      const now = () => clock;
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1, now }), now });
+      r.observe([start("e-74")], "e74-a", () => [CONSENT]);
+      clock += half;
+      r.observe([start("e-74-push")], "e74-b", () => [CONSENT]);
+      r.observe([toolCallArgs({ toolCallId: "e-74", delta: COORDINATES, timestamp: 3 }), result("e-74")], "e74-c", () => [CONSENT]);
+      r.observe([start("e-74")], "e74-inside", widened);
+      const inside = insider(r, "e-74").state;
+      clock += TOOL_RESULT_MAX_RETENTION_MS - half + 1;
+      r.observe([start("e-74")], "e74-outside", widened);
+      const outside = insider(r, "e-74").state;
+      c(
+        "7 the id memory holds at most the journal's retention from the call's START: half an hour after it the repeat is refused, and past the hour the id is forgotten and a START opens a fresh entry",
+        inside === "missing" && outside === "pending",
+        { inside, outside },
+      );
+    }
+
+    // A call whose journal entry expires BEFORE its result arrives is not remembered at all: the
+    // journal would already have let a fresh START through, so the recorder must too.
     {
       let clock = 1_000_000;
       const now = () => clock;
       const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1, now }), now });
-      endWithNoEntry(r, "e-74", "e74");
-      r.observe([start("e-74")], "e74-inside", widened);
-      const inside = insider(r, "e-74").state;
+      r.observe([start("e-75")], "e75-a", () => [CONSENT]);
       clock += TOOL_RESULT_MAX_RETENTION_MS + 1;
-      r.observe([start("e-74")], "e74-outside", widened);
-      const outside = insider(r, "e-74").state;
+      r.observe([toolCallArgs({ toolCallId: "e-75", delta: COORDINATES, timestamp: 3 }), result("e-75")], "e75-b", () => [CONSENT]);
+      r.observe([start("e-75")], "e75-again", widened);
+      const expired = later(r, "e-75").state;
+
+      // CONTROL, the same ordering inside the hour: the clock still moves between the START and
+      // the drop, the call is still dropped with no entry to mark, and the repeat is refused.
+      r.observe([start("e-76")], "e76-a", () => [CONSENT]);
+      clock += 1_000;
+      r.observe([start("e-76-push")], "e76-b", () => [CONSENT]);
+      r.observe([toolCallArgs({ toolCallId: "e-76", delta: COORDINATES, timestamp: 3 }), result("e-76")], "e76-c", () => [CONSENT]);
+      r.observe([start("e-76")], "e76-again", widened);
+      const live = later(r, "e-76").state;
       c(
-        "7 the id memory holds at most the journal's retention: inside the hour the repeat is refused, and past it the id is forgotten and a START opens a fresh entry",
-        inside === "missing" && outside === "pending",
-        { inside, outside },
+        "7 a call whose entry expired before its result is not remembered, so an immediate repeat of its START opens and reads pending, while the same ordering inside the hour is still refused and reads missing",
+        expired === "pending" && live === "missing",
+        { expired, live },
       );
     }
   }
