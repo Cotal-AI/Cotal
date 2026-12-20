@@ -208,16 +208,17 @@ function managerStandIn() {
 {
   // The service's own retry loop, not a stub: a hold whose abort fails must be asked to end again under the same
   // attempt. It retries only an attempt the map holds for that Manager, so a hold placed under any other id would
-  // be silently dropped. The cell waits for the second abort frame itself; it asserts no time.
-  const { live, children } = hosted("alpha", "beta");
-  const aborts: string[] = [];
-  let abortsFailed = 0;
+  // be silently dropped. The cell waits for the second abort frame itself; it asserts no time. Its control is a
+  // second held Manager whose first abort succeeds: one abort, then forgotten.
+  const { live, children } = hosted("alpha", "beta", "gamma");
+  const [alpha, beta, gamma] = children as [Child, Child, Child];
+  const aborts = new Map<string, string[]>([["alpha", []], ["gamma", []]]);
   const { sent, call } = channel(async (child, op) => {
-    if (child === children[1] && op === "hold-service") throw new GenerationRefusalError("hold-service", parseGenerationRefusalReason("effect-in-flight"));
-    if (child === children[0] && op === "abort") {
-      aborts.push(sent.at(-1)!.attemptId);
-      if (abortsFailed++ === 0) throw new Error("hosted Manager did not confirm the generation request; retrying without stopping it");
-    }
+    if (child === beta && op === "hold-service") throw new GenerationRefusalError("hold-service", parseGenerationRefusalReason("effect-in-flight"));
+    if (op !== "abort" || child === beta) return;
+    const seen = aborts.get(child.name)!;
+    seen.push(sent.at(-1)!.attemptId);
+    if (child === alpha && seen.length === 1) throw new Error("hosted Manager did not confirm the generation request; retrying without stopping it");
   });
   const attempts = new Map<Child, string>();
   const queue = (operation: () => Promise<void>) => operation();
@@ -225,13 +226,37 @@ function managerStandIn() {
     queue, child => (child as unknown as Child).name, error => String(error), () => {});
   try {
     const failed = holdRetainedSeats ? await attempt("m11r", () => holdRetainedSeats(live, attempts, call, retries as unknown as Retries)) : "absent";
-    const alphaHold = sent.find(frame => frame.space === "alpha" && frame.op === "hold-service")?.attemptId;
-    // Bounded only so a missing retry ends the suite; the cell's verdict is the frame, not how long it took.
-    for (let i = 0; i < 300 && aborts.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 50));
-    check("m11r: the service's retry loop sends the failed abort again to the same Manager under the attempt that holds it, and forgets it once confirmed",
-      failed !== undefined && failed !== "absent" && aborts.length === 2 && aborts[0] === alphaHold && aborts[1] === alphaHold && !attempts.has(children[0]!),
-      { failed, alphaHold, aborts, attempts: [...attempts.values()] });
+    const holdOf = (name: string) => sent.find(frame => frame.space === name && frame.op === "hold-service")?.attemptId;
+    // Bounded only so a missing retry ends the suite; the verdict is the second frame, not how long it took.
+    for (let i = 0; i < 300 && aborts.get("alpha")!.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 50));
+    const alphaAborts = aborts.get("alpha")!, gammaAborts = aborts.get("gamma")!;
+    check("m11r: the service's retry loop sends a failed abort again to the same Manager under the attempt that holds it, and forgets it once confirmed",
+      failed !== undefined && failed !== "absent" && alphaAborts.length === 2 && alphaAborts.every(id => id === holdOf("alpha")) && !attempts.has(alpha),
+      { failed, alphaAborts, hold: holdOf("alpha") });
+    check("m11r control: a held Manager whose first abort succeeds gets exactly one abort, under its own attempt, and is forgotten",
+      gammaAborts.length === 1 && gammaAborts[0] === holdOf("gamma") && !attempts.has(gamma), { gammaAborts, hold: holdOf("gamma") });
   } finally { retries.close(); }
+}
+
+{
+  // A call that times out or loses its channel may still have landed: the Manager can take the hold after the call
+  // gave up. Such a hold is given back like a placed one. Only a Manager that answered no holds nothing to give back.
+  const { live, children } = hosted("alpha", "beta", "gamma");
+  const [, refuser, slow] = children as [Child, Child, Child];
+  const { sent, call } = channel(async (child, op) => {
+    if (op !== "hold-service") return;
+    if (child === refuser) throw new GenerationRefusalError("hold-service", parseGenerationRefusalReason("effect-in-flight"));
+    if (child === slow) throw new Error("hosted Manager did not confirm the generation request; retrying without stopping it");
+  });
+  const attempts = new Map<Child, string>();
+  const failed = holdRetainedSeats ? await attempt("m14", () => holdRetainedSeats(live, attempts, call)) : "absent";
+  const holdOf = (name: string) => sent.find(frame => frame.space === name && frame.op === "hold-service")?.attemptId;
+  const abortsTo = (name: string) => sent.filter(frame => frame.space === name && frame.op === "abort");
+  check("m14: a Manager whose hold-service call failed without an answer is sent an abort under its own attempt",
+    failed !== undefined && failed !== "absent" && abortsTo("gamma").length === 1 && abortsTo("gamma")[0]!.attemptId === holdOf("gamma"),
+    { failed, sent });
+  check("m14 control: a Manager that refused the hold is sent no abort, and its attempt is gone",
+    abortsTo("beta").length === 0 && !attempts.has(refuser) && attempts.size === 0, { sent, attempts: [...attempts.values()] });
 }
 
 {
