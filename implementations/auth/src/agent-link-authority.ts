@@ -389,9 +389,11 @@ function createChain(kv: KV, agentUid: string, startChain: AgentChainEntry[]): P
 }
 
 /**
- * Refuse a first link that is not the one its permanent ID reserved, before it writes anything. The
- * reservation must name this target, `agentid.<agentUid>` must be absent or the row this journal
- * itself wrote (an exact retry), and a link that records no chain finds none at the chain key.
+ * Refuse a first link that is not the one its permanent ID reserved, before the commit writes its
+ * chain, identity or winner row. The reservation must name this target, `agentid.<agentUid>` must be
+ * absent or the row this journal itself wrote (an exact retry), and a link that records no chain
+ * finds none at the chain key. A refusal leaves the proof pin, reservation, journal and binding the
+ * link already wrote when it was reserved and bound.
  */
 async function fenceFirstLink(kv: KV, target: LinkTarget, row: LinkJournal): Promise<void> {
   const identityKey = agentIdentityKey(row.agentUid);
@@ -413,7 +415,8 @@ async function fenceFirstLink(kv: KV, target: LinkTarget, row: LinkJournal): Pro
 /**
  * Commit the bound lifecycle's link after its root is stamped and before any bearer is signed:
  * the chain record of a first link, then the identity record, then the release pins and the winner.
- * A first link is fenced first, so nothing is written for one that is not its ID's reserved link.
+ * A first link is fenced first, so a refused one writes no chain, identity or winner row. Its proof
+ * pin, reservation, journal and binding were written before the commit and stay.
  * Each step is create-only or revision-pinned, so a crash between them is finished by an exact
  * retry or refused. The chain goes first, so an identity record never exists without its chain.
  */
