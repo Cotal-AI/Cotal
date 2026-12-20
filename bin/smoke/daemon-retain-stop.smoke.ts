@@ -54,13 +54,17 @@ async function harness(label: string, handoffAnswer: () => Promise<boolean>, rev
     async prepareHostedHandoff() { calls.push("prepare"); return handoffAnswer(); },
     abortHostedHandoff() { calls.push("abort"); },
     async verifyHeldHandoff() { calls.push("verify"); return reverify ? reverify() : true; },
+    // The op refuses a worker that cannot hold and release its Managers' new seats; these only record.
+    async holdHandoffSeats() { calls.push("hold-seats"); },
+    async releaseHandoffSeats() { calls.push("release-seats"); },
     handle(request, connection) {
       calls.push(`handed:${request.op}`);
       connection.replyTask(connection.write({ v: 1, id: request.id, ok: true, result: status() }));
     },
   };
-  const daemon = await serveDaemon({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-retain", worker: async () => worker,
-    stopAllowed: async () => ({ state: "owned" }) });
+  // The op runs only on Windows; this suite drives it from Linux through the injected platform.
+  const daemon = await serveDaemon(Object.assign({ paths, sessionDir: join(root, "cotal"), version: "0.0.0-retain", worker: async () => worker,
+    stopAllowed: async () => ({ state: "owned" as const }) }, { retainPlatform: "win32" }));
   const connect = async () => {
     const socket = await openVerified({ paths });
     const ask = async (frame: Record<string, unknown>): Promise<Reply> => {

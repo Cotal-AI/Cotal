@@ -95,6 +95,8 @@ export interface ServeOptions {
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
   readonly independentManagerUnits?: boolean;
+  /** Test hook: the platform `daemon-retain-stop` answers for. Defaults to this process's; only Windows runs the op. */
+  readonly retainPlatform?: string;
   readonly runtimeNotice?: string;
   readonly worker?: (opts: ServeOptions, home: string, services: ServiceConnections, notify: () => void) => Promise<DaemonRequestWorker>;
 }
@@ -103,7 +105,7 @@ export type DaemonRequestWorker = Pick<Awaited<ReturnType<typeof createDaemonWor
   "status" | "snapshotStatus" | "handle" | "cancelLogin" | "holdServiceAdmission" |
   "generationSeats" | "prepareHostedHandoff" | "abortHostedHandoff" | "generationPending" |
   "prepareGenerationRestart" | "abortGenerationRestart" | "start" | "close" | "settled">
-  & Partial<Pick<Awaited<ReturnType<typeof createDaemonWorker>>, "verifyHeldHandoff">>;
+  & Partial<Pick<Awaited<ReturnType<typeof createDaemonWorker>>, "verifyHeldHandoff" | "holdHandoffSeats" | "releaseHandoffSeats">>;
 
 /** A published endpoint: closing it stops new connections and removes only what it published. */
 interface Endpoint {
@@ -283,8 +285,9 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const daemonRestartOwner = `daemon:${process.pid}:${processBirth(process.pid)}`;
   // The one live hold. Its token reaches only the connection that placed it and ends with that connection.
   let liveHold: LiveHold | undefined;
-  const verifyHeld = worker.verifyHeldHandoff;
+  const { verifyHeldHandoff: verifyHeld, holdHandoffSeats: holdSeats, releaseHandoffSeats: releaseSeats } = worker;
   const retainStop = createRetainStop({ prepare: () => worker.prepareHostedHandoff(), verify: verifyHeld && (() => verifyHeld()),
+    holdSeats: holdSeats && (() => holdSeats()), releaseSeats: releaseSeats && (() => releaseSeats()), platform: opts.retainPlatform ?? process.platform,
     abort: () => worker.abortHostedHandoff(), close: () => close(true), status, refused: () => { counters.requestsRefused++; }, log });
   const serveConnection = (sock: Socket, restartOwner: (connection?: string) => string, peerLifetime?: DaemonPeerLifetime, peer?: string | number): void => {
     counters.accepted++;
