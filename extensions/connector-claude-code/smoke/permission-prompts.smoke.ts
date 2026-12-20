@@ -30,7 +30,7 @@ import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/sr
 import { createClaudeHandle } from "../src/hooks.js";
 import { createClaudePrompts, launchedSessionHooks, type HookConsumer } from "../src/prompts.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
-import { planKept, type HookRecord } from "./_plan-evidence.js";
+import { followUpStop, followUpSubmit, planKept, type HookRecord } from "./_plan-evidence.js";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 
 const { check, finish } = createSuite();
@@ -577,28 +577,48 @@ for (const [label, input] of [["no plan", {}], ["an empty plan", { plan: "  " }]
 console.log("\nthe keep-planning evidence predicate");
 {
   // The evidence is the UserPromptSubmit of a follow-up prompt the suite sends after the denied turn's
-  // Stop, carrying a fresh nonce. Nothing Claude runs on its own counts, either way.
-  const nonce = "keep-planning-check-3f1c";
+  // Stop, carrying a fresh nonce. One selector ends the wait and is what is judged: a main-session
+  // submit whose trimmed prompt is exactly the text sent. Nothing Claude runs on its own counts.
+  const sent = "keep-planning-check-3f1c: do not plan or run anything; reply with the single word ok.";
+  let n = 0;
   const rec = (hook_event_name: string, permission_mode?: string, prompt?: string, agent_id?: string): HookRecord =>
-    ({ event: { hook_event_name, ...(permission_mode !== undefined ? { permission_mode } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(agent_id !== undefined ? { agent_id } : {}) } });
-  const cases: [string, HookRecord[], boolean][] = [
+    ({ seq: ++n, event: { hook_event_name, ...(permission_mode !== undefined ? { permission_mode } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(agent_id !== undefined ? { agent_id } : {}) } });
+  const cases: [string, () => HookRecord[], boolean][] = [
     ["a plan Notification after the deny, with a mode-less Stop and no follow-up prompt, fails",
-      [rec("Notification", "plan"), rec("Stop")], false],
-    ["the follow-up prompt's UserPromptSubmit naming plan passes",
-      [rec("Stop"), rec("UserPromptSubmit", "plan", `${nonce}: reply with the word ok`)], true],
+      () => [rec("Notification", "plan"), rec("Stop")], false],
+    ["the exact follow-up prompt's UserPromptSubmit naming plan passes (control)",
+      () => [rec("Stop"), rec("UserPromptSubmit", "plan", sent)], true],
+    ["the exact follow-up prompt with surrounding whitespace still matches when trimmed",
+      () => [rec("UserPromptSubmit", "plan", `  ${sent}\n`)], true],
     ["the follow-up prompt's UserPromptSubmit naming default fails",
-      [rec("Stop", "plan"), rec("UserPromptSubmit", "default", `${nonce}: reply with the word ok`)], false],
+      () => [rec("Stop", "plan"), rec("UserPromptSubmit", "default", sent)], false],
     ["a Notification naming default does not veto a plan follow-up",
-      [rec("Notification", "default"), rec("UserPromptSubmit", "plan", `${nonce}: reply with the word ok`)], true],
-    ["control: a UserPromptSubmit naming plan without the nonce is not evidence",
-      [rec("UserPromptSubmit", "plan", "an earlier prompt"), rec("Stop", "plan")], false],
-    ["control: the nonce prompt seen only from a subagent is not evidence",
-      [rec("UserPromptSubmit", "plan", `${nonce}: reply with the word ok`, "agent-1")], false],
+      () => [rec("Notification", "default"), rec("UserPromptSubmit", "plan", sent)], true],
+    ["a UserPromptSubmit naming plan without the nonce is not evidence",
+      () => [rec("UserPromptSubmit", "plan", "an earlier prompt"), rec("Stop", "plan")], false],
+    ["a main-session prompt that only quotes the sent text inside other text is not evidence",
+      () => [rec("UserPromptSubmit", "plan", `Earlier you were told: "${sent}" Now continue.`)], false],
+    ["the follow-up prompt seen only from a subagent is not evidence",
+      () => [rec("UserPromptSubmit", "plan", sent, "agent-1")], false],
   ];
   for (const [label, records, ok] of cases) {
-    const got = planKept(records, nonce);
+    n = 0;
+    const got = planKept(records(), sent);
     check(`planKept: ${label}`, got.ok === ok, got);
   }
+  // The wait ends on the same selector: a subagent submit with the nonce does not end it.
+  n = 0;
+  const sub = [rec("UserPromptSubmit", "plan", sent, "agent-1")];
+  check("followUpSubmit: a subagent's submit of the sent prompt does not end the wait", followUpSubmit(sub, sent) === undefined, sub);
+  const both = [...sub, rec("UserPromptSubmit", "plan", sent)];
+  check("followUpSubmit: control: the main-session submit that follows it does", followUpSubmit(both, sent)?.seq === 2, followUpSubmit(both, sent));
+  // The follow-up turn's end is its own main-session Stop, numbered after its submit.
+  n = 0;
+  const pending = [rec("Stop"), rec("UserPromptSubmit", "plan", sent), rec("PermissionRequest"), rec("SubagentStop", undefined, undefined, "agent-1")];
+  check("followUpStop: with the submit captured, an earlier Stop and a subagent's stop do not end the follow-up turn", followUpStop(pending, sent) === undefined, pending);
+  const done = [...pending, rec("Stop")];
+  check("followUpStop: control: the main-session Stop numbered after the submit ends it, and the request before it is still among the records",
+    followUpStop(done, sent)?.seq === 5 && done.some((r) => r.event.hook_event_name === "PermissionRequest" && r.seq < 5), followUpStop(done, sent));
 }
 
 // ---- what stays with the terminal ---------------------------------------------------------------

@@ -59,7 +59,7 @@ import {
 import { calloutPermissions, createCalloutAuth, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
 import { claudeConnector } from "@cotal-ai/connector-claude-code";
 import { SMOKE_BROKER_TOKEN, createSuite, freePort, killAndAwaitExit, skipSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { planKept } from "../../extensions/connector-claude-code/smoke/_plan-evidence.js";
+import { followUpStop, followUpSubmit, planKept } from "../../extensions/connector-claude-code/smoke/_plan-evidence.js";
 
 const WT = resolve(import.meta.dirname, "..", "..");
 const PLUGIN_ROOT = join(WT, "extensions", "connector-claude-code");
@@ -980,16 +980,21 @@ const cases: Case[] = [
         s.snap("after keep planning");
         // Evidence the suite causes after the answer: once the denied turn has ended, it sends one more
         // prompt with a fresh nonce, and that prompt's UserPromptSubmit must name plan. Claude can't run
-        // that hook before the prompt is sent. Nothing Claude ran on its own counts either way
-        // (planKept, checked offline in the connector smoke).
+        // that hook before the prompt is sent. One selector, the main-session submit whose trimmed prompt
+        // is exactly the text sent, ends the wait and is what planKept judges. Nothing Claude ran on its
+        // own counts either way (all checked offline in the connector smoke).
         const nonce = `keep-planning-check-${Math.random().toString(36).slice(2, 10)}`;
-        await s.say(`${nonce}: do not plan or run anything; reply with the single word ok.`);
+        const sent = `${nonce}: do not plan or run anything; reply with the single word ok.`;
+        await s.say(sent);
         const mine = () => runs.filter((x) => x.actor === s.actor);
-        await until(() => planKept(mine(), nonce).ok || mine().some((x) => x.event.hook_event_name === "UserPromptSubmit" && String(x.event.prompt ?? "").includes(nonce)), 30_000, 250);
-        const kept = planKept(mine(), nonce);
+        await until(() => followUpSubmit(mine(), sent), 30_000, 250);
+        const kept = planKept(mine(), sent);
         check(`${name}: Claude stays in plan mode: the follow-up prompt's UserPromptSubmit names plan`,
-          kept.ok, { why: kept.ok ? undefined : kept.why, submit: mine().filter((x) => x.event.hook_event_name === "UserPromptSubmit").map((x) => x.event.permission_mode) });
-        check(`${name}: the follow-up turn ends`, (await idle(s, 60_000)) === true, s.screen());
+          kept.ok, { why: kept.ok ? undefined : kept.why, submit: followUpSubmit(mine(), sent)?.event.permission_mode });
+        // The follow-up turn's end is its own main-session Stop, numbered after the submit: presence and the
+        // screen can still show the earlier turn idle. Side effects are checked only after it.
+        const ended = await until(() => followUpStop(mine(), sent), 90_000, 250);
+        check(`${name}: the follow-up turn's own Stop arrives`, ended !== undefined, mine().slice(-5).map((x) => [x.seq, x.event.hook_event_name]));
         // Every Bash card the session ever opened after the plan, not only the ones open now.
         const asked = hooksOf(s, "PermissionRequest").filter((x) => x.seq > (hook?.seq ?? Infinity) && x.event.tool_name === "Bash"
           && JSON.stringify(x.event.tool_input ?? "").includes(`touch ${f}`));
