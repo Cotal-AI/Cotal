@@ -10,6 +10,8 @@ import type { StructuredSessionReads } from "./structured-session-reads.js";
 import type { structuredTasks } from "./structured-tasks.js";
 import { record } from "./structured-transport.js";
 import type { LiveServer } from "./mcp-change.js";
+import { savedMcpRows, type SavedServer } from "./seat-mcp-rows.js";
+import type { SeatMcpReport } from "./seat-mcp-launch.js";
 
 const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "settings", "rules", "hooks"]);
 const MAX_ROWS = 4096;
@@ -76,6 +78,10 @@ function mcpRows(reply: Record<string, unknown>, salt: Buffer, names?: Map<strin
   }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
+function byId(a: NativeRow, b: NativeRow): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 function nativeScope(scope: string): NativeRow["scope"] {
   switch (scope) {
     case "user": return "profile";
@@ -134,9 +140,16 @@ export function nativePage(query: NativeReadQuery, items: readonly NativeRow[]):
 /** Read effective state from the running binary, stop a confirmed live background command, and
  *  rename the seat's own session. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
-  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void; mcpRow(id: string): LiveServer | undefined } {
+  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>,
+  savedFile?: { path: string; report?: SeatMcpReport }): NativeDispatcher & {
+  changed(): void; mcpRow(id: string): LiveServer | undefined; savedRow(id: string): SavedServer | undefined;
+  mcpLive(): Promise<LiveServer[] | undefined>; mcpComplete(): boolean;
+} {
   const salt = randomBytes(32);
+  // Whether the last `mcp_status` read returned an inventory list; saved create needs it.
+  let complete = false;
   let mcpIds = new Map<string, LiveServer>();
+  let savedIds = new Map<string, SavedServer>();
   let notify: (() => void) | undefined;
   const kinds = new Set(READ_KINDS);
   if (sessions) { kinds.add("sessions"); kinds.add("history"); kinds.add("checkpoints"); }
@@ -155,15 +168,37 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
   return { ...writes, get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
     changed() { notify?.(); },
     mcpRow: (id) => mcpIds.get(id),
+    savedRow: (id) => savedIds.get(id),
+    mcpComplete: () => complete,
+    async mcpLive() {
+      let inventory: LiveServer[] | undefined;
+      try { inventory = mcpInventory(await ask({ subtype: "mcp_status" })); } catch { inventory = undefined; }
+      complete = inventory !== undefined;
+      return inventory;
+    },
     watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
+    let commit: (() => void) | undefined;
     switch (query.kind) {
       case "mcp": {
-        // The id map is built from this read and swapped in whole after it, so a read in flight
-        // never leaves the map empty or half-filled for a change that looks a row up.
+        // The id maps are built from this read and swapped in whole once the lane admits its page, so
+        // a read in flight or refused never leaves them empty, half-filled or older than the view.
         const next = new Map<string, LiveServer>();
-        items = mcpRows(await ask({ subtype: "mcp_status" }), salt, next);
-        mcpIds = next;
+        const nextSaved = new Map<string, SavedServer>();
+        // Saved rows come from the file even when Claude Code gives no live list now.
+        let live: NativeRow[];
+        try {
+          const reply = await ask({ subtype: "mcp_status" });
+          live = mcpRows(reply, salt, next);
+          complete = mcpInventory(reply) !== undefined;
+        } catch (e) {
+          complete = false;
+          if (!savedFile) throw e;
+          live = [];
+        }
+        items = live;
+        if (savedFile) items = [...items, ...savedMcpRows(savedFile, [...next.values()], salt, nextSaved)].sort(byId);
+        commit = () => { mcpIds = next; savedIds = nextSaved; };
         break;
       }
       case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
@@ -183,6 +218,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
         throw new Error("Claude Code does not serve that native read.");
       default: throw new Error("Claude Code does not serve that native read.");
     }
-    return nativePage(query, items);
+    const out = nativePage(query, items);
+    return commit ? { ...out, commit } : out;
   } };
 }

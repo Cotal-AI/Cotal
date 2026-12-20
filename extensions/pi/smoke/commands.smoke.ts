@@ -15,7 +15,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CommandDispatch, MeshAgent } from "@cotal-ai/connector-core";
-import { CommandRefused, NativeRefused, SteerRefused, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
+import { CommandRefused, NativeLane, NativeRefused, SteerRefused, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { servedCommands } from "../../connector-core/dist/agent-commands.js";
 import { piCommandDispatcher, piRunsCommands, piSwitchesModels, PI_COMPACT_COMMAND, type PiCommandHost, type PiCommandInfo, type PiSessionView } from "../src/commands.js";
@@ -804,7 +804,9 @@ console.log("\n14. session-rename and connected placement (no custody) serve nat
   native.bind(ctx);
   check("connected pi advertises settings and session-rename action without custody",
     native.kinds.has("settings") && native.actions?.has("session-rename") === true);
+  // A direct read, admitted the way the lane admits it: the page, then its commit.
   const sessionsPage = await native.read({ kind: "sessions", limit: 10 });
+  sessionsPage.commit?.();
   const row = sessionsPage.items[0] as { id: string; title: string; current?: boolean; actions: { action: string; availability: string }[] };
   check("connected pi lists its active session with session-rename enabled",
     sessionsPage.items.length === 1 && row.current === true && row.title === "Pi session" &&
@@ -834,6 +836,7 @@ console.log("\n14. session-rename and connected placement (no custody) serve nat
   check("stale snapshot after rename is refused failed-precondition until reread",
     await actCode("Second title") === "refused/failed-precondition");
   const reread = await native.read({ kind: "sessions", limit: 10 });
+  reread.commit?.();
   check("rereading sessions shows the new title", (reread.items[0] as { title: string }).title === "Connected session title");
 
   // Rebind on in-process resume/fork on connected host:
@@ -845,6 +848,38 @@ console.log("\n14. session-rename and connected placement (no custody) serve nat
   const switchedRow = afterSwitch.items[0] as { id: string; title: string };
   check("connected pi rebinds native controls across in-process resume or fork",
     switchedRow.id !== row.id && switchedRow.title === "Forked session");
+
+  // P35: the rename's freshness stamp changes only with an admitted sessions page. Through a real lane:
+  // a sessions page is admitted; the session then changes outside the lane, which is not told; a
+  // second sessions read sees the change but is refused (it does not fit the caller's reply). That
+  // refused page must not move the stamp, so a rename against the admitted, now stale, view is refused
+  // failed-precondition by pi's freshness check and nothing is renamed. Control: a read that is
+  // admitted moves the stamp, and a rename against it applies.
+  {
+    const lane = new NativeLane({ warn: () => {} });
+    lane.bindRuntime({ id: "pi-p35", startedAt: 1 });
+    lane.attach(native, true);
+    let envelope = 0;
+    const who = (fits?: (data: unknown) => boolean) => ({ self: false, caller: "owner.web", envelopeId: `p35-${++envelope}`, runtimeId: "pi-p35", ...(fits ? { fits } : {}) });
+    const laneBudget = () => ({ deadlineMs: 25_000, receivedAt: performance.now() });
+    type View = { revision: string; items: { id: string }[] };
+    const sessionsOf = async (fits?: (data: unknown) => boolean) => lane.read({ runtimeId: "pi-p35", kind: "sessions" } as never, laneBudget(), who(fits));
+    const rename = (view: View, title: string, n: number) => lane.act({ runtimeId: "pi-p35", revision: view.revision, key: `p35-rename-key-000${n}`,
+      action: "session-rename", resourceId: view.items[0]!.id, args: { title } } as never, laneBudget(), who());
+    const stateOf = (a: Awaited<ReturnType<typeof rename>>) => (a.ok ? (a.data as { state: { status: string; code?: string } }).state : { status: `${a.code}` });
+    const admitted = await sessionsOf();
+    host.setSessionName("Canary outside rename");
+    const refusedRead = await sessionsOf(() => false);
+    const stale = admitted.ok ? stateOf(await rename(admitted.data as unknown as View, "Canary stale title", 1)) : { status: "no view" };
+    const nameAfterStale = sessionName;
+    const current = await sessionsOf();
+    const applied = current.ok ? stateOf(await rename(current.data as unknown as View, "Canary current title", 2)) : { status: "no view" };
+    check("pi: a refused sessions read does not move the rename stamp, so a rename against the stale admitted view is refused and nothing is renamed (control: an admitted read moves it and its rename applies)",
+      admitted.ok && !refusedRead.ok && refusedRead.code === "resource-exhausted"
+      && stale.status === "refused" && stale.code === "failed-precondition" && nameAfterStale === "Canary outside rename"
+      && current.ok && applied.status === "applied" && sessionName === "Canary current title",
+      { refused: refusedRead.ok ? "ok" : refusedRead.code, stale, nameAfterStale, applied, sessionName });
+  }
 
   // Connected model search without custody:
   check("model catalog version gate accepts 0.84.3 and 1.x", piModelCatalogVersion("0.84.3") && piModelCatalogVersion("1.7.0") && piModelCatalogVersion("1.8.0") && !piModelCatalogVersion("0.84.2"));

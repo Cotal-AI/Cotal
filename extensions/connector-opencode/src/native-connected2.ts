@@ -85,25 +85,26 @@ export function connectedOpenCodeNative(oc: ConnectedOpenCode, session: string, 
   const listed = new Map<string, SessionRecord>();
   const location = { location: { directory } };
 
-  const sessionRows = async (): Promise<NativeRows["sessions"][]> => {
+  /** The sessions rows, and the lookup they need, which changes only once the lane admits the page. */
+  const sessionRows = async (): Promise<{ rows: NativeRows["sessions"][]; commit: () => void }> => {
     const own = record(await oc.session.get({ sessionID: session }), directory);
     if (own.nativeId !== session) throw new Error("OpenCode did not confirm the chat's session");
     const others = [
       ...array(object(await oc.session.list({ directory, archived: false, parentID: null, order: "desc", limit: LISTED })).data),
       ...array(object(await oc.session.list({ directory, archived: true, parentID: null, order: "desc", limit: LISTED })).data),
     ].map((raw) => record(raw, directory)).filter((r) => r.nativeId !== session);
-    listed.clear();
+    const next = new Map<string, SessionRecord>();
     const rows: NativeRows["sessions"][] = [];
     for (const [r, isOwn] of [[own.raw, true] as const, ...others.map((o) => [o.raw, false] as const)]) {
       const id = idOf(r.nativeId);
-      listed.set(id, { nativeId: r.nativeId, archived: r.archived, busy: r.busy, own: isOwn });
+      next.set(id, { nativeId: r.nativeId, archived: r.archived, busy: r.busy, own: isOwn });
       rows.push({
         id, title: r.title, scope: "session", state: r.archived ? "archived" : r.busy ? "active" : "saved",
         ...(isOwn ? { current: true as const } : {}), ...(r.updatedAt ? { updatedAt: r.updatedAt } : {}),
         actions: [offer(isOwn, r.archived, r.busy)],
       });
     }
-    return rows;
+    return { rows, commit: () => { listed.clear(); for (const [k, v] of next) listed.set(k, v); } };
   };
 
   const historyRows = async (q: NativeReadQuery): Promise<NativeRows["history"][]> => {
@@ -131,7 +132,10 @@ export function connectedOpenCodeNative(oc: ConnectedOpenCode, session: string, 
     actions: CONNECTED_ACTIONS,
     async read(q) {
       switch (q.kind) {
-        case "sessions": return page(await sessionRows(), q);
+        case "sessions": {
+          const { rows, commit } = await sessionRows();
+          return { ...page(rows, q), commit };
+        }
         case "history": return page(await historyRows(q), q);
         // Rows offer no action: no MCP write is carried out here, and Sign in is left out, never offered locked.
         case "mcp": return page(mcpRows(header, await oc.mcp.list(location), false, false, undefined, "omitted"), q);

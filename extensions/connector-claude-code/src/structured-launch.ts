@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -95,6 +96,18 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   return { bin, args, permissionMode, sharedServers: opts.mcpServers ?? {}, childEnvAllow: opts.envAllow ?? [] };
 }
 
+/** Add the checked copy of the seat's saved servers to the plan's arguments and answer the env that
+ *  names the seat file. The seat appends its tools config after these, so the copy comes first. */
+function seatFileEnv(plan: StructuredLaunchPlan, opts: LaunchOpts, childEnv: Record<string, string>, artifacts: string[]): Record<string, string> {
+  // An exclusive seat runs only the servers its launch names, so it gets no seat file.
+  const saved = seatMcpLaunch({ workspaceRoot: opts.workspaceRoot, lifecycleUid: opts.lifecycleUid, envAllow: opts.envAllow, childEnv,
+    exclusive: opts.mcpServersExclusive === true, consent: opts.mcpFromCloud === true,
+    operator: [...Object.keys(plan.sharedServers), "cotal"] }, artifacts);
+  if (!saved) return {};
+  plan.args.push(...saved.args);
+  return saved.env;
+}
+
 export function structuredChildEnv(plan: Pick<StructuredLaunchPlan, "childEnvAllow" | "sharedServers">, source?: NodeJS.ProcessEnv): Record<string, string> {
   const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, mcpKeys: mcpServerEnvKeys(plan.sharedServers), envAllow: plan.childEnvAllow }, source);
   for (const key of Object.keys(env)) if (key.toUpperCase().startsWith("COTAL_")) delete env[key];
@@ -117,6 +130,7 @@ export function buildStructuredLaunch(opts: LaunchOpts, controller: string): Lau
     return { command: process.execPath, args: [controller], headless: true, control, artifacts, ...(pin.sessionStatePath ? { sessionStatePath: pin.sessionStatePath } : {}), env: {
       ...env, ...pin.env, ...aclEnv(opts), ...nameEnv(opts),
       ...materialEnv({ ...opts, control }, artifacts),
+      ...seatFileEnv(plan, opts, env, artifacts),
       [STRUCTURED_PLAN_ENV]: writeLaunchArtifact(artifacts, "cotal-claude-structured-", "plan.json", JSON.stringify(plan)),
       COTAL_CONTROL_SOCKET: control.path,
       COTAL_SPACE: opts.space,

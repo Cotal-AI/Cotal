@@ -1,0 +1,622 @@
+// The Linux package update proof's receipt: three parts graded apart, from fixed words only.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
+
+// Exports a pending product adds are loaded inside each test, so a missing one fails that test alone.
+const grade = () => import('./linux-package-update-grade.mjs');
+
+const row = (at, extra = {}) => ({ at, service: 'new', manager: 'new', connectorLoaded: 'old', seatLifecycle: 'same', seatAlive: 'yes', generation: 'none', ...extra });
+// Two readings fall inside the service's switch to the new worker, as the hosted run's did.
+const steady = [row(0, { service: 'old', manager: 'old' }), row(5, { manager: 'old', generation: 'preparing' }), row(15, { generation: 'verifying' }),
+  row(30), row(60), row(120), row(300)];
+// The legacy receipt fields stay beside the run record's, so the cells that grade other parts read alike before and after the
+// versions part moves to the run record.
+const installed = { packageAfter: 'N+1', receiptPhase: 'installed', receiptFrom: 'N', receiptTo: 'N+1', applied: 'equal to the receipt',
+  runOutcome: 'installed', runBefore: 'N', runAfter: 'N+1', lastInstalled: 'this-run' };
+const queued = { beforeInstall: 0, replies: 1, lifecycle: 'same', later: 'answered', releasedAfterTarget: true, seatProcessAtReply: 'alive', windowSeconds: 10 };
+const timer = (extra = {}) => ({ route: 'timer', authority: 'system-timer', install: installed, rows: steady, queued, ...extra });
+const line = (lines, part) => lines.find(text => text.startsWith(`(${part}) `));
+// A reason is matched as written: words such as N+1 carry regular-expression characters.
+const failing = reason => new RegExp(`: FAIL \\(${reason.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)$`);
+
+test('the timer route with every part holding passes each part on its own line', () => {
+  const lines = gradeReceipt(timer());
+  assert.equal(line(lines, 'a'), '(a) unattended first hop: PASS (system-timer)');
+  assert.equal(line(lines, 'b'), '(b) service and Manager on N+1 at every sampled read from first reached (15 s) to final (300 s): PASS');
+  assert.equal(line(lines, 'c'), '(c) same seat at every sampled read, queued message received once by the same lifecycle: PASS');
+  assert.ok(lines.includes('manager at final: target'));
+  assert.ok(lines.includes('connector: NOT CLAIMED (the seat is a stand-in the live mover does not move)'));
+  assert.ok(lines.includes('reply source: stand-in reply, native conversation not exercised'));
+});
+
+test('a service that reaches the target and then falls back fails, though one read showed the target', () => {
+  const rows = [...steady.slice(0, 5), row(120, { service: 'old' }), row(300, { service: 'old' })];
+  assert.match(line(gradeReceipt(timer({ rows })), 'b'), /: FAIL \(service left the target at 120 s\)$/);
+});
+
+test('a seat lost after the target is reached fails continuity', () => {
+  const rows = [...steady.slice(0, 6), row(300, { seatAlive: 'no' })];
+  const lines = gradeReceipt(timer({ rows }));
+  assert.match(line(lines, 'c'), /: FAIL \(seat not alive at 300 s\)$/);
+  assert.match(line(lines, 'b'), /: PASS$/, 'the versions part is graded apart');
+});
+
+test('a Manager still on N is its own word and fails the versions part', () => {
+  const rows = steady.map(item => ({ ...item, manager: 'old' }));
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('manager at final: old'));
+  assert.match(line(lines, 'b'), /: FAIL \(Manager not on the target at 300 s\)$/);
+});
+
+test('a Manager that reports no version is unreported, never a pass', () => {
+  const rows = steady.map((item, index) => index < 2 ? item : { ...item, manager: 'unreported' });
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('manager at final: unreported'));
+  assert.match(line(lines, 'b'), /: FAIL \(Manager not on the target at 300 s\)$/);
+});
+
+test('a target first read at the final sample is one observation and proves no stability', () => {
+  const rows = [...steady.slice(0, 6).map(item => ({ ...item, service: 'old', manager: 'old' })), row(300)];
+  assert.match(line(gradeReceipt(timer({ rows })), 'b'), /: NOT PROVEN \(one target reading only, at 300 s\)$/);
+});
+
+test('the versions part needs the target package and a run record that installed it', () => {
+  for (const [field, value, reason] of [['packageAfter', 'N', 'package after: N'], ['runOutcome', 'failed', 'run outcome: failed'],
+    ['runBefore', 'other', 'run before: other'], ['runAfter', 'N', 'run after: N']]) {
+    assert.match(line(gradeReceipt(timer({ install: { ...installed, [field]: value } })), 'b'), failing(reason), field);
+  }
+});
+
+test('an unread or missing seat inventory fails continuity by its own word', () => {
+  for (const word of ['unread', 'absent', 'changed']) {
+    const rows = steady.map((item, index) => index === 3 ? { ...item, seatLifecycle: word } : item);
+    assert.match(line(gradeReceipt(timer({ rows })), 'c'), new RegExp(`: FAIL \\(seat lifecycle ${word} at 30 s\\)$`), word);
+  }
+});
+
+test('the queued message counts exactly one reply after the install, none before, from the same lifecycle, and the seat answers a later turn', () => {
+  for (const [change, reason] of [[{ replies: 0 }, 'queued replies: 0'], [{ replies: 2 }, 'queued replies: 2'],
+    [{ beforeInstall: 1 }, 'queued reply before install: 1'], [{ lifecycle: 'other' }, 'queued lifecycle: other'], [{ later: 'no-answer' }, 'later turn: no-answer']]) {
+    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), failing(reason), reason);
+  }
+});
+
+test('the held-delivery reading is printed but does not grade continuity', () => {
+  const lines = gradeReceipt(timer({ held: { replies: 0, deliveryCount: null } }));
+  assert.ok(lines.includes('held delivery (not graded): replies 0, delivery count unread'));
+  assert.match(line(lines, 'c'), /: PASS$/);
+});
+
+test('only the system timer is an unattended first hop; every stand-in is named and not claimed', () => {
+  assert.equal(authorityWord({ route: 'timer', timerFired: true, jobStartedUnit: false }), 'system-timer');
+  assert.equal(authorityWord({ route: 'timer', timerFired: false, jobStartedUnit: true }), 'runner-started-unit');
+  assert.equal(authorityWord({ route: 'app', userCall: 'refused', rootCall: 'started' }), 'root-stand-in-for-button');
+  assert.equal(authorityWord({ route: 'app', userCall: 'started' }), 'polkit-user');
+  assert.equal(authorityWord({ route: 'cli' }), 'not-reached');
+  assert.equal(authorityWord({ route: 'cli', userCall: 'refused', rootCall: 'started' }), 'root-stand-in-for-button');
+  assert.equal(authorityWord({ route: 'cli', userCall: 'started' }), 'polkit-user');
+  assert.equal(authorityWord({ route: 'cli', userCall: 'refused', rootCall: 'refused' }), 'not-reached');
+  for (const authority of ['runner-started-unit', 'root-stand-in-for-button', 'polkit-user', 'admin-approval (interim)']) {
+    assert.equal(line(gradeReceipt(timer({ authority })), 'a'), `(a) unattended first hop: NOT CLAIMED (${authority})`, authority);
+  }
+  assert.ok(gradeReceipt(timer()).includes('timer schedule: shortened by a drop-in for this proof; the shipped calendar was not exercised'));
+});
+
+test('a route without a seat grades no continuity and says so', () => {
+  const rows = steady.map(item => ({ ...item, seatLifecycle: 'none', seatAlive: 'none' }));
+  const lines = gradeReceipt({ route: 'app', authority: 'root-stand-in-for-button', install: installed, rows, queued: null });
+  assert.equal(line(lines, 'c'), '(c) continuity: NOT GRADED (no seat on this route)');
+  assert.match(line(lines, 'b'), /: PASS$/);
+});
+
+// The timer's own start is read from two complete systemd reads. A lost or partial read, an id that did not change or a
+// trigger that did not move forward is never an unattended first hop.
+const unitRead = (id, trigger, extra = {}) => ({ complete: true, InvocationID: id, ActiveState: 'inactive', Result: 'success', LastTriggerUSecMonotonic: trigger, ...extra });
+const idA = 'a'.repeat(32), idB = 'b'.repeat(32);
+
+test('the timer fired only when both reads are complete, the job is new and the trigger moved forward', async () => {
+  const { timerFired } = await grade();
+  assert.equal(timerFired(unitRead('', '0'), unitRead(idB, '100')), true, 'control: a first run after no earlier one');
+  assert.equal(timerFired(unitRead(idA, '100'), unitRead(idB, '200')), true, 'control: a later run');
+});
+
+test('a lost or partial read is not a timer start', async () => {
+  const { timerFired } = await grade();
+  for (const [label, before, after] of [
+    ['the after read lost', unitRead(idA, '100'), { complete: false }],
+    ['the before read lost', { complete: false }, unitRead(idB, '200')],
+    ['the after trigger missing', unitRead(idA, '100'), unitRead(idB, undefined)],
+    ['the after id missing', unitRead(idA, '100'), unitRead(undefined, '200')],
+    ['the after id not a systemd id', unitRead(idA, '100'), unitRead('not-an-id', '200')],
+    ['the trigger not a number', unitRead(idA, '100'), unitRead(idB, 'n/a')],
+  ]) assert.equal(timerFired(before, after), false, label);
+});
+
+test('a job that did not change, a trigger that went back or stayed, or a unit still running is not a timer start', async () => {
+  const { timerFired } = await grade();
+  for (const [label, before, after] of [
+    ['the same job', unitRead(idA, '100'), unitRead(idA, '200')],
+    ['the trigger went back', unitRead(idA, '100'), unitRead(idB, '0')],
+    ['the trigger stayed', unitRead(idA, '100'), unitRead(idB, '100')],
+    ['the unit still running', unitRead(idA, '100'), unitRead(idB, '200', { ActiveState: 'activating' })],
+  ]) assert.equal(timerFired(before, after), false, label);
+});
+
+// `systemctl show --property=LastTriggerUSecMonotonic` prints the trigger as a timespan, not as microseconds: the name holds
+// "USec" and is not a timestamp, so it goes through FORMAT_TIMESPAN(u, 0) (bus-print-properties.c v255 :107-113). Zero prints
+// "0" (time-util.c v255 :554-557). The values below are what that prints; the first pair is this host's apt-daily.timer,
+// whose D-Bus value was t 2669298541361.
+test('the timer fired as systemctl prints a finished run: the trigger as a timespan', async () => {
+  const { timerFired } = await grade();
+  assert.equal(timerFired(unitRead('', '0'), unitRead(idB, '6min 3.123456s')), true, 'a first run on a runner up for minutes');
+  assert.equal(timerFired(unitRead(idA, '1month 10h 58min 18.541361s'), unitRead(idB, '1month 10h 58min 20s')), true, 'a later run');
+  assert.equal(timerFired(unitRead(idA, '1month 10h 58min 20s'), unitRead(idB, '1month 10h 58min 18.541361s')), false, 'a trigger that went back');
+  assert.equal(timerFired(unitRead(idA, '0'), unitRead(idB, 'infinity')), false, 'no finite trigger');
+});
+
+test('a systemd timespan reads back to the exact microseconds', async () => {
+  const { systemdMicroseconds } = await grade();
+  for (const [text, usec] of [
+    ['0', 0n], ['1month 10h 58min 18.541361s', 2669298541361n], ['6min 3.123456s', 363123456n], ['3s', 3000000n],
+    ['123.456ms', 123456n], ['7us', 7n], ['1y 2w 3d', 31557600000000n + 14n * 86400000000n + 3n * 86400000000n], ['2669298541361', 2669298541361n],
+  ]) assert.equal(systemdMicroseconds(text), usec, text);
+  for (const text of [undefined, '', 'infinity', 'n/a', '1.5min', '3 s', '-3s', '1.1234567s']) assert.equal(systemdMicroseconds(text), undefined, String(text));
+});
+
+test('the first hop line names its scope: the proof package, not the released bootstrap', () => {
+  assert.ok(gradeReceipt(timer()).includes('first-hop scope: the system timer on an already provisioned proof package; the released 0.206.0 bootstrap was not exercised'));
+});
+
+// A seat reading names which part of the status was missing, so a gap is never read as the seat.
+test('each shape of a seat reading is its own word', async () => {
+  const { seatWord } = await grade();
+  const lifecycle = 'l'.repeat(26), space = 'proof';
+  const status = agents => ({ state: 'ready', ...(agents === undefined ? {} : { agents }) });
+  const row = (state, list) => ({ space, observedAt: '2026-12-15T00:00:00.000Z', state, ...(list ? { agents: list } : { message: 'x' }) });
+  const seat = uid => ({ name: 'seat', lifecycleUid: uid, state: 'running' });
+  for (const [label, observed, word] of [
+    ['no status', undefined, 'unread'],
+    ['no agents field', status(undefined), 'no-agents-field'],
+    ['no row for this space', status([{ ...row('read', []), space: 'other' }]), 'no-space-row'],
+    ['the space unreadable', status([row('unreadable')]), 'unreadable'],
+    ['read without the seat', status([row('read', [])]), 'absent'],
+    ['the same seat', status([row('read', [seat(lifecycle)])]), 'same'],
+    ['another lifecycle', status([row('read', [seat('m'.repeat(26))])]), 'changed'],
+  ]) assert.equal(seatWord(observed, { space, name: 'seat', lifecycle }), word, label);
+});
+
+// The service's own account of its switch, matched against the fixed texts the owner writes.
+test('the generation the service is waiting on reads as a closed word', async () => {
+  const { generationWord } = await grade();
+  const waiting = text => ({ generation: { installed: '1.0.1', running: '1.0.0', waiting: text } });
+  for (const [label, status, word] of [
+    ['no generation', {}, 'none'],
+    ['preparing', waiting('preparing activation'), 'preparing'],
+    ['verifying', waiting('Daemon worker verified retained Managers'), 'verifying'],
+    ['the worker exited', waiting('worker exited; waiting for systemd to restart it'), 'worker-exited'],
+    ['failed', waiting('activation failed: anything'), 'failed'],
+    ['any other text', waiting('something else'), 'other'],
+  ]) assert.equal(generationWord(status), word, label);
+});
+
+const app = (extra = {}) => ({ route: 'app', authority: 'root-stand-in-for-button', install: installed,
+  rows: steady.map(item => ({ ...item, seatLifecycle: 'none', seatAlive: 'none' })), queued: null,
+  noAgent: { adminInstall: 'refused', packageAfter: 'N', disable: 'refused', automaticOff: 'unchanged' }, ...extra });
+const noAgentLine = lines => lines.find(text => text.startsWith('(a2) '));
+const switchLine = lines => lines.find(text => text.startsWith('(a3) '));
+
+test('the administrator unit started with no polkit agent is refused and installs nothing', () => {
+  assert.equal(noAgentLine(gradeReceipt(app())), '(a2) administrator install with no polkit agent: refused, installs 0: PASS');
+  for (const [change, reason] of [[{ adminInstall: 'started' }, 'started'], [{ packageAfter: 'N+1' }, 'package after: N+1'], [{ adminInstall: 'unread' }, 'unread']]) {
+    const lines = gradeReceipt(app({ noAgent: { ...app().noAgent, ...change } }));
+    assert.match(noAgentLine(lines), failing(reason), reason);
+  }
+});
+
+test('turning automatic updates off with no polkit agent is refused and leaves the setting as it was', () => {
+  assert.equal(switchLine(gradeReceipt(app())), '(a3) turning automatic updates off with no polkit agent: refused, setting unchanged: PASS');
+  for (const [change, reason] of [[{ disable: 'started' }, 'started'], [{ automaticOff: 'changed' }, 'setting changed']]) {
+    const lines = gradeReceipt(app({ noAgent: { ...app().noAgent, ...change } }));
+    assert.match(switchLine(lines), failing(reason), reason);
+  }
+});
+
+test('the queued message counts only when it is released after both reached the target, to a seat still running', () => {
+  assert.ok(gradeReceipt(timer()).includes('queued message: released after both reached the target; duplicates counted for 10 s'));
+  for (const [change, reason] of [[{ releasedAfterTarget: false }, 'released before both reached the target'],
+    [{ seatProcessAtReply: 'gone' }, 'seat process gone at the reply; seat exit: unread']]) {
+    assert.match(line(gradeReceipt(timer({ queued: { ...queued, ...change } })), 'c'), failing(reason), reason);
+  }
+});
+
+// The stand-in's launcher records how the seat ended (hosted-consent-diagnostics.mjs writeHostedSeatRecorder). The receipt names
+// it in fixed words only: an exit code, a signal name, or that the record could not be read.
+test('how the seat ended reads as fixed words from its launcher record', async () => {
+  const { seatExitWord } = await grade();
+  const record = extra => JSON.stringify({ startedAt: 't', pid: 1, command: 'node', args: ['seat.mjs'], cwd: '/x', ...extra });
+  for (const [label, raw, word] of [
+    ['a clean exit', record({ state: 'exited', exit: 0, signal: null }), 'code 0 / signal none'],
+    ['a crash', record({ state: 'exited', exit: 3, signal: null }), 'code 3 / signal none'],
+    ['a kill', record({ state: 'exited', exit: null, signal: 'SIGKILL' }), 'code none / signal SIGKILL'],
+    ['still running', record({ state: 'running' }), 'still running'],
+    ['never started', record({ state: 'spawn-error', error: 'ENOENT at /secret/path', code: 'ENOENT' }), 'spawn error'],
+    ['no record', undefined, 'unread'],
+    ['a partial record', '{"state":"exi', 'unread'],
+    ['a code out of range', record({ state: 'exited', exit: 300, signal: null }), 'unread'],
+    ['a signal that is not a name', record({ state: 'exited', exit: null, signal: 'kill me; rm -rf' }), 'unread'],
+    ['neither code nor signal', record({ state: 'exited', exit: null, signal: null }), 'unread'],
+  ]) assert.equal(seatExitWord(raw), word, label);
+});
+
+test('a seat gone at the reply names how it ended, in (c) and on its own line', () => {
+  const gone = timer({ queued: { ...queued, seatProcessAtReply: 'gone', seatExit: 'code 0 / signal none' } });
+  const lines = gradeReceipt(gone);
+  assert.ok(lines.includes('seat exit: code 0 / signal none'));
+  assert.match(line(lines, 'c'), failing('seat process gone at the reply; seat exit: code 0 / signal none'));
+  assert.ok(gradeReceipt(timer({ queued: { ...queued, seatExit: 'still running' } })).includes('seat exit: still running'));
+  assert.ok(gradeReceipt(timer({ queued: { ...queued, seatProcessAtReply: 'gone' } })).includes('seat exit: unread'), 'an older record reads unread');
+});
+
+// The hosted Manager writes its own lines to <space>/manager/manager.log, never to the journal (bin/daemon/manager-unit-log.ts),
+// so the seat's stops are counted from that file on the runner. Only counts leave it.
+const managerLog = lines => lines.map(text => `2026-12-20T00:00:00.000Z ${text}`).join('\n') + '\n';
+const managerLogText = managerLog([
+  '! deb_proof_worker: adopted the seat its previous manager left (pty:abc)',
+  'seat reaped: deb_proof_worker (u_x.y, uid l1, pid 7) - this manager stopped it on manager shutdown; exit code 0',
+  'seat reaped: other (u_x.z, uid l2) - its own process exited and this manager did not stop it; exit code 1',
+  "! deb_proof_worker: the released seat's lifecycle was refused (revoked); stopping and retiring it",
+  '! deb_proof_worker: joined after its readiness window, but it could not be armed',
+  'seat offline on the mesh: deb_proof_worker (u_x.y, uid l1, pid 7) - last heartbeat unknown; process running',
+  'the words adopted the seat its previous manager left without the name before them',
+]);
+
+test('the Manager log counts its fixed seat lines, in both the current and the rotated file', async () => {
+  const { managerLogCounts } = await grade();
+  assert.deepEqual(managerLogCounts({ current: managerLogText, rotated: null }), { adopted: 1, 'seat reaped': 2, 'released seat refused': 1, 'late join': 1 });
+  assert.deepEqual(managerLogCounts({ current: managerLog(['seat reaped: a (b, uid c) - x; exit code 0']), rotated: managerLogText }),
+    { adopted: 1, 'seat reaped': 3, 'released seat refused': 1, 'late join': 1 });
+  assert.deepEqual(managerLogCounts({ current: '', rotated: null }), { adopted: 0, 'seat reaped': 0, 'released seat refused': 0, 'late join': 0 });
+});
+
+test('a missing or unreadable Manager log is unread, never zero', async () => {
+  const { managerLogCounts } = await grade();
+  assert.equal(managerLogCounts({ current: undefined, rotated: null }), 'unread', 'no current log');
+  assert.equal(managerLogCounts({ current: managerLogText, rotated: undefined }), 'unread', 'a rotated log that could not be read');
+});
+
+test('the Manager log line prints counts only, and never grades', async () => {
+  const { managerLogCounts } = await grade();
+  const lines = gradeReceipt(timer({ managerLog: managerLogCounts({ current: managerLogText, rotated: null }) }));
+  assert.ok(lines.includes('manager log (not graded): adopted 1, seat reaped 2, released seat refused 1, late join 1'));
+  assert.ok(gradeReceipt(timer({ managerLog: 'unread' })).includes('manager log (not graded): unread'));
+  assert.ok(!lines.some(text => /deb_proof_worker|u_x|uid l1|pty:abc/.test(text)), 'no name, id or reference reaches the receipt');
+  assert.match(line(lines, 'c'), /: PASS$/);
+});
+
+// Each counted line is matched by the Manager's own fixed text. If that text changes, the counter would read 0 for ever, so the
+// source must still hold it.
+test('each counted Manager line is still the text the Manager writes', async () => {
+  const { managerLogSources } = await grade();
+  const { readFileSync } = await import('node:fs');
+  assert.deepEqual(managerLogSources.map(([name]) => name), ['adopted', 'seat reaped', 'released seat refused', 'late join']);
+  for (const [name, file, text] of managerLogSources) {
+    const source = readFileSync(new URL(`../implementations/manager/src/${file}`, import.meta.url), 'utf8');
+    assert.equal(source.split(text).length - 1, 1, `${name}: ${file} writes "${text}" exactly once`);
+  }
+});
+
+// The stand-in records, in its own count file, what ended it and which errors its endpoint emitted. Only words from closed sets
+// reach the receipt: an error class or code outside them is "other", and no message is ever read.
+const seatRecord = extra => JSON.stringify({ received: { queued: 1, later: 0 }, replied: { queued: 1, later: 0 }, publishing: { queued: 0, later: 0 }, publishFailed: 0, ...extra });
+
+test('what crashed the seat reads as closed words from its record', async () => {
+  const { seatFaults } = await grade();
+  for (const [label, raw, crash] of [
+    ['no crash', seatRecord({}), 'none'],
+    ['a thrown TypeError', seatRecord({ crash: { origin: 'uncaughtException', name: 'TypeError', code: null, bearer: null } }), 'uncaughtException TypeError / code none'],
+    ['a rejected connection reset', seatRecord({ crash: { origin: 'unhandledRejection', name: 'Error', code: 'ECONNRESET', bearer: null } }), 'unhandledRejection Error / code ECONNRESET'],
+    ['an expired authorization', seatRecord({ crash: { origin: 'unhandledRejection', name: 'UserAuthenticationExpiredError', code: null, bearer: null } }), 'unhandledRejection UserAuthenticationExpiredError / code none'],
+    ['a bearer command that timed out', seatRecord({ crash: { origin: 'unhandledRejection', name: 'Error', code: null, bearer: 'timeout' } }), 'unhandledRejection Error / code none / bearer timeout'],
+    ['a class outside the set', seatRecord({ crash: { origin: 'uncaughtException', name: 'Secret_u_abc', code: 'E/path', bearer: 'leak' } }), 'uncaughtException other / code other / bearer other'],
+    ['an origin outside the set', seatRecord({ crash: { origin: 'whatever', name: 'TypeError', code: null, bearer: null } }), 'unread'],
+    ['a missing record', undefined, 'unread'],
+    ['a partial record', '{"received":', 'unread'],
+  ]) assert.equal(seatFaults(raw).crash, crash, label);
+});
+
+// The crash also names its cause's class and the first stack frame inside core or @nats-io, as "<package> <file>:<line>", where
+// the file is one those packages ship. No path, no message, and no frame from anywhere else.
+test('the crash names its cause class and its first frame in core or @nats-io, from closed sets', async () => {
+  const { seatFaults } = await grade();
+  const crash = extra => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, ...extra } })).crash;
+  assert.equal(crash({ cause: 'TimeoutError', frame: { pkg: 'nats-core', file: 'request.js', line: 115 } }),
+    'unhandledRejection RequestError / code none / cause TimeoutError / at nats-core request.js:115');
+  assert.equal(crash({ cause: 'NoResponders', frame: { pkg: 'core', file: 'endpoint-presence.js', line: 444 } }),
+    'unhandledRejection RequestError / code none / cause NoResponders / at core endpoint-presence.js:444');
+  assert.equal(crash({ cause: null, frame: null }), 'unhandledRejection RequestError / code none / cause none / at none');
+  for (const [label, extra, tail] of [
+    ['a cause outside the set', { cause: 'u_secret', frame: null }, ' / cause other / at none'],
+    ['a file the package does not ship', { cause: null, frame: { pkg: 'nats-core', file: 'evil.js', line: 1 } }, ' / cause none / at other'],
+    ['a package outside the set', { cause: null, frame: { pkg: 'home', file: 'request.js', line: 1 } }, ' / cause none / at other'],
+    ['a path in the file', { cause: null, frame: { pkg: 'core', file: '/home/runner/x/endpoint.js', line: 1 } }, ' / cause none / at other'],
+    ['a line that is not a line', { cause: null, frame: { pkg: 'core', file: 'endpoint.js', line: '1; rm' } }, ' / cause none / at other'],
+  ]) assert.equal(crash(extra), `unhandledRejection RequestError / code none${tail}`, label);
+  assert.equal(crash({}), 'unhandledRejection RequestError / code none', 'an older record without these fields reads as before');
+});
+
+// A second frame names who called: the first frame in core's dist or in the stand-in's own seat.mjs, by the same rule. Core
+// connects with noAsyncTraces, so a request it makes rejects with nats-core's own stack only, and this word is then "none":
+// that says the stack holds no caller, not that the caller was the seat.
+test('the crash also names its first caller frame in core or the seat script', async () => {
+  const { seatFaults, seatCallerFrame } = await grade();
+  const crash = extra => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: 'NoResponders', frame: null, ...extra } })).crash;
+  assert.equal(crash({ caller: { pkg: 'seat', file: 'seat.mjs', line: 1 } }), 'unhandledRejection RequestError / code none / cause NoResponders / at none / caller seat seat.mjs:1');
+  assert.equal(crash({ caller: { pkg: 'core', file: 'endpoint-control-plane.js', line: 209 } }),
+    'unhandledRejection RequestError / code none / cause NoResponders / at none / caller core endpoint-control-plane.js:209');
+  assert.equal(crash({ caller: null }), 'unhandledRejection RequestError / code none / cause NoResponders / at none / caller none');
+  assert.equal(crash({ caller: { pkg: 'seat', file: 'other.mjs', line: 1 } }), 'unhandledRejection RequestError / code none / cause NoResponders / at none / caller other');
+  assert.equal(crash({ caller: { pkg: 'nats-core', file: 'request.js', line: 1 } }), 'unhandledRejection RequestError / code none / cause NoResponders / at none / caller other', 'a library frame is not a caller');
+  const core = '/home/runner/work/Cotal/Cotal/packages/core/dist/';
+  const nats = '/home/runner/work/Cotal/Cotal/node_modules/.pnpm/@nats-io+nats-core@3.4.0/node_modules/@nats-io/nats-core/lib/';
+  const stack = ['RequestError: secret', `    at RequestOne.resolver (${nats}request.js:115:27)`, `    at async x (file://${core}endpoint-control-plane.js:209:7)`,
+    '    at file:///tmp/cotal-update-proof-x/connector/seat.mjs:1:2300'].join('\n');
+  assert.deepEqual(seatCallerFrame(stack), { pkg: 'core', file: 'endpoint-control-plane.js', line: 209 });
+  assert.deepEqual(seatCallerFrame(['E', `    at y (${nats}request.js:1:1)`, '    at file:///tmp/p/connector/seat.mjs:1:2300'].join('\n')), { pkg: 'seat', file: 'seat.mjs', line: 1 });
+  assert.equal(seatCallerFrame(['E', `    at y (${nats}muxsubscription.js:79:17)`, '    at process.processTimers (node:internal/timers:541:7)'].join('\n')), null);
+});
+
+test('the frame allowlist is built from the files the packages ship', async () => {
+  const { seatFrameFiles } = await grade();
+  const { readdirSync } = await import('node:fs');
+  const shipped = dir => readdirSync(new URL(dir, import.meta.url)).filter(name => name.endsWith('.js')).sort();
+  assert.deepEqual([...seatFrameFiles.core].sort(), shipped('../packages/core/dist/'));
+  for (const pkg of ['nats-core', 'jetstream', 'kv', 'transport-node'])
+    assert.deepEqual([...seatFrameFiles[pkg]].sort(), shipped(`../packages/core/node_modules/@nats-io/${pkg}/lib/`), pkg);
+});
+
+test('the seat records its caller frame by running the grade module\'s own reader', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('caller:(${seatCrashFrame.toString()})(error?.stack,${callerPlacesSource})'));
+});
+
+test('the seat records the frame from its own stack, without the path or the message', async () => {
+  const { seatCrashFrame } = await grade();
+  const core = '/home/runner/work/Cotal/Cotal/packages/core/dist/';
+  const nats = '/home/runner/work/Cotal/Cotal/node_modules/.pnpm/@nats-io+nats-core@3.4.0/node_modules/@nats-io/nats-core/lib/';
+  const stack = [
+    'RequestError: secret message u_abc',
+    '    at /tmp/cotal-update-proof-x/connector/seat.mjs:1:900',
+    `    at RequestImpl.resolver (${nats}request.js:115:27)`,
+    `    at async Presence.writePresence (file://${core}endpoint-presence.js:444:5)`,
+  ].join('\n');
+  assert.deepEqual(seatCrashFrame(stack), { pkg: 'nats-core', file: 'request.js', line: 115 });
+  assert.deepEqual(seatCrashFrame(`E\n    at x (file://${core}endpoint-presence.js:444:5)`), { pkg: 'core', file: 'endpoint-presence.js', line: 444 });
+  assert.equal(seatCrashFrame('E\n    at /tmp/seat.mjs:1:1'), null);
+  assert.equal(seatCrashFrame(undefined), null);
+});
+
+test('the errors the seat endpoint emitted are counted by closed class, the rest as other', async () => {
+  const { seatFaults } = await grade();
+  assert.equal(seatFaults(seatRecord({})).emitted, 'none');
+  assert.equal(seatFaults(seatRecord({ emitted: {} })).emitted, 'none');
+  assert.equal(seatFaults(seatRecord({ emitted: { TimeoutError: 2, AuthorizationError: 1, 'u_secret.name': 3, Error: 1 } })).emitted,
+    'AuthorizationError 1, Error 1, TimeoutError 2, other 3');
+  assert.equal(seatFaults(seatRecord({ emitted: { TimeoutError: -1 } })).emitted, 'unread');
+  assert.equal(seatFaults(undefined).emitted, 'unread');
+});
+
+const reaped = cause => `2026-12-20T00:00:00.000Z seat reaped: deb_proof_worker (u_x.y, uid l1, pid 7) - ${cause}`;
+test('each seat reaped line names its cause by its closed key and the exit the Manager saw', async () => {
+  const { managerReapCauses } = await grade();
+  const log = [
+    reaped('its own process exited and this manager did not stop it; exit code 1'),
+    reaped('this manager stopped it on manager shutdown; exit code 0, signal SIGTERM'),
+    reaped("this manager stopped it at u_owner.alice's request; exit code 0"),
+    reaped('this manager stopped it because its parent u_p.q left (recursive reap); exit detail unavailable from runtime "pty"'),
+    reaped('a sentence no Manager writes; exit code 1'),
+    reaped('its own process exited and this manager did not stop it; exit code 1, signal 0; diagnostic: [cotal-session] ses_secret u_x.y /home/p'),
+    reaped('its own process exited and this manager did not stop it; exit code 143, signal 15; diagnostic: x'),
+  ].join('\n');
+  assert.equal(managerReapCauses({ current: log, rotated: null }),
+    'process-exit (exit code 1) 2, stopped-shutdown (exit code 0, signal SIGTERM) 1, stopped-requested (exit code 0) 1, stopped-reap (exit unread) 1, other (exit code 1) 1, process-exit (exit code 143, signal 15) 1');
+  assert.equal(managerReapCauses({ current: '', rotated: null }), 'none');
+  assert.equal(managerReapCauses({ current: undefined, rotated: null }), 'unread');
+});
+
+test('the receipt prints the crash, the emitted errors and the reap causes without grading them', async () => {
+  const { seatFaults } = await grade();
+  const faults = seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'TimeoutError', code: null, bearer: null }, emitted: { TimeoutError: 1 } }));
+  const lines = gradeReceipt(timer({ seatFaults: faults, reapCauses: 'process-exit (exit code 1) 1' }));
+  assert.ok(lines.includes('seat crash (not graded): unhandledRejection TimeoutError / code none'));
+  assert.ok(lines.includes('seat emitted errors (not graded): TimeoutError 1'));
+  assert.ok(lines.includes('seat reaped causes (not graded): process-exit (exit code 1) 1'));
+  assert.match(line(lines, 'c'), /: PASS$/);
+});
+
+// Each cause key is matched by the sentence the Manager writes for it, so a changed sentence fails here, not as a silent "other".
+test('each seat reaped cause is still the sentence the Manager writes', async () => {
+  const { reapCauseSentences } = await grade();
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../implementations/manager/src/seat-stop.ts', import.meta.url), 'utf8');
+  const keys = [...source.slice(source.indexOf('const FREE_SLOT_CAUSE_TEXT'), source.indexOf('};', source.indexOf('const FREE_SLOT_CAUSE_TEXT'))).matchAll(/^\s+"([a-z-]+)":/gm)].map(m => m[1]);
+  const stops = [...source.matchAll(/case "(stopped-[a-z]+)":/g)].map(m => m[1]);
+  assert.deepEqual(reapCauseSentences.map(([key]) => key).sort(), [...keys, ...new Set(stops)].sort(), 'every cause the Manager names has a key here');
+  for (const [key, text] of reapCauseSentences) assert.equal(source.split(text).length - 1, 1, `${key}: seat-stop.ts writes "${text}" exactly once`);
+});
+
+// The fixture's own additions only observe: the crash stays a crash with Node's own exit status.
+test('the stand-in seat observes a crash without handling it', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes("process.on('uncaughtExceptionMonitor',"), 'the seat records its crash');
+  assert.ok(!/process\.on\('(uncaughtException|unhandledRejection)',/.test(proof), 'the seat installs no handler that would recover');
+});
+
+// The proof job's exit is decided from the receipt by receiptFails, which the proof calls. A graded claim that failed or was
+// not proven fails the job. NOT CLAIMED, NOT GRADED and "(not graded)" lines never do.
+test('a receipt with a claim not proven fails the job, as a failed claim does', async () => {
+  const { receiptFails } = await grade();
+  assert.equal(receiptFails(gradeReceipt(timer({ rows: steady.map(item => ({ ...item, generation: 'none' })) }))), true, 'NOT PROVEN (c): no reading during the switch');
+  assert.equal(receiptFails(gradeReceipt(timer({ rows: [...steady.slice(0, 6).map(item => ({ ...item, service: 'old' })), row(300)] }))), true, 'NOT PROVEN (b): one target reading only');
+  assert.equal(receiptFails(gradeReceipt(timer({ rows: steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item) }))), true, 'NOT PROVEN (c): an unbracketed gap');
+  assert.equal(receiptFails(gradeReceipt(timer({ queued: { ...queued, seatProcessAtReply: 'gone' } }))), true, 'FAIL (c)');
+  assert.equal(receiptFails(gradeReceipt(app({ noAgent: { ...app().noAgent, disable: 'started' } }))), true, 'FAIL (a3)');
+});
+
+test('the passing receipts, with their claims not made, pass the job', async () => {
+  const { receiptFails } = await grade();
+  const appLines = gradeReceipt(app());
+  assert.ok(appLines.some(text => /^\(a\) .*: NOT CLAIMED/.test(text)) && appLines.includes('(c) continuity: NOT GRADED (no seat on this route)'));
+  assert.equal(receiptFails(appLines), false, 'app: (a) NOT CLAIMED, (c) NOT GRADED');
+  assert.equal(receiptFails(gradeReceipt(app({ route: 'cli' }))), false, 'cli');
+  const timerLines = gradeReceipt(timer({ managerLog: 'unread', seatFaults: { crash: 'unread', emitted: 'unread' }, reapCauses: 'unread' }));
+  assert.ok(timerLines.some(text => text.startsWith('connector: NOT CLAIMED')));
+  assert.equal(receiptFails(timerLines), false, 'timer all PASS, with the not-graded lines unread');
+});
+
+test('the proof decides its exit with receiptFails', async () => {
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('if (receiptFails(graded)) process.exitCode = 1;'));
+  assert.ok(!proof.includes('/: FAIL/.test('), 'no second copy of the decision');
+});
+
+test('the daemon log lines are printed as evidence and never decide a grade', () => {
+  const journal = { 'generation changed': 1, 'activated worker': 0 };
+  const lines = gradeReceipt(timer({ journal }));
+  assert.ok(lines.includes('log evidence (not graded): generation changed 1, activated worker 0 (absent)'));
+  assert.match(line(lines, 'b'), /: PASS$/);
+});
+
+// The seat's own counts of what it received and what it sent. A missing or partial record is not zero, and a reply still
+// being published at the cutoff is inconclusive.
+test('the seat event record reads as closed counts, and a missing or partial record is not zero', async () => {
+  const { seatEvents } = await grade();
+  const full = { received: { queued: 1, later: 1 }, replied: { queued: 1, later: 1 }, publishing: { queued: 0, later: 0 }, publishFailed: 0 };
+  assert.deepEqual(seatEvents(JSON.stringify(full)), { state: 'read', ...full });
+  assert.deepEqual(seatEvents(undefined), { state: 'missing' });
+  assert.deepEqual(seatEvents('{"received":'), { state: 'partial' });
+  assert.deepEqual(seatEvents(JSON.stringify({ received: { queued: 1 } })), { state: 'partial' });
+  assert.deepEqual(seatEvents(JSON.stringify({ ...full, received: { queued: -1, later: 0 } })), { state: 'partial' });
+});
+
+test('the later turn says where it stopped, from the seat record', async () => {
+  const { laterTurnWord } = await grade();
+  const events = (later, replied, publishing = 0) => ({ state: 'read', received: { queued: 1, later }, replied: { queued: 1, later: replied },
+    publishing: { queued: 0, later: publishing }, publishFailed: 0 });
+  for (const [label, record, seen, word] of [
+    ['answered', events(1, 1), 1, 'answered'],
+    ['not received by the seat', events(0, 0), 0, 'not-received'],
+    ['received, not yet sent', events(1, 0), 0, 'not-sent'],
+    ['sent, not seen in time', events(1, 1), 0, 'sent-not-seen'],
+    ['still publishing at the cutoff', events(1, 0, 1), 0, 'inconclusive'],
+    ['the record missing', { state: 'missing' }, 0, 'record-missing'],
+    ['the record partial', { state: 'partial' }, 0, 'record-partial'],
+  ]) assert.equal(laterTurnWord(record, seen), word, label);
+});
+
+test('the Manager adopting the seat is counted from its own unit, and its process and instance print apart', () => {
+  const rows = steady.map(item => ({ ...item, managerProcess: item.at >= 120 ? 'new' : 'same', managerInstance: item.at >= 120 ? 'new' : 'same' }));
+  const lines = gradeReceipt(timer({ rows, journal: { 'adopted the seat': 1 } }));
+  assert.ok(lines.includes('log evidence (not graded): adopted the seat 1'));
+  assert.ok(lines.includes('manager at final: target, process new, instance new'));
+});
+
+// A reading that did not read the seat is never same, and the receipt counts every reading by its word, so a FAIL for a
+// missing field is told apart from a FAIL for a changed seat.
+test('the receipt counts the seat readings by word, and a reading with no agents field and no process pin never passes', () => {
+  const rows = steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item);
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('seat readings: same 5, no-agents-field 2'));
+  assert.doesNotMatch(line(lines, 'c'), /: PASS$/);
+  assert.match(line(lines, 'c'), /: NOT PROVEN \(no agents field at 5 s, and the seat process pin was not read\)$/);
+  assert.ok(gradeReceipt(timer()).includes('seat readings: same 7'));
+});
+
+// Continuity is proven only by readings taken while the service switched to the new worker; a switch no reading caught
+// proves nothing.
+test('continuity is not proven when no reading fell inside the switch', () => {
+  assert.ok(gradeReceipt(timer()).includes('readings during the switch: 2'));
+  const rows = steady.map(item => ({ ...item, generation: 'none' }));
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('readings during the switch: 0'));
+  assert.match(line(lines, 'c'), /: NOT PROVEN \(no reading during the switch\)$/);
+});
+
+// A status answer that carried no agents field is counted on its own line, apart from continuity, so its return shows.
+test('the readings whose status had no agents field are counted on their own line', () => {
+  assert.ok(gradeReceipt(timer()).includes('readings whose status had no agents field: 0'));
+  const rows = steady.map((item, index) => index === 1 || index === 2 ? { ...item, seatLifecycle: 'no-agents-field' } : item);
+  const lines = gradeReceipt(timer({ rows }));
+  assert.ok(lines.includes('readings whose status had no agents field: 2'));
+  assert.doesNotMatch(line(lines, 'c'), /: PASS$/);
+  assert.match(line(lines, 'c'), /: NOT PROVEN \(no agents field at 5 s, and the seat process pin was not read\)$/);
+});
+
+// A reading with no agents field says nothing about the lifecycle. It is bridged, and counts as unread rather than a failure, only
+// when the seat's process pin (pid and start ticks) at that reading equals the pin at the first reading, and the nearest readable
+// readings before and after it are both the same lifecycle. Anything less is not proven, never a pass.
+const gap = (indexes, extra = {}) => steady.map((item, index) => indexes.includes(index) ? { ...item, seatLifecycle: 'no-agents-field', seatPin: 'same', ...extra } : item);
+
+test('readings with no agents field, bracketed by the same lifecycle and the same process pin, are bridged', () => {
+  const lines = gradeReceipt(timer({ rows: gap([1, 2]) }));
+  assert.ok(lines.includes('readings whose status had no agents field: 2'));
+  assert.ok(lines.includes('bridged by process pin: 2'));
+  assert.match(line(lines, 'c'), /: PASS$/);
+  assert.ok(gradeReceipt(timer()).includes('bridged by process pin: 0'));
+});
+
+test('a process pin that changed inside the gap fails continuity', () => {
+  const rows = gap([1, 2]).map((item, index) => index === 2 ? { ...item, seatPin: 'changed' } : item);
+  const lines = gradeReceipt(timer({ rows }));
+  assert.match(line(lines, 'c'), /: FAIL \(seat process pin changed at 15 s\)$/);
+  assert.ok(lines.includes('bridged by process pin: 1'));
+});
+
+test('a gap at the end, or at the start, is not proven', () => {
+  assert.match(line(gradeReceipt(timer({ rows: gap([5, 6]) })), 'c'), /: NOT PROVEN \(no agents field at 120 s, with no readable seat reading after it\)$/);
+  assert.match(line(gradeReceipt(timer({ rows: gap([0, 1]) })), 'c'), /: NOT PROVEN \(no agents field at 0 s, with no readable seat reading before it\)$/);
+});
+
+test('a gap whose pin could not be read is not proven, and a neighbour that is not the same lifecycle still fails', () => {
+  assert.match(line(gradeReceipt(timer({ rows: gap([2], { seatPin: 'unread' }) })), 'c'), /: NOT PROVEN \(no agents field at 15 s, and the seat process pin was not read\)$/);
+  const changedAfter = gap([2]).map((item, index) => index === 3 ? { ...item, seatLifecycle: 'changed' } : item);
+  assert.match(line(gradeReceipt(timer({ rows: changedAfter })), 'c'), /: FAIL \(seat lifecycle changed at 30 s\)$/);
+  const gone = gap([2], { seatAlive: 'no' });
+  assert.match(line(gradeReceipt(timer({ rows: gone })), 'c'), /: FAIL \(seat not alive at 15 s\)$/);
+});
+
+test('a bridged gap never hides a failure elsewhere', () => {
+  const lines = gradeReceipt(timer({ rows: gap([1, 2]), queued: { ...queued, seatProcessAtReply: 'gone' } }));
+  assert.match(line(lines, 'c'), /: FAIL \(seat process gone at the reply; seat exit: unread\)$/);
+  const absent = gap([1]).map((item, index) => index === 4 ? { ...item, seatLifecycle: 'absent' } : item);
+  assert.match(line(gradeReceipt(timer({ rows: absent })), 'c'), /: FAIL \(seat lifecycle absent at 60 s\)$/);
+});
+
+// The proof reads the pin at each reading against the first reading's, as a closed word.
+test('the seat process pin reads as same, changed or unread against the first reading', async () => {
+  const { seatPinWord } = await grade();
+  const first = { pid: '7', startTicks: '100' };
+  assert.equal(seatPinWord(first, { pid: '7', startTicks: '100' }), 'same');
+  assert.equal(seatPinWord(first, { pid: '7', startTicks: '200' }), 'changed');
+  assert.equal(seatPinWord(first, null), 'changed', 'the process is gone');
+  assert.equal(seatPinWord(first, undefined), 'unread', 'its identity could not be read');
+  assert.equal(seatPinWord(null, { pid: '7', startTicks: '100' }), 'unread', 'no pin at the first reading');
+});
+
+// The run record is the one record of an install: the legacy receipt files may be absent or say something else.
+test('the versions part passes on the run record alone, whatever the legacy receipt files say', () => {
+  const run = { packageAfter: 'N+1', runOutcome: 'installed', runBefore: 'N', runAfter: 'N+1', lastInstalled: 'this-run' };
+  assert.match(line(gradeReceipt(timer({ install: run })), 'b'), /: PASS$/, 'legacy files absent');
+  const disagreeing = { ...run, receiptPhase: 'failed', receiptFrom: 'other', receiptTo: 'other', applied: 'absent' };
+  assert.match(line(gradeReceipt(timer({ install: disagreeing })), 'b'), /: PASS$/, 'legacy files disagree');
+});
+
+// The last-installed pointer must name this route's own run. Absent, unreadable or another run's is not this install.
+test('the versions part needs the last-installed pointer to name this run', () => {
+  for (const value of ['absent', 'other', 'unreadable']) {
+    assert.match(line(gradeReceipt(timer({ install: { ...installed, lastInstalled: value } })), 'b'), failing(`last installed: ${value}`), value);
+  }
+});

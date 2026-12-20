@@ -45,7 +45,7 @@ export interface McpApplyRequest {
 /** The connector proved nothing was written. `reason` is one of the fixed reasons a cell may give. */
 export class McpRefused extends Error {
   override readonly name = "McpRefused";
-  constructor(readonly reason: Extract<McpChangeReason, "field-unsupported" | "exists" | "stale-replace" | "not-found" | "locked" | "consent" | "stopping" | "busy" | "full">) {
+  constructor(readonly reason: Extract<McpChangeReason, "field-unsupported" | "exists" | "stale-replace" | "stale" | "not-found" | "locked" | "consent" | "stopping" | "busy" | "full">) {
     super(`refused (${reason})`);
   }
 }

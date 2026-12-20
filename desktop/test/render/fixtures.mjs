@@ -81,7 +81,7 @@ export function nativeStub(scenario) {
     async invoke(command, args) {
       if (command === "app_update_check") {
         state.appChecks = [...(state.appChecks ?? []), { manual: args?.manual === true }];
-        if (state.nativeCheckError) throw new Error("Native check unavailable");
+        if (state.nativeCheckError) throw typeof state.nativeCheckError === "string" ? state.nativeCheckError : new Error("Native check unavailable");
         if (state.nativeCheckPending) await new Promise(() => {});
         if (state.nativeManualCheckHold && args?.manual === true) await new Promise(resolve => { window.__releaseCheck = resolve; });
         // A cell can model the updater learning of a release only when someone checks by hand.
@@ -92,7 +92,7 @@ export function nativeStub(scenario) {
       // one, a rejection, or an outcome kept and handed out again on later asks. Counts every kind. Other cells keep the
       // bare record of today's reader.
       if (command === "app_update_receipt") {
-        if (!state.resultScript) return state.appReceipt;
+        if (!state.resultScript) { state.receiptReads = (state.receiptReads ?? 0) + 1; if (state.bareReceiptError) throw state.bareReceiptError; return state.appReceipt; }
         state.resultAsks = (state.resultAsks ?? 0) + 1;
         let next = state.resultScript.length > 1 ? state.resultScript.shift() : state.resultScript[0];
         // An entry can move the app on as it answers: { answer, set } applies `set` to the stub's state first.
@@ -182,7 +182,21 @@ export function nativeStub(scenario) {
         return ok({ version: "0.156.0", machine: state.aboutMachine ?? "Studio-Mac", platform: state.platform ?? "darwin", arch: state.arch ?? "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
       if (request.op === "command-line") return ok({ launchers: [] });
-      if (request.op === "update-policy") { if (state.policyError) throw new Error("Preference unavailable"); if (request.auto !== undefined) state.autoUpdates = request.auto; if (request.notify !== undefined) state.update = { ...state.update, notify: request.notify }; return ok({ auto: state.autoUpdates !== false, notify: state.update?.notify !== false }); }
+      if (request.op === "update-policy") {
+        if (request.auto !== undefined) state.policyWrites = (state.policyWrites ?? 0) + 1;
+        else state.policyReads = (state.policyReads ?? 0) + 1;
+        if (state.linuxPolicyResponse) {
+          if (request.auto !== undefined && state.policyWriteError) throw state.policyWriteError;
+          if (state.policyError) throw typeof state.policyError === "string" ? state.policyError : new Error("Preference unavailable");
+          if (request.auto !== undefined) state.linuxPolicy = request.auto ? "on" : "off";
+          if (request.notify !== undefined) state.update = { ...state.update, notify: request.notify };
+          return ok({ v: 1, policy: state.linuxPolicy ?? "on", schedule: state.linuxSchedule ?? "scheduled", notify: state.update?.notify !== false });
+        }
+        if (state.policyError) throw new Error("Preference unavailable");
+        if (request.auto !== undefined) state.autoUpdates = request.auto;
+        if (request.notify !== undefined) state.update = { ...state.update, notify: request.notify };
+        return ok({ auto: state.autoUpdates !== false, notify: state.update?.notify !== false });
+      }
       // The bridge answers update-latest before it looks for the service, as bin/daemon/desktop.ts does.
       if (request.op === "update-latest") {
         state.releaseChecks = (state.releaseChecks ?? 0) + 1;
@@ -6352,3 +6366,6 @@ for (const ready of [true, false]) scenarios.push({
     assert.deepEqual(await page.evaluate(ops => window.__renderState.daemonOps.filter(op => ops.includes(op)), forbidden), []);
   },
 });
+
+import { linuxUpdateScenarios } from "./linux-update-scenarios.mjs";
+scenarios.push(...linuxUpdateScenarios);

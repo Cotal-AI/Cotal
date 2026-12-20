@@ -153,13 +153,16 @@ function connectedSessions(host: NativeHost, current: string) {
     let cursor = q.position === undefined ? undefined : q.position.slice(1) || undefined;
     if (phase !== "a" && phase !== "b") throw new Error("the page position is not one this connector issued");
     const items: NativeSessionRow[] = [];
+    // The lookup changes only once the lane admits this page; until then the page's own rows are held here.
+    const seen = new Map<string, { nativeId: string; archived: boolean; active: boolean }>();
     const add = (t: unknown, archived: boolean, own = false): void => {
       const nativeId = (t as { id?: unknown } | null)?.id;
       if (typeof nativeId !== "string" || (!own && nativeId === current)) return;
       const id = idOf("sessions", nativeId);
-      const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (rows.has(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
+      const listed = (p: string): boolean => rows.has(p) || seen.has(p);
+      const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (listed(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
       if (!row) return;
-      rows.set(id, { nativeId, archived, active: row.state === "active" });
+      seen.set(id, { nativeId, archived, active: row.state === "active" });
       row.actions = own ? [] : archived ? [{ action: "session-unarchive", availability: "enabled" }]
         : row.state === "active" ? [{ action: "session-archive", availability: "locked", reason: "Codex reports this session running" }]
         : [{ action: "session-archive", availability: "enabled" }];
@@ -181,7 +184,8 @@ function connectedSessions(host: NativeHost, current: string) {
       else phase = "b";
     }
     // Another Codex can change these sessions without telling this process: bind pages to the rows.
-    return { snapshot: idOf("sessions-snapshot", JSON.stringify(items)), items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }) };
+    const commit = (): void => { for (const [id, r] of seen) rows.set(id, r); };
+    return { snapshot: idOf("sessions-snapshot", JSON.stringify(items)), items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }), commit };
   }
 
   async function history(q: NativeReadQuery): Promise<NativeReadPage> {

@@ -364,16 +364,34 @@ panel leaves it unlabeled. These rows are read-only. To enable, disable or recon
 install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the seat: the mods API
 does not offer those changes to a plugin.
 
-From Cotal Cloud the owner can add an MCP server to a structured seat's running session with
-`mcp-change`, and remove one Cotal added. Claude Code reports whether it added or removed the server,
-and Cotal reports that; a server Claude Code registered but could not connect is reported as added,
-with its connection failed. Cotal may replace a server it added itself, after the owner confirms that
-row. A server of the same name that Claude Code runs from anywhere else is never replaced. If Claude
-Code's answer to a change cannot be read, the seat takes no more changes until it restarts.
-A seat launched with exclusive MCP runs only the servers its launch names, so it takes none from
-Cloud. Claude Code keeps enable and disable per project, so Cotal does not offer them. Values are sent as
-typed: a value containing `${` is refused, because Claude Code would expand it, and a reference to a
-variable is not offered. Saved changes and changes on an interactive seat are not offered yet.
+From Cotal Cloud the owner can add an MCP server to a Claude Code seat that Cotal launched, and
+remove one Cotal added there, once the computer's user has run `cotal host mcp allow`.
+
+- A saved server goes into a file in the seat's private folder. Claude Code never reads that file: at
+  the next start of this seat, Cotal checks each saved server again and passes Claude Code a private
+  copy of the ones that still pass. A server is left out when the consent is off, when it names a
+  variable the launch no longer passes, when it no longer meets the rules, or when the launch runs a
+  server of that name itself; its row in **MCP servers** says why. Both seat modes offer saved
+  changes. The file is removed with the seat on a best-effort basis, a new spawn of the same name
+  starts empty, and Cotal never writes the person's own Claude config.
+- A structured seat can also add or remove a server for the running session. Claude Code reports
+  whether it added or removed the server, and Cotal reports that; a server Claude Code registered but
+  could not connect is reported as added, with its connection failed. If Claude Code's answer to a
+  session change cannot be read, the seat takes no more session changes until it restarts.
+
+Cotal may replace a server it added itself, after the owner confirms that row. A server of the same
+name that Claude Code runs from anywhere else is never replaced. Claude Code keeps enable and disable
+per project, so Cotal does not offer them. A value containing `${` is refused, because Claude Code
+would expand it. A saved server may name a variable from the seat's approved `spawn.env` that Claude
+Code receives; any other variable is refused, and a session change takes no variable. A `stdio`
+server runs as your computer account with the seat's environment, so this is not secret isolation.
+A saved server can be added only while the seat reads Claude Code's complete server list, and it is
+removed through its saved row. A seat launched with exclusive MCP, `--strict-mcp-config` included,
+runs only the servers its launch names, so it gets no seat file and takes no server from Cloud. A
+Claude you connected yourself has no seat file either, and saved servers are not offered on Windows.
+If the seat's file or its folders are not private, or the file holds more than 256 servers or more
+than 256 KiB as Cotal writes it, saved servers stop until the computer's user removes the file. Saved rows stay listed and removable while
+Claude Code's own list is unavailable.
 
 On Claude Code 2.1.333 or later the interactive seat also lists conversation points: each prompt after
 the first that the conversation can return to. The owner can preview a point, then restore it.
@@ -387,7 +405,8 @@ an updated list on request without sending a change notice. It can also keep rep
 after a stdio server exits, even on a fresh read. Check the server on its host when diagnosing a
 connection. If Claude Code omits a transport, the panel leaves it unlabeled.
 
-MCP stays read-only in Cloud Session. Claude Code 2.1.332 reconnects by server name. The native
+The native MCP actions (enable, disable, reconnect and sign-in) stay read-only for Claude Code in
+Cloud Session. Claude Code 2.1.332 reconnects by server name. The native
 request cannot check that the name still refers to the registration the owner inspected, even
 when the original server was configured at launch.
 

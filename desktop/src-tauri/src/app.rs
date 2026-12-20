@@ -141,7 +141,16 @@ async fn daemon_request(
 pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event: Option<Channel<Value>>, _activity: Option<crate::app_activity::Request>) -> Result<Value, String> {
     let is_watch = request.is_watch();
     request.validate()?;
+    #[cfg(target_os = "linux")]
+    if crate::linux_update::packaged() {
+        if let DesktopRequest::UpdatePolicy { auto, .. } = &request {
+            let (policy, schedule) = crate::linux_update::preference(*auto).await?;
+            return Ok(serde_json::json!({"v":1,"event":"result","ok":true,"result":{"v":1,"policy":policy.word(),"schedule":schedule.word(),"notify":true}}));
+        }
+    }
     let operation = match &request {
+        #[cfg(target_os = "linux")]
+        DesktopRequest::About { .. } => "about",
         DesktopRequest::Status {} | DesktopRequest::StatusWatch {} => "status",
         DesktopRequest::Setup { .. } => "setup",
         DesktopRequest::AgentTerminal { .. } => "agent-terminal",
@@ -413,6 +422,8 @@ pub(crate) async fn run_held(app: &AppHandle, request: DesktopRequest, on_event:
     if read.as_ref().is_some_and(|read| read.while_live(|| ()).is_none()) { return Ok(cancelled_read()); }
     let mut frame = frame?;
     if frame.get("ok").and_then(Value::as_bool) == Some(true) {
+        #[cfg(target_os = "linux")]
+        if operation == "about" && crate::linux_update::packaged() { frame["result"]["version"] = Value::String(app.package_info().version.to_string()); }
         if operation == "agent-terminal" { return launch_agent_terminal(&mut frame).await; }
         if operation == "status" && !is_watch { frame["result"]["agentTerminal"] = Value::Bool(terminal_available().await); }
     }
