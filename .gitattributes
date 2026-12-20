@@ -15,6 +15,14 @@ packages/workspace/native/node-sdk.json text eol=lf
 packages/workspace/scripts/build-native.mjs text eol=lf
 packages/workspace/scripts/native-contract.mjs text eol=lf
 
+# The vendored OpenCode tree, its patches and its type excerpts are hashed byte for byte against
+# UPSTREAM.json by implementations/tui/scripts/check-vendor.mjs, which the package's build runs
+# first. Without these rules a CRLF checkout rewrites all 86 of them, the vendor check fails, and
+# `pnpm -r build` stops there, so nothing after it in the build order compiles on Windows.
+implementations/tui/vendor/** text eol=lf
+implementations/tui/patches/** text eol=lf
+implementations/tui/types/** text eol=lf
+
 # The reviewed upstream NSIS template is digest-pinned before applying the service guard.
 desktop/src-tauri/installers/tauri-2.12.4.nsi text eol=lf
 
