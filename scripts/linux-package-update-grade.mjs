@@ -128,11 +128,11 @@ const seatBearerWords = new Set(bearerFailures.map(([word]) => word));
 export const seatFrameFiles = {
   core: new Set([
     'account-claims.js', 'acls.js', 'advisory-lock.js', 'agent-command-list.js', 'agent-contract.js', 'agent-endpoint-schema.js',
-    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-native-schema.js', 'agent-queue-schema.js', 'agui-kind.js',
+    'agent-endpoint.js', 'agent-file.js', 'agent-identity.js', 'agent-mcp-schema.js', 'agent-native-schema.js', 'agent-queue-schema.js', 'agui-kind.js',
     'anycast-requests.js', 'artifact-index-stores.js', 'artifact-permissions.js', 'artifact-store.js', 'artifact.js',
     'artifacts-client.js', 'artifacts-contract.js', 'artifacts-direct-client.js', 'auth-provider.js',
     'authority-store-config.js', 'backup-config.js', 'backup.js', 'base64url.js', 'broker-floor.js', 'broker-identity.js',
-    'broker-tls.js', 'browser-control.js', 'browser-validators-build.js', 'canonical-json.js', 'canonical.js',
+    'broker-protected.js', 'broker-tls.js', 'browser-control.js', 'browser-validators-build.js', 'canonical-json.js', 'canonical.js',
     'channel-grants.js', 'channel-policy.js', 'channels.js', 'checkpoint-answer.js', 'cleanup.js', 'command.js',
     'connection-cleanup.js', 'connector-config.js', 'connector-setup.js', 'connector.js', 'contract-manifest.js',
     'contract-validator.js', 'control-exchange.js', 'conversation-approval.js', 'conversation-selection.js',
@@ -152,7 +152,7 @@ export const seatFrameFiles = {
     'endpoint-lifecycle-state.js', 'endpoint-liveness.js', 'endpoint-messages.js', 'endpoint-messaging.js',
     'endpoint-options.js', 'endpoint-parts.js', 'endpoint-presence.js', 'endpoint-principal-serve.js', 'endpoint-provenance.js',
     'endpoint-provisioning.js', 'endpoint-publish-denial.js', 'endpoint-receipt.js', 'endpoint-reconcile.js',
-    'endpoint-reconnect.js', 'endpoint-records.js', 'endpoint-reply-waits.js', 'endpoint-schema-diff.js', 'endpoint-serve-kv.js',
+    'endpoint-reconnect.js', 'endpoint-records.js', 'endpoint-reply-waits.js', 'endpoint-schema-diff.js', 'endpoint-sealed.js', 'endpoint-serve-kv.js',
     'endpoint-serve.js', 'endpoint-service-grant.js', 'endpoint-service-replies.js', 'endpoint-service-spec.js',
     'endpoint-service.js', 'endpoint-session-rail.js', 'endpoint-session.js', 'endpoint-signing.js', 'endpoint-subjects.js',
     'endpoint-subscriptions.js', 'endpoint-supervisor.js', 'endpoint-traits.js', 'endpoint-verbs.js', 'endpoint-virtual.js',
