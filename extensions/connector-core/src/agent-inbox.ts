@@ -852,8 +852,8 @@ export class AgentInbox {
     if (first && outcome.reason !== "daemon-busy") this.handleEndpointWarning(new Error(outcome.detail));
   }
 
-  /** Return held role requests with no take in flight to the queue, for another holder to take. */
-  releaseHeld(): void { for (const p of this.gated.filter((h) => h.taking === undefined)) { this.dropGated(p); try { p.nak?.(); } catch { /* redelivered after the ack wait */ } } }
+  /** Return held role requests with no take in flight and none recorded to the queue; a taken one stays. */
+  releaseHeld(): void { for (const p of this.gated.filter((h) => h.taking === undefined && !h.takenOnce)) { this.dropGated(p); try { p.nak?.(); } catch { /* redelivered after the ack wait */ } } }
 
   /** Forget a role request whose take was refused or whose copy ran out. It is never acked: a
    *  cancelled one is gone already, and one another holder took must stay with that holder. */

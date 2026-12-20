@@ -33,7 +33,7 @@ import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortf
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
-import { adoptOnDemandRole, claimsOnDemand, queuedRole, refreshQueued, ROLE_POLL_MS } from "./role-queue.js";
+import { adoptOnDemandRole, claimsOnDemand, queuedRole, refreshQueued, watchQueue } from "./role-queue.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
 
@@ -484,10 +484,10 @@ async function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): P
     const stopped = () => finish(false);
     const abort = () => finish(false);
     const timer = setTimeout(() => finish(false), ms);
-    const looking = onDemand ? setInterval(() => void refreshQueued(agent).then(check), ROLE_POLL_MS) : undefined;
+    const looking = onDemand ? watchQueue(agent, () => true, check) : undefined;
     function finish(woke: boolean) {
       clearTimeout(timer);
-      clearInterval(looking);
+      looking?.();
       agent.off("incoming", check);
       agent.off("mention-wake", mentioned);
       agent.off("stopping", stopped);
@@ -558,6 +558,7 @@ function registerRoutedGatewayTools(
         }
         const c = await host.find(account, connection_id);
         if (!c) return connectionRequired(host, account);
+        await adoptOnDemandRole(c.agent);
         // A tool the host did not grant this connection, or whose capability its credential lacks.
         const own = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === spec.name);
         if (!own) return refuse(`${spec.name} is not available on this connection.`);
@@ -638,11 +639,8 @@ export function registerCotalGatewayTools(
     };
     // A role holder claims nothing until its reader reads, so the queue itself is what wakes it: looked
     // at while a reader is attached and no read or wait holds the connection, and never claimed here.
-    const looking = c.config.role === undefined ? undefined : setInterval(() => {
-      if (c.agent.stopping || signalled.has(c.agent) || (holding.get(c.agent) ?? 0) > 0 || wake.ready?.(c) === false) return;
-      void refreshQueued(c.agent).then(fire);
-    }, ROLE_POLL_MS);
-    looking?.unref();
+    const looking = c.config.role === undefined ? undefined : watchQueue(c.agent,
+      () => !signalled.has(c.agent) && (holding.get(c.agent) ?? 0) === 0 && wake.ready?.(c) !== false, fire);
     const replay = (fireNow = true) => {
       // A previous reader may have exited, or an inline handoff has settled.
       signalled.delete(c.agent);
@@ -653,7 +651,7 @@ export function registerCotalGatewayTools(
     c.agent.on("incoming", fire);
     c.agent.on("mention-wake", fire);
     c.agent.once("stopping", () => {
-      clearInterval(looking);
+      looking?.();
       watched.delete(c);
       c.agent.off("incoming", fire);
       c.agent.off("mention-wake", fire);
@@ -894,6 +892,7 @@ export function registerCotalGatewayTools(
       }
       const c = await host.find(account, connection_id);
       if (!c) return connectionRequired(host, account);
+      await adoptOnDemandRole(c.agent);
       const inbox = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === "cotal_inbox");
       if (!inbox) return refuse("cotal_wait is not available on this connection.");
       const limit = seconds ?? waitSeconds;

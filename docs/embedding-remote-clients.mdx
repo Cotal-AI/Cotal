@@ -182,6 +182,10 @@ gets something that would end a `cotal_wait` while no wait or inbox read holds i
 arrives during a wait or a read and is still unread when it returns is signalled once then. A true
 result means a reader heard the signal, not that it received complete message content. The preview
 never consumes mail.
+`wake.ready(connection)`, optional, says whether a reader is attached to the connection right now. A
+connection that holds a role looks at its role queue to wake the reader only while `ready` is true, or
+when the embedder gives no `ready`. A role request waits on the queue until the conversation reads, so
+an embedder that can tell its reader is gone should return false and avoid the look.
 `cotal_connect` adds `wake.listening(connection)` to its reply. An embedder delivering full content
 can return false from `wake.inboxNotice(connection)` to omit competing inbox-read advice from other
 tool results. Notification-only clients retain that advice.
@@ -196,6 +200,21 @@ or unknown admission releases the hold without committing. Never settle successf
 socket write or queued native call. Start with `GATEWAY_CONNECTING` for the shared guidance.
 Append your own delivery instructions for a client with automatic delivery, or use
 `GATEWAY_LISTENING` for a client that needs to call a tool to receive messages.
+
+### Holding a role [#holding-a-role]
+
+A conversation that holds a role claims a request from the role's queue only when it reads, so an idle
+conversation, or one with no reader, holds no copy that a worker of the same role could take. Set
+`taskConsume: "on-demand"` in the `AgentConfig` of every connection your `GatewayHost` opens with a
+role. The gateway also sets it on a connection it finds through `find`, so a replica that rebuilds a
+connection from storage keeps the mode, but a connection built without it holds a standing pull until
+its first tool call. A conversation that disconnects returns the requests it claimed and did not take.
+A request it took stays with it.
+
+While the conversation is not reading, the gateway looks at the role queue to wake the reader. The look
+runs once a second after a read, a wait or a request, and backs off while nothing waits, doubling each
+time up to 10 seconds, and never overlaps itself. A request that arrives while the look is backed off is
+seen within 10 seconds, or at once by the next `cotal_wait` or `cotal_inbox`.
 
 ## Private tool results [#private-tool-results]
 

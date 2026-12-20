@@ -128,8 +128,8 @@ export interface LogicPort {
   readonly call: {
     /** Claim up to `max` waiting role requests, which then arrive like any delivery. Returns how many came. */
     pullRole(max?: number): Promise<number>;
-    /** Claim role requests on demand from now on instead of keeping a pull open. */
-    useOnDemandRole(): Promise<void>;
+    /** Claim role requests on demand from now on instead of keeping a pull open. Returns whether it switched. */
+    useOnDemandRole(): Promise<boolean>;
     readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined>;
     joinChannel(channel: string): Promise<{ joined: boolean; backfilled: number; durable: boolean; reason?: string }>;
     leaveChannel(channel: string, legacyDiscoveryMessage?: string): Promise<{ left: boolean }>;

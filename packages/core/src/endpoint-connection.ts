@@ -1133,6 +1133,7 @@ export class EndpointConnection {
       // Flush UNSUBs from closed pull consumers before sending -NAK so nats-server cannot re-deliver to this socket.
       const flush = () => (onDemand ? withDeadline(nc.flush(), 2_000, () => new Error("flush")) : nc.flush()).catch(() => {});
       await flush();
+      await this.parts.consumers.pullsSettled(2_000);
       const naks = [...this.conn.pendingDurableNaks];
       this.conn.pendingDurableNaks.clear();
       for (const nak of naks) {

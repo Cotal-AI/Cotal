@@ -14,6 +14,15 @@
  * GAL7  a copy that was taken is never returned: not when a clearing read exits, not when the conversation stops.
  * GAL8  stopping returns copies only for an on-demand conversation: a continuous worker keeps them unless
  *       it is handed off.
+ * GAL9  a request shown in part, a take that outlived its link and a read that exited after its take are
+ *       not returned to the queue, by disconnect, by a release or by a rebind.
+ * GAL10 a request a holder returned to the queue is seen by the sole other holder: it is woken and its
+ *       cotal_wait returns the request, and the consumer's own counts do not show it as waiting.
+ * GAL11 a connection a host found again, without a connect, claims on demand, and a switch that races the
+ *       opening of a standing pull ends with no standing pull.
+ * GAL12 the queue look backs off while nothing waits, never overlaps itself, and starts over on a request.
+ * GAL13 a claim waits for nothing when another holder holds the only copy, a pull ends with its endpoint,
+ *       a refused head does not read as an empty queue, and an open-mesh copy can be returned.
  *
  * Run: pnpm smoke:gateway-anycast-liveness:auth   (needs `nats-server` 2.15 or newer on PATH; local-only)
  */
@@ -23,6 +32,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { JetStreamManager } from "@nats-io/jetstream";
+import { nanos } from "@nats-io/transport-node";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -31,7 +41,7 @@ import {
   seedChannelRegistry, serverConfig, setupSpaceStreams, taskDurable, taskStream,
 } from "../../../packages/core/dist/index.js";
 import { MeshAgent, type InboxItem } from "../src/agent.js";
-import { readRole } from "../src/role-queue.js";
+import { adoptOnDemandRole, readRole, refreshQueued } from "../src/role-queue.js";
 import type { AgentConfig } from "../src/config.js";
 import { cotalToolSpecs, type CotalToolSpec } from "../src/tool-specs.js";
 import { registerCotalGatewayTools, type GatewayConnection, type GatewayWake } from "../src/gateway.js";
@@ -118,8 +128,10 @@ try {
   };
 
   // A gateway conversation over a real MCP client, on an in-memory transport.
-  const mkConversation = async (name: string, wake?: Partial<GatewayWake> & { signals?: number[] }, role = ROLE) => {
-    const seat = await mkSeat(name, role, "on-demand");
+  // `found` is a connection a host looked up again and never connected through here: its configuration says
+  // nothing about on-demand, and the first tool call is its first contact with the gateway.
+  const mkConversation = async (name: string, wake?: Partial<GatewayWake> & { signals?: number[] }, role = ROLE, found = false, beforeStart?: (agent: MeshAgent) => void) => {
+    const seat = await mkSeat(name, role, found ? undefined : "on-demand", beforeStart);
     const conn: GatewayConnection = { id: `conn-${name}`, agent: seat.agent, config: seat.config };
     const server = new McpServer({ name, version: "0" });
     const signals: number[] = wake?.signals ?? [];
@@ -131,7 +143,7 @@ try {
     await server.connect(serverSide);
     await client.connect(clientSide);
     stops.push(() => client.close());
-    await client.callTool({ name: "cotal_connect", arguments: { name } });
+    if (!found) await client.callTool({ name: "cotal_connect", arguments: { name } });
     const call = async (tool: string, args: Record<string, unknown> = {}) => {
       const r = await client.callTool({ name: tool, arguments: { connection_id: conn.id, ...args } });
       return (r.content as { text?: string }[]).map((c) => c.text ?? "").join("\n");
@@ -210,8 +222,8 @@ try {
   check("GAL5d its status reads taken by the conversation", st5.text.includes(`taken by gal_idle (${idle.id})`), st5.text);
   await idle.agent.stop();
 
-  // ── GAL3: an on-demand conversation that stops returns a copy it holds at once ──────────────
-  console.log("[GAL3] a conversation that stops holding an untaken copy returns it at once");
+  // ── GAL3: a conversation that disconnects returns a copy it holds at once ──────────────────
+  console.log("[GAL3] a conversation that disconnects holding an untaken copy returns it at once");
   const holder = await mkConversation("gal_holder");
   await send("held at disconnect");
   await until(async () => (await queue()).pending === 1 || undefined);
@@ -221,10 +233,10 @@ try {
   check("GAL3a the conversation holds one untaken copy, unacked at the broker", pulled3 === 1 && got3 === true && q3.ackPending === 1, { pulled3, q3 });
   taken.length = 0;
   const left = Date.now();
-  await holder.agent.stop();
+  const bye3 = await holder.call("cotal_disconnect");
   const rescuer = await mkWorker("gal_rescuer");
   const rescued = await until(() => taken.find((t) => t.text === "held at disconnect"), 8_000);
-  check("GAL3b a worker takes the copy within the bound after the stop, not after the 60 s ack wait", rescued !== undefined && rescued.at - left < FAST * 3, { ms: rescued && rescued.at - left });
+  check("GAL3b cotal_disconnect returned it: a worker takes it within the bound, not after the 60 s ack wait", bye3.startsWith("Disconnected") && rescued !== undefined && rescued.at - left < FAST * 3, { bye3, ms: rescued && rescued.at - left });
   const q3b = await until(async () => { const q = await queue(); return q.ackPending === 0 && q.pending === 0 ? q : undefined; });
   check("GAL3c it was taken once and nothing is left unacked", q3b !== undefined && taken.filter((t) => t.text === "held at disconnect").length === 1, { q: await queue(), taken: taken.length });
   await rescuer.agent.stop();
@@ -294,11 +306,11 @@ try {
   const q7b = await queue(R7);
   check("GAL7b a clearing read that exits does not return the taken copy", q7b.ackPending === 1 && q7b.redelivered === 0 && q7b.pending === 0 && taker.agent.inboxCount() === 1, q7b);
   taken.length = 0;
-  await taker.agent.stop();
+  const bye7 = await taker.call("cotal_disconnect");
   const second7 = await mkWorker("gal_second7", R7);
   await sleep(4_000);
   const q7c = await queue(R7);
-  check("GAL7c after the stop no second holder has it within four seconds", !taken.some((t) => t.text === "taken then abandoned") && q7c.ackPending === 1 && q7c.redelivered === 0 && q7c.pending === 0, { taken: taken.length, q7c });
+  check("GAL7c after cotal_disconnect no second holder has it within four seconds", bye7.startsWith("Disconnected") && !taken.some((t) => t.text === "taken then abandoned") && q7c.ackPending === 1 && q7c.redelivered === 0 && q7c.pending === 0, { taken: taken.length, q7c });
   const st7 = await sender.tool("cotal_anycast").run(sender.agent, sender.config, { seq: sent7.ack.seq });
   check("GAL7d its sender got exactly one take notice and the status still names the conversation", notices7().length === 1 && st7.text.includes(`taken by gal_taker (${taker.id})`), { notices: notices7().length, status: st7.text });
   await second7.agent.stop();
@@ -330,6 +342,239 @@ try {
   check("GAL8b a continuous worker that stops keeps its copy: it is still unacked and no worker has it four seconds on",
     q8b.ackPending === 1 && !taken.some((t) => t.text === "kept at stop") && q8c.ackPending === 1 && q8c.redelivered === 0, { q8b, q8c, taken: taken.length });
   await heir8.agent.stop();
+
+  const notices = (seq: number) => sender.agent.peekInbox().filter((i) => i.notice === "anycast" && i.text.includes(`(seq ${seq})`)).length;
+  const settle = (ms = 4_000) => sleep(ms);
+
+  // ── GAL9: a taken copy is not returned by a part read, an aborted read or a regate ─────────
+  console.log("[GAL9] a request shown in part, an aborted read after its take and a regated copy are not returned");
+  const R9a = "gal_part";
+  const parter = await mkConversation("gal_parter", undefined, R9a);
+  const sent9a = await send(`in parts ${"p".repeat(60_000)}`, R9a);
+  await until(async () => (await queue(R9a)).pending === 1 || undefined);
+  const part1 = await parter.call("cotal_inbox");
+  const note9a = await until(() => notices(sent9a.ack.seq) > 0 || undefined);
+  check("GAL9a the first read shows the first part of the request and its sender got the take notice", part1.includes("in parts") && part1.includes("part") && note9a === true, part1.slice(0, 200));
+  taken.length = 0;
+  const bye9a = await parter.call("cotal_disconnect");
+  const worker9a = await mkWorker("gal_worker9a", R9a);
+  await settle();
+  const q9a = await queue(R9a);
+  check("GAL9b disconnecting after a part was shown does not return it: still unacked, never redelivered, no second holder", bye9a.startsWith("Disconnected") && q9a.ackPending === 1 && q9a.redelivered === 0 && q9a.pending === 0 && taken.length === 0 && notices(sent9a.ack.seq) === 1, { q9a, taken: taken.length, notices: notices(sent9a.ack.seq) });
+  await worker9a.agent.stop();
+
+  const R9b = "gal_abort";
+  const aborter = await mkConversation("gal_aborter", undefined, R9b);
+  const sent9b = await send("read aborted after its take", R9b);
+  await until(async () => (await queue(R9b)).pending === 1 || undefined);
+  const gone = new AbortController();
+  const takeChosen = aborter.agent.takeChosen.bind(aborter.agent);
+  aborter.agent.takeChosen = async (...a: Parameters<typeof takeChosen>) => { const shown = await takeChosen(...a); gone.abort(); return shown; };
+  const aborted = await aborter.tool("cotal_inbox").run(aborter.agent, aborter.config, {}, { signal: gone.signal });
+  aborter.agent.takeChosen = takeChosen;
+  const note9b = await until(() => notices(sent9b.ack.seq) > 0 || undefined);
+  check("GAL9c the read was aborted after its take was recorded, so the request stays buffered and unacked", note9b === true && aborter.agent.inboxCount() === 1 && (await queue(R9b)).ackPending === 1, { aborted: aborted.text.slice(0, 120), count: aborter.agent.inboxCount() });
+  taken.length = 0;
+  await aborter.call("cotal_disconnect");
+  const worker9b = await mkWorker("gal_worker9b", R9b);
+  await settle();
+  const q9b = await queue(R9b);
+  check("GAL9d disconnecting after the aborted read does not return it either", q9b.ackPending === 1 && q9b.redelivered === 0 && taken.length === 0 && notices(sent9b.ack.seq) === 1, { q9b, taken: taken.length });
+  await worker9b.agent.stop();
+
+  const R9c = "gal_regate";
+  const regater = await mkConversation("gal_regater", undefined, R9c);
+  await jsm.consumers.update(taskStream(space), taskDurable(R9c), { ack_wait: nanos(2_000) });
+  await regater.agent.reconnect();
+  await until(() => regater.agent.connected || undefined, 10_000);
+  const sent9c = await send("taken then redelivered", R9c);
+  await until(async () => (await queue(R9c)).pending === 1 || undefined);
+  await regater.agent.ep.roleQueue.pullRole(1);
+  const first9c = await regater.agent.takeChosen("all", (p) => p);
+  check("GAL9e the request is taken and shown once", first9c.length === 1 && notices(sent9c.ack.seq) === 0 ? await until(() => notices(sent9c.ack.seq) === 1 || undefined) === true : first9c.length === 1);
+  await sleep(2_600);
+  const again9c = await readRole(regater.agent, true, false, []);
+  const regated = regater.agent.overviewInbox().heldRoles;
+  again9c.release();
+  const afterRelease = regater.agent.overviewInbox().heldRoles;
+  check("GAL9f a taken copy that the broker redelivered is held again by the release, not returned", regated === 1 && afterRelease === 1, { regated, afterRelease });
+  const shownAgain = await regater.agent.takeChosen("all", (p) => p);
+  check("GAL9g and the next read takes it again and shows it", shownAgain.length === 1 && shownAgain[0]!.text.includes("taken then redelivered"), shownAgain.map((i) => i.text));
+  regater.agent.drainInboxDeliveries(shownAgain.map((i) => i.recvKey));
+  await regater.agent.stop();
+
+  // ── GAL10: a request returned to the queue is seen by the sole other holder ─────────────────
+  console.log("[GAL10] holder A releases, sole holder B is woken and cotal_wait returns the request");
+  const R10 = "gal_returned";
+  const bSignals: number[] = [];
+  const holderA = await mkConversation("gal_a", undefined, R10);
+  const holderB = await mkConversation("gal_b", { signals: bSignals, ready: () => true }, R10);
+  const sent10 = await send("returned to the queue", R10);
+  await until(async () => (await queue(R10)).pending === 1 || undefined);
+  await holderA.agent.ep.roleQueue.pullRole(1);
+  holderA.agent.releaseHeldRoles();
+  await sleep(300);
+  const info10 = await jsm.consumers.info(taskStream(space), taskDurable(R10));
+  console.log(`[GAL10] ConsumerInfo after A's -NAK: ${JSON.stringify({ num_pending: info10.num_pending, num_ack_pending: info10.num_ack_pending, num_redelivered: info10.num_redelivered })}`);
+  const woke10 = await until(() => bSignals.length > 0 || undefined, 8_000);
+  check("GAL10a the consumer reports num_pending 0 and the request unacked, yet B's reader is woken once for it", info10.num_pending === 0 && info10.num_ack_pending === 1 && woke10 === true && bSignals.length === 1, { info10: [info10.num_pending, info10.num_ack_pending, info10.num_redelivered], signals: bSignals });
+  const wait10 = await holderB.call("cotal_wait", { seconds: 5 });
+  check("GAL10b B's cotal_wait returns the request", wait10.includes("returned to the queue"), wait10.slice(0, 200));
+  const st10 = await sender.tool("cotal_anycast").run(sender.agent, sender.config, { seq: sent10.ack.seq });
+  check("GAL10c its sender reads it taken by B", st10.text.includes(`taken by gal_b (${holderB.id})`), st10.text);
+  await holderA.agent.stop();
+  await holderB.agent.stop();
+
+  // ── GAL11: on demand is the agent's configuration, and a switch cannot lose to a pull that is opening
+  console.log("[GAL11] a connection found again keeps on-demand, and a switch during a pull's opening ends the pull");
+  const R11 = "gal_found";
+  const found = await mkConversation("gal_found", undefined, R11, true);
+  const sent11 = await send("held by a standing pull", R11);
+  await until(() => found.agent.inboxCount() === 1 || undefined);
+  const peek11 = await found.call("cotal_inbox", { peek: true });
+  check("GAL11a the first call on a found connection switches it: on-demand in its configuration, the request counted as waiting", found.config.taskConsume === "on-demand" && peek11.includes(`1 request for @${R11} wait`), { taskConsume: found.config.taskConsume, peek11 });
+  taken.length = 0;
+  const worker11 = await mkWorker("gal_worker11", R11);
+  const got11 = await until(() => taken.find((t) => t.text === "held by a standing pull"), 8_000);
+  check("GAL11b the copy its standing pull held was returned, and a worker takes it within the bound", got11 !== undefined && notices(sent11.ack.seq) === 1, { notices: notices(sent11.ack.seq) });
+  await worker11.agent.stop();
+  await sleep(500);
+  const sent11c = await send("after the switch", R11);
+  await sleep(2_000);
+  const q11 = await queue(R11);
+  check("GAL11c after the switch a new request waits unclaimed: no standing pull holds it", q11.pending === 1 && q11.ackPending === 0 && found.agent.inboxCount() === 0, { q11, sent: sent11c.ack.seq });
+  await found.agent.stop();
+
+  const R11b = "gal_racing";
+  let switching: Promise<void> | undefined;
+  const racer = await mkSeat("gal_racer", R11b, undefined, (agent) => {
+    const consumers = (agent.ep as unknown as { consumers: { pump(...a: unknown[]): Promise<unknown> } }).consumers;
+    const pump = consumers.pump.bind(consumers);
+    consumers.pump = async (...a: unknown[]) => {
+      const msgs = await pump(...a);
+      if (String(a[1]).startsWith("svc_")) { switching = adoptOnDemandRole(agent); await sleep(800); }
+      return msgs;
+    };
+  });
+  check("GAL11d the switch was made while the standing pull was opening", switching !== undefined);
+  await switching;
+  await send("after the racing switch", R11b);
+  await sleep(2_000);
+  const q11b = await queue(R11b);
+  check("GAL11e a switch that arrived while the pull was opening ended it: the request waits unclaimed", q11b.pending === 1 && q11b.ackPending === 0 && racer.agent.inboxCount() === 0, q11b);
+  await racer.agent.stop();
+
+  // ── GAL12: the queue look backs off while nothing waits and never overlaps ──────────────────
+  console.log("[GAL12] the CONSUMER.INFO look over an idle window, and under a slow broker");
+  const R12 = "gal_idle_look";
+  const looker = await mkConversation("gal_looker", { signals: [], ready: () => true }, R12);
+  const infoAt: number[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let delay = 0;
+  const wrapInfo = (agent: MeshAgent) => {
+    const pull = (agent.ep as unknown as { consumers: { taskPull: { consumer: { info(c?: boolean): Promise<unknown> } } } }).consumers.taskPull;
+    const info = pull.consumer.info.bind(pull.consumer);
+    pull.consumer.info = async (cached?: boolean) => {
+      if (!cached) { infoAt.push(Date.now()); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight); }
+      try { if (delay) await sleep(delay); return await info(cached); } finally { if (!cached) inFlight--; }
+    };
+  };
+  wrapInfo(looker.agent);
+  const windowMs = 30_000;
+  await sleep(windowMs);
+  const gaps = infoAt.slice(1).map((t, i) => t - infoAt[i]!);
+  check("GAL12a over 30 idle seconds the look ran at most 7 times, where a fixed 1 s look runs 30", infoAt.length >= 3 && infoAt.length <= 7, { calls: infoAt.length, gaps });
+  check("GAL12b the wait between looks grows and stops at 10 s", gaps.every((g, i) => i === 0 || g >= gaps[i - 1]! - 150) && Math.max(...gaps) <= 10_500 && Math.max(...gaps) >= 8_000, gaps);
+  const before12 = infoAt.length;
+  const sent12 = await send("seen after backing off", R12);
+  const woke12 = await until(() => looker.signals.length > 0 || undefined, 12_000);
+  check("GAL12c a request that arrives while backed off is seen within the 10 s maximum", woke12 === true, { signals: looker.signals, looks: infoAt.length - before12 });
+  await looker.call("cotal_inbox");
+  const after12 = infoAt.length;
+  delay = 1_500;
+  await Promise.all([refreshQueued(looker.agent), refreshQueued(looker.agent), refreshQueued(looker.agent)]);
+  await looker.call("cotal_inbox", { peek: true });
+  check("GAL12d with every info call taking 1.5 s, concurrent looks share one call: never two in flight", maxInFlight === 1 && infoAt.length - after12 <= 3, { maxInFlight, calls: infoAt.length - after12, sent: sent12.ack.seq });
+  delay = 0;
+  await looker.agent.stop();
+
+  // ── GAL13: claims wait for nothing, end with the endpoint, and do not read a refused head as empty ─
+  console.log("[GAL13] no stall behind a worker, a pull ends with its endpoint, a refused head, an open mesh");
+  const R13a = "gal_busy";
+  const busy = await mkSeat("gal_busy_worker", R13a);
+  await send("held by a worker that does not settle", R13a);
+  await until(() => busy.agent.inboxCount() === 1 || undefined);
+  const reader13 = await mkConversation("gal_reader13", undefined, R13a);
+  const t13 = Date.now();
+  const empty13 = await reader13.call("cotal_inbox");
+  const ms13 = Date.now() - t13;
+  check("GAL13a a worker holds the only copy: the clearing read says empty at once, with no 1 s fetch", empty13.includes("Inbox empty") && ms13 < 600, { ms13, empty13: empty13.slice(0, 80) });
+  await reader13.agent.stop();
+  await busy.agent.stop();
+
+  const R13b = "gal_fetching";
+  const fetcher = await mkConversation("gal_fetcher", undefined, R13b);
+  await send("claimed while the endpoint stops", R13b);
+  await until(async () => (await queue(R13b)).pending === 1 || undefined);
+  const pull13 = (fetcher.agent.ep as unknown as { consumers: { taskPull: { consumer: { fetch(o: unknown): Promise<unknown> } } } }).consumers.taskPull;
+  const realFetch = pull13.consumer.fetch.bind(pull13.consumer);
+  pull13.consumer.fetch = async (o: unknown) => { const msgs = await realFetch(o); await sleep(600); return msgs; };
+  const pulling = fetcher.agent.ep.roleQueue.pullRole(1);
+  await sleep(250);
+  const stopped13 = Date.now();
+  await fetcher.call("cotal_disconnect");
+  await pulling.catch(() => 0);
+  taken.length = 0;
+  const worker13b = await mkWorker("gal_worker13b", R13b);
+  const got13b = await until(() => taken.find((t) => t.text === "claimed while the endpoint stops"), 8_000);
+  check("GAL13b a claim in flight when the endpoint stops is returned with the rest: a worker takes it within the bound", got13b !== undefined && got13b.at - stopped13 < FAST * 3, { ms: got13b && got13b.at - stopped13, q: await queue(R13b) });
+  await worker13b.agent.stop();
+
+  const R13c = "gal_refused";
+  const refused = await mkConversation("gal_refused", undefined, R13c);
+  const rail = (refused.agent.ep as unknown as { anycastRail: { takeAnycast(...a: unknown[]): Promise<unknown> } }).anycastRail;
+  const takeAnycast = rail.takeAnycast.bind(rail);
+  let refusals = 0;
+  rail.takeAnycast = async (...a: unknown[]) => refusals++ === 0 ? { taken: false, drop: true, reason: "cancelled", detail: "cancelled by its sender" } : takeAnycast(...a);
+  await send("head the daemon refuses", R13c);
+  await send("waits behind the refused head", R13c);
+  await until(async () => (await queue(R13c)).pending === 2 || undefined);
+  const read13c = await refused.call("cotal_inbox");
+  check("GAL13c a read whose head request is refused claims the next one instead of saying the inbox is empty", read13c.includes("waits behind the refused head") && !read13c.includes("Inbox empty") && refusals === 2, { read13c: read13c.slice(0, 200), refusals });
+  await refused.agent.stop();
+
+  // An open mesh runs no delivery daemon, so a claimed copy carries no take until a read shows it.
+  const openPort = await pickFreePort();
+  const openDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+  const openSrv = spawn("nats-server", ["-js", "-p", String(openPort), "-sd", join(openDir, "js")], { stdio: "ignore" });
+  const releaseOpen = teardownOnSignal(openSrv, openDir);
+  try {
+    const openServers = `nats://127.0.0.1:${openPort}`;
+    await awaitBrokerReady(() => isReachable(openServers), { servers: openServers, attempts: 50, delayMs: 200 });
+    const openConfig = (name: string, role?: string): AgentConfig => ({ space: "galopen", name, ...(role ? { role } : {}), servers: openServers, subscribe: [], allowSubscribe: [], allowPublish: [], kind: "agent", tls: false, id: `${name}_${randomUUID().slice(0, 8)}`, lifecycleUid: mintLifecycleUid(), ...(role ? { taskConsume: "on-demand" as const } : {}) });
+    const openAsker = new MeshAgent(openConfig("open_asker"));
+    openAsker.on("error", () => {});
+    openAsker.start();
+    stops.push(() => openAsker.stop());
+    const openHolder = new MeshAgent(openConfig("open_holder", "open_role"));
+    openHolder.on("error", () => {});
+    openHolder.start();
+    stops.push(() => openHolder.stop());
+    await until(() => openAsker.connected && openHolder.connected || undefined, 10_000);
+    await openAsker.ep.anycastAttributed("open_role", "open mesh request");
+    await until(async () => (await openHolder.ep.roleQueue.taskPending()) === 1 || undefined);
+    await openHolder.ep.roleQueue.pullRole(1);
+    const heldOpen = openHolder.overviewInbox().heldRoles;
+    openHolder.releaseHeldRoles();
+    const pendingOpen = await until(async () => (await openHolder.ep.roleQueue.taskPending()) === 1 || undefined);
+    check("GAL13d on an open mesh a claimed copy that was not shown is returned, and the queue counts it waiting again", heldOpen === 1 && openHolder.inboxCount() === 0 && pendingOpen === true, { heldOpen, inbox: openHolder.inboxCount() });
+  } finally {
+    openSrv.kill("SIGKILL");
+    await awaitExit(openSrv);
+    rmSync(openDir, { recursive: true, force: true });
+    releaseOpen();
+  }
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {

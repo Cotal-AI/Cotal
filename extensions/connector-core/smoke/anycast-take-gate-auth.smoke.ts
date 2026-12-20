@@ -72,10 +72,10 @@ const awaitExit = (proc: ReturnType<typeof spawn>, timeoutMs = 3000): Promise<vo
     proc.once("exit", () => resolve());
     setTimeout(resolve, timeoutMs);
   });
-async function until<T>(read: () => T | undefined | false, ms = 8000): Promise<T | undefined> {
+async function until<T>(read: () => T | undefined | false | Promise<T | undefined | false>, ms = 8000): Promise<T | undefined> {
   const deadline = Date.now() + ms;
   for (;;) {
-    const v = read();
+    const v = await read();
     if (v !== undefined && v !== false) return v;
     if (Date.now() > deadline) return undefined;
     await sleep(50);
@@ -91,8 +91,7 @@ const stops: Array<() => Promise<unknown>> = [];
 
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
-  // The suite runs longer than the five minutes a provisioner credential lives by default.
-  const provCreds = await mintCreds(auth, newIdentity(), "provisioner", { expiresInSeconds: 900 });
+  const provCreds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ servers, space, creds: provCreds });
   await seedChannelRegistry({ servers, space, creds: provCreds, file: { defaults: { replay: false }, channels: { team: { replay: false } } } });
   const mgr = new CotalEndpoint({ space, servers, creds: provCreds, card: { name: "mgr", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
@@ -614,14 +613,14 @@ try {
   const abandonCall = await gatewayFor(abandoned);
   await stopDaemon();
   const rail15 = await silentResponder(takeServeFilter(space), TAKE_ROUTE, () => true);
-  const first15 = await sender.agent.ep.anycastAttributed("abandonrole", "its take hangs");
-  await until(() => abandoned.agent.inboxKeys().includes(first15.msg.id));
+  await sender.agent.ep.anycastAttributed("abandonrole", "its take hangs");
+  await until(async () => (await abandoned.agent.ep.roleQueue.taskPending()) === 1 || undefined);
   const readA15 = abandonCall("cotal_inbox");
   await rail15.received;
   await rail15.close();
   daemon = await startDaemon();
   const second15 = await sender.agent.ep.anycastAttributed("abandonrole", "asked by a read whose caller left");
-  await until(() => abandoned.agent.inboxKeys().includes(second15.msg.id));
+  await until(async () => (await abandoned.agent.ep.roleQueue.taskPending()) === 1 || undefined);
   const gone15 = new AbortController();
   const readB15 = abandonCall("cotal_inbox", {}, gone15.signal).catch(() => undefined);
   await sleep(100);
@@ -638,8 +637,8 @@ try {
   const noted = await holderOf("noted_holder", "notedrole");
   const notedCall = await gatewayFor(noted);
   await stopDaemon();
-  const sent16 = await sender.agent.ep.anycastAttributed("notedrole", "held beside a dm");
-  await until(() => noted.agent.inboxKeys().includes(sent16.msg.id));
+  await sender.agent.ep.anycastAttributed("notedrole", "held beside a dm");
+  await until(async () => (await noted.agent.ep.roleQueue.taskPending()) === 1 || undefined);
   await sender.agent.ep.unicastAttributed(noted.id, "a dm beside it");
   await until(() => noted.agent.peekInbox().some((i) => i.text === "a dm beside it"));
   const read16 = await notedCall("cotal_inbox");
@@ -647,8 +646,8 @@ try {
   const focused = await holderOf("focused_holder", "focusedrole");
   const focusedCall = await gatewayFor(focused);
   await focused.agent.setAttention("focus");
-  const sent16b = await sender.agent.ep.anycastAttributed("focusedrole", "held in focus");
-  await until(() => focused.agent.inboxKeys().includes(sent16b.msg.id));
+  await sender.agent.ep.anycastAttributed("focusedrole", "held in focus");
+  await until(async () => (await focused.agent.ep.roleQueue.taskPending()) === 1 || undefined);
   const read16b = await focusedCall("cotal_inbox");
   check("16b in focus mode a read whose take left it held says so, not that the inbox is empty", read16b.text.includes("1 role request is held and not shown") && !read16b.text.includes("Inbox empty"), read16b.text);
   daemon = await startDaemon();
@@ -662,8 +661,8 @@ try {
   const poster = await mkAgent("poster", undefined, ["team"]);
   await stopDaemon();
   const rail17 = await silentResponder(takeServeFilter(space), TAKE_ROUTE, () => true);
-  const sent17 = await sender.agent.ep.anycastAttributed("slowrole", `big role request ${"r".repeat(40_000)}`);
-  await until(() => slow.agent.inboxKeys().includes(sent17.msg.id));
+  await sender.agent.ep.anycastAttributed("slowrole", `big role request ${"r".repeat(40_000)}`);
+  await until(async () => (await slow.agent.ep.roleQueue.taskPending()) === 1 || undefined);
   await poster.agent.send(`channel post ${"c".repeat(20_000)}`, "team");
   await until(() => slow.agent.peekInbox().some((i) => i.text.startsWith("channel post")));
   const read17 = await slowCall("cotal_inbox");
@@ -688,14 +687,17 @@ try {
   const behind = await holderOf("behind_holder", "behindrole");
   const behindCall = await gatewayFor(behind);
   const sent17c = await sender.agent.ep.anycastAttributed("behindrole", `fits one reply ${"f".repeat(45_000)}`);
-  await until(() => behind.agent.inboxKeys().includes(sent17c.msg.id));
   const sent17d = await sender.agent.ep.anycastAttributed("behindrole", `too big for any reply ${"t".repeat(60_000)}`);
-  await until(() => behind.agent.inboxKeys().includes(sent17d.msg.id));
+  await until(async () => (await behind.agent.ep.roleQueue.taskPending()) === 2 || undefined);
+  // Both requests are pulled into the holder, the oversized one behind the one whose take nothing answers.
+  await behind.agent.ep.roleQueue.pullRole(2);
+  await until(() => behind.agent.inboxKeys().includes(sent17c.msg.id) && behind.agent.inboxKeys().includes(sent17d.msg.id) || undefined);
+  const held17c = behind.agent.inboxKeys().length;
   const read17c = await behindCall("cotal_inbox");
   check(
     "17c a read whose take is undecided names nothing of the request behind it that it never asked",
-    !read17c.text.includes("larger than one response") && !read17c.text.includes("asker") && !read17c.text.includes("too big for any reply"),
-    read17c.text.slice(0, 300),
+    held17c === 2 && !read17c.text.includes("larger than one response") && !read17c.text.includes("asker") && !read17c.text.includes("too big for any reply"),
+    { held17c, text: read17c.text.slice(0, 300) },
   );
   await rail17.close();
   daemon = await startDaemon();
