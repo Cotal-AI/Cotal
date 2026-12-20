@@ -25,7 +25,9 @@ const probe = accepted({ id: "p1", op: "daemon-retain-stop" });
 const commit = accepted({ id: "p2", op: "daemon-retain-stop", commit: true });
 check("p1: daemon-retain-stop parses with no fields and with an optional boolean commit",
   probe?.op === "daemon-retain-stop" && probe.commit === undefined && commit?.commit === true);
-check("p1: daemon-retain-stop takes no other field", refusal({ id: "p3", op: "daemon-retain-stop", force: true }) === "UNKNOWN_FIELD");
+// An unknown op takes no field either, so the refusal alone would pass before the op exists; the bare op must also parse.
+check("p1: daemon-retain-stop takes no other field",
+  probe?.op === "daemon-retain-stop" && refusal({ id: "p3", op: "daemon-retain-stop", force: true }) === "UNKNOWN_FIELD");
 check("p1: daemon-retain-stop refuses a commit that is not a boolean", refusal({ id: "p4", op: "daemon-retain-stop", commit: "yes" }) === "BAD_FIELD");
 check("p1: daemon-retain-stop never carries an acknowledgement", refusal({ id: "p5", op: "daemon-retain-stop", ack: true }) === "BAD_FIELD");
 const handoff = accepted({ id: "p6", op: "daemon-handoff" });
