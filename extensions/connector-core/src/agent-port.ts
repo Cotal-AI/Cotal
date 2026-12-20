@@ -49,8 +49,9 @@ export interface DeliveryRef {
 export type ReceiptKind = "surfaced" | "working" | "nak";
 
 /** `waiting`: the acknowledgement could not go out because a reconnect has the endpoint unbound, and
- *  the owner makes it once the bind is back; {@link LogicPort.onSettled} reports the outcome. */
-export type ReceiptResult = "done" | "waiting";
+ *  the owner makes it once the bind is back; {@link LogicPort.onSettled} reports the outcome. `kept`: a
+ *  `nak` the endpoint did not send, because the copy is a role request this reader asked to take. */
+export type ReceiptResult = "done" | "waiting" | "kept";
 
 /** A message the owner hands to the logic. */
 export interface Inbound {
@@ -168,7 +169,7 @@ export function receiptDelivery(port: LogicPort, ref: DeliveryRef): Delivery {
   const once = (kind: ReceiptKind): ReceiptResult | void => {
     if (answered) return;
     const result = port.receipt(ref, kind);
-    answered = true;
+    answered = result !== "kept";
     return result;
   };
   const redelivery = ref.ackWaitMs === undefined ? undefined
@@ -176,7 +177,7 @@ export function receiptDelivery(port: LogicPort, ref: DeliveryRef): Delivery {
   return {
     durable: ref.durable,
     ack: () => once("surfaced"),
-    nak: () => { once("nak"); },
+    nak: () => once("nak") === "kept" ? "kept" : undefined,
     ...(redelivery ? { redelivery } : {}),
     ...(ref.takeable ? { take: () => port.take(ref) } : {}),
   };

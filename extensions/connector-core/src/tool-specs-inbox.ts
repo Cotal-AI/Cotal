@@ -5,8 +5,8 @@ import { z } from "zod";
 import { afterRecallMark, AUTOMATIC_QUEUE_STALL_MS, type MeshAgent, type InboxItem, type InboxScope } from "./agent.js";
 import { attributionSafe, fmtDeliveryItem, fmtFrom } from "./framing.js";
 import type { AgentConfig } from "./config.js";
-import { claimRole, endRoleRead, peekRoleNote } from "./role-queue.js";
-import { ok, type CotalToolSpecDecl, type ToolCall, type ToolResult } from "./tool-specs-shared.js";
+import { abandonRoleRead, claimRole, endRoleRead, peekRoleNote } from "./role-queue.js";
+import type { CotalToolSpecDecl, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** A notice that does not take, hold, or acknowledge any queued delivery. */
 export function stalledInboxNotice(agent: MeshAgent): string | undefined {
@@ -313,7 +313,7 @@ async function takeForReply(...args: Parameters<typeof takeRounds>): Promise<Tak
   try {
     return await takeRounds(...args);
   } catch (e) {
-    await endRoleRead(args[0]);
+    await abandonRoleRead(args[0]);
     throw e;
   }
 }
@@ -591,10 +591,10 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
         const storedSeen = agent.storedCopiesFull;
         const omittedSeen = agent.omittedChannelPosts;
         const lossNotes = [storedSeen ? storedCopiesNote(agent.storedCopiesLimit) : "", omittedSeen ? localOverflowNote(omittedSeen) : "", peek === true ? await peekRoleNote(agent) : ""].filter(Boolean).join("\n");
-        const reply = async (text: string): Promise<ToolResult> => {
+        const reply = async (text: string, empty = false): Promise<ToolResult> => {
           if (storedSeen && !keeps()) agent.clearStoredCopiesFull(storedSeen);
           if (omittedSeen && !keeps()) agent.clearOmittedChannelPosts(omittedSeen);
-          return endRoleRead(agent).then(() => ok(text));
+          return endRoleRead(agent, text, { peek: peek === true, empty });
         };
         if (agent.attention !== "focus") {
           // A peek shows bodies too, so a peek takes what it shows like any read.
@@ -617,8 +617,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
                 ? `No pull-only messages.${automaticPending ? ` ${automaticPending} connector-managed automatic message${automaticPending === 1 ? " is" : "s are"} still queued; peek to read ${automaticPending === 1 ? "it" : "them"} now.` : ""}`
                 // A hook receipt never masks an unavailable connection, even with a live transport.
                 : connectionWarning ? "Local inbox buffer is empty."
-                  : (agent.connectionState === "ready" ? emptyInboxNote?.() : undefined) ?? "Inbox empty, no new messages."].filter(Boolean).join("\n\n"),
-            );
+                  : (agent.connectionState === "ready" ? emptyInboxNote?.() : undefined) ?? "Inbox empty, no new messages."].filter(Boolean).join("\n\n"), !pulls && !warning);
           }
           if (!shown.length) {
             const part = partReply({
@@ -725,8 +724,7 @@ export function inboxToolSpecs(emptyInboxNote?: () => string | undefined): Cotal
           return reply(
             [connectionWarning, lossNotes, pulls
               ? `No pull-only messages and no normal focus recall.${automaticPending ? ` ${automaticPending} connector-managed automatic message${automaticPending === 1 ? " is" : "s are"} still queued; peek to read ${automaticPending === 1 ? "it" : "them"} now.` : ""}`
-              : connectionWarning ? "Local inbox buffer and available focus recall are empty." : "Inbox empty, no new messages, and no channel chatter since you entered focus."].filter(Boolean).join("\n\n"),
-          );
+              : connectionWarning ? "Local inbox buffer and available focus recall are empty." : "Inbox empty, no new messages, and no channel chatter since you entered focus."].filter(Boolean).join("\n\n"), !pulls && !connectionWarning && !lossNotes);
         if (!all.length) {
           // A recalled message goes out in parts too, and its last part moves what a whole one would
           // have: the mark for the ordered lane, whose first item is the only one it may take, or the

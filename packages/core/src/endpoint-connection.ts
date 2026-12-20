@@ -1134,8 +1134,8 @@ export class EndpointConnection {
       const flush = () => (onDemand ? withDeadline(nc.flush(), 2_000, () => new Error("flush")) : nc.flush()).catch(() => {});
       await flush();
       await this.parts.consumers.pullsSettled(2_000);
-      if (publishOffline) this.parts.consumers.releaseUntakenRoles();
-      else for (const nak of [...this.conn.pendingDurableNaks]) {
+      this.parts.consumers.releaseUntakenRoles();
+      if (!publishOffline) for (const nak of [...this.conn.pendingDurableNaks]) {
         try { nak(); } catch { /* closing */ }
       }
       this.conn.pendingDurableNaks.clear();

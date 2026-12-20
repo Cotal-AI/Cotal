@@ -9,7 +9,7 @@
  * GAL3  a conversation that disconnects holding a copy returns it at once, not after the ack wait.
  * GAL4  a role request in a conversation is an anycast with its sender, unverified like a peer DM, and
  *       its sender gets the delivery daemon's take notice.
- * GAL5  a conversation that is woken by the queue is woken from the queue itself, holding nothing.
+ * GAL5  a conversation that is woken by the queue claims one request first, as a wait does, and holds no more.
  * GAL6  fifty claim and release cycles by an idle conversation leave the request deliverable to a worker.
  * GAL7  a copy that was taken is never returned: not when a clearing read exits, not when the conversation stops.
  * GAL8  stopping returns copies only for an on-demand conversation: a continuous worker keeps them unless
@@ -31,6 +31,17 @@
  *       reader that claims it, however often an idle conversation looks.
  * GAL17 a found connection's first call can be a disconnect that returns its copy, a refused head in focus
  *       mode is followed by the next request, and a conversation with no role returns no direct message.
+ * GAL18 a stop that meets a redelivery of a request this conversation took returns nothing.
+ * GAL19 a take the daemon answered busy, and a take whose answer was lost, keep the request with the
+ *       conversation, and a later read asks again and shows it. A take that was refused but may have
+ *       run is renewed with the copy, which stays counted as the conversation's own.
+ * GAL20 a request that arrives while a wait is claiming is returned when the wait ends first.
+ * GAL21 two calls that meet a found connection's switch to on demand both wait for it, and its copy is returned once.
+ * GAL22 a request taken before the queue was recreated does not pin a different request at the same sequence.
+ * GAL23 a claim refused as a mismatch leaves nothing counted as held, and a reconnect keeps what is still held.
+ * GAL24 a wake behind a cancelled head keeps waiting for the rest of its seconds.
+ * GAL25 a peek looks at the queue once.
+ * GAL26 the background wake claims before it wakes, and a copy its holder renews is not read as waiting work.
  *
  * Run: pnpm smoke:gateway-anycast-liveness:auth   (needs `nats-server` 2.15 or newer on PATH; local-only)
  */
@@ -39,8 +50,8 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { JetStreamManager } from "@nats-io/jetstream";
-import { nanos } from "@nats-io/transport-node";
+import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { connect, credsAuthenticator, nanos } from "@nats-io/transport-node";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -160,17 +171,32 @@ try {
   };
 
 
-  // The -NAK and next-copy requests a seat's connection has published since this was called.
+  // The -NAK and next-copy requests a seat's connection has published since this was called. Counted on the
+  // protocol handler, which a connection's own publish and a message's own `respond` both reach.
   const wire = (agent: MeshAgent) => {
-    const nc = (agent.ep as unknown as { conn: { nc: { publish(...a: unknown[]): void } } }).conn.nc;
-    const real = nc.publish.bind(nc);
+    const nc = (agent.ep as unknown as { conn: { nc: { protocol: { publish(...a: unknown[]): void } } } }).conn.nc;
+    const real = nc.protocol.publish.bind(nc.protocol);
     const seen = { naks: 0, nexts: 0 };
-    nc.publish = (...a: unknown[]) => {
+    nc.protocol.publish = (...a: unknown[]) => {
       if (String(a[0]).startsWith("$JS.ACK.") && a[1] instanceof Uint8Array && new TextDecoder().decode(a[1]) === "-NAK") seen.naks++;
       if (String(a[0]).startsWith("$JS.API.CONSUMER.MSG.NEXT.")) seen.nexts++;
       return real(...a);
     };
     return seen;
+  };
+
+  const railOf = (agent: MeshAgent) => (agent.ep as unknown as { anycastRail: { takeAnycast(...a: unknown[]): Promise<unknown> } }).anycastRail;
+  const consumersOf = (agent: MeshAgent) => (agent.ep as unknown as { consumers: Record<string, any> }).consumers;
+  const ownUnacked = (agent: MeshAgent): number => consumersOf(agent).ownUnacked.size;
+  // Hold back the next pull request of `agent` by `ms`, so a stop or a timeout can arrive first.
+  const delayNext = (agent: MeshAgent, ms: number) => {
+    const nc = consumersOf(agent).taskPull.nc as { publish(...a: unknown[]): void };
+    const real = nc.publish.bind(nc);
+    nc.publish = (...a: unknown[]) => {
+      if (!String(a[0]).startsWith("$JS.API.CONSUMER.MSG.NEXT.")) return real(...a);
+      nc.publish = real;
+      setTimeout(() => { try { real(...a); } catch { /* the endpoint stopped first */ } }, ms);
+    };
   };
 
   const sender = await mkSeat("asker", undefined);
@@ -232,12 +258,12 @@ try {
   await worker.agent.stop();
 
   // ── GAL5: woken from the queue itself, holding nothing ──────────────────────────────────────
-  console.log("[GAL5] with no worker, the queue wakes the conversation's reader and still nothing is held");
+  console.log("[GAL5] with no worker, the conversation's reader is woken from the queue, after one request is claimed for it");
   const sent5 = await send("nobody else is here");
   await until(() => idleSignals.length > 0, 6_000);
   const q5 = await queue();
   check("GAL5a the reader is woken once, from the queue", idleSignals.length === 1, idleSignals);
-  check("GAL5b the request is still waiting on the queue and no copy is held", q5.pending === 1 && q5.ackPending === 0, q5);
+  check("GAL5b the wake claimed the request first: one copy is held for the reader, unacked at the broker", q5.pending === 0 && q5.ackPending === 1 && idle.agent.overviewInbox().heldRoles === 1, { q5, held: idle.agent.overviewInbox().heldRoles });
   const read5 = await idle.call("cotal_inbox");
   check("GAL5c the woken read claims and shows it", read5.includes("nobody else is here"), read5);
   const st5 = await sender.tool("cotal_anycast").run(sender.agent, sender.config, { seq: sent5.ack.seq });
@@ -290,8 +316,8 @@ try {
   const peek6 = await cycler.call("cotal_inbox", { peek: true });
   let cycles = 0;
   for (let n = 0; n < 50; n++) {
-    await cycler.agent.ep.roleQueue.pullRole(1);
-    const held = await until(() => cycler.agent.overviewInbox().heldRoles === 1 || undefined, 4_000);
+    // The broker requeues a -NAK asynchronously, so a pull sent at once can find nothing: ask until it answers.
+    const held = await until(async () => (await cycler.agent.ep.roleQueue.pullRole(1)) === 1 && cycler.agent.overviewInbox().heldRoles === 1 || undefined, 4_000);
     cycler.agent.releaseHeldRoles();
     const back = await until(() => cycler.agent.overviewInbox().heldRoles === 0 || undefined, 4_000);
     if (held && back) cycles++;
@@ -457,7 +483,8 @@ try {
   taken.length = 0;
   const worker11 = await mkWorker("gal_worker11", R11);
   const got11 = await until(() => taken.find((t) => t.text === "held by a standing pull"), 8_000);
-  check("GAL11b the copy its standing pull held was returned, and a worker takes it within the bound", got11 !== undefined && notices(sent11.ack.seq) === 1, { notices: notices(sent11.ack.seq) });
+  const note11 = await until(() => notices(sent11.ack.seq) === 1 || undefined);
+  check("GAL11b the copy its standing pull held was returned, and a worker takes it within the bound", got11 !== undefined && note11 === true, { notices: notices(sent11.ack.seq) });
   await worker11.agent.stop();
   await sleep(500);
   const sent11c = await send("after the switch", R11);
@@ -713,6 +740,220 @@ try {
   await until(() => plain.agent.peekInbox().some((i) => i.text === "a dm nobody read") || undefined);
   await plain.call("cotal_disconnect");
   check("GAL17c a conversation with no role that stops holding an unread direct message returns nothing: no -NAK was sent", plainWire.naks === 0, plainWire);
+
+  // ── GAL18: a stop that meets a redelivery of a request this conversation took returns nothing ─
+  console.log("[GAL18] a conversation took a request, the broker redelivered it, and a pull in flight meets the stop");
+  const R18 = "gal_stopped_pull";
+  const stopper = await mkConversation("gal_stopper", undefined, R18);
+  await jsm.consumers.update(taskStream(space), taskDurable(R18), { ack_wait: nanos(2_000) });
+  await stopper.agent.reconnect();
+  await until(() => stopper.agent.connected || undefined, 10_000);
+  const stopWire = wire(stopper.agent);
+  await send(`part-read ${"p".repeat(60_000)}`, R18);
+  await until(async () => (await queue(R18)).pending === 1 || undefined);
+  const first18 = await stopper.call("cotal_inbox");
+  await sleep(2_600);
+  delayNext(stopper.agent, 600);
+  const pulling18 = stopper.agent.ep.roleQueue.pullRole(1);
+  await sleep(250);
+  await stopper.call("cotal_disconnect");
+  const pulled18 = await pulling18.catch(() => -1);
+  const q18 = await queue(R18);
+  check("GAL18a the pull that met the stop got the redelivered copy of the request it had taken, and sent no -NAK for it",
+    first18.includes("part-read") && stopWire.naks === 0 && q18.ackPending === 1, { pulled18, naks: stopWire.naks, q18, first18: first18.slice(0, 80) });
+
+  // ── GAL19: a take the daemon could not decide keeps its request with the conversation ──────
+  console.log("[GAL19] a take answered busy, and a take whose answer was lost, keep the request: a later read asks again");
+  const R19 = "gal_busy_take";
+  const busyHolder = await mkConversation("gal_busy_holder", undefined, R19);
+  const busyWire = wire(busyHolder.agent);
+  const busyRail = railOf(busyHolder.agent);
+  const busyTake = busyRail.takeAnycast.bind(busyRail);
+  let busyAnswers = 0;
+  busyRail.takeAnycast = async (...a: unknown[]) => busyAnswers++ === 0 ? { taken: false, drop: false, reason: "daemon-busy", detail: "the delivery daemon is answering too many takes; retry" } : busyTake(...a);
+  await send("busy once, then decided", R19);
+  await until(async () => (await queue(R19)).pending === 1 || undefined);
+  const read19a = await busyHolder.call("cotal_inbox");
+  const held19 = busyHolder.agent.heldTakes().count;
+  const q19a = await queue(R19);
+  check("GAL19a a take answered busy leaves the request with the conversation: held and counted, unacked at the broker, and no -NAK was sent",
+    read19a.includes("held and not shown") && held19 === 1 && q19a.ackPending === 1 && q19a.pending === 0 && busyWire.naks === 0, { read19a: read19a.slice(0, 160), held19, q19a, naks: busyWire.naks });
+  await sleep(10_500);
+  const read19b = await busyHolder.call("cotal_inbox");
+  check("GAL19b a read after the retry wait asks again, and shows it instead of an empty inbox",
+    read19b.includes("busy once, then decided") && !read19b.includes("Inbox empty") && busyAnswers === 2, { read19b: read19b.slice(0, 160), busyAnswers });
+
+  const R19b = "gal_lost_reply";
+  const lostHolder = await mkConversation("gal_lost_holder", undefined, R19b);
+  const lostRail2 = railOf(lostHolder.agent);
+  const lostTake2 = lostRail2.takeAnycast.bind(lostRail2);
+  let lostAnswers = 0;
+  lostRail2.takeAnycast = async (...a: unknown[]) => { const r = await lostTake2(...a); return lostAnswers++ === 0 ? { taken: false, drop: false, reason: "daemon-down", detail: "the answer was lost" } : r; };
+  await send("recorded, answer lost, read again", R19b);
+  await until(async () => (await queue(R19b)).pending === 1 || undefined);
+  const readLost1 = await lostHolder.call("cotal_inbox");
+  const heldLost = lostHolder.agent.heldTakes().count;
+  await sleep(10_500);
+  const readLost2 = await lostHolder.call("cotal_inbox");
+  check("GAL19c a lost take reply keeps the request held, and the next read after the retry wait repeats the take and shows it, not an empty inbox",
+    readLost1.includes("held and not shown") && heldLost === 1 && readLost2.includes("answer lost, read again") && !readLost2.includes("Inbox empty") && lostAnswers === 2, { readLost1: readLost1.slice(0, 120), heldLost, readLost2: readLost2.slice(0, 120), lostAnswers });
+  await busyHolder.agent.stop();
+  await lostHolder.agent.stop();
+
+  // ── GAL20: a request that arrives while a wait is claiming is returned when the wait ends first ─
+  console.log("[GAL20] a wait that times out while its claim is in flight returns the copy the claim got");
+  const R20 = "gal_late_claim";
+  const waiter = await mkConversation("gal_waiter", undefined, R20);
+  const waitWire = wire(waiter.agent);
+  await sleep(200);
+  delayNext(waiter.agent, 1_200);
+  const waiting20 = waiter.call("cotal_wait", { seconds: 2 });
+  await sleep(300);
+  await send("arrives as the wait ends", R20);
+  const at20 = Date.now();
+  const waited20 = await waiting20;
+  const ms20 = Date.now() - at20;
+  await sleep(1_000);
+  const q20 = await queue(R20);
+  const held20 = waiter.agent.overviewInbox().heldRoles;
+  check("GAL20a the wait settled only after the claim it had started, and returned the copy that claim got: nothing is held a second later, one -NAK was sent, the request is back on the queue",
+    waited20.startsWith("No new messages") && ms20 >= 1_800 && held20 === 0 && waitWire.naks === 1 && waiter.agent.inboxCount() === 0 && q20.ackPending + q20.pending === 1, { waited20: waited20.slice(0, 100), ms20, held20, naks: waitWire.naks, q20 });
+  taken.length = 0;
+  const worker20 = await mkWorker("gal_worker20", R20);
+  const got20 = await until(() => taken.find((t) => t.text === "arrives as the wait ends"), 8_000);
+  check("GAL20b a worker takes it within the bound", got20 !== undefined, taken);
+  await worker20.agent.stop();
+  await waiter.agent.stop();
+
+  // ── GAL21: concurrent calls meet one switch to on demand ──────────────────────────────────
+  console.log("[GAL21] two calls on a found connection that holds a copy both wait for the switch, and the copy is returned once");
+  const R21 = "gal_two_calls";
+  const twin = await mkConversation("gal_twin", undefined, R21, true);
+  await send("held by a standing pull, two calls", R21);
+  await until(() => twin.agent.inboxCount() === 1 || undefined);
+  const twinWire = wire(twin.agent);
+  const releases: number[] = [];
+  const releaseHeld = twin.agent.releaseHeldRoles.bind(twin.agent);
+  twin.agent.releaseHeldRoles = () => { releases.push(Date.now()); releaseHeld(); };
+  const [overview21, bye21] = await Promise.all([twin.call("cotal_overview"), twin.call("cotal_disconnect")]);
+  const q21 = await queue(R21);
+  check("GAL21a the disconnect that met the switch waited for it: the copy was returned once and not stranded, with the switch counted once",
+    releases.length === 1 && twinWire.naks === 1 && q21.ackPending + q21.pending === 1 && bye21.startsWith("Disconnected"), { releases: releases.length, naks: twinWire.naks, q21, overview21: overview21.slice(0, 60) });
+  taken.length = 0;
+  const worker21 = await mkWorker("gal_worker21", R21);
+  const got21 = await until(() => taken.find((t) => t.text === "held by a standing pull, two calls"), 8_000);
+  check("GAL21b a worker takes it within the bound", got21 !== undefined, taken);
+  await worker21.agent.stop();
+
+  // ── GAL22: a request taken before the queue was recreated does not pin another at the same sequence ─
+  console.log("[GAL22] the queue is recreated: a request at a sequence an earlier one was taken at is still returned when unseen");
+  const R22 = "gal_recreated";
+  const reuser = await mkConversation("gal_reuser", undefined, R22);
+  const x22 = await send("taken before the recreation", R22);
+  await until(async () => (await queue(R22)).pending === 1 || undefined);
+  const shownX = await reuser.call("cotal_inbox");
+  const tdIdent = newIdentity();
+  const tdNc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(auth, tdIdent, "teardown", { lifecycleUid: mintLifecycleUid() }))), inboxPrefix: `_INBOX_${tdIdent.id}`, maxReconnectAttempts: 0 });
+  await (await jetstreamManager(tdNc)).streams.delete(taskStream(space));
+  await tdNc.close();
+  await setupSpaceStreams({ servers, space, creds: provCreds });
+  await mgr.provisionTaskQueue(R22);
+  let seqNow = 0;
+  while (seqNow < x22.ack.seq - 1) seqNow = (await send("filler", "gal_filler")).ack.seq;
+  await bob.agent.ep.unicastAttributed(reuser.id, "hi");
+  await until(() => reuser.agent.peekInbox().some((i) => i.text === "hi") || undefined);
+  const reuseWire = wire(reuser.agent);
+  const y22 = await alice.agent.ep.anycastAttributed(R22, `second request ${"y".repeat(60_000)}`);
+  await until(async () => (await queue(R22)).pending === 1 || undefined);
+  const read22 = await reuser.call("cotal_inbox");
+  check("GAL22a the second request took the sequence the first was taken at, on the recreated queue", shownX.includes("taken before the recreation") && y22.ack.seq === x22.ack.seq, { x: x22.ack.seq, y: y22.ack.seq });
+  check("GAL22b a read with no room for it returned it unseen: one -NAK was sent, and its sender can still cancel it",
+    read22.includes("hi") && !read22.includes("second request") && reuseWire.naks === 1 && (await alice.tool("cotal_anycast").run(alice.agent, alice.config, { seq: y22.ack.seq, cancel: true })).text.startsWith("Cancelled request seq"), { naks: reuseWire.naks, read22: read22.slice(0, 100) });
+
+  // ── GAL23: a copy claimed under a stale creation time is settled, and a reconnect keeps what is held ─
+  console.log("[GAL23] a claim refused as a mismatch leaves nothing counted as held, and a reconnect keeps a held copy counted");
+  const own23 = ownUnacked(reuser.agent);
+  const z23 = await send("claimed under the old creation time", R22);
+  await until(async () => (await queue(R22)).pending === 1 || undefined);
+  const nak23 = reuseWire.naks;
+  const read23 = await reuser.call("cotal_inbox");
+  check("GAL23a a take refused as a mismatch returned its copy through the one release, the redelivery was taken and shown, and no copy is left counted as the conversation's own",
+    read23.includes("claimed under the old creation time") && reuseWire.naks === nak23 + 1 && own23 === 0 && ownUnacked(reuser.agent) === 0, { own23, own: ownUnacked(reuser.agent), naks: reuseWire.naks - nak23, z: z23.ack.seq });
+  const R23 = "gal_reconnect_part";
+  const rejoiner = await mkConversation("gal_rejoiner", undefined, R23);
+  await send(`held in parts ${"q".repeat(60_000)}`, R23);
+  await until(async () => (await queue(R23)).pending === 1 || undefined);
+  const part23 = await rejoiner.call("cotal_inbox");
+  await rejoiner.agent.reconnect();
+  await until(() => rejoiner.agent.connected || undefined, 10_000);
+  const pending23 = await rejoiner.agent.ep.roleQueue.taskPending();
+  check("GAL23b a reconnect keeps the copy it holds counted as its own: the queue does not read it as waiting work, and it is still unacked at the broker",
+    part23.includes("held in parts") && ownUnacked(rejoiner.agent) === 1 && pending23 === 0 && (await queue(R23)).ackPending === 1, { own: ownUnacked(rejoiner.agent), pending23, q: await queue(R23) });
+  await rejoiner.agent.stop();
+  await reuser.agent.stop();
+
+  // ── GAL24: a wake behind a cancelled head keeps waiting ──────────────────────────────────────
+  console.log("[GAL24] cotal_wait woken by a request whose take is refused reads an empty inbox and keeps waiting");
+  const R24 = "gal_cancelled_head";
+  const cancelled24 = await mkConversation("gal_cancelled24", undefined, R24);
+  const rail24 = railOf(cancelled24.agent);
+  const take24 = rail24.takeAnycast.bind(rail24);
+  let refused24 = 0;
+  rail24.takeAnycast = async (...a: unknown[]) => refused24++ === 0 ? { taken: false, drop: true, reason: "cancelled", detail: "cancelled by its sender" } : take24(...a);
+  await send("head the daemon refuses, waiting", R24);
+  await until(async () => (await queue(R24)).pending === 1 || undefined);
+  const begun24 = Date.now();
+  const waiting24 = cancelled24.call("cotal_wait", { seconds: 8 });
+  await sleep(1_500);
+  await send("arrives behind the cancelled head", R24);
+  const text24 = await waiting24;
+  const ms24 = Date.now() - begun24;
+  check("GAL24a the wait that the refused head woke kept waiting: it returned the request that came later, not an empty inbox, and not at once",
+    text24.includes("arrives behind the cancelled head") && !text24.includes("Inbox empty") && ms24 >= 1_400 && refused24 === 2, { text24: text24.slice(0, 120), ms24, refused24 });
+  await cancelled24.agent.stop();
+
+  // ── GAL25: one look at the queue per peek ────────────────────────────────────────────────────
+  console.log("[GAL25] a peek makes one CONSUMER.INFO call");
+  const R25 = "gal_peek_looks";
+  const peeker = await mkConversation("gal_peeker", undefined, R25);
+  const infoCalls: number[] = [];
+  const pull25 = consumersOf(peeker.agent).taskPull as { consumer: { info(c?: boolean): Promise<unknown> } };
+  const info25 = pull25.consumer.info.bind(pull25.consumer);
+  pull25.consumer.info = async (cached?: boolean) => { if (!cached) infoCalls.push(Date.now()); return info25(cached); };
+  await peeker.call("cotal_inbox", { peek: true });
+  const empty25 = infoCalls.length;
+  await send("peeked at", R25);
+  await until(async () => (await queue(R25)).pending === 1 || undefined);
+  infoCalls.length = 0;
+  const peeked25 = await peeker.call("cotal_inbox", { peek: true });
+  check("GAL25a a peek of an empty queue and a peek of a waiting request each make one INFO call, and the second says one waits", empty25 === 1 && infoCalls.length === 1 && peeked25.includes("1 request for @gal_peek_looks wait"), { empty25, calls: infoCalls.length, peeked25: peeked25.slice(0, 120) });
+  await peeker.agent.stop();
+
+  // ── GAL26: the background wake claims first, and a copy its holder renews stays its own ──────
+  console.log("[GAL26] an idle reader is not woken for another holder's copy, whether it is unacked or renewed by its holder");
+  const R26 = "gal_background";
+  const holder26 = await mkConversation("gal_holder26", undefined, R26);
+  const signals26: number[] = [];
+  const watcher = await mkConversation("gal_watcher26", { signals: signals26, ready: () => true }, R26);
+  await jsm.consumers.update(taskStream(space), taskDurable(R26), { ack_wait: nanos(2_000) });
+  await holder26.agent.reconnect();
+  await watcher.agent.reconnect();
+  await until(() => holder26.agent.connected && watcher.agent.connected || undefined, 10_000);
+  await send(`held in parts ${"h".repeat(60_000)}`, R26);
+  await until(async () => (await queue(R26)).pending === 1 || undefined);
+  const part26 = await holder26.call("cotal_inbox");
+  const item26 = holder26.agent.peekInbox().find((i) => i.text.includes("held in parts"));
+  holder26.agent.holdInFlight([item26!.recvKey]);
+  const watchWire = wire(watcher.agent);
+  await sleep(6_500);
+  const q26 = await queue(R26);
+  const ownPending26 = await holder26.agent.ep.roleQueue.taskPending();
+  check("GAL26b the holder's own copy, renewed for three ack waits, is still not counted as waiting work by the holder", ownPending26 === 0, { ownPending26, own: ownUnacked(holder26.agent) });
+  check("GAL26a another holder keeps a part-read copy and renews it for six seconds, three of its ack waits: the idle reader is never woken, its claims found nothing and returned nothing, and the queue holds it unacked once",
+    part26.includes("held in parts") && ownUnacked(holder26.agent) === 1 && signals26.length === 0 && watchWire.naks === 0 && watchWire.nexts <= 2 && q26.ackPending === 1 && q26.redelivered === 0,
+    { signals: signals26, nexts: watchWire.nexts, naks: watchWire.naks, own: ownUnacked(holder26.agent), q26 });
+  await watcher.agent.stop();
+  await holder26.agent.stop();
 
   // ── GAL14a: a redelivery of a taken request whose second take meets no daemon ───────────────
   console.log("[GAL14a] a part-read request is redelivered, its next take meets no daemon, and nothing is returned");

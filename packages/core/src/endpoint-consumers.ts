@@ -30,6 +30,14 @@ const EMPTY_CLAIM_MS = 10_000;
 
 type TaskPull = { consumer: Consumer; bound: BoundConsumer; ackWaitMs: number; nc: NatsConnection; role: string };
 
+/** A role copy this holder can return to the queue, and whether its take was refused. */
+type RoleCopy = { key: string; release: () => void; dropped?: boolean };
+
+/** One stored request, whichever stream incarnation delivered it: the stream sequence and the time the broker
+ *  stored the request. A stream created again restarts its sequences, and stores a request at the same
+ *  sequence at another time. */
+const roleCopyKey = (m: JsMsg): string => `${m.seq}:${m.info.timestampNanos}`;
+
 /** What the consumers component reads from its endpoint. State is read when it is used, never copied, a
  *  field it reassigns is written back through its setter, and every method is looked up on the endpoint
  *  at call time, so a member a caller replaced on the endpoint is the one that runs. A peer part is read
@@ -71,16 +79,14 @@ export class EndpointConsumers {
   private standingStart?: Promise<void>;
   /** The switch from a standing pull to on-demand claims, while it runs. */
   private switching?: Promise<void>;
-  /** The role copies this on-demand holder asked to take, as `<stream creation time>:<sequence>`. The take
-   *  may have been recorded and shown, so no delivery of one is ever returned to the queue by this holder.
-   *  Only a take that provably never ran, or one that was refused, forgets its copy. Oldest first, bounded. */
+  /** The role copies this on-demand holder asked to take, by {@link roleCopyKey}. The take may have been recorded
+   *  and the request shown, so no delivery of one is ever returned to the queue by this holder. Only a take that
+   *  provably never ran, or one that was refused, forgets its copy. Oldest first, bounded. */
   private readonly unreleasable = new Set<string>();
-  /** Returns each role copy this on-demand holder claimed and has not asked to take, settled or lost. A stop
-   *  calls them all. It holds no direct message and no channel copy. */
-  private readonly untakenRoleNaks = new Set<() => void>();
-  /** The role copies this holder claimed that the broker still counts as unacked, so they are not another
-   *  holder's. Each leaves when it is acked or returned, and all leave when the consumer is bound again. */
-  private readonly ownUnacked = new Set<symbol>();
+  /** The role copies this on-demand holder claimed that the broker still counts as unacked, so they are not
+   *  another holder's. Each leaves when it is acked or returned, or when its ack wait runs out unrenewed, and
+   *  all leave when the consumer is bound again as another incarnation. */
+  private readonly ownUnacked = new Map<string, RoleCopy>();
   /** The consumer's delivery sequence at the last claim that found nothing, and until when it holds. */
   private emptyClaim?: { seq: number; until: number };
   /** The bound role consumer of an on-demand holder, and the connection that bound it. */
@@ -310,16 +316,15 @@ export class EndpointConsumers {
     // On an auth mesh a role request carries its take: the holder records it with the delivery
     // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
     // The copy carries the creation time of the stream it came from, read at bind.
-    let take: (() => Promise<AnycastTakeOutcome>) | undefined;
+    let take: ((nak: () => void) => Promise<AnycastTakeOutcome>) | undefined;
     if (takeRole !== undefined) {
       const epoch = this.taskEpoch!;
-      const nak = delivery.nak;
-      take = () => this.parts.anycastRail.takeAnycast(takeRole, m.seq, msg.id, m.info.deliveryCount, epoch, nak);
+      take = (nak) => this.parts.anycastRail.takeAnycast(takeRole, m.seq, msg.id, m.info.deliveryCount, epoch, nak);
     } else if (claimed) {
       // An open mesh records no takes, but a claimed copy is still held until a read shows it, so it can be returned.
       take = async () => ({ taken: true });
     }
-    if (take) delivery.take = this.onDemand ? this.guardRoleCopy(m.seq, ackWaitMs, delivery, take) : take;
+    if (take) delivery.take = this.onDemand ? this.guardRoleCopy(m, ackWaitMs, delivery, take) : () => take(delivery.nak);
     this.emit("message", authenticatedMessage(msg, parsed), delivery, {
       historical: false,
       kind: kindFromParsed(parsed.kind),
@@ -330,42 +335,59 @@ export class EndpointConsumers {
    *  queue by the host or by a stop. From the moment the take is asked for it never is, here or on any later
    *  delivery of the request, because the daemon may have recorded the take and the request shown. A take that
    *  provably never ran, or that the daemon refused, makes the copy returnable again, unless an earlier
-   *  delivery of it was already taken. Returns the take to hand the host. */
-  private guardRoleCopy(seq: number, ackWaitMs: number, delivery: Delivery, take: () => Promise<AnycastTakeOutcome>): () => Promise<AnycastTakeOutcome> {
-    const key = `${this.taskEpoch ?? "open"}:${seq}`;
+   *  delivery of it was already taken. A copy this holder keeps is answered `kept` to a return. Returns the
+   *  take to hand the host. */
+  private guardRoleCopy(m: JsMsg, ackWaitMs: number, delivery: Delivery, ask: (nak: () => void) => Promise<AnycastTakeOutcome>): () => Promise<AnycastTakeOutcome> {
+    const key = roleCopyKey(m);
     const prior = this.unreleasable.has(key);
     const nak = delivery.nak;
     const ack = delivery.ack;
-    const own = Symbol(key);
-    this.ownUnacked.add(own);
-    const lapse = setTimeout(() => this.ownUnacked.delete(own), ackWaitMs);
-    lapse.unref?.();
-    const settle = (): void => { this.untakenRoleNaks.delete(release); this.ownUnacked.delete(own); clearTimeout(lapse); };
-    const release = (): void => { settle(); nak(); };
-    if (!prior) this.untakenRoleNaks.add(release);
-    else this.conn.pendingDurableNaks.delete(nak);
-    delivery.nak = () => { if (!this.unreleasable.has(key)) release(); };
+    const working = delivery.redelivery?.working;
+    let lapse: ReturnType<typeof setTimeout> | undefined;
+    const settle = (): void => {
+      clearTimeout(lapse);
+      if (this.ownUnacked.get(key) === copy) this.ownUnacked.delete(key);
+    };
+    const hold = (): void => {
+      clearTimeout(lapse);
+      lapse = setTimeout(settle, ackWaitMs);
+      lapse.unref?.();
+    };
+    const copy: RoleCopy = { key, release: () => { nak(); settle(); } };
+    this.ownUnacked.set(key, copy);
+    hold();
+    this.conn.pendingDurableNaks.delete(nak);
+    delivery.nak = () => this.returnRoleCopy(copy) ? undefined : "kept";
     delivery.ack = () => { settle(); ack(); };
+    if (delivery.redelivery && working) delivery.redelivery = { ...delivery.redelivery, working: () => { working(); hold(); } };
+    const refused = (): void => {
+      if (!prior) this.unreleasable.delete(key);
+      this.returnRoleCopy(copy);
+    };
     return async () => {
-      this.untakenRoleNaks.delete(release);
-      this.conn.pendingDurableNaks.delete(nak);
       this.unreleasable.add(key);
       if (this.unreleasable.size > UNRELEASABLE_MAX) this.unreleasable.delete(this.unreleasable.values().next().value!);
-      const outcome = await take();
-      if (!outcome.taken && !prior && (outcome.drop || outcome.notExecuted)) {
-        this.unreleasable.delete(key);
-        if (!outcome.drop) { this.untakenRoleNaks.add(release); this.conn.pendingDurableNaks.add(nak); }
-      }
+      const outcome = await ask(refused);
+      if (outcome.taken) return outcome;
+      if (outcome.drop) copy.dropped = true;
+      if (!prior && (outcome.drop || outcome.notExecuted)) this.unreleasable.delete(key);
       return outcome;
     };
   }
 
+  /** The one way a role copy of an on-demand holder goes back to the queue: a stop, a host's release, the
+   *  take's own refusal and a claim that arrives after a stop all come here. A copy whose take was asked for,
+   *  and one whose take was refused, stays where it is. Returns whether the copy was returned. */
+  private returnRoleCopy(copy: RoleCopy): boolean {
+    if (copy.dropped || this.unreleasable.has(copy.key)) return false;
+    copy.release();
+    return true;
+  }
+
   /** Return every role copy this holder claimed and did not ask to take. */
   releaseUntakenRoles(): void {
-    const naks = [...this.untakenRoleNaks];
-    this.untakenRoleNaks.clear();
-    for (const nak of naks) {
-      try { nak(); } catch { /* closing */ }
+    for (const copy of [...this.ownUnacked.values()]) {
+      try { this.returnRoleCopy(copy); } catch { /* closing */ }
     }
   }
 
@@ -376,8 +398,9 @@ export class EndpointConsumers {
     if (!nc) throw new Error(this.notLiveMsg());
     const consumer = await this.bindTaskConsumer(taskStream(this.identity.space), taskDurable(role));
     const ackWaitMs = await ackWaitOf(consumer);
-    this.ownUnacked.clear();
-    this.taskPull = { consumer, bound: await recordBound(this.conn, nc, consumer), ackWaitMs, nc, role };
+    const bound = await recordBound(this.conn, nc, consumer);
+    if (this.taskPull?.bound.created !== bound.created) this.ownUnacked.clear();
+    this.taskPull = { consumer, bound, ackWaitMs, nc, role };
   }
 
   /** Switch this holder to on-demand claims, ending a standing pull it already opened or is opening. A
@@ -442,7 +465,7 @@ export class EndpointConsumers {
         if (raw.headers?.hasError) break;
         const m = pulledMsg(raw);
         if (this.lifecycle.stopped || this.conn.nc !== t.nc) {
-          try { m.nak(); } catch { /* closing */ }
+          try { this.returnRoleCopy({ key: roleCopyKey(m), release: () => m.nak() }); } catch { /* closing */ }
         } else {
           arrived++;
           this.deliverCopy(m, t.ackWaitMs, t.bound, t.nc, this.authed ? t.role : undefined, true);

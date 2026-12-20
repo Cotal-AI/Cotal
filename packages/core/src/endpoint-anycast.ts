@@ -218,8 +218,8 @@ export class EndpointAnycast {
   async takeAnycast(role: string, seq: number, id: string, count: number, epoch: string, nak: () => void): Promise<AnycastTakeOutcome> {
     const nc = this.conn.nc;
     if (!nc) return { taken: false, drop: false, reason: "daemon-down", detail: this.notLiveMsg(), notExecuted: true };
-    const held = (reason: "daemon-busy" | "daemon-down" | "daemon-outdated" | "credential-outdated", detail: string, notExecuted = false): AnycastTakeOutcome =>
-      ({ taken: false, drop: false, reason, detail, ...(notExecuted ? { notExecuted } : {}) });
+    const held = (reason: "daemon-busy" | "daemon-down" | "daemon-outdated" | "credential-outdated", detail: string): AnycastTakeOutcome =>
+      ({ taken: false, drop: false, reason, detail });
     const subject = takeSubject(this.identity.space, role, this.identity.owner, this.identity.actor);
     const body: AnycastTakeRequest = { from: { id: this.identity.card.id, name: this.identity.card.name }, seq, id, count, epoch };
     let reply: AnycastTakeReply;
@@ -228,7 +228,7 @@ export class EndpointAnycast {
       reply = m.json<AnycastTakeReply>();
     } catch (e) {
       if (isPermissionDenied(e))
-        return held("credential-outdated", "this seat's credential was minted before anycast takes existed, so it cannot take role requests; respawn the seat to get a current credential", true);
+        return held("credential-outdated", "this seat's credential was minted before anycast takes existed, so it cannot take role requests; respawn the seat to get a current credential");
       if (this.isNoResponders(e)) return this.takeResponderMissing();
       return held("daemon-down", `the delivery daemon did not answer the take: ${(e as Error).message}`);
     }

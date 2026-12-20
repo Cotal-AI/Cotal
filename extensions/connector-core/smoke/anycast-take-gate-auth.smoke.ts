@@ -346,7 +346,7 @@ try {
   };
   await run({ role: "gwrole", text: "gateway request" });
   await until(() => signals.length === 1, 8000);
-  check("10a a role request on the queue wakes its gateway reader once, and no copy is held until a read claims it", gw.incoming.length === 0 && signals.length === 1, { arrivals: gw.incoming.length, signals });
+  check("10a a role request on the queue is claimed for its gateway reader before the reader is woken, once, and counted once", gw.incoming.length === 1 && signals.length === 1 && signals[0] === 1, { arrivals: gw.incoming.length, signals });
   const gwShown = await gwRead();
   check(
     "10b a read that waits on the take shows the request and announces it no more",

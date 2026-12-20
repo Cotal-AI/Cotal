@@ -619,8 +619,10 @@ export type PluginMentionPointer = { channel: string; message: string; seq: numb
 export interface Delivery {
   /** Mark the message handled; advances this reader's bookmark so it won't redeliver. */
   ack(): void;
-  /** Decline for now; the message redelivers (e.g. couldn't surface it yet). */
-  nak(): void;
+  /** Decline for now; the message redelivers (e.g. couldn't surface it yet). A role copy this reader asked to
+   *  take is not declined, because its take may have been recorded: the answer is `"kept"` and the reader
+   *  keeps the copy. */
+  nak(): void | "kept";
   /** Whether {@link ack} actually COMMITS this copy (durable backstop / JetStream, at-least-once)
    *  or is a no-op (live core-sub / history backfill, at-most-once). A receiver coalescing a
    *  cross-path duplicate must NOT downgrade a durable ack to a live no-op — else the durable copy
@@ -645,9 +647,10 @@ export type AnycastTakeOutcome =
   | { taken: true }
   | { taken: false; drop: true; reason: "cancelled" | "taken" | "gone" | "mismatch"; detail: string }
   | { taken: false; drop: false; reason: "daemon-busy" | "daemon-down" | "daemon-outdated" | "credential-outdated"; detail: string;
-      /** True only when the request provably never reached a daemon that could record it: no connection, a
-       *  refused publish, or no responder. A timeout, a busy reply and a closed link after the publish leave
-       *  it unset, because the daemon may have recorded the take. */
+      /** True only when the request provably never reached a daemon that could record it: no connection, or no
+       *  responder. A timeout, a busy reply, a denied permission and a closed link after the publish leave it
+       *  unset, because the daemon may have recorded the take. A denial reaches the holder as a refused reply
+       *  subscription, which does not say whether the publish went out. */
       notExecuted?: boolean };
 
 /** Control-plane request/reply (e.g. CLI → manager). */

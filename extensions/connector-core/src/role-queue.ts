@@ -3,10 +3,13 @@
  *  worker of the same role could take. What waits unclaimed is counted from the queue itself. */
 import type { InboxScope, MeshAgent } from "./agent.js";
 import { logicPortOf } from "./agent-port-held.js";
+import { ok, type ToolResult } from "./tool-specs-shared.js";
 
 const queued = new WeakMap<object, number>();
 const looks = new WeakMap<MeshAgent, Promise<number>>();
 const delays = new WeakMap<MeshAgent, number>();
+const switches = new WeakMap<MeshAgent, Promise<void>>();
+const emptyReads = new WeakSet<object>();
 
 /** How often a woken-by-queue connection looks at its role queue while something waits or a read just
  *  happened, in milliseconds. */
@@ -26,13 +29,20 @@ const resetDelay = (agent: MeshAgent): void => { delays.delete(agent); };
  *  returning any request that pull had delivered and nobody took. On demand is the agent's own
  *  configuration (`AgentConfig.taskConsume`), so a connection that already says so, as a host's rehydrated
  *  one does, is left as it is; one that does not is switched, wherever it was found. A conversation that
- *  holds no role has nothing to claim. */
-export async function adoptOnDemandRole(agent: MeshAgent): Promise<void> {
-  if (agent.config.role === undefined || claimsOnDemand(agent)) return;
-  resetDelay(agent);
-  const switched = await logicPortOf(agent).call.useOnDemandRole();
-  agent.config.taskConsume = "on-demand";
-  if (switched) agent.releaseHeldRoles();
+ *  holds no role has nothing to claim. The switch runs once: every call made while it runs waits for it. */
+export function adoptOnDemandRole(agent: MeshAgent): Promise<void> {
+  if (agent.config.role === undefined || claimsOnDemand(agent)) return Promise.resolve();
+  let running = switches.get(agent);
+  if (!running) {
+    resetDelay(agent);
+    running = (async () => {
+      const switched = await logicPortOf(agent).call.useOnDemandRole();
+      agent.config.taskConsume = "on-demand";
+      if (switched) agent.releaseHeldRoles();
+    })().finally(() => switches.delete(agent));
+    switches.set(agent, running);
+  }
+  return running;
 }
 
 /** Whether `agent` is a role holder that claims on demand, as its configuration says. */
@@ -69,7 +79,7 @@ export function refreshQueued(agent: MeshAgent, poll = false): Promise<number> {
 /** Look at the role queue again and again until the returned function is called: `enabled` says whether
  *  this look is wanted now (no look is made when it is not), and `then` gets what each look found. The
  *  wait between looks backs off while nothing waits ({@link refreshQueued}). */
-export function watchQueue(agent: MeshAgent, enabled: () => boolean, then: (waiting: number) => void): () => void {
+export function watchQueue(agent: MeshAgent, enabled: () => boolean, then: (waiting: number) => unknown): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let done = false;
   const next = (): void => {
@@ -83,10 +93,12 @@ export function watchQueue(agent: MeshAgent, enabled: () => boolean, then: (wait
   return () => { done = true; clearTimeout(timer); };
 }
 
-/** Claim one waiting request. An empty answer means the queue's count belonged to another holder, so the
+/** Claim one waiting request. The request stops counting as waiting before its copy can arrive, so a wake the
+ *  arrival causes counts it once. An empty answer means the queue's count belonged to another holder, so the
  *  count is forgotten until the next look. Returns how many copies arrived. */
 async function claimOne(agent: MeshAgent): Promise<number> {
   resetDelay(agent);
+  queued.set(agent, Math.max(0, queuedRole(agent) - 1));
   const pulled = await logicPortOf(agent).call.pullRole(1);
   if (pulled === 0) queued.set(agent, 0);
   return pulled;
@@ -113,18 +125,38 @@ export async function claimRole(agent: MeshAgent, scope: InboxScope, fits: () =>
 }
 
 /** What a read gives back when it ends: the requests it claimed and did not take go back to the queue, and
- *  the count of what waits is looked at again. */
-export async function endRoleRead(agent: MeshAgent): Promise<void> {
+ *  the count of what waits is looked at again. A peek claims nothing and has just looked, so it only answers.
+ *  `empty` marks a result that found nothing and had nothing to say, which a wait may read past. */
+export async function endRoleRead(agent: MeshAgent, text: string, opts: { peek?: boolean; empty?: boolean } = {}): Promise<ToolResult> {
+  if (!opts.peek && claimsOnDemand(agent)) {
+    agent.releaseHeldRoles();
+    await refreshQueued(agent);
+  }
+  const result = ok(text);
+  if (opts.empty) emptyReads.add(result);
+  return result;
+}
+
+/** Give back what a read that threw had claimed. */
+export async function abandonRoleRead(agent: MeshAgent): Promise<void> {
   if (!claimsOnDemand(agent)) return;
   agent.releaseHeldRoles();
   await refreshQueued(agent);
 }
 
-/** For a wait: claim one waiting request so the wait ends with a request to show, not with a count that
- *  another holder's copy may still be behind. Claims nothing while a take may not be asked, or when
- *  `waiting`, the count a look just found, is none. */
-export async function claimForWake(agent: MeshAgent, signal: AbortSignal, waiting?: number): Promise<boolean> {
-  if (signal.aborted || agent.stopping || !agent.mayAskTakes()) return false;
+/** For a wait or a background wake: claim one waiting request so what follows has a request to show, not a
+ *  count that another holder's copy may still be behind. Claims nothing while a take may not be asked, or when
+ *  `waiting`, the count a look just found, is none. A copy that arrives after `caller` no longer wants it is
+ *  returned. Resolves true when a request is held for the caller. */
+export async function claimForWake(agent: MeshAgent, caller?: { wanted(): boolean }, waiting?: number): Promise<boolean> {
+  const wanted = (): boolean => !agent.stopping && (caller?.wanted() ?? true);
+  if (!wanted() || !agent.mayAskTakes()) return false;
   if ((waiting ?? await refreshQueued(agent)) === 0) return false;
-  return await claimOne(agent).catch(() => 0) > 0;
+  if (await claimOne(agent).catch(() => 0) === 0) return false;
+  if (wanted()) return true;
+  await abandonRoleRead(agent);
+  return false;
 }
+
+/** Whether a read's result is one {@link endRoleRead} marked empty. */
+export const isEmptyRead = (result: object): boolean => emptyReads.has(result);

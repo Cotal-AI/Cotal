@@ -177,8 +177,9 @@ export class AgentOwner {
     }
     if (kind === "nak") {
       issued.settled = true;
-      issued.delivery.nak();
-      return "done";
+      if (issued.delivery.nak() !== "kept") return "done";
+      issued.settled = false;
+      return "kept";
     }
     try {
       issued.delivery.ack();

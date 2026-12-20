@@ -33,7 +33,7 @@ import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortf
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
-import { adoptOnDemandRole, claimForWake, claimsOnDemand, queuedRole, refreshQueued, watchQueue } from "./role-queue.js";
+import { adoptOnDemandRole, claimForWake, claimsOnDemand, isEmptyRead, queuedRole, refreshQueued, watchQueue } from "./role-queue.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
 
@@ -481,8 +481,10 @@ async function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): P
   const onDemand = claimsOnDemand(agent);
   // A request waiting on the role queue ends the wait only once it is claimed: the count can belong to a
   // copy another holder still holds, which a claim finds out at once and a wake would not.
-  if (onDemand && await claimForWake(agent, signal)) return true;
+  if (onDemand && await claimForWake(agent, { wanted: () => !signal.aborted })) return true;
   return new Promise((resolve) => {
+    let over = false;
+    let claiming: Promise<void> | undefined;
     const check = () => {
       if (localWake(agent) > 0) finish(true);
     };
@@ -490,25 +492,67 @@ async function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): P
     const stopped = () => finish(false);
     const abort = () => finish(false);
     const timer = setTimeout(() => finish(false), ms);
-    let claiming = false;
     const claim = (waiting: number): void => {
-      if (claiming || waiting === 0) return;
-      claiming = true;
-      void claimForWake(agent, signal, waiting).then((claimed) => { if (claimed) finish(true); }).finally(() => { claiming = false; });
+      if (claiming || over || waiting === 0) return;
+      claiming = claimForWake(agent, { wanted: () => !over }, waiting)
+        .then((claimed) => { if (claimed) finish(true); })
+        .finally(() => { claiming = undefined; });
     };
     const looking = onDemand ? watchQueue(agent, () => agent.mayAskTakes(), claim) : undefined;
+    // The wait ends only once a claim it started has ended, and that claim returns what it got when the wait
+    // is not ending with it, so no copy outlives the wait that was its only reader.
     function finish(woke: boolean) {
+      if (over) return;
+      over = true;
       clearTimeout(timer);
       looking?.();
       agent.off("incoming", check);
       agent.off("mention-wake", mentioned);
       agent.off("stopping", stopped);
-      resolve(woke);
+      void (claiming ?? Promise.resolve()).then(() => resolve(woke));
     }
     agent.on("incoming", check);
     agent.on("mention-wake", mentioned);
     agent.on("stopping", stopped);
     signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
+/** `cotal_wait` after its connection is found: wait up to `limit` seconds for something to read, then read it.
+ *  A wake that reads nothing, because the request that woke it was cancelled or taken meanwhile, goes on
+ *  waiting for the rest of the time, unless something local wakes it already: that read is returned, so the
+ *  loop never spins. Resolves undefined when the connection stopped. */
+async function waitThenRead(c: GatewayConnection, inbox: CotalToolSpec, limit: number, extra: { signal: AbortSignal; _meta?: unknown }): Promise<ReturnType<typeof toContent> | undefined> {
+  const until = Date.now() + limit * 1000;
+  for (;;) {
+    const woke = await waitForWake(c.agent, Math.max(until - Date.now(), 0), extra.signal);
+    if (c.agent.stopping) return undefined;
+    if (!woke) return quietWait(c.agent, limit);
+    let read: ToolResult;
+    try {
+      read = await runFor(inbox, c, {}, extra.signal);
+    } catch (e) {
+      return refuse(errorText(e));
+    }
+    if (!isEmptyRead(read) || Date.now() >= until || extra.signal.aborted || localWake(c.agent) > 0) {
+      return toContent(!read.isError && fromChatGpt(extra._meta) ? { ...read, text: `${read.text}\n\n${WAIT_REPORT_NOW}` } : read);
+    }
+  }
+}
+
+function quietWait(agent: MeshAgent, limit: number) {
+  const span = `${limit} second${limit === 1 ? "" : "s"}`;
+  // A wait that could not hear from the broker only knows the local buffer, as cotal_inbox says.
+  const notReady = connectionNotReadyWarning(agent);
+  if (agent.inboxCount("pull-only") > 0) {
+    return toContent({
+      text: `${notReady ? `${notReady}\n\n` : ""}No message woke this wait in ${span}. Buffered messages are waiting. Call cotal_inbox to read them.`,
+    });
+  }
+  return toContent({
+    text: notReady
+      ? `${notReady}\n\nNothing new reached the local buffer in ${span}. Call cotal_wait again to keep listening.`
+      : `No new messages in ${span}. Call cotal_wait again to keep listening.`,
   });
 }
 
@@ -640,7 +684,7 @@ export function registerCotalGatewayTools(
     // Counted before `fire` runs, so a focus @mention is in the count `fire` reads.
     mentionsOf(c.agent);
     const fire = () => {
-      if (c.agent.stopping || signalled.has(c.agent) || wakeCount(c.agent) === 0) return;
+      if (c.agent.stopping || signalled.has(c.agent) || localWake(c.agent) === 0) return;
       // A held connection is checked again when the last hold ends (see holdFor).
       if ((holding.get(c.agent) ?? 0) > 0) {
         missed.add(c.agent);
@@ -649,10 +693,12 @@ export function registerCotalGatewayTools(
       const snapshot = c.agent.inboxSnapshot();
       if (wake.signal(c, renderInboxPreview({ ...snapshot, unread: snapshot.unread + queuedRole(c.agent) }))) signalled.add(c.agent);
     };
-    // A role holder claims nothing until its reader reads, so the queue itself is what wakes it: looked
-    // at while a reader is attached and no read or wait holds the connection, and never claimed here.
+    // A role holder claims nothing until its reader can read, so the queue itself is what wakes it: looked
+    // at while a reader is attached and no read or wait holds the connection, and a request the look finds
+    // is claimed before the reader is woken, as a wait does. A claim that finds nothing wakes nobody.
     const looking = c.config.role === undefined ? undefined : watchQueue(c.agent,
-      () => !signalled.has(c.agent) && (holding.get(c.agent) ?? 0) === 0 && wake.ready?.(c) !== false && c.agent.mayAskTakes(), fire);
+      () => !signalled.has(c.agent) && (holding.get(c.agent) ?? 0) === 0 && wake.ready?.(c) !== false && c.agent.mayAskTakes(),
+      (waiting) => claimForWake(c.agent, undefined, waiting));
     const replay = (fireNow = true) => {
       // A previous reader may have exited, or an inline handoff has settled.
       signalled.delete(c.agent);
@@ -912,31 +958,7 @@ export function registerCotalGatewayTools(
       const inbox = cotalToolSpecs(c.config, source, undefined, toolsOf(c)).find((s) => s.name === "cotal_inbox");
       if (!inbox) return refuse("cotal_wait is not available on this connection.");
       const limit = seconds ?? waitSeconds;
-      return holdFor(c, async () => {
-        const woke = await waitForWake(c.agent, limit * 1000, extra.signal);
-        if (c.agent.stopping) return connectionRequired(host, account);
-        if (!woke) {
-          const span = `${limit} second${limit === 1 ? "" : "s"}`;
-          // A wait that could not hear from the broker only knows the local buffer, as cotal_inbox says.
-          const notReady = connectionNotReadyWarning(c.agent);
-          if (c.agent.inboxCount("pull-only") > 0) {
-            return toContent({
-              text: `${notReady ? `${notReady}\n\n` : ""}No message woke this wait in ${span}. Buffered messages are waiting. Call cotal_inbox to read them.`,
-            });
-          }
-          return toContent({
-            text: notReady
-              ? `${notReady}\n\nNothing new reached the local buffer in ${span}. Call cotal_wait again to keep listening.`
-              : `No new messages in ${span}. Call cotal_wait again to keep listening.`,
-          });
-        }
-        try {
-          const read = await runFor(inbox, c, {}, extra.signal);
-          return toContent(!read.isError && fromChatGpt(extra._meta) ? { ...read, text: `${read.text}\n\n${WAIT_REPORT_NOW}` } : read);
-        } catch (e) {
-          return refuse(errorText(e));
-        }
-      });
+      return holdFor(c, async () => (await waitThenRead(c, inbox, limit, extra)) ?? connectionRequired(host, account));
     },
   );
 
