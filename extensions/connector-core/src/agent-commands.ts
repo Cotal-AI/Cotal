@@ -78,10 +78,12 @@ export interface CommandDispatcher {
   awaiting?(): boolean;
   /** Called once when the lane opens, with a function that closes it for good while the agent stays
    *  connected, for a harness that will run nothing more: every queued command and turn ends
-   *  refused `unavailable` with `reason`, and every later `command`, `turn` and `interrupt` is
-   *  refused the same way. So is a `queue-move` that would otherwise be accepted; a repeat that
-   *  still matches its binding gets its first answer, and every other refusal keeps the order
-   *  SPEC 13.22 lists. A taken command stays taken. Without it, the lane closes only when the agent
+   *  refused `unavailable` with `reason`. After that, each later `command`, `turn`, `interrupt` and
+   *  `queue-move` that reaches the closed-lane row in SPEC 13.22's order is refused `unavailable`
+   *  with the reason: the rows above that row still answer first, and the rows below it are not
+   *  reached. So a `queue-move` repeat that still matches its binding gets its first answer, and a
+   *  `command`, `turn` or `interrupt` while {@link unsupported} names a cause stays
+   *  `unimplemented`. A taken command stays taken. Without it, the lane closes only when the agent
    *  stops. A dispatcher with {@link running} cannot have it: the lane throws. A connector does not
    *  call `close` from inside {@link unsupported}. */
   closer?(close: (reason: string) => void): void;
