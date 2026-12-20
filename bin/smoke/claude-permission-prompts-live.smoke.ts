@@ -34,8 +34,8 @@
  *
  * No `PostToolBatch` settles a prompt: a batch's `tool_use_id` cannot be matched to a
  * `PermissionRequest`, which carries none. Each identity case below holds a batch back and checks that
- * releasing it moves no prompt. The plan cases need Claude Code 2.1.285 or later with its command mod
- * running, since the seat offers a plan card only once the mod reports that version.
+ * releasing it moves no prompt. The plan cases need Claude Code 2.1.330 or later with Cotal's command
+ * mod connected, since the seat offers a plan card only once the mod's hello reports an exact release.
  *
  * Run: pnpm smoke:claude-permission-prompts:live   (needs claude and nats-server on PATH; `pnpm build` first)
  */
@@ -933,7 +933,9 @@ const cases: Case[] = [
       check(`${name}: ExitPlanMode opens a plan card whose body is the plan Claude injected, offering approve and keep planning`,
         opened !== undefined && opened.full.content.kind === "plan" && opened.full.content.body?.text === injected
           && opened.full.content.options.map((x) => x.id).join() === "approve,keep-planning", opened?.full.content);
-      check(`${name}: Claude's own plan approval is on screen while the card is open`, await s.waitScreen(/proceed|approve|keep planning/i, 10_000), s.screen());
+      // Claude's own plan dialog: a numbered option line, which the text this suite typed never is.
+      const PLAN_DIALOG = /^\s*❯?\s*\d+\.\s+.*(proceed|approve|keep planning|yes)/im;
+      check(`${name}: Claude's own plan dialog is on screen while the card is open`, await s.waitScreen(PLAN_DIALOG, 10_000), s.screen());
       if (!opened) return;
       if (option === "approve") {
         const r = await answer(s, opened.p, "approve");
@@ -941,9 +943,17 @@ const cases: Case[] = [
         await until(() => hook?.ended, 10_000);
         check(`${name}: the hook allows with updatedInput equal to the input Claude sent it`,
           decisionOf(hook)?.behavior === "allow" && canon(decisionOf(hook)?.updatedInput) === canon(hook?.event.tool_input), hook?.ended);
-        await idle(s, 60_000);
+        // Plan mode runs no tool. Leaving it shows as Claude running the plan's command, or asking for
+        // it: either the file appears or a Bash permission opens a new card.
+        const after = await until(async () => existsSync(f) || (await list(s)).open.some((x) => x.id !== opened.p.id && x.title === "Allow Bash?"), 90_000, 250);
         s.snap("after approve");
-        log(name, `after approval the file ${existsSync(f) ? "exists" : "does not exist"}; Claude leaves plan mode under its own rules`);
+        check(`${name}: after approval Claude leaves plan mode: it runs the plan's command or asks to`, after === true, s.screen());
+        const bash = (await list(s)).open.find((x) => x.id !== opened.p.id && x.title === "Allow Bash?");
+        if (bash) await answer(s, bash, "allow");
+        check(`${name}: ... and the plan's file is created`, (await until(() => existsSync(f), 60_000)) === true);
+        const st = await waitState(s, opened.p.id, (x) => x.kind === "closed", 60_000);
+        check(`${name}: the plan card settles unconfirmed with the approval kept`, closedAs(st, "unconfirmed", "none", "approve"), show(st));
+        await idle(s, 60_000);
       } else {
         const refused = await answer(s, opened.p, "keep-planning");
         check(`${name}: keep planning with no note is refused and the card stays open`, !refused.ok && refused.error.code === "bad-request" && isOpen(await stateOf(s, opened.p.id)), refused);
@@ -954,7 +964,8 @@ const cases: Case[] = [
           decisionOf(hook)?.behavior === "deny" && decisionOf(hook)?.message === "Add a step that checks the file exists. Do not run anything yet.", hook?.ended);
         await idle(s, 60_000);
         s.snap("after keep planning");
-        check(`${name}: the plan did not run`, !existsSync(f));
+        check(`${name}: the plan did not run, and no Bash permission was asked`,
+          !existsSync(f) && !(await list(s)).open.some((x) => x.title === "Allow Bash?"), (await list(s)).open);
       }
     },
   })),

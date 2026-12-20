@@ -8949,8 +8949,10 @@ consumes the value and never passes it to the harness as an argument.
   dirty it calls `prompts`: when it first reads presence, on every presence event, and after it
   reconnects. A failed call leaves it dirty, and it shows the list as stale, never as empty. It takes
   a list only when its `seq` is not below the highest it already took for that `runtime.id`, and
-  drops a reply from a runtime presence no longer shows for the agent. A process that exits takes
-  its prompts with it; a reader derives that from presence or from `unavailable` on a call.
+  drops a reply from a runtime presence no longer shows for the agent. Presence that stops showing
+  the agent's prompts, or `unavailable` on a call, means the reader can no longer reach those prompts;
+  neither proves the process exited, and the same runtime may list them again. Presence under another
+  runtime means the agent was restarted (§6), which also says nothing about the old process.
 - A reader of `sent` keeps, per runtime, the list with the highest `seq`, drops a lower one, and
   starts over on a list with another `runtime.id`. A list at an equal `seq` with other content is the
   agent's fault: the reader keeps the first and reads again. An item it showed and a later valid list

@@ -330,8 +330,8 @@ native modules, its administrator must permit them before this connection path c
 hooks still report lifecycle status and activity; the native module owns incoming message delivery.
 That lifecycle pipe carries bounded metadata and nothing else. One command hook carries more: a
 tool permission sends that one tool name and its input to the conversation's prompt desk, which
-serves it to the conversation's owner alone
-([a linked conversation's permissions](#linked-permissions)).
+serves it to the conversation's owner alone on a space that authenticates callers; on an open mesh no
+caller is authenticated ([a linked conversation's permissions](#linked-permissions)).
 
 A signed-in identity keeps its request and secret in private local recovery state. A lost create
 response retries the same request without rotating its secret or allocating another identity.
@@ -759,8 +759,8 @@ plugin registers, with their matchers, are listed in the
 
 A hook-based seat that Cotal launched serves Claude's tool permissions on its own `agent`
 endpoint ([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)). The agent's owner can read and answer
-them from another session. Cotal's structured Claude launch has its own prompt path and disables plan
-mode, so the plan card below does not apply to it. No Manager has to run, and nothing is stored on the broker. A managed seat
+them from another session. Cotal's structured Claude launch has its own prompt path and disables the
+plan-mode tools, so the plan card below does not apply to it. No Manager has to run, and nothing is stored on the broker. A managed seat
 launches with `bypassPermissions` and asks nothing, so launch it with `askPermissions`, or pass
 `--opt permission-mode=default` or another mode that asks. A conversation that joined with
 `cotal_connect` serves them too while its connection runs, with the differences in
@@ -785,9 +785,10 @@ a multiple choice's labels joined with `, `, or the answer typed. A question lef
 out. Dismissing the form denies the call with `The user dismissed the question without answering.`
 A question with no labelled choices, or over the content limit, stays with Claude's dialog.
 
-An `ExitPlanMode` opens a `plan` prompt on Claude Code 2.1.285 or later, the release whose hooks get
-the plan of the same response. Below it, or while the seat does not know the version (its command
-mod has not reported one), the plan stays with Claude's dialog. The prompt's body is the plan Claude
+An `ExitPlanMode` opens a `plan` prompt only while Cotal's command mod is connected, which needs
+Claude Code 2.1.330 or later; that release already carries the current plan in its hooks. The seat
+takes the version from the mod's hello and accepts only an exact release. Without a connected mod, the
+plan stays with Claude's dialog. The prompt's body is the plan Claude
 injects into the hook's input, as Markdown, and it offers `approve` and `keep-planning`, which needs a
 note. Approve allows the call with `updatedInput` equal to Claude's own input, so the plan is
 unchanged; Claude then leaves plan mode under its own rules. Keep planning denies the call, and the
@@ -817,13 +818,16 @@ still waits gives the hook no decision, and Claude's dialog goes on alone. `Sess
 connector stopping close every prompt.
 
 A reader shows each closed prompt by what its state carries. `withdrawn` reads "Closed with no answer
-from Cotal.", `undelivered` "Your answer was not handed to the agent.", `local` "Answered outside
-Cotal." and, with a late answer, "Answered elsewhere first. Your answer was not used." When the reader
-loses an agent's prompts, because presence stops showing them or a call answers `unavailable`, it
-keeps each prompt that was open or sent and shows "This agent's prompts can't be reached right now. If
-it is still asking, answer where it runs." The same process can come back with the prompt still open.
-Only presence under another runtime proves the process stopped, and then the reader shows "This
-agent's process stopped. If it is still asking, answer where it runs." It does not rebuild a prompt it
+from Cotal.", `undelivered` "Cotal accepted the answer but could not pass it on.", `local` "Answered
+outside Cotal." and, with a late answer, "Answered outside Cotal. The answer sent from Cotal was not
+used." No label orders two answers or assumes who is reading. When the reader loses an agent's
+prompts, because presence stops showing them or a call answers `unavailable`, it keeps each prompt
+that was open or sent and shows "This agent's prompts can't be reached right now. If it is still
+asking, answer where it runs." The prompt keeps following later replies about it, so an answer
+accepted meanwhile shows, and the same runtime listing it again never takes it back to open. When
+presence shows the agent under another runtime, also before that runtime serves prompts, the reader
+shows "This agent was restarted. If it is still asking, answer where it runs." A new runtime means a
+restart; it says nothing about whether the old process exited. The reader does not rebuild a prompt it
 never read.
 
 What a hook can answer from Cloud depends on Claude:
@@ -864,10 +868,13 @@ session gets a new key, and the file is removed when the connection closes and a
 hook reads it for its own session and transcript only. Missing, unreadable or mismatched material
 means the hook answers nothing and Claude's dialog decides.
 
-A subagent's prompt in a linked conversation does not close at the subagent's end, because that
-event reaches the host only over the personal lifecycle pipe, which no route signs and which never
-settles a prompt. An answered subagent prompt closes `unconfirmed` at its 15-minute bound or when the
-session ends; an unanswered one closes when its hook's connection closes or the prompt expires.
+A subagent's prompt in a linked conversation does not close at the subagent's end. Lifecycle events
+reach the host over the personal lifecycle pipe, which no route signs. The hook side drops every
+event that carries an `agent_id`, and `SubagentStop`, before forwarding, and the host rejects subagent
+events too. Main-thread events (`Stop`, `StopFailure`, `SessionEnd`) do arrive and do settle prompts,
+but only the main thread's. So an answered subagent prompt closes `unconfirmed` at its 15-minute
+bound or when the session ends; an unanswered one closes when its hook's connection closes or the
+prompt expires.
 
 A permission sends that one tool name and its input to the prompt desk, which serves it to you alone,
 for seven days. The input reaches the desk and nothing else. It is not logged, and it goes
