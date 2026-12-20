@@ -4,7 +4,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFil
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { prepareUpdateParticipant } from '../implementations/auth/smoke/update-participant.fixture.ts';
-import { hostedManagerCommand, runDiagnosticCommand, verifyDesktopRuntime } from './automatic-update-platform-baseline.mjs';
+import { cliReportsVersion, hostedManagerCommand, runDiagnosticCommand, verifyDesktopRuntime } from './automatic-update-platform-baseline.mjs';
 import {
   unit, desktop, cli, harness, firstSeat, secondSeat, marker, parseJson,
   assertRehearsal, enumValue, uid, version, timestamp, pid, state, outcome,
@@ -14,6 +14,12 @@ import {
 } from './deb-package-helpers.mjs';
 
 const versions = ['0.189.0', '0.199.7'];
+
+// The pair of the reported update-after-install sequence. The workflow names the same two versions
+// beside their checksums and this run refuses any other pair, so the download list and this file
+// cannot drift apart.
+const updateSource = '0.208.0';
+const updateTarget = '0.214.0';
 
 const restartSentences = [
   "Cotal couldn't check which agents would stop, so the background service wasn't changed.",
@@ -54,6 +60,16 @@ const restartNotes = [
   'Post-restart timestamps are relative to the restart command returning. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
 ];
 
+const updateNotes = [
+  `This case records what the installed CLI answered after ${updateTarget} was installed over a running ${updateSource} service. A refusal and a success are both results: the run fails only when the instrument fails, which here means a checksum mismatch, a service or Manager that never answered, or a baseline that could not be read.`,
+  'Each sample reads daemon status twice: the service socket directly, which runs no CLI and repairs nothing, and `cotal daemon status --json`. The CLI reader can repair a unit whose program is missing (bin/daemon/command.ts:276–288,518–540), which replacing a package over the same paths does not produce, and recording both makes a disagreement between them visible.',
+  '`cotal update` runs with no flags, as reported, over pipes with no terminal. It prompts for nothing, and on a packaged installation its npm self-update refuses and changes no agents (implementations/cli/src/commands/update.ts:380–382).',
+  'The offsets are measured from the moment `dpkg --install` returned. A call that takes longer than the next offset pushes the samples after it, so read `startedAfterMs` rather than the stage name.',
+  "Per-sample journal rows are the delta since the previous cursor: systemd's own fixed sentences are copied and other message text is represented by its length. The last row carries the unit's journal for the whole window as text.",
+  'Process survival compares the pid and the process start ticks, so a reused pid does not read as survival.',
+  'Command text published here is masked for this run\'s home, scratch root, space, owner, instance and seat identifiers, long opaque words are replaced, and each field is capped. It is written to observations.json only; the markdown table declares no column for it.',
+];
+
 function safeFailure(stage, error) {
   const command = error instanceof RehearsalCommandError ? error.command : undefined;
   return { stage, errorName: command?.errorName ?? enumValue(error?.name, errorNames) ?? 'Error',
@@ -69,8 +85,8 @@ function unitStartKind(source, daemonHome, sourceVersion) {
   if (argv.length < 4 || argv.at(-3) !== `${desktop}/dist/cotal.js` || argv.at(-2) !== 'daemon' || argv.at(-1) !== 'serve'
     || !argv.slice(1, -3).every(arg => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(arg))) return 'other';
   if (sourceVersion === versions[0] && argv[0] === '/usr/bin/cotal-node') return 'packaged runtime';
-  if (sourceVersion !== versions[1]) return 'other';
-  // v0.199.7 retains the Node executable, but ExecStart still names the installed JS entry.
+  if (sourceVersion !== versions[1] && sourceVersion !== updateSource) return 'other';
+  // v0.199.7 and later retain the Node executable, but ExecStart still names the installed JS entry.
   // Match the exact retained path, mode, owner and bytes to this package's bundled Node.
   const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
   const packagedHash = digest('/usr/bin/cotal-node');
@@ -81,7 +97,7 @@ function unitStartKind(source, daemonHome, sourceVersion) {
     && realpathSync(retained) === retained && digest(retained) === packagedHash ? 'launcher' : 'other';
 }
 
-async function rehearse({ root, call, invoke, record, setStage, env, project, restart, sourceVersion }) {
+async function rehearse({ root, call, invoke, record, setStage, env, project, mode, restart, sourceVersion, targetVersion }) {
   const cotalHome = env.COTAL_HOME;
   const fixtureReport = {};
   let closeParticipant, attachment;
@@ -117,7 +133,9 @@ async function rehearse({ root, call, invoke, record, setStage, env, project, re
     const source = readFileSync(plan.unitPath, 'utf8');
     const startCommandKind = unitStartKind(source, join(realpathSync(cotalHome), 'daemon'), sourceVersion);
     record({ stage: 'installed desktop native unit', startCommandKind });
-    assertRehearsal(startCommandKind !== 'other', 'user unit must launch the installed desktop runtime');
+    // The measurement case records the start shape rather than requiring it. A shape this reader
+    // does not classify is not a reason to withhold what the replacement did to a service that ran.
+    if (mode !== 'update') assertRehearsal(startCommandKind !== 'other', 'user unit must launch the installed desktop runtime');
     setStage('start hosted Manager');
     const setup = parseJson((await requireCall('start hosted Manager', invoke(hostedManagerCommand(space)))).stdout)?.result;
     const instanceId = uid(setup?.manager?.instanceId);
@@ -131,7 +149,12 @@ async function rehearse({ root, call, invoke, record, setStage, env, project, re
     await waitFor(() => attachment.result, result => result.markerSeen || result.ended, 20_000);
     assertRehearsal(attachment.result.markerSeen && !attachment.result.ended, 'initial terminal attachment did not see the fake seat');
     const openAttachment = instance => attachFirstSeat(env, project, space, instance);
-    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion });
+    if (mode === 'update') {
+      await observeUpdateAfterInstall({ root, call, invoke, record, setStage, env, socket, space, owner: fixtureReport.participant.owner,
+        instanceId, originalSeat, attachment, sourceVersion, targetVersion });
+    } else {
+      await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion });
+    }
   } finally {
     try { attachment?.close(); }
     finally { await closeParticipant?.(); }
@@ -282,14 +305,104 @@ async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, ope
   }
 }
 
+/** Published command text. Every other row here publishes fixed labels and numeric or enumerated
+ *  evidence, because an allow-list of sentences cannot hold a sentence nobody has read yet, and this
+ *  case is the question of what the installed CLI answered. So the text is published with this run's
+ *  own paths and identifiers replaced, every long opaque word replaced, and a byte cap, and it goes
+ *  to observations.json alone: the markdown table printed to the job log declares no column for it. */
+function maskedText(text, masks, limit = 8000) {
+  const plain = text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
+  const masked = masks.reduce((value, [name, secret]) => value.replaceAll(secret, `<${name}>`), plain)
+    .replace(/[A-Za-z0-9+/_=-]{32,}/g, '<opaque>');
+  return { text: masked.slice(0, limit), bytes: Buffer.byteLength(text), capped: masked.length > limit };
+}
+
+/** Wall-clock offsets of one call, measured from the moment the replacement install returned. */
+const offsets = (result, from) => ({ startedAfterMs: Date.parse(result.startedAt) - from, finishedAfterMs: Date.parse(result.finishedAt) - from });
+
+/** The reported sequence: a newer package installed over a running older service, then the installed
+ *  CLI's own `--version` and `update` at once and again at three offsets, with the service's own view
+ *  read after each one. Nothing here asserts an outcome. */
+async function observeUpdateAfterInstall({ root, call, invoke, record, setStage, env, socket, space, owner, instanceId, originalSeat, attachment, sourceVersion, targetVersion }) {
+  // Longest first, so a path that contains another one is replaced as itself.
+  const masks = [['home', env.HOME], ['root', root], ['space', space], ['owner', owner], ['instance', instanceId], ['seat', originalSeat]]
+    .filter(([, secret]) => typeof secret === 'string' && secret.length >= 8).sort((left, right) => right[1].length - left[1].length);
+  let cursor, original;
+  async function observe(stage, replacedAt) {
+    setStage(stage);
+    const [native, live, reported, journal] = await Promise.all([
+      call('systemctl', ['--user', 'show', unit, '--property=MainPID,ActiveState,ExecMainStartTimestampMonotonic']),
+      readStatus(socket, 'status'), invoke(['daemon', 'status', '--json']), observeJournal(call, cursor),
+    ]);
+    cursor = journal.cursor;
+    const properties = Object.fromEntries(native.stdout.split('\n').filter(line => line.includes('=')).map(line => line.split('=', 2)));
+    const identity = { pid: pid(properties.MainPID), startMicros: /^\d+$/.test(properties.ExecMainStartTimestampMonotonic) ? properties.ExecMainStartTimestampMonotonic : null };
+    original ??= identity;
+    const manager = live.status?.managers?.find(row => row.space === space);
+    const inventory = live.status?.agents?.find(row => row.space === space);
+    const seat = inventory?.agents?.find(row => row.name === firstSeat);
+    const printed = parseJson(reported.stdout)?.result;
+    const row = { stage, at: new Date().toISOString(), ...(replacedAt === undefined ? {} : { observedAfterMs: Date.now() - replacedAt }),
+      unit: { state: state(properties.ActiveState), ...identity },
+      sameProcess: identity.pid !== null && identity.pid === original.pid && identity.startMicros !== null && identity.startMicros === original.startMicros,
+      serviceAnswers: live.serviceAnswers, serviceError: live.error ?? null, reportedVersion: version(live.status?.version),
+      serviceStartedAt: timestamp(live.status?.startedAt), managerState: state(manager?.state), managerInstanceId: uid(manager?.instanceId),
+      inventoryState: state(inventory?.state),
+      firstSeat: { listed: inventory?.state === 'read' ? seat !== undefined : null, state: state(seat?.state), lifecycle: uid(seat?.lifecycleUid) },
+      sameSeat: originalSeat && inventory?.state === 'read' ? originalSeat === uid(seat?.lifecycleUid) : null,
+      attachment: { ...attachment.result, open: attachment.result.markerSeen && !attachment.result.ended },
+      daemonStatusCli: { ...outcome(reported), reportedVersion: version(printed?.version),
+        managerState: state(printed?.managers?.find(row => row.space === space)?.state) },
+      journal: journal.rows,
+      text: { daemonStatus: maskedText(reported.stdout, masks), daemonStatusErrors: maskedText(reported.stderr, masks) } };
+    record(row);
+    return row;
+  }
+  const before = await observe('initial service, Manager and first seat');
+  assertRehearsal(before.reportedVersion === sourceVersion && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
+  setStage('observe process identities before replacement');
+  const beforeProcesses = await observeRestartInputs(root, call, socket, space);
+  record({ stage: 'before package replacement', ...beforeProcesses });
+  setStage('install replacement package');
+  const installed = await installPackage(call, targetVersion);
+  record(installed);
+  const replacedAt = Date.parse(installed.finishedAt);
+  setStage('read the installed CLI version');
+  const printedVersion = await invoke(['--version']);
+  record({ stage: 'cotal --version after the replacement', ...offsets(printedVersion, replacedAt), ...outcome(printedVersion),
+    reportsTarget: cliReportsVersion(printedVersion.stdout, targetVersion),
+    text: { version: maskedText(printedVersion.stdout, masks), versionErrors: maskedText(printedVersion.stderr, masks) } });
+  for (const seconds of [0, 30, 90, 180]) {
+    await delay(Math.max(0, replacedAt + seconds * 1000 - Date.now()));
+    setStage(`run the installed update at +${seconds}s`);
+    const update = await invoke(['update']);
+    record({ stage: `cotal update at +${seconds}s`, ...offsets(update, replacedAt), ...outcome(update),
+      text: { update: maskedText(update.stdout, masks), updateErrors: maskedText(update.stderr, masks) } });
+    await observe(`service after the +${seconds}s update`, replacedAt);
+  }
+  setStage('read the service journal for the window');
+  const whole = await call('journalctl', ['--user', '-u', unit, '--no-pager', '--output=short-iso']);
+  record({ stage: 'service journal for the whole window', ...outcome(whole), text: { journal: maskedText(whole.stdout, masks, 40_000) } });
+  setStage('observe process survival at the end of the window');
+  record({ stage: 'processes at the end of the window', observedAfterMs: Date.now() - replacedAt,
+    sameProcessesAlive: Object.fromEntries(Object.entries(beforeProcesses.processes).map(([name, process]) => [name, processStillPresent(process)])),
+    ...await observeRestartInputs(root, call, socket, space) });
+}
+
 async function main() {
   assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && process.env.GITHUB_REF_TYPE === 'branch' && process.env.RUNNER_ENVIRONMENT === 'github-hosted'
     && process.platform === 'linux' && process.arch === 'x64' && process.getuid() > 0, 'use only the disposable hosted Linux dispatch');
   assert(process.env.DO_NOT_TRACK === '1' && process.env.COTAL_TELEMETRY === 'off');
-  const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop']);
-  const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, versions);
-  assert(restart, 'select a rehearsal restart variant');
+  // An unset mode is the restart rehearsal, so a dispatch of the original input runs what it always
+  // ran and can never select the measurement case.
+  const mode = enumValue(process.env.DEB_REHEARSAL_MODE ?? 'restart', ['restart', 'update']);
+  assert(mode, 'select a rehearsal mode');
+  const restart = mode === 'update' ? null : enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop']);
+  const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, mode === 'update' ? [updateSource] : versions);
+  const targetVersion = mode === 'update' ? enumValue(process.env.DEB_REHEARSAL_TARGET, [updateTarget]) : versions[1];
+  assert(mode === 'update' || restart, 'select a rehearsal restart variant');
   assert(sourceVersion, 'select a rehearsal source version');
+  assert(targetVersion, 'select a rehearsal target version');
   const root = mkdtempSync('/tmp/cotal-deb-');
   const project = join(root, 'project');
   const output = join(process.env.RUNNER_TEMP, 'deb-rehearsal-evidence');
@@ -306,19 +419,25 @@ async function main() {
   let stage = 'initialize rehearsal';
   const setStage = name => { stage = name; };
   try {
-    await rehearse({ root, call, invoke: argv => call(cli, argv, 175_000), record, setStage, env, project, restart, sourceVersion });
+    await rehearse({ root, call, invoke: argv => call(cli, argv, 175_000), record, setStage, env, project, mode, restart, sourceVersion, targetVersion });
   } catch (error) {
     // Write only our fixed labels and numeric/enum command evidence. Fixture exception text and
     // process output stay out of the evidence even when the runner fails before observations.
     writeFileSync(join(output, 'failure.txt'), `${JSON.stringify(safeFailure(stage, error), null, 2)}\n`, { mode: 0o600 });
     process.exitCode = 1;
   } finally {
-    writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion: versions[1], restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
+    const notes = mode === 'update' ? updateNotes : restartNotes;
+    writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ mode, sourceVersion, targetVersion, restart, notes, rows }, null, 2)}\n`, { mode: 0o600 });
     const columns = ['stage', 'startCommandKind', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
       'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'killMode', 'cgroupMembers', 'processes', 'cgroups', 'sameProcessesAlive', 'observedAfterMs',
-      'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
+      'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter',
+      // Only the measurement case fills these, and only it widens the table, so the restart variants
+      // print the same columns they printed before.
+      ...(mode === 'update' ? ['startedAfterMs', 'finishedAfterMs', 'reportsTarget', 'inventoryState', 'daemonStatusCli'] : [])];
     const table = [columns, columns.map(() => '---'), ...rows.map(row => columns.map(key => row[key] == null ? '—' : JSON.stringify(row[key])))].map(cells => `| ${cells.join(' | ')} |`).join('\n');
-    const markdown = `## Restart variant: ${sourceVersion} → ${versions[1]}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
+    const heading = mode === 'update' ? `## Update after package install: ${sourceVersion} → ${targetVersion}`
+      : `## Restart variant: ${sourceVersion} → ${targetVersion}, ${restart}`;
+    const markdown = `${heading}\n\n${table}\n\n${notes.map(note => `- ${note}`).join('\n')}\n`;
     writeFileSync(join(output, 'observations.md'), markdown, { mode: 0o600 });
     console.log(markdown);
   }
