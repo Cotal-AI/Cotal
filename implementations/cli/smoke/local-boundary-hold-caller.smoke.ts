@@ -79,7 +79,6 @@ import {
 } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "../src/lib/control.js";
-import { ensureDelivery } from "../src/lib/delivery-proc.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
 import { entryScript } from "../src/seed/paths.js";
@@ -1061,6 +1060,7 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const prevCwd = process.cwd();
   let beforePid: number | undefined;
+  let daemon: ChildProcess | undefined;
   try {
     process.env.COTAL_HOME = live.cotalHome;
     process.env.XDG_CONFIG_HOME = sharedXdgHome;
@@ -1070,18 +1070,34 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     // Without the marker the daemon's preflight reads the record as a pre-delivery-aware Manager
     // and refuses to start beside it, which is the refusal property 1 keeps and not this cell.
     writeFileSync(localProcessPath(MANAGER_DELIVERY_AWARE_MARKER, { root: live.ws, space: "cut_live_dlv" }), String(live.standinPid), { mode: 0o600 });
-    let started: Awaited<ReturnType<typeof ensureDelivery>>;
-    try {
-      started = await ensureDelivery({ space: "cut_live_dlv", server: live.server });
-    } catch (e) {
-      noteNotReached(name, `delivery-daemon-did-not-start:${(e instanceof Error ? e.message : String(e)).replace(/\s+/g, " ").slice(0, 160)}`);
-      return;
-    } finally {
-      process.chdir(prevCwd);
+    process.chdir(prevCwd);
+    // A REAL CLI process, the way a user's daemon runs: `deliver` records its own pidfile, so the
+    // cut's fence finds a recorded daemon to stop. Started in-process it cannot be: `ensureDelivery`
+    // refuses to re-exec the smoke runner as `cotal`, which is the self-exec guard, not this cell's
+    // subject. `--dev-mint` is the command's own standalone-run flag.
+    daemon = spawn(
+      process.execPath,
+      [distCli, "deliver", "--space", "cut_live_dlv", "--server", live.server, "--root", live.ws, "--dev-mint"],
+      { cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_SKIP_CONNECTOR_SEED: "1" }), stdio: "ignore" },
+    );
+    for (let i = 0; i < 300 && beforePid === undefined; i++) {
+      const pid = livePidOf(live.ws, "delivery");
+      if (pid !== undefined && livePidAlive(pid)) beforePid = pid;
+      else await new Promise((done) => setTimeout(done, 100));
     }
-    beforePid = livePidOf(live.ws, "delivery");
-    if (!started.running || !livePidAlive(beforePid)) {
-      noteNotReached(name, `delivery-daemon-not-running-before-the-cut:running=${started.running} pid=${String(beforePid)}`);
+    if (beforePid === undefined) {
+      noteNotReached(name, "delivery-daemon-wrote-no-record-before-the-cut");
+      return;
+    }
+    // THE CONTROL, inside the cell: the responder is observed answering BEFORE the cut, so
+    // "answers after" cannot pass on a daemon that was never the one under test.
+    const statusBefore = await runCliAsync([distCli, "status", "--space", "cut_live_dlv"], {
+      cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome), timeoutMs: 60_000,
+    });
+    const boundBefore = `${statusBefore.stdout}\n${statusBefore.stderr}`.includes("Delivery responder") &&
+      !`${statusBefore.stdout}\n${statusBefore.stderr}`.includes("NOT BOUND");
+    if (!boundBefore) {
+      noteNotReached(name, `delivery-responder-not-bound-before-the-cut:${`${statusBefore.stdout}${statusBefore.stderr}`.replace(/\s+/g, " ").slice(-180)}`);
       return;
     }
 
@@ -1101,6 +1117,17 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     const deliveryReplaced = afterPid !== undefined && afterPid !== beforePid;
     const noStayLine = !output.includes(legacyStayLine("cut_live_dlv", "0.205.1")) && !output.includes("stays on");
     const noOldManagerRefusal = !output.includes("an old Plane-3-hosting manager is still live");
+    const statusAfter = await runCliAsync([distCli, "status", "--space", "cut_live_dlv"], {
+      cwd: live.ws, env: sandboxedCliEnv(live.cotalHome, sharedXdgHome), timeoutMs: 60_000,
+    });
+    const afterText = `${statusAfter.stdout}\n${statusAfter.stderr}`;
+    const boundAfter = afterText.includes("Delivery responder") && !afterText.includes("NOT BOUND");
+    // The defect's exact signature in the replacement Manager's own log. Its absence is the
+    // ordering claim on real processes: the daemon answered when the Manager registered.
+    const managerLogs = join(live.cotalHome, "services");
+    const railMissed = existsSync(managerLogs) && readdirSync(managerLogs, { recursive: true })
+      .some((entry) => typeof entry === "string" && entry.endsWith(".log") &&
+        readFileSync(join(managerLogs, entry), "utf8").includes("ctl.delivery-admin rail did not answer"));
 
     process.env.COTAL_HOME = live.cotalHome;
     let managerVersion = "";
@@ -1112,17 +1139,21 @@ async function runCell24(root: string, sharedXdgHome: string): Promise<void> {
     const cliVersion = JSON.parse(readFileSync(join(repoRoot, "bin", "package.json"), "utf8")).version as string;
     const managerServing = managerVersion === cliVersion;
 
-    const ok = cliRun.status === 0 && deliveryAlive && deliveryReplaced && noStayLine && noOldManagerRefusal && managerServing;
+    const ok = cliRun.status === 0 && deliveryAlive && deliveryReplaced && boundAfter && !railMissed &&
+      noStayLine && noOldManagerRefusal && managerServing;
     record(
       name,
       ok,
-      `rc=${String(cliRun.status)} deliveryBefore=${String(beforePid)} deliveryAfter=${String(afterPid)} alive=${deliveryAlive} replaced=${deliveryReplaced} noStay=${noStayLine} noRefusal=${noOldManagerRefusal} managerVersion=${managerVersion || "none"} cliVersion=${cliVersion}`,
+      `rc=${String(cliRun.status)} deliveryBefore=${String(beforePid)} boundBefore=${boundBefore} deliveryAfter=${String(afterPid)} alive=${deliveryAlive} replaced=${deliveryReplaced} boundAfter=${boundAfter} railMissed=${railMissed} noStay=${noStayLine} noRefusal=${noOldManagerRefusal} managerVersion=${managerVersion || "none"} cliVersion=${cliVersion}`,
     );
   } finally {
     process.chdir(prevCwd);
     process.env.COTAL_HOME = live.cotalHome;
     try { await stopLocalProcess(DELIVERY_PROCESS, { root: live.ws, space: "cut_live_dlv" }); } catch { /* already gone */ }
     try { await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space: "cut_live_dlv" }); } catch { /* already gone */ }
+    // The daemon the cut replaced is gone with its record; this one is the process the cell
+    // started, which the cut may have left running or stopped.
+    if (daemon) await killAndAwaitExit(daemon, "SIGTERM", 5_000).catch(() => {});
     if (prevHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = prevHome;
     if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
