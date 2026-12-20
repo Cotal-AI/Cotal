@@ -2564,7 +2564,8 @@ On the loopback face only, `POST /service-management` requires the exchange capa
 an IdP proof of the acting person. The service owner may appoint a distinct interactive delegate
 or withdraw an appointment. An appointment binds its random id to one space, account, owner and
 delegate and both current interactive lifecycles. For each person the host selects `cli` if present
-at appointment, otherwise `web`, and pins that actor and its lifecycle UID. Adding another actor
+at appointment, otherwise `web`, and pins that actor and its lifecycle UID. If `cli` is present
+but inactive, the host MUST refuse the appointment even if `web` is active. Adding another actor
 does not change the binding. Loss or replacement of either pinned lifecycle ends authority and
 requires a new appointment id. Withdrawal MUST prevent reuse of the withdrawn id. The
 embedding MUST check current membership and appointment on every submission. The host MUST check

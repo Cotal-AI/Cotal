@@ -20,7 +20,8 @@ the acting person's `idpToken`. Use a fresh random 16-byte lowercase hex appoint
 
 Check current membership and appointment in the embedding before each request, including retries.
 Each person is bound to their `cli` actor if present at appointment, otherwise their `web` actor.
-A later CLI sign-in does not replace a web binding. If a bound actor leaves or changes lifecycle,
+An inactive `cli` row blocks appointment even if `web` is active. A later CLI sign-in does not
+replace a web binding. If a bound actor leaves or changes lifecycle,
 make a new appointment with a fresh id. Keep the appointment id server-side. Never reuse a host request id across appointments or actors.
 
 ## Caller policy [#caller-policy]
