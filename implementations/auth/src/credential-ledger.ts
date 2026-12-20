@@ -352,7 +352,7 @@ export async function finalizeAgentMint(reg: LifecycleRegistry, staged: StagedAg
 // ---- point-in-time family enumeration (the barrier's read) -------------------------------------
 
 /** One enumerated ledger row (its key, parsed value, and store revision). */
-interface EnumeratedRow {
+export interface EnumeratedRow {
   key: string;
   row: CredentialLedgerRow;
   revision: number;
@@ -366,7 +366,7 @@ interface EnumeratedRow {
  * ledger's own parse layer): each entry becomes a closed parsed row BEFORE anything reaches a
  * barrier dependency.
  */
-function parseLedgerEntries(entries: RawScanEntry[]): EnumeratedRow[] {
+export function parseLedgerEntries(entries: RawScanEntry[]): EnumeratedRow[] {
   return entries.map((e) => {
     if (e.op === "DEL" || e.op === "PURGE")
       throw new EpEnvelopeError("failed-precondition", `the ledger key ${e.key} carries a ${e.op} marker; ledger rows are revoked, never deleted; the enumeration refuses (corruption, SPEC 13.12)`);
