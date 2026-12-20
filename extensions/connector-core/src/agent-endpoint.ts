@@ -4,7 +4,7 @@
  * commands, so this module is the one owner of that serve.
  */
 import { setImmediate as yieldToLoop } from "node:timers/promises";
-import { AGENT_CONTRACTS, type CotalEndpoint, type FirstCommand, type SetModelOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type CotalEndpoint, type FirstCommand, type McpConsent, type SetModelOutput } from "@cotal-ai/core";
 import { createCommandLane, FIRST_COMMAND_READY_MS, servedCommands, type CommandDispatcher, type CommandQueue } from "./agent-commands.js";
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
@@ -12,7 +12,7 @@ import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptAnswerers, ty
 import { steerHandler, steerLaneFor } from "./agent-steer.js";
 import type { SteerAttachment } from "./steer-lane.js";
 import { optionHandlers, optionLaneFor } from "./agent-options.js";
-import { nativeHandlers, nativeLaneFor } from "./agent-native.js";
+import { mcpHandlers, mcpLaneFor, nativeHandlers, nativeLaneFor } from "./agent-native.js";
 import { createSentStore, type SentReports } from "./sent-store.js";
 
 export interface AgentEndpoint {
@@ -88,7 +88,9 @@ async function prepareContracts(): Promise<void> {
  * `set-model` is refused. `authed` says the seat's connection authenticates its owner; only then does
  * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22). `promptAnswerers`
  * `"owner"` serves the prompt commands to caller authority `owner` only, for a personally connected
- * conversation; the default also serves a `grant` caller.
+ * conversation; the default also serves a `grant` caller. MCP changes are served only while it is
+ * authenticated and the endpoint's live connection is protected (TLS on the socket, or a loopback
+ * server), read on each request.
  *
  * Rejects without a lifecycle UID, when the broker refuses the subscription (a credential minted
  * before the rows existed), and when the connection's
@@ -99,7 +101,7 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   await (contractsReady ??= prepareContracts());
@@ -140,6 +142,8 @@ export async function openAgentEndpoint(
   // owner, so an open mesh answers every revision 11 command `unimplemented`.
   let onNative = (): void => {};
   const native = nativeLaneFor(ep.runtimeId, { warn });
+  // MCP changes carry definitions in clear, so they are served only over a protected connection too.
+  const mcp = mcpLaneFor(ep.runtimeId, native, { warn, consent: opts.mcpConsent ?? "off" });
   let steer: SteerAttachment | undefined;
   const steerFor: SteerAttachment = {
     served: () => steer?.served() ?? false,
@@ -150,11 +154,13 @@ export async function openAgentEndpoint(
   };
   const serve = ep.servePrincipal({ handlers: [
     ...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, model.choices,
-    ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native),
+    ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native), ...mcpHandlers(mcp),
   ] });
   steer = steerLane.attach(opts.dispatcher?.steer, store.serves ? store : undefined);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
+  // The live connection decides, read on each request: a reconnect can move it to another server.
+  const detachMcp = mcp.attach(opts.dispatcher?.mcp, () => authed && ep.connectionProtected());
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
@@ -194,6 +200,7 @@ export async function openAgentEndpoint(
     steerFor.detach();
     detachOptions();
     detachNative();
+    detachMcp();
     desk.close();
     lane.close();
     naming.close();

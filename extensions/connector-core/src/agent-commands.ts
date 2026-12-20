@@ -7,6 +7,7 @@
  * A command or turn starts only while no turn runs, which only the connector can see, so the
  * connector takes each queued one with {@link CommandQueue.dispatchNext}.
  */
+import type { McpDispatcher } from "./mcp-lane.js";
 import { randomBytes } from "node:crypto";
 import type { SentAdmission } from "./sent-store.js";
 import type { SteerDispatcher } from "./steer-lane.js";
@@ -135,6 +136,10 @@ export interface CommandDispatcher {
    *  actions it carries out on them, and its change signal. Served only where the mesh authenticates
    *  the owner. Without it, all three are `unimplemented`. */
   readonly native?: NativeDispatcher;
+  /** What the connector provides to serve `mcp-templates`, `mcp-change` and `mcp-change-state`
+   *  (SPEC 13.22, revision 17). Served only where the mesh authenticates the owner over TLS or loopback.
+   *  Without it, all three are `unimplemented`. */
+  readonly mcp?: McpDispatcher;
 }
 
 /** The harness refused a command, and nothing started. */

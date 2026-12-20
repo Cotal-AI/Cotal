@@ -3,14 +3,15 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  MeshAgent, briefing, configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial, startControlServer,
-  type AgentCommand, type AgentTurn, type CommandDispatcher, type NativeDispatcher,
+  MeshAgent, briefing, configFromEnv, launchConsent, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial, startControlServer,
+  type AgentCommand, type AgentTurn, type CommandDispatcher, type McpDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
 import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
 import { ClaudeStructuredTransport, StructuredRefused, record, structuredHandshakeRefusal } from "./structured-transport.js";
 import { StructuredEvents } from "./structured-events.js";
 import { structuredExtensions } from "./structured-extensions.js";
-import { structuredNative } from "./structured-native.js";
+import { mcpInventory, structuredNative } from "./structured-native.js";
+import { claudeMcp } from "./mcp-change.js";
 import { StructuredPrompts } from "./structured-prompts.js";
 import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
@@ -21,10 +22,11 @@ function diagnostic(message: string): void {
   process.stderr.write(`[cotal-claude/structured] ${message}\n`);
 }
 
-function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, native: NativeDispatcher): CommandDispatcher {
+function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, native: NativeDispatcher, mcp: McpDispatcher): CommandDispatcher {
   return {
     targets: new Set(["command"]), images: true,
     native,
+    mcp,
     list: () => read().list(),
     dispatch: (command: AgentCommand) => read().dispatch(command),
     turn: (turn: AgentTurn) => read().turn(turn),
@@ -85,8 +87,18 @@ async function runStructuredHost(): Promise<void> {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
   }, () => seat?.options.permissionMode, sessions, extensions, tasks);
-  const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native);
-  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true });
+  const askSeat = async (request: { subtype: string } & Record<string, unknown>): Promise<Record<string, unknown>> => {
+    if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
+    return transport.ask(request);
+  };
+  const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, live: async () => mcpInventory(await askSeat({ subtype: "mcp_status" })),
+    exclusive: plan.args.includes("--strict-mcp-config") });
+  const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native, {
+    cells: mcp.cells,
+    apply: async (r) => { try { return await mcp.apply(r); } finally { native.changed(); } },
+  });
+  // A structured seat is always one Cotal launched, so its own launch env carries the consent.
+  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true, mcpConsent: launchConsent(process.env) });
   let events: StructuredEvents | undefined;
   let tools: Awaited<ReturnType<typeof startStructuredTools>> | undefined;
   let controlServer: ReturnType<typeof startControlServer> | undefined;

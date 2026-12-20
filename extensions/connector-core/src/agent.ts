@@ -639,6 +639,7 @@ export class MeshAgent extends EventEmitter {
         showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
         policed: this.config.modelPolicy,
         authed: isAuthed(this.config), promptAnswerers: this.options.promptAnswerers,
+        mcpConsent: this.options.mcpConsent ?? "off",
         dispatcher: this.options.commands,
         onQueued: () => {
           if (!this.quiesced) this.emit("command");

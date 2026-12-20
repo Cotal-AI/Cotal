@@ -395,12 +395,15 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     session: () => createdSession,
     sessionReady: () => sessionReady.then(() => createdSession),
     running: () => execution !== undefined || reloadNeedsIdle,
+    // A shared host serves several roots on one native server, so an MCP change would reach them all.
+    sharedHost: bind !== undefined,
   });
   const agent = new MeshAgent(config, undefined, {
     commands: {
       ...commands.dispatcher,
       ...(modes && { options: modes.dispatcher }),
       native: native.dispatcher,
+      ...(native.mcp && { mcp: native.mcp }),
       ...(qualifiedOpenCode2Version(version) ? {
         listModelChoices: (signal: AbortSignal) => listOpenCode2ModelChoices(opencodeApi,
           () => createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,
@@ -410,6 +413,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       }),
     },
     naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt, model: () => pinnedModelRef(config) }),
+    // The consent comes from this seat's own Cotal launch (opencode2-launch.ts). A root bound on a
+    // shared server has no launch of its own, so it carries none.
+    mcpConsent: bind ? "off" : launch.mcpConsent,
   });
 
   const asks = opencode2Asks({ desk: () => agent.prompts, warn: log, send: askSender(opencodeApi), session: () => sessionID });
