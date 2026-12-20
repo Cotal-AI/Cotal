@@ -8810,21 +8810,21 @@ UTF-8 or that repeats a key is refused, and so is a cast. Every refusal of `mcp-
 and also when the body never parses, has the message `refused (<reason>)` and one detail
 `{ kind: "ai.cotal.agent.mcp-change", reason }`, and nothing else.
 
-**Consent.** A create or an enable runs only where the computer's user allows MCP servers from
-Cloud. The setting is off until they run `cotal host mcp allow` on that computer, and
-`cotal host mcp deny` turns it off. The Manager reads it when it launches an agent and gives it to
-the agent's launch in a `COTAL_` variable that a persona's `spawn.env` cannot set, so a change applies
-to agents launched after it. A launch with no Manager sets that variable off. Only an agent Cotal
-launched reads it, from its own launch; a person's own or linked connection is always off, whatever
-its environment holds. `consent` in `mcp-templates` is `allowed` or `off`. While it is off, a create
-and an enable are refused `failed-precondition`, reason `consent`, before anything reaches the
-harness, and the locked reason names `cotal host mcp allow`. The agent reads the consent again
-immediately before the native write. The consent says that the computer's user lets Cloud run MCP
-servers there: a server runs as that computer account, with what the account can reach, like the
-agent's own tools. Cotal gives no isolation within the account, and any process of the account can
-change the setting. The existing `native-action` MCP actions act only on servers the computer's user
-configured, and do not need the consent. No action, old or new, changes a server named `cotal` or
-`cotal-…`.
+**Consent.** A create or an enable runs only where the computer's user allows MCP servers from Cloud.
+The setting is off until they run `cotal host mcp allow` on that computer, and `cotal host mcp deny`
+turns it off. The Manager reads it when it launches an agent and gives it to the agent's launch in a
+`COTAL_` variable that a persona's `spawn.env` cannot set, so a change applies to agents launched after
+it. A launch with no Manager sets that variable off. Only an agent Cotal launched reads it, from its
+own launch, which the connector proves by the launch's own material; a person's own, linked or
+hand-configured connection is always off, whatever its environment holds. `consent` in `mcp-templates`
+is `allowed` or `off`. While it is off, a create and an enable are refused `failed-precondition`,
+reason `consent`, before anything reaches the harness, and the locked reason names `cotal host mcp
+allow`. The agent reads the consent again immediately before the native write. The consent says that
+the computer's user lets Cloud run MCP servers there: a server runs as that computer account, with what
+the account can reach, like the agent's own tools. Cotal gives no isolation within the account, and any
+process of the account can change the setting. The existing `native-action` MCP actions act only on
+servers the computer's user configured, and do not need the consent. No action, old or new, changes a
+server named `cotal` or `cotal-…`.
 
 **Claude Code saved servers.** A Claude Code seat Cotal launches keeps its saved servers in a file in
 its own store, which goes when the seat is retired; removing it is best effort, and a new spawn of the
@@ -8869,11 +8869,12 @@ MCP changes have their own slot and their own 64 records per runtime, apart from
 change waits for neither, and neither waits for it. One change is with the harness at a time. When
 the agent's own native call returns or fails without proof, the change settles as
 `{ status: "unknown", final: true }`: check the server. When that call has not returned after 60 s,
-the change settles the same way and every cell is locked until the runtime restarts. On OpenCode
-the `native-action` MCP actions and `mcp-change` share one writer, which holds until OpenCode answers,
-and `live: proved` means a row of that name is at the agent's location after the write; OpenCode does
-not report which definition a row runs, and a plugin or policy can change it. A Claude Code seat
-whose last change ended without a readable answer refuses further session changes until it restarts.
+the change settles the same way and every cell is locked until the runtime restarts. On OpenCode the
+`native-action` MCP actions, sign-in included, and `mcp-change` share one writer, which holds until
+OpenCode answers, and `live: proved` means a row of that name is at the agent's location after the
+write; OpenCode does not report which definition a row runs, and a plugin or policy can change it. A
+Claude Code seat whose last change ended without a readable answer refuses further session changes
+until it restarts.
 `mcp-change-state` answers only `mcp-change` keys. The same key, caller and envelope answer the record;
 the same key with another body is `bad-request`. The refusals, in order: the agent itself (`self`),
 another runtime (`runtime`), nothing served (`transport`), stopping (`stopping`), 64 records

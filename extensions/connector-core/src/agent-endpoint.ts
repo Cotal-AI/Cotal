@@ -86,9 +86,9 @@ async function prepareContracts(): Promise<void> {
  * puts the model and variant an owner's `set-model` switched the harness to on the agent's card;
  * without it the card takes them as they are. `policed` names the role whose `modelPolicy` the agent launched under, and then every
  * `set-model` is refused. `authed` says the seat's connection authenticates its owner; only then does
- * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22). `brokerProtected` says the connection
- * requires TLS or reaches a loopback broker only; MCP changes are served only when it is authenticated
- * and protected.
+ * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22). MCP changes are served only while it is
+ * authenticated and the endpoint's live connection is protected (TLS on the socket, or a loopback
+ * server), read on each request.
  *
  * Rejects without a lifecycle UID, when the broker refuses the subscription (a credential minted
  * before the rows existed), and when the connection's
@@ -99,7 +99,7 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; brokerProtected?: boolean; mcpConsent?: McpConsent },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; mcpConsent?: McpConsent },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   await (contractsReady ??= prepareContracts());
@@ -157,7 +157,8 @@ export async function openAgentEndpoint(
   steer = steerLane.attach(opts.dispatcher?.steer, store.serves ? store : undefined);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
-  const detachMcp = mcp.attach(opts.dispatcher?.mcp, authed && opts.brokerProtected === true);
+  // The live connection decides, read on each request: a reconnect can move it to another server.
+  const detachMcp = mcp.attach(opts.dispatcher?.mcp, () => authed && ep.connectionProtected());
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;

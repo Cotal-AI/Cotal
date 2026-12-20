@@ -10,11 +10,12 @@ import { mock } from "node:test";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AGENT_CONTRACTS, AGENT_MCP_RECORDS_MAX, AGENT_MCP_STUCK_MS, type McpChangeInput, type McpConsent, type McpEvidence } from "@cotal-ai/core";
 import { Confidential } from "../src/confidential.js";
-import { protectedBroker } from "@cotal-ai/core";
+import { protectedBroker, protectedConnection } from "@cotal-ai/core";
 import { MCP_CONSENT_ENV, launchConsent } from "../src/mcp-consent.js";
 import { launchEnv } from "../src/launch.js";
 import { McpLane, McpRefused, type McpApplyRequest, type McpDispatcher } from "../src/mcp-lane.js";
 import { mcpLaneFor } from "../src/agent-native.js";
+import { openAgentEndpoint } from "../src/agent-endpoint.js";
 import { NativeLane } from "../src/native-lane.js";
 
 const { check, finish } = createSuite();
@@ -62,7 +63,7 @@ console.log("\nconsent");
   const launched = mcpLaneFor("q".repeat(36), native, { warn: () => {}, consent: launchConsent({ [MCP_CONSENT_ENV]: "1" }) });
   const cellsOf = (lane: McpLane, id: string) => {
     lane.bindRuntime({ id, startedAt: 1 });
-    lane.attach(fake(), true);
+    lane.attach(fake(), () => true);
     const a = lane.templates({ runtimeId: id }, caller({ runtimeId: id }));
     if (!a.ok) throw new Error(a.reason);
     return a.data;
@@ -121,7 +122,8 @@ function open(o: { consent?: McpConsent; sealed?: boolean; d?: Fake } = {}) {
   const d = o.d ?? fake();
   const l = new McpLane(rows, { consent: () => consent, warn: (m) => logs.push(m) });
   l.bindRuntime(RT);
-  const detach = l.attach(d, o.sealed ?? true);
+  const sealed = o.sealed ?? true;
+  const detach = l.attach(d, () => sealed);
   const tpl = () => { const a = l.templates({ runtimeId: RID }, caller()); if (!a.ok) throw new Error(a.reason); return a.data; };
   return { l, d, detach, tpl, setConsent: (a: McpConsent) => { consent = a; } };
 }
@@ -131,6 +133,37 @@ const change = (templates: string, k: number, op: "enable" | "disable" | "remove
   ({ runtimeId: RID, key: key(k), templates, op, persistence: "session", revision: "v".repeat(16), resourceId }) as McpChangeInput;
 const verdict = (a: { ok: boolean; reason?: string; code?: string; data?: { state: { status: string } } }) =>
   a.ok ? a.data!.state.status : `${a.code}/${a.reason}`;
+
+{
+  // The agent endpoint asks the live connection on each request (Z2): an encrypted remote transport
+  // serves, a reconnect to a plaintext remote stops serving and a request is refused transport, and
+  // loopback serves.
+  let live = { server: "broker.example.test:443", encrypted: true as boolean | undefined };
+  const nc = { getServer: () => live.server, get protocol() { return { transport: live.encrypted === undefined ? {} : { isEncrypted: () => live.encrypted } }; } };
+  let handlers: { command: string; handler: (ctx: unknown) => unknown }[] = [];
+  const ep = {
+    maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0,
+    setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {},
+    nextSentSeqStart: () => 0, noteSentSeq: () => {}, setAgentEndpointPresence: async () => {},
+    runtimeId: "z".repeat(36),
+    connectionProtected: () => protectedConnection(nc),
+    servePrincipal: (spec: { handlers: typeof handlers }) => { handlers = spec.handlers; return { ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} }; },
+  };
+  const d = fake();
+  const served = await openAgentEndpoint(ep as never, { warn: () => {}, authed: true, mcpConsent: "allowed", dispatcher: { targets: new Set(["command"]), list: async () => [], dispatch: async () => {}, mcp: d } });
+  const lane = mcpLaneFor("z".repeat(36), new NativeLane({ warn: () => {} }), { warn: () => {}, consent: "allowed" });
+  const tplNow = () => lane.templates({ runtimeId: "z".repeat(36) }, caller({ runtimeId: "z".repeat(36) }));
+  const encryptedRemote = tplNow();
+  live = { server: "10.1.2.3:4222", encrypted: false };
+  const plainRemote = tplNow();
+  const refused = await lane.change(create("r".repeat(16), 77), budget(), caller({ runtimeId: "z".repeat(36) }));
+  live = { server: "127.0.0.1:4222", encrypted: false };
+  const loopback = tplNow();
+  await served.close();
+  check("the agent's MCP lane follows the live connection: an encrypted remote serves, a reconnect to a plaintext remote is refused transport, loopback serves (control)",
+    encryptedRemote.ok && !plainRemote.ok && plainRemote.reason === "transport" && verdict(refused as never) === "unimplemented/transport" && loopback.ok,
+    { plainRemote, refused });
+}
 
 {
   const plain = open({ sealed: false });
