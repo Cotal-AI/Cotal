@@ -633,7 +633,7 @@ export async function runJcodeHost(): Promise<void> {
   // pendingKickoff implies consecutiveFailures === 0: it is cleared before the only run() that can
   // increment failures and is never re-armed. The error-retry timer therefore never owns kickoff
   // liveness; idle and bridge recovery below are the reachable pre-dispatch triggers.
-  const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.pendingMentionWake !== undefined || agent.pendingWake() > 0 || hostState.wakeQueued || agent.queuedCommands > 0;
+  const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.parkedPrompt !== undefined || hostState.pendingMentionWake !== undefined || agent.pendingWake() > 0 || hostState.wakeQueued || agent.queuedCommands > 0;
 
   /** Re-drive after a growing delay, at most one timer in flight, never while shutting down. */
   const scheduleErrorRetry = (): void => {

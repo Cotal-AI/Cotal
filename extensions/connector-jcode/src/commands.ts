@@ -113,6 +113,7 @@ export type JcodeCommandHost = Pick<
   | "ownDaemon"
   | "sessionSteerChanged"
   | "sessionSteerHold"
+  | "replyLost"
   | "jcodeRelease"
   | "historyPoints"
   | "jcodeHome"

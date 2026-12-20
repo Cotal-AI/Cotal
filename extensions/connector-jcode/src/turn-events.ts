@@ -16,6 +16,7 @@ export function watchTurnEvents(
   const busy = (): void => {
     const started = !hostState.turnActive;
     hostState.turnActive = true;
+    hostState.nativeTurn = true;
     if (started && !hostState.driving) relayTurnCondition(null);
     publishInboundHealth();
   };
@@ -23,6 +24,7 @@ export function watchTurnEvents(
     hostState.sessionSteerHold?.idle();
     const ended = hostState.turnActive;
     hostState.turnActive = false;
+    hostState.nativeTurn = false;
     // A host-owned run keeps driving through advisory idle pulses between tool rounds.
     if (ended && !hostState.driving) publishInboundHealth();
     void finishHostIdleTurn();

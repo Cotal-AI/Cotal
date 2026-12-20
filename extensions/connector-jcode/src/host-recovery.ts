@@ -56,7 +56,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.bridgeRecoveryUsed = true;
     hostState.reconnecting = true;
     hostState.sessionSteerChanged?.();
-    hostState.turnActive = false;
+    hostState.turnActive = hostState.nativeTurn = false;
     hostState.driving = false;
     hostState.nativeTreePreserved = preserveInstance;
     releaseUnansweredSteers();
@@ -127,7 +127,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           watchClient(replacement);
           // The initial native state event can arrive before watchClient is installed.
           // Do not redrive into a TUI turn that is still running.
-          if (preserveInstance) hostState.turnActive = attached.status !== "idle";
+          if (preserveInstance) hostState.turnActive = hostState.nativeTurn = attached.status !== "idle";
           writeJcodeDiagnostic(`[cotal-jcode] recovered private Harness connection for session ${hostState.sessionId}\n`);
           void agent.setStatus(hostState.turnActive ? "working" : "idle").catch(() => {});
           break;
