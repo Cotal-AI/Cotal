@@ -454,7 +454,7 @@ test('the crash line carries the refusal words, and the seat computes them itsel
   assert.doesNotMatch(crash(undefined), /refused/, 'an older record reads as before');
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
-  assert.ok(proof.includes('refusal:(${refusalWords.toString()})(error?.cause,${cotalRouteFamiliesSource})'));
+  assert.ok(proof.includes('const refusal=(${refusalWords.toString()})(error?.cause,${cotalRouteFamiliesSource});'));
 });
 
 // A broker grant changes only when a connection re-authenticates, so the seat counts its connections' status events. Counts
@@ -500,7 +500,8 @@ test('the receipt prints the connection counts without grading them', async () =
 test('the seat counts its connections through the endpoint\'s own onConnection option, running the grade module\'s counter', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
-  assert.ok(proof.includes('onConnection:nc=>{record.connection.connections++;save();void (async()=>{const count=(${seatStatusCounter.toString()})(record.connection);for await(const s of nc.status()){count(s);save();}})().catch(()=>{});}'));
+  assert.ok(proof.includes('onConnection:nc=>{record.connection.connections++;save();'));
+  assert.ok(proof.includes('void (async()=>{const count=(${seatStatusCounter.toString()})(record.connection);for await(const s of nc.status()){count(s);save();}})().catch(()=>{});}'));
 });
 
 // After a reconnect the grant is re-minted for the new connection, whose history-reader names differ from the old one's. A refused
