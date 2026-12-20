@@ -320,6 +320,7 @@ try {
   const text8 = "the owner's turn with nothing deferred";
   void callOwner("turn", { text: text8 });
   check("4f control: with nothing deferred, the owner's turn is posted at once", await until(() => posts(text8) === 1, 8000), order);
+  feed3("session.execution.started");
   await endAll();
 
   // The native prompt hook asks the same gate: OpenCode awaits it before it admits the prompt.
