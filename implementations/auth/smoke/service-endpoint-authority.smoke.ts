@@ -341,6 +341,11 @@ try {
     (await management(tokenB, "appoint", appoint)).status === 403 && (await management(tokenA, "appoint", { ...appoint, accountPublicKey: "wrong" })).status === 403);
   c.check("D4 management requires both decisions", (await management(tokenB, "manage", readService)).status === 403 &&
     (await management(tokenA, "appoint", appoint)).status === 200 && (await management(tokenB, "manage", readService)).body.state === "present");
+  const delegatedStatus = await management(tokenB, "status", { request: request("status", { target: { kind: "instance" } }, i1) });
+  c.check("D4b delegated instance status works without a service credential", delegatedStatus.status === 200 && delegatedStatus.body.state === "status");
+  c.check("D4c an appointment cannot read the owner's unfiltered caller policy", (await management(tokenB, "manage", {
+    request: hostReq("caller-policy-read", { grantee: { owner: ownerA, actor: "web_app", lifecycleUid: webApp.lifecycleUid! }, service: null }),
+  })).body.state === "absent");
   c.check("D5 an owner proof is not the delegate, and a supplied granter is refused",
     (await management(tokenA, "manage", readService)).status === 403 &&
     (await management(tokenB, "manage", { request: { ...readService.request, granter: { kind: "owner", owner: ownerA } } })).status === 403);
