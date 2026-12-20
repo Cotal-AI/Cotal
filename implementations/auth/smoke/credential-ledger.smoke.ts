@@ -50,6 +50,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { SMOKE_BROKER_TOKEN, emitSentinel, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { checkAgentLinkAdmission } from "./agent-link-admission.cells.js";
 import { checkAgentLinkAuthority } from "./agent-link-authority.cells.js";
+import { checkClosedLedgerScans } from "./closed-ledger-scans.cells.js";
 import { checkManagedParentEdge } from "./managed-parent-edge.cells.js";
 
 // A cell whose subject is not built yet is NOT REACHED: counted apart from passed and failed, and the
@@ -127,6 +128,7 @@ try {
   const authKv = await new Kvm(nc).open(epAuthBucket(SPACE));
   await checkAgentLinkAuthority(nc, reg, c, rejects);
   await checkAgentLinkAdmission(nc, c, notReached);
+  await checkClosedLedgerScans(nc, c, rejects);
   await checkManagedParentEdge(nc, SPACE, sd, c, rejects);
 
   // A PUBLISH THE GRANT DOES NOT CARRY IS NOT AN AMBIGUOUS WRITE. Measured on a real broker before
@@ -539,6 +541,8 @@ try {
     const handAssembled: Parameters<typeof openLifecycleRegistry>[2] = {
       scanManagerGates: async () => [],
       scanCredentialFamily: async () => [],
+      scanCredentialRoots: async () => [],
+      scanAgentLinkJournals: async () => [],
       scanEndpointCredentialFamily: async () => [],
       scanBysrc: async () => [],
       scanStageFamily: async () => [],
