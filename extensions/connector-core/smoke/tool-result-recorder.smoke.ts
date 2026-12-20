@@ -919,7 +919,7 @@ try {
   // ── 5 THE COORDINATES ARE THE ONES THE TOOL ITSELF WOULD TAKE ─────────────────────────────────
   // The three coordinates are read out of a call the harness already ran, so each one is read under
   // the bound the tool's own schema puts on it (`extensions/connector-core/src/tool-specs.ts`:
-  // `endpoint` at :420 and :453, `instance` at :199, `command` at :455). A value the tool would have
+  // `endpoint` at :421 and :453, `instance` at :199, `command` at :455). A value the tool would have
   // refused names no call that happened, and an entry built from one says where a result came from
   // by guessing. A `cotal_invoke` with no command is the sharpest case: core's envelope gives a null
   // operation to a `cotal_describe`, so recording it files the call under the other tool.
