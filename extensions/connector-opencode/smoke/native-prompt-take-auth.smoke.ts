@@ -7,7 +7,8 @@
  * request does not drive it a second time, and a prompt the host refuses after its hook does not keep
  * the next arrival from being driven. While a turn end waits for a session steer's answer, the
  * plugin's own drive takes no role request and posts no owner's turn; both go out once the end is
- * written, and with nothing waiting they go out at once.
+ * written, and with nothing waiting they go out at once. The native prompt hook takes and carries
+ * nothing while the end waits. Once the seat's own session is deleted, nothing is taken or posted.
  *
  * Run: pnpm smoke:opencode-native-prompt-take:auth   (needs `nats-server` on PATH; local-only)
  * Graded: node scripts/mutation-proof.mjs --config extensions/connector-opencode/smoke/mutations/native-prompt-take-auth.json
@@ -60,7 +61,7 @@ const driven: string[] = [];
 const driven2: string[] = [];
 let session2 = false;
 const steers: { body: { id?: string; text?: string }; res: ServerResponse }[] = [];
-const order: string[] = []; // steer answers, the seat's presence and prompt posts, in the order seen
+const order: string[] = []; // steer answers and prompt posts, in the order seen
 const answerSteer = (): void => {
   const s = steers.shift();
   if (!s) return;
@@ -319,6 +320,78 @@ try {
   const text8 = "the owner's turn with nothing deferred";
   void callOwner("turn", { text: text8 });
   check("4f control: with nothing deferred, the owner's turn is posted at once", await until(() => posts(text8) === 1, 8000), order);
+  await endAll();
+
+  // The native prompt hook asks the same gate: OpenCode awaits it before it admits the prompt.
+  const prompt3 = ctx3.sessionHooks.get("prompt") as (e: { sessionID: string; messageID: string; prompt: { text: string } }) => void | Promise<void>;
+  const text9 = "role request waiting when the owner types while an end is deferred";
+  const deferred9 = await deferEnd();
+  const sent9 = await sender.anycastAttributed("steerer", text9);
+  await sleep(1500);
+  const typed9 = "the owner's prompt while an end is deferred";
+  const native9 = { sessionID: SID2, messageID: "msg_native9", prompt: { text: typed9 } };
+  await prompt3(native9);
+  const held9 = await sender.anycastStatus(sent9.ack.seq);
+  check("4g while the end is deferred, the native prompt goes in as typed and the role request stays waiting",
+    deferred9 && native9.prompt.text === typed9 && held9.state === "waiting" && posts(text9) === 0, { deferred9, text: native9.prompt.text.slice(0, 300), held9, order });
+  answerSteer();
+  const drove9 = await until(() => posts(text9) > 0, 8000);
+  await sleep(500);
+  const taken9 = await sender.anycastStatus(sent9.ack.seq);
+  check("4h once the steer is answered and the end written, the request is taken and posted once",
+    drove9 && taken9.state === "taken" && posts(text9) === 1, { taken9, order });
+  await endAll();
+
+  // Control: with nothing deferred, the native prompt takes the held request and carries it.
+  feed3("session.execution.started");
+  await sleep(200);
+  const text10 = "role request held while a turn runs, with nothing deferred";
+  const sent10 = await sender.anycastAttributed("steerer", text10);
+  await sleep(1500);
+  const native10 = { sessionID: SID2, messageID: "msg_native10", prompt: { text: "the owner's prompt with nothing deferred" } };
+  await prompt3(native10);
+  const taken10 = await sender.anycastStatus(sent10.ack.seq);
+  check("4i control: with nothing deferred, the native prompt takes the role request and carries it",
+    native10.prompt.text.includes(text10) && taken10.state === "taken" && posts(text10) === 0, { text: native10.prompt.text.slice(0, 300), taken10, order });
+  await endAll();
+
+  // Control for the deletion cells: the same steps with no deletion take and post once.
+  const text11 = "role request held behind a deferred end, with no deletion";
+  const deferred11 = await deferEnd();
+  const sent11 = await sender.anycastAttributed("steerer", text11);
+  await sleep(1500);
+  answerSteer();
+  const drove11 = await until(() => posts(text11) > 0, 8000);
+  await sleep(500);
+  const taken11 = await sender.anycastStatus(sent11.ack.seq);
+  check("4j control: with no deletion, the held drive takes the request and posts it once after the answer",
+    deferred11 && drove11 && taken11.state === "taken" && posts(text11) === 1, { taken11, order });
+  await endAll();
+
+  // The seat's own session is deleted while a drive waits for the deferred end: nothing more is
+  // taken for that session or posted into it, whatever wakes the seat later.
+  const text12 = "role request held behind a deferred end when the session is deleted";
+  const deferred12 = await deferEnd();
+  const sent12 = await sender.anycastAttributed("steerer", text12);
+  await sleep(1500);
+  ctx3.feed({ type: "session.deleted", data: { sessionID: SID2 } });
+  const offline12 = await until(() => seatRow()?.status === "offline", 8000);
+  answerSteer();
+  await sleep(1500);
+  const held12 = await sender.anycastStatus(sent12.ack.seq);
+  check("4k after the deletion, the request sent before it stays waiting and no prompt is posted",
+    deferred12 && offline12 && held12.state === "waiting" && posts(text12) === 0, { deferred12, offline12, held12, order });
+  const text13 = "role request sent after the session was deleted";
+  const postsBefore13 = order.filter((o) => o.startsWith("post:")).length;
+  const sent13 = await sender.anycastAttributed("steerer", text13);
+  await sleep(1500);
+  const native13 = { sessionID: SID2, messageID: "msg_native13", prompt: { text: "a prompt into the deleted session" } };
+  await prompt3(native13);
+  await sleep(500);
+  const held13 = await sender.anycastStatus(sent13.ack.seq);
+  check("4l a request sent after the deletion is not taken, the native hook carries nothing, and nothing is posted",
+    held13.state === "waiting" && native13.prompt.text === "a prompt into the deleted session" && order.filter((o) => o.startsWith("post:")).length === postsBefore13,
+    { held13, text: native13.prompt.text.slice(0, 300), order });
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {

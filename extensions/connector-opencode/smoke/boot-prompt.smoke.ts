@@ -909,6 +909,8 @@ try {
       const seat = await focusSeat("Nudge3");
       const before = prompts2.length;
       await mention("Nudge3", "the only mention");
+      // The broker's ack covers the multicast's write, not the seat's POST: wait until the POST is held.
+      for (let i = 0; i < 50 && !heldNudge; i++) await sleep(100);
       holdNudges = false;
       const released = await releaseNudge();
       seat.turn("succeeded");
