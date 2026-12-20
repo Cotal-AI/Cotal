@@ -136,6 +136,8 @@ function createServiceRequester(socket) {
     if (!response.ok) {
       const error = new Error(response.error.message);
       error.code = response.error.code;
+      // Socket errors carry string codes too; only this marks the service's own answer.
+      error.refusal = true;
       throw error;
     }
     return response.result;
@@ -432,8 +434,8 @@ try {
         committed = true;
         try { await request(retaining ? 'daemon-retain-stop' : 'daemon-stop', true); }
         catch (error) {
-          // A coded refusal is the service's answer that it did not stop; a lost reply proves nothing.
-          if (retaining && typeof error.code === 'string') committed = false;
+          // A refusal is the service's answer that it did not stop; a lost reply or broken pipe proves nothing.
+          if (retaining && error.refusal === true) committed = false;
           throw error;
         }
         socket.destroy(); socket = undefined;
