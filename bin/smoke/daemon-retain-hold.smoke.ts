@@ -172,15 +172,19 @@ function managerStandIn() {
 }
 
 {
-  // Three Managers that each answer slowly: held one after another this takes three answers, held together one.
+  // Held together, every Manager's hold-service is in flight at once; held one after another, never more than one.
+  // Counted, not timed, so a loaded host cannot turn it red. The short delay only lets the calls overlap.
   const { live } = hosted("alpha", "beta", "gamma");
-  const { sent, call } = channel(async (_child, op) => { if (op === "hold-service") await new Promise(resolve => setTimeout(resolve, 300)); });
+  let inFlight = 0, peak = 0;
+  const { sent, call } = channel(async (_child, op) => {
+    if (op !== "hold-service") return;
+    peak = Math.max(peak, ++inFlight);
+    try { await new Promise(resolve => setTimeout(resolve, 50)); } finally { inFlight--; }
+  });
   const attempts = new Map<Child, string>();
-  const began = performance.now();
   const failed = holdRetainedSeats ? await attempt("m10", () => holdRetainedSeats(live, attempts, call)) : "absent";
-  const elapsed = performance.now() - began;
-  check("m10: Managers that answer slowly are held together, so the hold takes about one answer, not one per Manager",
-    failed === undefined && sent.filter(frame => frame.op === "hold-service").length === 3 && attempts.size === 3 && elapsed < 600, { failed, elapsed, sent });
+  check("m10: every hosted Manager's hold-service is in flight at once, and all of them are held",
+    failed === undefined && peak === 3 && sent.filter(frame => frame.op === "hold-service").length === 3 && attempts.size === 3, { failed, peak, sent });
 }
 
 {
