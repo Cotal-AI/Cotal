@@ -141,6 +141,8 @@ export function nativeFlags(d: NativeDispatcher | undefined, authed: boolean): {
 interface Admitted {
   readonly offers: ReadonlyMap<NativeActionName, { readonly locked: boolean; readonly reason?: string }>;
   readonly choices?: readonly (string | boolean)[];
+  /** The row's title. An MCP row's title is its server name. */
+  readonly title: string;
 }
 interface Cursor { kind: NativeKind; resourceId?: string; limit: number; revision: string; snapshot: string; position: string; issuedAt: number; generation: number; parent?: string }
 interface KindView { revision: string; rows: Map<string, Admitted> }
@@ -474,6 +476,9 @@ export class NativeLane {
     const offer = row.offers.get(input.action);
     if (!offer) return fail("failed-precondition", `the row does not offer ${input.action}`);
     if (offer.locked) return fail("failed-precondition", `${input.action} is locked on this row`);
+    // The connector's own MCP server is never changed from Cloud, through any action.
+    if (kind === "mcp" && input.action !== "mcp-sign-in" && RESERVED_MCP.test(row.title))
+      return fail("failed-precondition", "this MCP server belongs to Cotal and is not changed from here");
     const args = this.argsRefusal(input, row);
     if (args) return args;
     if (this.slot) return fail("unavailable", "another native action is still with the harness; read its state and try again once it settled");
@@ -627,6 +632,9 @@ export class NativeLane {
   }
 }
 
+/** The names reserved for Cotal's own MCP server. */
+const RESERVED_MCP = /^cotal(?:-|$)/;
+
 /** The one reason a refused state carries. The harness's own words stay with the connector, which
  *  may hold paths, accounts or secrets; the code says which kind of refusal it was. */
 const REFUSED_REASON = "the harness refused the action and nothing changed";
@@ -636,7 +644,7 @@ function admitted(row: NativeRow): Admitted {
   const offers = new Map<NativeActionName, { readonly locked: boolean; readonly reason?: string }>();
   for (const o of row.actions) offers.set(o.action, Object.freeze(o.availability === "locked" ? { locked: true, reason: o.reason } : { locked: false }));
   const choices = (row as { choices?: (string | boolean)[] }).choices;
-  return Object.freeze({ offers, ...(choices ? { choices: Object.freeze([...choices]) } : {}) });
+  return Object.freeze({ offers, title: row.title, ...(choices ? { choices: Object.freeze([...choices]) } : {}) });
 }
 
 /** Why a sign-in link may not be shown, or undefined. It is the wire schema's own rule

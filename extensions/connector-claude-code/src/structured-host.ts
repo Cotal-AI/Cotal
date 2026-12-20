@@ -94,6 +94,7 @@ async function runStructuredHost(): Promise<void> {
   };
   const seatFile = seatMcpFromEnv(process.env);
   const mcp = claudeMcp({ ask: askSeat, row: native.mcpRow, live: async () => mcpInventory(await askSeat({ subtype: "mcp_status" })),
+    exclusive: plan.args.includes("--strict-mcp-config"),
     ...(seatFile ? { saved: seatFile } : { noSaved: seatMcpAbsence(process.env)! }) });
   const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native, {
     cells: mcp.cells,

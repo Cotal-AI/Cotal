@@ -1,0 +1,29 @@
+/**
+ * The computer's consent to MCP servers from Cloud (SPEC 13.22): off by default, turned on and off
+ * by the computer's user, kept owner-only in the daemon's state, and pinned into a seat's env by the
+ * Manager. Each case runs with its control in the same run.
+ *
+ * Run: pnpm smoke:mcp-consent
+ */
+import { mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createSuite } from "@cotal-ai/smoke-kit";
+import { MCP_CONSENT_ENV, mcpConsent, mcpConsentEnv, mcpConsentPath, setMcpConsent } from "../src/mcp-consent.js";
+
+const { check, finish } = createSuite();
+const home = mkdtempSync(join(tmpdir(), "cotal-mcp-consent-"));
+
+check("the consent is off by default and the Manager pins 0", mcpConsent(home) === false && mcpConsentEnv(home)[MCP_CONSENT_ENV] === "0");
+setMcpConsent(true, home);
+check("allow turns it on and the Manager pins 1 (control: it read off before)", mcpConsent(home) === true && mcpConsentEnv(home)[MCP_CONSENT_ENV] === "1");
+check("the file is owner-only in a private folder", process.platform === "win32"
+  || ((statSync(mcpConsentPath(home)).mode & 0o077) === 0 && (statSync(join(home, "daemon")).mode & 0o077) === 0));
+setMcpConsent(false, home);
+check("deny turns it off again", mcpConsent(home) === false && mcpConsentEnv(home)[MCP_CONSENT_ENV] === "0");
+writeFileSync(mcpConsentPath(home), "{ not json");
+check("a malformed file reads off", mcpConsent(home) === false);
+writeFileSync(mcpConsentPath(home), JSON.stringify({ v: 1, allow: "true" }));
+check("only the boolean true allows (control: v 1 with allow true did)", mcpConsent(home) === false);
+check("the seat key is a COTAL_ name", MCP_CONSENT_ENV === "COTAL_MCP_FROM_CLOUD");
+finish();

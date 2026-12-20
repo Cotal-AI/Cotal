@@ -35,7 +35,9 @@ function fakeClaude(loaded: LiveServer[] = []) {
   const h = {
     sent, dynamic,
     refuse: new Set<string>(),
+    failConnect: new Set<string>(),
     keepOnRemove: new Set<string>(),
+    hang: false as boolean,
     inventory: true as boolean,
     rows: new Map<string, LiveServer>(),
     async ask(r: { subtype: string } & Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -43,17 +45,24 @@ function fakeClaude(loaded: LiveServer[] = []) {
         return h.inventory ? { mcpServers: [...loaded, ...[...dynamic].map((name) => ({ name, status: "connected", scope: "dynamic" }))] } : {};
       const want = Object.keys(r.servers as object);
       sent.push(want);
+      if (h.hang) throw new Error("no answer in time");
       const added: string[] = [], removed: string[] = [], errors: Record<string, string> = {};
-      for (const n of want) if (!dynamic.has(n)) { if (h.refuse.has(n)) errors[n] = "refused"; else { dynamic.add(n); added.push(n); } }
+      // As the SDK reports it: a refused server is in errors only; one that registered but failed to
+      // connect is in added and errors both.
+      for (const n of want) if (!dynamic.has(n)) {
+        if (h.refuse.has(n)) errors[n] = "refused";
+        else { dynamic.add(n); added.push(n); if (h.failConnect.has(n)) errors[n] = "connect failed"; }
+      }
       for (const n of [...dynamic]) if (!want.includes(n)) { if (h.keepOnRemove.has(n)) errors[n] = "busy"; else { dynamic.delete(n); removed.push(n); } }
       return { added, removed, errors };
     },
   };
   return h;
 }
-function seat(loaded: LiveServer[] = []) {
+function seat(loaded: LiveServer[] = [], exclusive = false) {
   const f = fakeClaude(loaded);
   const d = claudeMcp({
+    exclusive,
     ask: (r) => f.ask(r),
     row: (id) => f.rows.get(id),
     live: async () => mcpInventory(await f.ask({ subtype: "mcp_status" })),
@@ -76,8 +85,8 @@ console.log("\nclaude session");
   f.refuse.add("bad");
   const refused = await refusal(d.apply(create("bad")));
   const after = await d.apply(create("good"));
-  check("a create refused in errors is unknown, is not kept, and is not submitted again with the next change",
-    refused === "unknown" && !d.owned().has("bad") && after.live === "proved" && f.sent.at(-1)?.join() === "good", { refused, sent: f.sent });
+  check("a create refused in errors only is refused, is not kept, and is not submitted again with the next change",
+    refused === "field-unsupported" && !d.owned().has("bad") && after.live === "proved" && f.sent.at(-1)?.join() === "good", { refused, sent: f.sent });
 }
 {
   const { f, d } = seat();
@@ -85,10 +94,33 @@ console.log("\nclaude session");
   f.rows.set("row-held", { name: "held", scope: "dynamic", status: "connected" });
   f.keepOnRemove.add("held");
   const refused = await refusal(d.apply(remove("row-held")));
+  const kept = d.owned().has("held");
   f.keepOnRemove.clear();
   const retried = await d.apply(remove("row-held"));
-  check("a remove Claude Code refuses keeps the entry, so it can be removed later (control: the retry removes it)",
-    refused === "unknown" && retried.live === "proved" && !d.owned().has("held"), { refused, retried });
+  check("a remove Claude Code refuses in errors is refused and keeps the entry, so it can be removed later (control: the retry removes it)",
+    refused === "field-unsupported" && kept && retried.live === "proved" && !d.owned().has("held"), { refused, retried });
+}
+{
+  const { f, d } = seat();
+  f.hang = true;
+  const lost = await refusal(d.apply(create("lost")));
+  f.hang = false;
+  const sentBefore = f.sent.length;
+  const next = await refusal(d.apply(create("next")));
+  const fresh = seat();
+  const control = await fresh.d.apply(create("next"));
+  check("after a reply Cotal cannot read, no set from the stale snapshot is sent: the next change is refused, the cells name a restart (control: a fresh seat sends it)",
+    lost === "unknown" && next === "locked" && f.sent.length === sentBefore && control.live === "proved"
+    && d.cells().templates.every((t) => typeof t.availability === "object" && /restart the agent/.test(t.availability.locked)), { lost, next });
+}
+{
+  const { f, d } = seat();
+  f.failConnect.add("flaky");
+  const ev = await d.apply(create("flaky"));
+  f.rows.set("row-flaky", { name: "flaky", scope: "dynamic", status: "failed" });
+  const gone = await d.apply(remove("row-flaky"));
+  check("a server in both added and errors is registered with its connection failed, kept in the set, and removable",
+    ev.live === "proved" && ev.connection === "failed" && gone.live === "proved" && !d.owned().has("flaky"), { ev, gone });
 }
 {
   const { f, d } = seat([{ name: "docs", scope: "project", status: "connected" }]);
@@ -108,6 +140,8 @@ console.log("\nclaude session");
   check("no inventory is unknown, never empty: nothing is sent", r === "unknown" && f.sent.length === 0);
   check("mcpInventory reads a missing list as undefined and an empty one as empty",
     mcpInventory({}) === undefined && mcpInventory({ mcpServers: [] })?.length === 0);
+  check("a malformed inventory entry makes the whole inventory unknown, never a list without that server (control: a well-formed one reads)",
+    mcpInventory({ mcpServers: [{ name: "a" }, { status: "connected" }] }) === undefined && mcpInventory({ mcpServers: [{ name: "a" }] })?.length === 1);
 }
 {
   const { f, d } = seat([{ name: "cotal", scope: "dynamic", status: "connected" }]);
@@ -124,6 +158,17 @@ console.log("\nclaude session");
   const shut = await refusal(d.apply(create("late", undefined, () => { throw new McpRefused("shared-account"); })));
   check("the fence runs after the inventory read and before mcp_set_servers: a refusing fence sends nothing",
     shut === "shared-account" && f.sent.length === 0 && !d.owned().has("late"), shut);
+}
+
+{
+  const excl = seat([], true);
+  const r = await refusal(excl.d.apply(create("blocked")));
+  const ordinary = seat();
+  const ok = await ordinary.d.apply(create("allowed"));
+  check("an exclusive structured seat takes no server added from Cloud: create is locked with the exclusive-MCP reason and nothing is sent; control: a non-exclusive seat creates",
+    r === "locked" && excl.f.sent.length === 0
+    && excl.d.cells().templates.every((t) => typeof t.availability === "object" && /exclusive MCP/.test(t.availability.locked) && t.persistence.length === 0)
+    && ok.live === "proved" && ordinary.d.cells().templates.every((t) => t.availability === "enabled"), { r, sent: excl.f.sent.length });
 }
 
 console.log("\nclaude cells");

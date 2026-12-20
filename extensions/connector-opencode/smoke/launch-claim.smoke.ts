@@ -133,14 +133,15 @@ try {
       && !early.out().includes("serve stopped early"), { code, last });
   });
 
-  await check("a boot the plugin refused ends on the plugin's own reason", async () => {
-    // The plugin logs why it will not start and exits 1 (a fresh state root under a principal with
-    // retained events, #6464). A host reads the launcher's final row as the cause (#6611).
+  await check("a boot the plugin refused names the boot log, which holds the reason, and repeats no line of the server's output", async () => {
+    // Any line on the server's pipes can be the native process's, whatever prefix it carries, so the
+    // final row points at the private boot log instead of quoting it.
     const reason = "Cannot start events for owner.probe: the broker retains events for this principal. Reuse the previous state root or launch with a new principal.";
     const refused = launch({ STUB_REFUSE: reason });
     const code = await refused.exited;
     const last = refused.out().split("\n").filter((line) => line.trim()).at(-1) ?? "";
-    expect(code === 1 && last.includes(`Last connector message: ${reason}`) && last.endsWith(reason), { code, last });
+    const logs = readdirSync(bootDir).map((f) => readFileSync(join(bootDir, f), "utf8")).join("\n");
+    expect(code === 1 && last.endsWith("Read the boot log for the server's output.") && !refused.out().includes(reason) && logs.includes(reason), { code, last });
   });
 
   await check("a first run exceeding the old 60-second abort still announces its session", async () => {

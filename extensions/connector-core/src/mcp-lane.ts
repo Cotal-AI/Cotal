@@ -20,7 +20,7 @@ import {
   type McpPersistenceOffer, type McpTemplate, type McpTemplatesOutput, type NativeRuntime,
 } from "@cotal-ai/core";
 import { Confidential } from "./confidential.js";
-import { mayRun } from "./host-account.js";
+import { MCP_CONSENT_OFF, mayRun } from "./host-account.js";
 import { NATIVE_HARNESS_MS, NATIVE_REPLY_RESERVE_MS, type NativeBudget, type NativeCaller } from "./native-lane.js";
 
 /** One change as the connector carries it out. `resourceId` names a row of the latest
@@ -33,8 +33,9 @@ export interface McpApplyRequest {
   readonly resourceId?: string;
   readonly replace?: string;
   /** Call immediately before the native write, after the adapter's own reads. It reads the account
-   *  rule, the stop and the deadline again, and throws {@link McpRefused} when any of them fails. */
-  readonly fence: () => void;
+   *  rule, the stop and the deadline again, and throws {@link McpRefused} when any of them fails.
+   *  `runs` says this write runs a server even when the op does not (a set that restarts others). */
+  readonly fence: (o?: { runs?: boolean }) => void;
 }
 
 /** The connector proved nothing was written. `reason` is one of the fixed reasons a cell may give. */
@@ -72,7 +73,7 @@ export interface McpRowView {
 
 const fail = (code: EpErrorCode, reason: McpChangeReason, outcome: McpFailure["outcome"] = "not-executed"): McpFailure => ({ ok: false, code, outcome, reason });
 const RUN_OPS = new Set<string>(["create", "enable"]);
-const SHARED = "This computer account has more than one Cotal owner, or Cotal can't tell; set up per-owner isolation to add or enable servers";
+const SHARED = MCP_CONSENT_OFF;
 const STUCK = "An earlier change did not return; restart the agent to change servers again";
 
 /** Whether `evidence` proves a change of this persistence and effect. */
@@ -198,6 +199,7 @@ export class McpLane {
     const cell = this.cellFor(input, v);
     if (!cell) return fail("failed-precondition", "locked");
     if (input.op === "create") {
+      if (/^cotal(?:-|$)/.test(input.definition.name)) return fail("failed-precondition", "locked");
       if (mcpDefinitionDefect(input.definition)) return fail("bad-request", "definition");
       if (!fieldsFit(input.definition, (cell as McpTemplate).fields)) return fail("failed-precondition", "field-unsupported");
     }
@@ -231,8 +233,8 @@ export class McpLane {
       this.warn("mcp-change: a native call did not return; MCP changes are locked until restart");
     }, AGENT_MCP_STUCK_MS);
     stuck.unref?.();
-    const fence = (): void => {
-      if (RUN_OPS.has(input.op) && !mayRun(this.account())) throw new McpRefused("shared-account");
+    const fence = (o?: { runs?: boolean }): void => {
+      if ((RUN_OPS.has(input.op) || o?.runs === true) && !mayRun(this.account())) throw new McpRefused("shared-account");
       if (this.attached === 0) throw new McpRefused("stopping");
       if (this.remaining(budget) < NATIVE_REPLY_RESERVE_MS) throw new McpRefused("busy");
     };
@@ -298,4 +300,3 @@ function fieldsFit(d: McpDefinition, f: McpTemplate["fields"]): boolean {
   if (s.transport === "stdio") return (f.cwd || s.cwd === undefined) && (f.env || s.env === undefined);
   return f.headers || s.headers === undefined;
 }
-

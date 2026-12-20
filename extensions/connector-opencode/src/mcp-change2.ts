@@ -13,7 +13,12 @@
  * failed or needs sign-in is never reported as connected.
  *
  * Changes run under the seat's one MCP write mutex, shared with the legacy `native-action` MCP
- * writes, and the mutex is released when the native request settles, not when the lane gives up.
+ * writes. A write is never aborted on a timer, and the mutex is released only when the native request
+ * settles, so no second write enters while OpenCode may still act on the first. A write OpenCode
+ * refuses before any effect (401, 403, 404) is refused, not unknown.
+ *
+ * `live: proved` means a row with that name is at the seat's location after the write. OpenCode does
+ * not report which definition a row runs, and a plugin or policy can change it.
  *
  * The runtime route takes the config as given, with no `{env:}` or `{file:}` substitution, so values
  * are literal and a `ref` is not offered. SSE is not a transport OpenCode v2 lists. Saved changes are
@@ -21,7 +26,7 @@
  * proved for these releases.
  */
 import type { McpChangeCell, McpDefinition, McpEvidence, McpSlot, McpTemplate } from "@cotal-ai/core";
-import { McpRefused, type McpApplyRequest, type McpDispatcher } from "@cotal-ai/connector-core";
+import { McpRefused, NativeRefused, type McpApplyRequest, type McpDispatcher } from "@cotal-ai/connector-core";
 import { object } from "./native-rows2.js";
 import { mcpRowKey } from "./native-views2.js";
 import { mcpRecords, openCodeLocation } from "./native-writes2.js";
@@ -29,6 +34,7 @@ import { mcpRecords, openCodeLocation } from "./native-writes2.js";
 const SESSION = { value: "session", effect: "now" } as const;
 const NO_SSE = "OpenCode connects remote servers over streamable HTTP only";
 const RESERVED = /^cotal(?:-|$)/;
+const SHARED_HOST = "This agent shares its OpenCode server with other agents, so a server added here would reach them too";
 
 /** One write at a time per seat, across `mcp-change` and the legacy native MCP actions. */
 export interface WriteMutex { run<T>(write: () => Promise<T>): Promise<T> }
@@ -54,6 +60,8 @@ export interface OpenCodeMcpDeps {
   changed(): void;
   /** The seat's MCP write mutex. */
   mutex: WriteMutex;
+  /** The seat is one root of a shared OpenCode host. */
+  sharedHost?: boolean;
 }
 
 /** OpenCode's runtime config for one definition. */
@@ -101,10 +109,13 @@ export function openCodeProof(after: readonly Row[], name: string, want: "presen
 }
 
 export function openCodeMcp(deps: OpenCodeMcpDeps): McpDispatcher {
-  const cell = (transport: McpTemplate["transport"]): McpTemplate => transport === "sse"
+  const shared = (op: McpChangeCell["op"]): McpChangeCell => ({ op, persistence: [], availability: { locked: SHARED_HOST } });
+  const cell = (transport: McpTemplate["transport"]): McpTemplate => deps.sharedHost
+    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: false }, availability: { locked: SHARED_HOST } }
+    : transport === "sse"
     ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: false }, availability: { locked: NO_SSE } }
     : { transport, persistence: [SESSION], fields: { cwd: transport === "stdio", env: transport === "stdio", headers: transport === "http", ref: false }, availability: "enabled" };
-  const change = (op: McpChangeCell["op"]): McpChangeCell => ({ op, persistence: [SESSION], availability: "enabled" });
+  const change = (op: McpChangeCell["op"]): McpChangeCell => deps.sharedHost ? shared(op) : ({ op, persistence: [SESSION], availability: "enabled" });
   const route = (directory: string, name: string, suffix = "") =>
     openCodeLocation(`/api/experimental/mcp/${encodeURIComponent(name)}${suffix}`, directory);
   const snapshot = async (directory: string) => located(await deps.call(openCodeLocation("/api/mcp", directory)), directory, deps.rowId);
@@ -131,6 +142,7 @@ export function openCodeMcp(deps: OpenCodeMcpDeps): McpDispatcher {
   return {
     cells: () => ({ templates: [cell("stdio"), cell("http"), cell("sse")], changes: [change("enable"), change("disable"), change("remove")] }),
     apply: (r: McpApplyRequest): Promise<McpEvidence> => deps.mutex.run(async () => {
+      if (deps.sharedHost) throw new McpRefused("locked");
       const directory = deps.directory();
       if (!directory) throw new McpRefused("locked");
       const step = plan(r, await snapshot(directory), directory);
@@ -138,6 +150,9 @@ export function openCodeMcp(deps: OpenCodeMcpDeps): McpDispatcher {
       r.fence();
       try {
         await deps.call(step.path, step.init);
+      } catch (e) {
+        if (e instanceof NativeRefused && (e.code === "permission-denied" || e.code === "not-found")) throw new McpRefused(e.code === "not-found" ? "not-found" : "locked");
+        throw e;
       } finally {
         deps.changed();
       }

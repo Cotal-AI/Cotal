@@ -395,6 +395,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     session: () => createdSession,
     sessionReady: () => sessionReady.then(() => createdSession),
     running: () => execution !== undefined || reloadNeedsIdle,
+    // A shared host serves several roots on one native server, so an MCP change would reach them all.
+    sharedHost: bind !== undefined,
   });
   const agent = new MeshAgent(config, undefined, {
     commands: {

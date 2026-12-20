@@ -9,8 +9,8 @@
 import type { Msg, NatsConnection } from "@nats-io/transport-node";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_MCP_CHANGE_DETAIL } from "../src/agent-endpoint.js";
-import { protectedBroker } from "../src/broker-protected.js";
-import { buildPrincipalRequest } from "../src/endpoint-call.js";
+import { protectedBroker, protectedConnection } from "../src/broker-protected.js";
+import { buildPrincipalRequest, epPrincipalCall } from "../src/endpoint-call.js";
 import { EpEnvelopeError, parseEndpointReply, type EndpointReply } from "../src/endpoint-envelope.js";
 import { servePrincipalRoute } from "../src/endpoint-serve.js";
 
@@ -29,8 +29,11 @@ let refusePublish = false;
 const logged: string[] = [];
 const origError = console.error;
 console.error = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
+let liveServer = "127.0.0.1:4222";
+let liveInfo: { max_payload: number; tls_required?: boolean } = { max_payload: 1024 * 1024 };
 const broker = {
-  info: { max_payload: 1024 * 1024 },
+  get info() { return liveInfo; },
+  getServer() { return liveServer; },
   subscribe(_filter: string, opts: { callback: typeof receive }) { receive = opts.callback; return { async drain() {} }; },
   status() { return { stop() {}, async *[Symbol.asyncIterator]() {} }; },
   async flush() {},
@@ -83,7 +86,9 @@ refusePublish = false;
 check("a reply the broker refuses to publish is replaced by a sealed refusal with no broker text",
   sealed(unpublished, "internal") && unpublished?.error?.code === "resource-exhausted", unpublished);
 
-const extra = await send("mcp-change", { ...mcpArgs, [`x${CANARY}`]: 1 }, (b) => { (b.args as Record<string, unknown>)[`y${CANARY}`] = 1; });
+// The undeclared property is added to the built envelope only, so the caller's own schema check never
+// sees it and the cell measures the agent's seal.
+const extra = await send("mcp-change", mcpArgs, (b) => { (b.args as Record<string, unknown>)[`y${CANARY}`] = 1; });
 check("an undeclared property is refused schema, and its name is not echoed", sealed(extra, "schema"), extra);
 
 let local: unknown;
@@ -102,8 +107,38 @@ check("the caller's own schema refusal of mcp-change names the rule only (contro
   local instanceof EpEnvelopeError && local.message === "refused (schema)" && !JSON.stringify({ m: local.message, d: local.details }).includes(CANARY)
   && localControl instanceof EpEnvelopeError && JSON.stringify(localControl.details ?? []).includes("zextra"), { local, localControl });
 
-check("the caller-side transport rule: a remote plaintext broker is not protected, the same broker over TLS and a loopback one are",
+check("the configured-list rule: a remote plaintext broker is not protected, the same broker over TLS and a loopback one are",
   !protectedBroker("nats://broker.example.test:4222", false) && protectedBroker("nats://broker.example.test:4222", true) && protectedBroker("nats://127.0.0.1:4222", false));
+
+// The live connection decides, not the configured list: NATS can reconnect to an advertised peer.
+liveServer = "10.1.2.3:4222";
+const remote = await send("mcp-change", mcpArgs);
+liveInfo = { ...liveInfo, tls_required: true };
+const remoteTls = await send("mcp-change", mcpArgs);
+liveInfo = { max_payload: 1024 * 1024 };
+liveServer = "127.0.0.1:4222";
+check("the agent refuses mcp-change when its live connection moved to a remote plaintext server (control: the same server with TLS reaches the handler)",
+  sealed(remote, "transport") && remote?.error?.outcome === "not-executed" && !!remoteTls && remoteTls.ok, { remote, remoteTls: remoteTls?.ok });
+check("protectedConnection reads the live server and its TLS, and refuses what it cannot read",
+  protectedConnection({ getServer: () => "127.0.0.1:4222" }) && protectedConnection({ getServer: () => "[::1]:4222" })
+  && !protectedConnection({ getServer: () => "10.1.2.3:4222" }) && protectedConnection({ getServer: () => "10.1.2.3:4222", info: { tls_required: true } })
+  && !protectedConnection(undefined) && !protectedConnection({ getServer: () => { throw new Error("closed"); } }));
+
+// The caller's check sits in epPrincipalCall, which every caller passes through.
+const callerNc = (server: string, tls = false) => ({
+  getServer: () => server, info: { max_payload: 1024 * 1024, ...(tls ? { tls_required: true } : {}) },
+  subscribe: () => { throw new Error("subscribed"); }, publish: () => { throw new Error(`published ${CANARY}`); },
+} as unknown as NatsConnection);
+const sendFrom = async (nc: NatsConnection, args: unknown) => epPrincipalCall(nc, "fixture", { principal, authority: "owner" },
+  { endpoint: AGENT_ENDPOINT, command: "mcp-change", contract: AGENT_CONTRACTS["mcp-change"]!, caller, name: "Web", args: args as Record<string, unknown> },
+  { deadlineMs: 2000 }).then(() => "sent", (e: unknown) => e);
+const plain = await sendFrom(callerNc("10.1.2.3:4222"), mcpArgs);
+const loop = await sendFrom(callerNc("127.0.0.1:4222"), mcpArgs);
+check("the caller refuses before it sends on a remote plaintext connection; control: on loopback it goes on to send (and the fake refuses the publish)",
+  plain instanceof EpEnvelopeError && plain.message === "refused (transport)" && plain.outcome === "not-executed"
+  && loop instanceof EpEnvelopeError && loop.message === "refused (internal)" && !JSON.stringify({ m: loop.message, d: loop.details }).includes(CANARY), { plain, loop });
+const big = await sendFrom(callerNc("127.0.0.1:4222"), { ...mcpArgs, definition: { ...mcpArgs.definition, server: { transport: "stdio", command: "srv", args: Array.from({ length: 60 }, () => "x".repeat(450)) } } });
+check("the caller measures the 24 KiB limit before it sends, with fixed text", big instanceof EpEnvelopeError && big.message === "refused (envelope)", big);
 
 console.error = origError;
 await serving.stop();

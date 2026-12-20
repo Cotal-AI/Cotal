@@ -365,20 +365,23 @@ install or reload a plugin, use Claude Code's `/mcp` and `/plugin` panels at the
 does not offer those changes to a plugin.
 
 From Cotal Cloud the owner can add an MCP server to a Claude Code seat that Cotal launched, and
-remove one Cotal added there.
+remove one Cotal added there, once the computer's user has run `cotal host mcp allow`.
 
 - A saved server goes into the seat's own MCP file, in the seat's private folder, which the launch
   passes with `--mcp-config`. It takes effect when Claude Code next starts. Both seat modes offer it.
   The file is removed with the seat, and Cotal never writes the person's own Claude config.
 - A structured seat can also add or remove a server for the running session. Claude Code reports
-  whether it added or removed the server, and Cotal reports that.
+  whether it added or removed the server, and Cotal reports that; a server Claude Code registered but
+  could not connect is reported as added, with its connection failed. If Claude Code's answer to a
+  session change cannot be read, the seat takes no more session changes until it restarts.
 
-A server whose name Claude Code already runs in another scope is not replaced. Claude Code keeps
-enable and disable per project, so Cotal does not offer them. A value containing `${` is refused,
-because Claude Code would expand it. A saved server may name a variable from the seat's approved
-`spawn.env`; any other variable is refused. A seat launched with exclusive MCP runs only the servers its
-launch names, so it gets no seat file and offers no saved servers. A Claude you connected yourself
-has no seat file either.
+Cotal may replace a server it added itself, after the owner confirms that row. A server of the same
+name that Claude Code runs from anywhere else is never replaced. Claude Code keeps enable and disable
+per project, so Cotal does not offer them. A value containing `${` is refused, because Claude Code
+would expand it. A saved server may name a variable from the seat's approved `spawn.env`; any other
+variable is refused, and a session change takes no variable. A seat launched with exclusive MCP runs
+only the servers its launch names, so it gets no seat file and takes no server from Cloud. A Claude
+you connected yourself has no seat file either.
 
 On Claude Code 2.1.333 or later the interactive seat also lists conversation points: each prompt after
 the first that the conversation can return to. The owner can preview a point, then restore it.

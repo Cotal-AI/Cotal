@@ -379,8 +379,8 @@ check("a managed-agent ledger row gets the serve rows and no caller row",
   prinRows(managed).sort().join("|") === [...serve.pub, ...serve.sub].sort().join("|"), prinRows(managed));
 const interactive = mint({ owner: "u_alice", actor: "web" }, { ledgerKind: "interactive" }, CUID);
 const webServe = epPrincipalServeGrantRows(SPACE, web);
-check("an interactive ledger row gets the serve rows, the 26 owner rows and the reply read",
-  own.pub.length === 26 && prinRows(interactive).sort().join("|") === [...webServe.pub, ...webServe.sub, ...own.pub, ...own.sub].sort().join("|"), prinRows(interactive));
+check("an interactive ledger row gets the serve rows, the 29 owner rows and the reply read",
+  own.pub.length === 29 && prinRows(interactive).sort().join("|") === [...webServe.pub, ...webServe.sub, ...own.pub, ...own.sub].sort().join("|"), prinRows(interactive));
 check("an interactive row's owner rows cover its own actor as a target, so the command must refuse a self-answer (R4)",
   (interactive as { pub: { allow: string[] } }).pub.allow.includes(`${P}.ep.prin.agent.u_alice.*.*.*.prompt-answer.owner.u_alice.web.${CUID}.*`));
 check("a callout mint with no ledger kind (a chat session) gets none", prinRows(mint({ owner: "u_alice", actor: "chat" })).length === 0);
@@ -517,7 +517,10 @@ const withRows = await jwtBytes(fixture("interactive"));
 // The interactive form rides the callout's sealed reply, not the CONNECT line, so it is not held to
 // MAX_MINTED_JWT_BYTES (SPEC 13.9). Its size is printed as a synthetic codec fixture, never asserted.
 console.log(`  maximum-capability fixture as an interactive mint (synthetic): ${withRows} JWT bytes, ${withRows - without} of them the rows an interactive row adds`);
-check("the interactive rows add 2 serve rows, 26 owner rows and 1 reply read", prinRows(fixture("interactive")).length - prinRows(fixture()).length === 29,
+for (const cmd of ["mcp-templates", "mcp-change", "mcp-change-state"])
+  check(`an interactive ledger row carries the owner row for ${cmd}, with the caller's owner pinned in the head`,
+    (interactive as { pub: { allow: string[] } }).pub.allow.includes(`${P}.ep.prin.agent.u_alice.*.*.*.${cmd}.owner.u_alice.web.${CUID}.*`));
+check("the interactive rows add 2 serve rows, 29 owner rows and 1 reply read", prinRows(fixture("interactive")).length - prinRows(fixture()).length === 32,
   prinRows(fixture("interactive")).length - prinRows(fixture()).length);
 
 // The two envelopes SPEC 13.9 prices, at maximum lengths (space 64, actor 64, lifecycle uid 32). A

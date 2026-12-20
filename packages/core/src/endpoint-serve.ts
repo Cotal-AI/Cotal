@@ -19,6 +19,7 @@
  * grant or the principal's own identity.
  */
 import { sealReply, sealedBodyFault, sealedCommand } from "./endpoint-sealed.js";
+import { protectedConnection } from "./broker-protected.js";
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
 import type { ContractValidator } from "./contract-validator.js";
 import { spacePrefix } from "./subjects.js";
@@ -345,6 +346,9 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   try {
     if (seal && sealedBodyFault(seal, msg.data))
       throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
+    // The body arrived over this connection: refuse it unless the connection is protected now.
+    if (seal && !protectedConnection(nc))
+      throw new EpEnvelopeError("unimplemented", "refused", [{ kind: seal.detail, reason: "transport" }], "not-executed");
     const original: unknown = JSON.parse(dec.decode(msg.data));
     env = parseEndpointRequest(original);
     // A sealed command is never a cast: a refusal of one must reach its caller, so a cast is refused

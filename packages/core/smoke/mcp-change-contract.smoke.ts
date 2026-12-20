@@ -40,6 +40,10 @@ console.log("\ncontract");
   check("a URL with user info is a definition defect; an @ in a path or query without user info is accepted by schema and rules",
     urlDefect("https://u:p@a.test/x") !== undefined
     && inOk({ ...base, definition: defn({ server: { transport: "http", url: "https://a.test/u@b?q=a@b" } }) }) && urlDefect("https://a.test/u@b?q=a@b") === undefined);
+  check("an http URL is refused unless it names this computer; https anywhere and http to loopback are accepted",
+    urlDefect("http://mcp.example.test/x") === "an http URL must name this computer; use https"
+    && urlDefect("http://127.0.0.1:8080/x") === undefined && urlDefect("http://localhost:8080") === undefined && urlDefect("http://[::1]:8080") === undefined
+    && urlDefect("https://mcp.example.test/x") === undefined);
   check("a blank command is a defect; a real one is not",
     mcpDefinitionDefect({ name: "fs", server: { transport: "stdio", command: "   " } }) === "the command is blank"
     && mcpDefinitionDefect({ name: "fs", server: { transport: "stdio", command: "srv" } }) === undefined);

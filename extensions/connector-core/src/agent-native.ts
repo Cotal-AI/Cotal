@@ -11,7 +11,7 @@ import {
   AGENT_CONTRACTS, AGENT_MCP_CHANGE_DETAIL, AGENT_NATIVE_REPLY_MAX_BYTES, EpEnvelopeError, processRuntime,
   type EpPrincipalCommandDef, type EpPrincipalServeContext, type McpChangeInput, type NativeActionInput, type NativeActionStateInput, type NativeControlsInput,
 } from "@cotal-ai/core";
-import { hostAccount, spaceOwnerKey } from "./host-account.js";
+import { hostAccount } from "./host-account.js";
 import { McpLane, type McpAnswer } from "./mcp-lane.js";
 import { NativeLane, type NativeAnswer, type NativeCaller } from "./native-lane.js";
 
@@ -19,11 +19,12 @@ const lanes = new Map<string, NativeLane>();
 const mcpLanes = new Map<string, McpLane>();
 
 /** The MCP change lane of runtime `runtimeId`, made on first use beside its native lane. */
-export function mcpLaneFor(runtimeId: string, native: NativeLane, o: { warn(m: string): void; space: string }): McpLane {
+export function mcpLaneFor(runtimeId: string, native: NativeLane, o: { warn(m: string): void }): McpLane {
   let lane = mcpLanes.get(runtimeId);
   if (!lane) {
-    // The account rule needs the agent's space owner, read from the space record each time.
-    lane = new McpLane(native, { warn: o.warn, account: () => hostAccount(spaceOwnerKey(o.space)) });
+    // The consent is the Manager's value for this launch, read once.
+    const account = hostAccount();
+    lane = new McpLane(native, { warn: o.warn, account: () => account });
     mcpLanes.set(runtimeId, lane);
   }
   return lane;

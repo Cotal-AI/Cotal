@@ -141,7 +141,7 @@ export async function openAgentEndpoint(
   let onNative = (): void => {};
   const native = nativeLaneFor(ep.runtimeId, { warn });
   // MCP changes carry definitions in clear, so they are served only over a protected connection too.
-  const mcp = mcpLaneFor(ep.runtimeId, native, { warn, space: ep.space });
+  const mcp = mcpLaneFor(ep.runtimeId, native, { warn });
   let steer: SteerAttachment | undefined;
   const steerFor: SteerAttachment = {
     served: () => steer?.served() ?? false,
