@@ -549,7 +549,7 @@ test('the receipt prints the reader-name word on the crash line, and the seat ke
   assert.doesNotMatch(crash({ operation: 'publish', family: 'jetstream api' }), /reader name/, 'an older record reads as before');
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
-  assert.ok(proof.includes('op:(${consumerOpWord.toString()})(error?.cause?.subject),reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID})'));
+  assert.ok(proof.includes('op:(${consumerOpWord.toString()})(error?.cause?.subject),stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream},e.COTAL_SPACE),reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID})'));
 });
 
 // The consumer name sits at a different token for each JetStream consumer op, so the op is read first, as a closed word, and the

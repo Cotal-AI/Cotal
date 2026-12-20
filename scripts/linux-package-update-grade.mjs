@@ -323,6 +323,40 @@ export function seatConnectionWord(raw) {
 }
 
 /**
+ * The layout of a JetStream consumer API subject: `$JS.API.CONSUMER.<op>.<stream>.<name>[.<filter>]`, where the op is one token
+ * (INFO, CREATE, DELETE) or two (MSG.NEXT, DURABLE.CREATE), as jetstream 3.4.0 builds them (jsmconsumer_api.js :101-107, :158, :164;
+ * consumer.js :551). Any other op is "other", and its stream and name are not read. Undefined when it is not a consumer subject.
+ * Self-contained, so the seat runs it.
+ */
+export function consumerLayout(subject) {
+  if (typeof subject !== 'string') return undefined;
+  const t = subject.split('.');
+  if (t[0] !== '$JS' || t[1] !== 'API' || t[2] !== 'CONSUMER' || t.length < 5) return undefined;
+  const two = (t[3] === 'MSG' && t[4] === 'NEXT') || (t[3] === 'DURABLE' && t[4] === 'CREATE');
+  const op = two ? `${t[3]}.${t[4]}` : t[3] === 'INFO' || t[3] === 'CREATE' || t[3] === 'DELETE' ? t[3] : 'other';
+  if (op === 'other') return { op, stream: undefined, name: undefined };
+  const at = two ? 5 : 4;
+  return { op, stream: t[at], name: t[at + 1] };
+}
+
+/**
+ * The refused consumer's stream, as a closed word: the seat's DM stream, by core's exported dmStream for its own space (passed in as
+ * `builders`), or other. Core exports no builder for the presence bucket's stream (provision-permissions.ts :468 builds it inline
+ * from presenceBucket), so that word is not offered. Self-contained, so the seat runs it.
+ */
+export function consumerStreamWord(subject, builders, space) {
+  if (typeof subject !== 'string') return 'not a consumer subject';
+  const t = subject.split('.');
+  if (t[0] !== '$JS' || t[1] !== 'API' || t[2] !== 'CONSUMER' || t.length < 5) return 'not a consumer subject';
+  const two = (t[3] === 'MSG' && t[4] === 'NEXT') || (t[3] === 'DURABLE' && t[4] === 'CREATE');
+  if (!two && t[3] !== 'INFO' && t[3] !== 'CREATE' && t[3] !== 'DELETE') return 'stream not read for this op';
+  const stream = t[two ? 5 : 4];
+  try { if (stream === builders.dmStream(space)) return 'the seat\'s DM stream'; } catch { /* no builder answer is not a match */ }
+  return 'other';
+}
+const consumerStreamWords = new Set(['the seat\'s DM stream', 'other', 'stream not read for this op', 'not a consumer subject']);
+
+/**
  * The JetStream consumer op of a refused subject, as a closed word. A consumer op is `$JS.API.CONSUMER.<op>.<stream>.<name>`
  * (jetstream jsmconsumer_api.js :101-107, :158, :164; consumer.js :551), where the op is one token for INFO, CREATE and DELETE and
  * two for MSG.NEXT and DURABLE.CREATE. Any other consumer op is "other". Self-contained, so the seat runs it.
@@ -412,6 +446,7 @@ function crashWord(crash) {
   const refused = !crash.refusal || typeof crash.refusal !== 'object' ? ''
     : ` / refused ${refusalOperations.has(crash.refusal.operation) ? crash.refusal.operation : 'other'} ${refusalFamilies.has(crash.refusal.family) ? crash.refusal.family : 'other'}`
       + (!('op' in crash.refusal) ? '' : ` / consumer op ${consumerOpWords.has(crash.refusal.op) ? crash.refusal.op : 'other'}`)
+      + (!('stream' in crash.refusal) ? '' : ` / stream ${consumerStreamWords.has(crash.refusal.stream) ? crash.refusal.stream : 'other'}`)
       + (!('reader' in crash.refusal) ? '' : ` / reader name ${readerNameWords.has(crash.refusal.reader) ? crash.refusal.reader : 'other'}`);
   return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}${caller}${message}${refused}`;
 }
