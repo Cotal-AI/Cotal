@@ -175,6 +175,10 @@ export class IdleGate {
     this.waiters.add(onClear);
     return true;
   }
+  /** Whether the session is gone. It stays gone: nothing more is taken for it or posted into it. */
+  get sessionClosed(): boolean {
+    return this.gone;
+  }
   private ending: Promise<void> = Promise.resolve();
   private writing = false;
   private readonly waiters = new Set<() => void>();
@@ -191,8 +195,8 @@ export class IdleGate {
   }
   /** The session was deleted. The steer's own indicator is dropped, and whatever settles after
    *  publishes nothing. A turn end it already deferred is a real one: it goes out now, as a turn end,
-   *  before the seat's `offline`, which stays last. The prompts waiting for it are dropped unrun: none
-   *  is posted into a deleted session. */
+   *  before the seat's `offline`, which stays last. The prompts waiting for it are dropped unrun, and
+   *  {@link sessionClosed} stays true, so the seat takes and posts nothing more into the session. */
   sessionGone(): Promise<void> {
     this.gone = true;
     this.waiters.clear();

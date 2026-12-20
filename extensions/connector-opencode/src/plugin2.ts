@@ -543,8 +543,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     await idleGate.released(); // the boundary an abandoned prompt let out is written before a next one is posted
     if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return; // rechecked after the await, same reason as plugin.ts's `drive`
     // Asked before any take or command: a take recorded here would close its sender's cancellation
-    // window while the prompt waits for the deferred end. A held drive takes nothing and runs again once it is written.
-    if (idleGate.holdsEnd(() => void drive())) return;
+    // window while the prompt waits for the deferred end. A held drive takes nothing and runs again once
+    // it is written. A deleted session takes nothing and gets no post, whenever the drive was woken.
+    if (idleGate.sessionClosed || idleGate.holdsEnd(() => void drive())) return;
     // The floor: while boot text exists and its gate is closed, nothing else goes out (the 1.x
     // boot floor in `drive` without the `pendingWake` slot, which 2.x does not have).
     const boot = bootPending() ? bootPrompt : undefined;
@@ -577,7 +578,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       // its hook (an unreadable attachment, an unknown skill) never runs and nothing else closes it.
       const openBefore = batch.open;
       const items = await agent.takeChosen("automatic", (preview) => preview);
-      if (execution || submitting || (!openBefore && batch.open) || controller.signal.aborted) return;
+      if (execution || submitting || (!openBefore && batch.open) || controller.signal.aborted || idleGate.sessionClosed) return;
       if (items.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
       if (items.length > 0) {
         carried = items;
@@ -667,8 +668,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
    *  drives at once. So does a command OpenCode took whose turn has not started
    *  {@link COMMAND_TURN_START_MS} after the answer. */
   async function driveCommand(): Promise<void> {
-    // An owner `turn` posts a prompt too: a deferred end is written first, and the command stays queued until then.
-    if (idleGate.holdsEnd(() => void drive())) return;
+    // An owner `turn` posts a prompt too: a deferred end is written first, and the command stays queued
+    // until then. Into a deleted session it is never posted.
+    if (idleGate.sessionClosed || idleGate.holdsEnd(() => void drive())) return;
     if (!batch.surface([])) return;
     submitted.clear();
     execution = "submitted";
@@ -775,7 +777,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       if (promptHookPassThrough(sessionSteerPassThrough, e.messageID, controller.signal.aborted || quiescing || agent.quiesced)) return;
       activeNativeHooks++;
       try {
-        await carryIntoNativePrompt({ turnEnd: () => turnEnd, batch, agent }, e.prompt);
+        await carryIntoNativePrompt({ turnEnd: () => turnEnd, batch, agent, idleGate, drive }, e.prompt);
       } finally {
         activeNativeHooks--;
       }
@@ -1143,14 +1145,22 @@ export async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<st
 }
 
 /** What a native prompt carries: once the last out-of-band close is read, the held role requests it
- *  takes and the inbox batch, ahead of the owner's text. */
+ *  takes and the inbox batch, ahead of the owner's text. OpenCode awaits this hook before it admits
+ *  the prompt, so no execution has started yet. While a turn end is deferred or being written the
+ *  owner's text goes in as typed, and what waits is driven once the end is written. A take recorded
+ *  before a hold is seen stays queued for that drive. A deleted session takes nothing. */
 async function carryIntoNativePrompt(seat: {
   turnEnd(): Promise<void> | undefined;
   batch: Pick<SurfacedBatch, "open" | "inject">;
   agent: Pick<MeshAgent, "takeChosen">;
+  idleGate: Pick<IdleGate, "holdsEnd" | "sessionClosed">;
+  drive(): Promise<void>;
 }, prompt: { text: string }): Promise<void> {
+  const held = () => seat.idleGate.sessionClosed || seat.idleGate.holdsEnd(() => void seat.drive());
   await seat.turnEnd();
+  if (held()) return;
   if (!seat.batch.open) await seat.agent.takeChosen("automatic", (preview) => preview);
+  if (held()) return;
   const prefix = seat.batch.inject();
   if (prefix !== undefined) prompt.text = `${prefix}\n\n${prompt.text}`;
 }
