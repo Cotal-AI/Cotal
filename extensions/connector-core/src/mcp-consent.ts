@@ -12,6 +12,7 @@
  * account can reach, like the agent's own tools.
  */
 import type { McpConsent } from "@cotal-ai/core";
+import { readMaterial } from "./session-env.js";
 
 /** The seat env key the Manager pins. Matches `MCP_CONSENT_ENV` in `@cotal-ai/workspace`. */
 export const MCP_CONSENT_ENV = "COTAL_MCP_FROM_CLOUD";
@@ -21,4 +22,17 @@ export const MCP_CONSENT_OFF = "This computer does not allow MCP servers from Cl
 /** The consent a launched seat's own launch env carries: `allowed` only for the value `1`. */
 export function launchConsent(env: NodeJS.ProcessEnv): McpConsent {
   return env[MCP_CONSENT_ENV] === "1" ? "allowed" : "off";
+}
+
+/** The consent of a seat whose launch is proven by its parsed launch material: read only when the
+ *  material file parsed and the seat's control key came from it, and no join link is set. A pointer
+ *  that does not parse, or a key from the environment, is a hand configuration: off. Call it before
+ *  the material is scrubbed. */
+export function materialConsent(env: NodeJS.ProcessEnv): McpConsent {
+  if (env.COTAL_LINK?.trim()) return "off";
+  let material;
+  try { material = readMaterial(env); } catch { return "off"; }
+  const key = material?.controlKey;
+  if (typeof key !== "string" || key === "" || !env.COTAL_CONTROL_SOCKET?.trim()) return "off";
+  return launchConsent(env);
 }
