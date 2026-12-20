@@ -959,7 +959,7 @@ const cases: Case[] = [
         // Claude's own word: the permission_mode the next hook input carries.
         const mode = await until(() => modeAfter(), 90_000, 250);
         check(`${name}: after approval the next hook input carries a permission mode other than plan`, typeof mode === "string" && mode !== "plan", { mode });
-        const bash = await until(() => existsSync(f) ? "ran" as const : planBash(), 90_000, 250);
+        const bash = await until<"ran" | PromptSummary>(() => (existsSync(f) ? "ran" : planBash()), 90_000, 250);
         s.snap("after approve");
         check(`${name}: Claude runs the plan's own command, or asks for exactly that command`, bash !== undefined, s.screen());
         if (bash && bash !== "ran") await answer(s, bash, "allow");
