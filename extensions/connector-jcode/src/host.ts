@@ -5,8 +5,7 @@ import { JcodeClient, launchInstance, type ApiEvent } from "@1jehuang/jcode-sdk"
 import { loadAgentFile, processRuntime, type PresenceCondition } from "@cotal-ai/core";
 import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type ShortSocketHome } from "./private-state.js";
 import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
-import { jcodeDaemonCheck } from "./daemon-peer.js";
-import { SESSION_STEER_STOP_MS } from "./session-steer.js";
+import { armDaemonCheck, beginStop, followSteerHold, seatBusy } from "./session-steer-host.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
 import { jcodeForkSource } from "./fork-source.js";
@@ -110,7 +109,6 @@ function prepareJcodePrivateState(home: string, cwd: string, resumeSource: strin
   }
   return { fork, socketHome };
 }
-
 
 export async function runJcodeHost(): Promise<void> {
   const config = configFromEnv();
@@ -507,16 +505,7 @@ export async function runJcodeHost(): Promise<void> {
     for (const listener of sdkExitListeners) process.removeListener("exit", listener);
     if (sdkExitListeners.length !== 1)
       throw new Error(`jcode connector: expected one SDK instance exit hook, found ${sdkExitListeners.length} — refusing unsafe lifecycle ownership`);
-    launchIdentity = captureProcessIdentity(hostState.instance.process.pid!);
-    // `session-steer` is served only while the daemon on the bridge's socket is one this launch
-    // started and its own executable runs a served release.
-    const daemon = jcodeDaemonCheck({
-      socket: join(socketHome.jcodeHome, "run", "jcode.sock"),
-      bridge: launchIdentity,
-      identity: launchBound.value,
-      changed: () => hostState.sessionSteerChanged?.(),
-    });
-    hostState.ownDaemon = daemon;
+    launchIdentity = armDaemonCheck(hostState, join(socketHome.jcodeHome, "run", "jcode.sock"), captureProcessIdentity(hostState.instance.process.pid!), launchBound.value);
     bridgeStderr = "";
     hostState.instance.process.stderr?.on("data", (chunk: Buffer | string) => {
       bridgeStderr += String(chunk);
@@ -528,8 +517,6 @@ export async function runJcodeHost(): Promise<void> {
     const client = await connectSteerClient(hostState.instance.socketPath, perRequestMs);
     hostState.jcodeRelease = await release;
     hostState.historyPoints = hostState.jcodeRelease === "0.99.0" || hostState.jcodeRelease === "1.3.2";
-    await daemon.prime(Math.min(remaining() ?? 2_000, 2_000));
-    hostState.sessionSteerChanged?.();
     return client;
   };
 
@@ -569,11 +556,7 @@ export async function runJcodeHost(): Promise<void> {
 
   const shutdown = async (code = 0, signal?: "SIGINT" | "SIGTERM" | "SIGHUP"): Promise<void> => {
     if (hostState.stopping) return;
-    hostState.stopping = true;
-    // A session steer already written may still be admitted: wait for the bridge's answer, within a
-    // bound every stop keeps inside the runtime's grace before it escalates.
-    if (await hostState.sessionSteerHold?.settled(SESSION_STEER_STOP_MS) === false)
-      writeJcodeDiagnostic("[cotal-jcode] a session steer was still unanswered at shutdown\n");
+    await beginStop(hostState);
     // The private tree goes first for every seat, right after the TUI that would restart it. A
     // runtime stop SIGTERMs the seat and SIGKILLs it after a short grace, and the event drain or the
     // broker close can use that whole grace. What this misses, its manager's retireAfterExit finds.
@@ -674,7 +657,7 @@ export async function runJcodeHost(): Promise<void> {
     errorRetryTimer.unref?.();
   };
 
-  const sessionBusy = (): boolean => hostState.driving || hostState.turnActive || (hostState.sessionSteerHold?.inFlight() ?? 0) > 0;
+  const sessionBusy = (): boolean => seatBusy(hostState);
 
   const publishInboundHealth = (): void => {
     // Keys only: a health line shows no body, so it must not ask for a role request's take.
@@ -745,15 +728,10 @@ export async function runJcodeHost(): Promise<void> {
     publishInboundHealth,
     finishHostIdleTurn,
   });
-  // A session steer written or settled changes whether the seat is busy: show it, and drive what waited.
-  hostState.sessionSteerHold?.onChange(() => {
-    publishInboundHealth();
+  runOwnerTurn = ownerTurn;
+  switchReleased = followSteerHold(hostState, publishInboundHealth, () => {
     if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
   });
-  runOwnerTurn = ownerTurn;
-  switchReleased = () => {
-    if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
-  };
 
   // A run turn arriving on a quiet seat has no "incoming" item to ride — the intake poll asks
   // for a wake instead. drive()'s own head guards re-entry and a busy session.
@@ -794,14 +772,8 @@ export async function runJcodeHost(): Promise<void> {
     // reading, while a message arriving after startup was steered in 50ms.
     armQueueFallback();
     const directed = item.kind !== "channel" || item.mentionsMe;
-    // Only a running turn takes the automatic steer. A session steer's hold alone keeps the item
-    // waiting: the hold's settle callback drives it.
-    if (turnBusy()) {
-      if (directed) void steerPending();
-      publishInboundHealth();
-      return;
-    }
     if (sessionBusy()) {
+      if (directed && turnBusy()) void steerPending();
       publishInboundHealth();
       return;
     }
@@ -923,7 +895,6 @@ export async function runJcodeHost(): Promise<void> {
     const resumed = prior !== undefined && (fork ? fork.briefed : true);
     hostState.sessionId = session.session_id;
     agent.setContextId(hostState.sessionId);
-    hostState.sessionSteerChanged?.();
     if (events) {
       hostState.eventJournal = jcodeJournalPath(socketHome.jcodeHome, hostState.sessionId);
     }
