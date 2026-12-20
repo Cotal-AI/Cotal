@@ -977,9 +977,13 @@ const cases: Case[] = [
           decisionOf(hook)?.behavior === "deny" && decisionOf(hook)?.message === "Add a step that checks the file exists. Do not run anything yet.", hook?.ended);
         check(`${name}: the turn ends`, (await idle(s, 60_000)) === true, s.screen());
         s.snap("after keep planning");
-        const mode = modeAfter();
-        check(`${name}: Claude stays in plan mode: every later hook input that names a mode names plan`,
-          runs.filter((x) => x.actor === s.actor && x.seq > (hook?.seq ?? Infinity) && typeof x.event.permission_mode === "string").every((x) => x.event.permission_mode === "plan"), { mode });
+        // Evidence of its own: at least one later hook input names a mode, within its bound, and every
+        // one that does names plan. No later mode at all is a failure, not a pass.
+        const later = () => runs.filter((x) => x.actor === s.actor && x.seq > (hook?.seq ?? Infinity) && typeof x.event.permission_mode === "string");
+        const seen = await until(() => later().length > 0, 30_000, 250);
+        check(`${name}: a later hook input names Claude's permission mode within 30 s`, seen === true, { modes: later().map((x) => x.event.permission_mode) });
+        check(`${name}: Claude stays in plan mode: at least one later hook input names plan, and none names another mode`,
+          later().some((x) => x.event.permission_mode === "plan") && later().every((x) => x.event.permission_mode === "plan"), { modes: later().map((x) => x.event.permission_mode) });
         // Every Bash card the session ever opened after the plan, not only the ones open now.
         const asked = hooksOf(s, "PermissionRequest").filter((x) => x.seq > (hook?.seq ?? Infinity) && x.event.tool_name === "Bash"
           && JSON.stringify(x.event.tool_input ?? "").includes(`touch ${f}`));
