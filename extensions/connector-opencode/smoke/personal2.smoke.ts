@@ -85,7 +85,7 @@ try {
   const provisions = (): string[][] => calls().filter((c) => c[1] === "provision");
   const plain = provisions().at(-1)!;
   check("a plain connect in a personal OpenCode chat asks the authority to suggest spawn and run", plain.includes("--suggest") && !plain.includes("--selection"));
-  await connect!.execute({ name: "oc_chat" }, { sessionID: B, capabilities: [] });
+  await connect!.execute({ name: "oc_chat", capabilities: [] }, { sessionID: B });
   const baseline = provisions().at(-1)!;
   check("an empty capabilities list alone asks for neither: the baseline request and no suggestion",
     !baseline.includes("--suggest") && baseline[baseline.indexOf("--selection") + 1] === JSON.stringify(CONVERSATION_BASELINE));
