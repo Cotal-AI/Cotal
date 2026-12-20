@@ -5,7 +5,7 @@
  * launched-session transport against the shipped prompt desk. An answer is a `prompt-answer` call on
  * the desk's own handler, a hook's connection closing is its close signal aborting, and the relay's
  * receipt is the control server's `onReply`. Covered: every row of the report table, that no
- * `PostToolBatch` settles a prompt, the scopes, Claude's questions as forms, a plan as a card, an
+ * `PostToolBatch` settles a prompt, the scopes, Claude's questions as forms, a plan as a card (offered only through a command-feed hello reporting an exact release), an
  * input over the content limit, a full desk, no desk, the Windows gate, the session end, and the
  * existing hook consumer getting every other event whole and once.
  *
@@ -19,7 +19,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { chmodSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -29,6 +29,8 @@ import { controlEndpoint, startControlServer, type HookEvent, type MeshAgent, ty
 import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/src/prompt-desk.js";
 import { createClaudeHandle } from "../src/hooks.js";
 import { createClaudePrompts, launchedSessionHooks, type HookConsumer } from "../src/prompts.js";
+import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
+import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 
 const { check, finish } = createSuite();
 const flush = async (): Promise<void> => {
@@ -65,7 +67,7 @@ interface World {
   deskWarnings: string[];
 }
 
-function world(opts: { platform?: NodeJS.Platform; served?: boolean; claude?: string | null } = {}): World {
+function world(opts: { platform?: NodeJS.Platform; served?: boolean; claude?: string | null; claudeVersion?: () => string | undefined } = {}): World {
   let seq = 0;
   const ep = { nextPromptsSeq: () => ++seq, setPromptsPresence: async () => {}, maxPayload: 1 << 20 } as unknown as CotalEndpoint;
   const deskWarnings: string[] = [], moduleWarnings: string[] = [];
@@ -73,7 +75,7 @@ function world(opts: { platform?: NodeJS.Platform; served?: boolean; claude?: st
   const prompts = createClaudePrompts({
     desk: () => (opts.served === false ? undefined : desk), warn: (m) => moduleWarnings.push(m),
     ...(opts.platform ? { platform: opts.platform } : {}),
-    ...(opts.claude === null ? {} : { claudeVersion: () => opts.claude ?? "2.1.340" }),
+    ...(opts.claudeVersion ? { claudeVersion: opts.claudeVersion } : opts.claude === null ? {} : { claudeVersion: () => opts.claude ?? "2.1.340" }),
   });
   const claude = createClaudeHandle();
   const handled: HookEvent[] = [], told: HookEvent[] = [];
@@ -488,17 +490,37 @@ const exitPlan = (input: unknown = PLAN_INPUT, extra: Record<string, unknown> = 
   await flush();
   check("... with a note it denies, and the note is the message Claude reads", isDeepStrictEqual(h.output, denyOut("split step 2 into unit and e2e")), h.output);
 }
-for (const [label, claude] of [["2.1.284", "2.1.284"], ["an unknown version", null], ["a version that is not a release", "beta"]] as const) {
-  const w = world({ claude });
-  const h = fire(w, exitPlan());
-  await flush();
-  check(`ExitPlanMode on Claude Code ${label}: {} at once and no card, so Claude's dialog shows the plan`,
-    isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("2.1.285")), { out: h.output, warnings: w.moduleWarnings });
-}
+// The version the plan card reads comes only from the command mod's hello on the real command feed.
+// Each case opens the feed, says hello the way the mod's reader does (or says nothing), and then
+// fires the plan's permission at a module that reads its version from that feed.
 {
-  const w = world({ claude: "2.1.285" });
-  await hold(w, exitPlan());
-  check("control: ExitPlanMode on Claude Code 2.1.285 opens the plan card", list(w).open.length === 1);
+  const helloOn = async (feed: CommandFeed, claude: string): Promise<void> => {
+    const sock = createConnection(commandSocketPath(process.pid));
+    await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
+    sock.write(`${JSON.stringify({ op: "hello", mod: CONNECTOR_VERSION, claude })}\n`);
+    for (let i = 0; i < 100 && feed.awaiting(); i++) await wait(10);
+    await wait(20);
+  };
+  for (const [label, claude, card] of [
+    ["no reader has said hello", undefined, false],
+    ["the reader reports 2.1.330-rc.1", "2.1.330-rc.1", false],
+    ["the reader reports 2.1.330.1", "2.1.330.1", false],
+    ["the reader reports 2.1.330", "2.1.330", true],
+  ] as const) {
+    const feed = await openCommandFeed(process.pid, { warn: () => {} });
+    try {
+      if (claude !== undefined) await helloOn(feed, claude);
+      const w = world({ claude: null, claudeVersion: () => feed.claudeVersion?.() });
+      const h = fire(w, exitPlan());
+      await flush();
+      if (card) check(`plan, through a command-feed hello: ${label}: the feed reports it, and a plan card opens`,
+        feed.claudeVersion?.() === claude && list(w).open.length === 1 && h.output === undefined, { reported: feed.claudeVersion?.(), open: list(w).open.length });
+      else check(`plan, through a command-feed hello: ${label}: {} at once and no card, so the plan stays in Claude's dialog`,
+        isDeepStrictEqual(h.output, {}) && list(w).open.length === 0 && w.moduleWarnings.some((m) => m.includes("command mod")), { reported: feed.claudeVersion?.(), out: h.output, warnings: w.moduleWarnings });
+    } finally {
+      feed.close();
+    }
+  }
 }
 for (const [label, input] of [["no plan", {}], ["an empty plan", { plan: "  " }], ["a plan over the content limit", { plan: "x".repeat(300_000) }]] as const) {
   const w = world();
