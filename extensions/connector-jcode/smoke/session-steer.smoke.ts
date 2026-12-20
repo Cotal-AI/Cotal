@@ -1,21 +1,23 @@
 /**
  * Jcode `session-steer` against a fake Harness client and real child processes, each cell with its
- * control: the release fence, the own-daemon check, an id-bearing `soft_interrupt`, the disjoint
- * `turn-started` and `inserted` signals for the bound session, `handed-over` only on the bridge's
- * reply, and the bridge's own refusal told apart from everything else. No Jcode.
+ * control: the release fence, the check of the daemon on the bridge's socket, an id-bearing
+ * `soft_interrupt`, the disjoint `turn-started` and `inserted` signals for the bound session,
+ * `handed-over` only on the bridge's reply, the bridge's own refusal told apart from everything
+ * else, the full window past an SDK timeout, and a stopping seat refused before dispatch. No Jcode.
  *
- * Run: tsx extensions/connector-jcode/smoke/session-steer.smoke.ts
+ * Run: pnpm smoke:jcode-session-steer
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
 import { SessionSteerRefused, type SessionSteerSignal } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { captureProcessIdentity, foreignDaemon, launchIdentityEnv } from "../src/private-lifecycle.js";
-import { injectedState, jcodeSessionSteer, jcodeSteerReach, refusedByBridge, type JcodeSessionSteerHost } from "../src/session-steer.js";
+import { jcodeDaemonCheck, type DaemonPeerProbe } from "../src/daemon-peer.js";
+import { captureProcessIdentity, launchIdentityEnv } from "../src/private-lifecycle.js";
+import { injectedState, jcodeSessionSteer, jcodeSteerReach, refusedByBridge, replyState, type JcodeSessionSteerHost } from "../src/session-steer.js";
 
 const { check, finish } = createSuite();
 const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
@@ -41,6 +43,9 @@ check("the bridge's unknown_session is a refusal before forwarding", refusedByBr
 check("control: invalid_request, internal, a timeout and a transport error are not",
   !refusedByBridge(new HarnessError("invalid_request", "x")) && !refusedByBridge(new HarnessError("internal", "x"))
   && !refusedByBridge(new HarnessError("timeout", "x")) && !refusedByBridge(new Error("EPIPE")));
+check("a correlated error reply with unknown_session refuses", (() => { const r = replyState({ ev: "error", code: "unknown_session", message: "m" }); return typeof r === "object" && "refused" in r; })());
+check("control: a reply of another kind carrying code unknown_session is unknown, not a refusal",
+  ["ok_ish", "soft_interrupt_injected", undefined].every((ev) => { const r = replyState({ ev, code: "unknown_session", message: "m" }); return typeof r === "object" && "unknown" in r; }));
 
 // ── the dispatcher ──
 class FakeClient extends EventEmitter {
@@ -50,10 +55,11 @@ class FakeClient extends EventEmitter {
 }
 function rig(own: string | undefined = undefined) {
   const client = new FakeClient();
-  const host: JcodeSessionSteerHost = { client: client as unknown as JcodeClient, sessionId: "s1", reconnecting: false, jcodeRelease: "1.11.8" };
+  const host: JcodeSessionSteerHost = { client: client as unknown as JcodeClient, sessionId: "s1", reconnecting: false, stopping: false, jcodeRelease: "1.11.8" };
   let daemon = own;
-  const s = jcodeSessionSteer(host, () => daemon);
-  return { client, host, s, setDaemon: (v: string | undefined) => { daemon = v; } };
+  let release: string | undefined = "1.11.8";
+  const s = jcodeSessionSteer(host, { reason: () => daemon, release: () => (daemon === undefined ? release : undefined) });
+  return { client, host, s, setDaemon: (v: string | undefined) => { daemon = v; }, setRelease: (v: string | undefined) => { release = v; } };
 }
 function send(r: ReturnType<typeof rig>, id = "k1") {
   const ctrl = new AbortController();
@@ -75,6 +81,9 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   r.host.jcodeRelease = "0.99.0";
   check("0.99.0 is off even when attached", r.s.dispatcher.unsupported()?.includes("1.0.0 to 1.11.8") === true);
   r.host.jcodeRelease = "1.11.8";
+  r.setRelease("1.8.0");
+  check("reach follows the daemon's own release, not the launched CLI's", r.s.dispatcher.reach?.() === "next-request");
+  r.setRelease("1.11.8");
   let notified = 0;
   r.s.dispatcher.watch?.(() => notified++);
   r.s.changed();
@@ -135,36 +144,152 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   check("control: a send while unserved is refused before any write", b.answer() instanceof SessionSteerRefused && r.client.requests.length === 1);
 }
 
-// ── the own-daemon check on real processes (D5, lead note 2) ──
+// ── the full window past an SDK timeout, and a closed connection (D3) ──
 {
+  const r = rig();
+  r.client.reply = () => Promise.reject(new HarnessError("timeout", "no reply to soft_interrupt within 2000ms"));
+  const a = send(r);
+  await flush();
+  check("an SDK request timeout answers nothing and keeps the listener", a.answer() === undefined && r.client.listenerCount("event") === 1);
+  r.client.emit("event", ev("C"));
+  await flush();
+  check("an injection after the SDK timed out, inside the lane's window, answers inserted", (a.answer() as SessionSteerSignal)?.state === "inserted", a.answer());
+  const o = rig();
+  o.client.reply = () => Promise.reject(new HarnessError("disconnected", "harness connection closed"));
+  const b = send(o);
+  await flush();
+  check("control: a transport error is an error, not a wait", b.answer() instanceof Error && !(b.answer() instanceof SessionSteerRefused) && o.client.listenerCount("event") === 0, String(b.answer()));
+}
+{
+  const r = rig();
+  r.client.reply = async () => ({ v: 1, ev: "accepted", code: "unknown_session", message: "x" });
+  const a = send(r);
+  await flush();
+  check("a non-error reply carrying unknown_session is unknown, not a refusal", a.answer() instanceof Error && !(a.answer() instanceof SessionSteerRefused), String(a.answer()));
+}
+{
+  const r = rig();
+  const a = send(r);
+  await flush();
+  r.client.emit("close");
+  await flush();
+  check("a connection that closes before any answer is an error, and the listeners go", a.answer() instanceof Error && r.client.listenerCount("event") === 0 && r.client.listenerCount("close") === 0, String(a.answer()));
+  const o = rig();
+  o.client.reply = async () => ({ v: 1, ev: "ok" });
+  const b = send(o);
+  await flush();
+  o.client.emit("close");
+  await flush();
+  check("control: after the bridge's ok, a close leaves the hand-over to the lane", b.handed() && b.answer() === undefined && o.client.listenerCount("event") === 0);
+}
+
+// ── a stopping seat (D4) ──
+{
+  const r = rig();
+  check("control: a running seat holds nothing", r.s.dispatcher.refuseNow?.() === undefined);
+  r.host.stopping = true;
+  check("a stopping seat refuses before dispatch", r.s.dispatcher.refuseNow?.() === "the Jcode seat is stopping");
+}
+
+// ── the daemon on the bridge's socket, on real processes (D2) ──
+if (process.platform === "linux") {
   const home = mkdtempSync(join(tmpdir(), "jcss-"));
   const spawned: ChildProcess[] = [];
-  const child = (env: Record<string, string>): ChildProcess => {
-    const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { env: { ...process.env, ...env }, stdio: "ignore" });
+  const child = (env: Record<string, string>, socket?: string): ChildProcess => {
+    const at = JSON.stringify(socket);
+    // A killed listener leaves its socket file behind, so a new one removes it first.
+    const code = socket ? `require("node:fs").rmSync(${at}, { force: true }); require("node:net").createServer().listen(${at}); setInterval(() => {}, 1000)` : "setInterval(() => {}, 1000)";
+    const c = spawn(process.execPath, ["-e", code], { env: { ...process.env, ...env }, stdio: "ignore" });
     spawned.push(c);
     return c;
   };
+  const listening = async (socket: string, after = 0) => {
+    for (let i = 0; i < 200; i++) {
+      try { const st = statSync(socket); if (st.isSocket() && st.ino !== after) return; } catch { /* not yet */ }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  const inode = (socket: string) => { try { return statSync(socket).ino; } catch { return 0; } };
+  const stop = async (c: ChildProcess) => { c.kill("SIGKILL"); if (c.exitCode === null && c.signalCode === null) await new Promise((r) => c.once("exit", r)); };
   try {
     const bound = launchIdentityEnv();
+    const socket = join(home, "jcode.sock");
+    const other = join(home, "other.sock");
     const bridge = child({ [bound.key]: bound.value });
-    const ours = child({ [bound.key]: bound.value });
-    const foreign = child({});
-    await new Promise((r) => setTimeout(r, 300));
     const bridgeId = captureProcessIdentity(bridge.pid!);
-    const registry = (pid: number) => writeFileSync(join(home, "servers.json"), JSON.stringify({ a: { socket: join(home, "run", "jcode.sock"), pid } }));
-    check("no registry: not this launch's daemon", foreignDaemon(home, bridgeId, bound.value)?.includes("records no running daemon") === true);
-    registry(foreign.pid!);
-    check("a recorded daemon without this launch's identity is refused by pid", foreignDaemon(home, bridgeId, bound.value) === `the Jcode daemon ${foreign.pid} was not started by this launch`);
-    registry(ours.pid!);
-    check("control: the recorded daemon carries this launch's identity", foreignDaemon(home, bridgeId, bound.value) === undefined);
-    check("another launch's identity does not match it", foreignDaemon(home, bridgeId, launchIdentityEnv().value)?.includes("not started by this launch") === true);
-    bridge.kill("SIGKILL");
-    await new Promise((r) => bridge.once("exit", r));
-    check("a bridge that is gone turns it off", foreignDaemon(home, bridgeId, bound.value) === "the Jcode bridge this launch started is gone");
+    let releaseReads = 0;
+    let served = "1.11.8";
+    const check1 = () => jcodeDaemonCheck({ socket, bridge: bridgeId, identity: bound.value, readRelease: async () => { releaseReads++; return served; } });
+
+    // Case 1: the socket peer with the token serves.
+    const ours = child({ [bound.key]: bound.value }, socket);
+    await listening(socket);
+    const good = check1();
+    check("before its release is read, the peer does not serve yet", good.reason()?.includes("not read yet") === true);
+    await good.prime(2_000);
+    check("the process listening on the bridge's socket with this launch's token serves", good.reason() === undefined && good.release() === "1.11.8", good.reason());
+    good.reason();
+    good.reason();
+    check("its release is read once, cached by the process", releaseReads === 1, releaseReads);
+
+    // Case 3: an unrelated foreign live pid in the registry does not refuse a good peer.
+    const stranger = child({});
+    writeFileSync(join(home, "servers.json"), JSON.stringify({ a: { socket: other, pid: stranger.pid } }));
+    check("an unrelated foreign live pid in servers.json does not refuse the good peer", good.reason() === undefined, good.reason());
+
+    // Case 4: a peer whose executable reports a release outside the list refuses.
+    served = "1.12.0";
+    const newer = check1();
+    await newer.prime(2_000);
+    check("a peer whose own executable reports 1.12.0 refuses, naming it", newer.reason()?.includes("runs 1.12.0") === true, newer.reason());
+    served = "1.11.8";
+    await stop(ours);
+
+    // Case 2: an unrelated token-bearing process on another socket does not make a foreign peer pass.
+    const decoy = child({ [bound.key]: bound.value }, other);
+    await listening(other);
+    writeFileSync(join(home, "servers.json"), JSON.stringify({ a: { socket: other, pid: decoy.pid } }));
+    const stale = inode(socket);
+    const foreign = child({}, socket);
+    await listening(socket, stale);
+    const fc = check1();
+    await fc.prime(2_000);
+    check("a foreign peer on the bridge's socket refuses, though a token-bearing entry for another socket exists",
+      fc.reason() === `the Jcode daemon ${foreign.pid} on the bridge's socket was not started by this launch`, fc.reason());
+    await stop(foreign);
+    check("nothing listening on the socket refuses", check1().reason() === "nothing listens on the Jcode daemon socket the bridge connects to", check1().reason());
+    await stop(bridge);
+    check("a bridge that is gone turns it off", check1().reason() === "the Jcode bridge this launch started is gone");
   } finally {
     for (const c of spawned) c.kill("SIGKILL");
     rmSync(home, { recursive: true, force: true });
   }
+} else {
+  console.log("  - the socket-peer cases need Linux; skipped on", process.platform);
+}
+
+// ── the daemon check never throws (D2) ──
+{
+  const self = captureProcessIdentity(process.pid);
+  const base: DaemonPeerProbe = {
+    unixTable: () => "Num RefCount Protocol Flags Type St Inode Path\n0000: 00000002 00000000 00010000 0001 01 4242 /run/x/jcode.sock\n",
+    pids: () => [{ pid: 7 }],
+    fds: () => [],
+    realpath: (p) => p,
+    start: () => "1",
+    exe: () => "/bin/jcode",
+  };
+  const c = jcodeDaemonCheck({ socket: "/run/x/jcode.sock", bridge: self, identity: "t", probe: base, platform: "linux", readRelease: async () => "1.11.8" });
+  let reason: string | undefined;
+  let threw = false;
+  try { reason = c.reason(); } catch { threw = true; }
+  check("a malformed pid returns a reason and does not throw", !threw && reason?.includes("malformed pid") === true, reason);
+  const broken = jcodeDaemonCheck({ socket: "/run/x/jcode.sock", bridge: self, identity: "t", probe: { ...base, unixTable: () => { throw new Error("EACCES"); } }, platform: "linux" });
+  check("an unreadable socket table returns a reason", broken.reason()?.includes("cannot be identified: EACCES") === true, broken.reason());
+  const ok = jcodeDaemonCheck({ socket: "/run/x/jcode.sock", bridge: self, identity: "t", probe: { ...base, pids: () => [] }, platform: "linux" });
+  check("control: a well-formed table with no holder is a plain reason", ok.reason() === "no process the connector can read holds the Jcode daemon socket", ok.reason());
+  const mac = jcodeDaemonCheck({ socket: "/run/x/jcode.sock", bridge: self, identity: "t", probe: base, platform: "darwin" });
+  check("off on a platform where the connector cannot find the peer, naming why", mac.reason()?.includes("on Linux only") === true, mac.reason());
 }
 
 finish();

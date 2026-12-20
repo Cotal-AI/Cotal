@@ -15,12 +15,14 @@
  * Run: pnpm smoke:jcode-commands
  */
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError, JcodeClient } from "@1jehuang/jcode-sdk";
 import { CommandRefused, OptionLane, optionFlags, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
 import { emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SessionSteerLane } from "../../connector-core/src/session-steer-lane.js";
 import { jcodeCommands, JCODE_OPTIONS_UNSUPPORTED } from "../src/commands.js";
 import type { HostTurnState } from "../src/host-turns.js";
 
@@ -308,6 +310,53 @@ console.log("Jcode options, agent mode and owner steer");
   check("steer is not offered: a Jcode seat serves session-steer instead", commands.steer === undefined && commands.sessionSteer !== undefined);
   check("control: session-steer is not served while the release is unknown, and names why",
     commands.sessionSteer?.unsupported()?.includes("1.0.0 to 1.11.8") === true && calls.length === 0, commands.sessionSteer?.unsupported());
+}
+
+console.log("Jcode session-steer through the shipped command adapter");
+{
+  // The real entry point: jcodeCommands' dispatcher on the runtime's session-steer lane.
+  class SteerClient extends EventEmitter {
+    readonly written: Record<string, unknown>[] = [];
+    async request(r: Record<string, unknown>) { this.written.push(r); return { v: 1, ev: "ok" }; }
+  }
+  const steerClient = new SteerClient();
+  type Daemon = { reason(): string | undefined; release(): string | undefined };
+  const proved: Daemon = { reason: () => undefined, release: () => "1.11.8" };
+  const foreign: Daemon = { reason: () => "the Jcode daemon 4242 on the bridge's socket was not started by this launch", release: () => undefined };
+  const seat = (ownDaemon: Daemon | undefined) => ({
+    client: steerClient, sessionId: "session_1", turnActive: false, driving: false, reconnecting: false, stopping: false,
+    jcodeRelease: "1.11.8", ...(ownDaemon ? { ownDaemon } : {}),
+  }) as unknown as Parameters<typeof jcodeCommands>[0];
+  const steer = async (ownDaemon: Daemon | undefined, key: string) => {
+    const lane = new SessionSteerLane();
+    const open = lane.attach(jcodeCommands(seat(ownDaemon), async () => {}).sessionSteer, true);
+    const served = open.served();
+    const answer = open.send({ text: "look at the tests too", key, caller: "u_alice.web", lifecycle: "l1", runtime: "rt1", self: false, deadlineMs: 20_000, receivedAt: performance.now() });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    return { served, answer };
+  };
+
+  const before = steerClient.written.length;
+  const ok = await steer(proved, "key-000000000001");
+  const sent = steerClient.written.slice(before);
+  const id = sent[0]?.client_id;
+  steerClient.emit("event", { v: 1, ev: "soft_interrupt_injected", session_id: "session_1", client_ids: [id], point: "turn_start" });
+  const okAnswer = await ok.answer;
+  check("an attached 1.11.8 session with its daemon proved serves, and writes one soft_interrupt",
+    ok.served && sent.length === 1 && sent[0]?.req === "soft_interrupt" && sent[0]?.session_id === "session_1" && typeof id === "string"
+    && okAnswer.ok && okAnswer.output.state === "turn-started", { served: ok.served, sent, okAnswer });
+
+  const mark = steerClient.written.length;
+  const bad = await steer(foreign, "key-000000000002");
+  const badAnswer = await bad.answer;
+  check("control: a foreign daemon refuses unimplemented, not-executed, with no write",
+    !bad.served && !badAnswer.ok && badAnswer.code === "unimplemented" && badAnswer.outcome === "not-executed"
+    && badAnswer.message.includes("not started by this launch") && steerClient.written.length === mark, badAnswer);
+  const none = await steer(undefined, "key-000000000003");
+  const noneAnswer = await none.answer;
+  check("control: a host with no daemon check refuses, naming why, with no write",
+    !none.served && !noneAnswer.ok && noneAnswer.code === "unimplemented" && noneAnswer.message.includes("cannot yet say which daemon")
+    && steerClient.written.length === mark, noneAnswer);
 }
 
 console.log("Jcode set-model and fast over the Harness API");
