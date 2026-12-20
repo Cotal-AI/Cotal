@@ -104,14 +104,15 @@ type Points = Map<string, { index: number; digest: string }>;
 
 async function checkpointPage(f: CommandFeed, salt: Buffer, points: Points, query: Parameters<NativeDispatcher["read"]>[0]): Promise<NativeReadPage> {
   const { points: read } = await ask<"checkpoints">(f, { op: "checkpoints" });
-  points.clear();
+  const next: Points = new Map();
   const rows = read.map(({ index, digest }): NativeRow => {
     const id = rowId(salt, "checkpoints", `${index}\0${digest}`);
-    points.set(id, { index, digest });
+    next.set(id, { index, digest });
     return { id, title: `Before prompt ${index}`, scope: "session", checkpointType: "conversation", sessionId: rowId(salt, "sessions", "current"),
       actions: [{ action: "checkpoint-preview", availability: "enabled" }, { action: "checkpoint-restore", availability: "enabled" }] };
   });
-  return nativePage(query, rows);
+  // The points change only once the lane admits this page.
+  return { ...nativePage(query, rows), commit: () => { points.clear(); for (const [k, v] of next) points.set(k, v); } };
 }
 
 /** Reads whether the transcript of session `id` carries `title` as its name. Undefined where the
