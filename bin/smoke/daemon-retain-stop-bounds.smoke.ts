@@ -25,7 +25,7 @@ function deferred<T>() {
 }
 
 /** One service-side op with recording deps. `limits` are the injected bounds the fix adds. */
-function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise<boolean>; limits: Record<string, number> }) {
+function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise<boolean>; observe?: () => Promise<{ state: "owned" }>; limits: Record<string, number> }) {
   const calls: string[] = [];
   const deps = {
     prepare: async () => { calls.push("prepare"); return opts.prepare(); },
@@ -39,7 +39,7 @@ function service(opts: { prepare: () => Promise<boolean>; verify?: () => Promise
   const open = () => {
     const frames: Frame[] = [];
     let gone = false;
-    const connection = op.connection({}, async () => ({ state: "owned" as const }), () => gone, async (frame: DaemonResponse) => { frames.push(frame as unknown as Frame); });
+    const connection = op.connection({}, opts.observe ?? (async () => ({ state: "owned" as const })), () => gone, async (frame: DaemonResponse) => { frames.push(frame as unknown as Frame); });
     return {
       frames,
       probe: (id: string) => connection.handle({ id }),
@@ -130,6 +130,36 @@ const reply = (frames: Frame[], id: string) => frames.find(frame => frame.id ===
   await pause(50);
   check("f3b: a connection that closes while its check is still running gives the handoff back exactly once, after the check answers",
     s.count("abort") === 1 && !a.frames.some(frame => frame.ok === true) && s.count("close") === 0, { frames: a.frames, calls: s.calls });
+}
+
+{
+  const s = service({ prepare: async () => true, observe: () => new Promise(() => {}), limits: { probeBoundMs: 50 } });
+  const a = s.open();
+  a.probe("p");
+  await pause(100);
+  const answer = reply(a.frames, "p");
+  check("o1: a launch-provenance read that outlasts the probe's bound is refused DEPENDENCY_UNAVAILABLE at the bound, and no check of the Managers starts",
+    answer?.ok === false && answer.error?.code === "DEPENDENCY_UNAVAILABLE"
+      && /launch provenance did not finish in \d+ seconds?; it was not stopped/.test(answer.error.message) && s.count("prepare") === 0, { answer, calls: s.calls });
+}
+
+{
+  const s = service({ prepare: () => new Promise(() => {}), observe: () => pause(30).then(() => ({ state: "owned" as const })), limits: { probeBoundMs: 60 } });
+  const a = s.open();
+  a.probe("p");
+  await pause(80);
+  const answer = reply(a.frames, "p");
+  check("o2: the probe's bound covers the provenance read and the check together, so a slow read leaves the check only the rest of it",
+    answer?.ok === false && s.count("prepare") === 1, { answer, calls: s.calls });
+}
+
+{
+  const s = service({ prepare: async () => true, observe: () => pause(100).then(() => ({ state: "owned" as const })), limits: { probeBoundMs: 50 } });
+  const a = s.open();
+  a.probe("p");
+  await pause(200);
+  check("o3: a provenance read that finishes after the probe was answered never starts the check of the Managers",
+    reply(a.frames, "p")?.ok === false && s.count("prepare") === 0 && s.count("abort") === 0, { frames: a.frames, calls: s.calls });
 }
 
 finish();
