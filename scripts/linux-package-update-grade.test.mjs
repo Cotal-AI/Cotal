@@ -662,6 +662,46 @@ test('the crash line carries the stream word, and the seat computes it with its 
   assert.ok(proof.includes('stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream},e.COTAL_SPACE)'));
 });
 
+// The hosted run's refusal read "consumer op INFO / stream other / reader name other". Two more of the stand-in's own resources have
+// exported builders in core: the space's task stream (taskStream, subjects.ts :999) and its role's task durable (taskDurable,
+// subjects.ts :1135), for the role the stand-in announces, 'worker'. The presence and channel-registry KV streams have no exported
+// stream builder (only presenceBucket and channelBucket), so they get no word.
+test('the refused stream reads as the space\'s task stream, by core\'s exported taskStream', async () => {
+  const { consumerStreamWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const word = (stream, builders = c) => consumerStreamWord(`$JS.API.CONSUMER.INFO.${stream}.svc_worker`, builders, 'proof_space');
+  assert.equal(word(c.taskStream('proof_space')), 'the space\'s task stream');
+  assert.equal(word(c.taskStream('other_space')), 'other');
+  assert.equal(word(c.taskStream('proof_space'), { ...c, taskStream: () => 'renamed' }), 'other', 'a renamed builder fails here');
+  assert.equal(word(`KV_${c.presenceBucket('proof_space')}`), 'other', 'no exported stream builder for the presence bucket');
+  assert.equal(word(`KV_${c.channelBucket('proof_space')}`), 'other', 'no exported stream builder for the channel registry');
+});
+
+test('the refused name reads as the role\'s task durable, by core\'s exported taskDurable for the stand-in\'s role', async () => {
+  const { readerNameWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const info = { server_id: SERVER_A, client_id: 7 };
+  const word = (name, builders = c) => readerNameWord({ family: 'jetstream api', subject: `$JS.API.CONSUMER.INFO.${c.taskStream('s')}.${name}` }, [info], builders, { ...seat, role: 'worker' });
+  assert.equal(word(c.taskDurable('worker')), 'the role\'s task durable');
+  assert.equal(word(c.taskDurable('reviewer')), 'other', 'another role\'s durable');
+  assert.equal(word(c.taskDurable('worker'), { ...c, taskDurable: () => 'renamed' }), 'other', 'a renamed builder fails here');
+  assert.equal(readerNameWord({ family: 'jetstream api', subject: `$JS.API.CONSUMER.INFO.${c.taskStream('s')}.${c.taskDurable('worker')}` }, [info], c, seat),
+    'other', 'no role given: no task-durable word');
+});
+
+test('the seat passes taskStream, taskDurable and its own role \'worker\', and the crash line carries the new words', async () => {
+  const { seatFaults } = await grade();
+  const crash = refusal => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: 'PermissionViolationError',
+    frame: null, caller: null, message: 'from cause', refusal } })).crash;
+  assert.match(crash({ operation: 'publish', family: 'jetstream api', op: 'INFO', stream: 'the space\'s task stream', reader: 'the role\'s task durable' }),
+    / \/ consumer op INFO \/ stream the space's task stream \/ reader name the role's task durable$/);
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('stream:(${consumerStreamWord.toString()})(error?.cause?.subject,{dmStream,dlvStream,chatStream,taskStream},e.COTAL_SPACE)'));
+  assert.ok(proof.includes('{historyReaderConsumer,calloutReaderId,HISTORY_READERS,dmDurable,dlvDurable,chatHistDurable,taskDurable},{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,uid:e.COTAL_LIFECYCLE_UID,role:\'worker\'})'));
+  assert.ok(proof.includes("role:'worker',kind:'agent'"), 'the role passed is the one the stand-in announces');
+});
+
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
