@@ -110,6 +110,11 @@ export class IdleGate {
   }
 }
 
+/** How long quiesce waits for session-steer posts already sent. */
+export const SESSION_STEER_QUIESCE_MS = 12_000;
+/** How long a stop waits for them: a graceful stop is killed after the runtime's 3 s grace. */
+export const SESSION_STEER_STOP_MS = 1_000;
+
 /** How long OpenCode has to answer a session-steer `POST`. */
 export const SESSION_STEER_POST_MS = 10_000;
 /** How often an unanswered `POST` asks OpenCode whether the session is idle. */

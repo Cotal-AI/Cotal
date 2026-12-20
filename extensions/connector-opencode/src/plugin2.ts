@@ -50,7 +50,7 @@ import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2 } from "./native2.js";
 import { qualifiedOpenCode2Version, unqualifiedOpenCode2 } from "./opencode-line.js";
-import { IdleGate, opencodeSessionSteer, promptHookPassThrough } from "./session-steer2.js";
+import { IdleGate, opencodeSessionSteer, promptHookPassThrough, SESSION_STEER_QUIESCE_MS, SESSION_STEER_STOP_MS } from "./session-steer2.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
 import { openCodeForkSource } from "./fork-source2.js";
@@ -127,8 +127,6 @@ const COMMAND_TURN_START_MS = 5_000;
  *  is abandoned out loud — the same bounded-settle shape `plugin.ts`'s `quiesce` uses, via its
  *  exported `settleWithin`, rather than a second copy of the tradeoff (see that file's note). */
 const EVENT_QUIESCE_MS = 10_000;
-/** How long teardown and quiesce wait for session-steer posts already sent. */
-const SESSION_STEER_SETTLE_MS = 12_000;
 
 // OpenCode 2.4.3 called setup 1 ms after cleanup in a live file reload. Allow 5 s for a
 // loaded host to register its replacement; an eviction with no replacement must end the seat.
@@ -879,7 +877,7 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
     }) }),
     stopping: () => controller.signal.aborted, shutdown: () => shutdown(0),
     turnOrBatch: () => execution !== undefined || batch.open, submitting: () => submitting !== undefined,
-    bootPending, nativeHook: () => activeNativeHooks > 0, settle: () => sessionSteer.settled(SESSION_STEER_SETTLE_MS),
+    bootPending, nativeHook: () => activeNativeHooks > 0, settle: () => sessionSteer.settled(SESSION_STEER_QUIESCE_MS),
     quiescing: { get value() { return quiescing; }, set value(v) { quiescing = v; } },
     wake: () => {
       if (bootPending() || pendingMention || replyCheck.pending || agent.queuedCommands > 0 || agent.pendingWake() > 0) void drive();
@@ -898,8 +896,9 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
   async function stopSession(): Promise<void> {
     controller.abort();
     clearTimeout(turnStartBound);
-    // A session steer already posted may still be admitted: wait for OpenCode's answer, within a bound.
-    if (!await sessionSteer.settled(SESSION_STEER_SETTLE_MS)) log("a session steer was still unanswered at teardown");
+    // A session steer already posted may still be admitted. A stop is killed after the runtime's
+    // grace, so it waits only briefly, then goes on with the ordered teardown.
+    if (!await sessionSteer.settled(SESSION_STEER_STOP_MS)) log("a session steer was still unanswered at teardown");
     try {
       controlServer?.close();
     } catch {

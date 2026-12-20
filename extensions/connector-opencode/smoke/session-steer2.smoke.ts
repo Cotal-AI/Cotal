@@ -12,7 +12,7 @@
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { OpenCodeHttpError, type OpenCodeApi } from "../src/opencode2-http.js";
 import { quiesceSeat } from "../src/sleep-gate.js";
-import { admittedChanged, IdleGate, opencodeSessionSteer, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
+import { admittedChanged, IdleGate, opencodeSessionSteer, SESSION_STEER_QUIESCE_MS, SESSION_STEER_STOP_MS, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } from "@cotal-ai/connector-core";
 
 const { check, finish } = createSuite();
@@ -275,6 +275,26 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   answer({ data: {} });
   for (let i = 0; i < 5; i++) await flush();
   check("control: once OpenCode answers, quiesce goes on and the seat sleeps", reply?.ok === true && agent.quiesced, reply);
+}
+
+// ── a stop waits at most 1 s for a POST, quiesce up to its bound (Q3) ──
+{
+  check("a stop waits at most 1 s; quiesce keeps 12 s", SESSION_STEER_STOP_MS === 1_000 && SESSION_STEER_QUIESCE_MS === 12_000);
+  const r = rig();
+  r.attach("ses_1");
+  r.setReply(() => new Promise(() => {}));
+  send(r);
+  await flush();
+  const alive = setTimeout(() => {}, 3_000);
+  const began = performance.now();
+  const stopped = await r.s.settled(SESSION_STEER_STOP_MS);
+  const took = performance.now() - began;
+  check("a stop with a POST that never answers goes on to its teardown within 1.5 s", stopped === false && took < 1_500, took);
+  let quiesced: boolean | undefined;
+  void r.s.settled(SESSION_STEER_QUIESCE_MS).then((v) => (quiesced = v));
+  await new Promise((res) => setTimeout(res, 1_200));
+  clearTimeout(alive);
+  check("control: quiesce is still waiting past the stop's bound", quiesced === undefined);
 }
 
 // ── no idle publish while a POST is in flight (E2) ──
