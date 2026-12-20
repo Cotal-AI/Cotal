@@ -507,7 +507,8 @@ takes a host's `SessionTransport` for one seat and gives one state a UI subscrib
   the prompts whose outcome the session knows, each with its state and its outcome words, derived
   each time: first the closed prompts the current list names, in the list's order, then the known
   outcomes for prompts that list does not name (a replaced runtime's prompt, one a reply closed),
-  newest first. At most 32. Re-reading an unchanged list gives the same rows, and a later list never
+  newest closed first by the closed state's `at`, so learning older outcomes later never pushes a
+  newer one out. At most 32. Re-reading an unchanged list gives the same rows, and a later list never
   takes a known outcome back to open. `promptOutcomeLabel(state)` gives the
   words: `withdrawn` reads "Closed with no answer from Cotal.", and a state that carries an accepted
   answer never reads as withdrawn. The settings and the read-back list

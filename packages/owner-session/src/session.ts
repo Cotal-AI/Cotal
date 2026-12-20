@@ -81,7 +81,7 @@ export interface SessionState {
   readonly promptsUnreachable?: readonly UnreachablePrompt[];
   /** Prompts whose outcome the session knows, with the outcome words, derived each time: first the
    *  closed prompts the current list names, in the list's order, then known outcomes for prompts it
-   *  does not name (a replaced runtime's prompt, one a reply closed), newest first. Absent when there
+   *  does not name (a replaced runtime's prompt, one a reply closed), newest closed first. Absent when there
    *  are none; at most 32. Re-reading an unchanged list gives the same rows. */
   readonly promptsClosed?: readonly ClosedPrompt[];
   /** Why the prompt list may be out of date. Never shown as an empty list. */
