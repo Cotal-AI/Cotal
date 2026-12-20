@@ -338,6 +338,34 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   check("a correlated ok then releases the hold, without handing over to an ended lane", r.s.inFlight() === 0 && !a.handed() && r.client.disposed === 1);
 }
 
+// ── a settled steer leaves no listener on its connection (Y7) ──
+{
+  const r = rig();
+  r.client.reply = async () => ({ v: 1, ev: "ok" });
+  const before = r.client.listenerCount("close");
+  for (let i = 0; i < 12; i++) {
+    const a = send(r, `k${i}`);
+    await flush();
+    a.ctrl.abort();
+    await flush();
+  }
+  check("after 12 sequential steers the client has no extra close listeners", r.client.listenerCount("close") === before && r.s.inFlight() === 0, r.client.listenerCount("close"));
+  const t = rig();
+  t.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
+  const a = send(t);
+  await flush();
+  a.ctrl.abort();
+  t.s.idle();
+  await flush();
+  check("a timed-out steer released by idle leaves no close listener either", t.client.listenerCount("close") === 0, t.client.listenerCount("close"));
+  const c = rig();
+  c.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
+  send(c);
+  await flush();
+  c.client.emit("close");
+  check("control: a close during a held request still releases it", c.s.inFlight() === 0);
+}
+
 // ── a steer never keeps a hold it cannot release (V5) ──
 {
   const r = rig();

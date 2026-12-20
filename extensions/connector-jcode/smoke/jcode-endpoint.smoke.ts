@@ -20,7 +20,7 @@ import { CommandRefused, type AgentCommand, type AgentTurn, type InboxItem, type
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { jcodeCommands } from "../src/commands.js";
 import { createHostTurns, type HostTurnDeps, type HostTurnState } from "../src/host-turns.js";
-import { retireOnLostReply, steerGate } from "../src/session-steer-host.js";
+import { beginStop, retireOnLostReply, steerGate } from "../src/session-steer-host.js";
 import { JcodeDeltaStream } from "../src/stream-deltas.js";
 
 let passed = 0;
@@ -655,22 +655,135 @@ function gatedSeat() {
     unsettledLapsedDispatches: 0, acceptanceSuspectUntilBridgeReplaced: false, nativeTurn: false, hostRun: false,
     sessionSteerHold: { inFlight: () => held, idle: () => {}, onChange: () => {}, settled: async () => true },
   } as unknown as HostTurnState;
-  const gate = steerGate(host, { releaseInFlight: () => {} } as never, () => async () => {});
+  const gate = steerGate(host, { releaseInFlight: () => {} } as never, () => async () => {}, () => {});
   check("control: with no hold, a fallback message at the gate may write", gate.mayWrite());
   held = 1;
   check("a fallback message waiting at the gate while a steer takes the hold writes nothing", !gate.mayWrite());
 }
 
+console.log("the gate writes only on the current, trusted client and never into a native turn (Y5-Y8, W3)");
+{
+  // Y5: a lost reply starts recovery while a send waits at the gate: nothing on the old client.
+  const { s, open } = gatedSeat();
+  s.hostState.pendingKickoff = "KICKOFF";
+  void s.drive();
+  await tick();
+  const old = s.hostState.client;
+  s.hostState.acceptanceSuspectUntilBridgeReplaced = true;
+  s.hostState.reconnecting = true;
+  open();
+  await tick();
+  check("a send waiting at the gate while recovery starts writes nothing on the old client, and keeps its kickoff",
+    s.client.sent.length === 0 && s.hostState.pendingKickoff === "KICKOFF");
+  // The replacement: a new client, the suspicion cleared, and recovery's own redrive.
+  const fresh = new (s.client.constructor as new () => typeof s.client)();
+  s.hostState.client = fresh as unknown as JcodeClient;
+  s.hostState.reconnecting = false;
+  s.hostState.acceptanceSuspectUntilBridgeReplaced = false;
+  void s.drive();
+  await tick(60);
+  check("the kickoff then runs once, on the replacement", s.client.sent.length === 0 && fresh.sent.length === 1 && fresh.sent[0]!.content.includes("KICKOFF"),
+    { old: s.client.sent.length, fresh: fresh.sent.length });
+  void old;
+  fresh.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // Control (the review's counter-case): with no waiter at the gate, the kickoff runs once on the replacement.
+  const s = seat();
+  s.hostState.pendingKickoff = "KICKOFF";
+  const fresh = new (s.client.constructor as new () => typeof s.client)();
+  s.hostState.client = fresh as unknown as JcodeClient;
+  void s.drive();
+  await tick(60);
+  check("control: with no waiter, the kickoff runs once on the replacement", fresh.sent.length === 1 && s.client.sent.length === 0);
+  fresh.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // Y5: a native turn reported while a host prompt waits, with the steer answered: nothing until turn_done.
+  const { s, open } = gatedSeat();
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  s.frame("session_status", { status: "busy" });
+  open();
+  await tick();
+  check("a native turn reported while a host prompt waits at the gate: nothing is sent", s.client.sent.length === 0);
+  s.frame("turn_done");
+  await tick(60);
+  check("after its turn_done the prompt runs once", s.client.sent.length === 1, s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // Y6: the reply lands between the gate's answer and giveBack; the kickoff is sent once, unprompted.
+  let held = 1;
+  const s = seat(false, async (operation) => { const r = await operation(); held = 0; return r; });
+  s.hostState.sessionSteerHold = { inFlight: () => held, idle: () => {}, onChange: () => {}, settled: async () => held === 0 };
+  s.hostState.pendingKickoff = "KICKOFF";
+  held = 0;
+  void s.drive();
+  held = 1;
+  await tick(80);
+  check("a hold that ends between the gate's answer and giving back still gets the kickoff sent once", s.client.sent.length === 1 && s.client.sent[0]!.content.includes("KICKOFF"),
+    s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // Y8: a first automatic prompt given back, then sent: its text carries the briefing once.
+  const { s, hold, open } = gatedSeat();
+  s.dm("first message");
+  void s.drive();
+  await tick();
+  hold.held = 1;
+  open();
+  await tick();
+  check("a first prompt given back leaves the briefing owed", s.client.sent.length === 0 && s.hostState.briefed === false);
+  hold.held = 0;
+  void s.drive();
+  await tick(60);
+  const text = s.client.sent[0]?.content ?? "";
+  check("sent later, its text carries the briefing once", s.client.sent.length === 1 && text.split("BRIEFING").length === 2, text);
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // W3: a hold, an owner turn given back, then a stop: the owner's run is refused, and nothing is written.
+  const { s, hold, open } = gatedSeat();
+  s.queue({ text: "owner words", images: [] });
+  void s.drive();
+  await tick();
+  hold.held = 1;
+  open();
+  await tick();
+  await beginStop(s.hostState);
+  await tick();
+  check("a parked owner turn is refused when the seat stops, and nothing is written",
+    s.client.sent.length === 0 && s.hostState.parkedPrompt === undefined && s.outcomes.some((o) => o.startsWith("refused failed-precondition: the seat stopped")), s.outcomes);
+}
+
 {
   // Y2: a request released with no reply retires its connection before the next host turn.
-  const host = { client: { id: "old" }, acceptanceSuspectUntilBridgeReplaced: false } as unknown as HostTurnState;
+  const host = { client: { id: "old" }, acceptanceSuspectUntilBridgeReplaced: false, bridgeRecoveryUsed: false, stopping: false } as unknown as HostTurnState;
   const recovered: unknown[] = [];
-  retireOnLostReply(host, async (lost, preserve) => { recovered.push([lost, preserve]); });
+  let ended = 0;
+  retireOnLostReply(host, async (lost, preserve) => { recovered.push([lost, preserve]); }, async () => { ended++; });
   host.replyLost!({ id: "other" } as never);
   check("control: a reply lost on a client already replaced changes nothing", recovered.length === 0 && !host.acceptanceSuspectUntilBridgeReplaced);
   host.replyLost!(host.client!);
   check("a reply lost on the current client marks it suspect and replaces only the API connection",
-    host.acceptanceSuspectUntilBridgeReplaced && recovered.length === 1 && (recovered[0] as unknown[])[1] === true);
+    host.acceptanceSuspectUntilBridgeReplaced && recovered.length === 1 && (recovered[0] as unknown[])[1] === true && ended === 0);
+  // Y5: once the one recovery is spent, a lost reply ends the seat.
+  host.bridgeRecoveryUsed = true;
+  host.replyLost!(host.client!);
+  check("a lost reply with the recovery spent ends the seat", ended === 1 && recovered.length === 1);
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);
