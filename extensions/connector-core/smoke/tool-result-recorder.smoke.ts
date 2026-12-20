@@ -1435,6 +1435,37 @@ try {
         { afterCount, afterRevoke, afterSpent, afterRetention, removed },
       );
       c("9 and the revocation reported the entry it deleted", removed === 1, removed);
+      // The clock is already past retention for every one of them, so what a repeat of their START
+      // opens now is what says whether a revocation's leftover ages like the count's.
+      const agedCount = reopened("x-count", "x-count-aged");
+      const agedRevoke = reopened("x-revoked", "x-revoked-aged");
+      c(
+        "9 and past retention the revocation's leftover is let go on the same clock as the count's: both calls open again",
+        agedCount === "pending" && agedRevoke === "pending",
+        { agedCount, agedRevoke },
+      );
+    }
+
+    // THE REVOCATION'S LEFTOVER IS BOUNDED BY THE SAME COUNT. A journal built for two holds two of
+    // these leftovers whatever made them, so later retirements push the oldest one out and the call
+    // it belonged to opens again, where under that count it does not.
+    {
+      const journal = new ToolResultJournal({ maxEntries: 2 });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
+      const own = (id: string) => () => [`consent-for-${id}`];
+      for (const id of ["b-1", "b-2"]) r.observe([start(id)], `b-${id}`, own(id));
+      r.revoke("consent-for-b-1");
+      r.revoke("consent-for-b-2");
+      r.observe([start("b-1")], "b-1-under", widened);
+      const under = later(r, "b-1").state;
+      // Two more retirements, by the count this time, and the oldest leftover is pushed out.
+      for (const id of ["b-3", "b-4", "b-5", "b-6"]) r.observe([start(id)], `b-${id}`, () => [CONSENT]);
+      r.observe([start("b-1")], "b-1-over", widened);
+      c(
+        "9 a revocation's leftover is held to the same count as an eviction's: under it the repeat is refused, and later retirements push it out and the call opens again",
+        under === "missing" && later(r, "b-1").state === "pending",
+        { under, over: later(r, "b-1").state, entries: journal.size() },
+      );
     }
 
     // THE REVOCATION ORDERING IN FULL: a running call, its only consent revoked, a second consent
