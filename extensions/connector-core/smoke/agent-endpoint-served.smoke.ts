@@ -155,6 +155,31 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   await authedEnd.close();
 }
 
+console.log("\nopenAgentEndpoint stops offering what a closed lane refuses");
+{
+  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false });
+  const fakeEp = (shown: PresenceAgentEndpoint[], runtimeId: string) => ({
+    maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0, nextSentSeqStart: () => 0, noteSentSeq: () => {},
+    setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {},
+    setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shown.push(v), runtimeId,
+    servePrincipal: () => ({ ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => {} }),
+  });
+  // The connector closes the lane while the agent stays connected.
+  let close!: (reason: string) => void;
+  const shown: PresenceAgentEndpoint[] = [];
+  const endpoint = await openAgentEndpoint(fakeEp(shown, "rt-served-closer") as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), closer: (c) => { close = c; } } });
+  check("control: before the close, presence shows turn, images and interrupt true", same(shown, [shownAs(served(true, true, true, true, true))]), shown);
+  close("the harness will run nothing more");
+  check("the close republishes presence with turn, images and interrupt false, usage and set-model kept",
+    shown.length === 2 && same(shown.at(-1), shownAs(served(false, false, false, true, true))), shown);
+  await endpoint.close();
+  // A close before the endpoint wired presence is read by the first presence it shows.
+  const early: PresenceAgentEndpoint[] = [];
+  const closedFirst = await openAgentEndpoint(fakeEp(early, "rt-served-closed-first") as never, { warn: () => {}, dispatcher: { ...dispatcher(PI_LIKE), closer: (c) => c("closed at once") } });
+  check("a lane closed as it opens shows turn, images and interrupt false from the first presence", same(early, [shownAs(served(false, false, false, true, true))]), early);
+  await closedFirst.close();
+}
+
 console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced at close");
 {
   // A served endpoint whose `steer` handler the cell calls directly, as the route would.

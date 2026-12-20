@@ -8315,11 +8315,11 @@ stops, and its outcome leaves with the process.
 | `queue-move` | The caller principal is the agent itself | `permission-denied`, `not-executed`, whatever its row |
 | `queue-move` | The mesh does not authenticate the owner | `unimplemented`, `not-executed` |
 | `queue-move` | `before` is `id` | `bad-request`, `not-executed` |
-| `queue-move` | The agent is stopping, or its connector closed the command lane | `unavailable`, `not-executed` |
 | `queue-move` | The envelope `id`, from the same caller, is still bound, and the request's fingerprint and `key` both equal those bound | the first answer; no queue change |
 | `queue-move` | The envelope `id`, from the same caller, is still bound, and the fingerprint or `key` differs | `bad-request`, `not-executed`; no queue change, and the binding stands |
 | `queue-move` | `key` names the same fingerprint | the first answer; no queue change |
 | `queue-move` | `key` names another fingerprint | `bad-request`, `not-executed`, with one `turn-now-key-conflict` detail `{ kind, heldId }` |
+| `queue-move` | The agent is stopping, or its connector closed the command lane | `unavailable`, `not-executed` |
 | `queue-move` | The connector takes no turn from its owner, or none now | `unimplemented`, `not-executed` |
 | `queue-move` | The agent holds 255 or more `queue-move` records | `resource-exhausted`, `not-executed`, with one `queue-limit` detail `{ kind, limit: "keys" }` |
 | `queue-move` | `id` or `before` is unknown to this endpoint | `not-found`, `not-executed` |

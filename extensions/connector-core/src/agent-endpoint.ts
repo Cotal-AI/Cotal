@@ -189,7 +189,7 @@ export async function openAgentEndpoint(
       const sessionSteered = sessionSteer?.served() === true;
       const reach = sessionSteered ? sessionSteer?.reach() : steerFor.reach();
       const steerAs = sessionSteered ? sessionSteer?.as() : steerFor.as();
-      ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...(opts.dispatcher?.sessionSteer ? { sessionSteer: sessionSteered } : {}),
+      ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher, lane.closed() !== undefined), sent: store.serves, steer: steerFor.served(), ...(opts.dispatcher?.sessionSteer ? { sessionSteer: sessionSteered } : {}),
         ...(reach ? { steerReach: reach } : {}), ...(steerAs ? { steerAs } : {}), ...options.flags(), ...nativeFlagsNow },
         nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
     }
@@ -212,6 +212,7 @@ export async function openAgentEndpoint(
   showSent();
   opts.dispatcher?.watch?.(showServed);
   opts.dispatcher?.sessionSteer?.watch?.(showServed);
+  lane.onClosed(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     hold.stop();
     ep.off("transport", onTransport);

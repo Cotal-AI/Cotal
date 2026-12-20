@@ -172,4 +172,29 @@ assert.equal(SENT_SEQ_RESERVE, 293);
   assert.throws(() => move(open.lane, input, "self", "agent"), refuses("permission-denied"));
 }
 
+{
+  // A connector closes the lane while the agent stays connected: a repeat of a bound move still gets
+  // its first answer, and a new move is refused with the lane's reason.
+  let close!: (reason: string) => void;
+  const store = createSentStore({ authed: true, changed() {} });
+  const lane = createCommandLane({
+    targets: new Set(["command"]), list: async () => [], dispatch: async () => {}, turn: async () => {},
+    closer: (c) => { close = c; },
+  }, () => {}, undefined, store);
+  const first = turn(lane), second = turn(lane);
+  const input = { id: second, to: "front", key: key() } as const;
+  const answer = move(lane, input, "bound");
+  assert.deepEqual(move(lane, input, "bound"), answer, "control: before the close, an envelope repeat gets its first answer");
+  assert.deepEqual(move(lane, input), answer, "control: before the close, a key repeat gets its first answer");
+  close("the harness will run nothing more");
+  assert.deepEqual(move(lane, input, "bound"), answer, "after the close, an envelope repeat gets its first answer");
+  assert.deepEqual(move(lane, input), answer, "after the close, a key repeat gets its first answer");
+  assert.throws(() => move(lane, { id: first, to: "front", key: key() }),
+    (e) => refuses("unavailable")(e) && (e as Error).message === "the harness will run nothing more", "a new move after the close is refused with the lane's reason");
+  assert.throws(() => createCommandLane({
+    targets: new Set(["command"]), list: async () => [], dispatch: async () => {}, turn: async () => {},
+    interrupt: async () => "idle" as const, running: () => undefined, closer: () => {},
+  }, () => {}), TypeError, "a dispatcher with both closer and running makes the lane throw");
+}
+
 console.log("queue reads, moves, replays, launch order and sequence reserve passed");
