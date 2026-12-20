@@ -14,7 +14,8 @@
  *  - through `OwnerSession`'s public state: a kept prompt follows every later valid reply of its own
  *    runtime (an answer, a full read), an answer from a replaced runtime never fills `current`, and a
  *    known outcome shows in `promptsClosed` with its words, never in `prompts` and never gone, also
- *    when a delayed older list still names the prompt open.
+ *    when a delayed older list still names the prompt open, and at once when a reply from a replaced
+ *    runtime closes a kept prompt (that runtime never lists it again).
  *
  * Run: pnpm --filter @cotal-ai/owner-session test
  */
@@ -221,7 +222,9 @@ for (const back of ["the same runtime lists the prompt as closed", "a delayed ol
   reply.release({ state: closedState });
   await answered;
   await settle();
-  check(`${back}: in the gap the kept row shows the closed outcome`, s.state().promptsUnreachable?.find((r) => r.id === P1)?.state.kind === "closed", s.state().promptsUnreachable);
+  check(`${back}: in the gap the closed outcome already shows in promptsClosed, not as a kept row`,
+    s.state().promptsClosed?.find((c) => c.id === P1)?.state.kind === "closed" && !s.state().promptsUnreachable?.some((r) => r.id === P1),
+    { closed: s.state().promptsClosed, kept: s.state().promptsUnreachable });
   seat.answers.set("prompts", (pin) => back === "the same runtime lists the prompt as closed"
     ? list(pin!.runtimeId, 2, [], [summary(1, closedState)])
     : list(pin!.runtimeId, 1, [summary(1, { kind: "open" })]));
@@ -232,6 +235,29 @@ for (const back of ["the same runtime lists the prompt as closed", "a delayed ol
   check(`${back}: the prompt shows in promptsClosed with its outcome words, and nowhere as open or kept`,
     shown?.state.kind === "closed" && shown.label === promptOutcomeLabel(closedState) && !st.prompts.some((p) => p.id === P1) && !st.promptsUnreachable?.some((r) => r.id === P1),
     { closed: st.promptsClosed, prompts: st.prompts, kept: st.promptsUnreachable });
+  s.close();
+}
+for (const [reply, closes] of [[closedState, true], [sentState, false]] as const) {
+  // A replaced runtime never lists its prompts again, so a reply that closes a kept prompt moves it to
+  // promptsClosed at once.
+  const { seat, s } = await onR1();
+  const held1 = held<unknown>();
+  seat.answers.set("prompt-answer", () => held1.wait());
+  const answered = outcome(s.answer(await fullOf(), "allow"));
+  await settle();
+  seat.answers.set("prompts", (pin) => list(pin!.runtimeId, 1, []));
+  seat.setPresence(at("r2", 1));
+  await settle();
+  held1.release({ state: reply });
+  await answered;
+  await settle();
+  const st = s.state();
+  if (closes) check("r1 lists an open prompt, presence shows r2, then r1's reply closes it: it shows in promptsClosed with its outcome words, and not in promptsUnreachable",
+    st.promptsClosed?.find((c) => c.id === P1)?.label === promptOutcomeLabel(closedState) && st.promptsClosed?.find((c) => c.id === P1)?.runtime === "r1"
+      && !st.promptsUnreachable?.some((r) => r.id === P1), { closed: st.promptsClosed, kept: st.promptsUnreachable });
+  else check("control: a reply from r1 that only moves it to sent keeps it in promptsUnreachable with the replaced words, and not in promptsClosed",
+    st.promptsUnreachable?.find((r) => r.id === P1)?.state.kind === "sent" && st.promptsUnreachable?.find((r) => r.id === P1)?.why === "replaced"
+      && !st.promptsClosed?.some((c) => c.id === P1), { closed: st.promptsClosed, kept: st.promptsUnreachable });
   s.close();
 }
 {

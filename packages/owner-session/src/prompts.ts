@@ -406,6 +406,11 @@ export class PromptList {
       this.away.delete(id);
       this.closedSeen(id, row.title, row.runtime, this.states.get(id)!);
     }
+    // An outcome already known for a prompt this runtime lists again outranks any older snapshot.
+    for (const s of [...reply.open, ...reply.closed]) {
+      const known = this.closedRows.get(s.id);
+      if (known?.runtime === reply.runtime.id) this.states.set(s.id, laterState(this.states.get(s.id), known.state));
+    }
     for (const s of [...reply.open, ...reply.closed]) {
       this.states.set(s.id, laterState(this.states.get(s.id), s.state));
       this.closedSeen(s.id, s.title, reply.runtime.id, this.states.get(s.id)!);
@@ -421,16 +426,23 @@ export class PromptList {
 
   /** Record a valid state from a reply of `runtime` about a prompt the reader keeps while it can't
    *  reach that runtime, so an answer accepted meanwhile shows on the kept row, and the runtime
-   *  listing it again restores that state. It answers nothing: whether the state is the agent's
-   *  current one is {@link observe}'s decision. A reply of another runtime changes nothing. */
+   *  listing it again restores that state. A kept row whose state becomes closed is a known outcome:
+   *  it moves to the closed rows at once, since a replaced runtime never lists it again. It answers
+   *  nothing: whether the state is the agent's current one is {@link observe}'s decision. A reply of
+   *  another runtime changes nothing. */
   record(id: string, state: unknown, runtime: string): void {
     if (promptStateDefect(state) !== undefined) return;
     const row = this.away.get(id);
     if (row === undefined || row.runtime !== runtime) return;
     const kept = laterState(row.state, state as PromptState);
-    this.away.set(id, { ...row, state: kept });
     const tomb = this.tombstones.get(id);
     if (tomb) tomb.state = laterState(tomb.state, kept);
+    if (kept.kind === "closed") {
+      this.away.delete(id);
+      this.closedSeen(id, row.title, row.runtime, kept);
+      return;
+    }
+    this.away.set(id, { ...row, state: kept });
   }
 
   /** Take a state from any other reply about one prompt: `prompt`, `prompt-answer`, or the details
