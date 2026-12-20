@@ -118,6 +118,12 @@ export interface AuthLedgerScanner {
   /** LastPerSubject over `cred.<lifecycleUid>.>` — the current last of every credential row in the
    *  agent family (markers included). */
   scanCredentialFamily(lifecycleUid: string): Promise<RawScanEntry[]>;
+  /** LastPerSubject over `cred.>`: the current last of every agent-family root row in the space,
+   *  markers included, whichever lifecycle index does or does not name it. */
+  scanCredentialRoots(): Promise<RawScanEntry[]>;
+  /** LastPerSubject over `agentlinkjournal.<agentUid>.>`: every link journal of one permanent ID,
+   *  under whatever actor alias or lifecycle each names (markers included). */
+  scanAgentLinkJournals(agentUid: string): Promise<RawScanEntry[]>;
   /** LastPerSubject over one endpoint instance's `epcred.<endpoint>.<instanceId>.>` family. */
   scanEndpointCredentialFamily(endpoint: string, instanceId: string): Promise<RawScanEntry[]>;
   /** LastPerSubject over `bysrc.<issuerKeyId>.<id>.>` — the current last of every lineage-index row
