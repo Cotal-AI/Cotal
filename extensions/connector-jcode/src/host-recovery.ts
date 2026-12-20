@@ -103,6 +103,11 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           replacement = preserveInstance
             ? await connectSteerClient(hostState.instance!.socketPath, Math.max(1, deadline - Date.now()))
             : await launchPrivateJcode(deadline);
+          // Watched before attach_session is sent: Jcode can name a handover's injection in the same
+          // read as the `attached` reply, before the attach's continuation runs. `reconnecting` still
+          // holds every drive off it until the attach succeeds.
+          hostState.client = replacement;
+          watchClient(replacement);
           const attachRemaining = Math.max(1, deadline - Date.now());
           let attachDeadline: ReturnType<typeof setTimeout> | undefined;
           let attached: Awaited<ReturnType<JcodeClient["attachSession"]>>;
@@ -116,7 +121,6 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           } finally {
             if (attachDeadline !== undefined) clearTimeout(attachDeadline);
           }
-          hostState.client = replacement;
           // A new connection cannot deliver an event for a request made on the old one, so whatever
           // lapsed sends were still outstanding there can no longer emit into this session's
           // listeners. That is the only boundary in this protocol that genuinely restores
@@ -130,16 +134,15 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           hostState.deferralStartedAt = undefined;
           hostState.deferralAnnounced = false;
           hostState.queuedTurnTierStopped = false;
-          watchClient(replacement);
-          // The initial native state event can arrive before watchClient is installed.
           // Do not redrive into a TUI turn that is still running.
           if (preserveInstance) hostState.turnActive = hostState.nativeTurn = attached.status !== "idle";
-          if (handovers.pending) releaseUnansweredSteers();
+          if (handovers.pending) { handovers.cancelLost(); releaseUnansweredSteers(); }
           writeJcodeDiagnostic(`[cotal-jcode] recovered private Harness connection for session ${hostState.sessionId}\n`);
           void agent.setStatus(hostState.turnActive ? "working" : "idle").catch(() => {});
           break;
         } catch (error) {
           lastError = error;
+          if (hostState.client === replacement) hostState.client = undefined;
           await replacement?.close().catch(() => {});
           if (!preserveInstance) await stopPrivateJcode();
           if (hostState.stopping) return;

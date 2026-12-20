@@ -527,7 +527,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
   const steerPending = async (): Promise<void> => {
     // Only a bridge that echoes a soft interrupt's id and cancels by id takes a mid-turn handover;
     // otherwise deliveries wait for the turn's end and go out as a host run.
-    if (hostState.steering || !turnBusy() || !hostState.client || !hostState.sessionId || !hostState.client.supports(SOFT_INTERRUPT_IDS)) return;
+    if (hostState.steering || hostState.reconnecting || !turnBusy() || !hostState.client || !hostState.sessionId || !hostState.client.supports(SOFT_INTERRUPT_IDS)) return;
     hostState.steering = true;
     try {
       for (;;) {
