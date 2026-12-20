@@ -153,4 +153,41 @@ try {
 } finally {
   oauthController.abort();
 }
+{
+  // A sign-in runs under the MCP writer: its POST carries only the seat's stop signal, never a timer,
+  // and an mcp-change waits until OpenCode answers it.
+  let release!: () => void;
+  const answered = new Promise<void>((r) => { release = r; });
+  const signals: { method: string; signal: AbortSignal | null | undefined }[] = [];
+  let puts = 0;
+  const life = new AbortController();
+  const native = opencodeNative2({
+    version: "2.5.1", signal: life.signal, profileOwned: true,
+    session: () => sessionID, sessionReady: async () => sessionID, localDirectory: () => location.directory, running: () => false,
+    api: async <T>(path: string, init?: RequestInit): Promise<T> => {
+      const route = path.split("?")[0];
+      if (init?.method && init.method !== "GET") signals.push({ method: init.method, signal: init.signal });
+      if (route === `/api/session/${sessionID}`) return { data: { id: sessionID, title, location, time: {} } } as T;
+      if (route === "/api/mcp") return { location, data: [{ name: "oauth-peer", integrationID: integration, status: { status: "needs_auth" } }, ...(puts ? [{ name: "fresh", status: { status: "connected" } }] : [])] } as T;
+      if (route === `/api/integration/${integration}`) return { data: { id: integration, metadata: { source: "mcp" }, methods: [{ id: integration, type: "oauth" }] } } as T;
+      if (route === oauthPath) { await answered; return { data: { attemptID: "con_fixture", url: signInUrl, mode: "auto", time: { expires: Date.now() + 10_000 } } } as T; }
+      if (route === `${oauthPath}/con_fixture`) return { data: { status: "pending" } } as T;
+      if (init?.method === "PUT") { puts++; return undefined as T; }
+      throw new Error("Unexpected OpenCode route");
+    },
+  });
+  const row = (await native.dispatcher.read({ kind: "mcp", limit: 5 })).items.find((r) => r.title === "oauth-peer")!;
+  const signIn = native.dispatcher.act!({ action: "mcp-sign-in", kind: "mcp", resourceId: row.id, key: "slow-sign-in", args: {} }, () => {});
+  await delay(30);
+  const change = native.mcp!.apply({ key: "s".repeat(16), op: "create", persistence: "session", fence: () => {},
+    definition: new Confidential({ name: "fresh", server: { transport: "http", url: "https://mcp.example.test/x" } }) as never });
+  await delay(30);
+  const waited = puts === 0;
+  release();
+  await Promise.all([signIn, change]);
+  const post = signals.find((x) => x.method === "POST");
+  check("a sign-in POST that OpenCode has not answered keeps the next mcp-change waiting, and carries no timer (control: once answered, the change writes)",
+    waited && puts === 1 && post?.signal === life.signal, { waited, puts });
+  life.abort();
+}
 finish();
