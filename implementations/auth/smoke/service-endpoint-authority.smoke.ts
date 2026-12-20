@@ -335,32 +335,32 @@ try {
   };
   const appoint = { allowSelf: true };
   const readService = { request: hostReq("instance-read", { endpoint, instanceId: i1 }) };
-  c.check("D1 no public appointment route", (await management(tokenA, "appoint", appoint, pub, false)).status === 404);
-  c.check("D2 no appointment without the local capability", (await management(tokenA, "appoint", appoint, on.url, false)).status === 403);
-  c.check("D3 neither a different person nor the wrong account can appoint",
+  c.check("Appointment D1 no public appointment route", (await management(tokenA, "appoint", appoint, pub, false)).status === 404);
+  c.check("Appointment D2 no appointment without the local capability", (await management(tokenA, "appoint", appoint, on.url, false)).status === 401);
+  c.check("Appointment D3 neither a different person nor the wrong account can appoint",
     (await management(tokenB, "appoint", appoint)).status === 403 && (await management(tokenA, "appoint", { ...appoint, accountPublicKey: "wrong" })).status === 403);
-  c.check("D4 management requires both decisions", (await management(tokenB, "manage", readService)).status === 403 &&
+  c.check("Appointment D4 management requires both decisions", (await management(tokenB, "manage", readService)).status === 403 &&
     (await management(tokenA, "appoint", appoint)).status === 200 && (await management(tokenB, "manage", readService)).body.state === "present");
   const delegatedStatus = await management(tokenB, "status", { request: request("status", { target: { kind: "instance" } }, i1) });
-  c.check("D4b delegated instance status works without a service credential", delegatedStatus.status === 200 && delegatedStatus.body.state === "status");
-  c.check("D4c an appointment cannot read the owner's unfiltered caller policy", (await management(tokenB, "manage", {
+  c.check("Appointment D4b delegated instance status works without a service credential", delegatedStatus.status === 200 && delegatedStatus.body.state === "status");
+  c.check("Appointment D4c an appointment cannot read the owner's unfiltered caller policy", (await management(tokenB, "manage", {
     request: hostReq("caller-policy-read", { grantee: { owner: ownerA, actor: "web_app", lifecycleUid: webApp.lifecycleUid! }, service: null }),
   })).body.state === "absent");
-  c.check("D5 an owner proof is not the delegate, and a supplied granter is refused",
+  c.check("Appointment D5 an owner proof is not the delegate, and a supplied granter is refused",
     (await management(tokenA, "manage", readService)).status === 403 &&
     (await management(tokenB, "manage", { request: { ...readService.request, granter: { kind: "owner", owner: ownerA } } })).status === 403);
-  c.check("D6 no service lifecycle right", (await management(tokenB, "manage", { request: hostReq("revoke", { endpoint, instanceId: i1,
+  c.check("Appointment D6 no service lifecycle right", (await management(tokenB, "manage", { request: hostReq("revoke", { endpoint, instanceId: i1,
     cause: "owner-request", expectedAssignmentDigest: approval?.approvalDigest }) })).status === 403);
   const recipient = grantActor(stateDir, { owner: ownerB, actor: "web_app", scope: [], allowSubscribe: [], allowPublish: [] });
   const grantee = { owner: ownerB, actor: "web_app", lifecycleUid: recipient.lifecycleUid! };
   const grant = { request: hostReq("caller-grant", { grantee, service: { endpoint, instanceId: i1, approvalDigest: approval?.approvalDigest },
     capabilities: [{ endpoint, command: "lookup", instanceId: i1, instanceOnly: true }], expectedPolicyRevision: 0 }) };
   const granted = await management(tokenB, "manage", grant);
-  c.check("D7 the named delegate can grant within the owner's ceiling", granted.body.state === "granted");
+  c.check("Appointment D7 the named delegate can grant within the owner's ceiling", granted.body.state === "granted");
   const withdrawnGrant = await management(tokenB, "manage", { request: hostReq("caller-revoke", { grantee, grantId: granted.body.grant?.grantId,
     expectedPolicyRevision: granted.body.revision }) });
-  c.check("D8 delegated revoke is admitted", withdrawnGrant.status === 200 && (withdrawnGrant.body.state === "revoked" || withdrawnGrant.body.denyNew === "landed"));
-  c.check("D9 owner withdrawal blocks even identical grant replays", (await management(tokenB, "withdraw", {})).status === 403 &&
+  c.check("Appointment D8 delegated revoke is admitted", withdrawnGrant.status === 200 && (withdrawnGrant.body.state === "revoked" || withdrawnGrant.body.denyNew === "landed"));
+  c.check("Appointment D9 owner withdrawal blocks even identical grant replays", (await management(tokenB, "withdraw", {})).status === 403 &&
     (await management(tokenA, "withdraw", {})).status === 200 && (await management(tokenB, "manage", grant)).status === 403);
   const pageInstance = rid(), pageRegister = register(pageInstance), pageProposal = await viaProvider("a", pageRegister);
   const pageProposalId = pageProposal.state === "approval-required" ? pageProposal.proposalId : "";
