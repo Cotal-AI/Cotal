@@ -328,6 +328,13 @@ export function seatStatusCounter(counts, types, order) {
 const statusTypeWords = ['ping', 'staleConnection', 'ldm', 'update', 'slowConsumer', 'forceReconnect', 'close', 'other'];
 const statusOrderWords = new Set(['disconnect', 'reconnect', 'reconnecting', 'error', ...statusTypeWords]);
 
+/** Where the seat's card role came from, as a closed word: its spawn's granted role, none, or unread. Never the role itself. */
+export function seatCardRoleWord(raw) {
+  let record;
+  try { record = JSON.parse(raw); } catch { return 'unread'; }
+  return record?.cardRole === 'from the spawn' || record?.cardRole === 'none' ? record.cardRole : 'unread';
+}
+
 /** The seat's per-type counts of its non-named status events: the eight fields exactly, each a count, or "unread". */
 export function seatConnectionTypesWord(raw) {
   let record;
@@ -484,7 +491,7 @@ export function seatFaults(raw) {
   try { record = JSON.parse(raw); } catch { return { crash: 'unread', emitted: 'unread' }; }
   if (seatEvents(raw).state !== 'read') return { crash: 'unread', emitted: 'unread' };
   return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted), maker: makerWord(record.crash), connection: seatConnectionWord(raw),
-    connectionTypes: seatConnectionTypesWord(raw), connectionOrder: seatConnectionOrderWord(raw) };
+    connectionTypes: seatConnectionTypesWord(raw), connectionOrder: seatConnectionOrderWord(raw), cardRole: seatCardRoleWord(raw) };
 }
 
 function crashWord(crash) {
@@ -750,6 +757,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   if (faults?.connection) lines.push(`seat connection (not graded): ${faults.connection}`);
   if (faults?.connectionTypes) lines.push(`seat connection types (not graded): ${faults.connectionTypes}`);
   if (faults?.connectionOrder) lines.push(`seat connection order (not graded): ${faults.connectionOrder}`);
+  if (faults?.cardRole) lines.push(`seat card role: ${faults.cardRole}`);
   if (route !== 'timer') {
     lines.push('(c) continuity: NOT GRADED (no seat on this route)');
     return lines;
