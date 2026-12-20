@@ -11,7 +11,10 @@
  * Run: tsx extensions/connector-opencode/smoke/session-steer2.smoke.ts
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { OpenCodeBodyError, OpenCodeHttpError, type OpenCodeApi } from "../src/opencode2-http.js";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { OpenCodeBodyError, OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "../src/opencode2-http.js";
+import { AgentPresence } from "../../connector-core/src/agent-presence.js";
 import { quiesceSeat, reasonWhenInFlight } from "../src/sleep-gate.js";
 import { admittedChanged, IdleGate, opencodeSessionSteer, SESSION_STEER_STOP_MS, promptHookPassThrough, refusedBeforeHooks, sessionSteerRelease } from "../src/session-steer2.js";
 import { SessionSteerRefused, SessionSteerUnserved, type SessionSteerSignal } from "@cotal-ai/connector-core";
@@ -326,7 +329,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
 {
   const published: string[] = [];
   let inFlight = 0;
-  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => { published.push("working"); });
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle!"); }, async (st) => { published.push(st); });
   inFlight = 1;
   gate.acquired(false);
   await flush();
@@ -340,14 +343,14 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
 {
   const published: string[] = [];
   let inFlight = 1;
-  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => { published.push("working"); });
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle!"); }, async (st) => { published.push(st); });
   gate.acquired(false);
   inFlight = 0;
   gate.settled(true);
   await flush();
   check("control: a steer whose turn starts publishes no idle when it settles", JSON.stringify(published) === '["working"]', published);
   await gate.turnEnded();
-  check("control: that turn's end publishes idle", JSON.stringify(published) === '["working","idle"]', published);
+  check("control: that turn's end publishes idle as a turn end", JSON.stringify(published) === '["working","idle!"]', published);
 }
 
 // ── a steer changes presence only on an idle seat, and always puts it back (T1) ──
@@ -355,7 +358,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   // A send while a turn runs, a prompt open, leaves `waiting` in place.
   const published: string[] = ["waiting"];
   let inFlight = 1;
-  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => { published.push("working"); });
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle!"); }, async (st) => { published.push(st); });
   gate.acquired(true);
   await flush();
   check("a send while a prompt is open leaves waiting in place", JSON.stringify(published) === '["waiting"]', published);
@@ -365,7 +368,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   inFlight = 0;
   gate.settled(true);
   await gate.turnEnded();
-  check("control: the prompt's reply publishes working, and the turn end idle, as now", JSON.stringify(published) === '["waiting","working","idle"]', published);
+  check("control: the prompt's reply publishes working, and the turn end idle, as now", JSON.stringify(published) === '["waiting","working","idle!"]', published);
 }
 {
   // A transport failure on an idle seat, then a positive idle probe, publishes idle: the real
@@ -380,7 +383,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
     hook: () => { gate.acquired(false); let held = true; return () => { if (held) { held = false; queueMicrotask(() => gate.settled(false)); } }; },
     idle: async () => idle,
   });
-  gate = new IdleGate(() => s2.inFlight(), async () => { published.push("idle"); }, async () => { published.push("working"); });
+  gate = new IdleGate(() => s2.inFlight(), async () => { published.push("idle!"); }, async (st) => { published.push(st); });
   await s2.dispatcher.send({ id: "abcdefghijklmnopqrstuvwxyz", text: "hi" }, () => {}, new AbortController().signal).catch(() => undefined);
   await flush();
   check("a transport failure on an idle seat publishes working and holds", JSON.stringify(published) === '["working"]' && s2.inFlight() === 1, published);
@@ -425,7 +428,7 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
 {
   let inFlight = 1;
   const published: string[] = [];
-  const gate = new IdleGate(() => inFlight, async () => { published.push("idle"); }, async () => {});
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle!"); }, async () => {});
   await gate.turnEnded();
   check("a turn that ends while a session-steer POST is in flight publishes no idle", published.length === 0);
   inFlight = 0;
@@ -438,6 +441,139 @@ const send = (r: ReturnType<typeof rig>, text = "hi") => {
   check("a POST that settled into a running turn publishes no idle", published.length === 1);
   await gate.turnEnded();
   check("control: a turn that ends with nothing in flight publishes idle at once", published.length === 2);
+}
+
+// ── a steer's indicator never ends a workflow turn (U1), through the shipped presence code ──
+{
+  const yielded: string[] = [];
+  const turns = new Map([["goal-1", { goalId: "goal-1", surfaced: true }]]);
+  let status: string | undefined = "idle";
+  const presence = new AgentPresence({
+    _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
+    activeTurns: () => turns as never, config: () => ({}) as never,
+    presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
+    log: () => {}, requireConnected: async () => {},
+    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); return { ok: true }; }) as never,
+  });
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
+  gate.acquired(false);
+  await flush();
+  inFlight = 0;
+  gate.settled(false);
+  for (let i = 0; i < 5; i++) await flush();
+  check("a steer that settles with no turn while a workflow task is surfaced yields nothing", yielded.length === 0 && status === "idle", yielded);
+  // Control: a real turn end deferred during a hold yields done when it is published.
+  await presence.setStatus("working");
+  inFlight = 1;
+  await gate.turnEnded();
+  check("control: a deferred turn end yields nothing while the steer is in flight", yielded.length === 0);
+  inFlight = 0;
+  gate.settled(false);
+  for (let i = 0; i < 5; i++) await flush();
+  check("control: that turn end yields done when it is published", JSON.stringify(yielded) === '["goal-1:done"]', yielded);
+}
+
+// ── a deleted session publishes nothing more (U2) ──
+{
+  const published: string[] = [];
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, async () => { published.push("idle!"); }, async (st) => { published.push(st); });
+  gate.acquired(false);
+  gate.sessionGone();
+  published.push("offline");
+  inFlight = 0;
+  gate.settled(false);
+  await flush();
+  check("a deletion during a steer's hold leaves offline last, and no idle", JSON.stringify(published) === '["working","offline"]', published);
+}
+{
+  // Through the real dispatcher: another session's deletion changes nothing; the bound one tells the gate.
+  let gone = 0;
+  const s2 = opencodeSessionSteer({
+    api: (async () => new Promise(() => {})) as unknown as OpenCodeApi, version: "opencode v2.6.5", session: () => "ses_1",
+    passThrough: new Set(), asleep: () => undefined, hook: () => () => {}, idle: async () => false, deleted: () => { gone++; },
+  });
+  s2.event({ type: "session.deleted", data: { sessionID: "ses_other" } });
+  check("control: another session's deletion changes nothing", gone === 0 && s2.dispatcher.unsupported() === undefined);
+  s2.event({ type: "session.deleted", data: { sessionID: "ses_1" } });
+  check("the bound session's deletion tells the gate it is gone", gone === 1);
+}
+
+// ── a submitted prompt doesn't hide the steer's working (U3) ──
+{
+  const published: string[] = [];
+  const gate = new IdleGate(() => 1, async () => { published.push("idle!"); }, async (st) => { published.push(st); });
+  // plugin2 passes `execution === "running"`, so a submitted prompt is not running.
+  const execution: "submitted" | "running" | undefined = "submitted";
+  gate.acquired((execution as string) === "running");
+  await flush();
+  check("a steer acquired while a prompt is submitted publishes working", JSON.stringify(published) === '["working"]', published);
+  const shown = ["waiting"];
+  const busy = new IdleGate(() => 1, async () => { shown.push("idle!"); }, async (st) => { shown.push(st); });
+  busy.acquired(true);
+  await flush();
+  check("control: one acquired while a running turn shows waiting leaves waiting", JSON.stringify(shown) === '["waiting"]', shown);
+}
+
+// ── the real HTTP layer: the status ends the hold, and body errors carry the status (U4, R1) ──
+{
+  const server = createServer((req, res) => {
+    const mode = req.url!.split("/").pop();
+    if (mode === "stall") { res.writeHead(200, { "content-type": "application/json" }); res.write("{"); return; }
+    if (mode === "cut") { res.writeHead(200, { "content-type": "application/json", "content-length": "100" }); res.write("{\"data\""); setTimeout(() => res.socket?.destroy(), 20); return; }
+    if (mode === "notjson") { res.writeHead(200, { "content-type": "application/json" }); res.end("not json"); return; }
+    if (mode === "big") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ data: "x".repeat(4096) })); return; }
+    if (mode === "conflict") { res.writeHead(409, { "content-type": "application/json" }); res.end(JSON.stringify({ _tag: "ConflictError" })); return; }
+    if (mode === "silent") return;
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const api = privateOpenCodeApi(url, "Basic x");
+  const caught = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e);
+  try {
+    const cut = await caught(api("/r/cut"));
+    check("200 headers, then the socket closes mid-body: OpenCodeBodyError with status 200", cut instanceof OpenCodeBodyError && cut.status === 200, String(cut));
+    const notJson = await caught(api("/r/notjson"));
+    check("200 with a body that isn't JSON: OpenCodeBodyError with status 200", notJson instanceof OpenCodeBodyError && notJson.status === 200, String(notJson));
+    const big = await caught(api("/r/big", undefined, 10_000, 64));
+    check("with maxJsonBytes, a body over the bound: OpenCodeBodyError with status 200", big instanceof OpenCodeBodyError && big.status === 200, String(big));
+    const conflict = await caught(api("/r/conflict"));
+    check("control: a 409 is still OpenCodeHttpError with status 409", conflict instanceof OpenCodeHttpError && conflict.status === 409, String(conflict));
+
+    // U4: a 200 whose body stays open ends the hold at once; a later admission still acknowledges.
+    let hooks = 0;
+    const seen = new Set<string>();
+    const s2 = opencodeSessionSteer({
+      api: ((_p: string, _init?: RequestInit, t?: number, m?: number, on?: (n: number) => void) => api("/r/stall", { method: "GET" }, t, m, on)) as unknown as OpenCodeApi,
+      version: "opencode v2.6.5", session: () => "ses_1", passThrough: seen, asleep: () => undefined,
+      hook: () => { hooks++; let held = true; return () => { if (held) { held = false; hooks--; } }; }, idle: async () => false,
+    });
+    const ctrl = new AbortController();
+    const sent = s2.dispatcher.send({ id: "abcdefghijklmnopqrstuvwxyz", text: "hi" }, () => {}, ctrl.signal);
+    const id = [...seen][0]!;
+    await new Promise((res) => setTimeout(res, 200));
+    check("a 200 whose body stays open ends the hold at once", hooks === 0 && s2.inFlight() === 0, hooks);
+    s2.event({ type: "session.inbox.enqueued", data: { sessionID: "ses_1", inboxID: id, item: { type: "user", delivery: "steer", payload: { text: "hi" } } } });
+    const got = await sent;
+    check("a later matching admission event still acknowledges it as queued", got.state === "queued", got);
+
+    // Control: a server that never sends headers keeps the hold.
+    hooks = 0;
+    const s3 = opencodeSessionSteer({
+      api: ((_p: string, init?: RequestInit, t?: number, m?: number, on?: (n: number) => void) => api("/r/silent", { method: "GET", signal: init?.signal }, t, m, on)) as unknown as OpenCodeApi,
+      version: "opencode v2.6.5", session: () => "ses_1", passThrough: new Set(), asleep: () => undefined,
+      hook: () => { hooks++; let held = true; return () => { if (held) { held = false; hooks--; } }; }, idle: async () => false,
+    });
+    void s3.dispatcher.send({ id: "bcdefghijklmnopqrstuvwxyza", text: "hi" }, () => {}, new AbortController().signal).catch(() => undefined);
+    await new Promise((res) => setTimeout(res, 200));
+    check("control: a server that never sends headers keeps the hold", hooks === 1 && s3.inFlight() === 1, hooks);
+    ctrl.abort();
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 }
 
 // ── the adapter's own not-serving refusal (R4) ──

@@ -405,7 +405,8 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       : quiescing || agent.quiesced ? "this agent is asleep" : undefined,
     hook: () => {
       activeNativeHooks++;
-      idleGate.acquired(execution !== undefined);
+      // Only a running execution owns presence; a submitted prompt has published nothing yet.
+      idleGate.acquired(execution === "running");
       let held = true;
       return () => {
         if (!held) return;
@@ -415,9 +416,11 @@ async function setupSession(ctx: OpenCode2Context, endSeat: () => void, bind?: B
       };
     },
     idle: (id) => confirmSessionIdle2(opencodeApi, id).catch(() => false),
+    deleted: () => idleGate.sessionGone(),
   });
   // A session steer in flight may start a turn, so the seat does not read idle until it settles.
-  const idleGate = new IdleGate(() => sessionSteer.inFlight(), () => safeStatus("idle"), () => safeStatus("working"));
+  const idleGate = new IdleGate(() => sessionSteer.inFlight(), () => safeStatus("idle"),
+    (status) => (agent.connected ? agent.resetStatus(status).catch(() => {}) : Promise.resolve()));
   const agent = new MeshAgent(config, undefined, {
     commands: {
       ...commands.dispatcher,
@@ -1071,7 +1074,7 @@ async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, u
       if (data.sessionID === state.sessionID && state.execution === "running") await seat.safeStatus("working");
       break;
     case "session.deleted": {
-      const id = (data as { info?: { id?: string } }).info?.id;
+      const id = (data as { sessionID?: string }).sessionID;
       if (id && (!state.sessionID || id === state.sessionID)) await seat.safeStatus("offline");
       break;
     }

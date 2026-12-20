@@ -79,6 +79,8 @@ export interface SessionSteer2Deps {
   hook(): () => void;
   /** Whether OpenCode reports `session` idle now. */
   idle(session: string): Promise<boolean>;
+  /** The attached session was deleted: its holds end without restoring presence. */
+  deleted?(): void;
 }
 
 export interface SessionSteer2 {
@@ -93,31 +95,48 @@ export interface SessionSteer2 {
   settled(ms: number): Promise<boolean>;
 }
 
-/** The seat's `idle` while session steers may be in flight: a turn's end publishes idle only when no
- *  send is in flight, and one it held back goes out when the last send settles. */
+/** The seat's presence while session steers may be in flight. A steer's own indicator is presence
+ *  only (`working` on an idle seat, and `idle` again after it), and never a turn boundary, so it ends
+ *  no workflow turn. A turn end that came while a send was in flight is still a turn end: it goes out,
+ *  as one, when the last send settles. */
 export class IdleGate {
-  private held = false;
+  /** This gate raised `working` for a send, and owes the seat its `idle` back. */
+  private raised = false;
+  /** A turn ended while a send was in flight, and its end is not published yet. */
+  private deferred = false;
+  /** The session is gone: its `offline` decides presence, and the gate publishes nothing more. */
+  private gone = false;
   constructor(
     private readonly inFlight: () => number,
-    private readonly publish: () => Promise<void>,
-    private readonly publishWorking: () => Promise<void>,
+    /** The turn end: `idle` through the turn boundary. */
+    private readonly turnEnd: () => Promise<void>,
+    /** A presence-only write, which is no turn boundary. */
+    private readonly show: (status: "working" | "idle") => Promise<void>,
   ) {}
-  /** A send was written. Its last release shows `idle` again unless a turn runs then. Only an idle
-   *  seat shows `working` for it: a running turn publishes its own status, `waiting` included. */
+  /** A send was written. `running` says a turn runs and owns presence, `waiting` included. */
   acquired(running: boolean): void {
-    this.held = true;
-    if (!running) void this.publishWorking();
+    if (running || this.gone || this.raised) return;
+    this.raised = true;
+    void this.show("working");
   }
   /** A turn ended. */
   async turnEnded(): Promise<void> {
-    if (this.inFlight() > 0) this.held = true;
-    else await this.publish();
+    if (this.inFlight() > 0) this.deferred = true;
+    else await this.turnEnd();
   }
-  /** A send settled. `running` says a turn runs again, which publishes its own status. */
+  /** A send settled. `running` says a turn is submitted or runs, which publishes its own end. */
   settled(running: boolean): void {
-    if (!this.held || this.inFlight() > 0) return;
-    this.held = false;
-    if (!running) void this.publish();
+    if (this.inFlight() > 0 || this.gone) return;
+    const { deferred, raised } = this;
+    this.deferred = this.raised = false;
+    if (running) return;
+    if (deferred) void this.turnEnd();
+    else if (raised) void this.show("idle");
+  }
+  /** The session was deleted: whatever settles after, the gate publishes nothing. */
+  sessionGone(): void {
+    this.gone = true;
+    this.deferred = this.raised = false;
   }
 }
 
@@ -182,7 +201,9 @@ export function opencodeSessionSteer(deps: SessionSteer2Deps): SessionSteer2 {
         const id = (ev.data as { sessionID?: unknown } | undefined)?.sessionID;
         if (typeof id === "string" && id === deps.session()) {
           deleted = id;
-          // A deleted session ends its holds: the probe, the pass-through id and the hook count.
+          // A deleted session ends its holds: the probe, the pass-through id and the hook count. Its
+          // `offline` decides presence, so the release restores nothing.
+          deps.deleted?.();
           for (const h of [...held]) if (h.session === id) h.release();
           notify();
         }
@@ -240,6 +261,9 @@ function sessionSteerDispatcher(
         `/api/session/${encodeURIComponent(session)}/prompt`,
         { method: "POST", body: JSON.stringify({ id: messageId, text, delivery: "steer" }) },
         SESSION_STEER_POST_MS,
+        undefined,
+        // The status line is OpenCode's answer and ends the hold; the body still decides the send.
+        () => busy.release(),
       ).then(
         (reply) => {
           busy.release();

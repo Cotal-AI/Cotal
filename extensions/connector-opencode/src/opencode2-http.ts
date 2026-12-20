@@ -33,12 +33,14 @@ export class OpenCodeBodyError extends Error {
   }
 }
 
-/** The private server's authenticated HTTP API. */
-export type OpenCodeApi = <T>(path: string, init?: RequestInit, timeoutMs?: number, maxJsonBytes?: number) => Promise<T>;
+/** The private server's authenticated HTTP API. `onStatus` is told the reply's status as soon as its
+ *  headers arrive, before the body is read. */
+export type OpenCodeApi = <T>(path: string, init?: RequestInit, timeoutMs?: number, maxJsonBytes?: number, onStatus?: (status: number) => void) => Promise<T>;
 
 export function privateOpenCodeApi(serverUrl: string, serverAuth: string): OpenCodeApi {
-  return async <T>(path: string, init?: RequestInit, timeoutMs = 10_000, maxJsonBytes?: number): Promise<T> => {
+  return async <T>(path: string, init?: RequestInit, timeoutMs = 10_000, maxJsonBytes?: number, onStatus?: (status: number) => void): Promise<T> => {
     const res = await request(serverUrl, serverAuth, path, init, timeoutMs);
+    onStatus?.(res.status);
     if (!res.ok) {
       if (maxJsonBytes === undefined) throw await OpenCodeHttpError.from(res, path);
       await res.body?.cancel().catch(() => undefined);
