@@ -52,7 +52,7 @@ try {
     const cell = join(root, mode);
     mkdirSync(cell, { mode: 0o700 }); // the control socket below needs a directory private to this user
     const log = join(cell, "fake.jsonl");
-    const entries = (): Array<{ ev: string; pid?: number; mode?: string; content?: string; cancelled?: string[]; frame?: { req?: string; content?: string } }> =>
+    const entries = (): Array<{ ev: string; pid?: number; mode?: string; content?: string; cancelled?: string[]; contents?: string[]; frame?: { req?: string; content?: string; client_id?: string } }> =>
       existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
     const space = `jcodebusy${mode}`;
     await seedChannelRegistry({ servers, space, file: { defaults: { replay: false }, channels: { team: { replay: false } } } });
@@ -106,12 +106,8 @@ try {
         check("the unacknowledged batch remains explicitly owed", stderr.includes("automatic message(s) stay queued and UN-ACKED for redelivery"));
         check("a repeated timeout does not terminate the private daemon", alive(daemon));
         const acceptedRequests = () => entries().filter((entry) => ["send_message", "soft_interrupt"].includes(entry.frame?.req ?? "") && entry.frame?.content?.includes("ACCEPTED_NATIVE_COPY"));
-        // The daemon is kept, so its queue is too: the copy is cancelled by id on the new connection,
-        // and only a cancel that removed it lets the host send it again, so one copy stays live.
-        const cancelledCopies = () => entries().filter((entry) => entry.ev === "steer_cancel" && (entry.cancelled ?? []).length > 0).length;
-        await waitFor("the kept daemon's queued copy is cancelled on the new connection", () => cancelledCopies() > 0);
-        check("an accepted native queued copy on a kept daemon is cancelled by id on the new connection before any resend",
-          acceptedRequests().length <= 1 + cancelledCopies());
+        // The daemon is kept, so its queue is too: the copy is cancelled by id on the new connection, and
+        // a copy the cancel removed is sent once more. Judged on what reached a Jcode turn, below.
         const unanswered = "UNANSWERED_AFTER_PRESERVE";
         const countUnanswered = () => entries().filter((entry) => entry.frame?.req === "soft_interrupt" && entry.frame.content?.includes(unanswered)).length;
         await operator.unicast(peer!, unanswered);
@@ -123,6 +119,18 @@ try {
         writeFileSync(join(cell, "busy-release"), "release");
         await waitFor("unanswered batch redelivered at boundary", () => entries().some((entry) => entry.ev === "turn_run" && entry.content?.includes(unanswered)));
         check("turn boundary releases unanswered work without losing delivery", entries().some((entry) => entry.ev === "turn_run" && entry.content?.includes(unanswered)));
+        // What reached a Jcode turn: an injection that named the copy, or a turn that ran it.
+        const copy = "ACCEPTED_NATIVE_COPY";
+        const reached = () => entries().filter((entry) =>
+          (entry.ev === "steer_injected" && (entry.contents ?? []).some((c) => c.includes(copy))) || (entry.ev === "turn_run" && entry.content?.includes(copy)));
+        await waitFor("the accepted copy reaches a Jcode turn", () => reached().length > 0);
+        await sleep(500);
+        const all = entries();
+        const requestsAt = all.flatMap((entry, index) => (["send_message", "soft_interrupt"].includes(entry.frame?.req ?? "") && entry.frame?.content?.includes(copy) ? [index] : []));
+        const firstId = all[requestsAt[0]!]?.frame?.client_id;
+        const cancelledAt = all.findIndex((entry) => entry.ev === "steer_cancel" && (entry.cancelled ?? []).includes(firstId ?? ""));
+        check("accepted native queued copy is not redriven by client-only recovery",
+          reached().length === 1 && (acceptedRequests().length === 1 || (acceptedRequests().length === 2 && cancelledAt !== -1 && requestsAt[1]! > cancelledAt)));
       } else {
         await waitFor("connection-only recovery attempt", () => stderr.includes("replacing only the Harness API connection"));
         const began = Date.now();
