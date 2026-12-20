@@ -79,6 +79,7 @@ function standIn(name: string, script: string, vars: Record<string, string>): { 
     { name: "plan", target: "command", description: "an extension command" },
     { name: "lane-cmd", target: "command", description: "Lane D pi template" },
     { name: "lane-skill", target: "skill", description: "Lane D custom skill" },
+    { name: "compact", target: "command", description: "Compact the conversation in pi. No arguments." },
   ] }), catalog);
   const rpc = lines(pi.log).find((e) => e.argv?.includes("--mode"));
   const trustAt = rpc?.argv.indexOf("--extension");
