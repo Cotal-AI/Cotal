@@ -88,11 +88,18 @@ const SID = "ses_once";
 const SID2 = "ses_once2";
 const auth = `Basic ${Buffer.from("opencode:test-secret").toString("base64")}`;
 const prompts: string[] = [];
-let next: { status: number; hold?: Promise<void> } | undefined;
+let next: { status: number; hold?: Promise<void>; deliver?: Promise<void> } | undefined;
 /** Holds the next submission's answer until the returned function is called. */
 const holdAnswer = (): (() => void) => {
   let open!: () => void;
   next = { status: 204, hold: new Promise<void>((r) => (open = r)) };
+  return () => open();
+};
+/** The next submission is answered 204 at once, and its delivery is published only when the
+ *  returned function runs, so a cell can place the delivery against the executions it feeds. */
+const holdDelivery = (): (() => void) => {
+  let open!: () => void;
+  next = { status: 204, deliver: new Promise<void>((r) => (open = r)) };
   return () => open();
 };
 // The 1.x session's messages, read for a turn end's position. `holdReads` holds every read until
@@ -131,7 +138,10 @@ const oc = createHttpServer((req, res) => {
       next = undefined;
       await answer.hold;
       res.writeHead(answer.status).end();
-      if (answer.status < 300 && req.url === `/api/session/${SID2}/prompt`) deliverPrompt(SID2, body);
+      if (answer.status < 300 && req.url === `/api/session/${SID2}/prompt`) {
+        if (answer.deliver) void answer.deliver.then(() => deliverPrompt(SID2, body));
+        else deliverPrompt(SID2, body);
+      }
       return;
     }
     res.writeHead(404).end();
@@ -447,33 +457,36 @@ try {
   exec2("session.execution.succeeded");
   await sleep(300);
 
-  // ── 2.x: a turn that ends before the submission's answer arrives.
+  // ── 2.x: the task's own turn, in OpenCode's order: the item's delivery comes before the end of
+  // the execution that runs it.
 
   for (const [g, end] of [["h4", "succeeded"], ["h5", "failed"], ["h6", "interrupted"]] as const) {
-    const open2 = holdAnswer();
-    offer("Duo", onceRow(g, `ends ${end} before its answer`));
+    const deliver = holdDelivery();
+    offer("Duo", onceRow(g, `its own turn ends ${end}`));
     await claimed(uid2, g);
     exec2("session.execution.started");
-    exec2(`session.execution.${end}`);
-    await sleep(200);
-    open2();
+    deliver();
     await landed(uid2, g);
-    await laterTurn2();
-    check(`2.x: a turn that ends ${end} before the submission's answer arrives seals the task, and no turn yields it`, stateOf(uid2, g) === "sealed" && reportsOf(g) === 1 && yieldsOf(g) === 0, { state: stateOf(uid2, g), reports, yields });
+    exec2(`session.execution.${end}`);
+    await sleep(300);
+    check(`2.x: a delivery before its own turn ends ${end} confirms the task, which that turn settles once, never sealed`,
+      stateOf(uid2, g) === "confirmed" && reportsOf(g) === 0 && yieldsOf(g) === 1, { state: stateOf(uid2, g), reports, yields });
   }
 
-  let open2 = holdAnswer();
+  let deliver2 = holdDelivery();
   offer("Duo", onceRow("h7", "ends with no start seen"));
   await claimed(uid2, "h7");
-  // A turn the host started before the submission, whose start this plugin never saw.
+  // A turn the host started before the submission, whose start this plugin never saw, ends; then
+  // the task's item is delivered.
   exec2("session.execution.succeeded");
   await sleep(200);
-  open2();
+  deliver2();
   await landed(uid2, "h7");
   await laterTurn2();
-  check("2.x: an end with no start seen, before the answer, seals the task, and no turn yields it", stateOf(uid2, "h7") === "sealed" && reportsOf("h7") === 1 && yieldsOf("h7") === 0, { state: stateOf(uid2, "h7"), reports, yields });
+  check("2.x: a positioned end with no start seen, before the delivery, neither seals nor confirms: the delivery confirms, and the later turn yields it once",
+    stateOf(uid2, "h7") === "confirmed" && reportsOf("h7") === 0 && yieldsOf("h7") === 1, { state: stateOf(uid2, "h7"), reports, yields });
 
-  open2 = holdAnswer();
+  let open2 = holdAnswer();
   offer("Duo", onceRow("h10", "ends with no position"));
   await claimed(uid2, "h10");
   ctx.feed({ type: "session.execution.succeeded", data: { sessionID: SID2 } } as never);

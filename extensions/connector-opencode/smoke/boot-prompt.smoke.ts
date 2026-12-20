@@ -471,6 +471,8 @@ try {
   let instructionsRead = false;
   let firstPromptFails = false;
   let firstPromptFailed = false;
+  // The next prompt is delivered, then its POST answered 500, as a reply lost after OpenCode took it.
+  let deliveredThenFails = false;
 
   // What the fake knows about models. CATALOG is what it lists; `unlisted` takes a model out of the list (a
   // gateway that lost its candidate); `agentPin` is the model the launch's config puts on the `cotal` agent;
@@ -593,6 +595,12 @@ try {
         else ran.push(agentPin && !unlisted.has(agentPin) ? agentPin : FALLBACK_MODEL);
         if (firstPromptFails && !firstPromptFailed) {
           firstPromptFailed = true;
+          res.writeHead(500).end();
+          return;
+        }
+        if (deliveredThenFails) {
+          deliveredThenFails = false;
+          deliverPrompt(SID2, body);
           res.writeHead(500).end();
           return;
         }
@@ -727,6 +735,25 @@ try {
       prompts2.length === beforeRetry + 2 && prompts2[beforeRetry + 1]?.text.includes(BOOT_TEXT) === true,
       prompts2.slice(beforeRetry),
     );
+    await dispose2?.();
+    dispose2 = undefined;
+
+    // CELL 5b: a delivered boot prompt whose POST answer then fails is sent: the delivered turn's end
+    // does not post the boot text again.
+    process.env.COTAL_NAME = "Lost2";
+    process.env.COTAL_ID = "lost2";
+    process.env.COTAL_OPENCODE_PROMPT = BOOT_TEXT;
+    deliveredThenFails = true;
+    const beforeLost = prompts2.length;
+    clearSetupGuard();
+    const ctxL = fakeOpenCode2Context();
+    dispose2 = await bootPlugin2(ctxL);
+    await waitForPrompts2(beforeLost + 1);
+    ctxL.feed({ type: "session.execution.started", durable: { aggregateID: SID2, seq: 1 }, data: { sessionID: SID2 } });
+    ctxL.feed({ type: "session.execution.succeeded", durable: { aggregateID: SID2, seq: 2 }, data: { sessionID: SID2 } });
+    await sleep(1500);
+    check("a delivered boot prompt whose POST then fails is posted once: the delivered turn's end does not send it again",
+      prompts2.slice(beforeLost).filter((p) => p.text.includes(BOOT_TEXT)).length === 1, prompts2.slice(beforeLost).map((p) => p.text.slice(0, 60)));
     await dispose2?.();
     dispose2 = undefined;
 
