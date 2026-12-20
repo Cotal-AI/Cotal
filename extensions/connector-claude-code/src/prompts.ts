@@ -227,7 +227,7 @@ export function createClaudePrompts(opts: {
           : permission.tool === PLAN_TOOL ? planWhen(opts.claudeVersion?.(), permission)
           : toolAsk(permission, input);
         if (typeof ask === "string") {
-          opts.warn(permission.tool === PLAN_TOOL ? `no plan card: ${ask}` : `Claude's own dialog asks this ${permission.tool}: ${ask}`);
+          opts.warn(permission.tool === PLAN_TOOL ? `no card for this ExitPlanMode: ${ask}` : `Claude's own dialog asks this ${permission.tool}: ${ask}`);
           return leave();
         }
         hold = desk.open({ content: ask.content, openMs: OPEN_MS, settleMs: SETTLE_MS }, {

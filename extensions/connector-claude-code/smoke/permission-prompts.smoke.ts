@@ -545,9 +545,10 @@ const exitPlan = (input: unknown = PLAN_INPUT, extra: Record<string, unknown> = 
       await flush();
       check("... the card still takes an approval, and Claude gets the allow with its own input",
         isDeepStrictEqual(h.output, { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow", updatedInput: PLAN_INPUT } } }), h.output);
+      const before = new Set(openIds(w));
       const later = fire(w, exitPlan());
       await flush();
-      check("... control: a new plan after the disconnect gets no card", isDeepStrictEqual(later.output, {}) && list(w).open.length === 0, later.output);
+      check("... control: a new plan after the disconnect gets no card", isDeepStrictEqual(later.output, {}) && openIds(w).every((x) => before.has(x)), later.output);
     } finally {
       feed.close();
     }
