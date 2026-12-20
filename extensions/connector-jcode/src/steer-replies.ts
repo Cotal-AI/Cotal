@@ -21,7 +21,7 @@ export async function connectSteerClient(socketPath: string, requestTimeoutMs?: 
           // SDK Transport.write receives one encoded request frame. The SDK remains the sole
           // allocator of ids and the sole reader/correlator of replies, including partial chunks.
           const frame = JSON.parse(data) as { id: number; req: string };
-          if (frame.req === "soft_interrupt") state.capture?.(frame.id);
+          if (frame.req === "soft_interrupt" || frame.req === "cancel_soft_interrupts") state.capture?.(frame.id);
           socket.write(data);
         },
         onData: (listener) => socket.onData(listener),
@@ -63,6 +63,20 @@ export function softInterruptWithLateReply(
   settle: (accepted: boolean) => void,
 ): { request: Promise<void>; dispose: () => void } {
   return withLateReply(client, () => client.softInterrupt(session, content, false), (reply) => settle(reply.ev === "ok"));
+}
+
+/** Write one waiter-less request through `write` and hand its correlated reply frame, `error` or
+ *  answer, to `settle`. A client its transport reports no ids for gets no settle. */
+export function notifyWithReply(client: JcodeClient, write: () => void, settle: (reply: ServerFrame) => void): void {
+  const state = replies.get(client);
+  let id: number | undefined;
+  if (state) state.capture = (value) => { id = value; };
+  try {
+    write();
+  } finally {
+    if (state) state.capture = undefined;
+  }
+  if (state && id !== undefined) state.late.set(id, settle);
 }
 
 /** Write one `soft_interrupt` through `write`, and after the SDK's own timeout hand its correlated

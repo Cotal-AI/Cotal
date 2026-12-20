@@ -171,14 +171,21 @@ class FakeClient extends EventEmitter {
    *  unless `holdCancels`: then `answerCancel` delivers the oldest held answer now. */
   holdCancels = false;
   readonly heldCancels: Array<() => void> = [];
+  /** How the bridge answers the next cancels: as asked, refused with an `error` to the request, or
+   *  with an answer that names none of the ids. */
+  cancelReply: "answer" | "refuse" | "omit" = "answer";
   notify(req: { req?: string; client_ids?: string[] }): void {
     if (req.req !== "cancel_soft_interrupts") return;
     const ids = req.client_ids ?? [];
     const replyTo = this.nextId++;
+    this.replies.capture?.(replyTo);
     this.cancels.push(ids);
+    const mode = this.cancelReply;
     const answer = () => {
-      const cancelled = ids.filter((id) => this.queuedSteers.delete(id));
-      this.emit("soft_interrupts_cancelled", { v: 1, reply_to: replyTo, ev: "soft_interrupts_cancelled", cancelled, not_queued: ids.filter((id) => !cancelled.includes(id)) });
+      if (mode === "refuse") return void this.emit("harness_error", { v: 1, reply_to: replyTo, ev: "error", code: "internal", message: "busy" });
+      const cancelled = mode === "omit" ? [] : ids.filter((id) => this.queuedSteers.delete(id));
+      const notQueued = mode === "omit" ? [] : ids.filter((id) => !cancelled.includes(id));
+      this.emit("soft_interrupts_cancelled", { v: 1, reply_to: replyTo, ev: "soft_interrupts_cancelled", cancelled, not_queued: notQueued });
     };
     if (this.holdCancels) this.heldCancels.push(answer);
     else setTimeout(answer, 0);
@@ -1665,6 +1672,36 @@ console.log("cancel answers apply in wire order, late or not (AG2, AG3)");
   s.frame("turn_done", { success: true });
   s.client.answerCancel();
   check("control: a timely cancelled releases P", s.named("P") && s.releasedKeys.includes("P"), s.releasedKeys);
+  s.stop();
+}
+
+console.log("a cancel's answer is matched to the cancel it answers (AN3)");
+{
+  // A refusal of the cancel clears its mark: the next terminal asks again.
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  s.client.cancelReply = "refuse";
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("a refused cancel leaves P held", !s.releasedKeys.includes("P") && s.client.cancels.filter((c) => c.includes(id)).length === 1, s.client.cancels);
+  s.client.cancelReply = "answer";
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("after a refusal the id is asked again at the next terminal", s.client.cancels.filter((c) => c.includes(id)).length === 2, s.client.cancels);
+  s.stop();
+}
+{
+  // An answer that names an asked id in neither list holds it as not_queued: released at the next terminal.
+  const s = await handedSeat();
+  s.client.cancelReply = "omit";
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("an answer that omits P holds it to the next terminal", !s.releasedKeys.includes("P"), s.releasedKeys);
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_done", { success: true });
+  await tick();
+  check("an answer that omits P: released unacked at the next terminal", s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), { acked: s.acked, released: s.releasedKeys });
   s.stop();
 }
 

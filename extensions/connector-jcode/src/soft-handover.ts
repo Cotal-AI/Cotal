@@ -11,7 +11,7 @@
  */
 import { HarnessError, type JcodeClient, type ServerFrame } from "@1jehuang/jcode-sdk";
 import type { HostTurnState } from "./host-turns.js";
-import { withLateReply } from "./steer-replies.js";
+import { notifyWithReply, withLateReply } from "./steer-replies.js";
 import { promoteAccepted } from "./turn-ledgers.js";
 
 /** The bridge capability that carries a soft interrupt's id and serves its cancel by id. */
@@ -105,7 +105,11 @@ export class SoftHandovers {
     const ids = [...this.open].filter(([id, h]) => !h.notQueued && !this.asked.has(id)).map(([id]) => id);
     if (!ids.length || !client || !session) return;
     try {
-      client.notify({ req: "cancel_soft_interrupts", session_id: session, client_ids: ids } as Parameters<JcodeClient["notify"]>[0]);
+      // Matched by reply_to, so the answer is applied to the cancel it answers. The correlated frame
+      // reaches this before its kind's listener: a refusal clears the mark, so the next terminal asks
+      // again; an asked id the answer names in neither list is held as not_queued.
+      notifyWithReply(client, () => client.notify({ req: "cancel_soft_interrupts", session_id: session, client_ids: ids } as Parameters<JcodeClient["notify"]>[0]),
+        (reply) => this.cancelReplied(ids, reply));
       for (const id of ids) this.asked.add(id);
     } catch {
       // A closed connection sends nothing; its replacement asks again.
@@ -129,6 +133,20 @@ export class SoftHandovers {
       if (h) h.notQueued = true;
     }
     return released;
+  }
+
+  /** The reply to the cancel that asked `ids`. */
+  private cancelReplied(ids: string[], reply: { ev?: unknown; cancelled?: unknown; not_queued?: unknown }): void {
+    const named = new Set([reply.cancelled, reply.not_queued].flatMap((v) => (Array.isArray(v) ? v : [])));
+    for (const id of ids) {
+      if (!this.asked.has(id)) continue;
+      if (reply.ev === "error") this.asked.delete(id);
+      else if (reply.ev === "soft_interrupts_cancelled" && !named.has(id)) {
+        this.asked.delete(id);
+        const h = this.open.get(id);
+        if (h) h.notQueued = true;
+      }
+    }
   }
 
   /** A new connection is watched, or attached: a cancel asked before is answered nowhere, or was
