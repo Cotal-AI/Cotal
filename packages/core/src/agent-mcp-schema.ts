@@ -18,7 +18,7 @@ export const AGENT_CMD_MCP_CHANGE_STATE = "mcp-change-state";
 export const AGENT_MCP_CHANGE_DETAIL = "ai.cotal.agent.mcp-change";
 export const AGENT_MCP_CHANGE_REASONS = Object.freeze([
   "envelope", "schema", "definition", "internal", "transport", "shared-account", "locked", "field-unsupported",
-  "exists", "stale-replace", "stale", "busy", "records", "not-found", "runtime", "stopping", "self",
+  "exists", "stale-replace", "stale", "busy", "records", "not-found", "runtime", "stopping", "self", "full",
 ] as const);
 export type McpChangeReason = (typeof AGENT_MCP_CHANGE_REASONS)[number];
 
@@ -52,7 +52,8 @@ export type McpAvailability = "enabled" | { locked: string };
 export interface McpTemplate {
   transport: McpTransport;
   persistence: McpPersistenceOffer[];
-  fields: { cwd: boolean; env: boolean; headers: boolean; ref: boolean };
+  /** `ref` lists the persistence values whose change may carry a reference; empty means none. */
+  fields: { cwd: boolean; env: boolean; headers: boolean; ref: McpPersistence[] };
   availability: McpAvailability;
 }
 export interface McpChangeCell { op: McpChangeOp; persistence: McpPersistenceOffer[]; availability: McpAvailability }
@@ -132,7 +133,7 @@ export const AGENT_MCP_TEMPLATES_OUTPUT_SCHEMA = freeze(closed(["runtime", "revi
   runtime: RUNTIME, revision: REVISION, hostAccount: { enum: ["single-owner", "isolated", "shared", "unknown"] },
   templates: { type: "array", maxItems: 3, items: closed(["transport", "persistence", "fields", "availability"], {
     transport: { enum: ["stdio", "http", "sse"] }, persistence: OFFERS,
-    fields: closed(["cwd", "env", "headers", "ref"], { cwd: BOOL, env: BOOL, headers: BOOL, ref: BOOL }), availability: AVAILABILITY,
+    fields: closed(["cwd", "env", "headers", "ref"], { cwd: BOOL, env: BOOL, headers: BOOL, ref: { type: "array", maxItems: 2, uniqueItems: true, items: PERSISTENCE } }), availability: AVAILABILITY,
   }) },
   changes: { type: "array", maxItems: 3, items: closed(["op", "persistence", "availability"], {
     op: { enum: ["enable", "disable", "remove"] }, persistence: OFFERS, availability: AVAILABILITY,

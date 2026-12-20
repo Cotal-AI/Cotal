@@ -6,7 +6,7 @@
  * Run: pnpm smoke:mcp-change-contract
  */
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_MCP_CHANGE_DETAIL, mcpDefinitionDefect } from "../src/agent-endpoint.js";
+import { AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_MCP_CHANGE_DETAIL, AGENT_MCP_CHANGE_REASONS, mcpDefinitionDefect } from "../src/agent-endpoint.js";
 import { jsonRepeatsKey, sealReply, sealedBodyFault, sealedCommand } from "../src/endpoint-sealed.js";
 
 const { check, finish } = createSuite();
@@ -52,6 +52,14 @@ console.log("\ncontract");
     header("caf\u00e9 \u2603") !== undefined && header("a\u0001b") !== undefined && header("a\tb caf\u00e9") === undefined);
   check("names follow one rule: a letter or digit first, then _ and -; a leading _ or - is refused",
     inOk({ ...base, definition: defn({ name: "a_b-c" }) }) && !inOk({ ...base, definition: defn({ name: "_ab" }) }) && !inOk({ ...base, definition: defn({ name: "-ab" }) }));
+  const tpl = (ref: unknown) => AGENT_CONTRACTS["mcp-templates"].output.validate({ runtime: RT, revision: "r".repeat(16), hostAccount: "single-owner",
+    templates: [{ transport: "http", persistence: [{ value: "saved", effect: "next-start" }], fields: { cwd: false, env: false, headers: true, ref }, availability: "enabled" }], changes: [] });
+  check("fields.ref is a list of persistence values: [], [saved] and [session, saved] validate; a boolean and an unknown value do not",
+    tpl([]) && tpl(["saved"]) && tpl(["session", "saved"]) && !tpl(true) && !tpl(["forever"]) && !tpl(["saved", "saved"]));
+  check("the refusal reason full is in the closed list and validates in a refused state; an unlisted reason does not",
+    AGENT_MCP_CHANGE_REASONS.includes("full")
+    && AGENT_CONTRACTS["mcp-change"].output.validate({ runtime: RT, key: key(1), state: { status: "refused", reason: "full", executed: false } })
+    && !AGENT_CONTRACTS["mcp-change"].output.validate({ runtime: RT, key: key(1), state: { status: "refused", reason: "overflow", executed: false } }));
   check("evidence may carry the native connection; another value is refused",
     AGENT_CONTRACTS["mcp-change"].output.validate({ runtime: RT, key: key(1), state: { status: "applied" }, evidence: { durable: "not-applicable", live: "proved", connection: "needs-auth" } })
     && !AGENT_CONTRACTS["mcp-change"].output.validate({ runtime: RT, key: key(1), state: { status: "applied" }, evidence: { durable: "not-applicable", live: "proved", connection: "maybe" } }));

@@ -80,8 +80,8 @@ export function claudeMcp(o: ClaudeMcpOptions): McpDispatcher & { owned(): Reado
   let stale = false;
   const locked = (reason: string): McpTemplate["availability"] => ({ locked: reason });
   const template = (transport: McpTemplate["transport"]): McpTemplate => o.exclusive || stale
-    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: false }, availability: locked(o.exclusive ? EXCLUSIVE : STALE) }
-    : { transport, persistence: [SESSION], fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: false }, availability: "enabled" };
+    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: [] }, availability: locked(o.exclusive ? EXCLUSIVE : STALE) }
+    : { transport, persistence: [SESSION], fields: { cwd: false, env: transport === "stdio", headers: transport !== "stdio", ref: [] }, availability: "enabled" };
   const toggle = (op: "enable" | "disable"): McpChangeCell => ({ op, persistence: [], availability: { locked: NO_TOGGLE } });
   /** Send the next set. The fence runs immediately before the control write: it reads the consent
    *  again for any set, since every set restarts the servers it names. Any outcome Cotal cannot read

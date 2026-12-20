@@ -111,10 +111,10 @@ export function openCodeProof(after: readonly Row[], name: string, want: "presen
 export function openCodeMcp(deps: OpenCodeMcpDeps): McpDispatcher {
   const shared = (op: McpChangeCell["op"]): McpChangeCell => ({ op, persistence: [], availability: { locked: SHARED_HOST } });
   const cell = (transport: McpTemplate["transport"]): McpTemplate => deps.sharedHost
-    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: false }, availability: { locked: SHARED_HOST } }
+    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: [] }, availability: { locked: SHARED_HOST } }
     : transport === "sse"
-    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: false }, availability: { locked: NO_SSE } }
-    : { transport, persistence: [SESSION], fields: { cwd: transport === "stdio", env: transport === "stdio", headers: transport === "http", ref: false }, availability: "enabled" };
+    ? { transport, persistence: [], fields: { cwd: false, env: false, headers: false, ref: [] }, availability: { locked: NO_SSE } }
+    : { transport, persistence: [SESSION], fields: { cwd: transport === "stdio", env: transport === "stdio", headers: transport === "http", ref: [] }, availability: "enabled" };
   const change = (op: McpChangeCell["op"]): McpChangeCell => deps.sharedHost ? shared(op) : ({ op, persistence: [SESSION], availability: "enabled" });
   const route = (directory: string, name: string, suffix = "") =>
     openCodeLocation(`/api/experimental/mcp/${encodeURIComponent(name)}${suffix}`, directory);

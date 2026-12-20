@@ -170,7 +170,7 @@ console.log("\nclaude cells");
   const { d } = seat();
   const cells = d.cells();
   check("templates offer session now only, with no reference and no cwd",
-    cells.templates.every((t) => t.availability === "enabled" && t.persistence.map((p) => `${p.value}:${p.effect}`).join() === "session:now" && !t.fields.ref && !t.fields.cwd));
+    cells.templates.every((t) => t.availability === "enabled" && t.persistence.map((p) => `${p.value}:${p.effect}`).join() === "session:now" && t.fields.ref.length === 0 && !t.fields.cwd));
   check("enable and disable are locked with the per-project reason; remove is offered",
     cells.changes.filter((c) => c.op !== "remove").every((c) => typeof c.availability === "object" && /per project/.test(c.availability.locked))
     && cells.changes.find((c) => c.op === "remove")?.availability === "enabled");
