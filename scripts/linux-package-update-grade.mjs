@@ -260,6 +260,43 @@ export function requestMaker({ message, cause, at }) {
   return 'unknown';
 }
 
+/**
+ * The route token core's subject builders write after `cotal.<space>.` (packages/core/src): subjects.ts unicastSubject :343 `inst`,
+ * anycastSubject :361 `svc`, takeSubject :380 TAKE_ROUTE `take` (:375), controlServiceSubject :408 `ctl`, livenessSubject :460
+ * LIVENESS_ROUTE `live` (:447), dlvSubject :1031 `dlv`; subject-grammar.ts chatSubjectPrefix :97 `chat`; endpoint-subjects.ts
+ * epPlaneTokens :209 `ep`; plugin-channel-route.ts PLUGIN_CHANNEL_ROOT :3 `ext`. A cell checks the first six against the builders.
+ */
+export const cotalRouteFamilies = {
+  inst: 'unicast', svc: 'anycast', take: 'anycast take', ctl: 'control', live: 'liveness', dlv: 'plane-3 delivery',
+  chat: 'channel', ep: 'endpoint rail', ext: 'plugin channel',
+};
+export const cotalRouteFamiliesSource = JSON.stringify(cotalRouteFamilies);
+
+/**
+ * A broker refusal's operation and subject family, as closed words. The family is read from the subject's shape: the private
+ * reply inbox (`_INBOX_<connId>.`, provision-permissions.ts :473), JetStream's API, ack and flow-control subjects, a KV write
+ * (`$KV.`), or a `cotal.<space>.<route>` subject by its route token. Self-contained, with the route table as an argument, so the
+ * seat runs it on the refusal and stores only the words.
+ */
+export function refusalWords(error, routes = cotalRouteFamilies) {
+  if (!error || error.name !== 'PermissionViolationError') return undefined;
+  const operation = error.operation === 'publish' || error.operation === 'subscription' ? error.operation : 'other';
+  const subject = typeof error.subject === 'string' ? error.subject : '';
+  let family = 'other';
+  if (subject.startsWith('_INBOX_')) family = 'inbox';
+  else if (subject.startsWith('$JS.API.')) family = 'jetstream api';
+  else if (subject.startsWith('$JS.ACK.')) family = 'jetstream ack';
+  else if (subject.startsWith('$JS.FC.')) family = 'jetstream flow control';
+  else if (subject.startsWith('$KV.')) family = 'kv write';
+  else {
+    const tokens = subject.split('.');
+    if (tokens.length >= 4 && tokens[0] === 'cotal' && Object.hasOwn(routes, tokens[2])) family = routes[tokens[2]];
+  }
+  return { operation, family };
+}
+const refusalOperations = new Set(['publish', 'subscription', 'other']);
+const refusalFamilies = new Set(['inbox', 'jetstream api', 'jetstream ack', 'jetstream flow control', 'kv write', 'other', ...Object.values(cotalRouteFamilies)]);
+
 function frameWord(frame, allowed = seatFrameFiles) {
   if (frame === null || frame === undefined) return 'none';
   const files = Object.hasOwn(allowed, frame?.pkg) ? allowed[frame.pkg] : undefined;
@@ -285,7 +322,9 @@ function crashWord(crash) {
   const at = !('frame' in crash) ? '' : ` / at ${frameWord(crash.frame)}`;
   const caller = !('caller' in crash) ? '' : ` / caller ${frameWord(crash.caller, callerFiles)}`;
   const message = !('message' in crash) ? '' : ` / message ${requestMessageWords.has(crash.message) ? crash.message : 'other'}`;
-  return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}${caller}${message}`;
+  const refused = !crash.refusal || typeof crash.refusal !== 'object' ? ''
+    : ` / refused ${refusalOperations.has(crash.refusal.operation) ? crash.refusal.operation : 'other'} ${refusalFamilies.has(crash.refusal.family) ? crash.refusal.family : 'other'}`;
+  return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}${caller}${message}${refused}`;
 }
 
 function makerWord(crash) {
