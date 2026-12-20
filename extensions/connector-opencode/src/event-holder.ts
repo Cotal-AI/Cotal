@@ -103,6 +103,9 @@ async function bindEventPlane(deps: EventHolderDeps, id: string, plane: PlaneBin
   return AguiEmitter.start<Merged<OpenCodeRecord>>({
     endpoint: deps.agent.eventPlane.events(),
     withholdPayloads: deps.config.eventPayloadsWithheld,
+    // A 1.x tool part carries one id for the call and its state, so a START and its RESULT pair by
+    // the harness's own id (SPEC 13.19).
+    recordToolResults: true,
     wal,
     subjectFrontier,
     source: plane.source,

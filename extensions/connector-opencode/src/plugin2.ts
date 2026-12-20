@@ -331,6 +331,9 @@ function createOpenCode2EventHolder(
       return AguiEmitter.start<Merged<OpenCode2Record>>({
         endpoint: agent.eventPlane.events(),
         withholdPayloads: config.eventPayloadsWithheld,
+        // A 2.x tool element carries one id for the call and its state, so a START and its RESULT
+        // pair by the harness's own id (SPEC 13.19).
+        recordToolResults: true,
         wal,
         subjectFrontier,
         // A position a seat saved on a fork's notice is repaired once, at this start's first read.

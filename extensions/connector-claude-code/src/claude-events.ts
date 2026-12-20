@@ -106,7 +106,10 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
         process.stderr.write(`[cotal-connector] AG-UI source: a prompt carries an unmeasured ${what}; its turn is published as "unknown" with its text withheld\n`);
       },
     });
-    return AguiEmitter.start<Merged<ClaudeEntry>>({ endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source: merged, map: mapper.mapMerged,
+    // The transcript records a call's `tool_use` id and its `tool_result`'s `tool_use_id`, so a
+    // START and its RESULT pair by the harness's own id (SPEC 13.19). The structured stream path
+    // does not record with the same pairing qualified and records nothing.
+    return AguiEmitter.start<Merged<ClaudeEntry>>({ endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, recordToolResults: true, wal, subjectFrontier, source: merged, map: mapper.mapMerged,
       onUnreadable: (gap) => process.stderr.write(
         `[cotal-connector] AG-UI source: skipped an unreadable transcript record at offset ${gap.offset} ` +
         `(${gap.bytes} bytes): ${gap.reason}\n`,

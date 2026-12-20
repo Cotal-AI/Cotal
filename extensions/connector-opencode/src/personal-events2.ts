@@ -41,7 +41,8 @@ export function startOpenCodePersonalEvents(agent: MeshAgent, config: AgentConfi
     const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
     mapper = createOpenCode2Mapper({ threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents });
     const emitter = await AguiEmitter.start<OpenCode2Record>({
-      endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier,
+      // The same 2.x mapper as a managed seat, so the call ids pair the same way (SPEC 13.19).
+      endpoint: agent.eventPlane.events(), withholdPayloads: config.eventPayloadsWithheld, recordToolResults: true, wal, subjectFrontier,
       source: new BoundStartSource<OpenCode2Record>(sourceOf(page), start), map: mapper.map,
       onUnreadable: (gap) => log(`AG-UI source: skipped an unreadable session record at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
     });
