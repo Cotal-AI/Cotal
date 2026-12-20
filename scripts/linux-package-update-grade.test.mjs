@@ -508,20 +508,22 @@ test('the seat counts its connections through the endpoint\'s own onConnection o
 // JetStream consumer subject is compared with the names each of the seat's observed connections would use, built with core's own
 // shipped builders. Only the outcome word is kept: never the name, the ids or the subject.
 const SERVER_A = 'N' + 'A'.repeat(55), SERVER_B = 'N' + 'B'.repeat(55);
+const OWNER = 'u_' + 'a'.repeat(26), ACTOR = 'seat', UID = 'l'.repeat(26);
+const seat = { owner: OWNER, actor: ACTOR, uid: UID };
 test('a refused consumer subject is matched against the reader names of each connection the seat had', async () => {
   const { readerNameWord } = await grade();
   const c = await import('../packages/core/dist/index.js');
   const connections = [{ server_id: SERVER_A, client_id: 7 }, { server_id: SERVER_B, client_id: 9 }];
   const consumer = (op, name) => `$JS.API.CONSUMER.${op}.CHAT_s.${name}`;
   const nameOf = (info, slot) => c.historyReaderConsumer(c.calloutReaderId(info.server_id, info.client_id), slot);
-  const word = (subject, seen = connections) => readerNameWord({ family: 'jetstream api', subject }, seen, c);
+  const word = (subject, seen = connections) => readerNameWord({ family: 'jetstream api', subject }, seen, c, seat);
   assert.equal(word(consumer('INFO', nameOf(connections[1], 3))), 'current connection');
   assert.equal(word(consumer('DELETE', nameOf(connections[0], 0))), 'an earlier connection');
   assert.equal(word(`$JS.API.CONSUMER.CREATE.CHAT_s.${nameOf(connections[0], 7)}.cotal.s.chat.>`), 'an earlier connection', 'a filtered create');
-  assert.equal(word(consumer('INFO', 'dm_u_x-agent-l')), 'none of this seat\'s connections observed in onConnection');
-  assert.equal(word(consumer('INFO', nameOf({ server_id: SERVER_A, client_id: 99 }, 0))), 'none of this seat\'s connections observed in onConnection');
+  assert.equal(word(consumer('INFO', 'dm_u_x-agent-l')), 'other');
+  assert.equal(word(consumer('INFO', nameOf({ server_id: SERVER_A, client_id: 99 }, 0))), 'a history-reader name for another reader id');
   assert.equal(word('$JS.API.STREAM.INFO.CHAT_s'), 'not a consumer subject');
-  assert.equal(readerNameWord({ family: 'kv write', subject: consumer('INFO', nameOf(connections[1], 0)) }, connections, c), 'not a consumer subject', 'a non-JS family');
+  assert.equal(readerNameWord({ family: 'kv write', subject: consumer('INFO', nameOf(connections[1], 0)) }, connections, c, seat), 'not a consumer subject', 'a non-JS family');
   assert.equal(word(consumer('INFO', nameOf(connections[1], 3)), []), 'unread', 'onConnection never fired');
 });
 
@@ -532,8 +534,8 @@ test('the reader names come from core\'s shipped builders, so a renamed builder 
   const name = c.historyReaderConsumer(c.calloutReaderId(info.server_id, info.client_id), 2);
   assert.match(name, /^hist_/);
   const renamed = { ...c, historyReaderConsumer: (id, slot) => `reader_${id}_${slot}` };
-  assert.equal(readerNameWord({ family: 'jetstream api', subject: `$JS.API.CONSUMER.INFO.CHAT_s.${name}` }, [info], renamed),
-    'none of this seat\'s connections observed in onConnection', 'names built by a different builder do not match');
+  assert.equal(readerNameWord({ family: 'jetstream api', subject: `$JS.API.CONSUMER.INFO.CHAT_s.${name}` }, [info], renamed, seat),
+    'other', 'names built by a different builder do not match');
 });
 
 test('the receipt prints the reader-name word on the crash line, and the seat keeps no name, id or subject', async () => {
@@ -553,8 +555,6 @@ test('the receipt prints the reader-name word on the crash line, and the seat ke
 // The consumer name sits at a different token for each JetStream consumer op, so the op is read first, as a closed word, and the
 // name taken from that op's own position. A refused name that is not one of this seat's connections' reader names is then told
 // apart by what it is, comparing only against names core's own exported builders make.
-const OWNER = 'u_' + 'a'.repeat(26), ACTOR = 'seat', UID = 'l'.repeat(26);
-const seat = { owner: OWNER, actor: ACTOR, uid: UID };
 test('the refused consumer op reads as a closed word', async () => {
   const { consumerOpWord } = await grade();
   for (const [subject, op] of [
@@ -588,7 +588,7 @@ test('a reader name that is none of this seat\'s connections is told apart by wh
   assert.equal(word(c.dmDurable(OWNER, ACTOR, UID), 'MSG.NEXT'), 'the seat\'s own consumer');
   assert.equal(word(c.dlvDurable(OWNER, ACTOR, UID)), 'the seat\'s own consumer');
   assert.equal(word(c.chatHistDurable(OWNER, ACTOR, UID), 'DELETE'), 'the seat\'s own consumer');
-  assert.equal(word(c.dmDurable(OWNER, 'other-agent', UID)), 'other', 'a peer\'s consumer is not the seat\'s own');
+  assert.equal(word(c.dmDurable(OWNER, 'peer', UID)), 'other', 'a peer\'s consumer is not the seat\'s own');
   assert.equal(word('svc_worker'), 'other');
   assert.equal(word(reader(connections[1], 0), 'INFO', []), 'unread', 'a reader name with no connection observed');
   assert.equal(word(c.dmDurable(OWNER, ACTOR, UID), 'INFO', []), 'the seat\'s own consumer', 'its own consumer needs no connection');

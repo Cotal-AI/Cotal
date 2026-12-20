@@ -323,34 +323,66 @@ export function seatConnectionWord(raw) {
 }
 
 /**
- * Whose history-reader name a refused JetStream consumer subject (`$JS.API.CONSUMER.<op>.<stream>.<name>[.filter]`, or
- * `CONSUMER.DURABLE.CREATE.<stream>.<name>`) uses: the seat's current connection, an earlier one, none of the connections it
- * saw in onConnection, or not a consumer subject. Reader names are built with core's own builders (`builders`: core's
- * historyReaderConsumer, calloutReaderId and HISTORY_READERS; packages/core/src/subjects.ts :1104, :1118, :1096) from each
- * connection's server INFO, the way core's history reader does (endpoint-history.ts :726-730). Self-contained, so the seat
- * runs it; only the word is kept.
+ * The JetStream consumer op of a refused subject, as a closed word. A consumer op is `$JS.API.CONSUMER.<op>.<stream>.<name>`
+ * (jetstream jsmconsumer_api.js :101-107, :158, :164; consumer.js :551), where the op is one token for INFO, CREATE and DELETE and
+ * two for MSG.NEXT and DURABLE.CREATE. Any other consumer op is "other". Self-contained, so the seat runs it.
  */
-export function readerNameWord(refusal, connections, builders) {
-  const none = 'none of this seat\'s connections observed in onConnection';
+export function consumerOpWord(subject) {
+  if (typeof subject !== 'string') return 'not a consumer subject';
+  const t = subject.split('.');
+  if (t[0] !== '$JS' || t[1] !== 'API' || t[2] !== 'CONSUMER' || t.length < 5) return 'not a consumer subject';
+  if (t[3] === 'MSG' && t[4] === 'NEXT') return 'MSG.NEXT';
+  if (t[3] === 'DURABLE' && t[4] === 'CREATE') return 'DURABLE.CREATE';
+  return t[3] === 'INFO' || t[3] === 'CREATE' || t[3] === 'DELETE' ? t[3] : 'other';
+}
+
+/**
+ * Whose consumer a refused JetStream consumer subject names. The op is read first, and the name is taken from that op's own
+ * position: the token after the stream, which follows a one-token op (INFO, CREATE, DELETE) or a two-token one (MSG.NEXT,
+ * DURABLE.CREATE). Every comparison uses core's own exported builders, passed in as `builders`: historyReaderConsumer,
+ * calloutReaderId and HISTORY_READERS (packages/core/src/subjects.ts :1104, :1118, :1096), from each connection's server INFO the way
+ * core's history reader does (endpoint-history.ts :726-730); and dmDurable, dlvDurable and chatHistDurable (subjects.ts) for the
+ * seat's own owner, actor and lifecycle. Self-contained, so the seat runs it; only the word is kept.
+ */
+export function readerNameWord(refusal, connections, builders, seat) {
   if (!refusal || refusal.family !== 'jetstream api' || typeof refusal.subject !== 'string') return 'not a consumer subject';
   const t = refusal.subject.split('.');
-  const durable = t[3] === 'DURABLE' && t[4] === 'CREATE';
-  if (t[0] !== '$JS' || t[1] !== 'API' || t[2] !== 'CONSUMER' || (!durable && t.length < 6) || (durable && t.length < 7)) return 'not a consumer subject';
-  const name = durable ? t[6] : t[5];
-  if (!Array.isArray(connections) || connections.length === 0) return 'unread';
+  if (t[0] !== '$JS' || t[1] !== 'API' || t[2] !== 'CONSUMER' || t.length < 5) return 'not a consumer subject';
+  const op = t[3] === 'MSG' && t[4] === 'NEXT' ? 'MSG.NEXT' : t[3] === 'DURABLE' && t[4] === 'CREATE' ? 'DURABLE.CREATE'
+    : t[3] === 'INFO' || t[3] === 'CREATE' || t[3] === 'DELETE' ? t[3] : undefined;
+  if (op === undefined) return 'name not read for this op';
+  const at = op.includes('.') ? 6 : 5;
+  const name = t[at];
+  if (typeof name !== 'string' || name === '') return 'not a consumer subject';
+  const own = (() => {
+    try { return [builders.dmDurable, builders.dlvDurable, builders.chatHistDurable].map(build => build(seat.owner, seat.actor, seat.uid)); }
+    catch { return []; }
+  })();
+  if (own.includes(name)) return 'the seat\'s own consumer';
   const namesOf = info => {
     try {
       const id = builders.calloutReaderId(info.server_id, info.client_id);
       return Array.from({ length: builders.HISTORY_READERS }, (_, slot) => builders.historyReaderConsumer(id, slot));
     } catch { return []; }
   };
+  // A history-reader name for some reader id is one core's builder makes again from its own id and slot. The split keeps the
+  // builder the only judge: a name that does not rebuild to itself is not one.
+  const readerShaped = (() => {
+    const cut = name.lastIndexOf('_'), slot = Number(name.slice(cut + 1)), head = name.slice(0, cut);
+    for (let start = head.indexOf('_'); start >= 0; start = head.indexOf('_', start + 1)) {
+      try { if (builders.historyReaderConsumer(head.slice(start + 1), slot) === name) return true; } catch { /* not this split */ }
+    }
+    return false;
+  })();
+  if (!Array.isArray(connections) || connections.length === 0) return readerShaped ? 'unread' : 'other';
   const last = connections.length - 1;
   if (namesOf(connections[last]).includes(name)) return 'current connection';
   if (connections.slice(0, last).some(info => namesOf(info).includes(name))) return 'an earlier connection';
-  return none;
+  return readerShaped ? 'a history-reader name for another reader id' : 'other';
 }
-const readerNameWords = new Set(['current connection', 'an earlier connection', 'none of this seat\'s connections observed in onConnection',
-  'not a consumer subject', 'unread']);
+const readerNameWords = new Set(['current connection', 'an earlier connection', 'a history-reader name for another reader id',
+  'the seat\'s own consumer', 'other', 'name not read for this op', 'not a consumer subject', 'unread']);
+const consumerOpWords = new Set(['INFO', 'CREATE', 'DURABLE.CREATE', 'DELETE', 'MSG.NEXT', 'other', 'not a consumer subject']);
 
 function frameWord(frame, allowed = seatFrameFiles) {
   if (frame === null || frame === undefined) return 'none';
@@ -379,6 +411,7 @@ function crashWord(crash) {
   const message = !('message' in crash) ? '' : ` / message ${requestMessageWords.has(crash.message) ? crash.message : 'other'}`;
   const refused = !crash.refusal || typeof crash.refusal !== 'object' ? ''
     : ` / refused ${refusalOperations.has(crash.refusal.operation) ? crash.refusal.operation : 'other'} ${refusalFamilies.has(crash.refusal.family) ? crash.refusal.family : 'other'}`
+      + (!('op' in crash.refusal) ? '' : ` / consumer op ${consumerOpWords.has(crash.refusal.op) ? crash.refusal.op : 'other'}`)
       + (!('reader' in crash.refusal) ? '' : ` / reader name ${readerNameWords.has(crash.refusal.reader) ? crash.refusal.reader : 'other'}`);
   return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}${caller}${message}${refused}`;
 }
