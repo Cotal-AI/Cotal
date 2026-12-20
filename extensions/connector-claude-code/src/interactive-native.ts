@@ -148,25 +148,43 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     if (!f || f.unsupported() !== undefined) throw new Error("no command mod serves this session now");
     return f;
   };
-  /** Learn from one successful policy read: whether the mod serves the engine's values, and whether its
-   *  server list is complete. Every successful read goes through here, so the catalog and completeness
-   *  come from the same reply. It tells the lane only when the catalog or the actions changed, so a read
-   *  that changes neither fences nothing off. */
+  /** The catalog and actions one policy reply says the mod serves. */
+  const capabilities = (policy: Policy): { kinds: ReadonlySet<NativeKind>; actions: ReadonlySet<NativeActionName> } => ({
+    // A seat with a seat file always offers the MCP view: its saved rows come from the file.
+    kinds: new Set<NativeKind>([...(policy.servers || savedFile ? ["mcp" as const] : []), ...(policy.plugins ? ["extensions" as const] : []),
+      ...(policy.rewind ? ["checkpoints" as const] : []), ...BASE_KINDS]),
+    actions: new Set<NativeActionName>([...(policy.rewind ? REWIND_ACTIONS : []), ...(policy.renamable && titled ? ["session-rename" as const] : [])]),
+  });
+  const sameAsNow = (c: ReturnType<typeof capabilities>): boolean =>
+    [...c.kinds].join() === [...kinds].join() && [...c.actions].join() === [...actions].join();
+  /** Learn the catalog from a probe's reply, and move the view when it changed. Only a probe learns:
+   *  a change during a read would fence that read off. */
   const learn = (policy: Policy): void => {
     complete = policy.serversComplete === true;
-    // A seat with a seat file always offers the MCP view: its saved rows come from the file.
-    const next = new Set<NativeKind>([...(policy.servers || savedFile ? ["mcp" as const] : []), ...(policy.plugins ? ["extensions" as const] : []),
-      ...(policy.rewind ? ["checkpoints" as const] : []), ...BASE_KINDS]);
-    const offered = new Set<NativeActionName>([...(policy.rewind ? REWIND_ACTIONS : []), ...(policy.renamable && titled ? ["session-rename" as const] : [])]);
-    if ([...next].join() === [...kinds].join() && [...offered].join() === [...actions].join()) return;
-    kinds = next;
-    actions = offered;
+    const next = capabilities(policy);
+    if (sameAsNow(next)) return;
+    kinds = next.kinds;
+    actions = next.actions;
     notify?.();
   };
+  // Probes run one at a time, and one asked for while another runs runs once more after it, so the
+  // last reply learned is always from the last probe.
+  let probing = false, probeAgain = false;
   const probe = (): void => {
+    if (probing) { probeAgain = true; return; }
     const f = feed();
     if (!f || f.unsupported() !== undefined) { kinds = unservedKinds(); actions = new Set(); complete = false; return; }
-    void readPolicy(f).then(learn, () => { complete = false; });
+    probing = true;
+    void readPolicy(f).then(learn, () => { complete = false; }).finally(() => {
+      probing = false;
+      if (probeAgain) { probeAgain = false; probe(); }
+    });
+  };
+  /** What a read does with a successful policy reply: it takes completeness from it, and when the reply
+   *  shows another catalog it asks for a probe rather than changing the catalog itself. */
+  const noted = (policy: Policy): void => {
+    complete = policy.serversComplete === true;
+    if (!sameAsNow(capabilities(policy))) probe();
   };
   /** Runs /rename, then reads the session's transcript for the title. `applied` only once it shows;
    *  a title that shows later settles the action, and one that never shows leaves it unknown. */
@@ -193,7 +211,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     if (f && f.unsupported() === undefined) {
       try {
         const policy = await readPolicy(f);
-        learn(policy);
+        noted(policy);
         if (policy.servers) live = rows("mcp", policy, salt, next);
       } catch { complete = false; }
     } else complete = false;
@@ -212,7 +230,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       if (!f || f.unsupported() !== undefined) { complete = false; return undefined; }
       let policy: Policy;
       try { policy = await readPolicy(f); } catch { complete = false; return undefined; }
-      learn(policy);
+      noted(policy);
       // A list the mod cut or filtered could hide a server of the same name.
       if (!policy.servers || !complete) return undefined;
       return policy.servers.map((s) => ({ name: s.name, scope: s.scope, status: s.state }));
@@ -251,7 +269,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       let policy: Policy;
       // Every policy read says whether the live list is complete, a failed one included.
       try { policy = await readPolicy(f); } catch (e) { complete = false; throw e; }
-      learn(policy);
+      noted(policy);
       if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined));
       return nativePage(query, rows(query.kind, policy, salt));
     },
