@@ -119,12 +119,13 @@ async function checkpointPage(f: CommandFeed, salt: Buffer, points: Points, quer
 export type TitleCheck = (id: string, title: string) => Promise<boolean>;
 
 /** The seat's one session row: Claude Code's own session list is not readable from a mod, so the
- *  view holds the session the seat runs, titled generically. It offers a rename only while the read's
- *  own reply says renamable, the seat can confirm a title, and the dispatcher's published actions hold
- *  it (only a probe publishes those), so the lane can carry out every offer and no offer outlives fresh
- *  evidence against it. */
+ *  view holds the session the seat runs, titled generically. It offers a rename when the seat can
+ *  confirm a title and the dispatcher's published actions hold it. Only a probe publishes those, so
+ *  within one view generation the row depends on published state alone, and the lane can carry out
+ *  every offer. A reply that has lost renamable asks for the probe that withdraws the offer; a rename
+ *  sent meanwhile is refused by the mod's own /rename check. */
 function sessionRows(policy: Policy, salt: Buffer, canConfirm: boolean, offered: ReadonlySet<NativeActionName>): NativeRow[] {
-  const rename = policy.renamable === true && canConfirm && offered.has("session-rename");
+  const rename = canConfirm && offered.has("session-rename");
   return [{ id: rowId(salt, "sessions", policy.session), title: "Claude session", scope: "project", state: "active", current: true,
     actions: rename ? [{ action: "session-rename", availability: "enabled" }] : [] }];
 }
