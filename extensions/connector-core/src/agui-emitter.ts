@@ -13,7 +13,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { isAguiFramePart, isCasLoss, principalKey, type Part } from "@cotal-ai/core";
+import { EpEnvelopeError, isAguiFramePart, isCasLoss, principalKey, type Part, type ToolResultAnswer } from "@cotal-ai/core";
 import {
   AguiBrackets,
   AguiVocabularyError,
@@ -38,6 +38,7 @@ import { WalCorruptError, type EventWal } from "./event-wal.js";
 import { eventChannelForSession } from "./launch.js";
 import { isCotalPayloadExcludedTool, isCotalRunTool } from "./event-payload-policy.js";
 import { runStartedIn } from "./run-started.js";
+import { ToolResultRecorder } from "./tool-result-recorder.js";
 import { FileSubjectFrontier, type SubjectFrontier } from "./subject-frontier.js";
 import { haltCause } from "./agui-halt-cause.js";
 import type { EmitterEndpoint } from "./emitter-endpoint.js";
@@ -335,6 +336,9 @@ export class AguiEmitter<T> {
   private settled = new Set<string>();
   /** Consents placed inside the CURRENT read, at the index from which their records are after `P`. */
   private placing = new Map<string, number>();
+  /** The §13.19 result recorder, present only where a host switched it on. Absent is the default
+   *  and means this emitter records nothing, whatever consent is placed on it. */
+  private recorder?: ToolResultRecorder;
   /**
    * The turn the frozen frames most recently began: the run it opened, `null` for one that opened
    * none, `undefined` while the log shows no turn. A terminal reported before any record a pump
@@ -376,6 +380,13 @@ export class AguiEmitter<T> {
   static async start<T>(opts: {
     endpoint: EmitterEndpoint;
     withholdPayloads?: boolean;
+    /**
+     * Record §13.19's two tool results for a consented holder. **Off unless a host asks for it**,
+     * and asked for per host rather than per space: whether a START and its RESULT carry the same
+     * call id is a property of that harness's mapping, and only a host whose pairing is qualified
+     * may record. With no consent placed, an emitter that has this on still records nothing.
+     */
+    recordToolResults?: boolean;
     /** Already open, so the caller owns `space`, the WAL path, and the `subjectMayExist` judgement
      *  — none of which the emitter can make honestly on the caller's behalf. */
     wal: EventWal;
@@ -431,6 +442,7 @@ export class AguiEmitter<T> {
     await wal.bindSubjectFrontier(opts.subjectFrontier);
 
     const em = new AguiEmitter<T>(endpoint, wal, opts.source, opts.map, channel, wal.threadId, opts.onUnreadable);
+    if (opts.recordToolResults === true) em.recorder = new ToolResultRecorder({ threadId: wal.threadId });
     em.withholdPayloads = opts.withholdPayloads === true;
     if (em.withholdPayloads && wal.pending?.payload)
       throw new Error("payload withholding refuses a previously frozen sibling publication; settle it under the prior policy before changing policy");
@@ -592,7 +604,7 @@ export class AguiEmitter<T> {
       // WRITE-PATH POLICY, before packing and therefore before beginSend. Disk and wire then agree.
       // A record that mapped only to forbidden kinds becomes a drop: its cursor folds forward like
       // any other drop, and packUnits never sees an empty unit.
-      const { raw, payloadEvents } = this.classifyToolEvents(owedUnit ? owedUnit.rest : m.events, payloadCalls, runCalls);
+      const { raw, payloadEvents } = this.classifyToolEvents(owedUnit ? owedUnit.rest : m.events, payloadCalls, runCalls, i);
       const events = applyAguiEgressPolicy(raw);
       for (const e of m.events) if (e.type === AGUI_EVENT_TYPE.RUN_STARTED) turns.push(e.runId);
       if (events.length === 0) {
@@ -983,6 +995,48 @@ export class AguiEmitter<T> {
     return out;
   }
 
+  /**
+   * Place a consent's frontier for the §13.19 recorder, or refuse the consent.
+   *
+   * An emitter that records nothing can place no position a consent could start reading from, so
+   * the activation is refused as `failed-precondition` (§13.19.2) rather than accepted into a
+   * journal that does not exist. That is the honest answer: a consent accepted here and silently
+   * unable to ever produce an entry is a holder told it may read and then shown `missing` forever.
+   */
+  placeToolResultFrontier(frontier: ConsentFrontier): void {
+    if (!this.recorder)
+      throw new EpEnvelopeError(
+        "failed-precondition",
+        `event emitter for ${this.channel}: tool-result recording is not switched on for this host, so a capture frontier cannot be placed`,
+        undefined,
+        "not-executed",
+      );
+    this.queueFrontier(frontier);
+  }
+
+  /**
+   * Withdraw a consent (§13.19.3): its entries lose it, an entry it empties is deleted, and no
+   * later record is eligible for it. Answers how many entries were deleted.
+   *
+   * It forgets the frontier as well as the entries. A placed frontier left behind would re-admit
+   * the consent on the next START, which is the §13.19.3 audience growing back after a revoke.
+   */
+  revokeToolResultConsent(consentId: string): number {
+    this.frontiers = this.frontiers.filter((f) => f.frontier.consentId !== consentId);
+    this.settled.delete(consentId);
+    this.placing.delete(consentId);
+    return this.recorder?.revoke(consentId) ?? 0;
+  }
+
+  /**
+   * Answer one recorded result for a holder whose consents were already authorized elsewhere: this
+   * method checks eligibility against the entry's fixed set and nothing else, and knows no holders.
+   * An emitter that records nothing answers the same `missing` a journal with no such entry does.
+   */
+  readToolResult(o: { threadId: string; toolCallId: string; consentIds: readonly string[] }): ToolResultAnswer {
+    return this.recorder?.read(o) ?? { state: "missing" };
+  }
+
   /** How many frontiers no pump has placed yet. One that is still waiting grants no eligibility. */
   get waitingFrontiers(): number {
     return this.frontiers.length;
@@ -1092,12 +1146,17 @@ export class AguiEmitter<T> {
    * result that names the run it started gains the run reference after it (SPEC 13.19): the call is
    * known by its tool identity, and the run id is the only thing read from the result, which the
    * egress policy then drops as for any tool.
+   *
+   * `index` is the record's position in the current read, which is what §13.19.2 decides a capture
+   * frontier against. The recorder sees every event and publishes none of them: it writes into the
+   * private journal only, which is why it hangs off the classification rather than the egress.
    */
-  private classifyToolEvents(events: readonly AguiEvent[], payloadCalls: Record<string, boolean>, runCalls: Set<string>): { raw: AguiEvent[]; payloadEvents: AguiEvent[] } {
+  private classifyToolEvents(events: readonly AguiEvent[], payloadCalls: Record<string, boolean>, runCalls: Set<string>, index: number): { raw: AguiEvent[]; payloadEvents: AguiEvent[] } {
     const raw: AguiEvent[] = [];
     const payloadEvents: AguiEvent[] = [];
     for (const event of events) {
       raw.push(event);
+      this.recorder?.observe(event, () => this.eligibleAt(index));
       if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) {
         payloadCalls[event.toolCallId] = !isCotalPayloadExcludedTool(event.toolCallName);
         if (isCotalRunTool(event.toolCallName)) runCalls.add(event.toolCallId);

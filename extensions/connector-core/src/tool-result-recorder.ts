@@ -1,0 +1,205 @@
+/**
+ * The emitter's recorder for SPEC §13.19: which tool results reach the bounded journal, and what
+ * one entry holds.
+ *
+ * It records TWO tools, `cotal_describe` and `cotal_invoke`, by the bare-name identity the payload
+ * exclusion uses (§13.19, "Exclusion uses the bare tool name regardless of the MCP server name").
+ * Those two are the calls whose results are withheld from every rail and whose coordinates a holder
+ * cannot reconstruct from the metadata that is published, so a consented holder has no other way to
+ * see them. A same-named tool from another MCP server is recorded too, and that is accepted: only
+ * the owner of that session's own consent can read it.
+ *
+ * Three rules shape this file, and each one is a leak if it is written the other way:
+ *
+ * 1. **The decision is made at START and carried per call id.** START is the only event that names
+ *    the tool, so a recorder that waited for the result would have to guess the identity from the
+ *    result text, which §13.19 forbids by name. The decision is the presence of the call in
+ *    {@link ToolResultRecorder}'s pending map: nothing else admits a result.
+ * 2. **Arguments are read for coordinates and then dropped.** §13.19.5: the journal "MUST NOT store
+ *    arguments". So the argument text lives here only between START and RESULT, three strings are
+ *    taken out of it, and the buffer goes when the result lands. Nothing else of the arguments can
+ *    reach an entry, because nothing else is ever written into one.
+ * 3. **The coordinates never come from the result.** `endpoint`, `instance` and `operation` are
+ *    what the CALLER asked for; reading them back out of the answer would make a tool's output
+ *    decide how its own entry is labelled.
+ *
+ * The journal cuts content at a BYTE limit, and a byte-exact cut through a JSON document leaves a
+ * document that does not parse. So the shortening happens here, on the `result` field alone, at a
+ * character boundary, and the envelope the journal stores always fits whole: a reader gets one
+ * document with a `resultTruncated` flag and the full `resultBytes`, never a half-written one.
+ */
+import {
+  TOOL_RESULT_MAX_CONTENT_BYTES,
+  TOOL_RESULT_MAX_ENTRIES,
+  type ToolResultAnswer,
+} from "@cotal-ai/core";
+import { AGUI_EVENT_TYPE, type AguiEvent } from "./agui.js";
+import { bareCotalToolName } from "./event-payload-policy.js";
+import { ToolResultJournal } from "./tool-result-journal.js";
+
+/** The bare tool names a result is recorded for, and whether that tool's arguments name an
+ *  operation. `cotal_describe` asks about a whole endpoint, so its entry's operation is `null`. */
+const RECORDED: ReadonlyMap<string, boolean> = new Map([
+  ["cotal_describe", false],
+  ["cotal_invoke", true],
+]);
+
+/**
+ * What one entry's content holds: where the call went, and what came back.
+ *
+ * `resultBytes` is the FULL size of the result, not the stored size, so a holder reading a cut
+ * entry knows what the cut cost. `instance` and `operation` are `null` rather than absent, so the
+ * document has one shape for every call.
+ */
+export interface ToolResultEnvelope {
+  endpoint: string;
+  instance: string | null;
+  operation: string | null;
+  result: string;
+  resultBytes: number;
+  resultTruncated: boolean;
+}
+
+/** A call the frontier admitted at START, with the argument text seen since. */
+interface PendingCall {
+  /** Whether this tool's arguments name an operation, from {@link RECORDED}. */
+  operation: boolean;
+  args: string;
+}
+
+const byteLength = (text: string): number => new TextEncoder().encode(text).length;
+
+/**
+ * The call's coordinates as its ARGUMENTS name them, or `undefined` when the arguments do not parse
+ * as a JSON object or name no endpoint.
+ *
+ * The field names are the two tools' own (`tool-specs.ts`): `endpoint`, the optional `instance` the
+ * caller pinned, and `command` for `cotal_invoke`. A call whose coordinates cannot be read is a call
+ * whose entry would say where it went by guessing, so it records nothing at all.
+ */
+function coordinatesIn(args: string, operation: boolean): Omit<ToolResultEnvelope, "result" | "resultBytes" | "resultTruncated"> | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(args);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  const o = parsed as Record<string, unknown>;
+  if (typeof o.endpoint !== "string" || o.endpoint.length === 0) return undefined;
+  return {
+    endpoint: o.endpoint,
+    instance: typeof o.instance === "string" ? o.instance : null,
+    operation: operation && typeof o.command === "string" ? o.command : null,
+  };
+}
+
+/**
+ * The envelope for one result, serialized so the WHOLE document is at most `max` bytes, or
+ * `undefined` when not even an empty result fits beside the coordinates.
+ *
+ * The search is over code points, so the kept prefix is always well-formed text: cutting by bytes
+ * is what splits a character, and cutting by UTF-16 code units is what leaves a lone surrogate.
+ * Each candidate is measured as the serialized document rather than estimated, because JSON
+ * escaping makes a character's encoded width depend on the character.
+ */
+export function toolResultEnvelope(
+  coordinates: Omit<ToolResultEnvelope, "result" | "resultBytes" | "resultTruncated">,
+  result: string,
+  max: number = TOOL_RESULT_MAX_CONTENT_BYTES,
+): string | undefined {
+  const resultBytes = byteLength(result);
+  const serialize = (kept: string, resultTruncated: boolean): string =>
+    JSON.stringify({ ...coordinates, result: kept, resultBytes, resultTruncated } satisfies ToolResultEnvelope);
+  const whole = serialize(result, false);
+  if (byteLength(whole) <= max) return whole;
+  if (byteLength(serialize("", true)) > max) return undefined;
+  const points = Array.from(result);
+  // `low` always fits, `high` never does, and the loop closes the gap to one.
+  let low = 0;
+  let high = points.length;
+  while (high - low > 1) {
+    const mid = Math.floor((low + high) / 2);
+    if (byteLength(serialize(points.slice(0, mid).join(""), true)) <= max) low = mid;
+    else high = mid;
+  }
+  return serialize(points.slice(0, low).join(""), true);
+}
+
+/**
+ * Records the results of §13.19's two tools into one bounded journal, off the emitter's event
+ * stream.
+ *
+ * It is OFF unless a host switches it on, so a connector whose START and RESULT ids are not known
+ * to pair records nothing: a result captured under the wrong call id is a result released to the
+ * wrong audience, which is the one failure this contract cannot absorb.
+ */
+export class ToolResultRecorder {
+  readonly #journal: ToolResultJournal;
+  readonly #threadId: string;
+  /** Calls admitted at START and not yet answered, oldest first, bounded like the journal. */
+  readonly #pending = new Map<string, PendingCall>();
+  readonly #maxContentBytes: number;
+
+  constructor(o: { threadId: string; journal?: ToolResultJournal; maxContentBytes?: number }) {
+    this.#threadId = o.threadId;
+    this.#journal = o.journal ?? new ToolResultJournal();
+    this.#maxContentBytes = o.maxContentBytes ?? TOOL_RESULT_MAX_CONTENT_BYTES;
+  }
+
+  /**
+   * Observe one event of the record at the position `eligible` answers for.
+   *
+   * `eligible` is asked ONLY at START, which is where §13.19.2 fixes the audience: the consents a
+   * record at that durable position lies after. It is a callback rather than a value so the
+   * position is read at the START and not for every event of the stream.
+   */
+  observe(event: AguiEvent, eligible: () => readonly string[]): void {
+    if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) {
+      const operation = RECORDED.get(bareCotalToolName(event.toolCallName));
+      if (operation === undefined) return;
+      // An entry the journal refused has no audience, so there is nothing to carry arguments for.
+      if (!this.#journal.start({ threadId: this.#threadId, toolCallId: event.toolCallId, consentIds: eligible() })) return;
+      this.#pending.set(event.toolCallId, { operation, args: "" });
+      while (this.#pending.size > TOOL_RESULT_MAX_ENTRIES) {
+        const oldest = this.#pending.keys().next();
+        if (oldest.done === true) break;
+        this.#pending.delete(oldest.value);
+      }
+      return;
+    }
+    // An ARGS event only feeds the coordinate buffer. It never touches an entry: the content is set
+    // at the RESULT and nowhere else, so a call still running holds no result of any kind.
+    if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS) {
+      const call = this.#pending.get(event.toolCallId);
+      if (call) call.args += event.delta;
+      return;
+    }
+    if (event.type !== AGUI_EVENT_TYPE.TOOL_CALL_RESULT) return;
+    const call = this.#pending.get(event.toolCallId);
+    if (!call) return;
+    // The arguments are dropped here whatever happens next, including on the paths that record
+    // nothing: they are read for coordinates and are not kept past the call they belong to.
+    this.#pending.delete(event.toolCallId);
+    const coordinates = coordinatesIn(call.args, call.operation);
+    if (!coordinates) return;
+    const content = toolResultEnvelope(coordinates, event.content, this.#maxContentBytes);
+    if (content === undefined) return;
+    this.#journal.capture({
+      threadId: this.#threadId,
+      toolCallId: event.toolCallId,
+      content,
+      error: (event as { cotal?: { isError?: boolean } }).cotal?.isError === true,
+    });
+  }
+
+  /** Drop a consent from every entry (§13.19.3). Answers how many entries it emptied and deleted. */
+  revoke(consentId: string): number {
+    return this.#journal.revoke(consentId);
+  }
+
+  /** Answer one lookup for a holder whose consents the caller has already authorized. */
+  read(o: { threadId: string; toolCallId: string; consentIds: readonly string[] }): ToolResultAnswer {
+    return this.#journal.read(o);
+  }
+}
