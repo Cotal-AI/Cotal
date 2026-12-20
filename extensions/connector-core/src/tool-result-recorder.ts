@@ -61,17 +61,18 @@ const RECORDED: ReadonlyMap<string, boolean> = new Map([
 export const TOOL_RESULT_ARGS_MAX_BYTES = 4 * TOOL_RESULT_MAX_CONTENT_BYTES;
 
 /**
- * Why a call an entry was opened for ended with nothing stored. Every one of them also ends the
- * entry, so the call reads `missing` rather than `pending` from the drop onwards.
+ * Why a call ended with nothing stored. Each one that had an entry also ends it, so the call reads
+ * `missing` rather than `pending` from the drop onwards.
  *
  * Closed, and deliberately coarse: each one is a COUNT of calls and a fixed string, never the call,
  * its tool, its endpoint or a byte of its arguments or result. A drop is interesting as a rate, and
  * a per-call record of it would be a second place the private material lives, with none of the
  * consent gating the journal has.
  *
- * A call no entry was opened for is not here. Those are the ordinary cases: a tool outside §13.19's
- * two, and a call whose durable position no consent's frontier admits. Neither was ever going to be
- * stored, so counting them would bury the five below in the traffic of a normal session.
+ * The ordinary cases where no entry was opened are not here: a tool outside §13.19's two, and a call
+ * whose durable position no consent's frontier admits. Neither was ever going to be stored, so
+ * counting them would bury the rest in the traffic of a normal session. `recording-saturated` is the
+ * exception, and it is here because those calls WOULD have been stored.
  */
 export const TOOL_RESULT_DROP_REASONS = Object.freeze([
   /** The call's argument stream passed {@link TOOL_RESULT_ARGS_MAX_BYTES}. */
@@ -84,6 +85,15 @@ export const TOOL_RESULT_DROP_REASONS = Object.freeze([
   "envelope-too-large",
   /** The journal refused the capture: the entry the START opened is gone from it. */
   "capture-refused",
+  /**
+   * The journal is not recording. Its entry-count bound had to drop the fence of a call it had
+   * removed while that call was still inside retention, so until that fence would have been let go
+   * it opens nothing it holds no record of, rather than reopen a call whose audience is fixed.
+   *
+   * The one reason here for a call no entry was opened for, and it is counted because the calls it
+   * passes over did happen: a holder is shown `missing` for them while this is rising.
+   */
+  "recording-saturated",
 ] as const);
 
 export type ToolResultDropReason = (typeof TOOL_RESULT_DROP_REASONS)[number];
@@ -277,18 +287,22 @@ export class ToolResultRecorder {
   }
 
   /**
-   * Count a call whose entry was opened and whose result is not stored, and end that entry.
+   * Count a call whose result is not stored, and end its entry where it has one.
    *
    * The two happen together, and that is the rule: an entry left behind by a dropped call sits at
    * `pending` for its whole retention, so an eligible holder is told a result is still coming for a
    * call that is over. After this, every reader of that call gets `missing`, which is what the
    * journal can honestly say about a call it holds nothing for.
+   *
+   * Reasons with an entry to end and the one without both come here, so a count and the end of an
+   * entry are written in one place. `capture-refused` is the exception and says why at its own site.
    */
   #drop(toolCallId: string, reason: ToolResultDropReason): void {
     this.#drops[reason] += 1;
     // `abandon` answers whether there was an entry to mark. There is nothing for this type to do
-    // when there was not: the journal already recorded that it evicted that call, under the start
-    // its own entry carried, and refuses a repeat of its START for as long as its own bounds say.
+    // when there was not: either the journal recorded that it removed that call, under the start
+    // its own entry carried, and refuses a repeat of its START for as long as its own bounds say,
+    // or it opened no entry at all and holds nothing to mark.
     this.#journal.abandon({ threadId: this.#threadId, toolCallId });
   }
 
@@ -297,11 +311,19 @@ export class ToolResultRecorder {
       const operation = RECORDED.get(bareCotalToolName(event.toolCallName));
       if (operation === undefined) return;
       // An entry the journal refused has no audience, so there is nothing to carry arguments for.
-      // Whether a repeat of a START opens anything is the journal's decision, taken on its own
-      // recorded start and its own bounds; this type asks and takes the answer. What it does NOT
-      // do is treat a `true` here as a fresh call: the journal answers `true` only where it holds
-      // nothing for that id, which past its bounds is a call it has let go.
-      if (!this.#journal.start({ threadId: this.#threadId, toolCallId: event.toolCallId, consentIds: eligible() })) return;
+      // Whether a START opens anything is the journal's decision, taken on its own recorded start
+      // and its own bounds; this type asks and takes the answer. What it does NOT do is treat
+      // `opened` as proof of a fresh call: the journal opens only where it holds nothing for that
+      // id, which past its bounds is a call it has let go.
+      const started = this.#journal.start({ threadId: this.#threadId, toolCallId: event.toolCallId, consentIds: eligible() });
+      if (started !== "opened") {
+        // `refused` is the journal already answering for this call, which is not a loss and is not
+        // counted. `saturated` is the journal recording nothing, and these calls would have been
+        // stored, so they go through the same counter every other drop does. There is no entry to
+        // end: `abandon` answers that there was none and leaves the journal alone.
+        if (started === "saturated") this.#drop(event.toolCallId, "recording-saturated");
+        return;
+      }
       this.#pending.set(event.toolCallId, { operation, args: "", argBytes: 0 });
       while (this.#pending.size > TOOL_RESULT_MAX_ENTRIES) {
         const oldest = this.#pending.keys().next();

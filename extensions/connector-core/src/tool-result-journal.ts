@@ -59,6 +59,15 @@ interface ToolResultCapture {
 /** Why a capture did not land. `no-entry` is the §13.19.2 refusal, not an error condition. */
 type ToolResultCaptureOutcome = "captured" | "no-entry" | "already-captured";
 
+/**
+ * What a START did.
+ *
+ * `refused` is the ordinary no: the eligible set was empty, or this journal already knows the call
+ * and its audience was fixed at its first START. `saturated` is the whole journal saying it is not
+ * recording, and is the one a writer counts, because calls that did happen are being passed over.
+ */
+export type ToolResultStartOutcome = "opened" | "refused" | "saturated";
+
 interface Entry {
   threadId: string;
   toolCallId: string;
@@ -109,6 +118,21 @@ export class ToolResultJournal {
    * stored result, which is the one thing these bounds exist to protect.
    */
   readonly #retired = new Map<string, number>();
+  /**
+   * The START of the latest shadow the count bound had to drop while its call was still inside
+   * retention, or `undefined` when there is none to answer for.
+   *
+   * It is the saturation floor. Dropping such a shadow is the one case where this journal stops
+   * being able to tell a call it never held from one whose audience is already fixed, and opening
+   * the second would grow that audience (§13.19.3). So while a dropped fence would still have been
+   * refusing, this journal records nothing new at all: {@link start} answers `saturated` for every
+   * call it holds neither an entry nor a shadow for. It never reopens a removed call, and it takes
+   * nothing away from a call whose entry it still holds, which keeps answering as before.
+   *
+   * One number, kept at the latest such START, because the latest is the last to be let go. Nothing
+   * reads it: it is not an entry, it answers no lookup, and it carries no call's content.
+   */
+  #floorStart: number | undefined;
   readonly #now: () => number;
   readonly #maxEntries: number;
   readonly #maxContentBytes: number;
@@ -146,14 +170,19 @@ export class ToolResultJournal {
    * saying the same thing twice rather than a new decision. That holds for a call whose entry this
    * journal still holds and for one whose entry it removed before retention let it go, by the entry
    * count or by a revocation. A call it has expired is past its bounds and opens again.
+   *
+   * While the saturation floor holds, nothing opens at all: see {@link #floorStart}.
    */
-  start(o: ToolResultStart): boolean {
+  start(o: ToolResultStart): ToolResultStartOutcome {
     this.#purge();
     const ids = new Set(o.consentIds);
     // An empty eligible set is the deleted state (§13.19.3), so it is never the created state.
-    if (ids.size === 0) return false;
+    if (ids.size === 0) return "refused";
     const k = key(o.threadId, o.toolCallId);
-    if (this.#entries.has(k) || this.#retired.has(k)) return false;
+    if (this.#entries.has(k) || this.#retired.has(k)) return "refused";
+    // Checked after those two, so a call this journal still answers for is refused for what it is
+    // rather than for the floor, and before the entry is made, so the floor admits nothing.
+    if (this.#saturated()) return "saturated";
     this.#entries.set(k, { threadId: o.threadId, toolCallId: o.toolCallId, consentIds: ids, startedAt: this.#now(), abandoned: false });
     // Oldest-first eviction. Map preserves insertion order, and entries are inserted at START, so
     // the first key is the oldest START. Bounding by START rather than by capture keeps a long-
@@ -163,23 +192,32 @@ export class ToolResultJournal {
       if (oldest.done === true) break;
       this.#retire(oldest.value, this.#entries.get(oldest.value)!);
     }
-    return true;
+    return "opened";
   }
 
   /**
-   * Remove an entry BEFORE retention has let it go, and leave the shadow that refuses a repeat of
-   * its START.
+   * Remove an entry, and leave the shadow that refuses a repeat of its START where retention has
+   * not already let that entry go.
    *
-   * Every pre-retention removal goes through here, and the two happen in one statement, so a
-   * removal cannot be written that forgets the shadow. The reason they belong together is that
-   * each such removal takes away the only thing refusing a second START for that call: the entry
-   * itself. The call's audience was fixed at its first START (§13.19.3), and a second one would
-   * fix a new one, so the id outlives the entry even though nothing readable does.
+   * Every removal that is not expiry itself goes through here, and the removal and the shadow
+   * happen together, so a removal cannot be written that forgets the shadow. The reason they belong
+   * together is that each such removal takes away the only thing refusing a second START for that
+   * call: the entry itself. The call's audience was fixed at its first START (§13.19.3), and a
+   * second one would fix a new one, so the id outlives the entry even though nothing readable does.
    *
-   * Expiry is NOT one of these. It is the bound itself, and past it the call is one this journal
-   * has let go; {@link #expire} removes those and leaves nothing.
+   * An entry retention has let go leaves nothing and goes to {@link #expire} instead. Past the bound
+   * the call is one this journal has let go, and a repeat of its START is a new call. Leaving a
+   * shadow for it would also give it a place in a bound it has no claim on, from where it could push
+   * out the shadow of a call that is still inside its own retention.
    */
   #retire(k: string, entry: Entry): void {
+    // An entry retention has already let go leaves nothing, whoever removes it and whenever they
+    // call. This is the age check rather than a purge at each caller because the caller cannot know
+    // it: the clock can pass the bound between one method's purge and the removal inside it.
+    if (this.#pastRetention(entry.startedAt)) {
+      this.#expire(k);
+      return;
+    }
     this.#entries.delete(k);
     this.#shadow(k, entry.startedAt);
   }
@@ -190,14 +228,45 @@ export class ToolResultJournal {
     this.#entries.delete(k);
   }
 
-  /** Hold a retired call's id under its entry's start, to this journal's own count bound. */
+  /**
+   * Hold a retired call's id under its entry's start, to this journal's own count bound.
+   *
+   * Aged shadows go before the bound is applied, so the count never drops one whose call is still
+   * inside its retention while holding one retention has let go. What the bound then drops is the
+   * EARLIEST START, not the earliest insertion: a shadow is made when its call's entry is removed
+   * and not when the call began, so insertion order here is retirement order, and bounding by it
+   * would drop whichever call was retired first even when most of its retention is left.
+   */
   #shadow(k: string, startedAt: number): void {
     this.#retired.set(k, startedAt);
+    this.#dropAged();
     while (this.#retired.size > this.#maxEntries) {
-      const oldest = this.#retired.keys().next();
-      if (oldest.done === true) break;
-      this.#retired.delete(oldest.value);
+      let earliest: string | undefined;
+      let earliestAt = Number.POSITIVE_INFINITY;
+      for (const [id, at] of this.#retired) if (at < earliestAt) { earliest = id; earliestAt = at; }
+      if (earliest === undefined) break;
+      this.#retired.delete(earliest);
+      // Aged shadows went above, so this one was still refusing. Raise the floor to its START: from
+      // here the journal records nothing new until that fence would have been let go, rather than
+      // open a call whose audience is already fixed.
+      if (this.#floorStart === undefined || earliestAt > this.#floorStart) this.#floorStart = earliestAt;
     }
+  }
+
+  /** Drop every shadow retention has let go. The one place a shadow is dropped for its age. */
+  #dropAged(): void {
+    for (const [k, startedAt] of this.#retired) if (this.#pastRetention(startedAt)) this.#retired.delete(k);
+  }
+
+  /**
+   * Whether a shadow the count bound dropped would still have been refusing.
+   *
+   * It asks {@link #pastRetention} of the dropped fence's own START, the same comparison and the
+   * same origin an entry and a shadow are let go by, so the floor cannot lift one tick before or
+   * after the fence it stands in for would have.
+   */
+  #saturated(): boolean {
+    return this.#floorStart !== undefined && !this.#pastRetention(this.#floorStart);
   }
 
   /**
@@ -247,7 +316,8 @@ export class ToolResultJournal {
   /**
    * Drop `consentId` from every entry, deleting any entry it empties (§13.19.4). Answers how many
    * entries were deleted, which is what a caller reports; the count of entries merely narrowed is
-   * not interesting, because narrowing changes no reader's answer except that holder's.
+   * not interesting, because narrowing changes no reader's answer except that holder's. Retention
+   * is applied first, so an entry this journal has already let go is not among them.
    *
    * The entry and its result go, and the call's id stays as a shadow: revocation removes what a
    * holder could read, not the fact that this call's audience was already fixed. Without it the
@@ -256,6 +326,7 @@ export class ToolResultJournal {
    * shadowed one both read `missing`.
    */
   revoke(consentId: string): number {
+    this.#purge();
     let deleted = 0;
     for (const [k, entry] of this.#entries) {
       if (!entry.consentIds.delete(consentId)) continue;
@@ -322,6 +393,8 @@ export class ToolResultJournal {
 
   #purge(): void {
     for (const [k, entry] of this.#entries) if (this.#expired(entry)) this.#expire(k);
-    for (const [k, startedAt] of this.#retired) if (this.#pastRetention(startedAt)) this.#retired.delete(k);
+    this.#dropAged();
+    // The floor is kept only while it answers for a fence that would still be refusing.
+    if (this.#floorStart !== undefined && this.#pastRetention(this.#floorStart)) this.#floorStart = undefined;
   }
 }
