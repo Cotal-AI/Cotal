@@ -1110,6 +1110,24 @@ test('a watch that dropped after switch pushes prints how many, and what it did 
   assert.deepEqual(notes(two), [droppedNote(2)]);
 });
 
+// An unread watch can still carry switch rows: it held to the stop, but its last push never showed the service on N+1 with
+// nothing waiting (switchWatch). (c) is then graded from those rows, so the receipt says what the watch never confirmed.
+const unreadNote = '(c) note: the watch never confirmed it reached the final state (service on N+1, nothing waiting); nothing after its last push was observed';
+test('an unread watch with switch rows says it never confirmed the final state, and no verdict changes', async () => {
+  const rows = [pushed(-3, { generation: 'preparing' })];
+  const lines = gradeReceipt(timer({ rows: quiet, watch: { word: 'unread', rows } }));
+  assert.deepEqual(notes(lines), [unreadNote]);
+  assert.match(line(lines, 'c'), /: PASS$/, 'the verdict is unchanged');
+  assert.ok(lines.indexOf(unreadNote) > lines.indexOf(line(lines, 'c')), 'printed with the verdict');
+  assert.ok(lines.includes('switch watch: unread'));
+  assert.equal(receiptFails(lines), false, 'a note never fails the receipt');
+  const failed = gradeReceipt(timer({ rows: quiet, watch: { word: 'unread', rows: rows.map(item => ({ ...item, seatLifecycle: 'changed' })) } }));
+  assert.deepEqual(notes(failed), [unreadNote], 'graded from watch rows, whatever the verdict');
+  assert.match(line(failed, 'c'), failing('seat lifecycle changed at -3 s (watch)'), 'the verdict is unchanged');
+  const held = gradeReceipt(timer({ rows: quiet, watch: { word: 'watch held', rows } }));
+  assert.ok(!held.includes(unreadNote), 'a held watch confirmed the final state');
+});
+
 test('no watch note on the other paths', async () => {
   assert.deepEqual(notes(gradeReceipt(timer())), [], 'no watch');
   assert.deepEqual(notes(gradeReceipt(timer({ watch: { word: 'watch held', rows: [] } }))), [], 'held, but no switch push: not graded from watch rows');
@@ -1118,7 +1136,6 @@ test('no watch note on the other paths', async () => {
     assert.deepEqual(notes(lines), [], `${word} before any switch push`);
     assert.match(line(lines, 'c'), /: NOT PROVEN \(switch watch (?:dropped|unread) before any switch push\)$/);
   }
-  assert.deepEqual(notes(gradeReceipt(timer({ rows: quiet, watch: { word: 'unread', rows: [pushed(-3, { generation: 'preparing' })] } }))), [], 'unread with rows');
   assert.deepEqual(notes(gradeReceipt({ ...timer({ watch: { word: 'watch held', rows: [pushed(-3, { generation: 'preparing' })] } }), route: 'cli', authority: 'user' })), [], 'no (c) on a route with no seat');
 });
 
