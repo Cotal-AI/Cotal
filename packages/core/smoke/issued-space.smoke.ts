@@ -188,12 +188,31 @@ const nullPrototypeRecord = (): Record<string, string> => {
   return record;
 };
 
+// The member is enumerable, so a plain property read and a for-in reader would both see it. The
+// define, the refusal and the delete share one synchronous block, so nothing else observes it.
+function inheritedFromObjectPrototype(key: "kind" | "id", value: string, run: () => void): void {
+  Object.defineProperty(Object.prototype, key, { value, enumerable: true, configurable: true, writable: false });
+  try { run(); }
+  finally {
+    assert.equal(Reflect.deleteProperty(Object.prototype, key), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, key), false);
+  }
+}
+
 cell("S5", "an inherited kind or id is not a starter field", 5, (ok) => {
   ok(() => readsStarter(ownRecord()));
   ok(() => assert.equal(canonicalJson(admissionSnapshot(withStarter(nullPrototypeRecord())).starter), canonicalJson(ownRecord())));
-  ok(() => refuses(Object.create(ownRecord()), badKindMessage));
-  ok(() => refuses(Object.assign(Object.create({ id: goodAgent }), { kind: "agent" }), badAgentId));
-  ok(() => refuses(Object.assign(Object.create({ kind: "agent" }), { id: goodAgent }), badKindMessage));
+  ok(() => refuses(Object.create(ownRecord()), notRecord));
+  ok(() => inheritedFromObjectPrototype("id", goodAgent, () => {
+    const starter: Record<string, unknown> = { kind: "agent" };
+    assert.equal(starter.id, goodAgent);
+    refuses(starter, badAgentId);
+  }));
+  ok(() => inheritedFromObjectPrototype("kind", "agent", () => {
+    const starter: Record<string, unknown> = { id: goodAgent };
+    assert.equal(starter.kind, "agent");
+    refuses(starter, badKindMessage);
+  }));
 });
 
 cell("S6", "a class instance or a record with another prototype is not a starter", 3, (ok) => {
