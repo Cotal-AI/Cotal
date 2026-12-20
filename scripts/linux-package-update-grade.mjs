@@ -233,6 +233,33 @@ const placesSource = places => `[${places.map(([pkg, place]) => `[${JSON.stringi
 export const framePlacesSource = placesSource(framePlaces);
 export const callerPlacesSource = placesSource(callerPlaces);
 
+/**
+ * A RequestError's message as a closed word: one of nats-core 3.4.0's three fixed texts (muxsubscription.js :77, protocol.js
+ * :387 and nats.js :463, request.js :130), "from cause" when it copies its cause's message (request.js :115, nats.js :337),
+ * "empty", or "other". Self-contained, so the seat runs it on its own error and stores only the word.
+ */
+export function requestMessageWord(error) {
+  if (!error || error.name !== 'RequestError') return 'not a request error';
+  const text = typeof error.message === 'string' ? error.message : undefined;
+  if (text === 'connection closed' || text === 'connection disconnected' || text === 'cancelled') return text;
+  if (text === '') return 'empty';
+  if (error.cause && typeof error.cause.message === 'string' && error.cause.message === text) return 'from cause';
+  return 'other';
+}
+const requestMessageWords = new Set(['connection closed', 'connection disconnected', 'cancelled', 'from cause', 'empty', 'other', 'not a request error']);
+
+/** The nats-core maker a crash's message, cause and frame point to. "at none" is evidence: resetOutbound clears its stack. */
+export function requestMaker({ message, cause, at }) {
+  if (message === 'connection disconnected' && cause === 'none')
+    return at === 'none' ? 'a flush or ping pending when the socket dropped (protocol.js resetOutbound)'
+      : at.startsWith('nats-core nats.js:') ? 'a ping while disconnected (nats.js rtt)' : 'unknown';
+  if (message === 'connection closed' && cause === 'RequestError') return 'a request open when the connection closed (muxsubscription.js close)';
+  if (message === 'from cause' && cause === 'NoResponders') return 'a request with no responder on its subject';
+  if (message === 'from cause' && cause === 'PermissionViolationError') return 'a request whose publish the broker refused';
+  if (message === 'cancelled') return 'a request cancelled (request.js cancel)';
+  return 'unknown';
+}
+
 function frameWord(frame, allowed = seatFrameFiles) {
   if (frame === null || frame === undefined) return 'none';
   const files = Object.hasOwn(allowed, frame?.pkg) ? allowed[frame.pkg] : undefined;
@@ -244,7 +271,7 @@ export function seatFaults(raw) {
   let record;
   try { record = JSON.parse(raw); } catch { return { crash: 'unread', emitted: 'unread' }; }
   if (seatEvents(raw).state !== 'read') return { crash: 'unread', emitted: 'unread' };
-  return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted) };
+  return { crash: crashWord(record.crash), emitted: emittedWord(record.emitted), maker: makerWord(record.crash) };
 }
 
 function crashWord(crash) {
@@ -257,7 +284,15 @@ function crashWord(crash) {
   const cause = !('cause' in crash) ? '' : ` / cause ${crash.cause === null ? 'none' : seatErrorNames.has(crash.cause) ? crash.cause : 'other'}`;
   const at = !('frame' in crash) ? '' : ` / at ${frameWord(crash.frame)}`;
   const caller = !('caller' in crash) ? '' : ` / caller ${frameWord(crash.caller, callerFiles)}`;
-  return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}${caller}`;
+  const message = !('message' in crash) ? '' : ` / message ${requestMessageWords.has(crash.message) ? crash.message : 'other'}`;
+  return `${crash.origin} ${name} / code ${code}${bearer}${cause}${at}${caller}${message}`;
+}
+
+function makerWord(crash) {
+  if (!crash || typeof crash !== 'object' || crash.name !== 'RequestError' || !('message' in crash)) return undefined;
+  const cause = crash.cause === null ? 'none' : seatErrorNames.has(crash.cause) ? crash.cause : 'other';
+  const message = requestMessageWords.has(crash.message) ? crash.message : 'other';
+  return requestMaker({ message, cause, at: frameWord(crash.frame) });
 }
 
 function emittedWord(emitted) {
@@ -493,6 +528,7 @@ export function gradeReceipt({ route, authority, install, rows, queued, held, no
   if (managerLog) lines.push(managerLogLine(managerLog));
   if (reapCauses) lines.push(`seat reaped causes (not graded): ${reapCauses}`);
   if (faults) lines.push(`seat crash (not graded): ${faults.crash}`, `seat emitted errors (not graded): ${faults.emitted}`);
+  if (faults?.maker) lines.push(`seat crash maker (not graded): ${faults.maker}`);
   if (route !== 'timer') {
     lines.push('(c) continuity: NOT GRADED (no seat on this route)');
     return lines;
