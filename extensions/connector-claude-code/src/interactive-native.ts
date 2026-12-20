@@ -119,10 +119,12 @@ async function checkpointPage(f: CommandFeed, salt: Buffer, points: Points, quer
 export type TitleCheck = (id: string, title: string) => Promise<boolean>;
 
 /** The seat's one session row: Claude Code's own session list is not readable from a mod, so the
- *  view holds the session the seat runs, titled generically, offering a rename where /rename runs. */
-function sessionRows(policy: Policy, salt: Buffer, canConfirm: boolean): NativeRow[] {
+ *  view holds the session the seat runs, titled generically. It offers a rename only when the
+ *  dispatcher's current actions hold it, which only a probe publishes, so the lane can carry out every
+ *  offer it sees. */
+function sessionRows(policy: Policy, salt: Buffer, offered: ReadonlySet<NativeActionName>): NativeRow[] {
   return [{ id: rowId(salt, "sessions", policy.session), title: "Claude session", scope: "project", state: "active", current: true,
-    actions: policy.renamable && canConfirm ? [{ action: "session-rename", availability: "enabled" }] : [] }];
+    actions: offered.has("session-rename") ? [{ action: "session-rename", availability: "enabled" }] : [] }];
 }
 
 /** The interactive seat's native dispatcher. `feed` is read at each call because the command socket
@@ -173,7 +175,16 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
   const probe = (): void => {
     if (probing) { probeAgain = true; return; }
     const f = feed();
-    if (!f || f.unsupported() !== undefined) { kinds = unservedKinds(); actions = new Set(); complete = false; return; }
+    if (!f || f.unsupported() !== undefined) {
+      // A reset moves the view like any catalog change, so the lane and presence follow it.
+      const next = { kinds: unservedKinds(), actions: new Set<NativeActionName>() };
+      complete = false;
+      if (sameAsNow(next)) return;
+      kinds = next.kinds;
+      actions = next.actions;
+      notify?.();
+      return;
+    }
     probing = true;
     void readPolicy(f).then(learn, () => { complete = false; }).finally(() => {
       probing = false;
@@ -181,10 +192,23 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     });
   };
   /** What a read does with a successful policy reply: it takes completeness from it, and when the reply
-   *  shows another catalog it asks for a probe rather than changing the catalog itself. */
+   *  shows another catalog it records that a probe is wanted rather than changing the catalog itself. */
+  let probeWanted = false;
   const noted = (policy: Policy): void => {
     complete = policy.serversComplete === true;
-    if (!sameAsNow(capabilities(policy))) probe();
+    if (!sameAsNow(capabilities(policy))) probeWanted = true;
+  };
+  /** Run a read, then the probe it asked for. The probe starts only after the read's page has reached
+   *  the lane, one turn of the event loop later, so its notify can never fence that read. */
+  const reading = <T>(run: () => Promise<T>): Promise<T> => {
+    const page = run();
+    const after = (): void => {
+      if (!probeWanted) return;
+      probeWanted = false;
+      setImmediate(probe);
+    };
+    void page.then(after, after);
+    return page;
   };
   /** Runs /rename, then reads the session's transcript for the title. `applied` only once it shows;
    *  a title that shows later settles the action, and one that never shows leaves it unknown. */
@@ -225,7 +249,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
     mcpRow: (id) => mcpIds.get(id),
     savedRow: (id) => savedIds.get(id),
     mcpComplete: () => complete,
-    async mcpLive() {
+    mcpLive: () => reading(async () => {
       const f = feed();
       if (!f || f.unsupported() !== undefined) { complete = false; return undefined; }
       let policy: Policy;
@@ -234,7 +258,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       // A list the mod cut or filtered could hide a server of the same name.
       if (!policy.servers || !complete) return undefined;
       return policy.servers.map((s) => ({ name: s.name, scope: s.scope, status: s.state }));
-    },
+    }),
     get kinds() { return kinds; },
     get actions() { return actions; },
     async act(request, settle) {
@@ -261,7 +285,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       feed()?.watch(() => { probe(); changed(); });
       probe();
     },
-    async read(query) {
+    read: (query) => reading(async () => {
       if (query.kind === "mcp" && savedFile) return mcpPage(query);
       let f: CommandFeed;
       try { f = served(); } catch (e) { complete = false; throw e; }
@@ -270,8 +294,8 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       // Every policy read says whether the live list is complete, a failed one included.
       try { policy = await readPolicy(f); } catch (e) { complete = false; throw e; }
       noted(policy);
-      if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined));
+      if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, actions));
       return nativePage(query, rows(query.kind, policy, salt));
-    },
+    }),
   };
 }
