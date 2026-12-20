@@ -2,8 +2,8 @@
  * The two ledgers of deliveries a Jcode session accepted. What a host run carries, and what a soft
  * interrupt hands the session while that run is dispatched, are the host run's (`surfacedIds`), and
  * only that run's end settles them. What the session accepts while no host run is dispatched is the
- * native turn's (`native`), and only that turn's own end settles it, whatever a later turn does. A
- * steer accepted after the turn it was written into has ended follows that turn's outcome.
+ * native turn's (`native`), and only that turn's own end settles it, whatever a later turn does.
+ * Which turn took a soft interrupt is what Jcode names (`soft-handover.ts`).
  */
 import type { MeshAgent } from "@cotal-ai/connector-core";
 import type { HostTurnState } from "./host-turns.js";
@@ -23,14 +23,12 @@ const settleKeys = (agent: Settler, keys: string[], ack: boolean): void => {
   agent.releaseInFlight(keys);
 };
 
-/** Record accepted keys with the turn that took them: `into` is the native turn the steer was
- *  written into. One already settled settles them its way now; an open one, or a dispatched host
- *  run, records them. A key is never recorded twice: each recorded key is one ack at a boundary. */
-export function promoteAccepted(host: Ledgers, agent: Settler, keys: readonly string[], into: NativeLedger = host.native): void {
+/** Record accepted keys with the turn running now, which took them: a dispatched host run, else the
+ *  native turn. A key is never recorded twice: each recorded key is one ack at a boundary. */
+export function promoteAccepted(host: Ledgers, keys: readonly string[]): void {
   const known = new Set([...host.surfacedIds, ...host.native.ids]);
   const fresh = [...new Set(keys)].filter((key) => !known.has(key));
-  if (into.outcome) return settleKeys(agent, fresh, into.outcome === "ack");
-  (host.hostRun ? host.surfacedIds : into.ids).push(...fresh);
+  (host.hostRun ? host.surfacedIds : host.native.ids).push(...fresh);
 }
 
 /** Whether either ledger holds `key`. */

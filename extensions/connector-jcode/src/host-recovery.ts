@@ -11,7 +11,7 @@ import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 import { settleNative } from "./turn-ledgers.js";
 
 /** What bridge recovery reads from createHostTurns: host deps plus three of its sibling closures. */
-export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
+export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "handovers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
   drive: () => Promise<void>;
   unservedAutomatic: () => InboxItem[];
   watchClient: (connected: JcodeClient) => void;
@@ -28,7 +28,7 @@ const endingLineOf = (lastTurnError: string | undefined, reason: string, recover
 
 /** Create the bridge recovery of one host session over its shared state. */
 export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecoveryDeps) {
-  const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, releaseUnansweredSteers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
+  const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, handovers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
 
   const endingLine = (reason: string, recoveryError?: string): string => endingLineOf(hostState.lastTurnError, reason, recoveryError);
 
@@ -62,7 +62,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.turnActive = hostState.nativeTurn = false;
     hostState.driving = false;
     hostState.nativeTreePreserved = preserveInstance;
-    releaseUnansweredSteers();
+    handovers.releaseAll(); // the connection that would cancel them is the one being replaced
     if (!preserveInstance) {
       agent.releaseInFlight(hostState.surfacedIds);
       hostState.surfacedIds = []; // a new tree redrives the durable batch, unlike a client-only replacement

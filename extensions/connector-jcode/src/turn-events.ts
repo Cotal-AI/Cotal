@@ -57,7 +57,9 @@ export function watchTurnEvents(
   // A terminal turn can fail or stop without a busy status. The stop names the session even when the
   // following error does not. Keep it until turn_done, without changing admission state.
   connected.on("turn_stopped", (event: AnyApiEvent) => {
-    if (event.ev !== "turn_stopped" || hostState.hostRun || !hostState.sessionId || event.session_id !== hostState.sessionId) return;
+    if (event.ev !== "turn_stopped" || !hostState.sessionId || event.session_id !== hostState.sessionId) return;
+    // The host's own run closes from run(); its stop decides only the deliveries Jcode named into it.
+    if (hostState.hostRun) return void (hostState.hostRunStopped = true);
     nativeStop = { sessionId: hostState.sessionId, reason: String(event.reason) };
     if (event.reason === "failure")
       tuiTurnError = { sessionId: hostState.sessionId, error: new Error("Jcode reported that the terminal turn failed.") };
@@ -97,6 +99,7 @@ export function watchTurnEvents(
       // sends a failed turn's error just before its turn_done, so closing here would close that turn
       // as finished.
       if (!hostState.hostRun) endNativeTurn(event as TurnDone);
+      else if ((event as TurnDone).success === false) hostState.hostRunStopped = true;
       tuiTurnError = nativeStop = undefined;
       idle();
     }

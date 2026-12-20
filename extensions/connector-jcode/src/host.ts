@@ -67,7 +67,8 @@ import {
   noCotalEnv,
 } from "./host-support.js";
 import { createHostTurns, type HostTurnState } from "./host-turns.js";
-import { acceptedKey, promoteAccepted, settleNative, type NativeLedger } from "./turn-ledgers.js";
+import { acceptedKey, promoteAccepted, settleNative } from "./turn-ledgers.js";
+import { SoftHandovers } from "./soft-handover.js";
 import { jcodeCommands } from "./commands.js";
 export {
   BRIDGE_RECOVERY_WINDOW_MS,
@@ -238,11 +239,10 @@ export async function runJcodeHost(): Promise<void> {
   // A client-only recovery leaves accepted work owned by the same native session.
   // In particular an old run() rejecting on client close must not discard that ledger.
   hostState.nativeTreePreserved = false;
-  const unansweredSteers = new Set<() => void>();
-  const releaseUnansweredSteers = (): void => {
-    for (const release of unansweredSteers) release();
-    unansweredSteers.clear();
-  };
+  const handovers = new SoftHandovers(hostState, agent);
+  // At a turn's end, what Jcode named no turn for is cancelled by id and released.
+  const releaseUnansweredSteers = (): void => void handovers.cancelUnnamed(hostState.client, hostState.sessionId)
+    .then((released) => { if (released && !sessionBusy() && !hostState.reconnecting && hasDriveWork()) void drive(); });
   /**
    * Serialises everything that can make this session emit `message_accepted`.
    *
@@ -411,7 +411,7 @@ export async function runJcodeHost(): Promise<void> {
    *  the same key again. `drainInboxDeliveries` is what consumes this list at the boundary, so a
    *  duplicate key is a duplicate ack of one delivery. The reservation fix stops the two paths from
    *  both owning an item, and this makes the ledger unable to represent the error regardless. */
-  const promoteToSurfaced = (keys: string[], into?: NativeLedger): void => promoteAccepted(hostState, agent, keys, into);
+  const promoteToSurfaced = (keys: string[]): void => promoteAccepted(hostState, keys);
   /** Reserve a batch for the duration of one handover, returning its release. Idempotent per key:
    *  a key already reserved by another path is not selected, so double reservation cannot arise. */
   const reserveForHandover = (keys: string[]): (() => void) | undefined => {
@@ -570,6 +570,7 @@ export async function runJcodeHost(): Promise<void> {
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
     settleNative(hostState, agent, "release");
+    handovers.releaseAll();
     for (const batch of heldReservations) agent.releaseInFlight([...batch]);
     heldReservations.clear();
     eventWaitStop.abort();
@@ -694,7 +695,7 @@ export async function runJcodeHost(): Promise<void> {
 
   const finishHostIdleTurn = async (): Promise<void> => {
     await hostState.steerSettled;
-    if (!sessionBusy()) releaseUnansweredSteers();
+    releaseUnansweredSteers();
     await commitSteeredIfHostIdle();
     if (!sessionBusy() && !hostState.reconnecting && hasDriveWork()) void drive();
   };
@@ -705,7 +706,7 @@ export async function runJcodeHost(): Promise<void> {
     deltaStream,
     closeEventRun,
     ensureEventsBound,
-    unansweredSteers,
+    handovers,
     releaseUnansweredSteers,
     oweAcceptanceDebt,
     withExclusiveDispatch,

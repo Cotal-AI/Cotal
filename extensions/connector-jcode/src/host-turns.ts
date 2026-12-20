@@ -6,7 +6,8 @@
 import { type ChildProcess } from "node:child_process";
 import { HarnessError, type JcodeClient, type ApiEvent, type ImageAttachment, type LaunchedInstance, type TurnResult } from "@1jehuang/jcode-sdk";
 import { type PresenceCondition } from "@cotal-ai/core";
-import { softInterruptWithLateReply } from "./steer-replies.js";
+import { randomUUID } from "node:crypto";
+import { SOFT_INTERRUPT_IDS, type SoftHandovers } from "./soft-handover.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import {
   FALLBACK_INITIAL_MS,
@@ -59,6 +60,8 @@ export interface HostTurnState {
   surfacedIds: string[];
   /** What the session accepts while no host run is dispatched: the native turn's, settled by its end. */
   native: NativeLedger;
+  /** Jcode reported a stop for the dispatched host run, or ended it with `success: false`. */
+  hostRunStopped?: boolean;
   plainSends: number;
   nativeTreePreserved: boolean;
   unsettledLapsedDispatches: number;
@@ -129,14 +132,16 @@ export interface HostTurnDeps {
   deltaStream: JcodeDeltaStream;
   closeEventRun: (error?: Error) => void;
   ensureEventsBound: () => Promise<void>;
-  unansweredSteers: Set<() => void>;
+  /** Inbox deliveries handed to a running turn, until Jcode names the turn that took each. */
+  handovers: SoftHandovers;
+  /** A turn ended: what no injection named is cancelled by id and released. */
   releaseUnansweredSteers: () => void;
   oweAcceptanceDebt: (settledWhenHarnessDone: Promise<unknown>) => void;
   withExclusiveDispatch: <T>(operation: () => Promise<T>) => Promise<T>;
   onceAccepted: (on: JcodeClient, session: string, withinMs: number) => Promise<void>;
   heldReservations: Set<Set<string>>;
   releaseUnheldReservations: () => void;
-  promoteToSurfaced: (keys: string[], into?: NativeLedger) => void;
+  promoteToSurfaced: (keys: string[]) => void;
   reserveForHandover: (keys: string[]) => (() => void) | undefined;
   stopPrivateJcode: (opts?: { skipClientClose?: boolean }) => Promise<void>;
   launchPrivateJcode: (deadline?: number) => Promise<JcodeClient>;
@@ -161,7 +166,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     deltaStream,
     closeEventRun,
     ensureEventsBound,
-    unansweredSteers,
+    handovers,
     releaseUnansweredSteers,
     oweAcceptanceDebt,
     withExclusiveDispatch,
@@ -307,6 +312,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     // model rejected it, so never retry it.
     hostState.pendingKickoff = undefined;
     hostState.hostRun = true;
+    hostState.hostRunStopped = false;
     const ownSend = ++hostState.plainSends;
     const dispatched = turnClient!.run(hostState.sessionId!, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
     // Keep a failed dispatch from surfacing as an unhandled rejection while it is only being
@@ -397,9 +403,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       // A directed DM can be accepted into Jcode's persistent soft-interrupt queue while this run is
       // active. Wait for that request to settle before reading the exact containing-turn ledger.
       await hostState.steerSettled;
+      // A delivery Jcode named into this run is acked only on a clean end, as a native turn's is.
+      const steered = handovers.takeHostTaken();
       const committed = hostState.surfacedIds;
       hostState.surfacedIds = [];
-      if (committed.length) agent.drainInboxDeliveries(committed);
+      const acked = hostState.hostRunStopped ? committed.filter((key) => !steered.has(key)) : committed;
+      if (acked.length) agent.drainInboxDeliveries(acked);
       agent.releaseInFlight(committed);
       // A turn that SUCCEEDS clears the backoff: the next failure starts from the short delay again
       // rather than inheriting a penalty the seat has already recovered from.
@@ -409,6 +418,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       publishInboundHealth();
       if (mentionWake && hostState.pendingMentionWake === mentionWake) hostState.pendingMentionWake = undefined;
     } catch (error) {
+      handovers.takeHostTaken();
       prompt.accepted?.(error);
       closeEventRun(error as Error);
       await events?.settled();
@@ -507,7 +517,9 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
    *  stays buffered for the next turn. Exact-id accounting makes the accepted set independent of
    *  physical inbox order, and the containing turn's clean completion remains the only commit. */
   const steerPending = async (): Promise<void> => {
-    if (hostState.steering || !turnBusy() || !hostState.client || !hostState.sessionId) return;
+    // Only a bridge that echoes a soft interrupt's id and cancels by id takes a mid-turn handover;
+    // otherwise deliveries wait for the turn's end and go out as a host run.
+    if (hostState.steering || !turnBusy() || !hostState.client || !hostState.sessionId || !hostState.client.supports(SOFT_INTERRUPT_IDS)) return;
     hostState.steering = true;
     try {
       for (;;) {
@@ -517,65 +529,26 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
         const injection = formatInjection(items);
         if (!injection) return;
         const current: JcodeClient = hostState.client;
-        // The native turn this steer is written into settles it, even if it is accepted after that end.
-        const into = hostState.native;
         // Reserve BEFORE the write, and reserve in the RESERVATION set rather than the accepted
-        // ledger. `surfacedIds` is what the turn boundary acks. Resolving `sendMessage`/`softInterrupt`
-        // does not by itself prove the session took the text (the SDK's acceptance wait RESOLVES on
-        // timeout). Reserving here makes the batch unselectable by concurrent paths without claiming
-        // acceptance.
+        // ledger: the reply proves only that the bridge got the request, not which turn takes it.
         const keys = items.map((item) => item.recvKey);
         const releaseReservation = reserveForHandover(keys);
         if (!releaseReservation) return;
-        let dispose = (): void => {};
-        const release = (): void => {
-          dispose();
-          unansweredSteers.delete(release);
-          releaseReservation();
-        };
-        // NOT gated, and this is a correctness point rather than an optimisation. The soft interrupt
-        // goes out via the SDK's `requestOk`, whose reply is matched by `reply_to` against the
-        // request's own id, so its acceptance is ALREADY correlated and cannot be satisfied by
-        // another send's event. Only the uncorrelated `message_accepted` path needs exclusivity.
-        //
-        // A run can hold the dispatch gate for its acceptance window. Gating a steer behind it
-        // would delay mid-turn delivery, so this already-correlated path must remain ungated.
-        const pending = softInterruptWithLateReply(current, hostState.sessionId, injection, (accepted) => {
-          // The SDK emits a correlated reply as an event after its waiter times out. Only this
-          // still-owned request's positive reply promotes it; the normal turn boundary still acks.
-          if (!unansweredSteers.has(release) || hostState.client !== current) return;
-          if (accepted) promoteToSurfaced(keys, into);
-          release();
-        });
-        dispose = pending.dispose;
-        const request = pending.request;
-        hostState.steerSettled = request.catch(() => {});
+        // Jcode names this id in `soft_interrupt_injected` when a turn takes the words, and that
+        // turn's end settles them. NOT gated: the reply is correlated by its own id.
+        const id = `cotal-${randomUUID()}`;
+        handovers.add(id, keys, releaseReservation);
         try {
-          await request;
+          await current.requestOk({ req: "soft_interrupt", session_id: hostState.sessionId, content: injection, urgent: false, client_id: id } as Parameters<JcodeClient["request"]>[0]);
         } catch (error) {
-          // A request timeout drops only the SDK waiter. The same native session can apply the
-          // interrupt later, so do not hand these keys over again during this busy turn.
-          // A boundary or connection replacement releases the hold without claiming acceptance.
-          if (hostState.client === current && turnBusy()
-            && error instanceof HarnessError && error.code === "timeout") {
-            unansweredSteers.add(release);
-          } else release();
+          // A timeout drops only the SDK waiter: Jcode may still take the words, and names them if it
+          // does. A refusal or closed connection queued nothing.
+          if (!(error instanceof HarnessError && error.code === "timeout")) handovers.refused(id);
           throw error;
         }
         // The live session took it. Whatever made a previous handoff fail is over, so the fallback
         // tier stands down and the next batch uses the cheap mid-turn path again.
         hostState.softInterruptFailed = false;
-        // If the turn closed or the client was replaced while acceptance was in flight, retain the
-        // inbox copy. Jcode may also have queued it, so this deliberately chooses at-least-once.
-        if (hostState.client !== current || (!turnBusy() && !into.outcome)) {
-          release();
-          return;
-        }
-        // Accepted by the live session: promote the reservation into the ledger of the turn it was
-        // written into, which that turn's end settles, now if it already ended. Promotion and
-        // release are exclusive.
-        promoteToSurfaced(keys, into);
-        release();
       }
     } catch (error) {
       // #1233. This catch used to be the whole story: it logged, `steering` was cleared below, and
@@ -968,6 +941,11 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       });
     followContextWindow(connected, hostState, (e) => writeJcodeDiagnostic(`[cotal-jcode] the context window could not be read: ${e.message}\n`));
     watchTurnEvents(connected, hostState, deps);
+    // Jcode names the turn that took each handed-over delivery; that turn's end settles it.
+    connected.on("soft_interrupt_injected", (event: ApiEvent) => {
+      if (connected !== hostState.client || !("session_id" in event) || event.session_id !== hostState.sessionId) return;
+      handovers.injected((event as { client_ids?: unknown }).client_ids);
+    });
   };
 
   const { recoverBridge } = createBridgeRecovery(hostState, { ...deps, drive, unservedAutomatic, watchClient });
