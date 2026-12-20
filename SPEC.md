@@ -8586,8 +8586,8 @@ no other command; the slot is taken at dispatch and freed at the answer, at most
 A connector serves `session-steer` only on the harness releases it has checked, names them in its
 connector reference, and serves no other. The served harnesses are OpenCode and Jcode. On OpenCode,
 the answer is `queued` at the prompt reply or the enqueue event naming a fresh message id: OpenCode
-admitted the words to the session's pending queue. Whether the running turn or the next one takes them is up to OpenCode. There
-is no `handed-over`. A session not found is unknown: OpenCode can answer it after its prompt hooks ran
+admitted the words to the session's pending queue. Whether the running turn or the next one takes
+them is up to OpenCode. There is no `handed-over`. A session not found is unknown: OpenCode can answer it after its prompt hooks ran
 and a staged revert was committed. A seat that is stopping or asleep refuses before it writes. A send
 keeps the seat busy and shows it working until OpenCode answers the write or reports the session
 idle. The seat refuses to sleep meanwhile, and a stop waits for it within a short bound. Cotal's own
@@ -8602,9 +8602,10 @@ process listening on the daemon socket its bridge uses: it must carry the launch
 token, and its own executable must report a release the connector has checked. Where the connector
 cannot find that process, `session-steer` is off. Presence follows at the next connect, attach or
 recovery, so a send can be refused while presence still shows it. A stopping seat refuses before it
-writes. A send keeps the seat busy until the bridge answers it or Jcode reports the session idle,
-and the seat waits for that, within a bound, before it stops. A person's own connected Jcode chat is
-not served: the Jcode Harness API does not say which daemon version is behind it.
+writes. A send keeps the seat busy and shows it working until the bridge answers it or Jcode reports
+the session idle; queued work waits meanwhile, and a stop waits for it within a short bound. A
+person's own connected Jcode chat is not served: the Jcode Harness API does not say which daemon
+version is behind it.
 
 Taking back a queued message is a separate native control, not part of this command.
 
