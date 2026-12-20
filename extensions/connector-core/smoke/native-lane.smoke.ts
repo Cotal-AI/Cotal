@@ -639,6 +639,37 @@ console.log("\ncold read");
       && commits.join() === "held,newer" && lookup.get(rowId) === `newer:${rowId}`,
       [heldCommits, verdict(newer), verdict(olderAnswer), commits.join(), lookup.get(rowId) ?? "missing"]);
   }
+  {
+    // P34: a commit is synchronous. A commit that throws, and one that is async, each fault the read
+    // with no cursor, and the lane drops the view of that kind. The failed page has the same snapshot
+    // as the page admitted before it, so the same revision: an action on a row of that revision is
+    // refused. The next read admits a fresh view and its row acts. Control: a commit that returns
+    // normally admits its page once (the held read and the fresh read, two commits in all).
+    for (const [label, bad, n] of [
+      ["throws", () => { throw new Error("canary commit failure"); }, 902],
+      ["is async", async () => {}, 904],
+    ] as const) {
+      const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+      const r = open(k);
+      const plain = k.read.bind(k);
+      let commits = 0;
+      const good = async (q: NativeReadQuery): Promise<NativeReadPage> => ({ ...(await plain(q)), commit: () => { commits++; } });
+      k.read = good;
+      const held = await firstPage(r.l, "mcp", 2);
+      k.read = async (q) => ({ ...(await plain(q)), commit: bad as () => void });
+      const failed = await r.l.read({ runtimeId: RID, kind: "mcp", limit: 2 }, budget(), caller());
+      const refused = await r.l.act(action(held.revision, "mcp-reconnect", id("mcp0"), key(n)), budget(), caller());
+      k.read = good;
+      const fresh = await r.l.read({ runtimeId: RID, kind: "mcp", limit: 2 }, budget(), caller());
+      const freshData = fresh.ok ? (fresh.data as { revision: string; nextCursor?: string }) : undefined;
+      const acted = freshData ? status(await r.l.act(action(freshData.revision, "mcp-reconnect", id("mcp0"), key(n + 1)), budget(), caller())) : "no view";
+      check(`P34 a commit that ${label} faults the read with no cursor and drops the view, so a row of that revision refuses; the next read admits a fresh view whose row acts (control: each normal commit ran once)`,
+        typeof held.nextCursor === "string" && !failed.ok && failed.code === "internal" && !("data" in failed)
+        && !refused.ok && refused.code === "failed-precondition"
+        && fresh.ok && typeof freshData?.nextCursor === "string" && commits === 2 && acted === "applied",
+        [verdict(failed), verdict(refused), verdict(fresh), commits, acted]);
+    }
+  }
   const h = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
   const q = open(h);
   const before = await firstPage(q.l, "mcp");

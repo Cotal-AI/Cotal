@@ -51,7 +51,10 @@ export interface NativeReadQuery {
  *  `next` is the connector's position for the following page, absent on the last one. `commit` holds
  *  the connector's own lookup writes for the page (row id to native object): the lane runs it once,
  *  after it admits the page, and never for a page it refuses or faults, so a connector's lookups
- *  change only with the view the lane holds. */
+ *  change only with the view the lane holds. `commit` is synchronous: if it throws or returns a
+ *  thenable, the page answers a fault with no cursor and the lane drops its view of that kind, since
+ *  the lookup may be partly written; the next first page starts a fresh view. The type cannot say
+ *  "synchronous" (TypeScript lets an async function stand for `() => void`), so the lane checks. */
 export interface NativeReadPage {
   readonly snapshot: string;
   readonly items: readonly NativeRow[];
@@ -358,12 +361,28 @@ export class NativeLane {
       // A newer first page of this kind already holds admission, so this page is not the latest view.
       return fail("failed-precondition", "a newer view of this kind was read meanwhile; read from the first page");
     }
-    if (page.commit) {
-      try { page.commit(); } catch { this.warn("native-controls: the connector's page commit failed"); }
-    }
+    if (page.commit && !this.committed(kind, page.commit)) return this.fault("the page's commit failed or was not synchronous");
     const out = page.next === undefined ? body
       : { ...body, nextCursor: this.mintCursor({ kind, resourceId, limit, revision, snapshot: page.snapshot, position: page.next, generation, ...(parent ? { parent: parent.revision } : {}) }) } as NativeControlsOutput;
     return { ok: true, data: out };
+  }
+
+  /** Run a page's synchronous commit. One that throws, or returns a thenable whose work the lane would
+   *  not wait for, may have left the connector's lookup partly written, so the view of that kind is
+   *  dropped and the next first page starts a fresh one. */
+  private committed(kind: NativeKind, commit: () => void): boolean {
+    let returned: unknown;
+    try {
+      returned = commit();
+    } catch {
+      this.views.delete(kind);
+      return false;
+    }
+    if (typeof (returned as { then?: unknown } | null | undefined)?.then !== "function") return true;
+    // A rejected promise is observed here so it never surfaces as unhandled.
+    void Promise.resolve(returned).catch(() => {});
+    this.views.delete(kind);
+    return false;
   }
 
   /** A kind is writable when the connector carries out at least one of its actions other than the
