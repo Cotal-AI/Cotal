@@ -119,12 +119,14 @@ async function checkpointPage(f: CommandFeed, salt: Buffer, points: Points, quer
 export type TitleCheck = (id: string, title: string) => Promise<boolean>;
 
 /** The seat's one session row: Claude Code's own session list is not readable from a mod, so the
- *  view holds the session the seat runs, titled generically. It offers a rename only when the
- *  dispatcher's current actions hold it, which only a probe publishes, so the lane can carry out every
- *  offer it sees. */
-function sessionRows(policy: Policy, salt: Buffer, offered: ReadonlySet<NativeActionName>): NativeRow[] {
+ *  view holds the session the seat runs, titled generically. It offers a rename only while the read's
+ *  own reply says renamable, the seat can confirm a title, and the dispatcher's published actions hold
+ *  it (only a probe publishes those), so the lane can carry out every offer and no offer outlives fresh
+ *  evidence against it. */
+function sessionRows(policy: Policy, salt: Buffer, canConfirm: boolean, offered: ReadonlySet<NativeActionName>): NativeRow[] {
+  const rename = policy.renamable === true && canConfirm && offered.has("session-rename");
   return [{ id: rowId(salt, "sessions", policy.session), title: "Claude session", scope: "project", state: "active", current: true,
-    actions: offered.has("session-rename") ? [{ action: "session-rename", availability: "enabled" }] : [] }];
+    actions: rename ? [{ action: "session-rename", availability: "enabled" }] : [] }];
 }
 
 /** The catalog state of an interactive seat and its scheduling: which kinds and actions it offers,
@@ -310,7 +312,7 @@ export function interactiveNative(feed: () => CommandFeed | undefined, titled?: 
       // Every policy read says whether the live list is complete, a failed one included.
       try { policy = await readPolicy(f); } catch (e) { cat.complete = false; throw e; }
       cat.noted(policy);
-      if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, cat.actions));
+      if (query.kind === "sessions") return nativePage(query, sessionRows(policy, salt, titled !== undefined, cat.actions));
       return nativePage(query, rows(query.kind, policy, salt));
     }),
   };
