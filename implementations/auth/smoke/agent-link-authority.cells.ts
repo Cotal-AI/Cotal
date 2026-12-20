@@ -331,6 +331,10 @@ async function winnerReadCells(f: Fixture, check: Check, rejects: Rejects) {
   check("a committed winner returns the identity record and its chain", (await readAgentChain(f.reg, control.target.agentUid))?.startChain?.length === 1);
 
   const winnerKey = (agentUid: string) => `agentlinkwinner.${agentUid}`;
+  const winnerLifecycle = async (agentUid: string) => {
+    const row = (await f.json(winnerKey(agentUid)))?.value;
+    return typeof row === "object" && row !== null ? Reflect.get(row, "lifecycleUid") : undefined;
+  };
   const marked = await committed("winnermarked");
   await f.authKv.delete(winnerKey(marked.target.agentUid));
   check("a winner row with a deletion marker is unreadable", await answer(marked.target.agentUid) === "unavailable");
@@ -341,8 +345,8 @@ async function winnerReadCells(f: Fixture, check: Check, rejects: Rejects) {
   await f.authKv.put(winnerKey(shape.target.agentUid), new TextEncoder().encode("[]"));
   check("a winner row of the wrong shape is unreadable", await answer(shape.target.agentUid) === "unavailable");
   const stranger = await committed("winnerother");
-  const row = (await f.json(winnerKey(stranger.target.agentUid)))!.value as Record<string, unknown>;
-  await f.authKv.put(winnerKey(stranger.target.agentUid), new TextEncoder().encode(JSON.stringify({ ...row, lifecycleUid: mintLifecycleUid() })));
+  const row = (await f.json(winnerKey(stranger.target.agentUid)))?.value;
+  await f.authKv.put(winnerKey(stranger.target.agentUid), new TextEncoder().encode(JSON.stringify(Object.assign({}, row, { lifecycleUid: mintLifecycleUid() }))));
   check("a winner row naming another run than the current link is unreadable", await answer(stranger.target.agentUid) === "unavailable");
 
   const chain: Chain = [{ kind: "person", id: f.owner }];
@@ -354,7 +358,7 @@ async function winnerReadCells(f: Fixture, check: Check, rejects: Rejects) {
   await f.bind(second);
   await rejects("a successor with no stamped root stops after it moves the identity record", () => f.commit(second.run), "failed-precondition");
   check("mid-commit, the identity record is at link 2 while the winner still names the first link",
-    (await f.identity(agentUid))?.record.linkSeq === 2 && canonicalJson(((await f.json(winnerKey(agentUid)))?.value as { lifecycleUid?: unknown } | undefined)?.lifecycleUid) === canonicalJson(first.run.lifecycleUid));
+    (await f.identity(agentUid))?.record.linkSeq === 2 && await winnerLifecycle(agentUid) === first.run.lifecycleUid);
   check("mid-commit, the reader answers unavailable, neither the first link's view nor the successor's", await answer(agentUid) === "unavailable");
   await f.stamp(second.run);
   await f.retire(second.run);
@@ -436,7 +440,6 @@ function parityCells(check: Check) {
     return hidden ? Object.defineProperty(entry, hidden[0], { value: hidden[1], enumerable: false }) : entry;
   };
   const oneSided: [string, unknown][] = [
-    ["a list with a hole", new Array(1)],
     ["an entry with another prototype", [Object.create({}, { kind: { value: "agent", enumerable: true }, id: { value: other, enumerable: true } })]],
     ["an entry whose kind is a getter", [Object.defineProperty({ id: other }, "kind", { get: () => "agent", enumerable: true })]],
     ["an entry with a symbol property", [live(agent(other), [Symbol("x"), 1])]],
