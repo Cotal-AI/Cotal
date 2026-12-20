@@ -31,9 +31,11 @@ const origError = console.error;
 console.error = (...a: unknown[]) => { logged.push(a.map(String).join(" ")); };
 let liveServer = "127.0.0.1:4222";
 let liveInfo: { max_payload: number; tls_required?: boolean } = { max_payload: 1024 * 1024 };
+let liveEncrypted: boolean | undefined = false;
 const broker = {
   get info() { return liveInfo; },
   getServer() { return liveServer; },
+  get protocol() { return { transport: liveEncrypted === undefined ? {} : { isEncrypted: () => liveEncrypted } }; },
   subscribe(_filter: string, opts: { callback: typeof receive }) { receive = opts.callback; return { async drain() {} }; },
   status() { return { stop() {}, async *[Symbol.asyncIterator]() {} }; },
   async flush() {},
@@ -111,32 +113,53 @@ check("the configured-list rule: a remote plaintext broker is not protected, the
   !protectedBroker("nats://broker.example.test:4222", false) && protectedBroker("nats://broker.example.test:4222", true) && protectedBroker("nats://127.0.0.1:4222", false));
 
 // The live connection decides, not the configured list: NATS can reconnect to an advertised peer.
+// The agent's configured list here is loopback, so the remote server below stands for a gossiped one.
 liveServer = "10.1.2.3:4222";
 const remote = await send("mcp-change", mcpArgs);
 liveInfo = { ...liveInfo, tls_required: true };
-const remoteTls = await send("mcp-change", mcpArgs);
+const infoOnly = await send("mcp-change", mcpArgs);
 liveInfo = { max_payload: 1024 * 1024 };
+liveEncrypted = true;
+const remoteTls = await send("mcp-change", mcpArgs);
+liveEncrypted = undefined;
+const unreadable = await send("mcp-change", mcpArgs);
+liveEncrypted = false;
 liveServer = "127.0.0.1:4222";
-check("the agent refuses mcp-change when its live connection moved to a remote plaintext server (control: the same server with TLS reaches the handler)",
-  sealed(remote, "transport") && remote?.error?.outcome === "not-executed" && !!remoteTls && remoteTls.ok, { remote, remoteTls: remoteTls?.ok });
-check("protectedConnection reads the live server and its TLS, and refuses what it cannot read",
-  protectedConnection({ getServer: () => "127.0.0.1:4222" }) && protectedConnection({ getServer: () => "[::1]:4222" })
-  && !protectedConnection({ getServer: () => "10.1.2.3:4222" }) && protectedConnection({ getServer: () => "10.1.2.3:4222", info: { tls_required: true } })
-  && !protectedConnection(undefined) && !protectedConnection({ getServer: () => { throw new Error("closed"); } }));
+const loopPlain = await send("mcp-change", mcpArgs);
+check("the agent refuses mcp-change on a remote plaintext server reached by reconnect, on INFO tls_required alone, and when the transport cannot be read (control: an encrypted transport to that server, and loopback plaintext, reach the handler)",
+  sealed(remote, "transport") && remote?.error?.outcome === "not-executed" && sealed(infoOnly, "transport") && sealed(unreadable, "transport")
+  && !!remoteTls && remoteTls.ok && !!loopPlain && loopPlain.ok, { remote, infoOnly, unreadable, remoteTls: remoteTls?.ok, loopPlain: loopPlain?.ok });
+/** A live connection as the vendored client shows it: `host:port` with no scheme, and the transport behind its protocol handler. */
+const live = (server: string, transport?: unknown) => ({ getServer: () => server, ...(transport === undefined ? {} : { protocol: { transport } }) });
+check("protectedConnection: a wss WebSocket or a TLSSocket to a remote with no tls_required is protected; loopback plaintext is protected",
+  protectedConnection(live("broker.example.test:443", { isEncrypted: () => true }))
+  && protectedConnection(live("10.1.2.3:4222", { isEncrypted: () => true }))
+  && protectedConnection(live("127.0.0.1:4222", { isEncrypted: () => false })) && protectedConnection(live("[::1]:4222")));
+check("protectedConnection refuses a plaintext remote, INFO alone, an unreadable transport, a throwing one and a closed connection",
+  !protectedConnection(live("10.1.2.3:4222", { isEncrypted: () => false }))
+  && !protectedConnection({ ...live("10.1.2.3:4222", { isEncrypted: () => false }), info: { tls_required: true } } as never)
+  && !protectedConnection(live("10.1.2.3:4222", {})) && !protectedConnection(live("10.1.2.3:4222", { isEncrypted: () => { throw new Error("gone"); } }))
+  && !protectedConnection(live("10.1.2.3:4222", { isEncrypted: () => "yes" })) && !protectedConnection(undefined)
+  && !protectedConnection({ getServer: () => { throw new Error("closed"); } }) && !protectedConnection(live("wss://127.0.0.1.example.test:443")));
 
 // The caller's check sits in epPrincipalCall, which every caller passes through.
-const callerNc = (server: string, tls = false) => ({
-  getServer: () => server, info: { max_payload: 1024 * 1024, ...(tls ? { tls_required: true } : {}) },
+const callerNc = (server: string, encryptedSocket?: boolean) => ({
+  getServer: () => server, info: { max_payload: 1024 * 1024 },
+  ...(encryptedSocket === undefined ? {} : { protocol: { transport: { isEncrypted: () => encryptedSocket } } }),
   subscribe: () => { throw new Error("subscribed"); }, publish: () => { throw new Error(`published ${CANARY}`); },
 } as unknown as NatsConnection);
 const sendFrom = async (nc: NatsConnection, args: unknown) => epPrincipalCall(nc, "fixture", { principal, authority: "owner" },
   { endpoint: AGENT_ENDPOINT, command: "mcp-change", contract: AGENT_CONTRACTS["mcp-change"]!, caller, name: "Web", args: args as Record<string, unknown> },
   { deadlineMs: 2000 }).then(() => "sent", (e: unknown) => e);
-const plain = await sendFrom(callerNc("10.1.2.3:4222"), mcpArgs);
-const loop = await sendFrom(callerNc("127.0.0.1:4222"), mcpArgs);
-check("the caller refuses before it sends on a remote plaintext connection; control: on loopback it goes on to send (and the fake refuses the publish)",
+const plain = await sendFrom(callerNc("10.1.2.3:4222", false), mcpArgs);
+const blind = await sendFrom(callerNc("10.1.2.3:4222"), mcpArgs);
+const loop = await sendFrom(callerNc("127.0.0.1:4222", false), mcpArgs);
+const wss = await sendFrom(callerNc("broker.example.test:443", true), mcpArgs);
+check("the caller refuses before it sends on a remote plaintext connection and on one whose transport cannot be read; control: loopback plaintext and an encrypted remote go on to send (and the fake refuses the publish)",
   plain instanceof EpEnvelopeError && plain.message === "refused (transport)" && plain.outcome === "not-executed"
-  && loop instanceof EpEnvelopeError && loop.message === "refused (internal)" && !JSON.stringify({ m: loop.message, d: loop.details }).includes(CANARY), { plain, loop });
+  && blind instanceof EpEnvelopeError && blind.message === "refused (transport)"
+  && loop instanceof EpEnvelopeError && loop.message === "refused (internal)" && !JSON.stringify({ m: loop.message, d: loop.details }).includes(CANARY)
+  && wss instanceof EpEnvelopeError && wss.message === "refused (internal)", { plain, blind, loop, wss });
 const big = await sendFrom(callerNc("127.0.0.1:4222"), { ...mcpArgs, definition: { ...mcpArgs.definition, server: { transport: "stdio", command: "srv", args: Array.from({ length: 60 }, () => "x".repeat(450)) } } });
 check("the caller measures the 24 KiB limit before it sends, with fixed text", big instanceof EpEnvelopeError && big.message === "refused (envelope)", big);
 
