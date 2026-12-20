@@ -1,9 +1,9 @@
-import type { NatsConnection } from "@nats-io/transport-node";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { headers, type NatsConnection } from "@nats-io/transport-node";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { createAccount } from "@nats-io/nkeys";
 import {
-  EpEnvelopeError, contractDigest, createEndpointStreams, mintLifecycleUid, parseLedgerRow, serviceEndpointActor, uidReservationKey,
+  EpEnvelopeError, contractDigest, createEndpointStreams, epAuthBucket, mintLifecycleUid, parseLedgerRow, serviceEndpointActor, uidReservationKey,
 } from "@cotal-ai/core";
 import { finalizeAgentMint, markLedgerRowRevoked, stageAgentMint, credRowKey, enumerateAgentFamily } from "../src/credential-ledger.js";
 import { activateLifecycle, openLifecycleRegistry, registryScanner, registryStores, type LifecycleRegistry } from "../src/lifecycle-registry.js";
@@ -45,8 +45,10 @@ async function plainRoot(reg: LifecycleRegistry, actor: string, revoke: boolean)
 
 interface Custody { lifecycleUid: string; key: string; digest: string; holder: string }
 
+interface SeedOptions { reservation: boolean; mirrorDigest?: string; marked?: boolean; credentialId?: string }
+
 /** A service UID reservation and its native root row, written as the custody writer writes them. */
-async function seedCustody(reg: LifecycleRegistry, options: { reservation: boolean; mirrorDigest?: string }): Promise<Custody> {
+async function seedCustody(reg: LifecycleRegistry, options: SeedOptions): Promise<Custody> {
   const { authKv, recordsKv, space } = registryStores(reg);
   const lifecycleUid = mintLifecycleUid(), instanceId = mintLifecycleUid(), endpoint = "org.example.scan";
   const accountPublicKey = createAccount().getPublicKey();
@@ -56,12 +58,12 @@ async function seedCustody(reg: LifecycleRegistry, options: { reservation: boole
     assignment: { owner: OWNER, actor, endpoint, instanceId, duty: "serve" },
     creation: { operationId: mintLifecycleUid(), requestDigest: contractDigest({ scan: lifecycleUid }) },
   };
-  const digest = contractDigest(reservation), holder = `${OWNER}.${actor}`, credentialId = mintLifecycleUid();
+  const digest = contractDigest(reservation), holder = `${OWNER}.${actor}`, credentialId = options.credentialId ?? mintLifecycleUid();
   if (options.reservation) await recordsKv.put(uidReservationKey(lifecycleUid), enc.encode(JSON.stringify(reservation)));
-  const key = credRowKey(lifecycleUid, credentialId);
-  const row = { credentialId, holderPrincipal: holder, lifecycleUid, sourceChain: ["root"], state: "active", exp: Date.now() + 60_000,
-    serviceCustody: { v: 1, uidDigest: options.mirrorDigest ?? digest } };
-  await authKv.put(key, enc.encode(JSON.stringify(row)));
+  const key = `cred.${lifecycleUid}.${credentialId}`;
+  const row = { credentialId, holderPrincipal: holder, lifecycleUid, sourceChain: ["root"], state: "active", exp: Date.now() + 60_000 };
+  const body = options.marked === false ? row : { ...row, serviceCustody: { v: 1, uidDigest: options.mirrorDigest ?? digest } };
+  await authKv.put(key, enc.encode(JSON.stringify(body)));
   return { lifecycleUid, key, digest, holder };
 }
 
@@ -107,7 +109,8 @@ async function checkRootRefusals(nc: NatsConnection, check: Check): Promise<void
   check("G17-c a custody row whose mirror names another reservation refuses failed-precondition", mirror?.code === "failed-precondition");
 
   const garbled = await openSpace(nc, "scan-bad-plain");
-  await registryStores(garbled).authKv.put(credRowKey(mintLifecycleUid(), mintLifecycleUid()), enc.encode('{"junk":1}'));
+  const { mapping: { lifecycleUid: junkUid } } = await activateLifecycle(garbled, { owner: OWNER, actor: "scan1", managerInstance: "scan-manager" });
+  await registryStores(garbled).authKv.put(credRowKey(junkUid, mintLifecycleUid()), enc.encode('{"junk":1}'));
   const plain = await refusal(() => enumerateRootRows(garbled));
   check("G17-c a row neither parser takes refuses failed-precondition", plain?.code === "failed-precondition" && plain.message.includes("neither an agent-family root nor a service-native root"));
   const control = await openSpace(nc, "scan-clean");
@@ -197,6 +200,186 @@ async function checkSealed(nc: NatsConnection, reg: LifecycleRegistry, check: Ch
   check("G17-h control: the existing stage scan on the same scanner still answers", Array.isArray(await scanner.scanStageFamily()));
 }
 
+const FRESH_AGENTS = ["e", "f", "g", "h", "i", "j", "k"].map(ch => `ag_${ch.repeat(26)}`);
+
+async function checkUnmarkedAndMarked(nc: NatsConnection, check: Check): Promise<void> {
+  const unmarked = await openSpace(nc, "scan-unmarked");
+  await plainRoot(unmarked, "scan1", false);
+  check("G17-j control: an ordinary lifecycle with an unmarked root enumerates", (await enumerateRootRows(unmarked)).roots.length === 1);
+  await seedCustody(unmarked, { reservation: true, marked: false });
+  const noMarker = await refusal(() => enumerateRootRows(unmarked));
+  check("G17-j a row under a service reservation without the serviceCustody marker refuses failed-precondition",
+    noMarker?.code === "failed-precondition" && noMarker.message.includes("no serviceCustody marker"));
+
+  const ordinary = await openSpace(nc, "scan-marked-ordinary");
+  const plain = await plainRoot(ordinary, "scan1", false);
+  check("G17-j control: the same ordinary lifecycle enumerates before its row is marked", (await enumerateRootRows(ordinary)).roots.length === 1);
+  const { authKv } = registryStores(ordinary);
+  const row: Record<string, unknown> = JSON.parse(dec.decode((await authKv.get(plain.key))!.value));
+  await authKv.put(plain.key, enc.encode(JSON.stringify({ ...row, serviceCustody: { v: 1, uidDigest: contractDigest("elsewhere") } })));
+  const marked = await refusal(() => enumerateRootRows(ordinary));
+  check("G17-j a serviceCustody marker on a row of an ordinary reservation refuses failed-precondition",
+    marked?.code === "failed-precondition" && marked.message.includes("has no service reservation"));
+}
+
+async function checkDescendants(nc: NatsConnection, check: Check): Promise<void> {
+  const reg = await openSpace(nc, "scan-descend");
+  const root = await plainRoot(reg, "scan1", false);
+  const holderPrincipal = `${OWNER}.scan1`, exp = Date.now() + 60_000;
+  const derived: string[] = [];
+  for (const sourceChain of [["session.sidone"], ["root", "session.sidtwo"]]) {
+    derived.push((await stageAgentMint(reg, { lifecycleUid: root.lifecycleUid, credentialId: mintLifecycleUid(), holderPrincipal, sourceChain, exp })).rowKey);
+  }
+  const handleId = mintLifecycleUid(), handleKey = credRowKey(root.lifecycleUid, handleId);
+  const handleRow = { credentialId: handleId, holderPrincipal, lifecycleUid: root.lifecycleUid, sourceChain: ["handle.k1.h1"], state: "active", exp };
+  await registryStores(reg).authKv.put(handleKey, enc.encode(JSON.stringify(handleRow)));
+  derived.push(handleKey);
+  const all = await enumerateRootRows(reg);
+  check("G17-k roots holds only the row whose lineage is exactly the root", all.roots.length === 1 && all.roots[0]!.key === root.key
+    && all.roots[0]!.row.sourceChain.length === 1 && all.roots[0]!.row.sourceChain[0] === "root");
+  check("G17-k the session and handle rows are returned in descendants and not in roots",
+    all.descendants.length === 3 && derived.every(key => all.descendants.some(d => d.key === key)) && !all.roots.some(r => derived.includes(r.key)));
+  const family = await enumerateAgentFamily(reg, root.lifecycleUid);
+  check("G17-k control: the one-lifecycle family read returns exactly the roots and descendants together",
+    family.length === 4 && [...all.roots, ...all.descendants].every(r => family.some(f => f.key === r.key && f.revision === r.revision)));
+}
+
+async function checkCustodyKeys(nc: NatsConnection, check: Check): Promise<void> {
+  const ok = await openSpace(nc, "scan-ckey-ok");
+  await seedCustody(ok, { reservation: true });
+  check("G17-l control: a service root whose credential id is a lifecycle token enumerates", (await enumerateRootRows(ok)).custody.length === 1);
+  let index = 0;
+  for (const credentialId of ["x", "foo.bar", "a".repeat(300)]) {
+    const reg = await openSpace(nc, `scan-ckey-${index++}`);
+    await seedCustody(reg, { reservation: true, credentialId });
+    const refused = await refusal(() => enumerateRootRows(reg));
+    check(`G17-l a service root keyed by ${JSON.stringify(credentialId.slice(0, 8))} (${credentialId.length} chars) refuses failed-precondition`,
+      refused?.code === "failed-precondition" && refused.message.includes("the service root"));
+  }
+}
+
+function delegatedBody(reg: LifecycleRegistry, agentUid: string, operationId: string): Record<string, unknown> {
+  const plan = planFor(reg, agentUid, operationId, mintLifecycleUid(), "linkd1", 1);
+  const parents = [{ owner: OWNER, actor: "parent1", lifecycleUid: mintLifecycleUid() }];
+  return { v: 1, ...plan, stage: "reserved", custody: { ...plan.custody, originalDelegation: { kind: "delegated", parents, scope: ["ZZZ"], allowSubscribe: ["a"], allowPublish: ["b"] } } };
+}
+
+async function checkJournalBytes(nc: NatsConnection, check: Check): Promise<void> {
+  const reg = await openSpace(nc, "scan-jbytes");
+  const { authKv } = registryStores(reg);
+  const text = JSON.stringify(delegatedBody(reg, AGENT_A, OP_A1)), bytes = enc.encode(text);
+  await authKv.put(`agentlinkjournal.${AGENT_A}.${OP_A1}`, bytes);
+  const found = await enumerateAgentLinkJournals(reg, AGENT_A);
+  check("G17-m control: a delegated journal with valid bytes enumerates", found.length === 1 && found[0]!.journal.custody.originalDelegation.kind === "delegated");
+  const other = JSON.stringify(delegatedBody(reg, AGENT_B, OP_A2)), broken = enc.encode(other);
+  broken[other.indexOf("ZZZ")] = 0xff;
+  check("G17-m the broken fixture is invalid UTF-8 that a replacing decoder reads as U+FFFD", dec.decode(broken).includes("\ufffd"));
+  await authKv.put(`agentlinkjournal.${AGENT_B}.${OP_A2}`, broken);
+  const refused = await refusal(() => enumerateAgentLinkJournals(reg, AGENT_B));
+  check("G17-m a journal with an invalid UTF-8 byte refuses failed-precondition", refused?.code === "failed-precondition");
+}
+
+function journalBody(reg: LifecycleRegistry, agentUid: string): Record<string, unknown> {
+  return { v: 1, ...planFor(reg, agentUid, OP_A1, mintLifecycleUid(), "linkr1", 1), stage: "reserved" };
+}
+
+async function checkJournalRows(nc: NatsConnection, check: Check): Promise<void> {
+  const reg = await openSpace(nc, "scan-jrows");
+  const { authKv } = registryStores(reg);
+  const control = FRESH_AGENTS[6]!;
+  await authKv.put(`agentlinkjournal.${control}.${OP_A1}`, enc.encode(JSON.stringify(journalBody(reg, control))));
+  check("G17-n control: a well-formed journal of a fresh agent enumerates", (await enumerateAgentLinkJournals(reg, control)).length === 1);
+  const base = (index: number): Record<string, unknown> => journalBody(reg, FRESH_AGENTS[index]!);
+  const custody = planFor(reg, FRESH_AGENTS[4]!, OP_A1, mintLifecycleUid(), "linkr1", 1).custody;
+  const cases: Array<[string, unknown]> = [
+    ["a body that is not JSON", "{bad"],
+    ["an owner that is not derived", { ...base(1), owner: "local" }],
+    ["an actor that is not a valid token", { ...base(2), actor: "bad-actor" }],
+    ["a malformed lifecycleUid", { ...base(3), lifecycleUid: "short" }],
+    ["a malformed custody incarnation", { ...base(4), custody: { ...custody, incarnation: "short" } }],
+  ];
+  for (const [index, [name, made]] of cases.entries()) {
+    const agentUid = FRESH_AGENTS[index]!;
+    await authKv.put(`agentlinkjournal.${agentUid}.${OP_A1}`, enc.encode(typeof made === "string" ? made : JSON.stringify(made)));
+    const refused = await refusal(() => enumerateAgentLinkJournals(reg, agentUid));
+    check(`G17-n a journal with ${name} refuses failed-precondition`, refused?.code === "failed-precondition");
+  }
+}
+
+async function checkRowFailures(nc: NatsConnection, check: Check): Promise<void> {
+  const ok = await openSpace(nc, "scan-rowfail-ok");
+  await plainRoot(ok, "scan1", false);
+  await seedCustody(ok, { reservation: true });
+  const both = await enumerateRootRows(ok);
+  check("G17-n control: a space with a valid root and a valid service root enumerates", both.roots.length === 1 && both.custody.length === 1);
+  const marker = enc.encode('{"serviceCustody":{}}');
+  const badKey = await openSpace(nc, "scan-rowfail-key");
+  await registryStores(badKey).authKv.put(`cred.short.${mintLifecycleUid()}`, marker);
+  const shortKey = await refusal(() => enumerateRootRows(badKey));
+  check("G17-n a cred. key whose lifecycle segment is not a lifecycle token refuses failed-precondition", shortKey?.code === "failed-precondition");
+  const reservations: Array<[string, string, string]> = [["scan-rowfail-json", "not json", "a reservation that is not JSON"], ["scan-rowfail-lone", '"\\ud800"', "a reservation holding a lone surrogate"]];
+  for (const [space, body, name] of reservations) {
+    const reg = await openSpace(nc, space);
+    const lifecycleUid = mintLifecycleUid();
+    await registryStores(reg).recordsKv.put(uidReservationKey(lifecycleUid), enc.encode(body));
+    await registryStores(reg).authKv.put(`cred.${lifecycleUid}.${mintLifecycleUid()}`, marker);
+    const refused = await refusal(() => enumerateRootRows(reg));
+    check(`G17-n ${name} refuses failed-precondition`, refused?.code === "failed-precondition");
+  }
+}
+
+async function forge(nc: NatsConnection, reg: LifecycleRegistry, key: string, data: string, fields: Record<string, string>): Promise<void> {
+  const hdr = headers();
+  for (const [name, value] of Object.entries(fields)) hdr.set(name, value);
+  await jetstream(nc).publish(`$KV.${epAuthBucket(reg.space)}.${key}`, enc.encode(data), { headers: hdr });
+}
+
+async function checkRootMarkers(nc: NatsConnection, check: Check): Promise<void> {
+  const cases: Array<[string, string, Record<string, string>]> = [
+    ["KV-Operation DEL with data", "{}", { "KV-Operation": "DEL" }],
+    ["an unknown KV-Operation with data", "{}", { "KV-Operation": "BOGUS" }],
+    ["Nats-Marker-Reason MaxAge with data", "{}", { "Nats-Marker-Reason": "MaxAge" }],
+    ["an unknown Nats-Marker-Reason with data", "{}", { "Nats-Marker-Reason": "Bogus" }],
+  ];
+  let before = true;
+  for (const [index, [name, data, fields]] of cases.entries()) {
+    const reg = await openSpace(nc, `scan-mk-${index}`);
+    await plainRoot(reg, "scan1", false);
+    before = before && (await enumerateRootRows(reg)).roots.length === 1;
+    const key = credRowKey(mintLifecycleUid(), mintLifecycleUid());
+    await forge(nc, reg, key, data, fields);
+    const reached = (await registryScanner(reg).scanCredentialRoots()).some(e => e.key === key && e.data.length > 0);
+    const refused = await refusal(() => enumerateRootRows(reg));
+    check(`G17-o a cred. message carrying ${name} reaches the scan and refuses failed-precondition`, reached && refused?.code === "failed-precondition");
+  }
+  check("G17-o control: each of those spaces enumerates before its marker", before);
+  const reg = await openSpace(nc, "scan-mk-expiry");
+  await plainRoot(reg, "scan1", false);
+  const key = credRowKey(mintLifecycleUid(), mintLifecycleUid());
+  await forge(nc, reg, key, "", { "Nats-Marker-Reason": "MaxAge" });
+  const raw = (await registryScanner(reg).scanCredentialRoots()).find(e => e.key === key);
+  check("G17-o an empty MaxAge marker under cred. reaches the scan as an empty expiry marker", raw?.op === undefined && raw?.markerReason === "MaxAge" && raw.data.length === 0);
+  const rows = await enumerateRootRows(reg);
+  check("G17-o that expiry marker is skipped and the live root still enumerates", rows.roots.length === 1 && rows.descendants.length === 0 && rows.custody.length === 0);
+}
+
+async function checkJournalMarkers(nc: NatsConnection, check: Check): Promise<void> {
+  const reg = await openSpace(nc, "scan-mk-journal");
+  const control = FRESH_AGENTS[6]!;
+  await registryStores(reg).authKv.put(`agentlinkjournal.${control}.${OP_A1}`, enc.encode(JSON.stringify(journalBody(reg, control))));
+  const cases: Array<[string, string, Record<string, string>]> = [
+    ["an empty MaxAge marker", "", { "Nats-Marker-Reason": "MaxAge" }],
+    ["a MaxAge reason with data", "{}", { "Nats-Marker-Reason": "MaxAge" }],
+  ];
+  for (const [index, [name, data, fields]] of cases.entries()) {
+    const agentUid = FRESH_AGENTS[index]!;
+    await forge(nc, reg, `agentlinkjournal.${agentUid}.${OP_A1}`, data, fields);
+    const refused = await refusal(() => enumerateAgentLinkJournals(reg, agentUid));
+    check(`G17-o ${name} under agentlinkjournal. refuses failed-precondition`, refused?.code === "failed-precondition");
+  }
+  check("G17-o control: another agent's well-formed journal still enumerates", (await enumerateAgentLinkJournals(reg, control)).length === 1);
+}
+
 export async function checkClosedLedgerScans(
   nc: NatsConnection,
   check: Check,
@@ -208,4 +391,12 @@ export async function checkClosedLedgerScans(
   await checkRootRefusals(nc, check);
   await checkMarkers(nc, check);
   await checkJournals(nc, check, rejects);
+  await checkUnmarkedAndMarked(nc, check);
+  await checkDescendants(nc, check);
+  await checkCustodyKeys(nc, check);
+  await checkJournalBytes(nc, check);
+  await checkJournalRows(nc, check);
+  await checkRowFailures(nc, check);
+  await checkRootMarkers(nc, check);
+  await checkJournalMarkers(nc, check);
 }
