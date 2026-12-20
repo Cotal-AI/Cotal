@@ -62,10 +62,15 @@ async function attempt(label: string, action: () => Promise<unknown>): Promise<v
  *  for the one name the probe itself picks, the same exact-scope-per-bucket shape those profiles
  *  use (authority-client.ts) and the same ad hoc inline shape the admission-index smoke's own
  *  "operator" connection uses for its stream-protection checks. */
-function custodyGrants(stream: string, bucket: string, connId: string): { publish: string[]; subscribe: string[] } {
+function custodyGrants(buckets: readonly string[], connId: string): { publish: string[]; subscribe: string[] } {
   return {
-    publish: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.${stream}`, `$JS.API.STREAM.INFO.${stream}`,
-      `$JS.API.STREAM.MSG.GET.${stream}`, `$JS.API.STREAM.PURGE.${stream}`, `$KV.${bucket}.>`],
+    publish: ["$JS.API.INFO", ...buckets.flatMap((bucket) => [
+      `$JS.API.STREAM.CREATE.KV_${bucket}`, `$JS.API.STREAM.INFO.KV_${bucket}`,
+      `$JS.API.STREAM.MSG.GET.KV_${bucket}`, `$JS.API.STREAM.PURGE.KV_${bucket}`,
+      // Granted on purpose: the message-delete refusal below must come from the stream's own
+      // deny_delete, and a missing grant would refuse the same call for a different reason.
+      `$JS.API.STREAM.MSG.DELETE.KV_${bucket}`, `$KV.${bucket}.>`,
+    ])],
     subscribe: [`_INBOX_${connId}.>`],
   };
 }
@@ -100,11 +105,15 @@ try {
     if (!fatal) {
       const bucket = `cotal_probe_custody_${account.space}`;
       const stream = `KV_${bucket}`;
+      // The control: the same shape with deny_delete off, so a message delete that is refused on
+      // the custody stream is shown to succeed where only that one flag differs.
+      const controlBucket = `cotal_probe_control_${account.space}`;
+      const controlStream = `KV_${controlBucket}`;
       try {
         const custody = await openAuthorityClient({
           server: fx.servers, space: account.space,
           dataAccount: { pub: account.accountPublicKey, signingSeed: account.auth.account.signingSeed! },
-          label: "kv-defaults-probe-custody", grants: (id) => custodyGrants(stream, bucket, id), log: () => {},
+          label: "kv-defaults-probe-custody", grants: (id) => custodyGrants([bucket, controlBucket], id), log: () => {},
         });
         try {
           const custodyJsm = await jetstreamManager(custody.nc);
@@ -115,10 +124,27 @@ try {
           });
           printStreamInfo(stream, await custodyJsm.streams.info(stream));
           const kv = await new Kvm(custody.nc).open(bucket);
-          await attempt("CREATE", () => kv.create("epoch", "v1"));
+          let created = 0;
+          await attempt("CREATE", async () => { created = await kv.create("epoch", "v1"); });
           await attempt("SECOND PUT", () => kv.put("epoch", "v2"));
           await attempt("DELETE", () => kv.delete("epoch"));
+          await attempt(`MSG DELETE seq ${created}`, () => custodyJsm.streams.deleteMessage(stream, created));
           await attempt("PURGE", () => custodyJsm.streams.purge(stream));
+
+          await custodyJsm.streams.add({
+            name: controlStream, subjects: [`$KV.${controlBucket}.>`],
+            storage: StorageType.File, retention: RetentionPolicy.Limits, max_age: 0, allow_direct: false,
+            ...AUTHORITY_STORE_IMMUTABLE_FLAGS, ...WRITE_ONCE_PER_KEY, deny_delete: false,
+          });
+          printStreamInfo(controlStream, await custodyJsm.streams.info(controlStream));
+          const controlKv = await new Kvm(custody.nc).open(controlBucket);
+          let controlCreated = 0;
+          await attempt("CONTROL CREATE", async () => { controlCreated = await controlKv.create("epoch", "v1"); });
+          await attempt(`CONTROL MSG DELETE seq ${controlCreated}`, () => custodyJsm.streams.deleteMessage(controlStream, controlCreated));
+          const after = await custodyJsm.streams.info(controlStream);
+          console.log(`CONTROL messages after delete = ${after.state.messages}`);
+          const custodyAfter = await custodyJsm.streams.info(stream);
+          console.log(`CUSTODY messages after delete attempt = ${custodyAfter.state.messages}`);
         } finally { await custody.close(); }
       } catch (e) {
         console.log(`SKIPPED custody-shape stream: ${e instanceof Error ? e.message : String(e)}`);
