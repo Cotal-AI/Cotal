@@ -127,9 +127,9 @@ export function retireOnLostReply(
     if (lost !== host.client || host.stopping) return;
     host.acceptanceSuspectUntilBridgeReplaced = true;
     // Once the one recovery is spent, that client can no longer be trusted for `run()`: the seat
-    // ends, as a second bridge close does, with the private tree preserved.
+    // ends, as a second bridge close does, and its private tree stops like every other seat exit.
     if (host.bridgeRecoveryUsed) {
-      writeJcodeDiagnostic("[cotal-jcode] a session steer's reply was lost after the one connection recovery; ending the seat and preserving the private Jcode tree\n");
+      writeJcodeDiagnostic("[cotal-jcode] a session steer's reply was lost after the one connection recovery; ending the seat as a second bridge close does\n");
       void end();
       return;
     }
