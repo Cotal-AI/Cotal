@@ -1,7 +1,7 @@
 // The Linux package update proof's receipt: three parts graded apart, from fixed words only.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { authorityWord, gradeReceipt } from './linux-package-update-grade.mjs';
+import { authorityWord, gradeReceipt, receiptFails } from './linux-package-update-grade.mjs';
 
 // Exports a pending product adds are loaded inside each test, so a missing one fails that test alone.
 const grade = () => import('./linux-package-update-grade.mjs');
@@ -1084,6 +1084,42 @@ test('the proof opens the watch before the move can start, stops it after the fi
   assert.ok(proof.indexOf('switchSeen.stop();') > grid, 'held through the fixed grid');
   assert.ok(proof.includes("op: 'status-watch'"));
   assert.ok(proof.includes('gradeReceipt({ route, authority, install, rows, queued, journal, managerLog, ...(withSeat ? { reapCauses, seatFaults: faults, watch: switchSeen.result() } : {})'));
+});
+
+// The receipt says what the watch could not see. Text only: no verdict changes.
+const heldNote = '(c) note: the watch reports one push per generation state change; a seat replaced and restored within a single state would not be observed';
+const droppedNote = n => `(c) note: the watch dropped after ${n} switch push(es); nothing after the drop was observed`;
+const notes = lines => lines.filter(text => text.startsWith('(c) note: the watch'));
+test('a held watch with switch rows prints what one push per state change cannot see, and nothing else', async () => {
+  const rows = [pushed(-3, { generation: 'preparing' }), pushed(-1, { generation: 'verifying' })];
+  const lines = gradeReceipt(timer({ rows: quiet, watch: { word: 'watch held', rows } }));
+  assert.deepEqual(notes(lines), [heldNote]);
+  assert.match(line(lines, 'c'), /: PASS$/);
+  assert.ok(lines.indexOf(heldNote) > lines.indexOf(line(lines, 'c')), 'printed with the verdict');
+  assert.equal(receiptFails(lines), false, 'a note never fails the receipt');
+  const failed = gradeReceipt(timer({ rows: quiet, watch: { word: 'watch held', rows: rows.map(item => ({ ...item, seatLifecycle: 'changed' })) } }));
+  assert.deepEqual(notes(failed), [heldNote], 'graded from watch rows, whatever the verdict');
+  assert.match(line(failed, 'c'), failing('seat lifecycle changed at -3 s (watch)'), 'the verdict is unchanged');
+});
+
+test('a watch that dropped after switch pushes prints how many, and what it did not see', async () => {
+  const one = gradeReceipt(timer({ rows: quiet, watch: { word: 'watch dropped', rows: [pushed(-3, { generation: 'preparing' })] } }));
+  assert.deepEqual(notes(one), [droppedNote(1)]);
+  assert.match(line(one, 'c'), /: PASS$/, 'the verdict is unchanged');
+  const two = gradeReceipt(timer({ rows: quiet, watch: { word: 'watch dropped', rows: [pushed(-3, { generation: 'preparing' }), pushed(-1, { generation: 'verifying' })] } }));
+  assert.deepEqual(notes(two), [droppedNote(2)]);
+});
+
+test('no watch note on the other paths', async () => {
+  assert.deepEqual(notes(gradeReceipt(timer())), [], 'no watch');
+  assert.deepEqual(notes(gradeReceipt(timer({ watch: { word: 'watch held', rows: [] } }))), [], 'held, but no switch push: not graded from watch rows');
+  for (const word of ['watch dropped', 'unread']) {
+    const lines = gradeReceipt(timer({ watch: { word, rows: [] } }));
+    assert.deepEqual(notes(lines), [], `${word} before any switch push`);
+    assert.match(line(lines, 'c'), /: NOT PROVEN \(switch watch (?:dropped|unread) before any switch push\)$/);
+  }
+  assert.deepEqual(notes(gradeReceipt(timer({ rows: quiet, watch: { word: 'unread', rows: [pushed(-3, { generation: 'preparing' })] } }))), [], 'unread with rows');
+  assert.deepEqual(notes(gradeReceipt({ ...timer({ watch: { word: 'watch held', rows: [pushed(-3, { generation: 'preparing' })] } }), route: 'cli', authority: 'user' })), [], 'no (c) on a route with no seat');
 });
 
 // A status answer that carried no agents field is counted on its own line, apart from continuity, so its return shows.
