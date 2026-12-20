@@ -5,12 +5,12 @@
 import { HarnessError, type AnyApiEvent, type ApiEvent, type JcodeClient } from "@1jehuang/jcode-sdk";
 import { jcodeTurnCondition } from "./host-support.js";
 import { settleNative } from "./turn-ledgers.js";
+import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
 /** `turn_done` as Jcode's bridge sends it. SDK 1.1.0 declares only `session_id`; from 1.6.0 Jcode adds
  *  `success` and `stop_reason`, and every served release adds `pending_soft_interrupts` when some are
  *  still queued. */
 type TurnDone = { session_id: string; success?: boolean; stop_reason?: unknown; pending_soft_interrupts?: number };
-import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 
 export function watchTurnEvents(
   connected: JcodeClient,
@@ -58,7 +58,9 @@ export function watchTurnEvents(
   // A terminal turn can fail or stop without a busy status. The stop names the session even when the
   // following error does not. Keep it until turn_done, without changing admission state.
   connected.on("turn_stopped", (event: AnyApiEvent) => {
-    if (event.ev !== "turn_stopped" || hostState.hostRun || !hostState.sessionId || event.session_id !== hostState.sessionId) return;
+    if (event.ev !== "turn_stopped" || !hostState.sessionId || event.session_id !== hostState.sessionId) return;
+    // A host run's stop settles the carry it took (`settleHostRun`); its own run closes from run().
+    if (hostState.hostRun) return void (hostState.hostRunEnd && (hostState.hostRunEnd.stopped = true));
     nativeStop = { sessionId: hostState.sessionId, reason: String(event.reason) };
     if (event.reason === "failure")
       tuiTurnError = { sessionId: hostState.sessionId, error: new Error("Jcode reported that the terminal turn failed.") };
@@ -99,6 +101,11 @@ export function watchTurnEvents(
       // sends a failed turn's error just before its turn_done, so closing here would close that turn
       // as finished.
       if (!hostState.hostRun) endNativeTurn(event as TurnDone);
+      else if (hostState.hostRunEnd) {
+        const done = event as TurnDone;
+        hostState.hostRunEnd.stopped ||= done.success === false;
+        hostState.hostRunEnd.pending = done.pending_soft_interrupts ?? 0;
+      }
       tuiTurnError = nativeStop = undefined;
       idle();
     }

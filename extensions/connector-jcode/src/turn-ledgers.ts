@@ -16,6 +16,7 @@ export interface NativeLedger {
 }
 
 type Ledgers = Pick<HostTurnState, "surfacedIds" | "native" | "hostRun">;
+type RunLedgers = Ledgers & Pick<HostTurnState, "hostCarry" | "hostRunEnd">;
 type Settler = Pick<MeshAgent, "drainInboxDeliveries" | "releaseInFlight">;
 
 const settleKeys = (agent: Settler, keys: string[], ack: boolean): void => {
@@ -37,6 +38,38 @@ export function promoteAccepted(host: Ledgers, agent: Settler, keys: readonly st
 
 /** Whether either ledger holds `key`. */
 export const acceptedKey = (host: Ledgers, key: string): boolean => host.surfacedIds.includes(key) || host.native.ids.includes(key);
+
+/** A host run is dispatched. Jcode injects the soft interrupts it still holds queued into that run's
+ *  turn, so a carry held now becomes the run's: its keys join the run's ledger, and the run's end
+ *  settles them. A steer accepted later into the carried turn follows them. */
+export function takeCarry(host: RunLedgers): void {
+  const carried = host.native;
+  host.hostCarry = carried.ids;
+  host.hostRunEnd = {};
+  if (!carried.ids.length) return;
+  host.surfacedIds.push(...carried.ids.filter((key) => !host.surfacedIds.includes(key)));
+  carried.ids = [];
+  carried.outcome = "carry";
+  host.native = { ids: [] };
+}
+
+/** A host run ended well: its ledger is acked, except the carry it took, which its end settles as a
+ *  native end's: released on a stop, carried again when soft interrupts are still queued. */
+export function settleHostRun(host: RunLedgers, agent: Settler): void {
+  const carried = new Set(host.hostCarry);
+  const end = host.hostRunEnd;
+  host.hostCarry = [];
+  host.hostRunEnd = undefined;
+  const committed = host.surfacedIds;
+  host.surfacedIds = [];
+  const keep = end?.stopped ? undefined : (end?.pending ?? 0) > 0 ? "carry" : "ack";
+  const own = committed.filter((key) => !carried.has(key));
+  const taken = committed.filter((key) => carried.has(key));
+  if (keep === "carry") host.native.ids.push(...taken);
+  else settleKeys(agent, taken, keep === "ack");
+  if (own.length) agent.drainInboxDeliveries(own);
+  agent.releaseInFlight(own);
+}
 
 /** The native turn ended, or the seat lets its deliveries go: acked, released, or carried to the
  *  next native turn, which then holds them. Later turns start a ledger of their own. Says whether
