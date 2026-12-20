@@ -1895,7 +1895,7 @@ console.log("the attach snapshot does not override newer activity (AN1)");
   await tick();
   check("control: an attached notice on an idle seat leaves it idle", !s.hostState.turnActive && s.hostState.nativeTurn !== true,
     { turnActive: s.hostState.turnActive, nativeTurn: s.hostState.nativeTurn });
-  await s.drive();
+  void s.drive();
   await tick();
   check("control: and the queued host work is driven", s.hostState.driving && s.client.sent.some((x) => x.content.includes("Q")), s.client.sent.map((x) => x.content));
   s.client.sent[0]?.finish();
@@ -1907,7 +1907,7 @@ console.log("the attach snapshot does not override newer activity (AN1)");
   const s = seat();
   s.hostState.briefed = true;
   s.dm("Q");
-  await s.drive();
+  void s.drive();
   await tick();
   check("control: the queued host work is sent and acknowledged", s.client.sent.some((x) => x.content.includes("Q")) && s.hostState.driving, s.client.sent.map((x) => x.content));
   // As Jcode refuses a send while its session runs a turn: a session error with no reply_to.
