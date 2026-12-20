@@ -12,7 +12,7 @@ import {
   openLifecycleRegistry, readLifecycleHeadForOperation, registryStores, retireGate, setCurrentRootCredential, type LifecycleRegistry,
 } from "../src/lifecycle-registry.js";
 import {
-  bindAgentLinkIncarnation, commitAgentLinkAtRootMint, copyAgentChain, readAgentLinkJournal, recordAgentLinkWinner,
+  bindAgentLinkIncarnation, commitAgentLinkAtRootMint, readAgentLinkJournal, recordAgentLinkWinner,
   reserveAgentLinkJournal,
 } from "../src/agent-link-authority.js";
 import { assertChainAgrees, readAgentChain } from "../src/agent-link-reader.js";
@@ -190,16 +190,19 @@ async function pendingLinkCells(f: Fixture, check: Check, rejects: Rejects): Pro
   check("the stopped link left its chain record and identity record and no winner",
     record !== undefined && id !== undefined && record.revision < id.revision &&
     (await readAgentLinkJournal(f.reg, p.target))?.row.stage === "bound" && await f.json(`agentlinkwinner.${agentUid}`) === undefined);
+  check("the reader returns nothing for a first link whose winner is not recorded", await readAgentChain(f.reg, agentUid) === undefined);
   await f.stamp(p.run);
   await f.commit(p.run);
-  check("the retry adopts both records and writes the winner",
+  check("an exact retry adopts the identity row and the chain record and writes the winner",
     (await f.json(agentChainKey(agentUid)))?.revision === record?.revision && (await f.identity(agentUid))?.revision === id?.revision &&
     await f.json(`agentlinkwinner.${agentUid}`) !== undefined);
+  check("the reader returns the record once the winner is recorded",
+    canonicalJson((await readAgentChain(f.reg, agentUid))?.startChain) === canonicalJson(chain));
   return { agentUid, chain };
 }
 
 /** The control: a plan with no chain records none, as on main. */
-async function chainlessCells(f: Fixture, check: Check) {
+async function chainlessCells(f: Fixture, check: Check): Promise<string> {
   const agentUid = mintAgentUid();
   const p = await f.planFor("chainnone", agentUid, 0, 1);
   await f.bind(p);
@@ -207,11 +210,11 @@ async function chainlessCells(f: Fixture, check: Check) {
   await f.commit(p.run);
   check("a first link whose plan carries no chain writes no chain record and commits",
     await f.json(agentChainKey(agentUid)) === undefined && (await f.identity(agentUid))?.record.linkSeq === 1);
-  return { agentUid, run: p.run };
+  return agentUid;
 }
 
 /** Cell 55 (later link): a chain is never carried past the first link, and a successor leaves the record alone. */
-async function laterLinkCells(f: Fixture, check: Check, rejects: Rejects, first: { agentUid: string; chain: Chain; run: Run }): Promise<Run> {
+async function laterLinkCells(f: Fixture, check: Check, rejects: Rejects, first: { agentUid: string; chain: Chain; run: Run }): Promise<void> {
   const recorded = await f.json(agentChainKey(first.agentUid));
   await f.retire(first.run);
   const second = await f.planFor("chainsecond", first.agentUid, (await f.identity(first.agentUid))!.revision, 2);
@@ -224,7 +227,6 @@ async function laterLinkCells(f: Fixture, check: Check, rejects: Rejects, first:
   const after = await f.json(agentChainKey(first.agentUid));
   check("a successor link commits linkSeq 2", (await f.identity(first.agentUid))?.record.linkSeq === 2);
   check("a successor leaves the chain record as it was", after?.revision === recorded?.revision && canonicalJson(after?.value) === canonicalJson(recorded?.value));
-  return second.run;
 }
 
 /** A different record already at the key is a conflict, and the identity record is not written. */
@@ -239,19 +241,151 @@ async function foreignRecordCells(f: Fixture, check: Check, rejects: Rejects) {
   check("the refused first link wrote no identity record", await f.identity(agentUid) === undefined);
 }
 
+/** The fence on a first link: its plan agrees on sequence and revision, and nothing is written for a link that is not its ID's reserved first link. */
+async function fenceCells(f: Fixture, check: Check, rejects: Rejects, chainless: string) {
+  const chain: Chain = [{ kind: "person", id: f.owner }];
+  const written = async (agentUid: string) => ({
+    chain: await f.json(agentChainKey(agentUid)) !== undefined, reserve: await f.json(`agentlinkreserve.${agentUid}`) !== undefined,
+  });
+  const untouched = async (agentUid: string) => { const w = await written(agentUid); return !w.chain && !w.reserve; };
+
+  const poisoned = mintAgentUid();
+  await rejects("a plan at link 1 that expects an identity revision of 1 is refused", async () =>
+    reserveAgentLinkJournal(f.reg, (await f.planFor("fenceseqa", poisoned, 1, 1, chain)).plan), "failed-precondition");
+  await rejects("a plan at link 2 that expects no identity record is refused", async () =>
+    reserveAgentLinkJournal(f.reg, (await f.planFor("fenceseqb", poisoned, 0, 2)).plan), "failed-precondition");
+  check("the refused plans left no reservation and no chain for the unused ID", await untouched(poisoned));
+  const free = await f.planFor("fenceseqc", poisoned, 0, 1, chain);
+  await f.bind(free);
+  await f.stamp(free.run);
+  await f.commit(free.run);
+  check("the same ID is still free: a clean first link writes its chain", canonicalJson((await f.json(agentChainKey(poisoned)))?.value) ===
+    canonicalJson({ v: 1, agentUid: poisoned, startChain: chain }));
+
+  const chainlessRevision = (await f.identity(chainless))!.revision;
+  await rejects("a chain-carrying plan for an ID that committed a chainless first link is refused", async () =>
+    reserveAgentLinkJournal(f.reg, (await f.planFor("fencestatea", chainless, chainlessRevision, 1, chain)).plan), "failed-precondition");
+  check("the committed chainless ID gained no chain record", await f.json(agentChainKey(chainless)) === undefined);
+
+  const planted = mintAgentUid();
+  const other = await f.planFor("fenceplanta", mintAgentUid(), 0, 1);
+  await f.bind(other);
+  await f.stamp(other.run);
+  await f.commit(other.run);
+  const foreign = (await f.identity(other.target.agentUid))!.record;
+  await f.authKv.put(agentIdentityKey(planted), new TextEncoder().encode(JSON.stringify({ ...foreign, agentUid: planted })));
+  const behind = await f.planFor("fenceplantb", planted, 0, 1, chain);
+  await f.bind(behind);
+  await f.stamp(behind.run);
+  await rejects("a first link finding another identity row for its ID is refused", () => f.commit(behind.run), "failed-precondition");
+  check("the refused first link wrote no chain record and no winner",
+    await f.json(agentChainKey(planted)) === undefined && await f.json(`agentlinkwinner.${planted}`) === undefined);
+
+  const moved = mintAgentUid();
+  const stolen = await f.planFor("fencemovea", moved, 0, 1, chain);
+  await f.bind(stolen);
+  await f.stamp(stolen.run);
+  await f.authKv.put(`agentlinkreserve.${moved}`, new TextEncoder().encode(canonicalJson({ v: 1, ...other.target, agentUid: moved })));
+  await rejects("a first link whose ID is reserved for another link is refused", () => f.commit(stolen.run), "failed-precondition");
+  check("the refused first link wrote no chain record and no identity record",
+    await f.json(agentChainKey(moved)) === undefined && await f.identity(moved) === undefined);
+}
+
+/** A chainless first link finds the chain key empty: a record, a deletion marker and garbage bytes each refuse. */
+async function chainlessFenceCells(f: Fixture, check: Check, rejects: Rejects) {
+  const shapes: [string, (agentUid: string) => Promise<unknown>][] = [
+    ["a chain record", agentUid => f.authKv.put(agentChainKey(agentUid), new TextEncoder().encode(JSON.stringify({ v: 1, agentUid, startChain: [] })))],
+    ["a deletion marker", agentUid => f.authKv.delete(agentChainKey(agentUid))],
+    ["bytes that are not a record", agentUid => f.authKv.put(agentChainKey(agentUid), new Uint8Array([0xff, 0x00, 0x7b]))],
+  ];
+  for (const [index, [name, plant]] of shapes.entries()) {
+    const agentUid = mintAgentUid();
+    await plant(agentUid);
+    const p = await f.planFor(`fencenone${index}`, agentUid, 0, 1);
+    await f.bind(p);
+    await f.stamp(p.run);
+    await rejects(`a chainless first link finding ${name} at its chain key is refused`, () => f.commit(p.run), "failed-precondition");
+    check(`the refused chainless first link finding ${name} wrote no identity record and no winner`,
+      await f.identity(agentUid) === undefined && await f.json(`agentlinkwinner.${agentUid}`) === undefined);
+  }
+  const clean = mintAgentUid();
+  const control = await f.planFor("fencenonec", clean, 0, 1);
+  await f.bind(control);
+  await f.stamp(control.run);
+  await f.commit(control.run);
+  check("the control: a chainless first link with an empty chain key commits", (await f.identity(clean))?.record.linkSeq === 1 &&
+    await f.json(`agentlinkwinner.${clean}`) !== undefined && await f.json(agentChainKey(clean)) === undefined);
+}
+
+/** The reader answers for a committed link only: no winner, a winner that is not the current link, and a marked or bad winner. */
+async function winnerReadCells(f: Fixture, check: Check, rejects: Rejects) {
+  const answer = (agentUid: string) => readAgentChain(f.reg, agentUid).then(() => "returned", e => e instanceof EpEnvelopeError ? e.code : "other");
+  const committed = async (actor: string, chain?: Chain) => {
+    const p = await f.planFor(actor, mintAgentUid(), 0, 1, chain);
+    await f.bind(p);
+    await f.stamp(p.run);
+    await f.commit(p.run);
+    return p;
+  };
+  const control = await committed("winnerread", [{ kind: "person", id: f.owner }]);
+  check("a committed winner returns the identity record and its chain", (await readAgentChain(f.reg, control.target.agentUid))?.startChain?.length === 1);
+
+  const winnerKey = (agentUid: string) => `agentlinkwinner.${agentUid}`;
+  const marked = await committed("winnermarked");
+  await f.authKv.delete(winnerKey(marked.target.agentUid));
+  check("a winner row with a deletion marker is unreadable", await answer(marked.target.agentUid) === "unavailable");
+  const bad = await committed("winnerbad");
+  await f.authKv.put(winnerKey(bad.target.agentUid), new Uint8Array([0xff, 0x00]));
+  check("a winner row with bad bytes is unreadable", await answer(bad.target.agentUid) === "unavailable");
+  const shape = await committed("winnershape");
+  await f.authKv.put(winnerKey(shape.target.agentUid), new TextEncoder().encode("[]"));
+  check("a winner row of the wrong shape is unreadable", await answer(shape.target.agentUid) === "unavailable");
+  const stranger = await committed("winnerother");
+  const row = (await f.json(winnerKey(stranger.target.agentUid)))!.value as Record<string, unknown>;
+  await f.authKv.put(winnerKey(stranger.target.agentUid), new TextEncoder().encode(JSON.stringify({ ...row, lifecycleUid: mintLifecycleUid() })));
+  check("a winner row naming another run than the current link is unreadable", await answer(stranger.target.agentUid) === "unavailable");
+
+  const chain: Chain = [{ kind: "person", id: f.owner }];
+  const first = await committed("windowfirst", chain);
+  const { agentUid } = first.target;
+  check("before a successor starts, the reader returns the first link's view", (await readAgentChain(f.reg, agentUid))?.identity.linkSeq === 1);
+  await f.retire(first.run);
+  const second = await f.planFor("windowsecond", agentUid, (await f.identity(agentUid))!.revision, 2);
+  await f.bind(second);
+  await rejects("a successor with no stamped root stops after it moves the identity record", () => f.commit(second.run), "failed-precondition");
+  check("mid-commit, the identity record is at link 2 while the winner still names the first link",
+    (await f.identity(agentUid))?.record.linkSeq === 2 && canonicalJson(((await f.json(winnerKey(agentUid)))?.value as { lifecycleUid?: unknown } | undefined)?.lifecycleUid) === canonicalJson(first.run.lifecycleUid));
+  check("mid-commit, the reader answers unavailable, neither the first link's view nor the successor's", await answer(agentUid) === "unavailable");
+  await f.stamp(second.run);
+  await f.retire(second.run);
+  check("a successor whose gate retired stays unavailable", await answer(agentUid) === "unavailable");
+}
+
 function codeOf(fn: () => void): string {
   try { fn(); return "none"; } catch (e) { return e instanceof EpEnvelopeError ? e.code : "other"; }
 }
 
 /** Cell 55 (disagreement): the record is read with its identity, kept after revocation, and a differing row is unavailable. */
 async function readerCells(f: Fixture, check: Check, withChain: { agentUid: string; chain: Chain }, without: string) {
+  const { agentUid } = withChain;
   const read = await readAgentChain(f.reg, withChain.agentUid);
   check("the reader returns the identity record with its chain",
     read?.identity.agentUid === withChain.agentUid && canonicalJson(read.startChain) === canonicalJson(withChain.chain));
   check("an ID with no chain record reads none", (await readAgentChain(f.reg, without))?.startChain === undefined);
-  check("a row chain that differs from the record is unavailable", codeOf(() => assertChainAgrees(withChain.chain, [])) === "unavailable");
-  check("a row with no chain against a recorded chain is unavailable", codeOf(() => assertChainAgrees(withChain.chain, undefined)) === "unavailable");
-  check("a row chain equal to the record passes", codeOf(() => assertChainAgrees(withChain.chain, withChain.chain)) === "none");
+  const agrees = (rowChain: unknown) => codeOf(() => assertChainAgrees(agentUid, withChain.chain, rowChain));
+  const copy = () => withChain.chain.map(entry => ({ ...entry }));
+  check("a row chain that differs from the record is unavailable", agrees([]) === "unavailable");
+  check("a row with no chain against a recorded chain is unavailable", agrees(undefined) === "unavailable");
+  check("a row chain equal to the record passes", codeOf(() => assertChainAgrees(agentUid, withChain.chain, withChain.chain)) === "none");
+  check("an equal plain copy of the record passes", agrees(copy()) === "none");
+  const head = copy()[0]!, tail = copy()[1]!;
+  check("a row chain with a hole is unavailable", agrees(new Array(withChain.chain.length)) === "unavailable" && agrees([undefined, tail]) === "unavailable");
+  check("a row chain with a hole in place of an entry is unavailable", agrees(Object.assign(new Array(2), { 1: tail })) === "unavailable");
+  check("a row chain entry with an extra field is unavailable", agrees([{ ...head, note: "x" }, tail]) === "unavailable");
+  check("a row chain entry with inherited fields is unavailable", agrees([Object.create(head), tail]) === "unavailable");
+  check("a row chain entry with a getter is unavailable",
+    agrees([Object.defineProperty({ id: head.id }, "kind", { get: () => head.kind, enumerable: true }), tail]) === "unavailable");
+  check("a row chain that is a getter list is unavailable", agrees(Object.defineProperty([head, tail], 0, { get: () => head, enumerable: true })) === "unavailable");
 }
 
 /** Cell 55: the chain stays readable once its identity record is revoked. */
@@ -263,19 +397,11 @@ async function revokedReadCell(f: Fixture, check: Check, subject: { agentUid: st
     read?.identity.state === "revoked" && canonicalJson(read.startChain) === canonicalJson(subject.chain));
 }
 
-/** Cell 55 (pre-release ID): a copy from the row's chain, only while the first link is the current committed link. */
-async function copyCells(f: Fixture, check: Check, rejects: Rejects, chainless: { agentUid: string; run: Run }, past: { first: Run; second: Run }) {
-  const chain: Chain = [{ kind: "agent", id: mintAgentUid() }, { kind: "person", id: f.owner }];
-  const revision = await copyAgentChain(f.reg, chainless.run, chain);
-  check("a first link committed before chain records gets a copy of its row's chain",
-    canonicalJson((await f.json(agentChainKey(chainless.agentUid)))?.value) === canonicalJson({ v: 1, agentUid: chainless.agentUid, startChain: chain }));
-  await rejects("an ID past its first link gets no copy", () => copyAgentChain(f.reg, past.second, chain), "failed-precondition");
-  await rejects("a first link that is not the current link gets no copy", () => copyAgentChain(f.reg, past.first, chain), "failed-precondition");
-  await rejects("a second copy with another chain conflicts", () => copyAgentChain(f.reg, chainless.run, []), "conflict");
-  check("a second copy with the same chain is accepted", await copyAgentChain(f.reg, chainless.run, chain) === revision);
-}
-
-/** The parity cell: core's chain parser and the managed row's chain check accept and refuse the same cases. */
+/**
+ * The parity cell: for JSON-decoded input, which carries no prototype, accessor or hole, core's chain
+ * parser and the managed row's chain check accept and refuse the same cases. The cases only a live
+ * object can express are listed apart, where the two differ.
+ */
 function parityCells(check: Check) {
   const uid = `ag_${"a".repeat(26)}`, other = `ag_${"b".repeat(26)}`, third = `ag_${"c".repeat(26)}`;
   const person = `u_${"d".repeat(26)}`;
@@ -286,7 +412,8 @@ function parityCells(check: Check) {
     ["a person alone", [human(person)], true],
     ["a person before the last entry", [human(person), agent(other)], false],
     ["a repeated agent", [agent(other), agent(other)], false],
-    ["a repeated person", [human(person), human(person)], false],
+    ["two persons, the first not last", [human(person), human(person)], false],
+    ["a repeated agent before a last person, which reaches the duplicate check", [agent(other), agent(other), human(person)], false],
     ["the record's own agent", [agent(other), agent(uid)], false],
     ["an entry with an extra field", [{ ...agent(other), note: "x" }], false],
     ["an entry with no id", [{ kind: "agent" }], false],
@@ -304,6 +431,22 @@ function parityCells(check: Check) {
     const row = accepts(() => assertRecordedStartChain({ startChain: chain, agentUid: uid }, "managed-agent"));
     check(`chain parity: ${name} is ${expected ? "accepted" : "refused"} by core and by the managed row check`, core === expected && row === expected);
   }
+  const live = (fields: object, hidden?: [string | symbol, unknown]) => {
+    const entry = { ...fields };
+    return hidden ? Object.defineProperty(entry, hidden[0], { value: hidden[1], enumerable: false }) : entry;
+  };
+  const oneSided: [string, unknown][] = [
+    ["a list with a hole", new Array(1)],
+    ["an entry with another prototype", [Object.create({}, { kind: { value: "agent", enumerable: true }, id: { value: other, enumerable: true } })]],
+    ["an entry whose kind is a getter", [Object.defineProperty({ id: other }, "kind", { get: () => "agent", enumerable: true })]],
+    ["an entry with a symbol property", [live(agent(other), [Symbol("x"), 1])]],
+    ["an entry with a hidden extra property", [live(agent(other), ["note", "x"])]],
+  ];
+  for (const [name, chain] of oneSided) {
+    const core = accepts(() => parseAgentStartChain(chain, uid));
+    const row = accepts(() => assertRecordedStartChain({ startChain: chain, agentUid: uid }, "managed-agent"));
+    check(`chain one-sided: ${name} is refused by core and accepted by the managed row check, which reads JSON-decoded input`, !core && row);
+  }
 }
 
 export async function checkAgentLinkChain(nc: NatsConnection, check: Check, rejects: Rejects): Promise<void> {
@@ -311,10 +454,12 @@ export async function checkAgentLinkChain(nc: NatsConnection, check: Check, reje
   const first = await firstLinkCells(f, check, rejects);
   const pending = await pendingLinkCells(f, check, rejects);
   const chainless = await chainlessCells(f, check);
-  const secondRun = await laterLinkCells(f, check, rejects, first);
+  await laterLinkCells(f, check, rejects, first);
   await foreignRecordCells(f, check, rejects);
-  await readerCells(f, check, first, chainless.agentUid);
-  await copyCells(f, check, rejects, chainless, { first: first.run, second: secondRun });
+  await fenceCells(f, check, rejects, chainless);
+  await chainlessFenceCells(f, check, rejects);
+  await readerCells(f, check, first, chainless);
+  await winnerReadCells(f, check, rejects);
   await revokedReadCell(f, check, pending);
   parityCells(check);
 }
