@@ -94,7 +94,7 @@ class FakeClient extends EventEmitter {
 
 /** A seat over the shipped turn closures. `eventsOn` gives it an event holder that settles a moment
  *  later, as the real host's does, so `drive()` awaits it before it claims the session. */
-function seat(eventsOn = false) {
+function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Promise<unknown> = (operation) => operation()) {
   const client = new FakeClient();
   const outcomes: string[] = [];
   const closes: string[] = [];
@@ -154,7 +154,7 @@ function seat(eventsOn = false) {
     agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
     closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
     unansweredSteers: new Set(), releaseUnansweredSteers: () => {}, oweAcceptanceDebt: () => {},
-    withExclusiveDispatch: (operation: () => Promise<unknown>) => operation(), onceAccepted,
+    withExclusiveDispatch: gate, onceAccepted,
     heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: () => {}, reserveForHandover: () => () => {},
     stopPrivateJcode: refuseCall, launchPrivateJcode: refuseCall, shutdown: refuseCall,
     ERROR_RETRY_INITIAL_MS: 1_000, ERROR_RETRY_GIVE_UP: 8, relayTurnCondition: () => {}, BRIDGE_RECOVERY_RETRY_MS: 1_000,
@@ -171,7 +171,7 @@ function seat(eventsOn = false) {
   const dm = (text: string) => inbox.push({ id: text, recvKey: text, ts: Date.now(), fromId: "u_peer.peer", fromName: "peer", kind: "dm", mentionsMe: false, historical: false, text } as InboxItem);
   const stop = () => { hostState.stopping = true; };
   const frame = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev === "error" ? "harness_error" : ev, { ev, session_id: SESSION, ...extra });
-  return { client, outcomes, closes, activity, hostState, dispatcher, drive: turns.drive, queue, dm, stop, frame };
+  return { client, outcomes, closes, activity, hostState, dispatcher, drive: turns.drive, turnBusy: turns.turnBusy, queue, dm, stop, frame };
 }
 
 console.log("Jcode owner's turn");
@@ -317,6 +317,22 @@ console.log("a turn's run closes with the turn's outcome");
   s.frame("session_status", { status: "busy" });
   s.frame("turn_done");
   check("an error frame between turns does not fail the next turn", JSON.stringify(s.closes) === '["finished"]', s.closes);
+  s.stop();
+}
+{
+  // A request's late reply, as the SDK emits an error reply after its waiter timed out (V4).
+  const s = seat();
+  s.frame("session_status", { status: "busy" });
+  s.hostState.surfacedIds = ["accepted-1"];
+  s.frame("error", { code: "unknown_session", message: "not attached", reply_to: 42 });
+  check("a late unknown_session reply leaves the accepted ledger as it was", JSON.stringify(s.hostState.surfacedIds) === '["accepted-1"]', s.hostState.surfacedIds);
+  s.frame("turn_done");
+  check("and does not fail the TUI turn", JSON.stringify(s.closes) === '["finished"]', s.closes);
+  s.closes.length = 0;
+  s.frame("session_status", { status: "busy" });
+  s.frame("error", { code: "internal", message: "provider refused" });
+  s.frame("turn_done");
+  check("control: an error frame with no reply_to during a TUI turn is still that turn's error", s.closes.length === 1 && /provider refused$/.test(s.closes[0]!), s.closes);
   s.stop();
 }
 
@@ -541,6 +557,48 @@ console.log("a session steer the bridge has not answered holds queued work (J2)"
   check("control: with no steer in flight, the queued command runs at once", s.client.compacts.length === 1);
   s.client.compacts[0]!();
   await tick();
+  s.stop();
+}
+
+console.log("a steer hold alone never opens the automatic steer, and a gated send rechecks it (V2)");
+{
+  let held = 0;
+  const waiters: Array<() => void> = [];
+  // The dispatch gate is busy with another send; a steer takes the hold while this one waits there.
+  let open!: () => void;
+  let busyGate = true;
+  const gate = async (operation: () => Promise<unknown>) => {
+    if (busyGate) { busyGate = false; await new Promise<void>((res) => { open = res; }); }
+    return operation();
+  };
+  const s = seat(false, gate);
+  s.hostState.sessionSteerHold = {
+    inFlight: () => held, idle: () => {}, onChange: () => {},
+    settled: async (ms: number) => held === 0 || new Promise<boolean>((res) => { waiters.push(() => res(true)); setTimeout(() => res(false), ms); }),
+  };
+  s.queue({ text: "owner words", images: [] });
+  const driving = s.drive();
+  await tick();
+  held = 1;
+  open();
+  await tick();
+  check("a selected owner turn that met a steer's hold at the gate sends nothing", s.client.sent.length === 0);
+  held = 0;
+  for (const w of waiters.splice(0)) w();
+  await tick(60);
+  check("it runs once the steer settles", s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words"), s.client.sent.map((x) => x.content));
+  s.client.sent[0]?.finish();
+  await driving.catch(() => undefined);
+  await tick();
+  s.stop();
+}
+{
+  const s = seat();
+  s.hostState.sessionSteerHold = { inFlight: () => 1, settled: async () => true, idle: () => {}, onChange: () => {} };
+  check("with only a hold, the automatic steer stays closed", !s.turnBusy());
+  s.frame("session_status", { status: "busy" });
+  check("control: during a native turn it is open, so a directed DM is still steered in", s.turnBusy());
+  s.frame("turn_done");
   s.stop();
 }
 

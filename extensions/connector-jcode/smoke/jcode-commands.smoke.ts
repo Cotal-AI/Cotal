@@ -24,6 +24,7 @@ import { CommandRefused, OptionLane, optionFlags, type AgentCommand, type AgentT
 import { emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { SessionSteerLane } from "../../connector-core/src/session-steer-lane.js";
 import { jcodeCommands, JCODE_OPTIONS_UNSUPPORTED } from "../src/commands.js";
+import { registerSteerReplies } from "../src/steer-replies.js";
 import type { HostTurnState } from "../src/host-turns.js";
 
 let passed = 0;
@@ -320,6 +321,8 @@ console.log("Jcode session-steer through the shipped command adapter");
     async request(r: Record<string, unknown>) { this.written.push(r); return { v: 1, ev: "ok" }; }
   }
   const steerClient = new SteerClient();
+  // Registered as the shipped client is, through the registration `connectSteerClient` uses.
+  registerSteerReplies(steerClient as unknown as JcodeClient);
   type Daemon = { reason(): string | undefined; release(): string | undefined };
   const proved: Daemon = { reason: () => undefined, release: () => "1.11.8" };
   const foreign: Daemon = { reason: () => "the Jcode daemon 4242 on the bridge's socket was not started by this launch", release: () => undefined };
@@ -327,9 +330,11 @@ console.log("Jcode session-steer through the shipped command adapter");
     client: steerClient, sessionId: "session_1", turnActive: false, driving: false, reconnecting: false, stopping: false,
     jcodeRelease: "1.11.8", ...(ownDaemon ? { ownDaemon } : {}),
   }) as unknown as Parameters<typeof jcodeCommands>[0];
-  const steer = async (ownDaemon: Daemon | undefined, key: string) => {
+  let lastSeat: Parameters<typeof jcodeCommands>[0] | undefined;
+  const steer = async (ownDaemon: Daemon | undefined, key: string, client: EventEmitter = steerClient) => {
     const lane = new SessionSteerLane();
-    const open = lane.attach(jcodeCommands(seat(ownDaemon), async () => {}).sessionSteer, true);
+    lastSeat = { ...seat(ownDaemon), client } as unknown as Parameters<typeof jcodeCommands>[0];
+    const open = lane.attach(jcodeCommands(lastSeat, async () => {}).sessionSteer, true);
     const served = open.served();
     const answer = open.send({ text: "look at the tests too", key, caller: "u_alice.web", lifecycle: "l1", runtime: "rt1", self: false, deadlineMs: 20_000, receivedAt: performance.now() });
     for (let i = 0; i < 20; i++) await Promise.resolve();
@@ -345,6 +350,13 @@ console.log("Jcode session-steer through the shipped command adapter");
   check("an attached 1.11.8 session with its daemon proved serves, and writes one soft_interrupt",
     ok.served && sent.length === 1 && sent[0]?.req === "soft_interrupt" && sent[0]?.session_id === "session_1" && typeof id === "string"
     && okAnswer.ok && okAnswer.output.state === "turn-started", { served: ok.served, sent, okAnswer });
+  check("its request settled: the seat holds nothing", lastSeat?.sessionSteerHold?.inFlight() === 0);
+
+  // An unregistered client is refused, and no hold is left.
+  const stray = new SteerClient();
+  const strayAnswer = await (await steer(proved, "key-000000000009", stray)).answer;
+  check("a client with no request observer is refused before any write, and no hold is left",
+    !strayAnswer.ok && strayAnswer.code === "unimplemented" && stray.written.length === 0 && lastSeat?.sessionSteerHold?.inFlight() === 0, strayAnswer);
 
   const mark = steerClient.written.length;
   const bad = await steer(foreign, "key-000000000002");

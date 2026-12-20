@@ -326,8 +326,10 @@ connector waits the full 10 s: the SDK's own request timeout is not an answer. O
 `ok`, is unknown. A seat that is stopping refuses before it writes. The request runs until the
 bridge answers it, even after the 10 s answer, and until then the seat counts as busy and its
 presence does not show `idle`. When the SDK's own request time passes unanswered, the seat stays busy
-until Jcode reports the correlated reply, the session idle or the connection closes. Queued work
-waits while a request is unanswered. A stop waits at most 1 s for requests already written, so the
+until the correlated reply comes, Jcode reports the session idle after the write, or the connection
+closes. An idle report ends the hold only; it says nothing about whether the words arrived, and a
+correlated reply inside the 10 s answer still hands over. Queued work, and inbox messages that would
+otherwise be steered in, wait while a request is unanswered and no turn runs. A stop waits at most 1 s for requests already written, so the
 ordered teardown fits the runtime's grace. A repeat under a key is a lookup and sends nothing. The words show in
 Jcode's record as the owner's own message.
 

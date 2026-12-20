@@ -55,9 +55,12 @@ class FakeClient extends EventEmitter {
   /** The late-reply observer of the last request, as `withLateReply` holds it after an SDK timeout. */
   late: ((reply: ServerFrame) => void) | undefined;
   disposed = 0;
+  /** As a client `registerSteerReplies` never saw: the observer throws before any write. */
+  unregistered = false;
 }
 /** Stands in for `withLateReply`: the fake client has no SDK transport to correlate ids on. */
 const fakeLateReply = ((client: FakeClient, write: () => Promise<unknown>, settle: (reply: ServerFrame) => void) => {
+  if (client.unregistered) throw new Error("jcode connector: steer client has no request observer");
   let disposed = false;
   const request = write().catch((e: unknown) => {
     if (!disposed && e instanceof HarnessError && e.code === "timeout") client.late = settle;
@@ -71,7 +74,7 @@ function rig(own: string | undefined = undefined) {
   let daemon = own;
   let release: string | undefined = "1.11.8";
   const s = jcodeSessionSteer(host, { reason: () => daemon, release: () => (daemon === undefined ? release : undefined) }, fakeLateReply);
-  return { client, host, s, setDaemon: (v: string | undefined) => { daemon = v; }, setRelease: (v: string | undefined) => { release = v; } };
+  return { client, host, s, setDaemon: (v: string | undefined) => { daemon = v; }, setRelease: (v: string | undefined) => { release = v; }, timeOut: undefined as (() => void) | undefined };
 }
 function send(r: ReturnType<typeof rig>, id = "k1") {
   const ctrl = new AbortController();
@@ -248,10 +251,10 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   check("after an SDK timeout the request still holds the seat, and its late reply is observed", r.s.inFlight() === 1 && r.client.late !== undefined && a.answer() === undefined);
   r.client.late!({ v: 1, ev: "ok", reply_to: 7 } as unknown as ServerFrame);
   await flush();
-  check("a late correlated ok hands over and releases the hold", a.handed() && r.s.inFlight() === 0 && a.answer() === undefined && r.client.disposed === 1);
+  check("a late correlated ok hands over and releases the hold", a.handed() && r.s.inFlight() === 0 && a.answer() === undefined);
   r.client.emit("event", ev("D"));
   await flush();
-  check("control: a later injection still answers inserted", (a.answer() as SessionSteerSignal)?.state === "inserted");
+  check("control: a later injection still answers inserted, and the observer ends with the lane", (a.answer() as SessionSteerSignal)?.state === "inserted" && r.client.disposed === 1);
 }
 {
   const r = rig();
@@ -268,6 +271,53 @@ function send(r: ReturnType<typeof rig>, id = "k1") {
   o.client.emit("event", { v: 1, ev: "ok", reply_to: 99 });
   await flush();
   check("control: a reply frame the observer was not given changes nothing", o.s.inFlight() === 1);
+}
+
+// ── an idle report after the write ends the hold, also one before the SDK timeout (V1) ──
+{
+  const r = rig();
+  r.client.reply = () => new Promise((_, rej) => { r.timeOut = () => rej(new HarnessError("timeout", "no reply within 2000ms")); });
+  send(r);
+  await flush();
+  r.s.idle();
+  check("idle while the SDK still waits keeps the hold: its reply may still come", r.s.inFlight() === 1);
+  r.timeOut!();
+  await flush();
+  check("then the SDK timeout releases it at once", r.s.inFlight() === 0);
+  const o = rig();
+  o.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
+  send(o);
+  await flush();
+  check("control: a timeout with no idle report holds", o.s.inFlight() === 1);
+  o.s.idle();
+  check("control: the idle report that comes then releases it", o.s.inFlight() === 0);
+}
+
+// ── the reply observer lives until the lane ends (V3) ──
+{
+  const r = rig();
+  r.client.reply = () => Promise.reject(new HarnessError("timeout", "x"));
+  const a = send(r);
+  await flush();
+  const late = r.client.late;
+  r.s.idle();
+  check("timeout, then idle: the hold ends and the observer stays", r.s.inFlight() === 0 && r.client.late === late && late !== undefined && r.client.disposed === 0);
+  r.client.emit("event", { v: 1, ev: "ok", reply_to: 99 });
+  await flush();
+  check("control: a reply with another reply_to changes nothing", !a.handed());
+  late!({ v: 1, ev: "ok", reply_to: 7 } as unknown as ServerFrame);
+  await flush();
+  check("a correlated ok inside the deadline then hands over", a.handed());
+}
+
+// ── a steer never keeps a hold it cannot release (V5) ──
+{
+  const r = rig();
+  r.client.unregistered = true;
+  const a = send(r);
+  await flush();
+  check("a client with no request observer is refused unserved, with no write and no hold",
+    a.answer() instanceof SessionSteerUnserved && r.client.requests.length === 0 && r.s.inFlight() === 0 && r.client.listenerCount("event") === 0, String(a.answer()));
 }
 
 // ── writing a steer shows the seat busy (J2) ──
