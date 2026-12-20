@@ -642,7 +642,7 @@ async function submittedSeat() {
     unsurfaceTurns: (ids: readonly string[]) => { for (const id of ids) { const t = b.turns.get(id); if (t) t.surfaced = false; } },
   };
   let drives = 0;
-  const abandon = (match?: { session: unknown; inboxId: unknown }) => execution === "submitted" &&
+  const abandon = (match?: { session: unknown; inboxId: unknown }) => execution !== "submitted" ? undefined :
     submitted.abandon(agent, () => { execution = undefined; return b.gate.submissionAbandoned(); }, match);
   const seat = {
     agent: {} as never, safeStatus: async () => {}, completeTurn: async () => {}, ack: () => {}, abandon: () => {},
@@ -790,6 +790,72 @@ function deliverySeat() {
   await b.gate.turnEnded();
   await settleAll();
   check("control: delivery, then the execution's end, yields the goal done once", JSON.stringify(b.yielded) === '["goal-B:done"]', b.yielded);
+}
+
+// ── no prompt is posted while a deferred turn end is unwritten (Z1) ──
+{
+  // A ends while a steer send holds its boundary; B is submitted and abandoned before the steer
+  // settles; C's drive starts, and the steer settles during C's take.
+  const yielded: string[] = [];
+  const turns = new Map<string, { goalId: string; surfaced: boolean }>([["goal-A", { goalId: "goal-A", surfaced: true }]]);
+  let status: string | undefined = "working";
+  const presence = new AgentPresence({
+    _status: () => status as never, set_status: (v) => { status = v as string; }, _stopping: () => false, quiesced: () => false,
+    activeTurns: () => turns as never, config: () => ({}) as never,
+    presence: () => ({ setStatus: async () => {}, setCondition: async () => {} }) as never,
+    log: () => {}, requireConnected: async () => {},
+    yieldTurn: (async (st: string, o: { turn?: string }) => { yielded.push(`${o.turn}:${st}`); turns.delete(o.turn!); return { ok: true }; }) as never,
+  });
+  let inFlight = 1;
+  const gate = new IdleGate(() => inFlight, () => presence.setStatus("idle"), (st) => presence.resetStatus(st));
+  await presence.setStatus("working");
+  await gate.turnEnded();
+  // B abandoned with the steer still in flight: A's end stays deferred.
+  await gate.submissionAbandoned();
+  // C's drive, as plugin2's: the gate is asked at the last step before the post.
+  const posted: string[] = [];
+  let redrives = 0;
+  const driveC = () => {
+    if (gate.holdsEnd(() => { redrives++; driveC(); })) return;
+    posted.push("C");
+    turns.set("goal-C", { goalId: "goal-C", surfaced: true });
+  };
+  driveC();
+  check("C's drive meets A's deferred end and posts nothing", posted.length === 0);
+  // The steer settles during C's take: A's end is written now.
+  inFlight = 0;
+  gate.settled(undefined);
+  await settleAll();
+  check("once A's end is written, C is posted, driven by that write", JSON.stringify(posted) === '["C"]' && redrives === 1, { posted, redrives });
+  check("A's boundary yields A's turns only", JSON.stringify(yielded) === '["goal-A:done"]', yielded);
+  await presence.setStatus("working");
+  await gate.turnEnded();
+  await settleAll();
+  check("C's turns yield once, at C's own end", JSON.stringify(yielded) === '["goal-A:done","goal-C:done"]', yielded);
+}
+{
+  // Control: with nothing deferred, the gate holds nothing.
+  const gate = new IdleGate(() => 0, async () => {}, async () => {});
+  check("control: no deferred end, no write: the gate holds no prompt", !gate.holdsEnd(() => {}));
+}
+
+// ── a delivered prompt is sent, whatever its POST answer (Z3) ──
+{
+  // As plugin2's commit: the delivery clears the boot text or the mention flag of the prompt it sent.
+  const flags = { bootPrompt: "BOOT" as string | undefined, pendingMention: true };
+  const s1 = new SubmittedPrompt();
+  s1.posted("ses_R", "msg_boot", [], () => {}, () => { flags.bootPrompt = undefined; });
+  s1.delivered("ses_R", "msg_boot");
+  s1.clear(); // the POST then fails
+  check("a delivered boot prompt whose POST then fails has cleared its boot text", flags.bootPrompt === undefined);
+  const s2 = new SubmittedPrompt();
+  s2.posted("ses_R", "msg_nudge", [], () => {}, () => { flags.pendingMention = false; });
+  s2.delivered("ses_R", "msg_nudge");
+  check("the same for a mention nudge's flag", flags.pendingMention === false);
+  const s3 = new SubmittedPrompt();
+  let cleared = 0;
+  s3.posted("ses_R", "msg_x", [], () => {}, () => { cleared++; });
+  check("control: before delivery nothing is cleared", cleared === 0);
 }
 
 // ── the boundary a cancellation lets out is written before the next prompt is posted (U16) ──

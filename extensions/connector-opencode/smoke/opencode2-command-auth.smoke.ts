@@ -961,7 +961,7 @@ try {
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
   check("presence advertises the supported owner methods and native action read-back",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: true }), row?.agentEndpoint);
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: true, sessionSteer: true, steerReach: "next-request", steerAs: "user" }), row?.agentEndpoint);
 
   const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId! };
   const [accounts, empty, failed, nativeSibling] = await Promise.all([
