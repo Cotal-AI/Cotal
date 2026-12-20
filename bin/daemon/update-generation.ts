@@ -16,6 +16,9 @@ export function legacyMachineConnectionVersion(version: string): boolean {
   return process.platform === "linux" && (version === "0.192.0" || version === "0.193.1");
 }
 
+/** How long an update waits for the installed background service with no progress. */
+export const DAEMON_GENERATION_WAIT_MS = 120_000;
+
 /** Test hooks: the installed-service check, the daemon query and the wait bound. */
 interface GenerationWaitProbe {
   readonly installed?: () => boolean;
@@ -174,7 +177,7 @@ function hostedRestartFailure(stops: ReadonlyMap<string, number>): { note: strin
 
 async function observeConvergence(paths: DaemonPaths, version: string, probe: GenerationWaitProbe, expectedSpaces?: readonly string[]): Promise<DaemonStatus | undefined> {
   const query = probe.query ?? queryDaemon;
-  const bound = probe.timeoutMs ?? 120_000;
+  const bound = probe.timeoutMs ?? DAEMON_GENERATION_WAIT_MS;
   const seconds = Math.round(bound / 1000);
   const waitLine = daemonWaitLine(version, seconds, !expectedSpaces);
   if (!probe.quiet) console.log(waitLine);

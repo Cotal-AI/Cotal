@@ -447,6 +447,19 @@ Manager state and asks you to inspect `cotal daemon status` and the recorded use
 the connection, then run `cotal update` again. A machine without a recorded daemon service keeps
 the existing update path.
 
+An update can also start while the background service is already moving itself to a version a
+package manager installed, which the service does on its own. During that switch the service answers
+every request that would change something with
+`the daemon worker is changing or unavailable; the request was not started`. The update waits for the
+switch to finish and sends the request again, printing
+`machine daemon: waiting for the background service to finish switching versions` once with its
+wait in seconds. The refusal says the request was never started, so sending it again cannot repeat
+an effect. If the service is still switching after 120 seconds, the update stops and reports
+`the background service is still switching versions or its worker is unavailable after <n>s`
+followed by what the service's status says about its pending generation, and asks you to run
+`cotal daemon status`. Every other refusal, such as a held seat or an activation already in
+progress, still ends the update at once.
+
 After an upgrade, `up`, `down` and the `service` verbs still control the stack members and
 first-party service instances an earlier release recorded, even when that release declared their
 adapter differently, as long as each runs under the stop policy its adapter declares now. A

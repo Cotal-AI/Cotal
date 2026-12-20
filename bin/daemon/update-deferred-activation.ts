@@ -6,6 +6,7 @@ import { daemonPaths } from "./endpoint.js";
 import { targetExecutionPreinstall } from "./execution-preinstall-client.js";
 import { daemonServeArgv, restartInstalled } from "./install.js";
 import { legacyMachineConnectionNotice, legacyMachineConnectionVersion, waitForInstalledDaemonGeneration } from "./update-generation.js";
+import { whileWorkerSwitches } from "./update-switch-wait.js";
 import { assertUpdateDaemon, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { legacyStopConsentHint, linuxUpdateStopConsent, waitForLegacySeats } from "./update-watcher-admission.js";
 
@@ -95,7 +96,7 @@ export async function activateDeferredUpdate(entry: string, version: string, fla
     }
     assertUpdateDaemon(daemon, paths);
     try {
-      await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
+      await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart" }));
       assertUpdateDaemon(daemon, paths);
       if (!consent && !pendingActivation(entry, version)) return false;
       if (!unchanged()) return report("the installed release changed during the update. Retry `cotal update --self`.");
