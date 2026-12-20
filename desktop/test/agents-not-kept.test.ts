@@ -7,10 +7,10 @@ const receipt: AppUpdateReceipt = {
   reason: "2 agent(s) are running, and this update couldn't keep them running. Nothing was changed. Stop them and choose Retry. Details: unknown op",
 };
 
-test("a1: an update that couldn't keep the running agents says so, and is still retried automatically", () => {
+test("a1 (changed): an update that couldn't keep the running agents says so, and is still retried automatically", () => {
   assert.equal(appliedUpdateSummary(receipt, "1.0.0", undefined, true),
-    "Cotal 1.1.0 wasn't installed because the update couldn't keep your running agents going. Nothing changed. Cotal installs it by itself once no agent is running and this window is closed.");
+    "Cotal 1.1.0 wasn't installed because the update couldn't keep your running agents going. Cotal installs it by itself once no agent is running and this window is closed.");
   assert.equal(appliedUpdateSummary(receipt, "1.0.0", undefined, false),
-    "Cotal 1.1.0 wasn't installed because the update couldn't keep your running agents going. Nothing changed. Try again once no agent is running.");
+    "Cotal 1.1.0 wasn't installed because the update couldn't keep your running agents going. Try again once no agent is running.");
   assert.equal(occupiedUpdateReceipt(receipt, undefined, "1.1.0"), receipt);
 });

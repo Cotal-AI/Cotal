@@ -353,6 +353,49 @@ async function proveResumeService() {
 }
 const idleManagerProof = process.env.WIN_UPDATER_IDLE_MANAGER === '1';
 const automaticAgentRetryProof = process.env.WIN_UPDATER_AUTOMATIC_AGENT_RETRY === '1';
+const keepAgentsProof = process.env.WIN_UPDATER_KEEP_AGENTS === '1';
+/** A copy of the installed node.exe outside the installation, for a seat with no program under it. */
+function outsideNode() {
+  const copy = join(process.env.RUNNER_TEMP, 'outside-installation', 'node.exe');
+  mkdirSync(dirname(copy), { recursive: true });
+  if (!existsSync(copy)) writeFileSync(copy, readFileSync(node));
+  return copy;
+}
+async function managerTaskCount() {
+  const raw = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "@(Get-ScheduledTask -TaskName 'cotal-manager-*' -ErrorAction SilentlyContinue).Count"]);
+  return Number(raw.trim());
+}
+async function seatAnswers(label, pid) {
+  const status = await until(`${label}: seat listed`, () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.some(row => row.space === fixture.space && row.state === 'read' && row.agents.some(agent => agent.name === 'upgrade_fixture')));
+  const agent = status.result.agents.find(row => row.space === fixture.space).agents.find(item => item.name === 'upgrade_fixture');
+  const peer = await fixture.openPeer();
+  assert.equal(await peer.exchangeMessage(agent.id, `hosted-update:${label}`), `${pid}:hosted-update:${label}`, `${label}: the seat answers a request`);
+}
+/** w1b: a seat with no program under the installation, which is not today's Claude Code seat, is kept through the update. */
+async function proveKeptSeatUpdate(processBirth) {
+  const started = await seat.spawn(manager.instanceId);
+  seatStarted = true;
+  const seatBirth = await processBirth(started.pid);
+  assert.ok(seatBirth, 'Actual PTY child birth must be readable');
+  await seatAnswers('kept-before', started.pid);
+  record('a seat with no program under the installation, before update', { pid: started.pid, birth: seatBirth, manager: manager.instanceId, node: outsideNode() });
+  await ui('settings');
+  await ui('click', 'check-updates');
+  await until('kept seat candidate', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9'));
+  await submitUpdate('kept seat');
+  const setup = await until('kept seat setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && typeof value.code === 'number');
+  record('a seat with no program under the installation, setup result', { setup });
+  assert.equal(setup.code, 0, `A seat with no program under the installation must be kept: ${JSON.stringify(setup)}`);
+  assert.equal(setup.outcome, 'updated');
+  assert.equal(installed(), '0.164.9');
+  assert.equal(await processBirth(started.pid), seatBirth, 'The kept seat is the same process');
+  const ready = await until('N1 service adopts the same Manager instance', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready'
+    && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === manager.instanceId));
+  assert.equal(await managerTaskCount(), 1, 'Exactly one cotal-manager task');
+  await seatAnswers('kept-after', started.pid);
+  record('a seat with no program under the installation, kept through the update', { service: ready.result.pid, seat: started.pid });
+  writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, keptSeat: { setup, seat: started.pid, manager: manager.instanceId } }, null, 2));
+}
 async function managerTaskProcesses() {
   const prefix = `${installDir}\\daemon\\mr\\`.replaceAll("'", "''");
   const script = `$rows=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${prefix}',[StringComparison]::OrdinalIgnoreCase) } | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine); ConvertTo-Json -InputObject $rows -Compress`;
@@ -539,7 +582,8 @@ proof: try {
   const { createFixtureSpace } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-space.mjs')).href);
   const { installFixtureSeat } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-seat.mjs')).href);
   fixture = await createFixtureSpace({ root: join(root, 'occupied'), machineHome: workspace.homeCotalDir(), runtime, node, env });
-  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: idleManagerProof });
+  // A seat that echoes can show it still answers after the update; the automatic retry case never asks it.
+  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node: keepAgentsProof ? outsideNode() : node, env, cwd: fixture.participant, space: fixture.space, echo: !automaticAgentRetryProof });
   const startManagerScript = `
     import { pathToFileURL } from 'node:url';
     const { openVerified, readLine } = await import(pathToFileURL(${JSON.stringify(join(runtime, 'dist/daemon/client.js'))}).href);
@@ -574,6 +618,10 @@ proof: try {
     const idle = status.result.managers.find(item => item.space === fixture.space);
     assert.ok(idle?.pid && idle.instanceId);
     await proveIdleManagerUpdate(idle, processBirth);
+    break proof;
+  }
+  if (keepAgentsProof) {
+    await proveKeptSeatUpdate(processBirth);
     break proof;
   }
 
@@ -760,7 +808,10 @@ proof: try {
   await ui('click', 'restart-update');
   assert.equal(existsSync(serviceReleased), false, 'The service portrait must still be held at the Restart press');
 
-  const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'refused' && value.code === 20);
+  // w1a (changed): the fixture seat runs the installed node.exe, so the agents can't be kept and setup changes nothing.
+  const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20, agents not kept', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && typeof value.code === 'number');
+  assert.equal(occupiedSetup.code, 20, JSON.stringify(occupiedSetup));
+  assert.equal(occupiedSetup.outcome, 'agents-not-kept', JSON.stringify(occupiedSetup));
   assert.ok(existsSync(readJobsExited), 'read jobs were confirmed empty before installer handoff');
   assert.equal(occupiedSetup.activeAgents, 1);
   const postOccupiedApp = await until('N app relaunched visible after occupied setup refusal', () => ui('describe'), value => value.visible === true && value.pid !== preOccupiedApp.pid && value.birth !== preOccupiedApp.birth);
@@ -768,6 +819,7 @@ proof: try {
   const postOccupiedDaemon = (await call('daemon', 'status')).result;
   assert.equal(postOccupiedDaemon.pid, occupiedDaemon.pid, 'Service N PID must survive occupied setup refusal');
   assert.equal(await processBirth(started.pid), seatBirth, 'Occupied seat process must survive setup refusal');
+  await seatAnswers('not-kept-after', started.pid);
   const occupiedReceipt = { schema: 1, from: occupiedSetup.fromVersion ?? '0.164.8', target: occupiedSetup.toVersion, phase: 'failed', reopen: true, code: occupiedSetup.code, outcome: occupiedSetup.outcome, blocking: occupiedSetup.blocking, continuity: occupiedSetup.continuity };
   const expectedOccupied = appliedUpdateSummary(occupiedReceipt, installed(), postOccupiedDaemon, true);
   assert.ok(expectedOccupied, 'The shipped update summary must describe the refused receipt');

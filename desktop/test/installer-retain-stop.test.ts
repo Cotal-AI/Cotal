@@ -14,8 +14,12 @@ const SEATS = 'hosted Manager for work holds 2 active seat(s): alpha, beta';
 type Answer = { ok: true; result?: Record<string, unknown> } | { ok: false; code: string; message: string } | { socketError: string } | 'close' | 'silent' | 'stray';
 type Script = Record<string, Answer | Answer[]>;
 
-/** One prepare run. Each request op takes its next scripted answer; requests and task actions are recorded. */
-async function prepare(script: Script) {
+const FOREIGN = { pid: 999, parentPid: 500, name: 'node.exe', path: `${ROOT}\\node.exe`, birth: 'b999' };
+
+/** One prepare run. Each request op takes its next scripted answer; requests and task actions are recorded.
+ *  `foreign` puts a process the installation owns, outside the service's tree, into the census; `enableFails`
+ *  makes the task's enable fail, as a rollback that cannot be confirmed. */
+async function prepare(script: Script, opts: { foreign?: boolean; enableFails?: boolean } = {}) {
   const files = new Map<string, string>();
   let dead = false;
   class EndpointRefusal extends Error { constructor(readonly code: string, message: string) { super(message); } }
@@ -81,9 +85,10 @@ async function prepare(script: Script) {
     taskStub: (action: string) => {
       tasks.push(action);
       if (action === 'disable') disabled = true;
+      if (action === 'enable' && opts.enableFails) throw new Error('The owned task could not complete enable: timed out');
       if (action === 'enable') disabled = false;
       if (action === 'inspect') return { installed: true, enabled: !disabled, instances: dead ? 0 : 1, receiptDigest: 'r' };
-      if (action === 'census') return { processes: [], skipped: [], executableNames: [] };
+      if (action === 'census') return { processes: opts.foreign ? [FOREIGN] : [], skipped: [], executableNames: [] };
       return { installed: true, enabled: false, instances: 0 };
     },
     loadStub: () => ({
@@ -162,6 +167,35 @@ for (const code of ['ECONNRESET', 'EPIPE']) {
     assert.deepEqual(run.tasks.slice(commit + 1), ['inspect', 'inspect', 'enable', 'start', 'ready-read']);
   });
 }
+
+test('s12: live seats with a program running from the installation are 20/agents-not-kept naming it, and nothing is stopped or disabled', async () => {
+  const run = await prepare({ 'managers-prepare-restart': seats }, { foreign: true });
+  assert.equal(run.exitCode, 20);
+  assert.equal(run.result?.code, 20);
+  assert.equal(run.result?.outcome, 'agents-not-kept');
+  assert.equal(run.result?.activeAgents, 2);
+  assert.match(String(run.result?.message), /node\.exe \(999\)/);
+  assert.match(String(run.result?.message), /run from this installation/);
+  assert.doesNotMatch(String(run.result?.message), /^Close programs/);
+  assert.deepEqual(run.requests.map(r => r.op), ['status', 'managers-prepare-restart'], 'no stop of either kind, and no abort-restart');
+  assert.ok(!run.tasks.includes('disable'), 'the task is never disabled');
+});
+
+test('s12 guard: with no live seats, a program running from the installation keeps today\'s code 21 and its words', async () => {
+  const run = await prepare({}, { foreign: true });
+  assert.equal(run.result?.code, 21);
+  assert.equal(run.result?.outcome, 'refused');
+  assert.match(String(run.result?.message), /^Close programs using this installation before retrying: node\.exe \(999\)\. No files were replaced\./);
+  assert.deepEqual(run.requests.map(r => r.op), ['status', 'managers-prepare-restart', 'managers-abort-restart']);
+});
+
+test('f2: a refused retaining commit whose task cannot be enabled again keeps code 20 but never says nothing was changed', async () => {
+  const run = await prepare({ 'managers-prepare-restart': seats, 'daemon-retain-stop': [{ ok: true }, { ok: false, code: 'HANDOFF_NOT_HELD', message: 'the hold expired' }] }, { enableFails: true });
+  assert.equal(run.result?.code, 20);
+  assert.equal(run.result?.outcome, 'agents-not-kept');
+  assert.doesNotMatch(String(run.result?.message), /Nothing was changed/);
+  assert.match(String(run.result?.message), /Recovery was not confirmed/);
+});
 
 test('s9: with no live seats, the request sequence is unchanged', async () => {
   const run = await prepare({});
