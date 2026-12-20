@@ -640,14 +640,13 @@ console.log("\ncold read");
       [heldCommits, verdict(newer), verdict(olderAnswer), commits.join(), lookup.get(rowId) ?? "missing"]);
   }
   {
-    // P34: a commit is synchronous. A commit that throws, and one that is async, each fault the read
-    // with no cursor, and the lane drops the view of that kind. The failed page has the same snapshot
-    // as the page admitted before it, so the same revision: an action on a row of that revision is
-    // refused. The next read admits a fresh view and its row acts. Control: a commit that returns
-    // normally admits its page once (the held read and the fresh read, two commits in all).
+    // P34: a commit is synchronous. A commit that throws faults the read with no cursor, and the lane
+    // drops the view of that kind. The failed page has the same snapshot as the page admitted before
+    // it, so the same revision: an action on a row of that revision is refused. The next read admits a
+    // fresh view and its row acts. Control: a commit that returns normally admits its page once (the
+    // held read and the fresh read, two commits in all). An async commit is P36's and P42's.
     for (const [label, bad, n] of [
       ["throws", () => { throw new Error("canary commit failure"); }, 902],
-      ["is async", async () => {}, 904],
     ] as const) {
       const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
       const r = open(k);
@@ -671,10 +670,9 @@ console.log("\ncold read");
     }
   }
   {
-    // P36: an async commit fences its kind until it settles. The commit writes its lookup after a delay.
-    // Meanwhile a fresh first page of that kind faults and keeps no view. After it settles, a fresh first
-    // page admits, and an action on one of its rows reaches the lookup that page wrote. Control: the
-    // fence on mcp does not refuse a read of sessions.
+    // P36 under P42: an async commit with a delayed write refuses its kind for the life of the lane. A
+    // read of that kind faults during the delay, and still faults after the write settles, and the
+    // fresh page's commit never runs. Control: a sessions read is admitted throughout.
     // The fixture carries out session-rename, which the fake's sessions row offers, so the control's
     // sessions read can pass the row rules.
     const k = fake(["mcp", "sessions"], ["mcp-reconnect", "mcp-disable", "session-rename"]);
@@ -689,34 +687,27 @@ console.log("\ncold read");
       return { ...page, commit: (async () => { await late; lookup = next; }) as () => void };
     };
     const asyncRead = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
-    k.read = async (q) => {
-      const page = await plain(q);
-      const next = new Map(page.items.map((row) => [row.id, `fresh:${row.id}`]));
-      return { ...page, commit: () => { lookup = next; } };
-    };
+    const commitsOf: Record<string, number> = { mcp: 0, sessions: 0 };
+    k.read = async (q) => ({ ...(await plain(q)), commit: () => { commitsOf[q.kind] = (commitsOf[q.kind] ?? 0) + 1; } });
     const during = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
-    const lookupDuring = lookup.size;
-    const other = await r.l.read({ runtimeId: RID, kind: "sessions" }, budget(), caller());
+    const otherDuring = await r.l.read({ runtimeId: RID, kind: "sessions" }, budget(), caller());
     release();
     await flush();
-    const lateWrote = lookup.get(id("mcp0"));
     const after = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
-    const afterRev = after.ok ? (after.data as { revision: string }).revision : "none";
-    let reached = "not reached";
-    k.next = async (req) => { reached = lookup.get(req.resourceId) ?? "missing"; return { status: "applied" }; };
-    const acted = status(await r.l.act(action(afterRev, "mcp-reconnect", id("mcp0"), key(906)), budget(), caller()));
-    k.next = undefined;
-    check("P36 an async commit fences its kind until it settles: a fresh mcp read meanwhile faults and keeps nothing; after it settles a fresh read admits and its row's action reaches that page's lookup (control: sessions reads during the fence)",
-      !asyncRead.ok && asyncRead.code === "internal" && !during.ok && during.code === "internal" && lookupDuring === 0
-      && other.ok && lateWrote === `late:${id("mcp0")}` && after.ok && acted === "applied" && reached === `fresh:${id("mcp0")}`,
-      [verdict(asyncRead), verdict(during), lookupDuring, verdict(other), lateWrote, verdict(after), acted, reached]);
+    const otherAfter = await r.l.read({ runtimeId: RID, kind: "sessions" }, budget(), caller());
+    check("P36 an async commit refuses its kind: an mcp read faults during the delayed write and still after it settles, and no fresh commit runs (control: sessions reads are admitted throughout)",
+      !asyncRead.ok && asyncRead.code === "internal" && !during.ok && during.code === "internal"
+      && !after.ok && after.code === "internal" && commitsOf.mcp === 0
+      && otherDuring.ok && otherAfter.ok && commitsOf.sessions === 2 && lookup.get(id("mcp0")) === `late:${id("mcp0")}`,
+      [verdict(asyncRead), verdict(during), verdict(after), commitsOf, verdict(otherDuring), verdict(otherAfter)]);
   }
   {
-    // P37: committed() never throws. A commit whose return value has a `then` getter that throws: the
-    // read answers the lane's fixed fault, the reply carries none of the connector's text, and an action
-    // on that revision's row is refused. Control: the next read admits.
+    // P37 and P42: committed() never throws. A commit whose return value has a `then` getter that
+    // throws: the read answers the lane's fixed fault, the reply carries none of the connector's text,
+    // an action on that revision's row is refused, and the kind stays refused. Control: a read of
+    // another kind admits.
     const CANARY = "canary-then-getter-5c1d-not-a-secret";
-    const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+    const k = fake(["mcp", "settings"], ["mcp-reconnect", "mcp-disable", "setting-set"]);
     const r = open(k);
     const plain = k.read.bind(k);
     const held = await firstPage(r.l, "mcp");
@@ -726,11 +717,12 @@ console.log("\ncold read");
     k.read = plain;
     const refused = await r.l.act(action(held.revision, "mcp-reconnect", id("mcp0"), key(907)), budget(), caller());
     const next = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    const other = await r.l.read({ runtimeId: RID, kind: "settings" }, budget(), caller());
     const answer = reply as NativeAnswer<unknown>;
-    check("P37 a commit result whose then getter throws answers the fixed fault with none of its text, and that revision's action is refused (control: the next read admits)",
+    check("P37 a commit result whose then getter throws answers the fixed fault with none of its text, that revision's action is refused, and the kind stays refused (control: a settings read admits)",
       !("threw" in (reply as object)) && !answer.ok && answer.code === "internal" && !JSON.stringify(reply).includes(CANARY)
-      && !refused.ok && refused.code === "failed-precondition" && next.ok,
-      [JSON.stringify(reply).includes(CANARY) ? "leaked" : "clean", verdict(refused), verdict(next)]);
+      && !refused.ok && refused.code === "failed-precondition" && !next.ok && next.code === "internal" && other.ok,
+      [JSON.stringify(reply).includes(CANARY) ? "leaked" : "clean", verdict(refused), verdict(next), verdict(other)]);
   }
   {
     // P38: the commit is called with its page as receiver. A page whose commit is a method writing
@@ -749,27 +741,34 @@ console.log("\ncold read");
       method.ok && seen === 1 && closure.ok && closed === 1, [verdict(method), seen, verdict(closure), closed]);
   }
   {
-    // P40: the fence follows the commit's outcome through a thenable it is fulfilled with. The commit
-    // returns a thenable whose then calls its fulfil handler at once with a pending promise. A fresh mcp
-    // read faults until that inner promise settles; after it settles a fresh read admits. Control: the
-    // P36 cell above, with an ordinary pending promise.
-    const k = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+    // P40 under P42: the lane never follows a thenable. One whose then calls its fulfil handler at once
+    // leaves the kind refused. A cyclic thenable, whose then fulfils with itself, faults its read and
+    // a timer still fires after it, so nothing loops. A thenable whose then throws when called faults and
+    // its kind stays refused. Control: a read of another kind admits.
+    // Each served kind's fixture rows offer only actions the fake carries out, so the control can pass.
+    const k = fake(["mcp", "settings", "accounts", "checkpoints"],
+      ["mcp-reconnect", "mcp-disable", "setting-set", "account-sign-in", "checkpoint-preview", "checkpoint-restore"]);
     const r = open(k);
     const plain = k.read.bind(k);
-    let release!: () => void;
-    const inner = new Promise<void>((res) => { release = res; });
-    const eager = { then(fulfil: (v: unknown) => void) { fulfil(inner); } };
-    k.read = async (q) => ({ ...(await plain(q)), commit: (() => eager) as unknown as () => void });
-    const first = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    const eager = { then(fulfil: (v: unknown) => void) { fulfil("done"); } };
+    const cyclic: { then(fulfil: (v: unknown) => void): void } = { then(fulfil) { fulfil(cyclic); } };
+    const throwing = { then() { throw new Error("canary then call failure"); } };
+    const commitFor: Record<string, unknown> = { mcp: eager, settings: cyclic, accounts: throwing };
+    k.read = async (q) => ({ ...(await plain(q)), commit: (() => commitFor[q.kind]) as unknown as () => void });
+    const eagerFirst = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    const cyclicFirst = await r.l.read({ runtimeId: RID, kind: "settings" }, budget(), caller());
+    const throwFirst = await r.l.read({ runtimeId: RID, kind: "accounts" }, budget(), caller());
+    const fired = await new Promise<boolean>((res) => setTimeout(() => res(true), 0));
     k.read = plain;
     await flush();
-    const during = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
-    release();
-    await flush();
-    const after = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
-    check("P40 a thenable that fulfils at once with a pending promise keeps the fence up until that promise settles, then a fresh read admits (control: the P36 cell)",
-      !first.ok && first.code === "internal" && !during.ok && during.code === "internal" && after.ok,
-      [verdict(first), verdict(during), verdict(after)]);
+    const eagerAfter = await r.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+    const cyclicAfter = await r.l.read({ runtimeId: RID, kind: "settings" }, budget(), caller());
+    const throwAfter = await r.l.read({ runtimeId: RID, kind: "accounts" }, budget(), caller());
+    const other = await r.l.read({ runtimeId: RID, kind: "checkpoints" }, budget(), caller());
+    const faulted = (a: NativeAnswer<unknown>) => !a.ok && a.code === "internal";
+    check("P40 a thenable commit result is never followed: an eager one, a cyclic one and one whose then throws each fault, a timer still fires, and each kind stays refused (control: another kind admits)",
+      [eagerFirst, cyclicFirst, throwFirst, eagerAfter, cyclicAfter, throwAfter].every(faulted) && fired && other.ok,
+      [verdict(eagerFirst), verdict(cyclicFirst), verdict(throwFirst), fired, verdict(eagerAfter), verdict(cyclicAfter), verdict(throwAfter), verdict(other)]);
   }
   {
     // P41: the commit is called with Reflect.apply, not its own call property. A commit function whose
