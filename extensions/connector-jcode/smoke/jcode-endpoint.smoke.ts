@@ -110,7 +110,7 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
   const hostState = {
     client: client as unknown as JcodeClient, sessionId: SESSION, initialized: true, stopping: false, reconnecting: false,
     driving: false, turnActive: false, briefed: false, pendingKickoff: undefined, pendingMentionWake: undefined,
-    surfacedIds: [], native: { ids: [] }, reservedIds: new Set<string>(), steerSettled: Promise.resolve(), plainSends: 0,
+    surfacedIds: [], native: { ids: [] }, hostCarry: [], reservedIds: new Set<string>(), steerSettled: Promise.resolve(), plainSends: 0,
     unsettledLapsedDispatches: 0, acceptanceSuspectUntilBridgeReplaced: false, consecutiveFailures: 0, errorRetryMs: 1_000,
     nativeTreePreserved: false, wakeQueued: false, steering: false, softInterruptFailed: false, queuedTurnTierStopped: true,
     fallbackDelayMs: 60_000, fallbackRunning: false,
@@ -1179,6 +1179,56 @@ console.log("a native turn's end acks only when clean and complete, and each del
   await tick();
   check("control: a plain clean native end acks P once", c.acked.filter((k) => k === "P").length === 1 && c.closes.length === 1 && c.closes[0] === "finished", { acked: c.acked, closes: c.closes });
   c.stop();
+}
+
+console.log("a carry goes to the session's next turn, whoever starts it (Y14)");
+/** A seat whose native turn ended clean with one soft interrupt still queued: `carried-P` is held. */
+async function carrySeat() {
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("carried-P");
+  s.frame("session_status", { status: "busy" });
+  s.accept("carried-P");
+  s.frame("turn_done", { success: true, pending_soft_interrupts: 1 });
+  await tick(20);
+  return s;
+}
+{
+  const s = await carrySeat();
+  check("after the carry, the drive sends nothing: the carried key is still queued in Jcode", s.client.sent.length === 0 && s.hostState.native.ids.includes("carried-P"));
+  s.dm("fresh-Q");
+  void s.drive();
+  await tick(20);
+  const text = s.client.sent[0]?.content ?? "";
+  check("a new message drives a host run whose prompt holds it and not the carried key", s.client.sent.length === 1 && text.includes("fresh-Q") && !text.includes("carried-P"), text);
+  s.client.sent[0]?.finish();
+  await tick(20);
+  check("that run ends clean with nothing queued: the carried key and the new one are each acked once",
+    s.acked.filter((k) => k === "carried-P").length === 1 && s.acked.filter((k) => k === "fresh-Q").length === 1, s.acked);
+  s.stop();
+}
+{
+  const s = await carrySeat();
+  s.dm("fresh-Q");
+  void s.drive();
+  await tick(20);
+  s.frame("turn_done", { success: true, pending_soft_interrupts: 1 });
+  s.client.sent[0]?.end();
+  await tick(20);
+  check("a host run holding the carried key ends clean with one still queued: it is not acked and stays held",
+    !s.acked.includes("carried-P") && !s.releasedKeys.includes("carried-P") && s.hostState.native.ids.includes("carried-P") && s.acked.includes("fresh-Q"), { acked: s.acked, native: s.hostState.native.ids });
+  s.stop();
+}
+{
+  // Control: a failed host run holding the carried key releases it unacked.
+  const s = await carrySeat();
+  s.dm("fresh-Q");
+  void s.drive();
+  await tick(20);
+  s.client.sent[0]?.fail("internal", "provider failed");
+  await tick(20);
+  check("control: a failed host run holding the carried key releases it unacked", s.releasedKeys.includes("carried-P") && !s.acked.includes("carried-P"), { acked: s.acked, released: s.releasedKeys });
+  s.stop();
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);
