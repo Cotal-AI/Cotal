@@ -16,10 +16,13 @@ Recording is off unless a host switches it on, and the Claude Code transcript pa
 1.x and 2.x paths switch it on. It reads a call's endpoint, instance and operation out of the
 arguments under the same bounds the tool's own schema puts on them, and a call it cannot record
 leaves the journal holding nothing for that call, so every reader of it gets `missing` rather than
-`pending`. Within the journal's bounds of 256 entries and one hour from the call's start, a
-repeated start for a dropped call is refused and the call stays `missing`. Past those bounds a
-repeated start opens a fresh entry, the same as for any call whose entry those bounds have evicted
-or expired. Nothing reads an
+`pending`. A repeated start for a call the journal still holds, or for one whose entry its entry
+count evicted while the call was running, opens nothing and the call stays `missing`. The journal
+keeps those evicted calls as a set of ids and start times beside its entries. Such an id holds no
+result, no audience and no content, so it is not one of the entries the 256 limit counts; the set
+has its own equal bound of 256 and ages by the journal's retention, from the start its entry
+recorded. Past either bound, and for any call the journal has expired, a repeated start opens a
+fresh entry. Nothing reads an
 entry back, and no component serves private tool
 results. Acceptance does not enable it: every owner in section 9 must land
 and qualify their part, and section 11's activation gates remain binding.

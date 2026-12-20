@@ -90,6 +90,24 @@ function cutToBytes(content: string, max: number): { kept: string; truncated: bo
 
 export class ToolResultJournal {
   readonly #entries = new Map<string, Entry>();
+  /**
+   * Calls whose entry this journal EVICTED while the call was still inside retention, each under
+   * that entry's own START.
+   *
+   * It exists because `maxEntries` can take an entry out from under a call that is still running.
+   * The audience of that call was fixed at its START (§13.19.3), so a repeat of that START must not
+   * open a second entry and fix a wider one; {@link start} refuses a key held here. An entry this
+   * journal EXPIRED leaves nothing here: past retention the call is one the journal has let go, and
+   * a repeat of its START is a new call.
+   *
+   * A shadow is an id and a time. It has no audience, no result and no content, {@link read}
+   * answers `missing` for it like any call the journal holds nothing for, and nothing can capture
+   * into it, so it is not an entry in the sense §13.19.5 bounds. It is held to this journal's own
+   * `maxEntries` as a separate count and to this journal's own retention, measured from the START
+   * the entry itself recorded. Counting shadows against the entry bound would let a shadow evict a
+   * stored result, which is the one thing these bounds exist to protect.
+   */
+  readonly #evicted = new Map<string, number>();
   readonly #now: () => number;
   readonly #maxEntries: number;
   readonly #maxContentBytes: number;
@@ -124,7 +142,9 @@ export class ToolResultJournal {
   /**
    * Open an entry for a call the frontier admitted. A second START for the same call does NOT
    * reopen or re-audience it: the set is fixed at the first one, and a repeat is the connector
-   * saying the same thing twice rather than a new decision.
+   * saying the same thing twice rather than a new decision. That holds for a call whose entry this
+   * journal still holds and for one whose entry it evicted while the call was inside retention; a
+   * call it has expired is past its bounds and opens again.
    */
   start(o: ToolResultStart): boolean {
     this.#purge();
@@ -132,7 +152,7 @@ export class ToolResultJournal {
     // An empty eligible set is the deleted state (§13.19.3), so it is never the created state.
     if (ids.size === 0) return false;
     const k = key(o.threadId, o.toolCallId);
-    if (this.#entries.has(k)) return false;
+    if (this.#entries.has(k) || this.#evicted.has(k)) return false;
     this.#entries.set(k, { threadId: o.threadId, toolCallId: o.toolCallId, consentIds: ids, startedAt: this.#now(), abandoned: false });
     // Oldest-first eviction. Map preserves insertion order, and entries are inserted at START, so
     // the first key is the oldest START. Bounding by START rather than by capture keeps a long-
@@ -140,9 +160,22 @@ export class ToolResultJournal {
     while (this.#entries.size > this.#maxEntries) {
       const oldest = this.#entries.keys().next();
       if (oldest.done === true) break;
+      const evicted = this.#entries.get(oldest.value)!;
       this.#entries.delete(oldest.value);
+      // The shadow carries the entry's OWN start, the one sample this journal took for that call.
+      this.#shadow(oldest.value, evicted.startedAt);
     }
     return true;
+  }
+
+  /** Hold an evicted call's id under its entry's start, to this journal's own count bound. */
+  #shadow(k: string, startedAt: number): void {
+    this.#evicted.set(k, startedAt);
+    while (this.#evicted.size > this.#maxEntries) {
+      const oldest = this.#evicted.keys().next();
+      if (oldest.done === true) break;
+      this.#evicted.delete(oldest.value);
+    }
   }
 
   /**
@@ -250,10 +283,17 @@ export class ToolResultJournal {
 
   /** Retention runs from START, so an entry whose call never returns cannot be held forever. */
   #expired(entry: Entry): boolean {
-    return this.#now() - entry.startedAt > this.#retentionMs;
+    return this.#pastRetention(entry.startedAt);
+  }
+
+  /** The one retention comparison in this type. Entries and evicted shadows both age by it, from
+   *  the same recorded start, so they are let go at the same instant. */
+  #pastRetention(startedAt: number): boolean {
+    return this.#now() - startedAt > this.#retentionMs;
   }
 
   #purge(): void {
     for (const [k, entry] of this.#entries) if (this.#expired(entry)) this.#entries.delete(k);
+    for (const [k, startedAt] of this.#evicted) if (this.#pastRetention(startedAt)) this.#evicted.delete(k);
   }
 }

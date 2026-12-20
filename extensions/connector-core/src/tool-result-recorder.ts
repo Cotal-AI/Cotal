@@ -36,7 +36,6 @@ import {
   assertLifecycleToken,
   TOOL_RESULT_MAX_CONTENT_BYTES,
   TOOL_RESULT_MAX_ENTRIES,
-  TOOL_RESULT_MAX_RETENTION_MS,
   type ToolResultAnswer,
   type ToolResultEnvelope,
 } from "@cotal-ai/core";
@@ -96,9 +95,6 @@ interface PendingCall {
   args: string;
   /** UTF-8 length of `args`, carried so the bound costs one encode per delta and not one per call. */
   argBytes: number;
-  /** When the START was seen, on the recorder's clock. It is the origin of every bound this call is
-   *  held to, here and in the journal, so the two agree on when the call is past retention. */
-  startedAt: number;
 }
 
 const byteLength = (text: string): number => new TextEncoder().encode(text).length;
@@ -204,27 +200,6 @@ export class ToolResultRecorder {
    *  Bounded by one batch: {@link consumed} empties it when no record of it can be read again. */
   readonly #applied = new Set<string>();
   readonly #maxArgBytes: number;
-  /**
-   * Call ids this recorder ended while the journal held no entry for them, each with the time it
-   * ended, oldest first.
-   *
-   * The journal refuses a second START for a call it still holds a key for, so a dropped call that
-   * left a spent marker is already safe. These are the calls that left none, because the journal's
-   * own bounds had taken the entry before the drop reached it. Without this, a repeat of that
-   * call's START would open a fresh entry and fix a NEW audience for it, and a consent placed since
-   * the first START would read a result the first START did not admit it to (§13.19.3: the set
-   * fixed at START "MUST NOT grow").
-   *
-   * It holds an id and a time. No tool, no endpoint, no byte of an argument or a result. It carries
-   * the journal's own two bounds rather than numbers of its own: {@link TOOL_RESULT_MAX_ENTRIES}
-   * ids, and {@link TOOL_RESULT_MAX_RETENTION_MS} from the call's START, which is the time kept
-   * here. START is the journal's origin too, so an id is forgotten at the instant the journal would
-   * have expired that call's entry, and a long-running call whose entry expires before its result
-   * is not remembered at all. Past either bound a repeat of its START opens a fresh entry, which is
-   * what happens to any call the journal's bounds have taken, and the bounds are the SPEC's.
-   */
-  readonly #ended = new Map<string, number>();
-  readonly #now: () => number;
   readonly #drops: Record<ToolResultDropReason, number> =
     Object.fromEntries(TOOL_RESULT_DROP_REASONS.map((reason) => [reason, 0])) as Record<ToolResultDropReason, number>;
 
@@ -235,16 +210,14 @@ export class ToolResultRecorder {
    * truncated text that does not parse, so there is one number and the thing that enforces it owns
    * it. `maxArgBytes` is a different limit: it bounds a buffer this type holds and never stores.
    *
-   * `now` is the clock {@link ToolResultRecorder.#ended} ages its ids on, injectable for the same
-   * reason the journal's is.
+   * **This type keeps no clock and no copy of the journal's bounds.** When a call started, how
+   * long it is kept and how many are kept are the journal's facts, and a second copy of any of them
+   * is a second authority that can disagree with the first. `maxArgBytes` is not one of them: it
+   * bounds a buffer this type holds and never stores.
    */
-  constructor(o: { threadId: string; journal?: ToolResultJournal; maxArgBytes?: number; now?: () => number }) {
+  constructor(o: { threadId: string; journal?: ToolResultJournal; maxArgBytes?: number }) {
     this.#threadId = o.threadId;
-    this.#now = o.now ?? Date.now;
-    // A journal of its own gets this clock, so the default path has ONE clock and the recorder
-    // forgets a call at the instant the journal expires it. An injected journal must be given the
-    // same `now`, and every fixture here does.
-    this.#journal = o.journal ?? new ToolResultJournal({ now: this.#now });
+    this.#journal = o.journal ?? new ToolResultJournal();
     this.#maxArgBytes = o.maxArgBytes ?? TOOL_RESULT_ARGS_MAX_BYTES;
   }
 
@@ -300,70 +273,30 @@ export class ToolResultRecorder {
    * call that is over. After this, every reader of that call gets `missing`, which is what the
    * journal can honestly say about a call it holds nothing for.
    */
-  #drop(toolCallId: string, reason: ToolResultDropReason, startedAt: number): void {
+  #drop(toolCallId: string, reason: ToolResultDropReason): void {
     this.#drops[reason] += 1;
-    // Every reason runs through here, and every one of them can find the entry already gone: the
-    // journal's bounds take entries while their calls are still running. Whichever it is, the
-    // answer is the same, so the remembering is written once, at the one place that knows.
-    if (!this.#journal.abandon({ threadId: this.#threadId, toolCallId })) this.#end(toolCallId, startedAt);
-  }
-
-  /**
-   * Remember a call this recorder ended with no entry in the journal to mark, under the START time
-   * the call was opened with.
-   *
-   * **The hour runs from START, not from this moment.** The memory stands in for a journal entry
-   * that is gone, so it has to end when that entry would have ended; timing it from the drop would
-   * keep a call refused for up to an hour past the point where the journal itself would have let a
-   * fresh START through. A call that is ALREADY past retention when it ends is therefore not
-   * remembered at all: its entry would have expired by now, so a repeat of its START is a new call
-   * and must open one.
-   */
-  #end(toolCallId: string, startedAt: number): void {
-    this.#forget();
-    if (this.#past(startedAt)) return;
-    this.#ended.set(toolCallId, startedAt);
-    // The count bound, by first to have ended. Every id here is inside the hour from its own
-    // START, so this trims a burst of calls open at once rather than aging anything.
-    while (this.#ended.size > TOOL_RESULT_MAX_ENTRIES) {
-      const oldest = this.#ended.keys().next();
-      if (oldest.done === true) break;
-      this.#ended.delete(oldest.value);
-    }
-  }
-
-  /** Drop the ids whose calls started more than the journal's retention ago. */
-  #forget(): void {
-    for (const [id, startedAt] of this.#ended) if (this.#past(startedAt)) this.#ended.delete(id);
-  }
-
-  /** Whether a call that started at `startedAt` is past the journal's retention. The comparison is
-   *  the journal's own, so the two forget a call at the same instant. */
-  #past(startedAt: number): boolean {
-    return this.#now() - startedAt > TOOL_RESULT_MAX_RETENTION_MS;
+    // `abandon` answers whether there was an entry to mark. There is nothing for this type to do
+    // when there was not: the journal already recorded that it evicted that call, under the start
+    // its own entry carried, and refuses a repeat of its START for as long as its own bounds say.
+    this.#journal.abandon({ threadId: this.#threadId, toolCallId });
   }
 
   #apply(event: AguiEvent, eligible: () => readonly string[]): void {
     if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) {
       const operation = RECORDED.get(bareCotalToolName(event.toolCallName));
       if (operation === undefined) return;
-      // A call this recorder already ended opens nothing. The first START fixed that call's
-      // audience, and a repeat of it is the source saying the same thing twice, never a second
-      // audience decision (§13.19.3).
-      this.#forget();
-      if (this.#ended.has(event.toolCallId)) return;
       // An entry the journal refused has no audience, so there is nothing to carry arguments for.
-      // It refuses a call id it already holds, which is what keeps a repeated START from reopening
-      // a dropped call whose drop left a spent marker under that key.
+      // It refuses a call it still holds a key for, a call it marked spent, and a call it evicted
+      // while that call was inside its retention, so a repeat of a START never opens a second entry
+      // for the same call and never fixes a wider audience for it (§13.19.3). The journal decides
+      // that on its own recorded start and its own bounds; this type asks and does not second-guess.
       if (!this.#journal.start({ threadId: this.#threadId, toolCallId: event.toolCallId, consentIds: eligible() })) return;
-      this.#pending.set(event.toolCallId, { operation, args: "", argBytes: 0, startedAt: this.#now() });
+      this.#pending.set(event.toolCallId, { operation, args: "", argBytes: 0 });
       while (this.#pending.size > TOOL_RESULT_MAX_ENTRIES) {
         const oldest = this.#pending.keys().next();
         if (oldest.done === true) break;
-        // Read before the delete: the evicted call's own START is the origin its id is held to.
-        const evicted = this.#pending.get(oldest.value)!;
         this.#pending.delete(oldest.value);
-        this.#drop(oldest.value, "pending-evicted", evicted.startedAt);
+        this.#drop(oldest.value, "pending-evicted");
       }
       return;
     }
@@ -375,7 +308,7 @@ export class ToolResultRecorder {
       call.argBytes += byteLength(event.delta);
       if (call.argBytes > this.#maxArgBytes) {
         this.#pending.delete(event.toolCallId);
-        this.#drop(event.toolCallId, "arguments-too-large", call.startedAt);
+        this.#drop(event.toolCallId, "arguments-too-large");
         return;
       }
       call.args += event.delta;
@@ -389,14 +322,14 @@ export class ToolResultRecorder {
     this.#pending.delete(event.toolCallId);
     const coordinates = coordinatesIn(call.args, call.operation);
     if (!coordinates) {
-      this.#drop(event.toolCallId, "coordinates-unreadable", call.startedAt);
+      this.#drop(event.toolCallId, "coordinates-unreadable");
       return;
     }
     // Shortened to the journal's own bound, so `capture` stores the document whole and reports it
     // untruncated: the answer's truncated flag belongs to the document, which is never cut.
     const content = toolResultEnvelope(coordinates, event.content, this.#journal.maxContentBytes);
     if (content === undefined) {
-      this.#drop(event.toolCallId, "envelope-too-large", call.startedAt);
+      this.#drop(event.toolCallId, "envelope-too-large");
       return;
     }
     // The outcome is read, not assumed. `no-entry` means the journal's own bounds took the entry
@@ -417,10 +350,7 @@ export class ToolResultRecorder {
     // arrive here: the line above removed the call from `#pending`, so a second RESULT for it
     // returns earlier. Abandoning on that outcome would delete a stored result, which this type
     // must never do.
-    if (outcome !== "captured") {
-      this.#drops["capture-refused"] += 1;
-      this.#end(event.toolCallId, call.startedAt);
-    }
+    if (outcome !== "captured") this.#drops["capture-refused"] += 1;
   }
 
   /** Drop a consent from every entry (§13.19.3). Answers how many entries it emptied and deleted. */

@@ -1117,12 +1117,15 @@ try {
     }
   }
 
-  // ── 7 A CALL THIS RECORDER ENDED CANNOT BE OPENED AGAIN FOR A WIDER AUDIENCE ──────────────────
-  // A drop usually leaves a spent marker in the journal, and `start` refuses a key it holds. Where
-  // the journal's own bounds had already taken the entry there is nothing to mark, so the recorder
-  // remembers the id instead: an id and a time, held to the journal's own two bounds. Without it a
-  // repeat of that call's START would fix a NEW audience, and a consent placed since the first
-  // START would read a result the first START did not admit it to (§13.19.3).
+  // ── 7 A CALL THE JOURNAL HAS NOT LET GO CANNOT BE OPENED AGAIN FOR A WIDER AUDIENCE ───────────
+  // A drop leaves a spent marker where the entry still exists, and `start` refuses a key it holds.
+  // Where `maxEntries` already took the entry out from under a running call, the journal holds the
+  // id as a shadow under that entry's own start and refuses a repeat of its START for as long as
+  // its own retention says. Without that, a repeat would fix a NEW audience and a consent placed
+  // since the first START would read a result the first START did not admit it to (§13.19.3).
+  // ONE AUTHORITY: the journal owns the start instant, the retention, the count and the clock. The
+  // recorder keeps none of them, so the cells below drive the journal's own numbers, not global
+  // constants, and a journal built with a shorter retention is obeyed as given.
   {
     const insider = (r: ToolResultRecorder, id: string) => r.read({ threadId: THREAD, toolCallId: id, consentIds: [CONSENT] });
     const later = (r: ToolResultRecorder, id: string) => r.read({ threadId: THREAD, toolCallId: id, consentIds: [OUTSIDER] });
@@ -1166,29 +1169,31 @@ try {
       refusesRepeat("capture-refused", r, "e-71", "e-71-fresh", "e71");
     }
 
-    // The pending eviction that found no entry to abandon: more calls open at once than the
-    // recorder tracks, over a journal whose own bound took the oldest entry long before.
+    // The pending eviction that found no entry to abandon: one call more than either side tracks,
+    // so the journal evicts the oldest entry and the recorder evicts the same call from its pending
+    // map. The journal is the default one, so its count bound holds the shadow it just made.
     {
-      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1 }) });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
       r.observe([start("e-72")], "e72-first", () => [CONSENT]);
-      for (let i = 0; i <= TOOL_RESULT_MAX_ENTRIES; i++) r.observe([start(`e-72-${i}`)], `e72-${i}`, () => [CONSENT]);
+      for (let i = 0; i < TOOL_RESULT_MAX_ENTRIES; i++) r.observe([start(`e-72-${i}`)], `e72-${i}`, () => [CONSENT]);
       c("7 evicted with no entry: the eviction is counted and the entry it would mark is already gone", r.drops["pending-evicted"] >= 1, r.drops);
       refusesRepeat("evicted with no entry", r, "e-72", "e-72-fresh", "e72");
     }
 
-    // THE MEMORY'S OWN BOUNDS. Both are the journal's, by name, and past either one the recorder
-    // has forgotten the id exactly as the journal has forgotten the call, so a START opens a fresh
-    // entry. That is what happens to any call whose entry the journal's bounds have taken.
+    // THE BOUNDS ARE THE JOURNAL'S, and past either one the call is one the journal has let go, so
+    // a START opens a fresh entry. Here the count bound, on the SHIPPED journal: one eviction makes
+    // the shadow, and another full set of evictions pushes it out.
     {
-      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1 }) });
-      endWithNoEntry(r, "e-73", "e73");
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal() });
+      r.observe([start("e-73")], "e73-first", () => [CONSENT]);
+      for (let i = 0; i < TOOL_RESULT_MAX_ENTRIES; i++) r.observe([start(`e-73-${i}`)], `e73-${i}`, () => [CONSENT]);
       r.observe([start("e-73")], "e73-inside", widened);
       const inside = insider(r, "e-73").state;
-      for (let i = 0; i < TOOL_RESULT_MAX_ENTRIES; i++) endWithNoEntry(r, `e-73-${i}`, `e73-fill-${i}`);
+      for (let i = 0; i < TOOL_RESULT_MAX_ENTRIES; i++) r.observe([start(`e-73-x${i}`)], `e73-x${i}`, () => [CONSENT]);
       r.observe([start("e-73")], "e73-outside", widened);
       const outside = insider(r, "e-73").state;
       c(
-        `7 the id memory holds at most the journal's ${TOOL_RESULT_MAX_ENTRIES} entries: inside the bound the repeat is refused, and past it the id is forgotten and a START opens a fresh entry`,
+        `7 the shipped journal holds at most ${TOOL_RESULT_MAX_ENTRIES} evicted ids beside its entries: under that count the repeat is refused, and past it the call opens again`,
         inside === "missing" && outside === "pending",
         { inside, outside },
       );
@@ -1201,7 +1206,7 @@ try {
       const half = Math.floor(TOOL_RESULT_MAX_RETENTION_MS / 2);
       let clock = 1_000_000;
       const now = () => clock;
-      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1, now }), now });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1, now }) });
       r.observe([start("e-74")], "e74-a", () => [CONSENT]);
       clock += half;
       r.observe([start("e-74-push")], "e74-b", () => [CONSENT]);
@@ -1223,7 +1228,7 @@ try {
     {
       let clock = 1_000_000;
       const now = () => clock;
-      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1, now }), now });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 1, now }) });
       r.observe([start("e-75")], "e75-a", () => [CONSENT]);
       clock += TOOL_RESULT_MAX_RETENTION_MS + 1;
       r.observe([toolCallArgs({ toolCallId: "e-75", delta: COORDINATES, timestamp: 3 }), result("e-75")], "e75-b", () => [CONSENT]);
@@ -1291,6 +1296,94 @@ try {
         inTime === true && journal.size() === 1 && journal.read({ threadId: THREAD, toolCallId: "r-85", consentIds: [CONSENT] }).state === "missing",
         { inTime, held: journal.size() },
       );
+    }
+  }
+
+  // ── 9 THE JOURNAL'S OWN NUMBERS GOVERN, NOT A SECOND COPY OF THEM ─────────────────────────────
+  // A journal can be built with a shorter retention or a smaller entry count, and those are the
+  // numbers that decide when a call is let go. The recorder holds no clock, no retention and no
+  // count, so a journal given smaller bounds is obeyed as given rather than overruled by the global
+  // constants. Each cell drives one of the three facts: the retention, the clock the start is
+  // sampled on, and the count.
+  {
+    const later = (r: ToolResultRecorder, id: string) => r.read({ threadId: THREAD, toolCallId: id, consentIds: [OUTSIDER] });
+    const start = (id: string) => toolCallStart({ toolCallId: id, toolCallName: INVOKE, timestamp: 2 });
+    const finish = (id: string): AguiEvent[] => [
+      toolCallArgs({ toolCallId: id, delta: COORDINATES, timestamp: 3 }),
+      toolCallResult({ messageId: `${id}#m`, toolCallId: id, content: MARK_RESULT, timestamp: 5 }),
+    ];
+    const widened = () => [CONSENT, OUTSIDER];
+
+    // THE RETENTION IS THE JOURNAL'S. Past this journal's own 100 ms the call is one it has let go,
+    // so a repeat of its START opens, even though the global hour has not passed.
+    {
+      let clock = 0;
+      const now = () => clock;
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ retentionMs: 100, maxEntries: 1, now }) });
+      r.observe([start("s-91")], "s91-a", () => [CONSENT]);
+      clock = 101;
+      r.observe(finish("s-91"), "s91-b", () => [CONSENT]);
+      r.observe([start("s-91")], "s91-c", widened);
+      const past = later(r, "s-91").state;
+
+      // CONTROL, the same journal with the result INSIDE its retention: the call is dropped with no
+      // entry to mark, and the repeat is refused.
+      clock = 200;
+      r.observe([start("s-92")], "s92-a", () => [CONSENT]);
+      clock = 250;
+      r.observe([start("s-92-push")], "s92-b", () => [CONSENT]);
+      r.observe(finish("s-92"), "s92-c", () => [CONSENT]);
+      r.observe([start("s-92")], "s92-d", widened);
+      const inside = later(r, "s-92").state;
+      c(
+        "9 a journal built with a 100 ms retention is obeyed as built: a call whose result lands past it opens again and reads pending, while one dropped inside it is refused and reads missing",
+        past === "pending" && inside === "missing",
+        { past, inside },
+      );
+    }
+
+    // THE START INSTANT IS THE ONE THE ENTRY RECORDED. The clock never answers the same value
+    // twice, so a second sample could never equal the entry's. The call is let go at this journal's
+    // own retention from the entry's own start.
+    {
+      let tick = 0;
+      let base = 0;
+      const now = (): number => {
+        tick += 1;
+        return base + tick;
+      };
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ retentionMs: 100, maxEntries: 1, now }) });
+      r.observe([start("s-93")], "s93-a", () => [CONSENT]);
+      r.observe([start("s-93-push")], "s93-b", () => [CONSENT]);
+      r.observe(finish("s-93"), "s93-c", () => [CONSENT]);
+      r.observe([start("s-93")], "s93-d", widened);
+      const held = later(r, "s-93").state;
+      base += 1_000;
+      r.observe([start("s-93")], "s93-e", widened);
+      const gone = later(r, "s-93").state;
+      c(
+        "9 with a clock that never repeats a sample the call is still let go at this journal's own retention from its entry's own start: refused a few ticks in, open a thousand past it",
+        held === "missing" && gone === "pending",
+        { held, gone },
+      );
+    }
+
+    // THE COUNT IS THE JOURNAL'S. Two evictions fit this journal's bound of two; the third pushes
+    // the first call out of the shadow of its evicted entry, and its START opens again.
+    {
+      const r = new ToolResultRecorder({ threadId: THREAD, journal: new ToolResultJournal({ maxEntries: 2 }) });
+      for (const id of ["s-94", "s-94-b", "s-94-c"]) r.observe([start(id)], `s94-${id}`, () => [CONSENT]);
+      r.observe([start("s-94")], "s94-under", widened);
+      const under = later(r, "s-94").state;
+      for (const id of ["s-94-d", "s-94-e"]) r.observe([start(id)], `s94-${id}`, () => [CONSENT]);
+      r.observe([start("s-94")], "s94-over", widened);
+      const over = later(r, "s-94").state;
+      c(
+        "9 a journal built to hold two entries holds two evicted ids beside them: under that count the repeat is refused, and past it the call opens again",
+        under === "missing" && over === "pending",
+        { under, over },
+      );
+      c("9 CONTROL and that journal still holds only its two entries", r.read({ threadId: THREAD, toolCallId: "s-94-e", consentIds: [CONSENT] }).state === "pending");
     }
   }
 
