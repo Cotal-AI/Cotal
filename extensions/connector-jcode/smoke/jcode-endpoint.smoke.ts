@@ -8,14 +8,18 @@
  * A model switch holds the session until Jcode answers it, so no turn starts in between, and a
  * switch Jcode refuses releases it.
  *
- * The shipped turn closures and dispatcher run over a fake client that answers `run()` as Jcode
- * 0.99.0 was measured to: `message_accepted` for the session, then the turn's end. The command queue
+ * The shipped turn closures and dispatcher run over a fake client that answers a host turn's send as
+ * Jcode 0.99.0 was measured to: `message_accepted` for the session, then the turn's end. The command queue
  * is a stand-in that reports what connector-core's lane would record. No broker is started.
  *
  * Run: pnpm smoke:jcode-endpoint
  */
 import { EventEmitter } from "node:events";
-import { HarnessError, type ApiEvent, type JcodeClient, type RunOptions } from "@1jehuang/jcode-sdk";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { HarnessError, type ApiEvent, type ImageAttachment, type JcodeClient } from "@1jehuang/jcode-sdk";
 import { CommandRefused, type AgentCommand, type AgentTurn, type InboxItem, type MeshAgent } from "@cotal-ai/connector-core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { jcodeCommands } from "../src/commands.js";
@@ -38,12 +42,12 @@ const SESSION = "session_owner";
 const PNG = "iVBORw0KGgo=";
 
 type Answer = "ack" | "refuse" | "silent";
-interface Sent { content: string; options: RunOptions | undefined; end(): void; finish(): void; fail(code: string, message: string): void }
+type Frame = Record<string, unknown>;
+interface Sent { content: string; images: ImageAttachment[]; end(): void; finish(): void; fail(code: string, message: string): void }
 
-/** Answers each run() as told: acknowledged then held until ended, refused before any
+/** Answers each host turn's send as told: acknowledged then held until ended, refused before any
  *  acknowledgement, or never acknowledged and held until ended. `finish` and `fail` end the turn as
- *  Jcode does, with its frames: a failed turn's error frame, then its turn_done, both delivered to
- *  the listeners before run() rejects. */
+ *  Jcode does, with its frames: a failed turn's error frame, then its turn_done. */
 class FakeClient extends EventEmitter {
   answer: Answer = "ack";
   readonly sent: Sent[] = [];
@@ -58,8 +62,6 @@ class FakeClient extends EventEmitter {
   /** Soft interrupts the bridge took and no turn has named yet, by client id, and the cancels asked. */
   readonly queuedSteers = new Map<string, string>();
   readonly cancels: string[][] = [];
-  /** A cancel the bridge never answers: the SDK's waiter times out, and the words stay queued. */
-  cancelTimesOut = false;
   /** Jcode adds the queued words to a turn, and names their ids: what `soft_interrupt_injected` says. */
   inject(point: string, ids: string[] = [...this.queuedSteers.keys()]): void {
     for (const id of ids) this.queuedSteers.delete(id);
@@ -83,7 +85,7 @@ class FakeClient extends EventEmitter {
   steerTimesOut = false;
   lastSteerId = 0;
   lateReply(reply: Record<string, unknown>): void {
-    this.emit("event", { v: 1, reply_to: this.lastSteerId, ...reply });
+    this.emit(reply.ev === "error" ? "harness_error" : String(reply.ev), { v: 1, reply_to: this.lastSteerId, ...reply });
   }
   async request(req: { req?: string; session_id?: string; command?: string; content?: string; client_id?: string; client_ids?: string[] }): Promise<Record<string, unknown>> {
     if (req.req === "soft_interrupt") {
@@ -92,13 +94,6 @@ class FakeClient extends EventEmitter {
       if (this.steerTimesOut) throw new HarnessError("timeout", "no reply to soft_interrupt");
       this.queuedSteers.set(req.client_id!, req.content ?? "");
       return { v: 1, ev: "ok" };
-    }
-    if (req.req === "cancel_soft_interrupts") {
-      const ids = req.client_ids ?? [];
-      this.cancels.push(ids);
-      if (this.cancelTimesOut) throw new HarnessError("timeout", "request timed out");
-      const cancelled = ids.filter((id) => this.queuedSteers.delete(id));
-      return { v: 1, ev: "soft_interrupts_cancelled", cancelled, not_queued: ids.filter((id) => !cancelled.includes(id)) };
     }
     if (req.req === "runtime_command") {
       this.infoAsked.push(`${req.session_id}:${req.command}`);
@@ -113,22 +108,79 @@ class FakeClient extends EventEmitter {
   compact(): Promise<string> {
     return new Promise((resolve) => this.compacts.push(() => resolve("compaction scheduled")));
   }
-  run(sessionId: string, content: string, options?: RunOptions): Promise<unknown> {
-    const answer = this.answer;
-    return new Promise((resolve, reject) => {
-      const end = () => resolve({ text: "", reasoning: "", toolCalls: [] });
-      const done = () => this.emit("turn_done", { ev: "turn_done", session_id: sessionId });
-      const finish = () => { done(); end(); };
-      const fail = (code: string, message: string) => {
-        this.emit("harness_error", { ev: "error", session_id: sessionId, code, message });
-        done();
-        reject(new HarnessError(code, message));
-      };
-      this.sent.push({ content, options, end, finish, fail });
-      if (answer === "refuse") reject(new HarnessError("invalid_request", "the model takes no images"));
-      else if (answer === "ack") setTimeout(() => this.emit("message_accepted", { ev: "message_accepted", session_id: sessionId }), 5);
-    });
+  /** As the SDK's `ingest`: every frame reaches `event` first, then its own kind's listeners. */
+  override emit(name: string | symbol, ...args: any[]): boolean {
+    const frame = args[0] as { ev?: unknown } | undefined;
+    if (name !== "event" && name !== "close" && typeof frame?.ev === "string") super.emit("event", frame);
+    return super.emit(name, ...args);
   }
+  /** As the SDK's `events()`: the session's frames, and frames that name no session, in wire order.
+   *  The send that follows ends this stream with `end`, as a closed connection ends it. */
+  private lastStop?: () => void;
+  events(sessionId: string): AsyncIterableIterator<Frame> {
+    const queue: Frame[] = [];
+    let wake: ((r: IteratorResult<Frame>) => void) | undefined;
+    let done = false;
+    const onEvent = (frame: Frame): void => {
+      if ("session_id" in frame && frame.session_id !== sessionId) return;
+      if (wake) { const w = wake; wake = undefined; w({ value: frame, done: false }); } else queue.push(frame);
+    };
+    const stop = (): Promise<IteratorResult<Frame>> => {
+      done = true;
+      queue.length = 0;
+      this.off("event", onEvent);
+      if (wake) { const w = wake; wake = undefined; w({ value: undefined, done: true }); }
+      return Promise.resolve({ value: undefined, done: true });
+    };
+    const next = (): Promise<IteratorResult<Frame>> => {
+      const frame = queue.shift();
+      if (frame) return Promise.resolve({ value: frame, done: false });
+      if (done) return stop();
+      return new Promise<IteratorResult<Frame>>((resolve) => { wake = resolve; });
+    };
+    this.on("event", onEvent);
+    this.lastStop = () => void stop();
+    return { [Symbol.asyncIterator]() { return this; }, next, return: stop, throw: stop };
+  }
+  /** A host turn's send. Acknowledged, refused, or never acknowledged, as `answer` says. `finish` and
+   *  `fail` end the turn with Jcode's frames; `end` ends the host's read of it with no frame. */
+  async sendMessage(sessionId: string, content: string, images: ImageAttachment[] = []): Promise<void> {
+    const end = this.lastStop ?? (() => {});
+    const done = () => this.emit("turn_done", { ev: "turn_done", session_id: sessionId });
+    const finish = () => { done(); end(); };
+    const fail = (code: string, message: string) => {
+      this.emit("harness_error", { ev: "error", session_id: sessionId, code, message });
+      done();
+    };
+    this.sent.push({ content, images, end, finish, fail });
+    if (this.answer === "refuse") throw new HarnessError("invalid_request", "the model takes no images");
+    if (this.answer === "ack") setTimeout(() => this.emit("message_accepted", { ev: "message_accepted", session_id: sessionId }), 5);
+  }
+  /** Permission answers the host sent, as `request_id:decision`. */
+  readonly permissions: string[] = [];
+  async respondToPermission(_sessionId: string, requestId: string, decision: string): Promise<void> {
+    this.permissions.push(`${requestId}:${decision}`);
+  }
+  /** A request with no SDK waiter. A cancel is answered on a later read, as Jcode answers it then,
+   *  unless `holdCancels`: then `answerCancel` delivers the oldest held answer now. */
+  holdCancels = false;
+  readonly heldCancels: Array<() => void> = [];
+  notify(req: { req?: string; client_ids?: string[] }): void {
+    if (req.req !== "cancel_soft_interrupts") return;
+    const ids = req.client_ids ?? [];
+    const replyTo = this.nextId++;
+    this.cancels.push(ids);
+    const answer = () => {
+      const cancelled = ids.filter((id) => this.queuedSteers.delete(id));
+      this.emit("soft_interrupts_cancelled", { v: 1, reply_to: replyTo, ev: "soft_interrupts_cancelled", cancelled, not_queued: ids.filter((id) => !cancelled.includes(id)) });
+    };
+    if (this.holdCancels) this.heldCancels.push(answer);
+    else setTimeout(answer, 0);
+  }
+  answerCancel(): void {
+    this.heldCancels.shift()?.();
+  }
+  async close(): Promise<void> {}
 }
 
 /** A seat over the shipped turn closures. `eventsOn` gives it an event holder that settles a moment
@@ -206,9 +258,8 @@ function seat(eventsOn = false, gate: (operation: () => Promise<unknown>) => Pro
     agent, events: eventsOn ? { settled: () => tick(5) } : undefined, deltaStream: new JcodeDeltaStream(),
     closeEventRun: (error?: Error) => { closes.push(error ? `error: ${error.message}` : "finished"); }, ensureEventsBound: async () => {},
     handovers, oweAcceptanceDebt: () => {},
-    // As the host's: what no turn was named for is cancelled by id and released, then driven again.
-    releaseUnansweredSteers: () => void handovers.cancelUnnamed(hostState.client, hostState.sessionId)
-      .then((released) => { if (released && !sessionBusy() && !hostState.reconnecting && hasDriveWork()) void turns.drive(); }),
+    // As the host's: what no turn was named for is cancelled by id; the answer releases and drives.
+    releaseUnansweredSteers: () => handovers.cancelUnnamed(hostState.client, hostState.sessionId),
     withExclusiveDispatch: gate, onceAccepted,
     heldReservations: new Set(), releaseUnheldReservations: () => {}, promoteToSurfaced: (keys: string[]) => promoteAccepted(hostState, keys), reserveForHandover: (keys: string[]) => {
       for (const k of keys) hostState.reservedIds.add(k);
@@ -260,13 +311,15 @@ console.log("Jcode owner's turn");
   check("the dispatcher takes turns, images included", typeof s.dispatcher.turn === "function" && s.dispatcher.images === true);
   s.queue({ text: "Reply with exactly: owner-turn-ok", images: [] });
   await s.drive();
-  check("a queued turn is sent as Jcode's run, with auto-approval as every host turn has", s.client.sent.length === 1 &&
-    s.client.sent[0].options?.autoApprove === true && s.client.sent[0].options?.images === undefined, s.client.sent.map((x) => x.options));
+  check("a queued turn is sent as one Jcode message, with no images", s.client.sent.length === 1 && s.client.sent[0].images.length === 0, s.client.sent.map((x) => x.images));
   check("the seat's first turn opens with its briefing, then the owner's words as typed",
     s.client.sent[0]?.content === "BRIEFING\n\nReply with exactly: owner-turn-ok", s.client.sent[0]?.content);
   await tick();
   check("the turn starts at Jcode's acknowledgement, while the turn still runs", JSON.stringify(s.outcomes) === '["started"]' && s.hostState.turnActive, s.outcomes);
   check("the turn holds the session until it ends", s.hostState.driving);
+  s.frame("permission_request", { request_id: "perm-1", tool_name: "bash", description: "ls" });
+  await tick();
+  check("a permission prompt in a host turn is approved, as every host turn has", JSON.stringify(s.client.permissions) === '["perm-1:allow"]', s.client.permissions);
   s.client.sent[0].end();
   await tick();
   check("its end releases the session", !s.hostState.driving && !s.hostState.turnActive);
@@ -275,15 +328,15 @@ console.log("Jcode owner's turn");
   await s.drive();
   await tick();
   check("a later turn carries no briefing, and its images go as Jcode's [media type, base64] attachments",
-    s.client.sent[1]?.content === "What colour is this image?" && JSON.stringify(s.client.sent[1]?.options?.images) === JSON.stringify([["image/png", PNG]]),
-    s.client.sent[1] && { content: s.client.sent[1].content, images: s.client.sent[1].options?.images });
+    s.client.sent[1]?.content === "What colour is this image?" && JSON.stringify(s.client.sent[1]?.images) === JSON.stringify([["image/png", PNG]]),
+    s.client.sent[1] && { content: s.client.sent[1].content, images: s.client.sent[1].images });
   s.client.sent[1].end();
   await tick();
 
   s.queue({ text: "", images: [{ mimeType: "image/jpeg", data: PNG }] });
   await s.drive();
   await tick();
-  check("a turn of images alone sends no text", s.client.sent[2]?.content === "" && s.client.sent[2]?.options?.images?.length === 1, s.client.sent[2]?.content);
+  check("a turn of images alone sends no text", s.client.sent[2]?.content === "" && s.client.sent[2]?.images.length === 1, s.client.sent[2]?.content);
   s.client.sent[2].end();
   await tick();
   s.stop();
@@ -446,11 +499,11 @@ console.log("a turn's run closes with the turn's outcome");
   s.frame("turn_done", { success: false, stop_reason: "interrupted" });
   check("an interrupted terminal turn closes its run with the stop, never as finished", s.closes.length === 1 && /stopped: interrupted/.test(s.closes[0]!), s.closes);
   s.closes.length = 0;
-  s.hostState.hostRun = true;
+  s.hostState.hostRun = s.hostState.hostTurnOpen = true;
   s.frame("turn_stopped", { reason: "failure" });
   s.frame("turn_done");
   check("the host still owns its own failed turn's close", s.closes.length === 0, s.closes);
-  s.hostState.hostRun = false;
+  s.hostState.hostRun = s.hostState.hostTurnOpen = false;
   s.frame("turn_stopped", { reason: "failure" });
   s.hostState.sessionId = "replacement";
   s.frame("turn_done", { session_id: "replacement" });
@@ -1246,9 +1299,13 @@ async function handedSeat() {
   r.frame("session_status", { status: "busy" });
   r.client.inject("turn_start", [rid]);
   check("control: B's turn_start injection naming P was consumed", r.named("P"));
+  // A's end may rightly cancel P by id; only a cancel after B's injection would be wrong.
+  const cancelsBeforeB = r.client.cancels.length;
   r.frame("turn_done", { success: true });
   await tick();
-  check("H1 inverse: A fails, B takes P and ends clean: P is acked once", r.acked.filter((k) => k === "P").length === 1 && !r.client.cancels.some((c) => c.includes(rid)), { acked: r.acked, cancels: r.client.cancels });
+  check("H1 inverse: A fails, B takes P and ends clean: P is acked once, its only release is that ack, it is not sent again, and no cancel names it after B's injection",
+    r.acked.filter((k) => k === "P").length === 1 && r.releasedKeys.filter((k) => k === "P").length === 1 && !r.client.sent.some((x) => x.content.includes("P")) &&
+    !r.client.cancels.slice(cancelsBeforeB).some((c) => c.includes(rid)), { acked: r.acked, released: r.releasedKeys, cancels: r.client.cancels });
   r.stop();
 }
 {
@@ -1320,14 +1377,17 @@ async function handedSeat() {
   s.stop();
 }
 {
-  // A cancel that is never answered releases nothing: Jcode may still hold the words.
+  // A cancel not answered yet releases nothing: Jcode may still hold the words.
   const s = await handedSeat();
   const id = [...s.client.queuedSteers.keys()][0]!;
-  s.client.cancelTimesOut = true;
+  s.client.holdCancels = true;
   s.frame("turn_done", { success: true });
   await tick();
-  check("a cancel that times out leaves P held, and the drive does not send it again",
+  check("a cancel not answered yet leaves P held, and the drive does not send it again",
     s.client.cancels.some((c) => c.includes(id)) && !s.releasedKeys.includes("P") && !s.client.sent.some((x) => x.content.includes("P")), { released: s.releasedKeys, sent: s.client.sent.map((x) => x.content) });
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_done", { success: true });
+  check("an id already in an unanswered cancel is not asked for again", s.client.cancels.filter((c) => c.includes(id)).length === 1, s.client.cancels);
   s.frame("session_status", { status: "busy" });
   s.client.inject("turn_start", [id]);
   s.frame("turn_done", { success: true });
@@ -1488,6 +1548,146 @@ console.log("a late correlated refusal releases a timed-out handover (AB3)");
   s.client.lateReply({ ev: "ok" });
   check("control: a late ok keeps P held, neither acked nor released", !s.named("P") && !s.releasedKeys.includes("P") && !s.acked.includes("P"), { released: s.releasedKeys });
   s.stop();
+}
+
+console.log("a reply to a request never ends a host run (AG1)");
+{
+  // A soft interrupt handed to the host run times out; its refusal comes late, before the run's clean turn_done.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("run-q");
+  void s.drive();
+  await tick();
+  s.dm("P");
+  s.client.steerTimesOut = true;
+  await s.steer();
+  await tick();
+  check("control: the timed-out handover holds P", !s.named("P") && !s.releasedKeys.includes("P"), s.releasedKeys);
+  s.client.lateReply({ ev: "error", code: "invalid_request", message: "late refusal" });
+  s.client.sent[0]?.finish();
+  await tick();
+  check("a late refusal ahead of a clean turn_done: the run ends clean and its batch is acked",
+    s.acked.includes("run-q") && JSON.stringify(s.closes) === '["finished"]', { acked: s.acked, closes: s.closes });
+  check("and the refused handover is released, unacked", s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), { acked: s.acked, released: s.releasedKeys });
+  s.stop();
+}
+{
+  // Control: the turn's own error frame, which carries no reply_to, still fails the run.
+  const s = seat();
+  s.hostState.briefed = true;
+  s.dm("run-q");
+  void s.drive();
+  await tick();
+  s.client.sent[0]?.fail("internal", "provider failed");
+  await tick();
+  check("control: the turn's own error fails the run and leaves its batch unacked",
+    !s.acked.includes("run-q") && s.closes.length === 1 && /provider failed$/.test(s.closes[0]!), { acked: s.acked, closes: s.closes });
+  s.stop();
+}
+
+console.log("cancel answers apply in wire order, late or not (AG2, AG3)");
+{
+  // A's end asks the cancel. Jcode drains P, and B's read carries not_queued, then B's turn_done.
+  const s = await handedSeat();
+  s.client.holdCancels = true;
+  s.frame("turn_done", { success: true });
+  await tick();
+  s.client.queuedSteers.clear();
+  s.frame("session_status", { status: "busy" });
+  s.client.answerCancel();
+  s.frame("turn_done", { success: true });
+  check("not_queued, then turn_done, in one read: P is released at that turn_done", s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), s.releasedKeys);
+  s.stop();
+}
+{
+  // Control: turn_done, then not_queued, in one read: held to the next terminal.
+  const s = await handedSeat();
+  s.client.holdCancels = true;
+  s.frame("turn_done", { success: true });
+  await tick();
+  s.client.queuedSteers.clear();
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_done", { success: true });
+  s.client.answerCancel();
+  check("control: turn_done, then not_queued, in one read: P is held", !s.named("P") && !s.releasedKeys.includes("P"), s.releasedKeys);
+  s.frame("session_status", { status: "busy" });
+  s.frame("turn_done", { success: true });
+  check("and released at the next terminal", s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), s.releasedKeys);
+  s.stop();
+}
+{
+  // `cancelled` long after the cancel was asked, past where an SDK waiter would have timed out.
+  const s = await handedSeat();
+  s.client.holdCancels = true;
+  s.frame("turn_done", { success: true });
+  await tick(150);
+  check("control: P is held while the cancel is unanswered", !s.named("P"), s.releasedKeys);
+  s.client.answerCancel();
+  await tick(20);
+  check("a late cancelled releases P at once, and the drive sends it once",
+    s.named("P") && s.releasedKeys.includes("P") && s.client.sent.filter((x) => x.content.includes("P")).length === 1, { released: s.releasedKeys, sent: s.client.sent.map((x) => x.content) });
+  s.client.sent[0]?.finish();
+  await tick();
+  s.stop();
+}
+{
+  // Control: a timely cancelled releases P as well.
+  const s = await handedSeat();
+  s.client.holdCancels = true;
+  s.frame("turn_done", { success: true });
+  s.client.answerCancel();
+  check("control: a timely cancelled releases P", s.named("P") && s.releasedKeys.includes("P"), s.releasedKeys);
+  s.stop();
+}
+
+console.log("a same-daemon recovery watches before it attaches (AG4)");
+/** A bridge on a real socket, read by the SDK's own decoder: it answers hello and attach_session, and
+ *  answers every cancel not_queued. `sameRead` writes the frame with the `attached` reply, in one write. */
+async function fakeBridge(sameRead?: Record<string, unknown>) {
+  const dir = mkdtempSync(join(tmpdir(), "jcode-endpoint-"));
+  const path = join(dir, "api.sock");
+  let conn: Socket | undefined;
+  const send = (...frames: Record<string, unknown>[]) => conn?.write(frames.map((f) => `${JSON.stringify({ v: 1, ...f })}\n`).join(""));
+  const server = createServer((socket) => {
+    conn = socket;
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      for (let at = buffer.indexOf("\n"); at !== -1; at = buffer.indexOf("\n")) {
+        const frame = JSON.parse(buffer.slice(0, at)) as { id: number; req: string; client_ids?: string[] };
+        buffer = buffer.slice(at + 1);
+        if (frame.req === "hello") send({ reply_to: frame.id, ev: "hello_ok", version: 1, server: "fake-bridge", capabilities: ["soft_interrupt_ids"] });
+        else if (frame.req === "attach_session") send({ reply_to: frame.id, ev: "attached", session: { session_id: SESSION, status: "busy" } }, ...(sameRead ? [sameRead] : []));
+        else if (frame.req === "cancel_soft_interrupts") send({ reply_to: frame.id, ev: "soft_interrupts_cancelled", cancelled: [], not_queued: frame.client_ids ?? [] });
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(path, resolve));
+  return { path, send, close: () => { conn?.destroy(); server.close(); rmSync(dir, { recursive: true, force: true }); } };
+}
+for (const sameRead of [true, false]) {
+  const s = await handedSeat();
+  const id = [...s.client.queuedSteers.keys()][0]!;
+  const injected = { ev: "soft_interrupt_injected", session_id: SESSION, client_ids: [id], point: "D" };
+  const bridge = await fakeBridge(sameRead ? injected : undefined);
+  s.hostState.instance = { socketPath: bridge.path } as never;
+  s.hostState.replyLost!(s.hostState.client!);
+  await tick(150);
+  const replacement = s.hostState.client as unknown as JcodeClient;
+  check(`control: the recovery attached a replacement connection (${sameRead ? "injection in the attach read" : "injection after attach"})`,
+    replacement !== (s.client as unknown) && !s.hostState.reconnecting && s.hostState.turnActive);
+  if (!sameRead) {
+    bridge.send(injected);
+    await tick(20);
+  }
+  check(sameRead ? "an injection in the same read as the attached reply is consumed" : "control: an injection after attach is consumed", s.named("P"));
+  bridge.send({ ev: "turn_done", session_id: SESSION, success: true });
+  await tick(20);
+  check(sameRead ? "and the delivery is acked once at the clean terminal" : "control: and acked once at the clean terminal",
+    s.acked.filter((k) => k === "P").length === 1 && !s.client.sent.some((x) => x.content.includes("P")), { acked: s.acked, released: s.releasedKeys });
+  s.stop();
+  await replacement.close();
+  bridge.close();
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);
