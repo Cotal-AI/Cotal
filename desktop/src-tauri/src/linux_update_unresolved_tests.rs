@@ -114,3 +114,59 @@ fn the_resolve_command_asks_only_for_the_administrator_install_and_takes_no_argu
     }
     assert!(crate::linux_update_decide::prompts("admin-install"), "the administrator install always asks for an administrator");
 }
+
+/// Where Tauri decides who may call an app command: tauri 2.12.5, crates/tauri/src/webview/mod.rs:2051-2080 (on_message). With
+/// no app ACL manifest (this app has none: build.rs calls tauri_build::build()), an app command is checked against the
+/// capabilities only for a non-local origin, so any local page in any window may call it and a remote origin may not unless a
+/// capability grants `remote`. app_update_resolve is therefore reachable only from the app's own local window, as long as
+/// every fact below holds. Whoever moves Tauri, or changes one of these, re-reads that rule first.
+const ACL_RULE: &str = "tauri 2.12.5 crates/tauri/src/webview/mod.rs:2051-2080 (on_message: app commands are checked against the capabilities only for a non-local origin, when the app has no ACL manifest); re-read it before changing this";
+
+#[test]
+fn the_resolve_command_is_reachable_only_from_the_apps_own_local_window() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+    let tauri = lock.split("\n[[package]]\n").find(|entry| entry.starts_with("name = \"tauri\"\n")).expect("tauri in Cargo.lock");
+    assert!(tauri.contains("\nversion = \"2.12.5\"\n"), "the Tauri version moved: {ACL_RULE}");
+    assert!(include_str!("../build.rs").contains("tauri_build::build()"), "the app gained an ACL manifest, which changes the rule: {ACL_RULE}");
+
+    let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let windows = config["app"]["windows"].as_array().expect("app.windows");
+    assert_eq!(windows.len(), 1, "one window: {ACL_RULE}");
+    assert_eq!(windows[0]["label"], "main", "the window is main: {ACL_RULE}");
+    assert!(windows[0].get("url").is_none(), "main loads the bundled app: {ACL_RULE}");
+    for name in ["tauri.linux.conf.json", "tauri.macos.conf.json", "tauri.windows.conf.json"] {
+        let path = root.join(name);
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let platform: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(platform["app"].get("windows").is_none() && platform["app"].get("security").is_none(), "{name} overrides windows or security: {ACL_RULE}");
+    }
+    let csp = config["app"]["security"]["csp"].as_str().expect("a CSP");
+    let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
+    assert!(directives.contains(&"frame-src 'none'"), "the CSP keeps frame-src 'none': {ACL_RULE}");
+    assert!(directives.contains(&"default-src 'self'"), "the CSP keeps default-src 'self': {ACL_RULE}");
+    assert!(config["app"]["security"].get("capabilities").is_none(), "no inline capability: {ACL_RULE}");
+
+    for entry in fs::read_dir(root.join("capabilities")).expect("the capabilities folder") {
+        let path = entry.unwrap().path();
+        let capability: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).expect("a capability file is JSON");
+        assert!(capability.get("remote").is_none(), "{} grants a remote origin: {ACL_RULE}", path.display());
+    }
+
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(root.join("src")).expect("src") {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "rs") && path.file_name() != Some(std::ffi::OsStr::new("linux_update_unresolved_tests.rs")) {
+            sources.push((path.clone(), fs::read_to_string(&path).unwrap()));
+        }
+    }
+    for (path, text) in &sources {
+        for builder in ["WebviewWindowBuilder", "WebviewBuilder", "add_child", "WebviewUrl::External", "WebviewWindow::builder"] {
+            assert!(!text.contains(builder), "{} creates another webview ({builder}): {ACL_RULE}", path.display());
+        }
+    }
+    let app = include_str!("app.rs");
+    let handler = &app[app.find("tauri::generate_handler![").expect("generate_handler")..];
+    let handler = &handler[..handler.find("])").expect("the handler list ends")];
+    assert!(handler.contains("crate::updater::app_update_resolve,"), "app_update_resolve is registered in generate_handler: {ACL_RULE}");
+}
