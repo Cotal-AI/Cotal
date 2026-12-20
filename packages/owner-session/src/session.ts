@@ -76,8 +76,8 @@ export interface SessionState {
   readonly payloadsUnread?: string;
   readonly prompts: readonly OpenPrompt[];
   /** Prompts that were open or sent when the session lost the agent's prompts, with the words a
-   *  reader shows for them: can't be reached, or the process stopped. None can be answered. Absent
-   *  when there are none. */
+   *  reader shows for them: can't be reached, or the agent was restarted. Each state follows later
+   *  replies about it. None is offered for an answer. Absent when there are none. */
   readonly promptsUnreachable?: readonly UnreachablePrompt[];
   /** Why the prompt list may be out of date. Never shown as an empty list. */
   readonly promptsStale?: string;
@@ -313,7 +313,7 @@ export class OwnerSession {
   private observePresence(): SeatPresence | undefined {
     const p = this.transport.presence();
     const serves = servesOf(p);
-    this.promptList.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
+    this.promptList.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined, p?.runtime?.id);
     this.sentList.presence(serves.sent && p?.sent && p.runtime ? { runtime: p.runtime.id, seq: p.sent.seq } : undefined);
     this.optionList.presence(serves.options && p?.options && p.runtime ? { runtime: p.runtime.id, seq: p.options.seq } : undefined);
     this.native?.presence(p);

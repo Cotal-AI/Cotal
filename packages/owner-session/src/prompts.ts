@@ -126,14 +126,16 @@ export function laterState(held: PromptState | undefined, next: PromptState): Pr
  *  prompts, or a call answered `unavailable`. Neither proves the process stopped, and the same
  *  process may come back with the prompt still open. The words are the same on every harness. */
 export const PROMPT_UNREACHABLE_LABEL = "This agent's prompts can't be reached right now. If it is still asking, answer where it runs.";
-/** What a reader shows once the process that held the prompt is proved to have stopped: presence
- *  shows the agent under another runtime. */
-export const PROMPT_STOPPED_LABEL = "This agent's process stopped. If it is still asking, answer where it runs.";
+/** What a reader shows once presence shows the agent under another runtime. A runtime id names a
+ *  process and a lifecycle together (SPEC 6), so a new one means the agent was restarted, which says
+ *  nothing about whether the old process exited. */
+export const PROMPT_RESTARTED_LABEL = "This agent was restarted. If it is still asking, answer where it runs.";
 
 /**
  * The words a reader shows for a closed prompt's outcome. Each says only what the state carries: an
- * accepted answer is never shown as withdrawn, and no label names where an answer was given, since a
- * harness's own answer may come from a terminal, an app or a rule. Undefined for a prompt still `open`
+ * accepted answer is never shown as withdrawn; no label names where an answer was given, since a
+ * harness's own answer may come from a terminal, an app or a rule; no label orders two answers; and
+ * none says "your", since the answerer may be another owner session or a grantee. Undefined for a prompt still `open`
  * or `sent`, which a reader draws as such.
  */
 export function promptOutcomeLabel(state: PromptState): string | undefined {
@@ -141,24 +143,25 @@ export function promptOutcomeLabel(state: PromptState): string | undefined {
   switch (state.outcome.kind) {
     case "answered": return "Answered.";
     case "unconfirmed": return "Submitted. The agent did not confirm it applied.";
-    case "undelivered": return "Your answer was not handed to the agent.";
-    case "local": return state.outcome.late ? "Answered elsewhere first. Your answer was not used." : "Answered outside Cotal.";
+    case "undelivered": return "Cotal accepted the answer but could not pass it on.";
+    case "local": return state.outcome.late ? "Answered outside Cotal. The answer sent from Cotal was not used." : "Answered outside Cotal.";
     case "expired": return "Expired.";
     case "withdrawn": return "Closed with no answer from Cotal.";
   }
 }
 
 /** A prompt that was `open` or `sent` when the reader lost the agent's prompts, kept with the words
- *  that say what is known. It is never answerable from here. */
+ *  that say what is known. Its state follows every later state seen for it, so an answer accepted
+ *  while it was away shows. It is not offered for an answer from here. */
 export interface UnreachablePrompt {
   readonly id: string;
   readonly title: string;
   readonly runtime: string;
-  /** The last state the reader held: `open`, or `sent` with the accepted answer. */
+  /** The most advanced state the reader has seen for it (`laterState`). */
   readonly state: PromptState;
-  /** `unreachable` until another runtime proves this one stopped, then `stopped`. */
-  readonly why: "unreachable" | "stopped";
-  /** {@link PROMPT_UNREACHABLE_LABEL} or {@link PROMPT_STOPPED_LABEL}. */
+  /** `unreachable` until presence shows another runtime, then `restarted`. */
+  readonly why: "unreachable" | "restarted";
+  /** {@link PROMPT_UNREACHABLE_LABEL} or {@link PROMPT_RESTARTED_LABEL}. */
   readonly label: string;
 }
 
@@ -253,15 +256,15 @@ export class PromptList {
     return runtime === this.current && this.holdsRead(runtime, ticket);
   }
 
-  /** Record what presence shows now; undefined while the seat serves no prompts. A process that
-   *  exits takes its prompts with it (SPEC 13.22): presence that shows no prompts, or another
-   *  runtime, drops the list on hand, so no prompt of a process that is gone stays shown as open. */
-  presence(cursor: PromptCursor | undefined): void {
+  /** Record what presence shows now; `cursor` is undefined while the seat serves no prompts, and
+   *  `runtime` is the runtime presence shows whether or not it serves prompts. Presence that shows no
+   *  prompts, or another runtime, drops the list on hand: the reader can no longer reach those
+   *  prompts (SPEC 13.22). */
+  presence(cursor: PromptCursor | undefined, runtime: string | undefined = cursor?.runtime): void {
     this.shown = cursor;
-    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop();
-    // Another runtime is the one proof here that a process stopped: its prompts now say so.
-    if (cursor) for (const [id, row] of this.away) if (row.runtime !== cursor.runtime && row.why !== "stopped")
-      this.away.set(id, { ...row, why: "stopped", label: PROMPT_STOPPED_LABEL });
+    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop(runtime);
+    // Another runtime means the agent was restarted, also before it serves prompts again.
+    if (runtime !== undefined) this.restarted(runtime);
     // A gap in presence is no proof the process restarted: it may come back at the same runtime and
     // counter (SPEC 13.22). What was dropped for the gap is read again then, so the cursor goes too.
     if (!cursor) this.read = undefined;
@@ -281,21 +284,27 @@ export class PromptList {
     this.failedRead = why;
   }
 
+  /** Presence shows `runtime`: every kept prompt of another runtime belongs to an agent that was
+   *  restarted. */
+  private restarted(runtime: string): void {
+    for (const [id, row] of this.away) if (row.runtime !== runtime && row.why !== "restarted")
+      this.away.set(id, { ...row, why: "restarted", label: PROMPT_RESTARTED_LABEL });
+  }
+
   /** Drop the list on hand. The rank of a prompt with a read of it still out is kept as a tombstone,
    *  as when a list leaves the prompt out: that read may land once presence shows the same process
    *  again, and must not take the prompt back from `closed` (SPEC 13.22). */
-  private drop(): void {
+  private drop(shownRuntime?: string): void {
     // A prompt still open or sent is not dropped from view: the reader lost it, and nothing says how
-    // its native dialog ended. It stays, unanswerable, until its runtime lists it again. Losing it
-    // proves only that it can't be reached; presence showing another runtime later proves more.
+    // its native dialog ended. It stays, not offered for an answer, until its runtime lists it again.
     const runtime = this.list?.runtime.id;
-    const moved = runtime !== undefined && this.shown !== undefined && this.shown.runtime !== runtime;
     if (runtime !== undefined) for (const p of this.open()) {
+      const kept = laterState(this.away.get(p.id)?.state, p.state);
       this.away.delete(p.id);
-      this.away.set(p.id, { id: p.id, title: p.title, runtime, state: p.state,
-        ...(moved ? { why: "stopped", label: PROMPT_STOPPED_LABEL } : { why: "unreachable", label: PROMPT_UNREACHABLE_LABEL }) });
+      this.away.set(p.id, { id: p.id, title: p.title, runtime, state: kept, why: "unreachable", label: PROMPT_UNREACHABLE_LABEL });
     }
     while (this.away.size > UNREACHABLE_PROMPTS_MAX) this.away.delete(this.away.keys().next().value!);
+    if (shownRuntime !== undefined) this.restarted(shownRuntime);
     this.list = undefined;
     for (const [id, state] of this.states) this.tombstone(id, state);
     this.states.clear();
@@ -362,9 +371,13 @@ export class PromptList {
       // A read of it started before now may still bring an older snapshot of it.
       this.tombstone(id, state);
     }
+    // The same process came back and listed its prompts. A prompt kept while it was away keeps the
+    // most advanced state seen for it: an older list never takes it back from `sent` or `closed`.
+    for (const [id, row] of [...this.away]) if (row.runtime === reply.runtime.id) {
+      this.states.set(id, laterState(this.states.get(id), row.state));
+      this.away.delete(id);
+    }
     for (const s of [...reply.open, ...reply.closed]) this.states.set(s.id, laterState(this.states.get(s.id), s.state));
-    // The same process came back and listed its prompts: what it lists now speaks for them.
-    for (const [id, row] of [...this.away]) if (row.runtime === reply.runtime.id) this.away.delete(id);
     this.list = reply;
     return true;
   }
@@ -381,6 +394,16 @@ export class PromptList {
   observe(id: string, state: unknown, runtime?: string, ticket?: number, read?: number): PromptState | undefined {
     // A declined reply says nothing about the prompts on hand, and nothing is returned for it.
     if (promptStateDefect(state) !== undefined) return undefined;
+    // A prompt kept while its runtime can't be reached follows every later state seen for it, so an
+    // answer accepted in the gap shows, and the runtime listing it again restores that state.
+    const row = this.away.get(id);
+    if (row !== undefined && (runtime === undefined || runtime === row.runtime)) {
+      const kept = laterState(row.state, state as PromptState);
+      this.away.set(id, { ...row, state: kept });
+      const tomb = this.tombstones.get(id);
+      if (tomb) tomb.state = laterState(tomb.state, kept);
+      if (!this.states.has(id)) return kept;
+    }
     if (runtime !== undefined && !this.holds(runtime, ticket)) return undefined;
     const tomb = this.tombstones.get(id);
     if (!this.states.has(id) && tomb && read !== undefined && read <= tomb.after) {
