@@ -234,7 +234,7 @@ function forbidOver(rows: readonly string[]): NonNullable<MintOpts["callForbids"
     const at = tokens[1] === "v1" ? 2 : 1;
     const inst = tokens[at] === "inst";
     const [endpoint, instanceId, command] = inst ? [tokens[at + 1], tokens[at + 2], tokens[at + 3]] : [tokens[at + 1], INSTANCE("i"), tokens[at + 2]];
-    if (/^[a-z0-9_]+$/.test(endpoint) && /^[a-z0-9]{26}$/.test(instanceId) && /^[a-z0-9-]+$/.test(command))
+    if (/^[a-z0-9_-]+$/.test(endpoint) && /^[a-z0-9]{26,32}$/.test(instanceId) && /^[a-z0-9-]+$/.test(command))
       return { endpoint: endpointNameOf(endpoint), instanceId, commands: [command] };
   }
   return undefined;
