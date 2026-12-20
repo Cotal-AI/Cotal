@@ -989,6 +989,9 @@ const cases: Case[] = [
         const planSeq = hook?.seq ?? Infinity;
         const denied = await until(() => deniedTurnStop(mine(), planSeq), 90_000, 250);
         check(`${name}: the denied turn's own Stop arrives before the follow-up is sent`, denied !== undefined, mine().slice(-5).map((x) => [x.seq, x.event.hook_event_name]));
+        // check() only records a failure. With no Stop, the ordering already failed, so the follow-up is
+        // never sent: a late Stop must not satisfy the checks below.
+        if (denied === undefined) return;
         const nonce = `keep-planning-check-${Math.random().toString(36).slice(2, 10)}`;
         const sent = `${nonce}: do not plan or run anything; reply with the single word ok.`;
         await s.say(sent);
