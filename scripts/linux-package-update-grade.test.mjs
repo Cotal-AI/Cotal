@@ -503,6 +503,50 @@ test('the seat counts its connections through the endpoint\'s own onConnection o
   assert.ok(proof.includes('onConnection:nc=>{record.connection.connections++;save();void (async()=>{const count=(${seatStatusCounter.toString()})(record.connection);for await(const s of nc.status()){count(s);save();}})().catch(()=>{});}'));
 });
 
+// After a reconnect the grant is re-minted for the new connection, whose history-reader names differ from the old one's. A refused
+// JetStream consumer subject is compared with the names each of the seat's observed connections would use, built with core's own
+// shipped builders. Only the outcome word is kept: never the name, the ids or the subject.
+const SERVER_A = 'N' + 'A'.repeat(55), SERVER_B = 'N' + 'B'.repeat(55);
+test('a refused consumer subject is matched against the reader names of each connection the seat had', async () => {
+  const { readerNameWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const connections = [{ server_id: SERVER_A, client_id: 7 }, { server_id: SERVER_B, client_id: 9 }];
+  const consumer = (op, name) => `$JS.API.CONSUMER.${op}.CHAT_s.${name}`;
+  const nameOf = (info, slot) => c.historyReaderConsumer(c.calloutReaderId(info.server_id, info.client_id), slot);
+  const word = (subject, seen = connections) => readerNameWord({ family: 'jetstream api', subject }, seen, c);
+  assert.equal(word(consumer('INFO', nameOf(connections[1], 3))), 'current connection');
+  assert.equal(word(consumer('DELETE', nameOf(connections[0], 0))), 'an earlier connection');
+  assert.equal(word(`$JS.API.CONSUMER.CREATE.CHAT_s.${nameOf(connections[0], 7)}.cotal.s.chat.>`), 'an earlier connection', 'a filtered create');
+  assert.equal(word(consumer('INFO', 'dm_u_x-agent-l')), 'none of this seat\'s connections observed in onConnection');
+  assert.equal(word(consumer('INFO', nameOf({ server_id: SERVER_A, client_id: 99 }, 0))), 'none of this seat\'s connections observed in onConnection');
+  assert.equal(word('$JS.API.STREAM.INFO.CHAT_s'), 'not a consumer subject');
+  assert.equal(readerNameWord({ family: 'kv write', subject: consumer('INFO', nameOf(connections[1], 0)) }, connections, c), 'not a consumer subject', 'a non-JS family');
+  assert.equal(word(consumer('INFO', nameOf(connections[1], 3)), []), 'unread', 'onConnection never fired');
+});
+
+test('the reader names come from core\'s shipped builders, so a renamed builder fails here', async () => {
+  const { readerNameWord } = await grade();
+  const c = await import('../packages/core/dist/index.js');
+  const info = { server_id: SERVER_A, client_id: 7 };
+  const name = c.historyReaderConsumer(c.calloutReaderId(info.server_id, info.client_id), 2);
+  assert.match(name, /^hist_/);
+  const renamed = { ...c, historyReaderConsumer: (id, slot) => `reader_${id}_${slot}` };
+  assert.equal(readerNameWord({ family: 'jetstream api', subject: `$JS.API.CONSUMER.INFO.CHAT_s.${name}` }, [info], renamed),
+    'none of this seat\'s connections observed in onConnection', 'names built by a different builder do not match');
+});
+
+test('the receipt prints the reader-name word on the crash line, and the seat keeps no name, id or subject', async () => {
+  const { seatFaults } = await grade();
+  const crash = refusal => seatFaults(seatRecord({ crash: { origin: 'unhandledRejection', name: 'RequestError', code: null, bearer: null, cause: 'PermissionViolationError',
+    frame: null, caller: null, message: 'from cause', refusal } })).crash;
+  assert.match(crash({ operation: 'publish', family: 'jetstream api', reader: 'an earlier connection' }), / \/ refused publish jetstream api \/ reader name an earlier connection$/);
+  assert.match(crash({ operation: 'publish', family: 'jetstream api', reader: 'hist_N_1' }), / \/ reader name other$/);
+  assert.doesNotMatch(crash({ operation: 'publish', family: 'jetstream api' }), /reader name/, 'an older record reads as before');
+  const { readFileSync } = await import('node:fs');
+  const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
+  assert.ok(proof.includes('reader:(${readerNameWord.toString()})({family:refusal?.family,subject:error?.cause?.subject},readerConnections,{historyReaderConsumer,calloutReaderId,HISTORY_READERS})'));
+});
+
 test('the seat records the message word by running the grade module\'s own matcher', async () => {
   const { readFileSync } = await import('node:fs');
   const proof = readFileSync(new URL('./linux-package-update-proof.mjs', import.meta.url), 'utf8');
