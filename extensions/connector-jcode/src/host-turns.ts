@@ -29,6 +29,7 @@ import {
   isJcodeBusyRefusal,
 } from "./host-support.js";
 import { createBridgeRecovery } from "./host-recovery.js";
+import { runHostTurn } from "./host-run.js";
 import { watchTurnEvents } from "./turn-events.js";
 import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 import type { JcodeDaemon, JcodeSessionSteer } from "./session-steer.js";
@@ -319,7 +320,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     hostState.hostRunStopped = false;
     hostState.hostRunEnd = undefined;
     const ownSend = ++hostState.plainSends;
-    const dispatched = turnClient!.run(hostState.sessionId!, prompt.text, { autoApprove: true, ...(prompt.images.length ? { images: prompt.images } : {}) });
+    const dispatched = runHostTurn(turnClient!, hostState.sessionId!, prompt.text, prompt.images);
     // Keep a failed dispatch from surfacing as an unhandled rejection while it is only being
     // raced below; the handle returned from this gate is what actually reports it.
     dispatched.catch(() => {});
