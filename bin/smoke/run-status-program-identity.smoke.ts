@@ -14,6 +14,11 @@
  * run with no readable program has none, and a recorded program this Manager's validator refuses is
  * reported as `outlineUnreadable` beside its hash.
  *
+ * Both reads also carry `startedBy`, the run admission's caller (SPEC 14.8). The reader that started
+ * a run is told its four members and no other admitted member; a second owner holding the same read
+ * grant is told nothing, with no key in either answer; and a run with no admission record, or one
+ * whose record carries no caller, has none while the same answer still carries it for a started run.
+ *
  * Lives under bin/smoke because it composes the manager AND the runtime.
  * Needs nats-server on PATH. Run: pnpm smoke:run-status-program-identity
  */
@@ -21,7 +26,8 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "@nats-io/transport-node";
+import { connect, headers } from "@nats-io/transport-node";
+import { jetstream } from "@nats-io/jetstream";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const home = mkdtempSync(join(tmpdir(), "cotal-run-identity-home-"));
@@ -179,6 +185,116 @@ try {
     JSON.stringify(askedPage.outline) === JSON.stringify(asked.outline) && askedPage.journalTotal === plain.journal.length, askedPage.journalTotal);
   c("a program with no step has an empty outline, not an absent one", JSON.stringify((await status(runs.a, { outline: true })).outline) === "[]");
 
+  console.log("4. startedBy is the admission's caller, and only a reader of that owner is told it");
+  // Two runs the started ones cannot show: one whose records exist with no admission beside them,
+  // and one whose admission carries every other member and no caller. Each is written through the
+  // narrowest credential that may write it, the run's own driver row and its one-shot admitter row.
+  const seedRun = async (runId: string): Promise<void> => {
+    const creds = await core.mintCreds(auth, core.newIdentity(), "run-driver", {
+      runDriver: { endpoint: "manager", runId, takeoverId: core.newTakeoverId(), instanceId: service.responder.instanceId, epoch: 1 },
+    });
+    const writer = await connect({ servers, ...core.standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
+    try {
+      const kv = await core.openRecordsBucket(writer, space);
+      const at = Date.now();
+      const observedSpecRevision = await core.createRunSpec(kv, "manager", runId, {
+        pins: { seed: runId, startedAt: at, yieldEvery: 1, stepBudget: 1, effectCeiling: 1, languageVersion: "1" }, createdAt: at,
+      });
+      await core.writeRunStatus(kv, "manager", runId, { observedSpecRevision, state: "completed", holder: `fixture.${runId}`, epoch: 1, fencingToken: 1, journalHigh: 1, at });
+    } finally { await writer.close(); }
+  };
+  const unadmitted = "runnoadmission";
+  const callerless = "runnocaller";
+  await seedRun(unadmitted);
+  await seedRun(callerless);
+  // Published as raw bytes on purpose: createRunAdmission validates the record it is handed, and a
+  // record with no caller is the state under test.
+  const admitCreds = await core.mintCreds(auth, core.newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId: callerless } });
+  const admitNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: admitCreds, tls: false }), maxReconnectAttempts: 0 });
+  try {
+    const h = headers();
+    h.set("Nats-Expected-Last-Subject-Sequence", "0");
+    const body = JSON.stringify({
+      version: 1, space, endpoint: "manager", runId: callerless, instanceId: service.responder.instanceId,
+      ceiling: { publish: { allow: { mode: "none" }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } },
+      provenance: { kind: "operator", by: "run-status-program-identity.smoke", reason: "a record with no caller" },
+      admittedAt: Date.now(),
+    });
+    await jetstream(admitNc).publish(`$KV.${core.admissionBucket(space)}.${core.admissionKey("manager", callerless)}`, new TextEncoder().encode(body), { headers: h });
+  } finally { await admitNc.drain(); }
+
+  const mine = await status(runs.a);
+  const myRows = await list();
+  const admitted = { owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: issued.generation };
+  const same = (seen: unknown): boolean => JSON.stringify(seen) === JSON.stringify(admitted);
+  c("a: run-status and the run-ps row of a run this reader started both carry the admitted caller's four members",
+    same(mine.startedBy) && same(myRows.get(runs.a)?.startedBy), { status: mine.startedBy, row: myRows.get(runs.a)?.startedBy, admitted });
+
+  const withheld = ["ceiling", "delegation", "provenance", "spawnExempt"];
+  const keysAt = (value: unknown): string[] => (value === null || typeof value !== "object" ? [] : Object.keys(value as object));
+  c("b: neither answer carries ceiling, delegation, provenance or spawnExempt, beside startedBy or inside it",
+    withheld.every((field) => !JSON.stringify([mine, myRows.get(runs.a)]).includes(`"${field}"`))
+      && keysAt(mine.startedBy).every((k) => ["owner", "actor", "uid", "generation"].includes(k))
+      && keysAt(myRows.get(runs.a)?.startedBy).every((k) => ["owner", "actor", "uid", "generation"].includes(k)),
+    { statusKeys: Object.keys(mine), rowKeys: Object.keys(myRows.get(runs.a) ?? {}), startedBy: keysAt(mine.startedBy) });
+
+  // A second owner on this same mesh, holding the `run` capability and nothing more, so it reaches
+  // both reads under its own broker-attested triple.
+  const otherOwner = "u_otherownerfixture";
+  const otherIdentity = core.newIdentity();
+  const otherUid = core.mintLifecycleUid();
+  const otherIssued = { generation: core.mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: core.mintAcceptedToken() };
+  const otherCaller = { owner: otherOwner, actor: otherIdentity.id, uid: otherUid, generation: otherIssued.generation } as EpCaller;
+  let otherCreds: string | undefined;
+  let mintRefusal: string | undefined;
+  try {
+    otherCreds = await core.withIssuerSession({ servers, space, auth, tls: false }, (session) => core.mintCreds(auth, otherIdentity, "agent", {
+      principal: { owner: otherOwner, actor: otherIdentity.id },
+      lifecycleUid: otherUid, capabilities: ["run"], expiresInSeconds: 600, issued: otherIssued,
+      issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: [] },
+    }));
+  } catch (error) { mintRefusal = (error as Error).message; }
+  if (otherCreds === undefined) {
+    c("c: a reader of another owner cannot be minted here, and the refusal names the grant it was refused",
+      typeof mintRefusal === "string" && mintRefusal.length > 0, mintRefusal);
+    console.log(`  cell c shows the mint refusal, not an absent field: ${mintRefusal}`);
+  } else {
+    const otherNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: otherCreds, tls: false }), maxReconnectAttempts: 0 });
+    try {
+      const otherService = await core.resolveService(otherNc, space, "manager", otherCaller, { deadlineMs: 10_000 });
+      const otherCall = async (command: string, args: Record<string, unknown>): Promise<EndpointReply> =>
+        (await core.invokeCommand(otherNc, space, otherService, command, args, { deadlineMs: 30_000, currentEpoch: async () => 0 })).reply;
+      const otherStatus = await otherCall("run-status", { runId: runs.a });
+      const otherPs = await otherCall("run-ps", {});
+      const otherRow = otherPs.ok ? (otherPs.data as RunListRow[]).find((row) => row.runId === runs.a) : undefined;
+      c("c: a reader of another owner holding the same read grant gets both answers with no startedBy key at all",
+        otherStatus.ok && otherPs.ok && otherRow !== undefined
+          && !("startedBy" in (otherStatus.data as object)) && !("startedBy" in otherRow),
+        { status: otherStatus.ok ? Object.keys(otherStatus.data as object) : otherStatus.error, row: otherRow });
+      console.log("  cell c shows the absent field, not a mint refusal");
+    } finally { await otherNc.drain(); }
+  }
+
+  const seeded = await list();
+  c("d: a run with no admission record and a run whose record has no caller both have no startedBy, while the same answer still carries it for the run this reader started",
+    seeded.has(unadmitted) && !("startedBy" in seeded.get(unadmitted)!)
+      && seeded.has(callerless) && !("startedBy" in seeded.get(callerless)!)
+      && same(seeded.get(runs.a)?.startedBy)
+      && !("startedBy" in (await status(unadmitted))) && !("startedBy" in (await status(callerless))),
+    { unadmitted: seeded.get(unadmitted), callerless: seeded.get(callerless), control: seeded.get(runs.a)?.startedBy });
+
+  const baseStatusFields = ["runId", "endpoint", "spec", "status", "journal", "programHash"];
+  const baseRowFields = ["runId", "endpoint", "state", "holder", "epoch", "journalHigh", "startedAt", "programHash"];
+  const startedRow = myRows.get(runs.a)!;
+  c("e: every field both answers carried before this one is still there with its own value",
+    baseStatusFields.every((f) => f in mine) && baseRowFields.every((f) => f in startedRow)
+      && mine.runId === runs.a && mine.endpoint === "manager" && mine.programHash === before.a.programHash
+      && JSON.stringify(mine.spec) === JSON.stringify(before.a.spec) && JSON.stringify(mine.journal) === JSON.stringify(before.a.journal)
+      && startedRow.state === "completed" && startedRow.programHash === before.a.programHash && typeof startedRow.startedAt === "number"
+      && Object.keys(mine).filter((k) => !baseStatusFields.includes(k)).join() === "startedBy"
+      && Object.keys(startedRow).filter((k) => !baseRowFields.includes(k)).join() === "startedBy",
+    { statusKeys: Object.keys(mine), rowKeys: Object.keys(startedRow) });
+
   // Each record is rewritten through that run's own driver row, the narrowest credential that can
   // write it; the manager's instance id pins it as it pins a real drive.
   const asDriver = async <T>(runId: string, view: RunStatusView, fn: (kv: Awaited<ReturnType<typeof core.openRecordsBucket>>, key: string) => Promise<T>): Promise<T> => {
@@ -192,7 +308,7 @@ try {
     } finally { await dnc.close(); }
   };
 
-  console.log("4. a run whose program record is gone has no programHash, in the list or the status");
+  console.log("5. a run whose program record is gone has no programHash, in the list or the status");
   await asDriver(runs.c, before.c, (kv, key) => kv.delete(key));
   const missing = await status(runs.c);
   const rowsAfterDelete = await list();
@@ -201,7 +317,7 @@ try {
     { status: missing.programHash, unreadable: missing.programUnreadable, row: rowsAfterDelete.get(runs.c) });
   c("run c: the rest of its view is unchanged", JSON.stringify({ ...missing }) === JSON.stringify((({ programHash: _h, ...rest }) => rest)(before.c)), { missing, before: before.c });
 
-  console.log("5. a garbled program record breaks the full list, but no other run's status reads it");
+  console.log("6. a garbled program record breaks the full list, but no other run's status reads it");
   await asDriver(runs.b, before.b, (kv, key) => kv.put(key, new TextEncoder().encode(JSON.stringify({ v: 1, run: runs.b, source: SOURCES.b, at: 1, extra: true }))));
   const ps = await call("run-ps", {});
   c("run-ps, which parses every run's program, now refuses internal on run b's record",
@@ -216,7 +332,7 @@ try {
     garbled.endpoint === "manager" && JSON.stringify(garbled.spec) === JSON.stringify(before.b.spec) && JSON.stringify(garbled.status) === JSON.stringify(before.b.status)
       && garbled.revoked === undefined && garbled.revocationUnreadable === undefined && JSON.stringify(garbled.journal) === JSON.stringify(before.b.journal));
 
-  console.log("6. no readable program, no outline; a program this Manager refuses is reported as such");
+  console.log("7. no readable program, no outline; a program this Manager refuses is reported as such");
   const missingAsked = await status(runs.c, { outline: true });
   c("run c, whose program record is gone: neither outline nor outlineUnreadable", !("outline" in missingAsked) && !("outlineUnreadable" in missingAsked), Object.keys(missingAsked));
   const garbledAsked = await status(runs.b, { outline: true });
