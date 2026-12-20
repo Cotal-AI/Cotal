@@ -48,6 +48,8 @@ type Msg = Record<string, unknown>;
 class Wire {
   readonly messages: Msg[] = [];
   closed = false;
+  /** The code of the error that ended a local socket, such as a write that met a peer already gone. */
+  failure?: string;
   private nextId = 1;
   constructor(
     private readonly push: (m: Msg) => void,
@@ -97,7 +99,8 @@ async function dial(path: string): Promise<{ wire: Wire; sock: Socket }> {
   sock.on("close", () => {
     wire.closed = true;
   });
-  sock.on("error", () => {
+  sock.on("error", (err: NodeJS.ErrnoException) => {
+    wire.failure = err.code;
     wire.closed = true;
   });
   return { wire, sock };
@@ -257,9 +260,13 @@ async function assignmentAndFences(): Promise<void> {
   const r1 = c1.send("claim", { gen: 1 });
   const r2 = c2.send("claim", { gen: 1 });
   const [a, b] = [await c1.reply(r1), await c2.reply(r2)];
-  // The loser may be cut by the winner's claim before its own frame is read, so it sees only the event.
-  const lost = (wire: Wire, reply: Msg | undefined): boolean => refused(reply) || (reply === undefined && wire.event("superseded")?.gen === 1);
-  check("A13 two concurrent claims of gen 1: one wins, the other is superseded", (granted(a, 1) && lost(c2, b)) || (granted(b, 1) && lost(c1, a)), { a, b });
+  // The loser may be cut by the winner's claim before its own frame is read, so it sees only the
+  // event. Its frame may also leave after the custodian has dropped the socket: that write fails
+  // with EPIPE, and Node destroys a socket on a failed write without reading the event still
+  // waiting in it. A14 then shows the custodian alive under the winner, so the cut was a claim's.
+  const cut = (wire: Wire): boolean => wire.event("superseded")?.gen === 1 || wire.failure === "EPIPE";
+  const lost = (wire: Wire, reply: Msg | undefined): boolean => refused(reply) || (reply === undefined && cut(wire));
+  check("A13 two concurrent claims of gen 1: one wins, the other is superseded", (granted(a, 1) && lost(c2, b)) || (granted(b, 1) && lost(c1, a)), { a, b, failures: [c1.failure, c2.failure] });
   const holder = granted(a, 1) ? c1 : c2;
   await holder.call("write", { data: "HOLDER-ONE" });
   check("A14 the holder's write reaches the child", await until(() => sink("fences").includes("HOLDER-ONE"), 2_000));
