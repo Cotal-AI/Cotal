@@ -203,13 +203,15 @@ Append your own delivery instructions for a client with automatic delivery, or u
 
 ### Holding a role [#holding-a-role]
 
-A conversation that holds a role claims a request from the role's queue only when it reads, so an idle
-conversation, or one with no reader, holds no copy that a worker of the same role could take. Set
+A conversation that holds a role claims a request from the role's queue only when it reads, or when
+`cotal_wait` is about to return it, so an idle conversation, or one with no reader, holds no copy that a
+worker of the same role could take. A read claims one request at a time and only while the reply has room
+to show it, and a claimed request the reply did not show goes back to the queue. Set
 `taskConsume: "on-demand"` in the `AgentConfig` of every connection your `GatewayHost` opens with a
 role. The gateway also sets it on a connection it finds through `find`, so a replica that rebuilds a
 connection from storage keeps the mode, but a connection built without it holds a standing pull until
-its first tool call. A conversation that disconnects returns the requests it claimed and did not take.
-A request it took stays with it.
+its first tool call. A conversation that disconnects returns the requests it claimed and did not ask to
+take. A request it asked to take stays with it, even when the delivery daemon's answer was lost.
 
 While the conversation is not reading, the gateway looks at the role queue to wake the reader. The look
 runs once a second after a read, a wait or a request, and backs off while nothing waits, doubling each

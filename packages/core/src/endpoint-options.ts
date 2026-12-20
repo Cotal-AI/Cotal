@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { AgentCard, ChannelMode, CotalMessage, Delivery, MessageMeta } from "./types.js";
 import type { ClusterDocument } from "./endpoint-cluster.js";
+import type { CotalEndpoint } from "./endpoint.js";
 import type { EpPrincipalCommandDef, EpPrincipalServeHandle } from "./endpoint-serve.js";
 import type { EpPrincipal } from "./endpoint-subjects.js";
 import { DELIVERY_LIMIT_HEADER, PLANE3_MAX_MSGS_PER_SUBJECT } from "./backup-config.js";

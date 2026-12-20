@@ -23,6 +23,14 @@
  * GAL12 the queue look backs off while nothing waits, never overlaps itself, and starts over on a request.
  * GAL13 a claim waits for nothing when another holder holds the only copy, a pull ends with its endpoint,
  *       a refused head does not read as an empty queue, and an open-mesh copy can be returned.
+ * GAL14 a request whose take was asked for is never returned: not after a redelivery whose take then met no
+ *       daemon, and not after a take whose answer was lost.
+ * GAL15 a read with no room left for a role request claims none, and one that claimed a request it cannot show
+ *       returns it unseen, naming neither its sender nor its size.
+ * GAL16 looking at the queue claims and returns nothing: a returned request is delivered once more, to the
+ *       reader that claims it, however often an idle conversation looks.
+ * GAL17 a found connection's first call can be a disconnect that returns its copy, a refused head in focus
+ *       mode is followed by the next request, and a conversation with no role returns no direct message.
  *
  * Run: pnpm smoke:gateway-anycast-liveness:auth   (needs `nats-server` 2.15 or newer on PATH; local-only)
  */
@@ -41,7 +49,7 @@ import {
   seedChannelRegistry, serverConfig, setupSpaceStreams, taskDurable, taskStream,
 } from "../../../packages/core/dist/index.js";
 import { MeshAgent, type InboxItem } from "../src/agent.js";
-import { adoptOnDemandRole, readRole, refreshQueued } from "../src/role-queue.js";
+import { adoptOnDemandRole, refreshQueued } from "../src/role-queue.js";
 import type { AgentConfig } from "../src/config.js";
 import { cotalToolSpecs, type CotalToolSpec } from "../src/tool-specs.js";
 import { registerCotalGatewayTools, type GatewayConnection, type GatewayWake } from "../src/gateway.js";
@@ -130,8 +138,8 @@ try {
   // A gateway conversation over a real MCP client, on an in-memory transport.
   // `found` is a connection a host looked up again and never connected through here: its configuration says
   // nothing about on-demand, and the first tool call is its first contact with the gateway.
-  const mkConversation = async (name: string, wake?: Partial<GatewayWake> & { signals?: number[] }, role = ROLE, found = false, beforeStart?: (agent: MeshAgent) => void) => {
-    const seat = await mkSeat(name, role, found ? undefined : "on-demand", beforeStart);
+  const mkConversation = async (name: string, wake?: Partial<GatewayWake> & { signals?: number[] }, role: string | null = ROLE, found = false, beforeStart?: (agent: MeshAgent) => void) => {
+    const seat = await mkSeat(name, role ?? undefined, found ? undefined : "on-demand", beforeStart);
     const conn: GatewayConnection = { id: `conn-${name}`, agent: seat.agent, config: seat.config };
     const server = new McpServer({ name, version: "0" });
     const signals: number[] = wake?.signals ?? [];
@@ -149,6 +157,20 @@ try {
       return (r.content as { text?: string }[]).map((c) => c.text ?? "").join("\n");
     };
     return { ...seat, conn, signals, call };
+  };
+
+
+  // The -NAK and next-copy requests a seat's connection has published since this was called.
+  const wire = (agent: MeshAgent) => {
+    const nc = (agent.ep as unknown as { conn: { nc: { publish(...a: unknown[]): void } } }).conn.nc;
+    const real = nc.publish.bind(nc);
+    const seen = { naks: 0, nexts: 0 };
+    nc.publish = (...a: unknown[]) => {
+      if (String(a[0]).startsWith("$JS.ACK.") && a[1] instanceof Uint8Array && new TextDecoder().decode(a[1]) === "-NAK") seen.naks++;
+      if (String(a[0]).startsWith("$JS.API.CONSUMER.MSG.NEXT.")) seen.nexts++;
+      return real(...a);
+    };
+    return seen;
   };
 
   const sender = await mkSeat("asker", undefined);
@@ -268,9 +290,9 @@ try {
   const peek6 = await cycler.call("cotal_inbox", { peek: true });
   let cycles = 0;
   for (let n = 0; n < 50; n++) {
-    const read = await readRole(cycler.agent, true, false, []);
+    await cycler.agent.ep.roleQueue.pullRole(1);
     const held = await until(() => cycler.agent.overviewInbox().heldRoles === 1 || undefined, 4_000);
-    read.release();
+    cycler.agent.releaseHeldRoles();
     const back = await until(() => cycler.agent.overviewInbox().heldRoles === 0 || undefined, 4_000);
     if (held && back) cycles++;
   }
@@ -300,8 +322,7 @@ try {
   const notice7 = await until(() => notices7().length > 0 || undefined);
   const q7 = await queue(R7);
   check("GAL7a the read took and showed the request, and its sender got the take notice", shown7.includes("taken then abandoned") && notice7 === true && q7.ackPending === 1, { shown7, q7 });
-  const again = await readRole(taker.agent, true, false, []);
-  again.release();
+  taker.agent.releaseHeldRoles();
   await sleep(1_000);
   const q7b = await queue(R7);
   check("GAL7b a clearing read that exits does not return the taken copy", q7b.ackPending === 1 && q7b.redelivered === 0 && q7b.pending === 0 && taker.agent.inboxCount() === 1, q7b);
@@ -393,9 +414,9 @@ try {
   const first9c = await regater.agent.takeChosen("all", (p) => p);
   check("GAL9e the request is taken and shown once", first9c.length === 1 && notices(sent9c.ack.seq) === 0 ? await until(() => notices(sent9c.ack.seq) === 1 || undefined) === true : first9c.length === 1);
   await sleep(2_600);
-  const again9c = await readRole(regater.agent, true, false, []);
+  await regater.agent.ep.roleQueue.pullRole(1);
   const regated = regater.agent.overviewInbox().heldRoles;
-  again9c.release();
+  regater.agent.releaseHeldRoles();
   const afterRelease = regater.agent.overviewInbox().heldRoles;
   check("GAL9f a taken copy that the broker redelivered is held again by the release, not returned", regated === 1 && afterRelease === 1, { regated, afterRelease });
   const shownAgain = await regater.agent.takeChosen("all", (p) => p);
@@ -517,9 +538,13 @@ try {
   const fetcher = await mkConversation("gal_fetcher", undefined, R13b);
   await send("claimed while the endpoint stops", R13b);
   await until(async () => (await queue(R13b)).pending === 1 || undefined);
-  const pull13 = (fetcher.agent.ep as unknown as { consumers: { taskPull: { consumer: { fetch(o: unknown): Promise<unknown> } } } }).consumers.taskPull;
-  const realFetch = pull13.consumer.fetch.bind(pull13.consumer);
-  pull13.consumer.fetch = async (o: unknown) => { const msgs = await realFetch(o); await sleep(600); return msgs; };
+  const pull13 = (fetcher.agent.ep as unknown as { consumers: { taskPull: { nc: { publish(...a: unknown[]): void } } } }).consumers.taskPull;
+  const realPublish = pull13.nc.publish.bind(pull13.nc);
+  pull13.nc.publish = (...a: unknown[]) => {
+    if (!String(a[0]).startsWith("$JS.API.CONSUMER.MSG.NEXT.")) return realPublish(...a);
+    pull13.nc.publish = realPublish;
+    setTimeout(() => { try { realPublish(...a); } catch { /* the endpoint stopped first */ } }, 600);
+  };
   const pulling = fetcher.agent.ep.roleQueue.pullRole(1);
   await sleep(250);
   const stopped13 = Date.now();
@@ -575,6 +600,140 @@ try {
     rmSync(openDir, { recursive: true, force: true });
     releaseOpen();
   }
+
+  // ── GAL14: a request whose take was asked for is never returned ─────────────────────────────
+  console.log("[GAL14] an ambiguous take answer, then a redelivery that meets no daemon: nothing is returned");
+  const R14b = "gal_lost";
+  const lost = await mkConversation("gal_lost", undefined, R14b);
+  const lostWire = wire(lost.agent);
+  const lostRail = (lost.agent.ep as unknown as { anycastRail: { takeAnycast(...a: unknown[]): Promise<unknown> } }).anycastRail;
+  const lostTake = lostRail.takeAnycast.bind(lostRail);
+  lostRail.takeAnycast = async (...a: unknown[]) => { await lostTake(...a); return { taken: false, drop: false, reason: "daemon-down", detail: "the answer was lost" }; };
+  const sent14b = await send("recorded, answer lost", R14b);
+  await until(async () => (await queue(R14b)).pending === 1 || undefined);
+  const read14b = await lost.call("cotal_inbox");
+  const status14b = await sender.tool("cotal_anycast").run(sender.agent, sender.config, { seq: sent14b.ack.seq });
+  check("GAL14b the daemon recorded the take but its answer was lost: the read held the request, and its status reads taken by the conversation", status14b.text.includes(`taken by gal_lost (${lost.id})`) && read14b.includes("held and not shown"), { status: status14b.text, read: read14b.slice(0, 200) });
+  taken.length = 0;
+  await lost.call("cotal_disconnect");
+  const lostWorker = await mkWorker("gal_lost_worker", R14b);
+  await settle();
+  const q14b = await queue(R14b);
+  check("GAL14c neither the read's end nor the disconnect returned it: no -NAK was sent, it is still unacked, and no worker has it", lostWire.naks === 0 && q14b.ackPending === 1 && q14b.redelivered === 0 && taken.length === 0, { naks: lostWire.naks, q14b, taken: taken.length });
+  await lostWorker.agent.stop();
+
+  // ── GAL15: no pre-take disclosure behind buffered mail ──────────────────────────────────────
+  console.log("[GAL15] a request too large for the reply is returned unseen, without naming its sender or its size");
+  const R15 = "gal_behind";
+  const hider = await mkConversation("gal_hider", undefined, R15);
+  const hiderWire = wire(hider.agent);
+  const bob = await mkSeat("bob", undefined);
+  const alice = await mkSeat("Alice_Secret", undefined);
+  await bob.agent.ep.unicastAttributed(hider.id, "hi");
+  await until(() => hider.agent.peekInbox().some((i) => i.text === "hi") || undefined);
+  const sent15 = await alice.agent.ep.anycastAttributed(R15, `secret ${"s".repeat(60_000)}`);
+  await until(async () => (await queue(R15)).pending === 1 || undefined);
+  const read15 = await hider.call("cotal_inbox");
+  check("GAL15a the read shows the direct message and names neither the sender of the large request, its size, nor that it stays buffered",
+    read15.includes("hi") && !read15.includes("Alice_Secret") && !read15.includes("60,") && !read15.includes("larger than one response") && !read15.includes("stays buffered") && !read15.includes("secret"), read15.slice(0, 400));
+  const cancel15 = await alice.tool("cotal_anycast").run(alice.agent, alice.config, { seq: sent15.ack.seq, cancel: true });
+  check("GAL15b its sender can still cancel it afterwards, because it was never taken", cancel15.text.startsWith("Cancelled request seq"), cancel15.text);
+  check("GAL15c the copy it claimed went back to the queue and the conversation holds nothing", hider.agent.inboxCount() === 0 && hiderWire.naks === 1, { count: hider.agent.inboxCount(), naks: hiderWire.naks });
+  await bob.agent.ep.unicastAttributed(hider.id, "d".repeat(47_800));
+  await until(() => hider.agent.peekInbox().some((i) => i.text.length > 47_000) || undefined);
+  await alice.agent.ep.anycastAttributed(R15, "r".repeat(500));
+  await until(async () => (await queue(R15)).pending === 1 || undefined);
+  const nexts15 = hiderWire.nexts;
+  const full15 = await hider.call("cotal_inbox");
+  const q15 = await queue(R15);
+  check("GAL15d a read with no room left claims nothing: no pull was sent and the request is still undelivered", full15.length > 47_000 && hiderWire.nexts === nexts15 && q15.pending === 1 && q15.ackPending === 0 && q15.redelivered === 0, { nexts: hiderWire.nexts - nexts15, q15, len: full15.length });
+  const next15 = await hider.call("cotal_inbox");
+  const q15b = await queue(R15);
+  check("GAL15e the next read claims it as a first delivery", next15.includes("rrrrr") && q15b.redelivered === 0, { q15b, text: next15.slice(0, 120) });
+  await hider.agent.stop();
+
+  // ── GAL16: looking at the queue claims and returns nothing ──────────────────────────────────
+  console.log("[GAL16] an idle conversation looks at the queue twenty times while another reads: one extra delivery in all");
+  const R16 = "gal_looked";
+  const holder16 = await mkConversation("gal_holder16", undefined, R16);
+  const idle16 = await mkConversation("gal_idle16", undefined, R16);
+  const reader16 = await mkConversation("gal_reader16", undefined, R16);
+  await send("looked at, never claimed by the lookers", R16);
+  await until(async () => (await queue(R16)).pending === 1 || undefined);
+  await holder16.agent.ep.roleQueue.pullRole(1);
+  holder16.agent.releaseHeldRoles();
+  await until(async () => (await queue(R16)).pending === 0 && (await queue(R16)).ackPending === 1 || undefined);
+  const idleWire = wire(idle16.agent);
+  const reading16 = reader16.call("cotal_inbox");
+  const looks: Promise<unknown>[] = [];
+  for (let n = 0; n < 20; n++) looks.push(refreshQueued(idle16.agent));
+  looks.push(idle16.call("cotal_overview"), idle16.call("cotal_inbox", { peek: true }), idle16.call("cotal_status"));
+  looks.push(idle16.call("cotal_disconnect"));
+  const got16 = await reading16;
+  await Promise.all(looks);
+  check("GAL16a the reader gets the returned request, never an empty inbox", got16.includes("looked at, never claimed by the lookers"), got16.slice(0, 200));
+  const q16 = await until(async () => { const q = await queue(R16); return q.ackPending === 0 && q.pending === 0 ? q : undefined; });
+  const items16 = reader16.incoming.filter((i) => i.text === "looked at, never claimed by the lookers");
+  check("GAL16b it was delivered twice in all, once to the first holder and once to the reader, and the lookers pulled and returned nothing",
+    q16 !== undefined && items16.length === 1 && items16[0]!.deliveryCount === 2 && idleWire.nexts === 0 && idleWire.naks === 0, { q16, counts: items16.map((i) => i.deliveryCount), idleWire });
+  await holder16.agent.stop();
+  await reader16.agent.stop();
+
+  // ── GAL17: a found connection's disconnect, a refused head in focus mode, a conversation with no role ─
+  console.log("[GAL17] disconnect as the first call on a found connection, focus mode behind a refused head, no role");
+  const R17 = "gal_first_call";
+  const first = await mkConversation("gal_first", undefined, R17, true);
+  await send("held by a standing pull until the first call", R17);
+  await until(() => first.agent.inboxCount() === 1 || undefined);
+  taken.length = 0;
+  const left17 = Date.now();
+  await first.call("cotal_disconnect");
+  const worker17 = await mkWorker("gal_worker17", R17);
+  const got17 = await until(() => taken.find((t) => t.text === "held by a standing pull until the first call"), 8_000);
+  check("GAL17a a found connection whose first call is cotal_disconnect returns its copy at once: a worker takes it within the bound", got17 !== undefined && got17.at - left17 < FAST * 3, { ms: got17 && got17.at - left17 });
+  await worker17.agent.stop();
+
+  const R17b = "gal_focus";
+  const focused = await mkConversation("gal_focused", undefined, R17b);
+  await focused.agent.setAttention("focus");
+  const focusRail = (focused.agent.ep as unknown as { anycastRail: { takeAnycast(...a: unknown[]): Promise<unknown> } }).anycastRail;
+  const focusTake = focusRail.takeAnycast.bind(focusRail);
+  let focusTakes = 0;
+  focusRail.takeAnycast = async (...a: unknown[]) => focusTakes++ === 0 ? { taken: false, drop: true, reason: "cancelled", detail: "cancelled by its sender" } : focusTake(...a);
+  await send("refused head in focus", R17b);
+  await send("live request behind it in focus", R17b);
+  await until(async () => (await queue(R17b)).pending === 2 || undefined);
+  const read17b = await focused.call("cotal_inbox");
+  check("GAL17b in focus mode one read claims the request behind a refused head and shows it, not an empty inbox", read17b.includes("live request behind it in focus") && !read17b.includes("Inbox empty") && focusTakes === 2, { focusTakes, text: read17b.slice(0, 200) });
+  await focused.agent.stop();
+
+  const plain = await mkConversation("gal_plain", undefined, null);
+  const plainWire = wire(plain.agent);
+  await sender.agent.ep.unicastAttributed(plain.id, "a dm nobody read");
+  await until(() => plain.agent.peekInbox().some((i) => i.text === "a dm nobody read") || undefined);
+  await plain.call("cotal_disconnect");
+  check("GAL17c a conversation with no role that stops holding an unread direct message returns nothing: no -NAK was sent", plainWire.naks === 0, plainWire);
+
+  // ── GAL14a: a redelivery of a taken request whose second take meets no daemon ───────────────
+  console.log("[GAL14a] a part-read request is redelivered, its next take meets no daemon, and nothing is returned");
+  const R14a = "gal_redelivered";
+  const redel = await mkConversation("gal_redel", undefined, R14a);
+  await jsm.consumers.update(taskStream(space), taskDurable(R14a), { ack_wait: nanos(2_000) });
+  await redel.agent.reconnect();
+  await until(() => redel.agent.connected || undefined, 10_000);
+  const redelWire = wire(redel.agent);
+  const sent14a = await send(`in parts ${"p".repeat(60_000)}`, R14a);
+  await until(async () => (await queue(R14a)).pending === 1 || undefined);
+  const part14 = await redel.call("cotal_inbox");
+  await until(() => notices(sent14a.ack.seq) > 0 || undefined);
+  await sleep(2_600);
+  const again14 = await redel.agent.ep.roleQueue.pullRole(1);
+  await daemon.stop();
+  const second14 = await redel.call("cotal_inbox");
+  const bye14 = await redel.call("cotal_disconnect");
+  const q14a = await queue(R14a);
+  check("GAL14a the redelivered part-read request met a daemon that was gone and was never returned: no -NAK was sent and it is still unacked",
+    part14.includes("part") && again14 === 1 && bye14.startsWith("Disconnected") && redelWire.naks === 0 && q14a.ackPending === 1, { part14: part14.slice(0, 80), again14, second14: second14.slice(0, 120), naks: redelWire.naks, q14a });
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {

@@ -897,9 +897,7 @@ export class MeshAgent extends EventEmitter {
 
   /** Receive keys of the pending messages in scope, role requests held for their take included,
    *  for bookkeeping that shows no body. */
-  inboxKeys(scope: InboxScope = "all"): string[] {
-    return this.inboxState.inboxKeys(scope);
-  }
+  inboxKeys(scope: InboxScope = "all"): string[] { return this.inboxState.inboxKeys(scope); }
 
   /** The pending messages in scope, role requests held for their take included, for a notice that
    *  counts them and shows no body. A held request is shown only through {@link takeChosen}. */
@@ -908,6 +906,7 @@ export class MeshAgent extends EventEmitter {
   }
 
   releaseHeldRoles(): void { this.inboxState.releaseHeld(); }
+  mayAskTakes(): boolean { return this.inboxState.mayAskTakes(); }
   /** Pending messages in scope, counting role requests still held for their take. */
   inboxCount(scope: InboxScope = "all"): number {
     return this.inboxState.inboxCount(scope);

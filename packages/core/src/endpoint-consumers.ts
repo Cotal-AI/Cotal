@@ -13,7 +13,8 @@ import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-
 import { ackWaitOf, durableDelivery, isRecord, recordBound, type BoundConsumer } from "./endpoint-inbound.js";
 import { authenticatedMessage, kindFromParsed, isUsableMessageId, isFromSubjectSender, dmOnlyDelivery } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from "./endpoint-options.js";
+import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError, type EndpointOptions } from "./endpoint-options.js";
+import { pulledMsg } from "./endpoint-pull-msg.js";
 import { isConsumerNotFound, isJetStreamMissing, isStreamNotFound } from "./jetstream-missing.js";
 import { taskDurableConfig } from "./streams.js";
 import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, subjectMatches } from "./subjects.js";
@@ -22,9 +23,10 @@ import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Co
 import { PermissionViolationError, createInbox, type NatsConnection } from "@nats-io/transport-node";
 
 const PLUGIN_RECENT_RECEIPTS = 8192;
-/** The most returned copies one look at the role queue claims and gives back. */
-const RETURNED_LOOK_MAX = 10;
-const NAK_PAYLOAD = new TextEncoder().encode("-NAK");
+/** How many role copies an on-demand holder remembers having asked to take. */
+const UNRELEASABLE_MAX = 4096;
+/** How long a claim that found nothing hides another holder's unacked copy from {@link EndpointConsumers.taskPending}. */
+const EMPTY_CLAIM_MS = 10_000;
 
 type TaskPull = { consumer: Consumer; bound: BoundConsumer; ackWaitMs: number; nc: NatsConnection; role: string };
 
@@ -69,22 +71,30 @@ export class EndpointConsumers {
   private standingStart?: Promise<void>;
   /** The switch from a standing pull to on-demand claims, while it runs. */
   private switching?: Promise<void>;
-  /** Stream sequences of the role copies this on-demand holder took or is taking. A later delivery of one
-   *  is never returned to the queue by this holder, since its take may have been shown. */
-  private readonly takenSeqs = new Set<number>();
+  /** The role copies this on-demand holder asked to take, as `<stream creation time>:<sequence>`. The take
+   *  may have been recorded and shown, so no delivery of one is ever returned to the queue by this holder.
+   *  Only a take that provably never ran, or one that was refused, forgets its copy. Oldest first, bounded. */
+  private readonly unreleasable = new Set<string>();
+  /** Returns each role copy this on-demand holder claimed and has not asked to take, settled or lost. A stop
+   *  calls them all. It holds no direct message and no channel copy. */
+  private readonly untakenRoleNaks = new Set<() => void>();
+  /** The role copies this holder claimed that the broker still counts as unacked, so they are not another
+   *  holder's. Each leaves when it is acked or returned, and all leave when the consumer is bound again. */
+  private readonly ownUnacked = new Set<symbol>();
+  /** The consumer's delivery sequence at the last claim that found nothing, and until when it holds. */
+  private emptyClaim?: { seq: number; until: number };
   /** The bound role consumer of an on-demand holder, and the connection that bound it. */
   private taskPull?: TaskPull;
   /** The claims in flight, so a stop can wait for the copies they deliver. */
   private readonly pulls = new Set<Promise<number>>();
-  /** The look for returned copies in flight, so two looks never overlap. */
-  private looking?: Promise<number>;
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly delivery: DeliveryState, private readonly deps: EndpointConsumersDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "bootMemberships" | "deliveryPlane" | "durable" | "history" | "provisioning">) {}
 
   private get onDemand(): boolean { return this.switchedToOnDemand || this.identity.taskConsume === "on-demand"; }
 
-  /** Whether this holder claims role requests on demand, read at stop to scope the release of its copies. */
-  get claimsOnDemand(): boolean { return this.onDemand; }
+  /** Whether this holder claims role requests on demand, read at stop to scope the release of its copies. A
+   *  conversation with no role claims nothing and has no role copy to release. */
+  get claimsOnDemand(): boolean { return this.onDemand && Boolean(this.identity.card.role); }
 
   private get authed() { return this.deps.authed(); }
   private notLiveMsg(): string { return this.deps.notLiveMsg(); }
@@ -300,36 +310,63 @@ export class EndpointConsumers {
     // On an auth mesh a role request carries its take: the holder records it with the delivery
     // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
     // The copy carries the creation time of the stream it came from, read at bind.
+    let take: (() => Promise<AnycastTakeOutcome>) | undefined;
     if (takeRole !== undefined) {
       const epoch = this.taskEpoch!;
-      const take = () => this.parts.anycastRail.takeAnycast(takeRole, m.seq, msg.id, m.info.deliveryCount, epoch, delivery.nak);
-      delivery.take = this.onDemand ? () => this.takeUnreleasable(m.seq, delivery.nak, take) : take;
+      const nak = delivery.nak;
+      take = () => this.parts.anycastRail.takeAnycast(takeRole, m.seq, msg.id, m.info.deliveryCount, epoch, nak);
     } else if (claimed) {
       // An open mesh records no takes, but a claimed copy is still held until a read shows it, so it can be returned.
-      delivery.take = () => this.takeUnreleasable(m.seq, delivery.nak, async () => ({ taken: true }));
+      take = async () => ({ taken: true });
     }
-    if (this.onDemand && delivery.take) {
-      if (this.takenSeqs.has(m.seq)) this.conn.pendingDurableNaks.delete(delivery.nak);
-      const ack = delivery.ack;
-      delivery.ack = () => { this.takenSeqs.delete(m.seq); ack(); };
-    }
+    if (take) delivery.take = this.onDemand ? this.guardRoleCopy(m.seq, ackWaitMs, delivery, take) : take;
     this.emit("message", authenticatedMessage(msg, parsed), delivery, {
       historical: false,
       kind: kindFromParsed(parsed.kind),
     } satisfies MessageMeta);
   }
 
-  /** A request an on-demand holder is taking or has taken is not returned to the queue when it stops: the
-   *  daemon may already have recorded the take, so a -NAK would hand a taken request to another holder.
-   *  This holds for every later delivery of that request too. A take the daemon could not decide, or
-   *  refused, leaves the copy returnable again. */
-  private async takeUnreleasable(seq: number, nak: () => void, take: () => Promise<AnycastTakeOutcome>): Promise<AnycastTakeOutcome> {
-    this.conn.pendingDurableNaks.delete(nak);
-    this.takenSeqs.add(seq);
-    const outcome = await take();
-    if (!outcome.taken) this.takenSeqs.delete(seq);
-    if (!outcome.taken && !outcome.drop) this.conn.pendingDurableNaks.add(nak);
-    return outcome;
+  /** Track one role copy of an on-demand holder. Until its take is asked for, the copy can be returned to the
+   *  queue by the host or by a stop. From the moment the take is asked for it never is, here or on any later
+   *  delivery of the request, because the daemon may have recorded the take and the request shown. A take that
+   *  provably never ran, or that the daemon refused, makes the copy returnable again, unless an earlier
+   *  delivery of it was already taken. Returns the take to hand the host. */
+  private guardRoleCopy(seq: number, ackWaitMs: number, delivery: Delivery, take: () => Promise<AnycastTakeOutcome>): () => Promise<AnycastTakeOutcome> {
+    const key = `${this.taskEpoch ?? "open"}:${seq}`;
+    const prior = this.unreleasable.has(key);
+    const nak = delivery.nak;
+    const ack = delivery.ack;
+    const own = Symbol(key);
+    this.ownUnacked.add(own);
+    const lapse = setTimeout(() => this.ownUnacked.delete(own), ackWaitMs);
+    lapse.unref?.();
+    const settle = (): void => { this.untakenRoleNaks.delete(release); this.ownUnacked.delete(own); clearTimeout(lapse); };
+    const release = (): void => { settle(); nak(); };
+    if (!prior) this.untakenRoleNaks.add(release);
+    else this.conn.pendingDurableNaks.delete(nak);
+    delivery.nak = () => { if (!this.unreleasable.has(key)) release(); };
+    delivery.ack = () => { settle(); ack(); };
+    return async () => {
+      this.untakenRoleNaks.delete(release);
+      this.conn.pendingDurableNaks.delete(nak);
+      this.unreleasable.add(key);
+      if (this.unreleasable.size > UNRELEASABLE_MAX) this.unreleasable.delete(this.unreleasable.values().next().value!);
+      const outcome = await take();
+      if (!outcome.taken && !prior && (outcome.drop || outcome.notExecuted)) {
+        this.unreleasable.delete(key);
+        if (!outcome.drop) { this.untakenRoleNaks.add(release); this.conn.pendingDurableNaks.add(nak); }
+      }
+      return outcome;
+    };
+  }
+
+  /** Return every role copy this holder claimed and did not ask to take. */
+  releaseUntakenRoles(): void {
+    const naks = [...this.untakenRoleNaks];
+    this.untakenRoleNaks.clear();
+    for (const nak of naks) {
+      try { nak(); } catch { /* closing */ }
+    }
   }
 
   /** Bind the role consumer and open no pull: {@link pullRole} claims a request when the reader is ready. */
@@ -339,6 +376,7 @@ export class EndpointConsumers {
     if (!nc) throw new Error(this.notLiveMsg());
     const consumer = await this.bindTaskConsumer(taskStream(this.identity.space), taskDurable(role));
     const ackWaitMs = await ackWaitOf(consumer);
+    this.ownUnacked.clear();
     this.taskPull = { consumer, bound: await recordBound(this.conn, nc, consumer), ackWaitMs, nc, role };
   }
 
@@ -364,51 +402,64 @@ export class EndpointConsumers {
   }
 
   /** How many requests wait on the role queue for a claim, or undefined when this holder is not on-demand
-   *  or holds no role. `num_pending` counts requests never delivered. A request a holder returned with a
-   *  -NAK, or whose ack wait ran out, is in `num_ack_pending` like one still held, and no field tells the
-   *  two apart (see the 2.15 evidence in the smoke). So when something is unacked it is looked for with a
-   *  claim that waits for nothing and returns what it gets at once, up to {@link RETURNED_LOOK_MAX}. */
+   *  or holds no role. It reads `CONSUMER.INFO` and nothing else: it pulls nothing and returns nothing.
+   *  `num_pending` counts requests never delivered. A request a holder returned with a -NAK, or whose ack wait
+   *  ran out, is in `num_ack_pending` like one still held, and no field tells the two apart (see the 2.15
+   *  evidence in the smoke). A standing pull anywhere (`num_waiting`) receives a returned request at once, so
+   *  with none, what is unacked and not this holder's own is counted as waiting. A claim that then finds
+   *  nothing means it is another holder's, and hides it for {@link EMPTY_CLAIM_MS} unless the consumer
+   *  delivers something meanwhile. */
   async taskPending(): Promise<number | undefined> {
     const t = this.taskPull;
     if (!t || this.conn.nc !== t.nc || this.lifecycle.stopped) return undefined;
-    const { num_pending, num_ack_pending } = await t.consumer.info();
+    const { num_pending, num_ack_pending, num_waiting, delivered } = await t.consumer.info();
     if (num_pending > 0) return num_pending;
-    return num_ack_pending > 0 ? this.returned(t) : 0;
+    const others = num_ack_pending - this.ownUnacked.size;
+    if (num_waiting > 0 || others <= 0) return 0;
+    if (this.emptyClaim && this.emptyClaim.seq === delivered.consumer_seq && Date.now() < this.emptyClaim.until) return 0;
+    return others;
   }
 
-  /** Claim up to `max` waiting role requests and hand each to listeners like a standing pull would. The
-   *  claim is made only when the consumer counts a request to deliver, or a returned one is found, so a
-   *  request another holder holds costs no wait. It waits at most one second for a request another holder
-   *  took first. Its pull ends with the endpoint: a copy it delivered is returned with the rest, and one
-   *  that arrives after the stop is returned at once. Returns how many copies arrived. */
+  /** Claim up to `max` waiting role requests with one pull that waits for nothing, and hand each to listeners
+   *  like a standing pull would. A request another holder holds, or an empty queue, answers at once with none.
+   *  Its pull ends with the endpoint: a copy it delivered is returned with the rest, and one that arrives after
+   *  the stop is returned at once. Returns how many copies arrived. */
   async pullRole(max = 1): Promise<number> {
     const t = this.taskPull;
     if (!t || this.conn.nc !== t.nc || this.lifecycle.stopped) return 0;
-    const { num_pending, num_ack_pending } = await t.consumer.info();
-    if (num_pending === 0 && (num_ack_pending === 0 || await this.returned(t) === 0)) return 0;
-    const pull = this.fetchRole(t, max);
+    const pull = this.nextRole(t, max);
     this.pulls.add(pull);
     try { return await pull; } finally { this.pulls.delete(pull); }
   }
 
-  private async fetchRole(t: TaskPull, max: number): Promise<number> {
-    const msgs = await t.consumer.fetch({ max_messages: max, expires: 1_000 });
-    this.delivery.streamMsgs.push(msgs);
+  private async nextRole(t: TaskPull, max: number): Promise<number> {
+    const sub = t.nc.subscribe(createInbox(`_INBOX_${this.identity.connId}`), { timeout: 2_000 });
+    let seen = 0;
     let arrived = 0;
     try {
-      for await (const m of msgs) {
+      t.nc.publish(`$JS.API.CONSUMER.MSG.NEXT.${t.bound.stream}.${t.bound.durable}`, JSON.stringify({ batch: max, no_wait: true }), { reply: sub.getSubject() });
+      for await (const raw of sub) {
+        if (raw.headers?.hasError) break;
+        const m = pulledMsg(raw);
         if (this.lifecycle.stopped || this.conn.nc !== t.nc) {
           try { m.nak(); } catch { /* closing */ }
-          continue;
+        } else {
+          arrived++;
+          this.deliverCopy(m, t.ackWaitMs, t.bound, t.nc, this.authed ? t.role : undefined, true);
         }
-        arrived++;
-        this.deliverCopy(m, t.ackWaitMs, t.bound, t.nc, this.authed ? t.role : undefined, true);
+        if (++seen >= max) break;
       }
-    } finally {
-      const i = this.delivery.streamMsgs.indexOf(msgs);
-      if (i >= 0) this.delivery.streamMsgs.splice(i, 1);
+    } catch { /* a timeout or a closed link finds nothing more */ } finally {
+      sub.unsubscribe();
     }
+    if (arrived === 0) await this.noteEmptyClaim(t);
+    else this.emptyClaim = undefined;
     return arrived;
+  }
+
+  private async noteEmptyClaim(t: TaskPull): Promise<void> {
+    const info = await t.consumer.info().catch(() => undefined);
+    this.emptyClaim = info ? { seq: info.delivered.consumer_seq, until: Date.now() + EMPTY_CLAIM_MS } : undefined;
   }
 
   /** Wait for the claims in flight to end, up to `ms`. A stop closes their pulls first, so each ends with
@@ -416,30 +467,6 @@ export class EndpointConsumers {
   async pullsSettled(ms: number): Promise<void> {
     if (this.pulls.size === 0) return;
     await withDeadline(Promise.allSettled([...this.pulls]), ms, () => new Error("role claims did not end")).catch(() => {});
-  }
-
-  /** How many copies the role consumer has to deliver that `num_pending` does not count, up to
-   *  {@link RETURNED_LOOK_MAX}: one pull with no wait, whose copies are each returned with a -NAK at once.
-   *  The broker answers a pull with nothing to give by a 404 status, so an empty look costs one round trip. */
-  private async returned(t: TaskPull): Promise<number> {
-    if (this.looking) return this.looking;
-    if (t.nc.isClosed()) return 0;
-    const look = this.looking = (async () => {
-      const sub = t.nc.subscribe(createInbox(`_INBOX_${this.identity.connId}`), { timeout: 2_000 });
-      let found = 0;
-      try {
-        t.nc.publish(`$JS.API.CONSUMER.MSG.NEXT.${t.bound.stream}.${t.bound.durable}`, JSON.stringify({ batch: RETURNED_LOOK_MAX, no_wait: true }), { reply: sub.getSubject() });
-        for await (const m of sub) {
-          if (m.headers?.hasError || !m.reply) break;
-          t.nc.publish(m.reply, NAK_PAYLOAD);
-          if (++found >= RETURNED_LOOK_MAX) break;
-        }
-      } catch { /* a timeout or a closed link finds nothing more */ } finally {
-        sub.unsubscribe();
-      }
-      return found;
-    })();
-    try { return await look; } finally { this.looking = undefined; }
   }
 
   /** Bind the role consumer and read the TASK stream's creation time on both sides of the bind, so

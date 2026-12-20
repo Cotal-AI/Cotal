@@ -398,6 +398,12 @@ try {
     for (const bad of [[], ["run", "role:default"], ["spawn", "run"], ["default"], ["role:reviewer"], ["role:default", "role:default"], ["artifacts"], "role:default", null, {}, [1]])
       assert.throws(() => checkConversationSuggested(bad), /suggested/);
   });
+  await check("CSL-grammar-no-key: an authority without the role key refuses role:default, and a saved record is read without that option", () => {
+    assert.deepEqual(checkConversationSuggested(["run", "spawn"], { roleSuggestion: false }), ["run", "spawn"]);
+    assert.throws(() => checkConversationSuggested(["role:default", "run", "spawn"], { roleSuggestion: false }), /not run or spawn/);
+    assert.deepEqual(checkConversationSuggested(["role:default", "run"], { roleSuggestion: true }), ["role:default", "run"]);
+    assert.deepEqual(checkConversationSuggested(["role:default", "run"]), ["role:default", "run"]);
+  });
   await check("CSL-suggested-for: the list names the role only with the key and no named role", () => {
     const named = conversationSelection({ role: "worker" });
     assert.deepEqual(conversationSuggestedFor(undefined, true), ROLE);
@@ -405,7 +411,7 @@ try {
     assert.deepEqual(conversationSuggestedFor(named, true), ["run", "spawn"]);
     assert.deepEqual(conversationSuggestedFor(conversationSelection({ channels: [{ channel: "a", access: "read" }] }), true), ROLE);
   });
-  assert.equal(assertions, 34);
+  assert.equal(assertions, 35);
   console.log(`conversation-suggest-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

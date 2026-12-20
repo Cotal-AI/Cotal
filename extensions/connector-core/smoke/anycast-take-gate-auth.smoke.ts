@@ -573,24 +573,35 @@ try {
   }
 
   // ── 13. a held request waiting out its retry wakes nothing ────────────────────────────────
-  console.log("[13] a role request whose take nobody could decide goes back to the queue when its read ends");
+  console.log("[13] a role request waiting out a take nobody could decide wakes nothing and is pulled by nothing until the wait ends");
   const backoff = await holderOf("backoff_holder", "backoffrole");
   const backoffCall = await gatewayFor(backoff);
+  const backoffNc = (backoff.agent.ep as unknown as { consumers: { taskPull: { nc: { publish(...a: unknown[]): void } } } }).consumers.taskPull.nc;
+  const realBackoffPublish = backoffNc.publish.bind(backoffNc);
+  let nexts13 = 0;
+  backoffNc.publish = (...a: unknown[]) => { if (String(a[0]).startsWith("$JS.API.CONSUMER.MSG.NEXT.")) nexts13++; return realBackoffPublish(...a); };
   await stopDaemon();
   const sent13 = await sender.agent.ep.anycastAttributed("backoffrole", "held through a retry wait");
+  await until(async () => (await backoff.agent.ep.roleQueue.taskPending()) === 1 || undefined);
   const held13 = await backoffCall("cotal_inbox");
   check("13a the read reports it held", held13.text.includes("1 role request is held and not shown"), held13.text);
-  check("13b the read that could not show it returns it to the queue: nothing is held in the inbox", backoff.agent.inboxCount() === 0, { count: backoff.agent.inboxCount() });
+  const pulls13 = nexts13;
+  check(
+    "13b while the retry is waited out the request, returned to the queue, counts toward no wake",
+    backoff.agent.pendingWake() === 0 && backoff.agent.inboxWake() === 0 && backoff.agent.inboxCount() === 0,
+    { pending: backoff.agent.pendingWake(), wake: backoff.agent.inboxWake(), count: backoff.agent.inboxCount() },
+  );
+  const wait13 = await backoffCall("cotal_wait", { seconds: 2 });
+  check("13c a cotal_wait then runs its time instead of returning at once, and pulls nothing", wait13.ms >= 1900 && wait13.text.startsWith("No new messages in 2 seconds") && nexts13 === pulls13, { wait13, pulls: nexts13 - pulls13 });
   daemon = await startDaemon();
-  let read13 = "";
-  for (let i = 0; i < 30 && !read13.includes("held through a retry wait"); i++) { read13 = (await backoffCall("cotal_inbox")).text; if (!read13.includes("held through a retry wait")) await sleep(500); }
-  check("13c once a delivery daemon answers, the next read claims it again and shows it", read13.includes("held through a retry wait"), read13.slice(0, 300));
-  check("13d its status reads taken by this holder", (await sender.agent.ep.anycastStatus(sent13.ack.seq)).state === "taken");
+  const wait13b = await backoffCall("cotal_wait", { seconds: 20 });
+  check("13d when the wait ends a cotal_wait claims it, takes it and returns it", wait13b.text.includes("held through a retry wait"), wait13b.text.slice(0, 300));
+  check("13e its status reads taken by this holder", (await sender.agent.ep.anycastStatus(sent13.ack.seq)).state === "taken");
 
   // ── 14. a held copy whose ack wait ran out ────────────────────────────────────────────────
   // A short ack wait and one delivery on this role's queue, so the copy runs out within the cell and
   // nothing redelivers it. The holder binds again to read the new ack wait.
-  console.log("[14] an unclaimed request holds no copy, so no ack wait can run out on it");
+  console.log("[14] a held copy whose ack wait ran out wakes nothing and is named nowhere; an unclaimed request never burns its ack wait");
   const lapse = await holderOf("lapse_holder", "lapserole");
   const lapseCall = await gatewayFor(lapse);
   const provIdent = newIdentity();
@@ -599,11 +610,20 @@ try {
   await (await jetstreamManager(provNc)).consumers.update(taskStream(space), "svc_lapserole", { ack_wait: nanos(2000), max_deliver: 1 });
   await lapse.agent.reconnect();
   await until(() => lapse.agent.connected || undefined, 10_000);
+  const sent14 = await sender.agent.ep.anycastAttributed("lapserole", "held past its ack wait");
+  await until(async () => (await lapse.agent.ep.roleQueue.taskPending()) === 1 || undefined);
+  await lapse.agent.ep.roleQueue.pullRole(1);
+  await until(() => lapse.agent.inboxKeys().includes(sent14.msg.id));
+  await sleep(2500);
+  const notice14 = await lapseCall("cotal_connection_status");
+  check("14a once its ack wait ran out it counts toward no wake", lapse.agent.inboxWake() === 0, { wake: lapse.agent.inboxWake() });
+  check("14b another tool's reply says nothing is waiting", !notice14.text.includes("waiting. Read"), notice14.text.slice(-200));
+  const wait14 = await lapseCall("cotal_wait", { seconds: 2 });
+  check("14c and a cotal_wait runs its time", wait14.ms >= 1900 && wait14.text.startsWith("No new messages in 2 seconds"), wait14);
   await sender.agent.ep.anycastAttributed("lapserole", "unclaimed past the ack wait");
   await sleep(2500);
-  check("14a past the 2 s ack wait it is still on the queue with no copy held and none delivered", lapse.agent.inboxCount() === 0 && await lapse.agent.ep.roleQueue.taskPending() === 1);
-  const read14 = await lapseCall("cotal_inbox");
-  check("14b the next read claims it and shows it, which a lapsed single delivery could not", read14.text.includes("unclaimed past the ack wait"), read14.text);
+  check("14d an unclaimed request burns neither the ack wait nor the one delivery: it is still waiting and the next read shows it",
+    lapse.agent.inboxCount() === 0 && await lapse.agent.ep.roleQueue.taskPending() === 1 && (await lapseCall("cotal_inbox")).text.includes("unclaimed past the ack wait"));
 
   // ── 15. a read whose caller left ──────────────────────────────────────────────────────────
   // The first read waits on a take nothing answers; the second queues behind it, and its caller

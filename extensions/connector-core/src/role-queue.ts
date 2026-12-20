@@ -1,10 +1,10 @@
 /** A gateway conversation's reading of its role queue. A conversation that holds a role claims a request
- *  only when its reader is about to read, so one that is idle, away or has no reader holds no copy that a
+ *  only when its reader is about to show it, so one that is idle, away or has no reader holds no copy that a
  *  worker of the same role could take. What waits unclaimed is counted from the queue itself. */
-import type { MeshAgent } from "./agent.js";
+import type { InboxScope, MeshAgent } from "./agent.js";
 import { logicPortOf } from "./agent-port-held.js";
 
-const queued = new WeakMap<MeshAgent, number>();
+const queued = new WeakMap<object, number>();
 const looks = new WeakMap<MeshAgent, Promise<number>>();
 const delays = new WeakMap<MeshAgent, number>();
 
@@ -15,6 +15,10 @@ export const ROLE_POLL_MS = 1_000;
  *  {@link ROLE_POLL_MS} after each empty look and starts over when a request is found, a read or wait
  *  begins, or the connection opens. */
 export const ROLE_POLL_MAX_MS = 10_000;
+/** The room a reply must have left in its window before a read claims a request, in characters: about the
+ *  least one request renders to, with its sender and ids. A request's size is unknown until it is claimed,
+ *  so a read with less room claims none and leaves every request on the queue. */
+const ROLE_ROOM_CHARS = 300;
 
 const resetDelay = (agent: MeshAgent): void => { delays.delete(agent); };
 
@@ -35,7 +39,13 @@ export async function adoptOnDemandRole(agent: MeshAgent): Promise<void> {
 export const claimsOnDemand = (agent: MeshAgent): boolean => agent.config.taskConsume === "on-demand" && agent.config.role !== undefined;
 
 /** Requests the last look found waiting on the role queue and not yet claimed. */
-export const queuedRole = (agent: MeshAgent): number => queued.get(agent) ?? 0;
+export const queuedRole = (agent: object): number => queued.get(agent) ?? 0;
+
+/** The role requests `agent` holds in scope without having taken them. */
+const heldKeys = (agent: MeshAgent, scope: InboxScope): string[] => {
+  const shown = new Set(agent.peekInbox(scope).map((i) => i.recvKey));
+  return agent.inboxKeys(scope).filter((key) => !shown.has(key));
+};
 
 /** Look at the role queue and remember how many requests wait. Claims nothing. A look already running is
  *  shared, so two callers never have two in flight. A look that is not a `poll` is a read or a wait and
@@ -73,36 +83,48 @@ export function watchQueue(agent: MeshAgent, enabled: () => boolean, then: (wait
   return () => { done = true; clearTimeout(timer); };
 }
 
-/** What a `cotal_inbox` read does for a role holder that claims on demand: a clearing read claims the
- *  next waiting request, a peek only counts what waits. Returns `notes` with a line naming a claim that
- *  failed or the requests a peek left unclaimed, `release`, which gives back a claimed request the read
- *  did not show, so no copy stays held when the read returns, and `claimed`, whether a request was
- *  claimed. */
-export async function readRole(agent: MeshAgent, clears: boolean, peek: boolean, notes: string[]): Promise<{ release: () => void; notes: string; claimed: boolean }> {
-  const joined = (more: string) => [...notes, more].filter(Boolean).join("\n");
-  const none = { release: () => {}, notes: joined(""), claimed: false };
-  if (!claimsOnDemand(agent)) return none;
-  const role = agent.config.role;
+/** Claim one waiting request. An empty answer means the queue's count belonged to another holder, so the
+ *  count is forgotten until the next look. Returns how many copies arrived. */
+async function claimOne(agent: MeshAgent): Promise<number> {
   resetDelay(agent);
-  if (clears) {
-    let claimed = false;
-    const failed = await logicPortOf(agent).call.pullRole(1).then((n) => { claimed = n > 0; return ""; }, (e: Error) => `Could not claim a request for @${role}: ${e.message}`);
-    await refreshQueued(agent);
-    return { release: () => agent.releaseHeldRoles(), notes: joined(failed), claimed };
+  const pulled = await logicPortOf(agent).call.pullRole(1);
+  if (pulled === 0) queued.set(agent, 0);
+  return pulled;
+}
+
+/** What a peek says about the role queue: how many requests wait unclaimed. A peek claims nothing. */
+export async function peekRoleNote(agent: MeshAgent): Promise<string> {
+  if (!claimsOnDemand(agent)) return "";
+  const waiting = await refreshQueued(agent);
+  return waiting ? `${waiting} request${waiting === 1 ? "" : "s"} for @${agent.config.role} wait${waiting === 1 ? "s" : ""} unclaimed. Read with cotal_inbox to claim ${waiting === 1 ? "it" : "one"}.` : "";
+}
+
+/** One claim inside a read, for a role holder that claims on demand. It claims only when a take may be
+ *  asked now, nothing is held already and `fits` says the reply has room left. Returns the receive keys of
+ *  what it claimed, and what went wrong when the claim failed. */
+export async function claimRole(agent: MeshAgent, scope: InboxScope, fits: () => number): Promise<{ keys: string[]; error?: string }> {
+  if (!claimsOnDemand(agent) || scope === "pull-only" || !agent.mayAskTakes() || heldKeys(agent, scope).length > 0 || fits() < ROLE_ROOM_CHARS) return { keys: [] };
+  try {
+    await claimOne(agent);
+  } catch (e) {
+    return { keys: [], error: `Could not claim a request for @${agent.config.role}: ${(e as Error).message}` };
   }
-  const waiting = peek ? await refreshQueued(agent) : 0;
-  return { ...none, notes: joined(waiting ? `${waiting} request${waiting === 1 ? "" : "s"} for @${role} wait${waiting === 1 ? "s" : ""} unclaimed. Read with cotal_inbox to claim ${waiting === 1 ? "it" : "one"}.` : "") };
+  return { keys: heldKeys(agent, scope) };
 }
 
-/** Run one read over the inbox. When the request it claimed was refused, so it has nothing to show while
- *  another waits behind it, claim the next one and read again, up to `rounds` more times. */
-export async function rereadRole<T extends { offered: readonly unknown[] }>(agent: MeshAgent, claimed: boolean, signal: AbortSignal | undefined, read: () => Promise<T>, rounds = 8): Promise<T> {
-  let result = await read();
-  for (let more = 0; claimed && !result.offered.length && more < rounds && !signal?.aborted && await claimNext(agent); more++) result = await read();
-  return result;
+/** What a read gives back when it ends: the requests it claimed and did not take go back to the queue, and
+ *  the count of what waits is looked at again. */
+export async function endRoleRead(agent: MeshAgent): Promise<void> {
+  if (!claimsOnDemand(agent)) return;
+  agent.releaseHeldRoles();
+  await refreshQueued(agent);
 }
 
-async function claimNext(agent: MeshAgent): Promise<boolean> {
-  if (!claimsOnDemand(agent) || agent.inboxCount() > 0 || await refreshQueued(agent) === 0) return false;
-  return await logicPortOf(agent).call.pullRole(1).catch(() => 0) > 0;
+/** For a wait: claim one waiting request so the wait ends with a request to show, not with a count that
+ *  another holder's copy may still be behind. Claims nothing while a take may not be asked, or when
+ *  `waiting`, the count a look just found, is none. */
+export async function claimForWake(agent: MeshAgent, signal: AbortSignal, waiting?: number): Promise<boolean> {
+  if (signal.aborted || agent.stopping || !agent.mayAskTakes()) return false;
+  if ((waiting ?? await refreshQueued(agent)) === 0) return false;
+  return await claimOne(agent).catch(() => 0) > 0;
 }

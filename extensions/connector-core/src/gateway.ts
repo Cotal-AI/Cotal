@@ -33,7 +33,7 @@ import { annotate, leftOut, renderLeftOut, type LeftOut } from "./connect-shortf
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
-import { adoptOnDemandRole, claimsOnDemand, queuedRole, refreshQueued, watchQueue } from "./role-queue.js";
+import { adoptOnDemandRole, claimForWake, claimsOnDemand, queuedRole, refreshQueued, watchQueue } from "./role-queue.js";
 
 export type { OverviewPresence } from "./tool-overview.js";
 
@@ -447,10 +447,14 @@ function mentionsOf(agent: MeshAgent): { count: number } {
 
 /** What should wake a gateway connection: {@link MeshAgent.inboxWake}, the rule a local seat's push
  *  follows (direct messages, role requests and @mentions always, other channel traffic only in
- *  `open`), plus the focus @mentions it has not read. */
+ *  `open`), plus the focus @mentions it has not read, plus the requests waiting on its role queue while
+ *  a take may be asked of the delivery daemon. */
 function wakeCount(agent: MeshAgent): number {
-  return agent.inboxWake() + mentionsOf(agent).count + queuedRole(agent);
+  return localWake(agent) + (agent.mayAskTakes() ? queuedRole(agent) : 0);
 }
+
+/** What wakes a connection without its role queue. */
+const localWake = (agent: MeshAgent): number => agent.inboxWake() + mentionsOf(agent).count;
 
 /** Resolves true when `signal` aborts, false when `ms` elapses. */
 function pause(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
@@ -473,18 +477,26 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
  */
 async function waitForWake(agent: MeshAgent, ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted || agent.stopping) return false;
+  if (localWake(agent) > 0) return true;
   const onDemand = claimsOnDemand(agent);
-  if (onDemand) await refreshQueued(agent);
-  if (wakeCount(agent) > 0) return true;
+  // A request waiting on the role queue ends the wait only once it is claimed: the count can belong to a
+  // copy another holder still holds, which a claim finds out at once and a wake would not.
+  if (onDemand && await claimForWake(agent, signal)) return true;
   return new Promise((resolve) => {
     const check = () => {
-      if (wakeCount(agent) > 0) finish(true);
+      if (localWake(agent) > 0) finish(true);
     };
     const mentioned = () => finish(true);
     const stopped = () => finish(false);
     const abort = () => finish(false);
     const timer = setTimeout(() => finish(false), ms);
-    const looking = onDemand ? watchQueue(agent, () => true, check) : undefined;
+    let claiming = false;
+    const claim = (waiting: number): void => {
+      if (claiming || waiting === 0) return;
+      claiming = true;
+      void claimForWake(agent, signal, waiting).then((claimed) => { if (claimed) finish(true); }).finally(() => { claiming = false; });
+    };
+    const looking = onDemand ? watchQueue(agent, () => agent.mayAskTakes(), claim) : undefined;
     function finish(woke: boolean) {
       clearTimeout(timer);
       looking?.();
@@ -640,7 +652,7 @@ export function registerCotalGatewayTools(
     // A role holder claims nothing until its reader reads, so the queue itself is what wakes it: looked
     // at while a reader is attached and no read or wait holds the connection, and never claimed here.
     const looking = c.config.role === undefined ? undefined : watchQueue(c.agent,
-      () => !signalled.has(c.agent) && (holding.get(c.agent) ?? 0) === 0 && wake.ready?.(c) !== false, fire);
+      () => !signalled.has(c.agent) && (holding.get(c.agent) ?? 0) === 0 && wake.ready?.(c) !== false && c.agent.mayAskTakes(), fire);
     const replay = (fireNow = true) => {
       // A previous reader may have exited, or an inline handoff has settled.
       signalled.delete(c.agent);
@@ -831,6 +843,9 @@ export function registerCotalGatewayTools(
       } catch (e) {
         return refuse(`not authenticated: ${errorText(e)}`);
       }
+      // A connection a host found again, whose first call this is, still holds a standing pull and its copies.
+      const found = await host.find(account, connection_id).catch(() => undefined);
+      if (found) await adoptOnDemandRole(found.agent).catch(() => {});
       return (await host.close(account, connection_id))
         ? toContent({ text: `Disconnected ${connection_id}.` })
         : connectionRequired(host, account);
@@ -851,6 +866,7 @@ export function registerCotalGatewayTools(
       catch (e) { return refuse(`not authenticated: ${errorText(e)}`); }
       const connection = await host.find(account, connection_id);
       if (!connection) return connectionRequired(host, account);
+      await adoptOnDemandRole(connection.agent);
       if (!connection.tools?.has("cotal_turn_participate")) return refuse("cotal_turn_participate is not available on this connection.");
       try {
         const lease = await host.participate!(account, connection);

@@ -644,7 +644,11 @@ export interface Delivery {
 export type AnycastTakeOutcome =
   | { taken: true }
   | { taken: false; drop: true; reason: "cancelled" | "taken" | "gone" | "mismatch"; detail: string }
-  | { taken: false; drop: false; reason: "daemon-busy" | "daemon-down" | "daemon-outdated" | "credential-outdated"; detail: string };
+  | { taken: false; drop: false; reason: "daemon-busy" | "daemon-down" | "daemon-outdated" | "credential-outdated"; detail: string;
+      /** True only when the request provably never reached a daemon that could record it: no connection, a
+       *  refused publish, or no responder. A timeout, a busy reply and a closed link after the publish leave
+       *  it unset, because the daemon may have recorded the take. */
+      notExecuted?: boolean };
 
 /** Control-plane request/reply (e.g. CLI → manager). */
 export interface ControlRequest {

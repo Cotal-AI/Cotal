@@ -136,11 +136,15 @@ export function conversationSuggestedFor(selection: ConversationSelection | unde
 const SUGGESTABLE = new Set(["role:default", "run", "spawn"]);
 
 /** Accept only a non-empty, strictly ascending list of `role:default`, `run` and `spawn`, so the wire
- *  grammar is one rule. An authority answers anything else with 400. */
-export function checkConversationSuggested(value: unknown): ConversationSuggested {
+ *  grammar is one rule. An authority answers anything else with 400. An authority that does not advertise
+ *  `conversationIdentityRoleSuggestion` passes `roleSuggestion: false`, and `role:default` is then refused
+ *  like any other item it does not know. A saved record is read without the option, since the authority
+ *  that accepted it is not asked again. */
+export function checkConversationSuggested(value: unknown, options: { roleSuggestion?: boolean } = {}): ConversationSuggested {
   if (!Array.isArray(value) || !value.length) fail("suggested must be a non-empty list");
   const items = value.map((item) => {
-    if (typeof item !== "string" || !SUGGESTABLE.has(item)) fail(`suggested ${JSON.stringify(item)} is not role:default, run or spawn`);
+    if (typeof item !== "string" || !SUGGESTABLE.has(item) || (item === "role:default" && options.roleSuggestion === false))
+      fail(`suggested ${JSON.stringify(item)} is not ${options.roleSuggestion === false ? "run or spawn" : "role:default, run or spawn"}`);
     return item as "role:default" | "run" | "spawn";
   });
   for (let i = 1; i < items.length; i++)
