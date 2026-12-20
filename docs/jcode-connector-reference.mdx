@@ -650,14 +650,19 @@ Two changes to that activity were added after 0.192.0:
 Each soft interrupt carries a `client_id` of its own, and the host makes the handover only on a
 bridge that advertises `soft_interrupt_ids`. Without it, a directed message that arrives during a turn
 waits for that turn's end and goes out as a host run. The turn that `soft_interrupt_injected` names the
-id in takes the message, whether Jcode added it to a running turn or started a turn for it. At each
-turn's `turn_done`, the host cancels by id every soft interrupt no injection has named yet. An id the
-cancel answers `cancelled` is released at once. An id it answers `not_queued` may already be in a turn
-whose injection is still on its way, so it stays held: an injection that names it gives it to that
-turn, and otherwise the next turn's end releases it. The next host run sends a released message once
-as an ordinary prompt. An idle status between a host run's tool rounds cancels nothing. A cancel with no answer
-releases nothing: the message waits for an injection to name it, a connection replacement or the
-seat's stop.
+id in takes the message, whether Jcode added it to a running turn or started a turn for it. A host
+run's outcome and the messages Jcode named into it are fixed at that run's own `turn_done`, and every
+later frame belongs to the next turn. At each turn's `turn_done`, the host cancels by id every soft
+interrupt no injection has named yet. An id the cancel answers `cancelled` is released at once. An id
+it answers `not_queued` may already be in a turn whose injection is still on its way, so it stays
+held: an injection that names it gives it to that turn, and otherwise the next `turn_done` releases
+it. The next host run sends a released message once as an ordinary prompt. An idle status between a
+host run's tool rounds cancels nothing. A cancel with no answer releases nothing: the message waits
+for an injection to name it, a connection replacement or the seat's stop. A soft interrupt whose
+request timed out stays held too, and a refusal that arrives later for that request releases it.
+When the host reconnects to the same daemon, the daemon's queue survives, so held messages stay held
+and are cancelled by id on the new connection. They are released at once only when the daemon itself
+is replaced.
 
 The host acknowledges each initial or soft-interrupted inbox id only after the turn containing it
 succeeds. It holds the batch in flight and restarts its native JetStream
