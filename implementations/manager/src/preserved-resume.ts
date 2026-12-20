@@ -943,7 +943,8 @@ export class PreservedResume {
   private async materializeResume(connector: ExecutionConnector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>, preservedExit = false): Promise<MaterializedResume> {
     // The restart record keeps the original options, never this cut's exit proof. The consent is read
     // here, at final materialization, once: a batch prepared earlier never carries a stale value.
-    const consent = decideLaunchConsent(preservedExit ? { ...prepared.launchOpts, preservedExit: true } : prepared.launchOpts);
+    const opts: LaunchOpts = preservedExit ? { ...prepared.launchOpts, preservedExit: true } : prepared.launchOpts;
+    const consent = decideLaunchConsent(opts);
     const spec = await connector.buildLaunch(consent.opts);
     spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, prepared.launchOpts.role), ...consent.env };
     return Object.assign(prepared, { spec });
