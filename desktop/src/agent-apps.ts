@@ -780,7 +780,8 @@ export class AgentApps {
         if (cancelPressed || reason && this.pressed?.name === app.name && this.pressed.reason === reason) line.dataset.pressed = ""; else delete line.dataset.pressed;
       }
       if (this.pressed?.name === app.name && this.pressed.reason !== reason) this.pressed = undefined;
-      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => setActionState(button, disabled, reason ? line?.id : undefined));
+      // Cancel is the waiting sign-in's own action, so the change that makes the panel busy never disables it.
+      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button):not(.app-cancel)").forEach(button => setActionState(button, disabled, reason ? line?.id : undefined));
     });
     const shown = this.apps.find(app => app.name === this.selected);
     if (shown) {
