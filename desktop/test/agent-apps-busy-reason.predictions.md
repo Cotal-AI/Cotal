@@ -11,12 +11,19 @@ signed-out, so the window goes on to Claude Code's sign-in, which the cell holds
 
 ## How the keyboard reaches the button in this test
 
-A real browser turns Enter and Space on a focused `<button>` into a `click` event. jsdom 29.1.1 does not: its
-`HTMLButtonElement` activation behaviour handles only form submit and reset (`jsdom/lib/jsdom/living/nodes/HTMLButtonElement-impl.js`,
-`_activationBehavior`), and no key maps to a click. So the blocked button also listens for `keydown` Enter and Space itself,
-runs the same handler the click runs, and `preventDefault()`s, so a real browser's own click doesn't run it a second time. The
-keyboard rows dispatch `keydown` events on the focused button, as the window receives them. No cell calls a handler directly;
-every press goes through the button.
+A real enabled `<button>` turns Enter and Space into a `click` itself: Enter on keydown, Space on keyup. The blocked row's button
+is a real enabled `<button>`, so that native activation is the only keyboard path. There is no separate key handler.
+
+jsdom 29.1.1 does not synthesise that click from a key: its `HTMLButtonElement` activation behaviour handles only form submit and
+reset (`jsdom/lib/jsdom/living/nodes/HTMLButtonElement-impl.js`, `_activationBehavior`). So the keyboard rows check what jsdom can
+show:
+
+- the focused button is `document.activeElement`;
+- it is not `disabled`, so a browser would deliver the key to it;
+- then the `click` a browser makes from that key is dispatched on it.
+
+The key-to-click step itself is checked on the real window, on the Ubuntu VM: Enter and Space each give exactly one announcement.
+No cell calls a handler directly; every press goes through the button.
 
 ## Rows
 
@@ -24,10 +31,10 @@ every press goes through the button.
 | --- | --- | --- | --- | --- |
 | B1 | Claude Code's sign-in held | none | Codex row: `.app-line` is exactly the reason; its Install has `aria-disabled="true"`, is not `disabled`, and its `aria-describedby` includes that line's id. Claude Code row: status `Finish signing in in your browser`, and no `Waiting for` line | Nothing running: Codex has no `.app-line`, and its Install has neither `disabled` nor `aria-disabled` |
 | B2a | as B1 | `click()` on Codex's Install | Right after the press, with no await: requests `[]`; announcements exactly `[the reason]`; the line still reads the reason and carries `data-pressed`; Codex shows no installing status | Same press, nothing running: requests `["agent-app-install:codex"]`; announces `Installing Codex.` |
-| B2b | as B1 | `focus()`, then `keydown` Enter on Codex's Install | Same as B2a: exactly one announcement | Same press, nothing running: requests `["agent-app-install:codex"]` |
-| B2c | as B1 | `focus()`, then `keydown` Space on Codex's Install | Same as B2a: exactly one announcement | Same press, nothing running: requests `["agent-app-install:codex"]` |
-| B2k | as B1 | Codex's Install focused; `keydown` Enter, then `keydown` Space | Requests `[]`; announcements exactly `[the reason, the reason]`, one per press | Same keys, nothing running: the first press sends `agent-app-install:codex` |
-| B3 | as B1, Codex's detail open | `click()`, then Enter, then Space on the detail's action | The detail's action has `aria-disabled="true"` and is not `disabled`; the detail shows the reason; each press announces the reason once and sends nothing (3 announcements, requests `[]`) | Nothing running: the detail's Install is enabled, with no `aria-disabled` and no reason line; a click sends `agent-app-install:codex` |
+| B2b | as B1 | `focus()` on Codex's Install, which is `document.activeElement` and not `disabled`; then the click Enter makes | Same as B2a: exactly one announcement | Same press, nothing running: requests `["agent-app-install:codex"]` |
+| B2c | as B1 | `focus()` on Codex's Install, which is `document.activeElement` and not `disabled`; then the click Space makes | Same as B2a: exactly one announcement | Same press, nothing running: requests `["agent-app-install:codex"]` |
+| B2k | as B1 | Codex's Install focused; the click Enter makes, then the click Space makes | Requests `[]`; announcements exactly `[the reason, the reason]`, one per press | Same press, nothing running: the first press sends `agent-app-install:codex` |
+| B3 | as B1, Codex's detail open | `click()`, then the click Enter makes, then the click Space makes, each on the focused detail action (`document.activeElement`, not `disabled`) | The detail's action has `aria-disabled="true"` and is not `disabled`; the detail shows the reason; each press announces the reason once and sends nothing (3 announcements, requests `[]`) | Nothing running: the detail's Install is enabled, with no `aria-disabled` and no reason line; a click sends `agent-app-install:codex` |
 | B4 | Claude Code installing, signing in or setting up chats; Codex updating; Codex opening its recovery folder | none, the other row rendered | The other row's line, exactly, for each: `Waiting for Claude Code to finish installing.` / `Waiting for Claude Code's sign-in to finish.` / `Waiting for Claude Code's chat setup to finish.` / `Waiting for the Codex update to finish.` / `Waiting for Windows to open the Codex folder.` (5 rows, 0 wrong) | After each is released: the other row has no reason line |
 | B5 | Check again's list read held | none | Every row's action is truly `disabled`, with no `aria-disabled` and no reason line | B1, where the same row's action is `aria-disabled` and not `disabled` |
 | T1 | Claude Code's sign-in #1 held; the stand-in keeps #1's progress callback; #1 is then refused; Sign in pressed again; #2 held and sends progress `#2 line` | #1's kept callback fires `#1 late line` with a claude.ai sign-in URL | Status `Finish signing in in your browser`; `.app-line` exactly `#2 line`; no Open sign-in page from #1's URL; no announcement from #1's frame | The same frame fired while #1 is still the current attempt: `.app-line` becomes `#1 late line`, and Open sign-in page appears |
@@ -53,3 +60,14 @@ Each is listed with why it keeps its result:
 
 The whole desktop suite keeps its result: 1496 tests, 1489 pass, 0 fail, 7 skipped at main. The new file adds its tests to
 that count.
+
+## Corrected after the first run
+
+The keyboard rows (B2b, B2c, B2k and B3's keyboard presses) and the keyboard section above were corrected after the first run of
+the cells, which ran against a version that also had its own `keydown` handler.
+
+- **What was wrong:** with that handler, B2b's and B2c's controls predicted that a dispatched `keydown` on an enabled button
+  sends the install. jsdom delivers no click from a key, so they sent nothing, contradicting this file's own keyboard section.
+- **What changed:** the `keydown` handler was dropped, so native activation is the only keyboard path. The keyboard rows now
+  dispatch the click the key makes, on the focused, enabled button.
+- **What did not change:** the expected requests and announcements.
