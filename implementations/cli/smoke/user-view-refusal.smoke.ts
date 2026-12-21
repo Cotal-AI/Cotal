@@ -8,7 +8,9 @@
  * classified form is `userViewAuthOrThrow`, which #12583 moved the channel commands to: a
  * ConnectRefusal under AUTH_REQUIRED that the command kernel reports with exit 2, the code in the
  * output, and the refusal's own words. This suite drives `watch`, the one caller whose structured
- * output and whose bare form are both reachable with no broker.
+ * output and whose bare form are both reachable with no broker, and the two legacy commands with
+ * no structured output, `console` and `clean history`, whose refused views must reach the kernel
+ * as classified failures to get the same exit.
  *
  * The space is a user-auth registry entry whose auth provider is patched in the child (the
  * `fixtures/user-view-refusal.mjs` preload): the base exchange that connects answers a bearer, the
@@ -90,5 +92,17 @@ check("a refused view under --json is one AUTH_REQUIRED error record ahead of en
   shown(json));
 check("the record names the space the connect resolved, so the refusal is the view exchange, not the connect",
   records[0]?.target?.space === space, records[0]?.target);
+
+// The legacy commands with no structured output: the same refusal reaches the kernel as a
+// classified failure, so they end with its report and exit 2, not one red line and exit 1.
+const consoleRun = run(["console", "--plain", "--space", space]);
+check("a refused admin view ends console with the AUTH_REQUIRED report, exit 2",
+  consoleRun.status === 2 && !consoleRun.stderr.startsWith("✗") && /Code:\s+AUTH_REQUIRED\n/.test(consoleRun.stderr) && flat(consoleRun.stderr).includes(flat(sentence)),
+  shown(consoleRun));
+
+const cleanRun = run(["clean", "history", "--force", "--space", space]);
+check("a refused purger view ends clean history with the AUTH_REQUIRED report, exit 2, and purges nothing",
+  cleanRun.status === 2 && cleanRun.stdout === "" && !cleanRun.stderr.startsWith("✗") && /Code:\s+AUTH_REQUIRED\n/.test(cleanRun.stderr) && flat(cleanRun.stderr).includes(flat(sentence)),
+  shown(cleanRun));
 
 finish();
