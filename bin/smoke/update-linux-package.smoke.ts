@@ -85,6 +85,9 @@ const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
 const OFF_MARKER = join(STATE_DIRECTORY, "automatic-off");
+const POINTER_FILE = join(STATE_DIRECTORY, "last-installed.json");
+/** The last-installed pointer as the worker writes it after a verified install (installers/linux-update/package-update pointer()). */
+const pointerOf = (id: string): string => `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${id}"}\n`;
 const UNCONFIRMED = "Cotal couldn\u2019t confirm whether the update finished.";
 const ADMINISTRATOR_REFUSED = "the system did not allow this account to start the update";
 const ADMINISTRATOR_REMEDY = "no update was started; an administrator can run `cotal update --self`";
@@ -391,14 +394,24 @@ try {
   }
   if (needState(names.r7)) {
     const id = "f".repeat(32);
+    // The same joined run twice: with no last-installed pointer it is not proven, and with the worker's pointer it is.
     setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
+    const unproven = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
+    allRuns.push(unproven);
+    line("package_owned_unit_activating_no_pointer", unproven);
+    const unprovenInstalling = unproven.output.split(INSTALLING).length - 1;
+    console.log(`  COUNT unit_activating_no_pointer installing_lines=${unprovenInstalling}`);
+    setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
+    writeFileSync(own(POINTER_FILE), pointerOf(id), { flag: "wx" });
     const alreadyActive = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(alreadyActive);
     line("package_owned_unit_activating", alreadyActive);
     const installingLines = alreadyActive.output.split(INSTALLING).length - 1;
     console.log(`  COUNT unit_activating installing_lines=${installingLines}`);
-    if (alreadyActive.status === null) notReached(names.r7, "the run did not end");
-    else cell(names.r7, starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY));
+    if (unproven.status === null || alreadyActive.status === null) notReached(names.r7, "the run did not end");
+    else cell(names.r7, starts(unproven) === 0 && unprovenInstalling === 0 && unproven.status === 3 && unproven.output.includes(UNCONFIRMED)
+      && !unproven.output.includes(READY)
+      && starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY));
   }
 
   const stateCells: [keyof typeof names, Extra, readonly { readonly name: string; readonly text: string }[], (r: Run) => boolean][] = [
