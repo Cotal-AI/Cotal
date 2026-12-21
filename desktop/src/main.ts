@@ -3087,7 +3087,8 @@ document.addEventListener("click", event => {
   if (previous !== undefined) clearTimeout(previous);
   control.setAttribute("data-click-feedback", "");
   controlFeedback.set(control, setTimeout(() => control.removeAttribute("data-click-feedback"), 180));
-  if (control.getAttribute("aria-disabled") === "true") announce("This action is unavailable right now.");
+  // A control that announces its own reason (a blocked Agent apps action) is not given the generic sentence as well.
+  if (control.getAttribute("aria-disabled") === "true" && !("reasonAnnounced" in control.dataset)) announce("This action is unavailable right now.");
 }, { capture: true });
 document.addEventListener("keydown", event => {
   if (event.key === "," && !event.altKey && !event.shiftKey && (appPlatform === "darwin" ? event.metaKey : event.ctrlKey)) {
