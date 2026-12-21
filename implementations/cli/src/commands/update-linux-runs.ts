@@ -59,10 +59,12 @@ function fieldsClosed(file: RunFile, name: string): boolean {
 }
 
 /** What a failed run may say it changed: busy, a lock refusal proven to have changed nothing, is always no; install at install may
- *  be no too, when the worker proved the package manager never started; any other code is maybe at install and no before it. */
-function failedChanged(code: string, stage: string, changed: string): boolean {
-  if (code === "busy") return changed === "no";
-  if (code === "install" && stage === "install") return oneOf(changed, ["maybe", "no"]);
+ *  be no too, when the worker proved the package manager never started; any other code is maybe at install and no before it. A
+ *  check never reaches the install command, so neither changed-no claim is a check's. */
+function failedChanged(code: string, stage: string, changed: string, mode: string): boolean {
+  if (code === "busy") return changed === "no" && mode !== "check";
+  if (code === "install" && stage === "install" && changed === "no") return mode !== "check";
+  if (code === "install" && stage === "install") return changed === "maybe";
   return changed === (stage === "install" ? "maybe" : "no");
 }
 
@@ -82,7 +84,7 @@ function rulesHold(file: RunFile): boolean {
   // 4, 5, 7, 8, 9, 11 and 12.
   const byOutcome = outcome === null ? code === null
     : outcome === "refused" ? oneOf(code, ["opted-out", "held", "unresolved"]) && stage === "check" && changed === "no"
-      : outcome === "failed" ? code !== null && !oneOf(code, ["opted-out", "held", "unresolved"]) && failedChanged(code, stage, changed)
+      : outcome === "failed" ? code !== null && !oneOf(code, ["opted-out", "held", "unresolved"]) && failedChanged(code, stage, changed, file.mode)
         : outcome === "installed" ? code === null && stage === "install" && changed === "yes" && file.mode !== "check"
           && file.installedAfter !== null && file.installedAfter === file.candidate
           : outcome === "none" || outcome === "newer-available" ? code === null && stage === "check" && changed === "no"

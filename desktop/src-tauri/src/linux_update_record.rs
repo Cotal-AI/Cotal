@@ -86,10 +86,12 @@ impl Run {
             // 5 and 9.
             Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held", "unresolved"]) && stage == "check" && changed == "no",
             // 4, 5 and 7. busy is a lock refusal proven to have changed nothing, so it is always changed no; install at install
-            // may be changed no too, when the worker proved the package manager never started.
+            // may be changed no too, when the worker proved the package manager never started. A check never reaches the install
+            // command, so neither changed-no claim is a check's.
             Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held", "unresolved"])) && match code {
-                Some("busy") => changed == "no",
-                Some("install") if stage == "install" => one_of(changed, &["maybe", "no"]),
+                Some("busy") => changed == "no" && self.mode != "check",
+                Some("install") if stage == "install" && changed == "no" => self.mode != "check",
+                Some("install") if stage == "install" => changed == "maybe",
                 _ => changed == (if stage == "install" { "maybe" } else { "no" }),
             },
             // 8 and 12: installed at install, changed yes, after equal to the candidate; a check never installs.
