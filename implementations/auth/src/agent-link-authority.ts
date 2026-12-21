@@ -307,7 +307,7 @@ async function occupyingWinner(kv: KV, agentUid: string): Promise<AgentLinkWinne
 }
 
 /** The identity record a first link writes at `now`. */
-function firstIdentity(row: LinkJournal, now: number): AgentIdentityRecord {
+export function firstIdentity(row: LinkJournal, now: number): AgentIdentityRecord {
   return {
     v: 1, agentUid: row.agentUid, owner: row.owner, state: "active", linkSeq: 1,
     current: { lifecycleUid: row.lifecycleUid, actor: row.actor, linkedAt: now, via: row.authorization.kind }, createdAt: now,
