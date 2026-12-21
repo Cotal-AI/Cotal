@@ -397,6 +397,17 @@ function laterLinkCell(ck: Ck) {
   ck.eq("control: link 3 over the record of link 2 is arm (c)", pending({ journal: l3, record: over(2) }), "pending:c");
   const l4 = bound(planOf({ agent: D, owner: M, lifecycle: 74, actor: "alias74", linkSeq: 4 }));
   ck.eq("link 4 over the record of link 1 is refused: a gap of three can never commit", pending({ journal: l4, record: over(1) }), "not-pending:record-refused");
+  const own = (owner: string) => recordOf({ agent: D, owner, linkSeq: 2, lifecycle: 72, actor: "alias72" });
+  ck.eq("a record of another owner that names this lifecycle is refused, so no root goes to a link over another person's record", pending({ journal: l2, record: own(N) }), "not-pending:record-refused");
+  ck.eq("control: the same record under the journal's owner is arm (b) of a later link", pending({ journal: l2, record: own(M) }), "pending:b-later-link");
+  const reasonOf = (journal: LinkJournal, record: AgentIdentityRecord | undefined): string => {
+    const read = classifyPendingLink({ journal, committed: undefined, record });
+    if (read.answer !== "not-pending") throw new Error("expected a refusal, got a pending link");
+    return read.reason;
+  };
+  const reasons = [reasonOf(l2, undefined), reasonOf(l2, recordOf({ agent: D, owner: M, linkSeq: 2, lifecycle: 70 })), reasonOf(l2, own(N)), reasonOf(l3, over(1))];
+  ck.eq("the four record-refused reasons of a later link are four different strings", new Set(reasons).size, 4);
+  ck.ok("the other-owner reason says the read gives no replacement root and does not claim a commit refusal", reasonOf(l2, own(N)).includes("replacement root") && !reasonOf(l2, own(N)).includes("commit"));
 }
 
 for (const [name, run] of [
@@ -419,7 +430,7 @@ for (const [name, run] of [
   ["cell 80 run 2: an open enforcement record fences the principal's session", cell80run2],
   ["the lookup's three answers, and the edges that fail closed", answersCell],
   ["each pending arm at bound, and each refusal beside them", arms],
-  ["a later link's record must be exactly one link behind, beside the one that is", laterLinkCell],
+  ["a later link's record must be one link behind and the journal owner's, beside the ones that are", laterLinkCell],
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
