@@ -5,8 +5,9 @@
 import { DEV_OWNER, mintAcceptedToken, mintGeneration, permissionsFor, type MintOpts, type MintPrincipal, type Profile } from "@cotal-ai/core";
 import type {
   AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessInput, AccessObject, AccessPerson,
-  AccessPrincipal, AccessQuery, AccessRule, AccessSelector, AccessTarget, ChannelRowsInput,
+  AccessPrincipal, AccessQuery, AccessRule, AccessSelector, AccessTarget, ChannelRows, ChannelRowsInput,
 } from "../src/access-evaluator.js";
+import { compileChannelRows } from "../src/access-evaluator.js";
 
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 let serial = 0;
@@ -115,6 +116,13 @@ export function compileInput(f: Fixture, ownerActors: readonly string[] = [], ex
     pluginChannelsEnabled: f.plugin, ownerActors,
     ...(existingChannels === undefined ? {} : { existingChannels }),
   };
+}
+
+/** The rows of a compile that is complete. Any other result fails the caller, naming its kind, so partial rows are never read as the whole decision. */
+export function completeRows(input: ChannelRowsInput, subject: AccessPrincipal): ChannelRows {
+  const result = compileChannelRows(input, subject);
+  if (result.kind !== "complete") throw new Error(`the compile is ${result.kind}, not complete`);
+  return result.rows;
 }
 
 /** One person who holds every chat channel for read and post, and one agent of theirs. */

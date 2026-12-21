@@ -160,6 +160,23 @@ export type ChannelRows = {
   readonly eventActors: readonly string[];
 };
 
+/** A pattern the rows cannot hold whole: the evaluator refuses part of it by `deny` and allows `allowedInside`, and a deny row would also refuse those. The compile leaves the pattern out of the rows. */
+export type ChannelGap = {
+  readonly action: "read" | "post";
+  readonly pattern: string;
+  readonly deny: readonly string[];
+  readonly allowedInside: readonly string[];
+};
+
+/**
+ * What the compile returns. Only `complete` carries `rows`, the evaluator's whole decision. `partial`
+ * carries `narrower`, the rows that remain once each gap's pattern is left out, and the gaps: a name
+ * under a gap that the records do not name has no row although the evaluator may allow it.
+ */
+export type ChannelRowsResult =
+  | { readonly kind: "complete"; readonly rows: ChannelRows }
+  | { readonly kind: "partial"; readonly narrower: ChannelRows; readonly unrepresentable: readonly ChannelGap[] };
+
 /** The records of an evaluation without queries, the actors of the principal's owner, and the channels that exist, which orders rows later and changes none. */
 export type ChannelRowsInput = Omit<AccessInput, "queries"> & {
   readonly ownerActors: readonly string[];
@@ -171,10 +188,10 @@ export type ChannelRowsInput = Omit<AccessInput, "queries"> & {
 /**
  * The live channel rows of one principal, compiled from the records `evaluateAccess` reads, by the
  * same `decide`, `forbids` and `holders`. Candidate names come from the tag assignments and the exact
- * IDs in the records, so a channel's existence changes no row. Throws, releasing no row, when any
- * record or the principal is unreadable.
+ * IDs in the records, so a channel's existence changes no row. Returns `partial` when a pattern the
+ * evaluator allows in part cannot be a row. Throws, releasing no row, when any record or the principal is unreadable.
  */
-export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrincipal): ChannelRows {
+export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrincipal): ChannelRowsResult {
   const { ownerActors, existingChannels: _existingChannels, observe, ...stored } = input;
   const snapshot = readInput({ ...stored, queries: [] });
   const records: Records = { ...readRecords(snapshot), ...(observe === undefined ? {} : { observe }) };
@@ -183,13 +200,16 @@ export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrinc
   const decideOne = (query: AccessQuery): AccessDecision => decide(records, query);
   const owner = ownerOf(records, subject);
   const open = (actor: string): boolean => !forbids(records, subject, "read", { kind: "channel", id: `events.${owner}.${actor}` });
-  const read = rowsFor(records, decideOne, subject, "read", names);
-  return {
+  const { set: read, gaps: readGaps } = rowsFor(records, decideOne, subject, "read", names);
+  const { set: post, gaps: postGaps } = rowsFor(records, decideOne, subject, "post", names);
+  const rows: ChannelRows = {
     read,
-    post: rowsFor(records, decideOne, subject, "post", names),
+    post,
     trustedReaderNames: sortedUnique([...read.exact, ...read.literals, ...read.patterns].filter(name => read.deny.some(deny => patternsOverlap(name, deny, records.pluginChannelsEnabled)))),
     eventActors: ownerActors.filter(open),
   };
+  const gaps = [...readGaps, ...postGaps];
+  return gaps.length === 0 ? { kind: "complete", rows } : { kind: "partial", narrower: rows, unrepresentable: gaps };
 }
 
 const sortedUnique = (items: readonly string[]): string[] => [...new Set(items)].sort();

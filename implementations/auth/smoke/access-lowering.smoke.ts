@@ -50,7 +50,7 @@ import { compileCells } from "./_access-compile-cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
   NON_AGENT_MINTS, a0Space, accessInput, addAgent, addAgentFrom, addPerson, addRule, addTag, agent, agentId, agentObject, aliceRule, channelId, channelObject,
-  channelPattern, channelTags, compileInput, emptyFixture, launch, mini, person, personId, standing,
+  channelPattern, channelTags, completeRows, compileInput, emptyFixture, launch, mini, person, personId, standing,
   type Fixture, type Mini,
 } from "./_access-lowering-fixture.js";
 import { L7_RECORDED, keyedDiff } from "./_access-l7-recorded.js";
@@ -114,7 +114,7 @@ function optsFor(rows: ChannelRows, plugin = false): MintOpts {
 }
 
 const compileFor = (m: Mini, ownerActors: readonly string[] = [], existing?: readonly string[]): ChannelRows =>
-  compileChannelRows(compileInput(m.f, ownerActors, existing), agent(m.self));
+  completeRows(compileInput(m.f, ownerActors, existing), agent(m.self));
 
 const sorted = (items: readonly string[]): string[] => [...items].sort();
 const chatRows = (rows: readonly string[], space = SPACE): string[] => rows.filter(row => row.startsWith(`${spacePrefix(space)}.chat.`));
@@ -134,10 +134,11 @@ await cell("A0 agreement with evaluateAccess", ck => {
   for (const s of subjects) for (const action of actions) for (const name of names) queries.push({ subject: agent(s.agentUid), action, object: channelObject(name) });
   const decisions = evaluateAccess(accessInput(f, queries));
   ck.eq("one decision per query", decisions.length, queries.length);
-  const breaches: string[] = [], denied: string[] = [];
+  const breaches: string[] = [], denied: string[] = [], kinds = new Set<string>();
   let allowedBoth = 0, deniedBoth = 0, i = 0;
   for (const s of subjects) {
-    const rows = compileChannelRows(compileInput(f), agent(s.agentUid));
+    kinds.add(compileChannelRows(compileInput(f), agent(s.agentUid)).kind);
+    const rows = completeRows(compileInput(f), agent(s.agentUid));
     for (const action of actions) for (const name of names) {
       const decision = decisions[i++];
       assert.ok(decision !== undefined, "decision present");
@@ -150,12 +151,13 @@ await cell("A0 agreement with evaluateAccess", ck => {
     }
   }
   console.log(`    A0 checked ${queries.length} (subject, action, name): ${allowedBoth} allowed by both, ${deniedBoth} denied by both, ${denied.length} rows-deny only, ${breaches.length} breaches`);
+  ck.eq("every subject compiles complete", [...kinds], ["complete"]);
   ck.eq("(i) no name the rows allow that evaluateAccess denies", breaches, []);
   ck.eq("(ii) no name the rows deny that evaluateAccess allows", denied, []);
   ck.ok("both outcomes occur", allowedBoth > 0 && deniedBoth > 0);
   const y1 = subjects.find(s => s.label === "y1");
   assert.ok(y1 !== undefined, "y1 is in the fixture");
-  ck.eq("y1, whose author holds two sub-patterns of team.>, gets both", compileChannelRows(compileInput(f), agent(y1.agentUid)).read.patterns, ["team.a.>", "team.b.>"]);
+  ck.eq("y1, whose author holds two sub-patterns of team.>, gets both", completeRows(compileInput(f), agent(y1.agentUid)).read.patterns, ["team.a.>", "team.b.>"]);
 });
 
 // ---- Y2 ----------------------------------------------------------------------------------------
@@ -166,7 +168,8 @@ await cell("Y2 an author who holds proj.a.> inside a rule on proj.> gets the nar
   const { f, subjects } = a0Space();
   const y2 = subjects.find(s => s.label === "y2");
   assert.ok(y2 !== undefined, "y2 is in the fixture");
-  const rows = compileChannelRows(compileInput(f), agent(y2.agentUid));
+  ck.eq("the compile is complete", compileChannelRows(compileInput(f), agent(y2.agentUid)).kind, "complete");
+  const rows = completeRows(compileInput(f), agent(y2.agentUid));
   ck.eq("the one read pattern is the narrower one", rows.read.patterns, ["proj.a.>"]);
   ck.ok("no read row is the wider pattern", ![...rows.read.patterns, ...rows.read.literals, ...rows.read.exact].includes("proj.>"));
   ck.eq("no exact, literal or deny read row, and no post row", [rows.read.exact, rows.read.literals, rows.read.deny, rows.post], [[], [], [], { exact: [], literals: [], patterns: [], deny: [] }]);
@@ -413,7 +416,7 @@ function b1Space(): { f: Fixture; owner: string; name: string } {
 function b1Check(ck: Ck, label: string, f: Fixture, name: string, subject: AccessPrincipal, credentialOwner: string, want: B1Want): void {
   const [decision] = evaluateAccess(accessInput(f, [{ subject, action: "read", object: channelObject(name) }]));
   ck.eq(`${label}: evaluateAccess allows the read`, [decision?.allowed, decision?.reason], [true, "granted"]);
-  const rows = compileChannelRows(compileInput(f), subject);
+  const rows = completeRows(compileInput(f), subject);
   ck.eq(`${label}: exact, literal and pattern rows`, [[...rows.read.exact], [...rows.read.literals], [...rows.read.patterns]], [want.exact, want.literals, want.patterns]);
   ck.eq(`${label}: no read deny`, [...rows.read.deny], []);
   const lowered = rowsOf(permissionsFor("agent", SPACE, { ...PR, owner: credentialOwner }, { ...optsFor(rows), lifecycleUid: UID }));

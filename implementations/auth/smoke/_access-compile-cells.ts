@@ -19,10 +19,10 @@
  */
 import { channelInAllow, patternCovers, subjectMatches } from "@cotal-ai/core";
 import {
-  accessInput, addAgent, addPerson, addRule, addTag, agent, agentId, agentObject, agentTags, channelId, channelObject, channelPattern, compileInput,
+  accessInput, addAgent, addPerson, addRule, addTag, agent, agentId, agentObject, agentTags, channelId, channelObject, channelPattern, completeRows, compileInput,
   emptyFixture, launch, person, personId, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
-import { compileChannelRows, evaluateAccess, type AccessQuery, type AccessSelector, type AccessTarget, type ChannelRowSet } from "../src/access-evaluator.js";
+import { compileChannelRows, evaluateAccess, type AccessQuery, type AccessSelector, type AccessTarget, type ChannelGap, type ChannelRowSet, type ChannelRowsResult } from "../src/access-evaluator.js";
 import type { Ck } from "./_access-history-live.js";
 
 type Cell = (name: string, body: (ck: Ck) => Promise<void> | void) => Promise<void>;
@@ -32,7 +32,17 @@ type Shape = { readonly exact: string[]; readonly literals: string[]; readonly p
 const shape = (rows: ChannelRowSet): Shape => ({ exact: [...rows.exact], literals: [...rows.literals], patterns: [...rows.patterns], deny: [...rows.deny] });
 const want = (parts: Partial<Shape>): Shape => ({ exact: [], literals: [], patterns: [], deny: [], ...parts });
 
-const rowsOf = (f: Fixture, uid: string): ChannelRowSet => compileChannelRows(compileInput(f), agent(uid)).read;
+const rowsOf = (f: Fixture, uid: string): ChannelRowSet => completeRows(compileInput(f), agent(uid)).read;
+
+/** The compile of the agent's records, whatever its kind. */
+const compiled = (f: Fixture, uid: string): ChannelRowsResult => compileChannelRows(compileInput(f), agent(uid));
+
+/** The read rows of a partial compile, and the gaps it names. Any other kind fails the cell. */
+function partialOf(f: Fixture, uid: string): { readonly read: ChannelRowSet; readonly gaps: readonly ChannelGap[] } {
+  const result = compiled(f, uid);
+  if (result.kind !== "partial") throw new Error(`the compile is ${result.kind}, not partial`);
+  return { read: result.narrower.read, gaps: result.unrepresentable };
+}
 
 /** Every allow subject of `after` is inside one of `before`, and every deny of `before` stays. */
 function covered(before: ChannelRowSet, after: ChannelRowSet): boolean {
@@ -55,18 +65,18 @@ function decided(f: Fixture, uid: string, names: readonly string[]): boolean[] {
 }
 
 /** The names on which the rows and evaluateAccess disagree for the agent's read access, each with both answers. */
-function splits(f: Fixture, uid: string, names: readonly string[]): string[] {
-  const rows = rowsOf(f, uid);
+function splits(f: Fixture, uid: string, names: readonly string[], rows: ChannelRowSet = rowsOf(f, uid)): string[] {
   const answers = decided(f, uid, names);
   return names.flatMap((name, i) => {
     const evaluator = answers[i];
     if (evaluator === undefined) throw new Error(`no decision for ${name}`);
-    const compiled = rowAllows(rows, name, f.plugin);
-    return compiled === evaluator ? [] : [`${name}: rows ${compiled ? "allow" : "deny"}, evaluateAccess ${evaluator ? "allows" : "denies"}`];
+    const held = rowAllows(rows, name, f.plugin);
+    return held === evaluator ? [] : [`${name}: rows ${held ? "allow" : "deny"}, evaluateAccess ${evaluator ? "allows" : "denies"}`];
   });
 }
 
-const agree = (ck: Ck, label: string, f: Fixture, uid: string, names: readonly string[]): void => ck.eq(`${label}: the rows agree with evaluateAccess on ${names.length} names`, splits(f, uid, names), []);
+const agree = (ck: Ck, label: string, f: Fixture, uid: string, names: readonly string[]): void =>
+  ck.eq(`${label}: the compile is complete and its rows agree with evaluateAccess on ${names.length} names`, { kind: compiled(f, uid).kind, splits: splits(f, uid, names) }, { kind: "complete", splits: [] });
 
 /** O is a space owner who holds every channel. M is a member whom O gave every channel by a rule. */
 function world(): { f: Fixture; o: string; m: string } {
@@ -233,11 +243,13 @@ function limit(inside: boolean): { f: Fixture; o: string; t: string } {
 
 function cell88d(ck: Ck): void {
   const l = limit(true);
-  ck.eq("T holds work.pay.ok.> inside work.pay.>, which is refused inside work.>: the compile drops work.> and keeps the inner pattern", shape(rowsOf(l.f, l.t)), want({ patterns: ["work.pay.ok.>"] }));
-  ck.eq("the named limit: the rows refuse work.zzz, which evaluateAccess allows, and agree on the others", splits(l.f, l.t, LIMIT_NAMES), ["work.zzz: rows deny, evaluateAccess allows"]);
+  const { read, gaps } = partialOf(l.f, l.t);
+  ck.eq("T holds work.pay.ok.> inside work.pay.>, which is refused inside work.>: the compile is partial and keeps the inner pattern", shape(read), want({ patterns: ["work.pay.ok.>"] }));
+  ck.eq("it names the gap: work.> is dropped, with the deny work.pay.> and the allowed work.pay.ok.> inside", gaps, [{ action: "read", pattern: "work.>", deny: ["work.pay.>"], allowedInside: ["work.pay.ok.>"] }]);
+  ck.eq("the named limit: the rows refuse work.zzz, which evaluateAccess allows, and agree on the others", splits(l.f, l.t, LIMIT_NAMES, read), ["work.zzz: rows deny, evaluateAccess allows"]);
   ck.eq("evaluateAccess allows work.zzz and the inner pattern and refuses work.pay.zzz", decided(l.f, l.t, LIMIT_NAMES), [true, false, true]);
   const without = limit(false);
-  ck.eq("control: without the inner grant the refusal is expressible, as work.> with the deny work.pay.>", shape(rowsOf(without.f, without.t)), want({ patterns: ["work.>"], deny: ["work.pay.>"] }));
+  ck.eq("control: without the inner grant the compile is complete, with work.> and the deny work.pay.>", [compiled(without.f, without.t).kind, shape(rowsOf(without.f, without.t))], ["complete", want({ patterns: ["work.>"], deny: ["work.pay.>"] })]);
   agree(ck, "control: T without the inner grant", without.f, without.t, LIMIT_NAMES);
   ck.eq("control: evaluateAccess allows work.zzz and refuses the other two", decided(without.f, without.t, LIMIT_NAMES), [true, false, false]);
 }
@@ -245,12 +257,12 @@ function cell88d(ck: Ck): void {
 function cell88g(ck: Ck): void {
   const l = limit(true);
   addTag(l.f, channelObject("work.foo"), "kind:x", l.o);
-  const rows = rowsOf(l.f, l.t);
+  const { read: rows } = partialOf(l.f, l.t);
   ck.eq("evaluateAccess allows T the recorded name work.foo in the dropped part", decided(l.f, l.t, ["work.foo"]), [true]);
   ck.eq("T holds the literal work.foo beside work.pay.ok.>", shape(rows), want({ patterns: ["work.pay.ok.>"], literals: ["work.foo"] }));
   ck.ok("and no work.> row", ![...rows.exact, ...rows.literals, ...rows.patterns].includes("work.>"));
-  agree(ck, "T, on the recorded name", l.f, l.t, ["work.foo"]);
-  ck.eq("control: work.zzz, which no record names, has no row while evaluateAccess allows it", [splits(l.f, l.t, ["work.zzz"]), decided(l.f, l.t, ["work.zzz"])], [["work.zzz: rows deny, evaluateAccess allows"], [true]]);
+  ck.eq("the rows agree with evaluateAccess on work.foo", splits(l.f, l.t, ["work.foo"], rows), []);
+  ck.eq("control: work.zzz, which no record names, has no row while evaluateAccess allows it", [splits(l.f, l.t, ["work.zzz"], rows), decided(l.f, l.t, ["work.zzz"])], [["work.zzz: rows deny, evaluateAccess allows"], [true]]);
 }
 
 const ATOM_NAMES = ["work.x", "work.a.b", "work.x.y.z"];

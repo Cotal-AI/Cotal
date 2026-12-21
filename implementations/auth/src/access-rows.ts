@@ -3,7 +3,7 @@
  * a name or a region of names is allowed when `decide` says so, and a forbid applies through `forbidRules`.
  */
 import { channelInAllow, eventChannelPrincipal, patternCovers } from "@cotal-ai/core";
-import type { AccessAction, AccessDecision, AccessObject, AccessPrincipal, AccessQuery, ChannelRowSet } from "./access-evaluator.js";
+import type { AccessAction, AccessDecision, AccessObject, AccessPrincipal, AccessQuery, ChannelGap, ChannelRowSet } from "./access-evaluator.js";
 import { patternClosure, payloadHolders, sourcesAt, uniformPattern } from "./access-grants.js";
 import { forbidHits, forbidReaches, forbidRules, principalKey, type Records } from "./access-match.js";
 
@@ -56,33 +56,39 @@ function regionsOf(records: Records, decide: Decide, subject: AccessPrincipal, a
   return regions;
 }
 
-/** The widest regions under `pattern` that the evaluator refuses, or undefined when it allows part of one of them: a deny row covers everything under it. */
-function denyUnder(regions: readonly Region[], pattern: string, plugin: boolean): string[] | undefined {
+/** The widest regions under `pattern` that the evaluator refuses, or the gap when it allows part of one of them: a deny row covers everything under it. */
+function denyUnder(regions: readonly Region[], pattern: string, plugin: boolean): { readonly deny: string[] } | { readonly gap: Omit<ChannelGap, "action"> } {
   const inside = regions.filter(region => region.pattern !== pattern && patternCovers(pattern, region.pattern, plugin));
   const refused = inside.filter(region => !region.allowed).map(region => region.pattern);
   const widest = refused.filter(denied => !refused.some(other => other !== denied && patternCovers(other, denied, plugin)));
-  return inside.some(region => region.allowed && widest.some(denied => patternCovers(denied, region.pattern, plugin))) ? undefined : sorted(widest);
+  const allowedInside = inside.filter(region => region.allowed && widest.some(denied => patternCovers(denied, region.pattern, plugin))).map(region => region.pattern);
+  return allowedInside.length > 0 ? { gap: { pattern, deny: sorted(widest), allowedInside: sorted(allowedInside) } } : { deny: sorted(widest) };
 }
 
-/** The widest patterns the subject holds whole, each with the regions under it that it is refused. A pattern whose refused regions hold allowed ones has no row, and the narrower patterns inside it are taken in its place. */
-function patternRows(records: Records, decide: Decide, subject: AccessPrincipal, action: AccessAction, names: readonly string[]): Pick<ChannelRowSet, "patterns" | "deny"> {
+type PatternRows = Pick<ChannelRowSet, "patterns" | "deny"> & { readonly gaps: readonly ChannelGap[] };
+
+/** The widest patterns the subject holds whole, each with the regions under it that it is refused. A pattern whose refused regions hold allowed ones has no row and is returned as a gap, and the narrower patterns inside it are taken in its place. */
+function patternRows(records: Records, decide: Decide, subject: AccessPrincipal, action: ChannelGap["action"], names: readonly string[]): PatternRows {
   const plugin = records.pluginChannelsEnabled;
   const closure = patternClosure(records, action);
   const regions = regionsOf(records, decide, subject, action, names, closure);
   let pending = sorted(regions.filter(region => region.allowed && closure.includes(region.pattern)).map(region => region.pattern));
-  const patterns: string[] = [], deny: string[] = [];
+  const patterns: string[] = [], deny: string[] = [], gaps: ChannelGap[] = [];
   while (pending.length > 0) {
     const top = pending.filter(pattern => !pending.some(other => other !== pattern && patternCovers(other, pattern, plugin)));
     if (top.length === 0) throw new Error("channel row compile: patterns that cover each other");
     for (const pattern of top) {
       const under = denyUnder(regions, pattern, plugin);
-      if (under === undefined) continue;
+      if ("gap" in under) {
+        gaps.push({ action, ...under.gap });
+        continue;
+      }
       patterns.push(pattern);
-      deny.push(...under);
+      deny.push(...under.deny);
     }
     pending = pending.filter(pattern => !top.includes(pattern) && !patterns.some(row => patternCovers(row, pattern, plugin)));
   }
-  return { patterns: sorted(patterns), deny: sorted(deny) };
+  return { patterns: sorted(patterns), deny: sorted(deny), gaps };
 }
 
 /** An exact row carries the payload rail of an event channel, so it needs payload authority over that name. */
@@ -104,7 +110,8 @@ function nameRows(records: Records, decide: Decide, subject: AccessPrincipal, ac
   return { exact: sorted(exact), literals: sorted(literals) };
 }
 
-export function rowsFor(records: Records, decide: Decide, subject: AccessPrincipal, action: AccessAction, names: readonly string[]): ChannelRowSet {
-  const { patterns, deny } = patternRows(records, decide, subject, action, names);
-  return { ...nameRows(records, decide, subject, action, names, patterns), patterns, deny: sorted([...deny, ...denyRows(records, subject, action, names)]) };
+/** The rows of one action, and the patterns the rows cannot hold whole. */
+export function rowsFor(records: Records, decide: Decide, subject: AccessPrincipal, action: ChannelGap["action"], names: readonly string[]): { readonly set: ChannelRowSet; readonly gaps: readonly ChannelGap[] } {
+  const { patterns, deny, gaps } = patternRows(records, decide, subject, action, names);
+  return { set: { ...nameRows(records, decide, subject, action, names, patterns), patterns, deny: sorted([...deny, ...denyRows(records, subject, action, names)]) }, gaps };
 }
