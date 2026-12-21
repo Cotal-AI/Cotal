@@ -39,7 +39,7 @@
  *      opened (each broken), and an open or a read that fails on a regular file, given through the read's file operations, never a
  *      file mode (unreadable, also as root). Through the same operations: a valid pointer given in two parts names its run, and a
  *      read that never ends is broken, both when one read fills the buffer and when every read gives at most 100 bytes, which a
- *      reader must add up past the 4096-byte bound, in more than one read, stopping within one part of it. Controls in the cell:
+ *      reader must add up in more than one read, stopping at the first part that takes the total past 4096. Controls in the cell:
  *      the same failure given at open with ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
  *      two parts whose second makes it other bytes are broken;
  *  R14 the result of an installed run whose pointer is broken or unreadable, and of a run refused unresolved: each stays as it
@@ -269,10 +269,11 @@ try {
       };
       // A read that never ends: every call fills the buffer it is given.
       const endless: PointerIo = { open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined, read: (_fd, buffer) => buffer.fill(0x20).length };
-      // A read that never ends and gives at most 100 bytes a call. Whatever buffers the reader offers, it must add the parts up, go past
-      // the 4096-byte bound and stop within one part of it: more than one read (one read fails this), more than 4096 bytes (a reader
-      // that stops at 4096 fails this), and at most one part past the bound. A reader with no bound never returns.
-      const trickle = { calls: 0, bytes: 0 };
+      // A read that never ends and gives at most 100 bytes a call. Whatever buffers the reader offers, it must add the parts up and stop
+      // at the first part that takes the total past 4096: more than one read (one read fails this), more than 4096 bytes (a reader that
+      // stops at 4096 fails this), and no more than 4096 bytes before the last part it took (a reader that reads on past the bound fails
+      // this). A reader with no bound never returns.
+      const trickle = { calls: 0, bytes: 0, last: 0 };
       const trickling: PointerIo = {
         open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined,
         read: (_fd, buffer) => {
@@ -280,6 +281,7 @@ try {
           const got = Math.min(100, buffer.length);
           buffer.fill(0x20, 0, got);
           trickle.bytes += got;
+          trickle.last = got;
           return got;
         },
       };
@@ -307,9 +309,9 @@ try {
       await new Promise<void>(done => socket.close(() => done()));
       const wrong = rows.filter(([, got, want]) => got?.reading !== want || (want === "names" && got.run !== run));
       console.log(`  COUNT pointer_reading rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
-      console.log(`  COUNT pointer_trickle reads=${trickle.calls} bytes=${trickle.bytes}`);
+      console.log(`  COUNT pointer_trickle reads=${trickle.calls} bytes=${trickle.bytes} last=${trickle.last}`);
       if (!pointerModule) notReached(names.r13, "update-linux-pointer.ts does not load");
-      else cell(names.r13, rows.length === 15 && wrong.length === 0 && trickle.calls > 1 && trickle.bytes > 4096 && trickle.bytes <= 4096 + 100);
+      else cell(names.r13, rows.length === 15 && wrong.length === 0 && trickle.calls > 1 && trickle.bytes > 4096 && trickle.bytes - trickle.last <= 4096);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
