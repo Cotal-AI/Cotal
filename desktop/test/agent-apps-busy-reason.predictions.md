@@ -39,7 +39,7 @@ No cell calls a handler directly; every press goes through the button.
 | B5 | Check again's list read held | none | Every row's action is truly `disabled`, with no `aria-disabled` and no reason line | B1, where the same row's action is `aria-disabled` and not `disabled` |
 | T1 | Claude Code's sign-in #1 held; the stand-in keeps #1's progress callback; #1 is then refused; Sign in pressed again; #2 held and sends progress `#2 line` | #1's kept callback fires `#1 late line` with a claude.ai sign-in URL | Status `Finish signing in in your browser`; `.app-line` exactly `#2 line`; no Open sign-in page from #1's URL; no announcement from #1's frame | The same frame fired while #1 is still the current attempt: `.app-line` becomes `#1 late line`, and Open sign-in page appears |
 
-The cell asserts each row's control with it, and prints `COUNT busy_reason rows=10 wrong=0`.
+The cell asserts each row's control with it, and prints `COUNT busy_reason rows=9 wrong=0`.
 
 The busy app's own action stays natively `disabled`, as today. So does every action while Check again reads the list (B5).
 
@@ -71,3 +71,7 @@ the cells, which ran against a version that also had its own `keydown` handler.
 - **What changed:** the `keydown` handler was dropped, so native activation is the only keyboard path. The keyboard rows now
   dispatch the click the key makes, on the focused, enabled button.
 - **What did not change:** the expected requests and announcements.
+- **B2k is kept, not folded into B2b and B2c.** It is now the same press as B2b and B2c, twice in a row on one focused button, and
+  it adds one fact they don't: a second press right after the first gives a second announcement and still no request.
+- **The total was corrected too:** the line above first read `rows=10`, a miscount made when B2k was added. The table has always
+  had 9 rows (B1, B2a, B2b, B2c, B2k, B3, B4, B5, T1), and none is missing.
