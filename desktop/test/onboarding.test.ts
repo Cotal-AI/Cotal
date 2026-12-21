@@ -1155,22 +1155,26 @@ test("a Linux package with its system updater offers Update and starts nothing u
 });
 
 // The Linux summary follows the switch. The summary reads the policy from the update view's own copy, so once the updater
-// answers a switch with a known policy, on or off, the window writes it into that copy. An answer whose policy is unknown leaves
-// the copy as it was. The window reads nothing more: no check and no view read. Predictions, with 0.214.1 available:
-//  - off to on, answered on: the summary reads "Cotal 0.214.1 is available.", with 0 checks and 0 view reads;
+// answers a switch with a known policy, on or off, the window writes it into that copy and announces that the preference was
+// saved. Any other answer, a malformed one or one whose policy is unknown, is not a saved switch: the window says it couldn't
+// confirm it, announces nothing, and leaves the copy as it was. The window reads nothing more: no check and no view read.
+// Predictions, with 0.214.1 available:
+//  - off to on, answered on: the summary reads "Cotal 0.214.1 is available."; "Update preference saved." is announced;
 //  - on to off, answered off: it reads "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic
-//    updates will stay off.", with 0 checks and 0 view reads;
+//    updates will stay off."; "Update preference saved." is announced;
 //  - control: off to on, answered with a malformed {}: the summary stays "Cotal 0.214.1 is available. Updating now requires
-//    administrator approval. Automatic updates will stay off.", with 0 checks and 0 view reads;
-//  - control: off to on, answered with a complete answer whose policy is unknown: the summary stays "Cotal 0.214.1 is
-//    available. Updating now requires administrator approval. Automatic updates will stay off.", with 0 checks and 0 view reads.
+//    administrator approval. Automatic updates will stay off."; the settings message reads "Cotal couldn’t confirm whether
+//    automatic updates are on."; "Update preference saved." is not announced;
+//  - off to on, answered with a complete answer whose policy is unknown: the same as the malformed control;
+//  - every row: 0 checks, 0 view reads and 0 installs.
 const LINUX_AVAILABLE = "Cotal 0.214.1 is available.";
 const LINUX_AVAILABLE_OFF = "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic updates will stay off.";
-for (const [label, from, to, answer, summary, reads] of [
-  ["off to on", "off", "on", "known", LINUX_AVAILABLE, 0],
-  ["on to off", "on", "off", "known", LINUX_AVAILABLE_OFF, 0],
-  ["off to on, answered with a malformed answer (control)", "off", "on", "malformed", LINUX_AVAILABLE_OFF, 0],
-  ["off to on, answered with an unknown policy (control)", "off", "on", "unknown", LINUX_AVAILABLE_OFF, 0],
+const LINUX_SWITCH_UNCONFIRMED = "Cotal couldn’t confirm whether automatic updates are on.";
+for (const [label, from, to, answer, summary, saved, message] of [
+  ["off to on", "off", "on", "known", LINUX_AVAILABLE, true, ""],
+  ["on to off", "on", "off", "known", LINUX_AVAILABLE_OFF, true, ""],
+  ["off to on, answered with a malformed answer (control)", "off", "on", "malformed", LINUX_AVAILABLE_OFF, false, LINUX_SWITCH_UNCONFIRMED],
+  ["off to on, answered with an unknown policy", "off", "on", "unknown", LINUX_AVAILABLE_OFF, false, LINUX_SWITCH_UNCONFIRMED],
 ] as const) {
   test(`the Linux update summary follows the automatic-updates switch: ${label}`, async () => {
     // The stand-in updater keeps one policy: the view it returns and the policy answer both carry it, as the native side does.
@@ -1192,14 +1196,20 @@ for (const [label, from, to, answer, summary, reads] of [
     try {
       await a.emit("desktop-open-settings"); await settle();
       assert.equal(a.node("settings-update-summary").textContent, from === "off" ? LINUX_AVAILABLE_OFF : LINUX_AVAILABLE, "the summary before the switch");
+      // Every text the announcer is given after the switch, so a later announcement cannot hide this one.
+      const announced: string[] = [];
+      new a.dom.window.MutationObserver(() => announced.push(a.node("announcer").textContent ?? ""))
+        .observe(a.node("announcer"), { childList: true, characterData: true, subtree: true });
       const checks = a.checkArgs.filter(call => call.manual === true).length, viewReads = a.checkArgs.filter(call => call.manual === false).length;
       const applies = a.applyArgs.length;
       a.node<HTMLInputElement>("update-preference").checked = to === "on";
       a.node("update-preference").dispatchEvent(new a.dom.window.Event("change")); await settle();
       assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-policy" && call.auto !== undefined).at(-1))), { op: "update-policy", auto: to === "on" });
       assert.equal(a.node("settings-update-summary").textContent, summary);
+      assert.equal(a.node("settings-message").textContent, message, "the settings message after the switch");
+      assert.equal(announced.includes("Update preference saved."), saved, "whether the preference was announced as saved");
       assert.equal(a.checkArgs.filter(call => call.manual === true).length - checks, 0, "no check is started");
-      assert.equal(a.checkArgs.filter(call => call.manual === false).length - viewReads, reads, "view reads after the switch");
+      assert.equal(a.checkArgs.filter(call => call.manual === false).length - viewReads, 0, "no view is read after the switch");
       assert.equal(a.applyArgs.length - applies, 0, "nothing is installed");
     } finally { a.dom.window.close(); }
   });
