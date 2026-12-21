@@ -150,3 +150,29 @@ unresolved). U is the newest run, not named by last-install, and reconcile reads
 it reads ("failed", reason stopped-before-install, not unresolved). Its point, that the gate lets the next install through
 and the window shows no pause, still holds: unresolved stays absent and resolve_starts stays false. Its name and doc comment
 change to say so, and it asserts the reason and resolve_starts as well. Every other existing test keeps its result.
+
+### Revision 2b: a newer run whose file is not published yet
+
+Written before the change. The base is e532aba9e636526322cb5eb16d08a4ce895db8ac; the code is revision 2 as built, unchanged.
+
+The window shows the newest run whose file is published in runs/. The worker writes its first record, waiting at the lock,
+once it starts (package-update :96), so for a moment a new invocation can be running with no file yet. In that moment the newest
+published run is the older one, and the unit, which is per mode, answers activating with the new invocation's id. reconcile
+reads only `activating` with the file's own id as in progress (linux_update_record.rs :132), so the older waiting file reads
+DidNotRun (:133). The second read finds it where it was, and the view is failed, refused: "The update didn’t start."
+
+That sentence is about the newest published run, which did not get past the lock. It says nothing about whether an update is
+starting now. The next read, once the new run has written its file, shows that run instead: installing while its unit runs it.
+
+One row is added to an_unended_run_whose_unit_is_not_running_it_reads_by_how_far_it_got:
+
+| row | B's mode and file | unit answer | file at the unit's answer | phase | reason | unresolved | resolve_starts |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 16 | install, waiting at lock | activating with D's id (a newer run, no file yet) | as it was | failed | refused | none | false |
+
+Then, in the same row, D's waiting file is written at 3000 and the folder is read again with the unit answering activating with
+D's id. The newest run is now D, and the view is installing, with no version (D has no candidate yet). Both reads ask only the
+install unit, once each.
+
+The test prints `16 rows read` and asserts 16, plus the follow-up read of row 16. Nothing else changes: cargo lib stays at 147
+tests, the views at 30, the cell at 32.
