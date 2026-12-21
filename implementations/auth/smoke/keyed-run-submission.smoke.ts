@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { createEndpointStreams, ensureIssuedStores, openIssuedStore, issuedBucket, ensureAdmissionStore, admissionBucket,
+import { createEndpointStreams, EpEnvelopeError, ensureIssuedStores, openIssuedStore, issuedBucket, ensureAdmissionStore, admissionBucket,
   epRequestSubject, mintLifecycleUid, mintGeneration, newIdentity, remoteManagerActors, contractDigest,
   type EndpointRequest, type IssuedSourceRef } from "@cotal-ai/core";
 import { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, awaitBrokerReady, countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
@@ -100,7 +100,7 @@ try {
   console.log("PASS the absent switch writes no starter on the keyed path, as an admission with no resolver does");
   for (const [name, reg] of Object.entries({ enabled: enabledSwitch, unknown: unknownSwitch })) {
     const before = await keysOf();
-    await assert.rejects(forward("run-start-keyed", { id: mintLifecycleUid() }, {}, runStarterOf(reg, ledgerDir)), e => (e as { code?: string }).code === "unavailable");
+    await assert.rejects(forward("run-start-keyed", { id: mintLifecycleUid() }, {}, runStarterOf(reg, ledgerDir)), e => e instanceof EpEnvelopeError && e.code === "unavailable");
     assert.deepEqual(await keysOf(), before);
     console.log(`PASS a ${name} switch refuses the keyed admission as unavailable and records nothing`);
   }
