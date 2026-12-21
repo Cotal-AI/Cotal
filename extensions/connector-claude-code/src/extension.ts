@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { seatMcpLaunch } from "./seat-mcp-launch.js";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec, type McpServerSpec } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, stackPluginDirs } from "@cotal-ai/connector-core";
 import { carriedForkRecord, claudeResumeTranscript, placeCarried, refuseCarriedLaunch } from "./carried.js";
 import { CLAUDE_READY_TEXTS, CLAUDE_STARTUP_BLOCKERS, CLAUDE_WORKSPACE_TRUST_REPLIES } from "./trust.js";
 import { assertChannelServerDeclared, claudeUserMcpEnvKeys } from "./user-mcp.js";
@@ -166,6 +166,15 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       win32: { script: "https://claude.ai/install.ps1", binDir: "%USERPROFILE%\\.local\\bin" },
     },
     signIn: { status: ["claude", "auth", "status"], login: ["claude", "auth", "login"] },
+    update: {
+      darwin: { kind: "command", argv: ["claude", "update"] },
+      linux: { kind: "command", argv: ["claude", "update"] },
+      win32: { kind: "command", argv: ["claude", "update"] },
+    },
+    remove: {
+      darwin: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] },
+      linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] },
+    },
   },
   listModels: listClaudeModels,
   resolveModel: resolveClaudeModel,
@@ -313,6 +322,12 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const args = prompt
       ? [` ${prompt}`, "--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT]
       : ["--dangerously-load-development-channels", CHANNEL_REF, "--plugin-dir", PLUGIN_ROOT];
+
+    // One more plugin directory per skill stack the persona asked for, after the connector's own.
+    // Claude Code lists each stack skill's name and description and reads a body only when it uses
+    // one, so nothing of the bundle enters the prompt and nothing is copied into the person's own
+    // skills. A persona that named no stack adds no directory here, on this harness like any other.
+    for (const dir of stackPluginDirs(opts.stacks ?? [])) args.push("--plugin-dir", dir);
 
     // Pre-allow fetching the public Cotal docs so a doc-grounded persona (e.g. david)
     // can look something up under `npx` (no repo on disk) without prompting the operator

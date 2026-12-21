@@ -34,6 +34,8 @@ for (const [label, frame] of [
   ["name", { id: "m1", op: "name", name: "Studio Mac" }],
   ["register", { id: "m2", op: "register", space: "work" }],
   ["agent-app-sign-in", { id: "m3", op: "agent-app-sign-in", appVersion: "1.0.0", name: "codex" }],
+  ["agent-app-update", { id: "m7", op: "agent-app-update", appVersion: "1.0.0", name: "codex" }],
+  ["agent-app-remove", { id: "m8", op: "agent-app-remove", appVersion: "1.0.0", name: "codex" }],
   ["login-start", { id: "m4", op: "login-start", idp: "https://auth.example.com" }],
 ] as const) {
   check(`a ${label} request may ask to acknowledge its final result`, accepted({ ...frame, ack: true })?.ack === true);

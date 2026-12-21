@@ -1,0 +1,158 @@
+/** Agent app install receipts, declared updates and guarded removal through a real daemon. The
+ * recording curl and stub harness stand in for the maker, so this suite downloads nothing. */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { tmpdir, userInfo } from "node:os";
+import { basename, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+import { agentAppReceiptFile, runningAgentCount } from "../daemon/agent-app-maintenance.js";
+import { daemonPaths } from "../daemon/endpoint.js";
+import { queryDaemon } from "../daemon/client.js";
+import { userServiceFixture } from "./_user-service-fixture.js";
+
+if (process.platform !== "linux") skipSuite("daemon-desktop-agent-app-maintenance: the service and declared-path proof is Linux-specific");
+const shell = basename(userInfo().shell ?? "");
+if (!["zsh", "bash"].includes(shell)) skipSuite(`daemon-desktop-agent-app-maintenance: ${shell || "no login shell"} cannot drive the account PATH fixture`);
+
+const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+const root = mkdtempSync(join(realpathSync(tmpdir()), "agent-app-maintenance-"));
+const nodeDir = join(root, "node"), sys = join(root, "sys");
+mkdirSync(nodeDir, { mode: 0o700 }); mkdirSync(sys, { mode: 0o700 });
+const node = join(nodeDir, "node"); copyFileSync(process.execPath, node); chmodSync(node, 0o700);
+for (const tool of ["sh", "bash", "zsh", "mkdir", "cat", "chmod", "rm", "env", "sleep", "touch"]) {
+  const found = ["/bin", "/usr/bin"].map(dir => join(dir, tool)).find(existsSync);
+  if (found) symlinkSync(found, join(sys, tool));
+}
+
+type Frame = { ok?: boolean; event?: string; result?: { app?: { state?: string; version?: string } }; error?: { code?: string; message?: string; outcome?: string } };
+function fixture(name: string) {
+  const dir = join(root, name);
+  for (const leaf of ["home", "cotal", "config", "native", "cache", "data", "state", "installers"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
+  const runtime = userServiceFixture(join(dir, "native"), join(dir, "config"));
+  const env: NodeJS.ProcessEnv = {
+    HOME: join(dir, "home"), COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: runtime,
+    XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
+    PATH: `${join(dir, "native")}:${sys}`, TMPDIR: tmpdir(), LANG: "C.UTF-8", USER: userInfo().username, LOGNAME: userInfo().username,
+    COTAL_ALLOW_CHECKOUT_SEED: "1", FAKE_INSTALLERS: join(dir, "installers"), CURL_CALLS: join(dir, "curl.calls"),
+  };
+  for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(dir, "home", profile), `export PATH="${env.PATH}"\n`, { mode: 0o600 });
+  writeFileSync(env.CURL_CALLS!, "");
+  writeFileSync(join(dir, "native", "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "$CURL_CALLS"\nfor last; do :; done\nhost=\${last#https://}; host=\${host%%/*}\ncat "$FAKE_INSTALLERS/$host"\n`, { mode: 0o700 });
+  writeFileSync(join(dir, "installers", "claude.ai"), `set -e\nmkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude"\ncat > "$HOME/.local/bin/claude" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) cat "$HOME/.claude-version";;\n  update) printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;\n  auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;\nesac\nSTUB\nchmod +x "$HOME/.local/bin/claude"\nprintf '1.0.0 (Claude Code)\\n' > "$HOME/.claude-version"\ntouch "$HOME/.local/share/claude/owned"\n`, { mode: 0o600 });
+  const paths = daemonPaths(env, env.COTAL_HOME);
+  mkdirSync(paths.state, { recursive: true, mode: 0o700 });
+  const unitPath = join(env.XDG_CONFIG_HOME!, "systemd", "user", "cotal-daemon.service");
+  mkdirSync(join(env.XDG_CONFIG_HOME!, "systemd", "user"), { recursive: true, mode: 0o700 });
+  const servicePath = `${join(env.HOME!, ".local", "bin")}:${env.PATH}`;
+  const unit = `[Service]\nEnvironment=PATH="${servicePath}"\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${node}" "${cli}" daemon serve\nRestart=always\n`;
+  writeFileSync(unitPath, unit, { mode: 0o600 });
+  writeFileSync(join(paths.state, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism: "systemd-user", unit: "cotal-daemon.service", unitPath,
+    unitSha256: createHash("sha256").update(unit).digest("hex"), installedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
+  writeFileSync(join(dir, "native", "systemctl"), `#!/bin/sh
+case "$*" in
+ "--user show-environment") printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME";;
+ "--user show --no-pager --property=ActiveState --value cotal-daemon.service") printf 'active\\n';;
+ "--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value") printf 'enabled\\n';;
+ "--user --no-ask-password --no-pager show cotal-daemon.service --property=ActiveState --value") printf 'active\\n';;
+ *) exit 99;;
+esac
+`, { mode: 0o700 });
+  const service = spawn(node, [cli, "daemon", "serve"], { cwd: dir, env: smokeTelemetryEnv({ ...env, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" }), stdio: "ignore" });
+  return { dir, env, paths, service, stop: async () => { service.kill("SIGTERM"); await once(service, "exit"); } };
+}
+
+async function ready(target: ReturnType<typeof fixture>): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if ((await queryDaemon({ paths: target.paths, timeoutMs: 200 }).catch(() => undefined))?.ok) return;
+    await delay(50);
+  }
+  throw new Error("real background service did not become ready");
+}
+
+function request(target: ReturnType<typeof fixture>, op: string, name = "claude", extra: Record<string, unknown> = {}): Promise<Frame[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(node, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv(target.env), stdio: ["pipe", "pipe", "pipe"] });
+    let out = "", err = "";
+    child.stdout.on("data", chunk => { out += chunk; }); child.stderr.on("data", chunk => { err += chunk; });
+    child.once("close", () => { try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(new Error(`${String(error)}\n${out}\n${err}`)); } });
+    child.stdin.end(`${JSON.stringify({ op, name, ...extra })}\n`);
+  });
+}
+
+const last = (frames: Frame[]) => frames.at(-1)!;
+let checks = 0;
+async function installedLifecycle(): Promise<void> {
+  const target = fixture("lifecycle"); await ready(target);
+  try {
+    const install = await request(target, "agent-app-install");
+    assert.equal(last(install).ok, true, "install succeeds through the real service");
+    const receipt = JSON.parse(readFileSync(agentAppReceiptFile(target.paths, "claude"), "utf8"));
+    assert.deepEqual(Object.keys(receipt).sort(), ["app", "installedAt", "method", "v", "version"], "install receipt contains no command, URL, output or credential"); checks++;
+    assert.equal(receipt.version, "1.0.0", "install receipt records the freshly verified version"); checks++;
+    const update = await request(target, "agent-app-update");
+    assert.equal(last(update).result?.app?.version, "2.0.0", "declared update returns the fresh changed version"); checks++;
+    assert.equal(JSON.parse(readFileSync(agentAppReceiptFile(target.paths, "claude"), "utf8")).version, "2.0.0", "verified update advances Cotal's removal receipt"); checks++;
+    const remove = await request(target, "agent-app-remove");
+    assert.equal(last(remove).result?.app?.state, "missing", "receipt-backed removal returns a fresh missing state"); checks++;
+    assert.equal(existsSync(join(target.env.HOME!, ".local", "share", "claude")), false, "receipt-backed removal deletes the second declared path"); checks++;
+    assert.equal(existsSync(agentAppReceiptFile(target.paths, "claude")), false, "verified removal deletes its install receipt"); checks++;
+  } finally { await target.stop(); }
+}
+
+async function removalRefusals(): Promise<void> {
+  const target = fixture("refusals"); await ready(target);
+  try {
+    mkdirSync(join(target.env.HOME!, ".local", "bin"), { recursive: true }); writeFileSync(join(target.env.HOME!, ".local", "bin", "claude"), "keep\n");
+    const noReceipt = await request(target, "agent-app-remove");
+    assert.equal(last(noReceipt).error?.code, "UNSUPPORTED", "remove without Cotal's receipt is refused"); checks++;
+    assert.equal(readFileSync(join(target.env.HOME!, ".local", "bin", "claude"), "utf8"), "keep\n", "remove without a receipt leaves the app intact"); checks++;
+    const unsupported = await request(target, "agent-app-remove", "jcode");
+    assert.equal(last(unsupported).error?.code, "UNSUPPORTED", "an app with no remove declaration is refused as unsupported"); checks++;
+    assert.match(last(unsupported).error?.message ?? "", /no declared remove/, "an app with no remove declaration answers unsupported for that reason"); checks++;
+    await request(target, "agent-app-install");
+    const callsBefore = readFileSync(target.env.CURL_CALLS!, "utf8");
+    const marker = join(target.dir, "caller-command-ran");
+    const injected = await request(target, "agent-app-update", "claude", { argv: ["sh", "-c", `touch ${marker}`] });
+    assert.equal(last(injected).error?.code, "BAD_REQUEST", "the closed request parser refuses caller-supplied update commands with its parse code"); checks++;
+    assert.equal(last(injected).error?.message, "The app request was incomplete, oversized or unsupported.", "the caller-supplied command gets the fixed parse-refusal message"); checks++;
+    assert.equal(readFileSync(target.env.CURL_CALLS!, "utf8"), callsBefore, "the rejected caller command starts no additional declared installer"); checks++;
+    assert.equal(existsSync(marker), false, "the rejected caller command creates no marker"); checks++;
+  } finally { await target.stop(); }
+}
+
+function runningAgentGuard(): void {
+  assert.equal(runningAgentCount([{ state: "read", agents: [{ state: "running", application: "claude" }] }], "claude"), 1,
+    "a running Claude seat is counted before declared removal"); checks++;
+  assert.equal(runningAgentCount([{ state: "unreadable" }], "claude"), undefined,
+    "an unreadable Manager inventory cannot authorize declared removal"); checks++;
+}
+
+async function unreadableAfterStart(): Promise<void> {
+  const target = fixture("unknown"); await ready(target);
+  try {
+    await request(target, "agent-app-install");
+    writeFileSync(join(target.env.HOME!, ".local", "bin", "claude"), `#!/bin/sh
+case "$1" in
+ --version) cat "$HOME/.claude-version";;
+ update) printf 'unreadable\\n' > "$HOME/.claude-version";;
+ auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;
+esac
+`, { mode: 0o700 });
+    const result = await request(target, "agent-app-update");
+    assert.equal(last(result).error?.code, "OPERATION_UNKNOWN", "an update that makes the resulting version unreadable is not success"); checks++;
+    assert.notEqual(last(result).error?.code, "OPERATION_FAILED", "the window-facing error code identifies the unreadable post-update state as unknown, not plain failed"); checks++;
+  } finally { await target.stop(); }
+}
+
+try {
+  await installedLifecycle();
+  await removalRefusals();
+  runningAgentGuard();
+  await unreadableAfterStart();
+  console.log(`daemon-desktop-agent-app-maintenance: ${checks} reason-named checks passed`);
+} finally { rmSync(root, { recursive: true, force: true }); }

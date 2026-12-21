@@ -6,7 +6,7 @@ import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./m
 import { icon } from "./icons";
 import { revealInScroller } from "./reveal";
 import { beginActionProgress, progressCopy, showActionProgress } from "./action-progress";
-import { chatsState, appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, usesUv, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
+import { busyReason, chatsState, appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, usesUv, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -61,8 +61,25 @@ function actionButton(app: AgentApp, action: NonNullable<RowView["action"]>, act
   button.type = "button"; button.className = action.kind === "open-page" ? "text-button" : "button secondary";
   button.textContent = action.label;
   if (action.kind !== "update") button.setAttribute("aria-label", `${action.label}: ${app.title}`);
+  // A blocked action stays a real, enabled button, so Enter and Space reach this listener as the click the browser makes of them.
   button.addEventListener("click", () => act(action.kind));
   return button;
+}
+
+/** Mark an action blocked by another app's change: it stays focusable and pressable, looks disabled, and is described by the
+ *  reason line `reasonId`. Without a reason it is plainly enabled or disabled, as `disabled` says. */
+function setActionState(button: HTMLButtonElement, disabled: boolean, reasonId?: string): void {
+  if (reasonId) {
+    button.disabled = false;
+    button.setAttribute("aria-disabled", "true");
+    button.dataset.reasonAnnounced = "";
+    button.setAttribute("aria-describedby", reasonId);
+  } else {
+    button.disabled = disabled;
+    button.removeAttribute("aria-disabled");
+    delete button.dataset.reasonAnnounced;
+    button.removeAttribute("aria-describedby");
+  }
 }
 
 /** The progress line, its bar and the installer's Details, kept outside any navigation button. */
@@ -131,7 +148,7 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
 }
 
 /** One app's detail: what is known about its installation and account, and the action its row offers. */
-function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, view: RowView, active: boolean, act: (kind: ActionKind) => void, disabled: boolean): void {
+function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, view: RowView, active: boolean, act: (kind: ActionKind) => void, disabled: boolean, blocked?: string): void {
   const installed = app.state !== "missing";
   const version = installed && app.version ? ` · version ${app.version}` : "";
   const installation = `${usesUv(app) ? installed ? "uv installed" : "uv not installed" : installed ? "Installed" : "Not installed"}${version}`;
@@ -143,7 +160,7 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   const chats = chatsState(app);
   const chatsFact = chats === "set-up" ? "Set up" : chats === "not-set-up" ? "Not set up" : chats === "needs-attention" ? "Needs attention" : chats === "unknown" ? "Cotal can't check this" : undefined;
   const chatsRows = (app.chats?.rows ?? []).filter(row => row?.action === "connector");
-  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled, chatsFact, app.chats?.explain, chatsRows]);
+  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled, blocked, chatsFact, app.chats?.explain, chatsRows]);
   if (body.dataset.key === key) return;
   body.dataset.key = key; body.dataset.state = view.tone;
   const text = (className: string, value: string) => { const node = document.createElement("p"); node.className = className; node.textContent = value; return node; };
@@ -169,7 +186,11 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   if (view.action) {
     const holder = document.createElement("div"); holder.className = "app-action";
     const button = actionButton(app, view.action, act);
-    if (view.action.kind !== "open-page") button.disabled = disabled;
+    if (blocked && view.action.kind !== "open-page") {
+      const reason = document.createElement("p"); reason.className = "app-line app-reason"; reason.id = `app-detail-reason-${app.name}`; reason.textContent = blocked;
+      parts.push(reason);
+      setActionState(button, false, reason.id);
+    } else if (view.action.kind !== "open-page") button.disabled = disabled;
     holder.append(button); parts.push(holder);
   }
   const focused = body.contains(document.activeElement);
@@ -193,7 +214,9 @@ export interface AppDetailView { root: HTMLElement; logo: HTMLElement; title: HT
 export interface AgentAppsHost {
   platform(): string;
   request: ReturnType<typeof daemonRequests>["send"];
-  announce(message: string): void;
+  /** Say `message` to a screen reader. `again` is for a person's press: it is said again even when it is the last thing said.
+   *  Presses before the next animation frame are said once, and a press after it says the reason again. */
+  announce(message: string, options?: { again?: boolean }): void;
   openUrl(url: string): void;
   /** The space selected on Home, whose sign-in the chat setup is for. */
   space?(): string | undefined;
@@ -274,6 +297,25 @@ export class AgentApps {
     this.elsewhere = undefined;
     this.focusNext = this.selected; this.selected = undefined; this.host.changed();
   }
+
+  /** The app whose change makes the panel busy, and what that change is; undefined while none runs. */
+  private get holder(): { name: string; kind: "installing" | "updating" | "signing-in" | "setting-up" | "opening-recovery" } | undefined {
+    for (const [name, item] of this.activity) {
+      if (item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "setting-up" || item.kind === "opening-recovery") return { name, kind: item.kind };
+    }
+    return undefined;
+  }
+
+  /** Why `name`'s action waits: another app's change is running. Undefined for the app running it, and while nothing runs. A list
+   *  read that checks again is not an app's change, so it gives no reason and its rows stay disabled. */
+  private blockedReason(name: string): string | undefined {
+    const holder = this.holder;
+    if (!holder || holder.name === name || this.checkingAgain) return undefined;
+    return busyReason(this.apps?.find(app => app.name === holder.name)?.title ?? holder.name, holder.kind);
+  }
+
+  /** The row a press found blocked, and the reason it found, so that row's line shows the press while that reason stands. */
+  private pressed: { name: string; reason: string } | undefined;
 
   get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "setting-up" || item.kind === "opening-recovery"); }
 
@@ -404,15 +446,22 @@ export class AgentApps {
     this.apps = orderedApps([...(this.apps ?? []).filter(item => item.name !== app.name), app]);
   }
 
-  private progress(name: string, kind: "installing" | "updating" | "signing-in" | "setting-up"): (line: string) => void {
+  /** Whether `attempt` is still the action running on `name`: a frame, result or failure from an older one changes nothing. */
+  private current(name: string, attempt: number): boolean {
+    const activity = this.activity.get(name);
+    return !!activity && "attempt" in activity && activity.attempt === attempt;
+  }
+
+  private progress(name: string, kind: "installing" | "updating" | "signing-in" | "setting-up", attempt: number): (line: string) => void {
     return line => {
+      if (!this.current(name, attempt)) return;
       const current = this.activity.get(name);
       if (kind === "updating" && codexUpdateStatus(current?.kind === "updating" ? current.line : undefined) !== codexUpdateStatus(line)) {
         this.host.announce(codexUpdateStatus(line).replace(/…$/, "."));
       }
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
       const displayed = line.length > 200 && url ? `${line.slice(0, 199)}…` : line;
-      this.activity.set(name, { kind, line: displayed, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
+      this.activity.set(name, { kind, line: displayed, attempt, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
       this.host.changed();
     };
   }
@@ -444,11 +493,13 @@ export class AgentApps {
     const kind = replace ? "updating" : "installing";
     // A wait the service owes stays in view while another install runs; anything else gives way to the new install.
     if (!this.servicePending) this.message = "";
-    this.activity.set(name, { kind }); this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
+    const attempt = ++this.actionsStarted;
+    this.activity.set(name, { kind, attempt }); this.elsewhere = undefined; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(replace ? "Checking Codex." : app && usesUv(app) ? "Installing uv for Hermes." : `Installing ${title}.`);
     try {
-      const result = await appRequest(this.host.request, { op: "agent-app-install", name, ...(replace ? { replace } : {}) }, this.progress(name, kind));
+      const result = await appRequest(this.host.request, { op: "agent-app-install", name, ...(replace ? { replace } : {}) }, this.progress(name, kind, attempt));
+      if (!this.current(name, attempt)) return;
       if (replace && (!result.app || result.app.state === "missing")) throw new Error("Cotal could not verify the installed Codex.");
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
@@ -475,6 +526,7 @@ export class AgentApps {
       this.host.announce(this.message);
       if (!replace && result.app?.state === "signed-out") { signingIn?.(); await this.signIn(name, result); }
     } catch (error) {
+      if (!this.current(name, attempt)) return;
       if (this.recheckAfterRefusal(name, error)) return;
       const detail = refusalDetail(error);
       if (replace) {
@@ -505,10 +557,12 @@ export class AgentApps {
   async signIn(name: string, installed: AppResult = {}): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "signing-in" }); this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
+    const attempt = ++this.actionsStarted;
+    this.activity.set(name, { kind: "signing-in", attempt }); this.elsewhere = undefined; this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
-      const result = await appRequest(this.host.request, { op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
+      const result = await appRequest(this.host.request, { op: "agent-app-sign-in", name }, this.progress(name, "signing-in", attempt));
+      if (!this.current(name, attempt)) return;
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.app?.state === "signed-out") {
@@ -545,6 +599,7 @@ export class AgentApps {
         }
       }
     } catch (error) {
+      if (!this.current(name, attempt)) return;
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
       this.failedElsewhere(name);
@@ -556,15 +611,18 @@ export class AgentApps {
   async setUpChats(name: string): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "setting-up" }); this.actionsStarted++; this.elsewhere = undefined; this.host.changed();
+    const attempt = ++this.actionsStarted;
+    this.activity.set(name, { kind: "setting-up", attempt }); this.elsewhere = undefined; this.host.changed();
     this.host.announce(`Setting up chats for ${title}.`);
     try {
       const space = this.host.space?.();
-      await appRequest(this.host.request, { op: "agent-app-setup", name, ...(space ? { space } : {}) }, this.progress(name, "setting-up"));
+      await appRequest(this.host.request, { op: "agent-app-setup", name, ...(space ? { space } : {}) }, this.progress(name, "setting-up", attempt));
+      if (!this.current(name, attempt)) return;
       this.activity.delete(name);
       this.host.announce(`Checking ${title}.`);
       await this.load();
     } catch (error) {
+      if (!this.current(name, attempt)) return;
       if (this.recheckAfterRefusal(name, error)) return;
       const remedy = error instanceof DaemonRefusal && error.remedy ? `. ${error.remedy}` : "";
       this.activity.set(name, { kind: "failed", action: "set-up-chats", message: `${refusalMessage(error)}${remedy}`, ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
@@ -590,6 +648,9 @@ export class AgentApps {
   }
 
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
+    // Another app's change is running: say why, on the row and to a screen reader, and send nothing.
+    const reason = kind === "open-page" ? undefined : this.blockedReason(app.name);
+    if (reason) { this.pressed = { name: app.name, reason }; this.host.announce(reason, { again: true }); this.host.changed(); return; }
     if (kind === "open-chats" || kind === "set-up-chats" && this.selected !== app.name) { this.open(app.name); return; }
     if (kind === "set-up-chats") { void showActionProgress("Setting up chats…", () => this.setUpChats(app.name)); return; }
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
@@ -644,8 +705,16 @@ export class AgentApps {
       if (!row) { row = document.createElement("li"); row.dataset.app = app.name; }
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       const view = this.view(app);
+      const reason = view.action && view.action.kind !== "open-page" ? this.blockedReason(app.name) : undefined;
+      if (reason) view.line = reason;
       renderRow(row, app, view, kind => this.act(app, kind), () => this.open(app.name));
-      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = disabled; });
+      const line = row.querySelector<HTMLElement>(".app-extra .app-line");
+      if (line) {
+        line.id = `app-line-${app.name}`;
+        if (reason && this.pressed?.name === app.name && this.pressed.reason === reason) line.dataset.pressed = ""; else delete line.dataset.pressed;
+      }
+      if (this.pressed?.name === app.name && this.pressed.reason !== reason) this.pressed = undefined;
+      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => setActionState(button, disabled, reason ? line?.id : undefined));
     });
     const shown = this.apps.find(app => app.name === this.selected);
     if (shown) {
@@ -655,7 +724,7 @@ export class AgentApps {
       }
       detail.title.textContent = shown.title;
       const view = this.detailView(shown);
-      renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), disabled);
+      renderDetail(detail.body, detail.title, shown, view, this.activity.has(shown.name), kind => this.act(shown, kind), disabled, this.blockedReason(shown.name));
     }
     this.renderElsewhere(detail, shown);
     const target = this.focusNext;

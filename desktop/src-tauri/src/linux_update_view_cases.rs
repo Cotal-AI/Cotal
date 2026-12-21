@@ -44,9 +44,16 @@ fn ended(outcome: &str, code: Option<&str>, stage: &str, resolved_by: Option<&st
 /// One ended run file. An install that ended installed went from 0.205.0 to the window's version; any other run starts from
 /// the window's version, and changed is maybe only at install.
 fn run(id: &str, mode: &str, started: u64, outcome: &str, code: Option<&str>, stage: &str, resolved_by: Option<&str>) -> (String, String) {
+    let changed = if outcome == "installed" { "yes" } else if stage == "install" { "maybe" } else { "no" };
+    run_changed(id, mode, started, outcome, code, stage, resolved_by, changed)
+}
+
+/// run with its changed field given, for a failure at install the worker proved changed nothing.
+#[allow(clippy::too_many_arguments)]
+fn run_changed(id: &str, mode: &str, started: u64, outcome: &str, code: Option<&str>, stage: &str, resolved_by: Option<&str>, changed: &str)
+    -> (String, String) {
     let text = |value: Option<&str>| value.map_or("null".to_owned(), |v| format!("\"{v}\""));
     let installed = outcome == "installed";
-    let changed = if installed { "yes" } else if stage == "install" { "maybe" } else { "no" };
     let (before, candidate, after) = if installed { ("0.205.0", WINDOW, Some(WINDOW)) } else { (WINDOW, "0.207.0", None) };
     (format!("runs/{id}.json"), format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{id}\",\
 \"mode\":\"{mode}\",\"started\":{started},\"state\":\"ended\",\"stage\":\"{stage}\",\"outcome\":\"{outcome}\",\"code\":{},\"changed\":\"{changed}\",\
@@ -88,6 +95,10 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
     let mut cases: Vec<(String, Value, bool, UpdateView)> = Vec::new();
     for (code, stage) in [("signature", "verify"), ("network", "download"), ("metadata", "verify"), ("install", "install"), ("unsupported", "check")] {
         cases.push((format!("failed run, code {code}"), accepted("failed", Some(code)), false, read(&[ended("failed", Some(code), stage, None)])));
+    }
+    for code in ["busy", "install"] {
+        cases.push((format!("failed run, code {code}, changed nothing"), accepted("failed", Some(code)), false,
+            read(&[run_changed(A, "scheduled", 1000, "failed", Some(code), "install", None, "no")])));
     }
     cases.push(("legacy failed receipt, reason locked".into(), accepted("failed", Some("locked")), false, read(&[legacy("failed", Some("locked"))])));
     for code in ["opted-out", "held"] {

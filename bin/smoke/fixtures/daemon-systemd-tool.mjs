@@ -41,7 +41,10 @@ if (basename(process.argv[1]) === "loginctl") {
   operation = "directory-read";
   console.log(context.environmentOutput ?? `HOME=${context.home}\nXDG_CONFIG_HOME=${context.config}${context.cotalHome ? `\nCOTAL_HOME=${context.cotalHome}` : ""}`);
 } else if (args.includes("show")) {
-  const unit = args[args.indexOf("show") + 1];
+  // The unit is the first argument after `show` that is neither an option nor the value of a separate `--property` or `-p`, as
+  // systemctl reads it: `show --no-pager <unit>`, `show <unit> --no-pager` and `show --property LoadState <unit>` name one unit.
+  const afterShow = args.slice(args.indexOf("show") + 1);
+  const unit = afterShow.find((arg, index) => !arg.startsWith("-") && afterShow[index - 1] !== "--property" && afterShow[index - 1] !== "-p");
   if (unit === "*") {
     operation = "all-units-read";
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
@@ -56,7 +59,15 @@ if (basename(process.argv[1]) === "loginctl") {
     process.exit(0);
   }
   operation = "unit-read";
-  if (!context.units.includes(unit)) process.exit(89);
+  // With `recordLoadState`, a read of LoadState alone records what it answered, `failed` when the unit is unknown here, so a
+  // cell can tell a unit reported not found from a read that failed. Without it the calls log is as before.
+  const requestedProperties = args.flatMap((arg, index) => arg.startsWith("--property=") ? [arg.slice(11)]
+    : (args[index - 1] === "--property" || args[index - 1] === "-p") ? [arg] : []);
+  const loadStateOnly = context.recordLoadState === true && args.includes("--value") && requestedProperties.length === 1 && requestedProperties[0] === "LoadState";
+  if (!context.units.includes(unit)) {
+    if (loadStateOnly) appendFileSync(context.calls, JSON.stringify({ operation, loadState: "failed" }) + "\n");
+    process.exit(89);
+  }
   if (context.changeSourceDuringUnitRead && args.includes("--property=FragmentPath")) {
     context.recoveryUnitReads = (context.recoveryUnitReads ?? 0) + 1;
     writeFileSync(process.env.DAEMON_UNIT_FIXTURE, `${JSON.stringify(context)}\n`);
@@ -64,7 +75,10 @@ if (basename(process.argv[1]) === "loginctl") {
   }
   const fields = {
     Id: unit,
-    LoadState: context.observeMissingUnit && !existsSync(`${context.config}/systemd/user/${unit}`) ? "not-found" : "loaded",
+    // With `managerKnows` naming a file, the user manager knows the unit while that file exists, with or without a unit file.
+    // With `unitFileUnknown`, it reports the unit not found even while its unit file exists.
+    LoadState: context.unitFileUnknown === true || context.observeMissingUnit && !existsSync(`${context.config}/systemd/user/${unit}`)
+      && !(typeof context.managerKnows === "string" && existsSync(context.managerKnows)) ? "not-found" : "loaded",
     FragmentPath: `${context.config}/systemd/user/${unit}`,
     DropInPaths: context.dropInPaths ?? "",
     NeedDaemonReload: context.needDaemonReload ?? "no",
@@ -73,9 +87,17 @@ if (basename(process.argv[1]) === "loginctl") {
     ActiveState: context.slowRestart === true || (typeof context.activatingUntil === "number" && Date.now() < context.activatingUntil) ? "activating" : "active",
     ...(context.mainPid ? { Transient: "no", MainPID: context.mainPid, ControlPID: "0", SubState: "running", InvocationID: "1".repeat(32), WorkingDirectory: context.workingDirectory ?? "", Job: "0" } : {}),
   };
-  const requested = args.filter((arg) => arg.startsWith("--property=")).map((arg) => arg.slice(11));
+  const requested = requestedProperties;
   if (args.includes("--value") && requested.length === 1 && requested[0] === "UnitFileState") operation = "autostart-read";
-  if (args.includes("--value") && requested.length === 1 && requested[0] in fields) console.log(fields[requested[0]]);
+  // With `pauseLoadState` naming a file, LoadState read number `pauseAt` (1 unless set) says it is waiting and waits for the test
+  // before it answers, so a cell can change the state between that read and the caller's checks after it.
+  const loadStateRead = loadStateOnly ? readFileSync(context.calls, { encoding: "utf8", flag: "a+" }).split("\n").filter((line) => line.includes("\"loadState\"")).length + 1 : 0;
+  if (loadStateOnly && typeof context.pauseLoadState === "string" && loadStateRead === (context.pauseAt ?? 1)) {
+    writeFileSync(`${context.pauseLoadState}.waiting`, "waiting\n");
+    while (!existsSync(`${context.pauseLoadState}.go`)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  if (loadStateOnly) { console.log(fields.LoadState); appendFileSync(context.calls, JSON.stringify({ operation, loadState: fields.LoadState }) + "\n"); process.exit(0); }
+  else if (args.includes("--value") && requested.length === 1 && requested[0] in fields) console.log(fields[requested[0]]);
   else if (requested.length) { for (const key of requested) if (key in fields) console.log(`${key}=${fields[key]}`); }
   else console.log(`Id=${unit}\nLoadState=loaded\nFragmentPath=${fields.FragmentPath}\nDropInPaths=${fields.DropInPaths}\nNeedDaemonReload=${fields.NeedDaemonReload}`);
 } else {

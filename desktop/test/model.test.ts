@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accountPickerLabels, conversationLogoutNotice } from "../src/model.ts";
+import { accountPickerLabels, conversationLogoutNotice, noServiceSetUp } from "../src/model.ts";
 import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, unavailableLinkNotice, approvalUrl, connectionView, refusalView, silentManagerRefusal, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome, type Frame } from "../src/model.ts";
 
 test("the account picker distinguishes two unlabeled providers on one host", () => {
@@ -490,4 +490,16 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
   assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud.");
   assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "daemon"), "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud.");
   assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at example.com.");
+});
+
+test("only a not-running refusal marked installed false says no background service is set up", () => {
+  const rows = [
+    ["installed_false", new DaemonRefusal("NOT_RUNNING", "not running", undefined, undefined, { installed: false }), true],
+    ["installed_true", new DaemonRefusal("NOT_RUNNING", "not running", undefined, undefined, { installed: true }), false],
+    ["installed_absent", new DaemonRefusal("NOT_RUNNING", "not running", undefined, undefined, {}), false],
+    ["no_detail", new DaemonRefusal("NOT_RUNNING", "not running"), false],
+    ["other_code", new DaemonRefusal("NOT_ANSWERING", "not answering", undefined, undefined, { installed: false }), false],
+  ] as const;
+  const wrong = rows.filter(([, error, expected]) => noServiceSetUp(error) !== expected).map(([label]) => label);
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 5, wrong: [] });
 });

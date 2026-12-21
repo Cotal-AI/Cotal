@@ -6,6 +6,17 @@ const liveMoveReason = 'the seat is a stand-in the live mover does not move';
 const invocation = /^[0-9a-f]{32}$/;
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
+/** The reason words the worker writes into a receipt. */
+const receiptReasons = ['available', 'signature', 'locked', 'network', 'metadata', 'install', 'unsupported', 'busy'];
+
+/** A receipt file's reason, from its text: one of the worker's words, or none for an empty reason, text that does not parse, or
+ *  any other word. */
+export function receiptReasonWord(text) {
+  let reason;
+  try { reason = JSON.parse(text)?.reason; } catch { return 'none'; }
+  return receiptReasons.includes(reason) ? reason : 'none';
+}
+
 /** Who started the worker for this route, as one closed word. Only the system timer is unattended. */
 export function authorityWord({ route, timerFired = false, jobStartedUnit = false, userCall, rootCall }) {
   if (route === 'timer') return jobStartedUnit ? 'runner-started-unit' : timerFired ? 'system-timer' : 'not-reached';

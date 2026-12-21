@@ -22,7 +22,7 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
-const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-sign-in", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
+const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 /** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
@@ -37,6 +37,8 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "agent-app-versions": { required: ["space", "instanceId", "pid"], optional: [] },
   "agent-apps": { required: ["appVersion"], optional: ["refresh"] },
   "agent-app-install": { required: ["appVersion", "name"], optional: [] },
+  "agent-app-update": { required: ["appVersion", "name"], optional: [] },
+  "agent-app-remove": { required: ["appVersion", "name"], optional: [] },
   "agent-app-sign-in": { required: ["appVersion", "name"], optional: [] },
   "agent-app-setup": { required: ["appVersion", "name"], optional: ["space"] },
   "update-settings": { required: [], optional: ["auto", "notify"] },
@@ -75,7 +77,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
 
 /** Whether each op may ask to acknowledge its final result. Every op is named, so a new op is a choice its writer makes. */
 const TAKES_ACK: Record<DaemonOp, boolean> = {
-  "agent-app-versions": false, "agent-apps": false, "agent-app-install": true, "agent-app-sign-in": true, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
+  "agent-app-versions": false, "agent-apps": false, "agent-app-install": true, "agent-app-update": true, "agent-app-remove": true, "agent-app-sign-in": true, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
   "daemon-stop": false, "daemon-retain-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
   "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
   "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
@@ -426,7 +428,7 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     if (obj.refresh !== undefined && typeof obj.refresh !== "boolean") return bad(id, "refresh must be a boolean");
     return { ok: true, request: { v, id, op, appVersion, ...(obj.refresh ? { refresh: true } : {}) } };
   }
-  if (op === "agent-app-install" || op === "agent-app-sign-in") {
+  if (op === "agent-app-install" || op === "agent-app-update" || op === "agent-app-remove" || op === "agent-app-sign-in") {
     if (!appVersion || typeof obj.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(obj.name)) return bad(id, "invalid desktop version or application name");
     return { ok: true, request: { v, id, op, appVersion, name: obj.name } };
   }

@@ -5,8 +5,13 @@ import { PROTECTED_DISPOSITION_CAP, type Pending } from "./agent-inbox-model.js"
 
 /** What the commits read from their inbox when each call runs. */
 export interface InboxCommitsDeps {
-  /** The ack of `p` reached the broker: record the message as handled. */
-  committed: (p: Pending) => void;
+  /** A deferred ack reached the broker after its original drain returned. */
+  deferredCommitted: (p: Pending) => void;
+}
+
+export interface InboxCommitResult {
+  committed: Pending[];
+  failedAckKeys: string[];
 }
 
 /** A handle whose connection has closed can throw before the ack reaches JetStream. */
@@ -48,7 +53,10 @@ export class InboxCommits {
     for (const [key, p] of this.deferredAcks) {
       if (p.ack !== ack) continue;
       this.deferredAcks.delete(key);
-      if (outcome === "committed") this.committed(p);
+      if (outcome === "committed") {
+        this.failedAckIds.delete(p.item.id);
+        this.deps.deferredCommitted(p);
+      }
       else this.ackFailed(p);
       return;
     }
@@ -60,24 +68,23 @@ export class InboxCommits {
     this.deferredAcks.clear();
   }
 
-  /** Ack each surfaced copy; returns the receive keys whose ack failed and does not wait. */
-  commitPending(taken: Pending[]): string[] {
+  /** Ack each surfaced copy and return the copies that committed in this batch. */
+  commitPending(taken: Pending[]): InboxCommitResult {
+    const committed: Pending[] = [];
     const failedAckKeys: string[] = [];
     for (const p of taken) {
       const result = tryAck(p.ack);
-      if (result === "done") this.committed(p);
+      if (result === "done") {
+        this.failedAckIds.delete(p.item.id);
+        committed.push(p);
+      }
       else if (result === "waiting") this.deferredAcks.set(p.item.recvKey, p);
       else {
         failedAckKeys.push(p.item.recvKey);
         this.ackFailed(p);
       }
     }
-    return failedAckKeys;
-  }
-
-  private committed(p: Pending): void {
-    this.failedAckIds.delete(p.item.id);
-    this.deps.committed(p);
+    return { committed, failedAckKeys };
   }
 
   private ackFailed(p: Pending): void {

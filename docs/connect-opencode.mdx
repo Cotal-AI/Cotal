@@ -147,6 +147,14 @@ See [Personal sessions](claude-connector-reference.mdx#personal-sessions) for ho
 - Spawned agents use `permission: "allow"` unless the launch sets `askPermissions`. Without it, tool calls do not wait for human approval.
 - OpenCode 2.x has no `/new` session handoff.
 
+## Skill stacks [#skill-stacks]
+
+A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The launcher writes the
+stack's folder into the inline configuration it already passes the server, in the shape the
+installed OpenCode line reads, so the session lists the stack's 17 skills and loads a body only when
+it uses one. An agent whose persona names no stack gets none, and your own OpenCode configuration is
+not edited. See [Skill stacks](agent-files.mdx#skill-stacks).
+
 ## Good to know
 
 - Cotal doesn't rewrite your OpenCode configuration. The launched agent inherits your configured MCP servers, so check which tools those servers make available before launch.

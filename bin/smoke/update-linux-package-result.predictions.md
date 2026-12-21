@@ -27,3 +27,132 @@ Before the change, update-linux-pointer.ts has no readText, so R15 is NOT REACHE
 Predicted: `COUNT run_reading rows=6 wrong=0 reads control_whole=2 one_byte=317 mid_json=3 control_padded_4096=42
 over_4096=41 read_fails=1`. The result smoke has 12 cells, and all 12 pass. No other cell changes. R13, the pointer's own
 rows, keeps its 15 rows through the same read.
+
+## busy and an install failure that changed nothing (R1, R5): 73 parse cases, wrong 0
+
+Written before the change and before any run. The base is main 9177c76c76eddfe105503a3edfd41fb01359099f.
+
+The shared cases in result-cases.json gain a run result, busy: a failure at install that the worker proved changed nothing,
+because another software update held the package lock. Failed at install with changed no is allowed for two codes: busy and
+install.
+
+- failureReasons gains "busy". failureSentences gains `"busy": "Another software update was running, so Cotal didn’t
+  update."`.
+- New parse cases, each a full run file at mode install, started 1000, ended 2000, versions 0.206.0 to 0.207.0:
+
+| name | stage | outcome | code | changed | expect |
+| --- | --- | --- | --- | --- | --- |
+| rule busy-at-install-changed-no: valid | install | failed | busy | no | valid |
+| rule busy-changed-maybe: breach | install | failed | busy | maybe | unreadable |
+| rule busy-at-verify: breach | verify | failed | busy | no | unreadable |
+| rule busy-refused: breach | check | refused | busy | no | unreadable |
+| rule install-at-install-changed-no: valid | install | failed | install | no | valid |
+
+The case "parse: unknown code" used `"code": "busy"` as its example of a code the readers don't know, and expects
+`unrecognized`. Once busy is a known code that case would contradict itself, so only its code changes, from `busy` to
+`stalled`. `stalled` is a word no worker writes and no reader knows. Its other fields stay the same, it still expects
+`unrecognized`, and the parse count is unchanged by the edit.
+
+The case "rule failed-at-install-changed-maybe: breach" is failed, install, at install, with changed no, and expects
+`unreadable`. The new rule makes that file valid, and the new case "rule install-at-install-changed-no: valid" states the new
+reading. So the old case changes to code `network` at install with changed no, which stays a breach: network is allowed only
+at check or download. Its name, and its expectation of `unreadable`, stay the same. A later review renamed it to "rule
+network-at-check-or-download: breach at install"; see the last section.
+
+Parse cases go from 68 to 73. `EXPECTED_KINDS.parse` in update-linux-package-result.smoke.ts goes from 68 to 73.
+
+- R1: 73 parse cases, 0 wrong.
+- R5: sentencePairs' failure list gains busy, so it compares 1 more pair, with unequal 0.
+- The other cells don't change. The suite stays at 12 cells, 12 passed.
+
+No worker writes busy yet; a later change does.
+
+## After the second review: a check never reaches the install command (R1): 75 parse cases, wrong 0
+
+Written after the review and before the change, and before any run. The base is 53dd6395734836b080c3ff1d0c1096e5a4b4408e.
+
+Both readers accepted a run in check mode that ended failed at stage install with changed no, for busy and for install. A
+check stops before the install command (package-update :387-391), so it can't prove that the install changed nothing. The
+two changed-no rules this change added now also need a mode other than check. The failure rule that needs changed maybe at
+install is left as it is.
+
+Two new parse cases. Each is a full run file at mode check, started 1000, ended 2000, versions 0.206.0 to 0.207.0:
+
+| name | mode | stage | outcome | code | changed | expect |
+| --- | --- | --- | --- | --- | --- | --- |
+| rule busy-in-a-check: breach | check | install | failed | busy | no | unreadable |
+| rule install-changed-no-in-a-check: breach | check | install | failed | install | no | unreadable |
+
+Their controls are the existing cases "rule busy-at-install-changed-no: valid" and "rule install-at-install-changed-no:
+valid": the same files at mode install, which still read valid.
+
+Parse cases go from 73 to 75. `EXPECTED_KINDS.parse` goes from 73 to 75.
+
+- R1: 75 parse cases, 0 wrong.
+- The other cells don't change. The suite stays at 12 cells, 12 passed.
+
+## After the third review: each breach names the rule it breaks (R1): 75 parse cases, wrong 0
+
+Written after the review and before the change, and before any run. The base is 528274837c788aa827ab0c3f9d4e0467307182ca.
+
+The case "rule failed-at-install-changed-maybe: breach" is failed, code network, at stage install, with changed no. Both
+readers refuse it at the stage rule first, since network is allowed only at check or download. So it never showed the
+changed-value rule its name claims. Its input stays as it is, and it is renamed "rule network-at-check-or-download: breach at
+install". The case "rule network-at-check-or-download: breach" is at stage verify, so the install stage is a separate input,
+and it is kept. The parse count stays 75.
+
+### The sweep
+
+These are every breach (expect `unreadable`) whose input is at stage install, has code busy or install, or whose name rests on
+a changed value. Both readers refuse a file when its fields are not closed: Rust check :115 through fields_closed :51-63, and
+TypeScript readingOf :104 through fieldsClosed :47-59. Otherwise they refuse it when a rule fails: Rust check :117 through
+rules_hold :66-110, and TypeScript readingOf :106 through rulesHold :72-96. The rules are tried in this order, and the first
+one that fails refuses the file:
+
+| rule | Rust (linux_update_record.rs) | TypeScript (update-linux-runs.ts) |
+| --- | --- | --- |
+| unended (2, 3) | :70-74 | :76 |
+| at stage (6) | :77-83 | :78-83 |
+| by outcome (4, 5, 7-9, 11, 12) | :84-105 | :85-92, failedChanged :64-69 |
+| resolvedBy (10) | :107-108 | :94 |
+
+The last column says whether that first check is the rule the case names.
+
+| case | mode, state, stage, outcome, code, changed | first check that refuses it | the named rule |
+| --- | --- | --- | --- |
+| rule waiting-changed-no: breach | install, waiting, lock, -, -, maybe | unended | yes |
+| rule running-at-install-maybe: breach | install, running, install, -, -, no | unended | yes |
+| rule running-never-changed-yes: breach | install, running, install, -, -, yes | unended | yes |
+| rule install-code-at-install: breach | install, ended, download, failed, install, no | at stage | yes |
+| rule install-code-at-verify: breach | install, ended, verify, failed, install, no | at stage | yes |
+| rule metadata-before-install: breach | install, ended, install, failed, metadata, maybe | at stage | yes |
+| rule failed-before-install-changed-no: breach | install, ended, download, failed, network, maybe | by outcome | yes |
+| rule failed-at-install-changed-maybe: breach | install, ended, install, failed, network, no | at stage | no: renamed "rule network-at-check-or-download: breach at install" |
+| rule busy-changed-maybe: breach | install, ended, install, failed, busy, maybe | by outcome | yes |
+| rule busy-at-verify: breach | install, ended, verify, failed, busy, no | at stage | yes |
+| rule busy-refused: breach | install, ended, check, refused, busy, no | at stage | no: renamed 'rule busy-at-check: breach as a refusal' |
+| rule busy-in-a-check: breach | check, ended, install, failed, busy, no | by outcome | yes |
+| rule install-changed-no-in-a-check: breach | check, ended, install, failed, install, no | by outcome | yes |
+| rule installed-changed-yes: breach | install, ended, install, installed, -, maybe | by outcome | yes |
+| rule installed-after-equals-candidate: breach | install, ended, install, installed, -, yes | by outcome | yes |
+| rule installed-after-not-null: breach | install, ended, install, installed, -, yes | by outcome | yes |
+| rule none-changed-no: breach | check, ended, check, none, -, yes | by outcome | yes |
+| rule refused-changed-no: breach | install, ended, check, refused, held, maybe | by outcome | yes |
+| rule check-never-installed: breach | check, ended, install, installed, -, yes | by outcome | yes |
+| rule resolved-by-only-with-interrupted: breach | install, ended, install, installed, -, yes | resolvedBy | yes |
+| rule interrupted-needs-resolved-by: breach | install, ended, install, interrupted, -, maybe | resolvedBy | yes |
+| rule resolved-by-not-itself: breach | install, ended, install, interrupted, -, maybe | resolvedBy | yes |
+| rule interrupted-at-install-maybe: breach | install, ended, download, interrupted, -, no | by outcome | yes |
+| rule interrupted-is-ended: breach | install, running, install, interrupted, -, maybe | fields (an outcome while running) | yes |
+
+"rule busy-refused: breach" is renamed 'rule busy-at-check: breach as a refusal', with its input unchanged. No case can reach
+"busy is not a refusal code" on its own: busy is valid only at stage install (Rust :82, TS :83) and a refusal only at stage
+check (Rust :87, TS :86), so every refused busy run is refused at the stage rule first. The two renamed cases were the only
+ones that passed on a rule other than the one they named. No case is removed.
+
+Predicted:
+- The parse count stays 75. `EXPECTED_KINDS.parse` stays 75.
+- R1: 75 parse cases, 0 wrong. The result smoke stays at 12 cells, 12 passed.
+- The Rust record parse test prints `linux_update_record contract: ran 75 of 75 parse cases, 0 disagree`.
+- cargo lib: 146 passed, 0 failed, as at 528274837c.
+- The crossing: 28 tests, `22 of 22 accepted views compared, 0 unequal`, unchanged.
