@@ -190,12 +190,17 @@
  *      makes it inside the container: only root can create a file in the root-owned 0755 state folder, so this models a state
  *      only root can make. After a check, which exits 0 and ends newer-available, it reads `600 root:root`, is the same file,
  *      and nobody's open exits 66. W99's root-owned lock is its control;
- *  W105: the lock path is a symlink to a regular 0644 file owned by nobody, in a folder nobody owns outside the state folder.
- *      A check exits 1; its run file reads ended, failed, stage check, code unsupported, changed no; the target still reads
- *      `644 nobody:nogroup` and is the same file; the symlink still points where it did; there is no receipt.json. W104 is its
- *      control;
- *  W106: the lock path is a FIFO. A check exits 1 and its run file reads the same as W105's; the path is still a FIFO and
- *      there is no receipt.json. W98 is its control;
+ *  W105, W106 and W117 count the package-tool stand-in's calls during the refused run, from the lines it adds to
+ *      /run/standin.log (one per call). Each then removes the entry and runs one more check, whose count is above 0: the
+ *      control, showing the count sees calls.
+ *  W105: the lock path is a symlink to a regular 0644 file owned by nobody, with known content, in a folder nobody owns
+ *      outside the state folder. COUNT `lock_symlink_refused exit=1 refused=1 calls=0 target=644_nobody:nogroup
+ *      target_same_file=1 target_content_kept=1 link_kept=1 control_calls_above_0=1`: the run file reads ended, failed, stage
+ *      check, code unsupported, changed no, and there is no receipt.json. W104 is its control for a regular file;
+ *  W106: the lock path is a FIFO. COUNT `lock_fifo_refused exit=1 refused=1 calls=0 still_fifo=1 control_calls_above_0=1`.
+ *      W98 is its control for an absent entry;
+ *  W117: the lock path is a dangling symlink to /srv/nobody/absent. COUNT `lock_dangling_refused exit=1 refused=1 calls=0
+ *      target_absent=1 link_kept=1 control_calls_above_0=1`;
  * In W100 and W101 a flock stand-in at /usr/sbin/flock, ahead of the real /usr/bin/flock on the worker's own PATH, reads the
  * worker's wait. For a call on fd 9 it first tries `/usr/bin/flock -n 9`: if that takes the lock it logs `free`; otherwise it logs
  * `held`, runs the real call with the worker's own arguments, logs `acquired` once it takes the lock and exits with that call's
