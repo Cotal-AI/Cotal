@@ -4,6 +4,7 @@ import { isCasLoss, isDerivedOwner, isWellFormedUnicode, parseAgentUid, assertLi
 import { operationStamp, type ChannelTagTuple } from "./channel-tag-input.js";
 import type { TagActor } from "./channel-tag-match.js";
 import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
+import { policyFieldsReadable, type PolicyHeadState } from "./channel-tag-policy-head.js";
 
 export type PersonId = string;
 export type Standing =
@@ -38,6 +39,9 @@ export interface RegistrationHead {
   registrations: Record<string, Registration>;
   fence: number;
   auditSeq?: number;
+  /** Space owners, keyed like `members`. Nothing reads it: `members` and its readers are unchanged. */
+  owners?: Record<string, true>;
+  cut?: PolicyHeadState;
 }
 
 export interface RegistrationSnapshot { head: RegistrationHead; revision: number; indexProved: boolean }
@@ -110,7 +114,7 @@ function provedIndex(head: RegistrationHead): boolean {
 
 function readHead(raw: unknown, space: string): RegistrationHead | undefined {
   if (!object(raw) || raw.v !== 1 || raw.space !== space || !integer(raw.fence)
-    || !object(raw.members) || !object(raw.agents)) return undefined;
+    || !object(raw.members) || !object(raw.agents) || !policyFieldsReadable(raw)) return undefined;
   return raw as unknown as RegistrationHead;
 }
 

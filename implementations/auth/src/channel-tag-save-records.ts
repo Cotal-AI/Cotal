@@ -7,6 +7,7 @@ import type { AssignmentRecord } from "./channel-tag-policy.js";
 import type { TagControl } from "./channel-tag-staging.js";
 import { recordedTagActor, type PersonId, type Registration, type RegistrationHead } from "./channel-tag-store.js";
 import { boundedTagReference, type StoredTagTerminal } from "./channel-tag-terminal.js";
+import { nextPolicyRevision } from "./channel-tag-policy-head.js";
 import { prepareTagWrite, proposeTagMutation } from "./tag-store-proposal.js";
 import { closedFields, positiveInteger, type TagAssignment, type VerifiedRetiredTagWriter,
   type VerifiedTagObject, type VerifiedTagOwner, type VerifiedTagWriter } from "./tag-store-records.js";
@@ -51,7 +52,7 @@ export function proposeTagSave(head: RegistrationHead, row: Registration, at: nu
     tag, fixtureTimeMs: at, operationRef: row.attempt, retiredWriter: retired as VerifiedRetiredTagWriter | undefined,
   }));
   if (proposal.status !== "stored" || !proposal.assignment || proposal.change.entries.length !== 1) return undefined;
-  const savedRevision = String(BigInt(policy.revision) + 1n);
+  const savedRevision = nextPolicyRevision(policy.revision);
   const assignment = { object, owner, tag, record: JSON.stringify({ v: 1, object, tag,
     writerOwner: owner, addedBy: proposal.assignment.addedBy, addedAt: proposal.assignment.addedAt }) };
   const audit = { v: 1 as const, seq: proposal.auditSeq, op: "write" as const, writer: actor, at, before, after: assignment };
