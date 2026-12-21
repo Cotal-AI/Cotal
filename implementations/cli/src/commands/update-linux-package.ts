@@ -213,10 +213,11 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
 }
 
 /**
- * A start whose one new run of this mode stopped before the install stage: its unit, read now, is not running it, and its file,
- * read again after the unit, still says waiting (it never got past the updater's own lock) or running before stage install. The
- * worker writes its waiting record before it takes the lock, a running record at each stage, and changed maybe only from stage
- * install, so either changed nothing. Undefined for every other state, which keeps its reading.
+ * A run this command started, the one new run of this mode, that stopped before the install stage: its unit, read now, is not
+ * running it, and its file, read again after the unit and still valid under its own name, says waiting (it never got past the
+ * updater's own lock) or running before stage install. The worker writes its waiting record before it takes the lock, a running
+ * record at each stage, and changed maybe only from stage install, so either changed nothing. A run this command joined was
+ * listed before it began and is not read here. Undefined for every other state, which keeps its reading.
  */
 function unstartedRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: readonly string[]): LinuxUpdateReading | undefined {
   const after = runsNow();
@@ -225,8 +226,9 @@ function unstartedRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: reado
   if (own.length !== 1 || (after.unreadableNames ?? []).some(name => !before.includes(name))) return undefined;
   const unit = unitState(rt, mode);
   if (unit === undefined) return undefined;
-  const text = runText(`${own[0]!.run}.json`);
-  if (text === undefined) return undefined;
+  const name = `${own[0]!.run}.json`;
+  const text = runText(name);
+  if (text === undefined || parseRunFile(name, text).reading !== "valid") return undefined;
   try {
     const file = JSON.parse(text) as RunFile;
     if (file.state === "ended") return undefined;

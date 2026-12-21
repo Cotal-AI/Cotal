@@ -358,10 +358,10 @@ joins one that is already running, and reports its result. See [update the deskt
 On a Linux app package that has its system updater, `update --self` and `update --check` go to that updater and report the run it
 left. With automatic installs on, the update starts the plain install. With them off, it starts the administrator install, which
 asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is already
-running is joined. A run the command cannot confirm exits 3. A run that never got past the updater's own lock, because another
-update held it too long or the run was stopped while it waited, is reported as "The update didn’t start." (exit 5). A run that
-stopped before it reached the install, as one killed while checking or downloading does, is reported as "The update stopped
-before installing. It didn’t change the installed Cotal." (exit 5). A Linux app runtime without that updater still refuses
+running is joined. A run the command cannot confirm exits 3. A run this command started that never got past the updater's own
+lock, because another update held it too long or the run was stopped while it waited, is reported as "The update didn’t start."
+(exit 5). A run this command started that stopped before it reached the install, as one killed while checking or downloading does,
+is reported as "The update stopped before installing. It didn’t change the installed Cotal." (exit 5). A Linux app runtime without that updater still refuses
 `update --self` and names the package manager.
 
 When the updater cannot confirm whether its last install finished, it pauses: the plain install, and the scheduled run while

@@ -50,12 +50,18 @@
  *      (exit 2), naming that no update was started and why one may need an administrator, no npm, no update record;
  *  D3  a plain install whose start is killed by a signal, so no exit status, and leaves no run: unknown (exit 3), as before;
  *  W1  a plain install whose start leaves its run waiting at the lock (stage lock, changed no, outcome and ended null) and exits 1,
- *      with the unit then read as failed: the update didn't start, exit 5, not the unconfirmed sentence;
+ *      with the unit read as failed after the start: the update didn't start, exit 5, not the unconfirmed sentence;
  *  W2  control: the same with the run past the lock (running at install, changed maybe): unknown, exit 3, the unconfirmed sentence;
  *  W3  control: the same waiting run but changed maybe, which is not a run the record allows: unknown, exit 3, unconfirmed;
  *  W4  a plain install whose start leaves its run running at stage check, changed no, outcome and ended null, and exits 1, with
- *      the unit then read as failed: the update stopped before installing, exit 5, not the unconfirmed sentence;
+ *      the unit read as failed after the start: the update stopped before installing, exit 5, not the unconfirmed sentence;
  *  W5  control: the same run but changed maybe, which the record allows only at stage install: unknown, exit 3, unconfirmed;
+ *  W6  W1's run, whose file is replaced at the unit read after the start by a valid waiting record naming another run: unknown,
+ *      exit 3, unconfirmed, neither new sentence;
+ *  W6C control: the same replacement keeping the run's own id: the update didn't start, exit 5;
+ *  W7  control: W1's run with the unit read after the start as activating with the run's own invocation id: unknown, exit 3.
+ *      Before the start every W cell's unit reads inactive, so only the read after the start tells W7 from W1. Each W cell
+ *      whose start leaves a valid run reads the unit after the start; W3 and W5 do not;
  *  J1  a check unit already activating while the runs folder cannot be listed (the suite's own runs/ made unreadable for this cell
  *      only, and restored before cleanup): no start, unknown (exit 3) with the unconfirmed sentence, never a refusal, no npm;
  * Over every run:
@@ -81,7 +87,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 34;
+const EXPECTED_CELLS = 37;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -130,7 +136,7 @@ writeFileSync(join(tools, "systemctl"), [
   "#!/bin/sh",
   "printf '%s\\n' \"$*\" >> \"$STAND_IN_LOG\"",
   "case \"$*\" in",
-  "  *\" start \"*) ls -A \"$COTAL_HOME\" > \"$STAND_IN_HOME_AT_START\" 2>&1",
+  "  *\" start \"*) ls -A \"$COTAL_HOME\" > \"$STAND_IN_HOME_AT_START\" 2>&1; : > \"$STAND_IN_STARTED\"",
   "    [ -z \"$STAND_IN_RUN_SOURCE\" ] || cp \"$STAND_IN_RUN_SOURCE\" \"$STAND_IN_RUN_TARGET\"",
   "    [ -z \"$STAND_IN_START_SIGNAL\" ] || kill -\"$STAND_IN_START_SIGNAL\" $$",
   "    exit \"${STAND_IN_START_EXIT:-0}\" ;;",
@@ -138,7 +144,11 @@ writeFileSync(join(tools, "systemctl"), [
   "  *\"--property=ActiveState --property=InvocationID\"*cotal-package-update*)",
   "    [ \"${STAND_IN_STATE_STUCK:-0}\" = 0 ] || exec sleep 60",
   "    [ \"${STAND_IN_STATE_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_STATE_EXIT\"",
-  "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ]; then echo ActiveState=activating; elif [ -n \"$STAND_IN_UNIT_STATE\" ]; then echo \"ActiveState=$STAND_IN_UNIT_STATE\"; else echo ActiveState=inactive; fi",
+  "    if [ -n \"$STAND_IN_AFTER_STATE\" ] && [ -e \"$STAND_IN_STARTED\" ]; then",
+  "      [ -z \"$STAND_IN_REPLACE_SOURCE\" ] || cp \"$STAND_IN_REPLACE_SOURCE\" \"$STAND_IN_RUN_TARGET\"",
+  "      printf 'ActiveState=%s\\nInvocationID=%s\\n' \"$STAND_IN_AFTER_STATE\" \"$STAND_IN_AFTER_INVOCATION\"; exit 0",
+  "    fi",
+  "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ]; then echo ActiveState=activating; else echo ActiveState=inactive; fi",
   "    printf 'InvocationID=%s\\n' \"$STAND_IN_INVOCATION\"; exit 0 ;;",
   "  *\"show --property=ActiveState\"*) echo inactive; exit 0 ;;",
   "esac",
@@ -167,7 +177,9 @@ const execStart = (show: Show): { readonly text: string; readonly exit: number }
 /** What a cell asks of the stand-in beyond the defaults: the invocation it answers, and a run file it writes into the state folder
  *  at the start, as the worker would. */
 interface Extra {
-  readonly active?: boolean; readonly unitState?: string; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
+  readonly active?: boolean; readonly invocation?: string;
+  /** The unit as read after the start, and the text the run file is replaced by just before that read. */
+  readonly afterStart?: { readonly state: string; readonly invocation?: string; readonly replaceWith?: string }; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
   readonly runFile?: { readonly name: string; readonly text: string };
 }
 function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
@@ -180,11 +192,14 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
   writeFileSync(npmLog, "");
   const runSource = extra.runFile ? join(dir, "run-file.json") : "";
   if (extra.runFile) writeFileSync(runSource, extra.runFile.text);
+  const replaceSource = extra.afterStart?.replaceWith === undefined ? "" : join(dir, "run-file-replaced.json");
+  if (extra.afterStart?.replaceWith !== undefined) writeFileSync(replaceSource, extra.afterStart.replaceWith);
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:cotal_|(?:https?_proxy|all_proxy|proxy|no_proxy|npm_config_(?:https?_)?proxy)$)/i.test(key)));
   const env: NodeJS.ProcessEnv = {
     ...clean, HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1",
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
-    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_UNIT_STATE: extra.unitState ?? "", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
+    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STARTED: join(dir, "started"), STAND_IN_AFTER_STATE: extra.afterStart?.state ?? "",
+    STAND_IN_AFTER_INVOCATION: extra.afterStart?.invocation ?? "", STAND_IN_REPLACE_SOURCE: replaceSource, STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0),
     STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
@@ -241,6 +256,9 @@ const names = {
   w3: "a plain install whose waiting run says changed maybe, its unit failed, stays unknown, exit 3",
   w4: "a plain install whose run stopped at the check stage, its unit failed, says the update stopped before installing, exit 5",
   w5: "a plain install whose run at the check stage says changed maybe, its unit failed, stays unknown, exit 3",
+  w6: "a plain install whose waiting run's file is replaced, at the unit read after the start, by a record naming another run stays unknown, exit 3",
+  w6c: "a plain install whose waiting run's file is replaced, at the unit read after the start, by a record with its own id says the update didn't start, exit 5",
+  w7: "a plain install whose waiting run's unit reads after the start as still running it stays unknown, exit 3",
   j1: "a check unit already activating whose runs folder cannot be listed gets no start and ends unknown, not refused",
   a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
@@ -261,12 +279,17 @@ const checkRun = (id: string, outcome: "none" | "newer-available"): string => JS
   resolvedBy: null, ended: 2000,
 });
 /** An install run file that has not ended, as the worker leaves one it never ended: waiting at the lock, or running at a stage. */
-const unendedRun = (id: string, state: "waiting" | "running", stage: string, changed: string): string => JSON.stringify({
-  kind: "cotal-linux-package-update-run", schema: 1, run: id, mode: "install", started: 1000, state, stage, outcome: null, code: null,
+const unendedRun = (id: string, state: "waiting" | "running", stage: string, changed: string, started = 1000): string => JSON.stringify({
+  kind: "cotal-linux-package-update-run", schema: 1, run: id, mode: "install", started, state, stage, outcome: null, code: null,
   changed, installedBefore: "0.206.0", candidate: state === "waiting" ? null : "0.207.0", installedAfter: null, resolvedBy: null, ended: null,
 });
 const DIDNT_START = "The update didn\u2019t start.";
 const STOPPED_BEFORE = "The update stopped before installing. It didn\u2019t change the installed Cotal.";
+/** Whether the unit's state was read after its first start. */
+const stateReadAfterStart = (r: Run): boolean => {
+  const start = r.calls.findIndex(call => / start /.test(` ${call} `) && call.includes("cotal-package-update"));
+  return start !== -1 && r.calls.slice(start + 1).some(call => call.includes("--property=ActiveState --property=InvocationID") && call.includes("cotal-package-update"));
+};
 /** Whether the packaged run stopped short of the CLI's own registry check and of npm. */
 const stayedInPackage = (r: Run): boolean => r.npmCalls === 0 && !r.output.includes(REGISTRY_CHECK);
 /** The state folder is this suite's only when root made it for this account in a disposable container and said so. */
@@ -387,21 +410,27 @@ try {
     else cell(name, quiet && failedStart.status === 3 && failedStart.output.includes(UNCONFIRMED));
   }
   // A start whose run is left as the worker leaves it when its wait for the install lock runs out, or killed there: the unit failed.
-  for (const [key, id, file, expect] of [
-    ["w1", "1".repeat(32), unendedRun("1".repeat(32), "waiting", "lock", "no"), "didnt-start"],
-    ["w2", "2".repeat(32), unendedRun("2".repeat(32), "running", "install", "maybe"), "unknown"],
-    ["w3", "3".repeat(32), unendedRun("3".repeat(32), "waiting", "lock", "maybe"), "unknown"],
-    ["w4", "4".repeat(32), unendedRun("4".repeat(32), "running", "check", "no"), "stopped-before"],
-    ["w5", "5".repeat(32), unendedRun("5".repeat(32), "running", "check", "maybe"), "unknown"],
-  ] as const) {
+  const failed = { state: "failed" };
+  const w = (digit: string) => digit.repeat(32);
+  const cases: readonly (readonly [keyof typeof names, string, string, Extra["afterStart"], "didnt-start" | "stopped-before" | "unknown", boolean])[] = [
+    ["w1", w("1"), unendedRun(w("1"), "waiting", "lock", "no"), failed, "didnt-start", true],
+    ["w2", w("2"), unendedRun(w("2"), "running", "install", "maybe"), failed, "unknown", true],
+    ["w3", w("3"), unendedRun(w("3"), "waiting", "lock", "maybe"), failed, "unknown", false],
+    ["w4", w("4"), unendedRun(w("4"), "running", "check", "no"), failed, "stopped-before", true],
+    ["w5", w("5"), unendedRun(w("5"), "running", "check", "maybe"), failed, "unknown", false],
+    ["w6", w("6"), unendedRun(w("6"), "waiting", "lock", "no"), { state: "failed", replaceWith: unendedRun(w("7"), "waiting", "lock", "no") }, "unknown", true],
+    ["w6c", w("8"), unendedRun(w("8"), "waiting", "lock", "no"), { state: "failed", replaceWith: unendedRun(w("8"), "waiting", "lock", "no", 2000) }, "didnt-start", true],
+    ["w7", w("9"), unendedRun(w("9"), "waiting", "lock", "no"), { state: "activating", invocation: w("9") }, "unknown", true],
+  ];
+  for (const [key, id, file, afterStart, expect, readsAfter] of cases) {
     const name = names[key];
     if (!needState(name)) continue;
     setState(false);
-    const left = run(bundleEntry, ["update", "--self"], 1, false, "valid", { unitState: "failed", runFile: { name: `${id}.json`, text: file } });
+    const left = run(bundleEntry, ["update", "--self"], 1, false, "valid", { afterStart, runFile: { name: `${id}.json`, text: file } });
     allRuns.push(left);
     line(`package_owned_run_left_${key}`, left);
     if (left.status === null) { notReached(name, "the run did not end"); continue; }
-    const quiet = starts(left) === 1 && left.recordsAfter === 0 && stayedInPackage(left);
+    const quiet = starts(left) === 1 && left.recordsAfter === 0 && stayedInPackage(left) && stateReadAfterStart(left) === readsAfter;
     if (expect === "didnt-start") cell(name, quiet && left.status === 5 && left.output.includes(DIDNT_START) && !left.output.includes(UNCONFIRMED));
     else if (expect === "stopped-before") cell(name, quiet && left.status === 5 && left.output.includes(STOPPED_BEFORE) && !left.output.includes(UNCONFIRMED));
     else cell(name, quiet && left.status === 3 && left.output.includes(UNCONFIRMED) && !left.output.includes(DIDNT_START) && !left.output.includes(STOPPED_BEFORE));

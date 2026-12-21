@@ -225,10 +225,11 @@ export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: 
     case "joined":
       return isFile(file) && file.run === reading.run ? resultOfFile(file, pointers) : unconfirmed();
     case "did-not-run":
-      // A run still waiting at the updater's own lock: it never started an install.
+      // A run this command started, still waiting at the updater's own lock: it never started an install.
       return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_FAILURE_SENTENCES.unsupported! };
     case "stopped-before-install":
-      // A run that stopped while running before stage install: changed is maybe only from there, so it changed nothing.
+      // A run this command started that stopped while running before stage install: changed is maybe only from there, so it
+      // changed nothing.
       return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_STOPPED_BEFORE_INSTALL };
     case "administrator-refused":
       return { outcome: "refused", code: "PERMISSION_DENIED", message: LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!,

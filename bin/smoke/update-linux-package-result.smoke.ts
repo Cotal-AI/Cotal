@@ -18,9 +18,9 @@
  *  R2  RED: each `reconcile` case reads its expected word through reconcileRun;
  *  R3  RED: each `attribution` case reads its expected word, run and newest run through attributeStart;
  *  R4  RED: each reading gives exactly its outcome, error code and exit: installed 0, up to date 0, newer available on a check 0,
- *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, a run still waiting at the updater's lock or
- *      stopped before stage install 5, anything else unproven 3, an administrator's refusal PERMISSION_DENIED 2; every row's error code is compared exactly, an
- *      absent one included;
+ *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, a run this command started still waiting at the
+ *      updater's lock or stopped before stage install 5, anything else unproven 3, an administrator's refusal PERMISSION_DENIED 2;
+ *      every row's error code is compared exactly, an absent one included;
  *  R5  RED: the entry's sentences for the reading words it uses, its refusal sentences and its refusal remedy equal the shared
  *      cases' `sentences`, `failureSentences`, `refusalSentences` and `refusalRemedies`, word for word;
  *  R6  RED: every well-formed run file with `changed: maybe` is unknown, exit 3, whatever its outcome word;
