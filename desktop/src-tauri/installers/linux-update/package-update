@@ -297,9 +297,10 @@ pending_pointer() {
 
 # apt-get did not exit 0 with last-install naming this run. A pointer on this run, or one that does not read, means dpkg may have
 # run: a failed install, changed maybe. Otherwise dpkg never started for this run, and the pending pointer is dropped. Exit 0
-# without the hook, or an installed version that is not the one read before under this lock with status installed, is still a
-# failed install, changed maybe: nothing proves cotal unchanged. When it is unchanged, apt's last E: line picks the word: a dpkg
-# lock apt could not take within its wait is busy, anything else install, both with changed no.
+# without the hook is still a failed install, changed maybe. The installed version is then read again: one that already differs
+# from the version read before, or is not installed, is a failed install, changed maybe. That only makes the run more cautious;
+# it cannot see a change the lock's owner makes after it. Otherwise apt's last E: line picks the word: a dpkg lock apt could not
+# take within its wait is busy, anything else install, both with changed no, which says this run started no install.
 after_apt() {
   local status=$1 named last
   cat "$work/output" "$work/error" >&2

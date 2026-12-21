@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -403,11 +403,19 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   const missing = updaterFiles.filter(file => !existsSync(file));
   say(`updater files: ${missing.length === 0 ? 'present' : `${missing.length} missing`}`);
   assertRehearsal(installedBefore === versions.source && missing.length === 0, 'N or its updater files are not installed');
-  // apt runs the hook as root before dpkg, so only root may write it: the package installs it root:root 0644.
-  const hook = statSync(hookFile);
-  const hookRoot = hook.uid === 0 && hook.gid === 0 && (hook.mode & 0o7777) === 0o644;
-  say(`hook file: ${hookRoot ? 'root:root 644' : 'other'}`);
-  assertRehearsal(hookRoot, 'the install hook is not root:root 0644');
+  // apt runs the hook as root before dpkg, so only root may write it: the package installs it root:root 0644. The path itself is
+  // read, never followed: anything but a regular file is refused before its owner and mode are trusted. Control: a symlink to the
+  // real hook, in this proof's own folder, read by the same check.
+  const hookReading = path => {
+    const hook = lstatSync(path);
+    if (!hook.isFile()) return 'refused';
+    return hook.uid === 0 && hook.gid === 0 && (hook.mode & 0o7777) === 0o644 ? 'root:root 644' : 'other';
+  };
+  const hookLink = join(root, 'hook-link');
+  symlinkSync(hookFile, hookLink);
+  const hookReal = hookReading(hookFile), hookLinked = hookReading(hookLink);
+  say(`hook file: real=${hookReal} symlink=${hookLinked}`);
+  assertRehearsal(hookReal === 'root:root 644' && hookLinked === 'refused', 'the install hook is not a root:root 0644 file, or the check follows a symlink');
   // The route moves the package; a timer run during the setup would move it too early.
   await requireCall('stop the updater timer', call('sudo', ['-n', 'systemctl', 'stop', timer]));
   setStage('serve the loopback repository');
