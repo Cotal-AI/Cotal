@@ -135,7 +135,32 @@ SPEC
   rpm_source good "$arch"
   dnf -y "${dnf_opts[@]}" --setopt="system_cachedir=$root/good-cache" upgrade cotal
   test "$(rpm --root "$installroot" -q --queryformat '%{VERSION}' cotal)" = 1.0.1
+  mismatched_pair_refused "$package" "$arch" "${dnf_opts[@]}"
   rpm --root "$installroot" -e cotal
+}
+
+# Upload order cannot close one window: a reader that fetches the next repomd.xml before its signature lands sees the
+# previous signature beside it. DNF must refuse that pair, and read the repository again once the signature lands.
+mismatched_pair_refused() {
+  local package=$1 arch=$2 window=$root/window/rpm/$2/repodata
+  shift 2
+  sleep 1
+  bash "$builder" "$root/next" "$package"
+  cp -a "$root/next" "$root/window"
+  cmp -s "$root/good/rpm/$arch/repodata/repomd.xml" "$window/repomd.xml" \
+    && { printf '%s\n' 'FAIL: control: the next build has the same repomd.xml, so there is no mismatched pair' >&2; exit 1; }
+  rpm_source next "$arch"
+  dnf -y "$@" --setopt="system_cachedir=$root/next-cache" makecache --repo cotal-test < /dev/null > /dev/null 2>&1 \
+    || { printf '%s\n' 'FAIL: control: DNF refused the next repository with its own signature' >&2; exit 1; }
+  cp "$root/good/rpm/$arch/repodata/repomd.xml.asc" "$window/repomd.xml.asc"
+  rpm_source window "$arch"
+  if dnf -y "$@" --setopt="system_cachedir=$root/window-cache" makecache --repo cotal-test > "$root/window.log" 2>&1; then
+    printf '%s\n' 'FAIL: DNF accepted a repomd.xml beside the previous signature' >&2; exit 1
+  fi
+  grep -Fi 'repomd.xml GPG signature verification error' "$root/window.log"
+  cp "$root/next/rpm/$arch/repodata/repomd.xml.asc" "$window/repomd.xml.asc"
+  dnf -y "$@" --setopt="system_cachedir=$root/window-cache" makecache --repo cotal-test
+  printf '%s\n' 'PASS: DNF refuses a repomd.xml beside the previous signature, and reads it once its own signature lands'
 }
 
 # rpmkeys --checksig checks only digests unless asked for the signature level, so an unsigned package passes it. Every check
