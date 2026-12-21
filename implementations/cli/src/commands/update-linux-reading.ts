@@ -226,7 +226,8 @@ export const POINTER_ATTEMPTS = 3;
  * Both pointers, read in the order pausedBy relies on: last-install; when it names a run, that run's file through the run-file
  * reader; then last-installed, so it is read after that run was seen ended; then last-install again. When the second last-install
  * read differs from the first, a run wrote it between the reads, and the whole read starts again, up to POINTER_ATTEMPTS times. If it
- * never holds still, last-install's run is given as "none", which says nothing about a pause.
+ * never holds still, last-install is given as unreadable, with no run, as a record the command could not read, which says nothing
+ * about a pause; last-installed is the last pass's.
  */
 export function collectPointers(source: PointerSource): Omit<LinuxUpdatePointers, "policy"> {
   let last: Omit<LinuxUpdatePointers, "policy"> | undefined;
@@ -237,7 +238,7 @@ export function collectPointers(source: PointerSource): Omit<LinuxUpdatePointers
     last = { lastInstalled, lastInstall, ...(lastInstallRun === undefined ? {} : { lastInstallRun }) };
     if (samePointer(lastInstall, source.pointer("last-install.json"))) return last;
   }
-  return { ...last!, ...(last!.lastInstall?.reading === "names" ? { lastInstallRun: "none" as const } : {}) };
+  return { lastInstalled: last!.lastInstalled, lastInstall: { reading: "unreadable" } };
 }
 
 /** Whether two reads of a pointer gave the same answer: the same word, and the same run when they name one. */

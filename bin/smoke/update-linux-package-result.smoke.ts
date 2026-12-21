@@ -42,21 +42,22 @@
  *      reader must add up in more than one read, stopping at the first part that takes the total past 4096. Controls in the cell:
  *      the same failure given at open with ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
  *      two parts whose second makes it other bytes are broken;
- *  R14 the result while installs are paused, by the updater's own rule (either pointer broken, or last-install naming a run the
- *      updater records as ended and that last-installed does not name), and with a pointer the command cannot read. Each names how
- *      an administrator installs, by the setting: `cotal update --self` with automatic installs off, the administrator unit with
- *      systemctl otherwise. An installed run the pointers do not prove stays unknown (exit 3): paused, it says the window's paused
- *      sentence with automatic installs on and the unconfirmed one otherwise, with the remedy. A refusal while paused stays refused
- *      (exit 2), with the remedy. A result the command proves (an install last-installed names, a check's answer) keeps its outcome
- *      and exit, and while paused gains one warning, the note that installs are paused with the remedy. An unreadable pointer
- *      claims no pause: it adds only the remedy, and only to a result that is not proven. A last-install naming a run still
- *      running, or one with no run file, is an install in progress or nothing to go on: no pause is said, so a check stays clean
- *      and an unproven install is plainly unconfirmed. The collector that reads the pointers (collectPointers) is driven through
- *      scripted reads, with each read counted: a run that wrote last-install between two reads makes the read start again and then
- *      sees the pause; a last-install that never holds still gives up after three passes and claims nothing; and a run the updater
- *      records as ended while last-installed still names the run before is paused, the worker's window before it writes
- *      last-installed. Controls in the cell: both pointers naming the run is installed with nothing added, and an installed run no
- *      pointer proves, with no last-install, is unconfirmed with no remedy;
+ *  R14 the result by pointer state, as one table: every snapshot class the pointer collector can return (both pointers naming the
+ *      run; last-install naming a run still running, one with no run file, or an ended run last-installed does not name; either
+ *      pointer broken; either pointer unreadable; last-install never holding still, driven through collectPointers itself; no
+ *      last-install with a lagging last-installed) by every run outcome the result reads (installed proven and unproven, up to
+ *      date, newer available, refused unresolved, held or opted out, a failed code, changed maybe). Each row's exit, sentence,
+ *      remedy and warning is written out in the table. Pairs that cannot occur are listed as such with their reason, and the cell
+ *      checks that the rows and those pairs together are the whole product. Paused (a broken pointer, or last-install naming an
+ *      ended run last-installed does not name): an unproven install says the paused sentence with the remedy; a proven result keeps
+ *      its outcome and exit and gains one warning, the note with the remedy. An unreadable pointer, and a last-install that never
+ *      holds still, claim no pause and add the remedy only to an unproven install. The updater's own unresolved refusal names the
+ *      remedy in every state; held and opted-out refusals keep their own sentence. Six rows give the remedy and the paused sentence
+ *      by setting (`cotal update --self` with automatic installs off, the administrator unit otherwise). The collector's own rows
+ *      count every read: a run that wrote last-install between two reads makes the read start again and then sees the pause; a
+ *      last-install that never holds still gives up after three passes as unreadable; a run still running claims nothing; and a run
+ *      the updater records as ended while last-installed still names the run before is paused, the worker's window before it writes
+ *      last-installed;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -130,7 +131,7 @@ const names = {
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
-  r14: "a pause names how an administrator installs, as the result's remedy or as a note on a proven one; an unreadable pointer adds the remedy only to an unproven one",
+  r14: "every pointer state by every run outcome gives its written exit, sentence, remedy and warning, and the table is the whole product",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -353,42 +354,188 @@ try {
     const other = "c".repeat(32);
     const ready = fixture.sentences.ready!.replace("{version}", String(installed.installedAfter));
     const none = fileOf(fixture, "parse: up to date");
+    // The whole table: every snapshot class the collector can return, by every run outcome the result reads. Each row's exit,
+    // message, remedy and warning is written out; nothing here restates the rule. Policy is "on", so a remedy is the unit.
+    type Klass = "both_name" | "install_running" | "install_no_file" | "install_ended_unrecorded" | "last_install_broken"
+      | "last_installed_broken" | "last_install_unreadable" | "last_installed_unreadable" | "never_still" | "lagging_no_last_install";
+    type Ending = "installed_proven" | "installed_unproven" | "none" | "newer" | "refused_unresolved" | "refused_held"
+      | "refused_opted_out" | "failed_network" | "changed_maybe";
+    const klasses: readonly Klass[] = ["both_name", "install_running", "install_no_file", "install_ended_unrecorded", "last_install_broken",
+      "last_installed_broken", "last_install_unreadable", "last_installed_unreadable", "never_still", "lagging_no_last_install"];
+    const endings: readonly Ending[] = ["installed_proven", "installed_unproven", "none", "newer", "refused_unresolved", "refused_held",
+      "refused_opted_out", "failed_network", "changed_maybe"];
+    const files: Readonly<Record<Ending, Record<string, unknown>>> = {
+      installed_proven: installed, installed_unproven: installed, none, newer, refused_unresolved: refused,
+      refused_held: fileOf(fixture, "parse: refused held"), refused_opted_out: fileOf(fixture, "parse: refused opted-out"),
+      failed_network: fileOf(fixture, "parse: failed network before install"), changed_maybe: fileOf(fixture, "parse: failed install at the install stage"),
+    };
+    const messages: Readonly<Record<string, string>> = {
+      ready, paused, unconfirmed: fixture.sentences.unconfirmed!, current: fixture.sentences.current!,
+      available: fixture.sentences.available!.replace("{version}", String(newer.candidate)),
+      refused_unresolved: fixture.refusalSentences.unresolved!, refused_held: fixture.refusalSentences.held!,
+      refused_opted_out: fixture.refusalSentences["opted-out"]!, failed_network: fixture.failureSentences.network!,
+    };
+    const later = "b".repeat(32);
+    const ranFile = (state: "ended" | "running"): string => JSON.stringify({
+      kind: "cotal-linux-package-update-run", schema: 1, run: later, mode: "install", started: 1000, state, stage: "install",
+      outcome: state === "ended" ? "failed" : null, code: state === "ended" ? "install" : null, changed: "maybe", installedBefore: "0.206.0",
+      candidate: "0.207.0", installedAfter: null, resolvedBy: null, ended: state === "ended" ? 2000 : null,
+    });
+    // The pointers each class gives. last-installed names the reported run where the row proves an install, another run otherwise.
+    const snapshot = (klass: Klass, proven: boolean): Pointers | undefined => {
+      const named = namesRun(proven ? run : other);
+      switch (klass) {
+        case "both_name": return { lastInstalled: named, lastInstall: named, lastInstallRun: "ended", policy: "on" };
+        case "install_running": return { lastInstalled: named, lastInstall: namesRun(later), lastInstallRun: "running", policy: "on" };
+        case "install_no_file": return { lastInstalled: named, lastInstall: namesRun(later), lastInstallRun: "none", policy: "on" };
+        case "install_ended_unrecorded": return { lastInstalled: named, lastInstall: namesRun(later), lastInstallRun: "ended", policy: "on" };
+        case "last_install_broken": return { lastInstalled: named, lastInstall: readAs("broken"), policy: "on" };
+        case "last_installed_broken": return { lastInstalled: readAs("broken"), lastInstall: readAs("absent"), policy: "on" };
+        case "last_install_unreadable": return { lastInstalled: named, lastInstall: readAs("unreadable"), policy: "on" };
+        case "last_installed_unreadable": return { lastInstalled: readAs("unreadable"), lastInstall: readAs("absent"), policy: "on" };
+        case "lagging_no_last_install": return { lastInstalled: named, lastInstall: readAs("absent"), policy: "on" };
+        case "never_still": {
+          // collectPointers itself: last-install reads broken, then names a later ended run, on every pass.
+          let reads = 0;
+          const got = reading?.collectPointers?.({
+            pointer: name => name === "last-install.json" ? (reads++ % 2 === 0 ? readAs("broken") : namesRun(later)) : named,
+            runText: id => id === later ? ranFile("ended") : undefined,
+          });
+          return got && { ...got, policy: "on" };
+        }
+      }
+    };
+    // [class, outcome, exit, message, remedy, warning]
+    const product: readonly (readonly [Klass, Ending, number, string, "unit" | "none", "yes" | "no"])[] = [
+      // both_name
+      ["both_name", "installed_proven", 0, "ready", "none", "no"],
+      ["both_name", "installed_unproven", 3, "unconfirmed", "none", "no"],
+      ["both_name", "none", 0, "current", "none", "no"],
+      ["both_name", "newer", 0, "available", "none", "no"],
+      ["both_name", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["both_name", "refused_held", 2, "refused_held", "none", "no"],
+      ["both_name", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["both_name", "failed_network", 5, "failed_network", "none", "no"],
+      ["both_name", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // install_running
+      ["install_running", "installed_proven", 0, "ready", "none", "no"],
+      ["install_running", "installed_unproven", 3, "unconfirmed", "none", "no"],
+      ["install_running", "none", 0, "current", "none", "no"],
+      ["install_running", "newer", 0, "available", "none", "no"],
+      ["install_running", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["install_running", "refused_held", 2, "refused_held", "none", "no"],
+      ["install_running", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["install_running", "failed_network", 5, "failed_network", "none", "no"],
+      ["install_running", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // install_no_file
+      ["install_no_file", "installed_proven", 0, "ready", "none", "no"],
+      ["install_no_file", "installed_unproven", 3, "unconfirmed", "none", "no"],
+      ["install_no_file", "none", 0, "current", "none", "no"],
+      ["install_no_file", "newer", 0, "available", "none", "no"],
+      ["install_no_file", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["install_no_file", "refused_held", 2, "refused_held", "none", "no"],
+      ["install_no_file", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["install_no_file", "failed_network", 5, "failed_network", "none", "no"],
+      ["install_no_file", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // install_ended_unrecorded
+      ["install_ended_unrecorded", "installed_proven", 0, "ready", "none", "yes"],
+      ["install_ended_unrecorded", "installed_unproven", 3, "paused", "unit", "no"],
+      ["install_ended_unrecorded", "none", 0, "current", "none", "yes"],
+      ["install_ended_unrecorded", "newer", 0, "available", "none", "yes"],
+      ["install_ended_unrecorded", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["install_ended_unrecorded", "refused_held", 2, "refused_held", "none", "no"],
+      ["install_ended_unrecorded", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["install_ended_unrecorded", "failed_network", 5, "failed_network", "none", "no"],
+      ["install_ended_unrecorded", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // last_install_broken
+      ["last_install_broken", "installed_proven", 0, "ready", "none", "yes"],
+      ["last_install_broken", "installed_unproven", 3, "paused", "unit", "no"],
+      ["last_install_broken", "none", 0, "current", "none", "yes"],
+      ["last_install_broken", "newer", 0, "available", "none", "yes"],
+      ["last_install_broken", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["last_install_broken", "refused_held", 2, "refused_held", "none", "no"],
+      ["last_install_broken", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["last_install_broken", "failed_network", 5, "failed_network", "none", "no"],
+      ["last_install_broken", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // last_installed_broken
+      ["last_installed_broken", "installed_unproven", 3, "paused", "unit", "no"],
+      ["last_installed_broken", "none", 0, "current", "none", "yes"],
+      ["last_installed_broken", "newer", 0, "available", "none", "yes"],
+      ["last_installed_broken", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["last_installed_broken", "refused_held", 2, "refused_held", "none", "no"],
+      ["last_installed_broken", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["last_installed_broken", "failed_network", 5, "failed_network", "none", "no"],
+      ["last_installed_broken", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // last_install_unreadable
+      ["last_install_unreadable", "installed_proven", 0, "ready", "none", "no"],
+      ["last_install_unreadable", "installed_unproven", 3, "unconfirmed", "unit", "no"],
+      ["last_install_unreadable", "none", 0, "current", "none", "no"],
+      ["last_install_unreadable", "newer", 0, "available", "none", "no"],
+      ["last_install_unreadable", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["last_install_unreadable", "refused_held", 2, "refused_held", "none", "no"],
+      ["last_install_unreadable", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["last_install_unreadable", "failed_network", 5, "failed_network", "none", "no"],
+      ["last_install_unreadable", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // last_installed_unreadable
+      ["last_installed_unreadable", "installed_unproven", 3, "unconfirmed", "unit", "no"],
+      ["last_installed_unreadable", "none", 0, "current", "none", "no"],
+      ["last_installed_unreadable", "newer", 0, "available", "none", "no"],
+      ["last_installed_unreadable", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["last_installed_unreadable", "refused_held", 2, "refused_held", "none", "no"],
+      ["last_installed_unreadable", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["last_installed_unreadable", "failed_network", 5, "failed_network", "none", "no"],
+      ["last_installed_unreadable", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // never_still
+      ["never_still", "installed_proven", 0, "ready", "none", "no"],
+      ["never_still", "installed_unproven", 3, "unconfirmed", "unit", "no"],
+      ["never_still", "none", 0, "current", "none", "no"],
+      ["never_still", "newer", 0, "available", "none", "no"],
+      ["never_still", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["never_still", "refused_held", 2, "refused_held", "none", "no"],
+      ["never_still", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["never_still", "failed_network", 5, "failed_network", "none", "no"],
+      ["never_still", "changed_maybe", 3, "unconfirmed", "none", "no"],
+      // lagging_no_last_install
+      ["lagging_no_last_install", "installed_unproven", 3, "unconfirmed", "none", "no"],
+      ["lagging_no_last_install", "none", 0, "current", "none", "no"],
+      ["lagging_no_last_install", "newer", 0, "available", "none", "no"],
+      ["lagging_no_last_install", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
+      ["lagging_no_last_install", "refused_held", 2, "refused_held", "none", "no"],
+      ["lagging_no_last_install", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
+      ["lagging_no_last_install", "failed_network", 5, "failed_network", "none", "no"],
+      ["lagging_no_last_install", "changed_maybe", 3, "unconfirmed", "none", "no"],
+    ];
+    // Cannot occur: a proven install needs last-installed to name the run, which last_installed_broken, last_installed_unreadable
+    // and lagging_no_last_install (last-installed naming another run) each rule out.
+    const cannotOccur: readonly (readonly [Klass, Ending])[] = [
+      ["last_installed_broken", "installed_proven"], ["last_installed_unreadable", "installed_proven"], ["lagging_no_last_install", "installed_proven"],
+    ];
+    const pairs = [...product.map(([klass, ending]) => `${klass}/${ending}`), ...cannotOccur.map(([klass, ending]) => `${klass}/${ending}`)];
+    const full = klasses.flatMap(klass => endings.map(ending => `${klass}/${ending}`));
+    const complete = pairs.length === full.length && new Set(pairs).size === pairs.length && full.every(pair => pairs.includes(pair));
+    const productWrong = product.filter(([klass, ending, exit, message, remedy, warning]) => {
+      const pointers = snapshot(klass, ending === "installed_proven");
+      const got = pointers && of(files[ending], pointers);
+      return got === undefined || exitCode(got.outcome, got.code) !== exit || got.message !== messages[message]
+        || got.remedy !== (remedy === "unit" ? unit : undefined) || got.warning !== (warning === "yes" ? noteOn : undefined);
+    }).map(([klass, ending]) => `${klass}/${ending}`);
+    console.log(`  COUNT pointer_product rows=${product.length} cannot=${cannotOccur.length} complete=${complete} wrong=${productWrong.length}${productWrong.map(pair => ` ${pair}`).join("")}`);
+
+    // The remedy and the paused sentence by setting, which the product holds at "on".
     const rows: readonly [string, Record<string, unknown>, Pointers, Want][] = [
-      ["broken_on", installed, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 3, message: paused, remedy: unit }],
       ["broken_off", installed, { lastInstalled: readAs("broken"), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
       ["broken_unknown", installed, { lastInstalled: readAs("broken"), policy: "unknown" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
-      ["unreadable_on", installed, { lastInstalled: readAs("unreadable"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
       ["unreadable_off", installed, { lastInstalled: readAs("unreadable"), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
-      ["refused_unresolved_on", refused, { lastInstalled: namesRun("b".repeat(32)), policy: "on" }, { exit: 2, message: fixture.refusalSentences.unresolved!, remedy: unit }],
-      ["refused_unresolved_off", refused, { lastInstalled: namesRun("b".repeat(32)), policy: "off" }, { exit: 2, message: fixture.refusalSentences.unresolved!, remedy: off }],
-      ["control_proven", installed, { lastInstalled: namesRun(run), policy: "on" }, { exit: 0, message: fixture.sentences.ready!.replace("{version}", String(installed.installedAfter)) }],
-      ["control_absent", installed, { lastInstalled: readAs("absent"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed! }],
-      // A check is proven: with a broken last-installed it keeps its answer and exit, and gains the note.
-      ["check_broken_note", newer, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)), warning: noteOn }],
-      // last-install names a run last-installed does not: paused, as the updater pauses.
-      ["install_pending_on", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "on" }, { exit: 3, message: paused, remedy: unit }],
+      ["refused_unresolved_off", refused, { lastInstalled: namesRun(later), policy: "off" }, { exit: 2, message: fixture.refusalSentences.unresolved!, remedy: off }],
       ["install_pending_off", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
-      ["proven_install_last_install_broken", installed, { lastInstalled: namesRun(run), lastInstall: readAs("broken"), policy: "on" }, { exit: 0, message: ready, warning: noteOn }],
       ["check_none_pending_off", none, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "off" }, { exit: 0, message: fixture.sentences.current!, warning: noteOff }],
-      ["check_newer_pending_on", newer, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)), warning: noteOn }],
-      // An unreadable last-install claims nothing: a proven result is unchanged, and an unproven one gains only the remedy.
-      ["unreadable_last_install_proven", installed, { lastInstalled: namesRun(run), lastInstall: readAs("unreadable"), policy: "on" }, { exit: 0, message: ready }],
-      ["unreadable_last_install_unproven", installed, { lastInstalled: readAs("absent"), lastInstall: readAs("unreadable"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
-      // Controls: both pointers name the run, and a lagging last-installed with no last-install, are not paused.
-      // last-install names a run whose file is still running: an install in progress, not a pause, so nothing is said.
-      ["check_none_install_running", none, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "running", policy: "on" }, { exit: 0, message: fixture.sentences.current! }],
-      ["unproven_install_running", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "running", policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed! }],
-      // last-install names a run with no run file, or one that is not a run: no claim either.
-      ["check_newer_install_run_absent", newer, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "none", policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)) }],
-      ["control_both_name_run", installed, { lastInstalled: namesRun(run), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "on" }, { exit: 0, message: ready }],
-      ["control_lagging_no_last_install", installed, { lastInstalled: namesRun(other), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed! }],
     ];
     const wrong = rows.filter(([, file, pointers, want]) => {
       const got = of(file, pointers);
       return got === undefined || exitCode(got.outcome, got.code) !== want.exit || got.message !== want.message || got.remedy !== want.remedy
         || got.warning !== want.warning;
     });
-    console.log(`  COUNT pointer_results rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
+    console.log(`  COUNT pointer_policy rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
 
     // The collector itself, driven through scripted reads: each read of a pointer takes the next answer its script has for that file
     // (the last answer repeats), and a run's file is that run's text. Every pointer read and run-file read is counted.
@@ -408,16 +555,17 @@ try {
       });
       return { got, calls };
     };
-    type Collected = { readonly label: string; readonly script: Script; readonly paused: boolean; readonly lastInstallRun?: string;
+    type Collected = { readonly label: string; readonly script: Script; readonly paused: boolean; readonly lastInstallRun?: string; readonly lastInstall?: string;
       readonly calls: { readonly install: number; readonly installed: number; readonly runs: number } };
     const collected: readonly Collected[] = [
       // The reader's sequence: last-install A and A's ended file, then a run B writes last-install and ends; last-installed is still A;
       // the second read sees B. The read starts again and sees B, B ended, A, B: paused.
       { label: "restart_sees_later_run", script: { install: [namesRun(a), namesRun(b), namesRun(b), namesRun(b)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended"), [b]: runFile(b, "ended") } },
         paused: true, lastInstallRun: "ended", calls: { install: 4, installed: 2, runs: 2 } },
-      // last-install changes on every read: the read gives up after POINTER_ATTEMPTS and claims nothing.
+      // last-install changes on every read: the read gives up after POINTER_ATTEMPTS, gives last-install as unreadable with no run,
+      // and claims nothing.
       { label: "never_holds_still", script: { install: [namesRun(a), namesRun(b), namesRun(a), namesRun(b), namesRun(a), namesRun(b), namesRun(a)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended"), [b]: runFile(b, "ended") } },
-        paused: false, lastInstallRun: "none", calls: { install: 6, installed: 3, runs: 3 } },
+        paused: false, lastInstall: "unreadable", calls: { install: 6, installed: 3, runs: 3 } },
       // Control: A named by both, A ended, holding still: no pause, in one pass.
       { label: "control_stable_both_a", script: { install: [namesRun(a)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended") } },
         paused: false, lastInstallRun: "ended", calls: { install: 2, installed: 1, runs: 1 } },
@@ -432,11 +580,12 @@ try {
       const { got, calls } = collect(row.script);
       if (!got) return true;
       const pausedNow = reading?.resultOf({ reading: "latest-run-of-mode", run: String(none.run) }, none, { ...got, policy: "on" })?.warning !== undefined;
-      return pausedNow !== row.paused || got.lastInstallRun !== row.lastInstallRun
+      return pausedNow !== row.paused || got.lastInstallRun !== row.lastInstallRun || (row.lastInstall !== undefined && got.lastInstall?.reading !== row.lastInstall)
         || calls.install !== row.calls.install || calls.installed !== row.calls.installed || calls.runs !== row.calls.runs;
     });
     console.log(`  COUNT pointer_collect rows=${collected.length} wrong=${collectedWrong.length}${collectedWrong.map(row => ` ${row.label}`).join("")} attempts=${reading?.POINTER_ATTEMPTS ?? "none"}`);
-    cell(names.r14, reading !== undefined && rows.length === 22 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note
+    cell(names.r14, reading !== undefined && product.length === 87 && cannotOccur.length === 3 && complete && productWrong.length === 0
+      && rows.length === 6 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note
       && collected.length === 5 && collectedWrong.length === 0 && reading.POINTER_ATTEMPTS === 3);
   }
 
