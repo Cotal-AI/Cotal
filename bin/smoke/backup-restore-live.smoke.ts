@@ -6,7 +6,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readd
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { hostname } from "node:os";
-import { aclBucket, channelBucket, chatStream, commitAcl, createSpaceAuth, dmDurableConfig, dmStream, eventPayloadStream, mintCreds, mintLifecycleUid, newIdentity, openAclRegistry, probeConnect, readAcl, rotateSystemAccount, standaloneConnectOpts, taskStream, type PersistentConsumerCheckpoint, type SpaceAuth } from "@cotal-ai/core";
+import { aclBucket, channelBucket, chatStream, commitAcl, createSpaceAuth, dmDurableConfig, dmStream, eventPayloadStream, mintCreds, mintLifecycleUid, newIdentity, openAclRegistry, probeConnect, readAcl, rotateSystemAccount, standaloneConnectOpts, taskStream, spaceBackupInventory, type PersistentConsumerCheckpoint, type SpaceAuth } from "@cotal-ai/core";
 import { canonicalBackupStreamConfig, downloadStreamSnapshot, openRecordsBucket, pluginFanoutDurableConfig, recordsBucket, spacePluginStreams } from "@cotal-ai/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -41,6 +41,8 @@ import {
 } from "../../implementations/cli/src/lib/isolated-broker.js";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 import { openSigned } from "../../packages/core/smoke/_snapshot-ack.js";
+import { brokerUnavailable } from "../../packages/core/smoke/fixtures/broker-available.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../packages/core/src/plugin-channel-projection.js";
 import { PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelSubject } from "../../packages/core/src/plugin-channel-route.js";
 import { PLUGIN_CHANNEL_SPACE_STATE_KEY, pluginChannelSpaceStateSubject } from "../../packages/core/src/plugin-channel-space-state.js";
 
@@ -2257,6 +2259,116 @@ async function addPluginSnapshot(nc: NatsConnection, history: string, original: 
   writeFileSync(manifestPath, JSON.stringify(manifest));
 }
 
+/** A short-lived credential that can seed a switched-on space inside a running stack. */
+function pluginSeeder(server: string, auth: SpaceAuth, space: string, subject: string): Promise<NatsConnection> {
+  const [history] = spacePluginStreams(space);
+  const records = recordsBucket(space);
+  return openSigned(server, auth, "plugin_backup_fixture", {
+    pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.${history}`, `$JS.API.STREAM.INFO.${history}`,
+      `$JS.API.STREAM.INFO.KV_${records}`, `$JS.API.STREAM.INFO.${chatStream(space)}`, `$JS.API.CONSUMER.CREATE.${history}.>`,
+      `$JS.API.CONSUMER.INFO.${history}.${PLUGIN_FANOUT_DURABLE}`, `$JS.API.STREAM.SNAPSHOT.${history}`, `$JS.SNAPSHOT.ACK.${history}.>`,
+      pluginChannelSpaceStateSubject(space), `$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`, subject] },
+    sub: { allow: ["_INBOX_plugin_backup_fixture.>"] },
+  });
+}
+
+/** Needs nats-server 2.12 or newer on PATH.
+ *  `backup create` with plugin channels switched on. Its controls are the same command before they
+ *  were ever on and after they were switched off with history retained. */
+async function enabledPluginBackupCell(): Promise<void> {
+  const unavailable = brokerUnavailable();
+  if (unavailable) return console.log(`SKIP enabled plugin backup: ${unavailable}`);
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-enabled-backup-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-enabled-backup-home-")));
+  const { env, sandbox } = sandboxRun(root, home);
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const space = "enabled_plugin_backup";
+  const [history] = spacePluginStreams(space);
+  const run = (...args: string[]) => {
+    const options = { cwd: root, env, encoding: "utf8" as const, timeout: 240_000 };
+    assertSmokeSandboxDown(sandbox, args, options);
+    return spawnSync(process.execPath, [join(worktree, "bin", "dist", "cotal.js"), ...args], options);
+  };
+  const must = (...args: string[]) => {
+    const result = run(...args);
+    assert.equal(result.status, 0, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
+    return result;
+  };
+  const backup = (name: string, ...flags: string[]) => {
+    const dir = join(root, name);
+    must("backup", "create", dir, ...flags, "--plain");
+    must("backup", "verify", dir, "--plain");
+    const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as BackupManifest;
+    return { manifest, dir, streams: manifest.streams.map((row) => row.stream).sort() };
+  };
+  const subject = pluginChannelSubject(space, newIdentity().id, newIdentity().id, `${PLUGIN_CHANNEL_ROOT}.alpha.work`);
+  try {
+    must("up", "--detach", "--server", server, "--space", space);
+    const auth = loadSoleSpaceAuth(authDir(root));
+    assert.ok(auth);
+    const seeded = async (work: (nc: NatsConnection) => Promise<void>) => {
+      const nc = await pluginSeeder(server, auth, space, subject);
+      try { await work(nc); } finally { await nc.close(); }
+    };
+    const switchTo = async (nc: NatsConnection, enabled: boolean, epoch: number) => {
+      await (await openRecordsBucket(nc, space)).put(PLUGIN_CHANNEL_SPACE_STATE_KEY, JSON.stringify({ version: 1, epoch, enabled }));
+      await jetstream(nc).publish(`$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`, JSON.stringify({ enabled, epoch }));
+    };
+    must("send", "-c", "general", "a chat post", "--json");
+    must("down", "--preserve-state");
+    const never = backup("never");
+    const neverRegistry = backup("never-registry", "--only", "registry");
+
+    must("up", "--detach");
+    await seeded(async (nc) => {
+      const manager = await jetstreamManager(nc);
+      await manager.streams.add(canonicalBackupStreamConfig(space, history!));
+      await manager.consumers.add(history!, pluginFanoutDurableConfig(space));
+      assert.equal((await jetstream(nc).publish(subject, new Uint8Array([42]))).stream, history);
+      await switchTo(nc, false, 2);
+    });
+    must("down", "--preserve-state");
+    const retained = backup("retained");
+    const retainedRegistry = backup("retained-registry", "--only", "registry");
+
+    must("up", "--detach");
+    await seeded((nc) => switchTo(nc, true, 3));
+    must("down", "--preserve-state");
+    const enabled = backup("enabled");
+
+    const labels = (artifact: typeof never) => artifact.manifest.displayLabels === "snapshot" ? 1 : 0;
+    const base = (artifact: typeof never) => [...spaceBackupInventory(space, false, labels(artifact) === 1).full];
+    assert.deepEqual(never.streams, base(never).sort(), "never on: no plugin history stream");
+    assert.equal(never.streams.length, 12 + labels(never), "never on: twelve space streams");
+    for (const [label, artifact] of [["retained", retained], ["enabled", enabled]] as const) {
+      assert.deepEqual(artifact.streams, [...base(artifact), history!].sort(), `${label}: the plugin history stream is backed up`);
+      assert.equal(artifact.streams.length, 13 + labels(artifact), `${label}: twelve space streams and the plugin history stream`);
+      for (const stream of [history!, chatStream(space)])
+        assert.equal(artifact.manifest.streams.find((row) => row.stream === stream)?.state.messages, 1, `${label} ${stream}`);
+      const checkpoints = JSON.parse(readFileSync(join(artifact.dir, artifact.manifest.checkpoints), "utf8")) as PersistentConsumerCheckpoint[];
+      assert.equal(checkpoints.filter((row) => row.stream === history && row.name === PLUGIN_FANOUT_DURABLE && row.streamState.messages === 1).length, 1, `${label}: one plugin fan-out checkpoint`);
+    }
+    for (const artifact of [neverRegistry, retainedRegistry]) assert.deepEqual(artifact.streams, [`KV_${channelBucket(space)}`]);
+    const refusedDir = join(root, "enabled-registry");
+    const refused = run("backup", "create", refusedDir, "--only", "registry", "--json");
+    assert.equal(refused.status, 2, `${refused.stdout}\n${refused.stderr}`);
+    const envelope = JSON.parse(refused.stdout) as { outcome?: string; target?: { reason?: string }; error?: { code?: string; message?: string } };
+    assert.equal(envelope.outcome, "refused");
+    assert.equal(envelope.error?.code, "UNSUPPORTED");
+    assert.equal(envelope.target?.reason, "plugin-channels-registry-backup");
+    assert.match(envelope.error?.message ?? "", /--only registry is not supported while plugin channels are switched on/);
+    assert.equal(existsSync(refusedDir), false, "the refusal published nothing");
+    assert.equal(readMaintenanceJournal(root)?.state, "ready", "the refusal left the preserved cut ready");
+    console.log(`enabled plugin backup: streams backed up never=${never.streams.length} retained=${retained.streams.length} enabled=${enabled.streams.length}; registry never=${neverRegistry.streams.length} retained=${retainedRegistry.streams.length} enabled=refused`);
+  } finally {
+    try { run("down", "--yes"); }
+    finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+}
+
 async function pluginHistoryScenario(): Promise<void> {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-plugin-backup-root-")));
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-plugin-backup-home-")));
@@ -2288,14 +2400,8 @@ async function pluginHistoryScenario(): Promise<void> {
     must("send", "-c", "general", "keep this chat post", "--json");
     const provisioner = newIdentity(), author = newIdentity();
     const subject = pluginChannelSubject(space, provisioner.id, author.id, `${PLUGIN_CHANNEL_ROOT}.alpha.work`);
-    const records = recordsBucket(space);
     const bearing = join(root, "artifact-with-plugin-history");
-    const fixture = () => openSigned(server, auth, "plugin_backup_fixture", {
-      pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.${history}`, `$JS.API.STREAM.INFO.${history}`,
-        `$JS.API.STREAM.INFO.KV_${records}`, `$JS.API.STREAM.INFO.${chatStream(space)}`, `$JS.API.CONSUMER.CREATE.${history}.>`,
-        `$JS.API.CONSUMER.INFO.${history}.${PLUGIN_FANOUT_DURABLE}`, `$JS.API.STREAM.SNAPSHOT.${history}`, `$JS.SNAPSHOT.ACK.${history}.>`, pluginChannelSpaceStateSubject(space), subject] },
-      sub: { allow: ["_INBOX_plugin_backup_fixture.>"] },
-    });
+    const fixture = () => pluginSeeder(server, auth, space, subject);
     const seed = await fixture();
     try {
       const manager = await jetstreamManager(seed);
@@ -2364,7 +2470,7 @@ async function pluginHistoryScenario(): Promise<void> {
     must("down", "--preserve-state");
     const preserved = readMaintenanceJournal(root);
     assert.ok(preserved?.state === "ready");
-    refuses("backup", "create", artifact, "--plain");
+    refusesWith(/--only registry is not supported while plugin channels are switched on/, "backup", "create", artifact, "--only", "registry", "--plain");
     assert.equal(existsSync(artifact), false);
     for (const args of [[older], [olderRegistry], [older, "--only", "registry"]]) {
       refuses("backup", "restore", ...args, "--plain");
@@ -2574,9 +2680,19 @@ async function timed(name: string, run: () => Promise<unknown>): Promise<void> {
   console.log(`scenario end: ${name} (${Math.round((Date.now() - started) / 1000)}s)`);
 }
 
+/** The cells for storage commands on a space with plugin channels switched on. */
+async function enabledPluginCells(): Promise<void> {
+  await timed("enabledPluginBackupCell()", () => enabledPluginBackupCell());
+}
+
+if (process.argv.includes("--enabled-plugin-only")) {
+  await enabledPluginCells();
+  process.exit(0);
+}
 await timed("authenticatedRestoreResourceParity()", () => authenticatedRestoreResourceParity());
 if (process.argv.includes("--restore-resource-parity-only")) process.exit(0);
 await timed("pluginHistoryScenario()", () => pluginHistoryScenario());
+await enabledPluginCells();
 await timed("legacyMissingRecordsScenario()", () => legacyMissingRecordsScenario());
 if (process.argv.includes("--plugin-history-only")) process.exit(0);
 preparedBackupGuidance();

@@ -1,6 +1,6 @@
 import { hostname } from "node:os";
 import { drainAndClose } from "@cotal-ai/core";
-import { pluginHistoryState } from "../lib/plugin-history.js";
+import { pluginChannelRefusal, pluginHistoryState } from "../lib/plugin-history.js";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
@@ -193,12 +193,22 @@ function requireReady(root: string, storeDir: string, named: boolean): Maintenan
   return record;
 }
 
+/** The registry holds the client switch record and not the server one, so a restore of it alone
+ *  would leave plugin channels half on. */
+function registryWhileSwitchedOn(space: string): CommandFailure {
+  return pluginChannelRefusal("plugin-channels-registry-backup", space,
+    "backup create --only registry is not supported while plugin channels are switched on: the registry holds their client switch record without the server record, so a restore of it alone would leave them half on",
+    "run backup create again without --only registry to take a full backup; this release verifies plugin history in a backup but does not restore it");
+}
+
 async function inspectionConnection(broker: IsolatedBroker, space: string, selected: SpaceBackupSelection, open: boolean): Promise<{ nc: NatsConnection; pluginChannels: boolean }> {
   if (open) return { nc: await connectIsolatedBroker(broker, broker.initialLogin), pluginChannels: false };
   const stateReader = await connectIsolatedBroker(broker, broker.initialLogin);
   let pluginChannels: boolean;
   try {
-    pluginChannels = await pluginHistoryState(stateReader, space) !== "none";
+    const history = await pluginHistoryState(stateReader, space, { acceptEnabled: true });
+    if (history === "enabled" && selected === "registry") throw registryWhileSwitchedOn(space);
+    pluginChannels = history !== "none";
   } finally { await drainAndClose(stateReader).catch(() => {}); }
   const login = await broker.addLogin({ profile: "backup", scope: { operation: "inspect", selection: selected, pluginChannels } });
   return { nc: await connectIsolatedBroker(broker, login), pluginChannels };
@@ -654,7 +664,9 @@ export async function backup(args: ParsedArgs): Promise<void> {
       writeResult(presentationOf(args.values), { command: "backup create", target, result: { ...observed.published, cleanupConfirmed: observed.cleanupConfirmed }, failure }, backupCreateView);
       return;
     }
-    if (isCommandFailure(error) && !observed.mutationAttempted) throw error;
+    // An unsupported space is only known from the store copy, so its own refusal is kept once that
+    // copy and the partial artifact are gone.
+    if (isCommandFailure(error) && (!observed.mutationAttempted || observed.cleanupConfirmed && error.code === "UNSUPPORTED")) throw error;
     const outcome = !observed.mutationAttempted ? "refused" : observed.cleanupConfirmed ? "failed" : "unknown";
     if (outcome === "failed") {
       const noSpace = noSpaceFailure(error, observed, args, target);

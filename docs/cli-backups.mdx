@@ -392,10 +392,12 @@ identity and reopens the store recorded in the active restore journal. You do no
 
 ## Artifact contents
 
-After an authenticated space switches plugin channels off, a full backup includes the retained
-plugin history and the delivery consumer’s checkpoint. A registry-only backup omits both.
+In an authenticated space with plugin channels switched on, or switched off with their history
+retained, a full backup includes the plugin history and the delivery consumer’s checkpoint. A
+registry-only backup omits both. While plugin channels are switched on,
+`backup create --only registry` refuses with `UNSUPPORTED` (exit 2); create a full backup instead.
 You can verify a backup containing plugin history, but this release refuses to restore it.
-Keep the original store. Backup creation also refuses a space with plugin channels still enabled.
+Keep the original store.
 If inspection of the previous store finds plugin channels enabled, restore refuses even when
 you select only the registry or the backup contains only the registry.
 

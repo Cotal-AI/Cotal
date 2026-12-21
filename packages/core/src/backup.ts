@@ -119,11 +119,13 @@ function assertBackupStream(space: string, stream: string): string {
   return stream;
 }
 
-/** Read the protected plugin routing state on a maintenance connection without a broad API probe. */
-export async function readPluginMaintenanceState(nc: NatsConnection, space: string): Promise<PluginChannelSpaceSnapshot> {
+/** Read the protected plugin routing state on a maintenance connection without a broad API probe.
+ *  An enabled record is refused unless the caller passes `acceptEnabled` because it handles the
+ *  plugin history stream. */
+export async function readPluginMaintenanceState(nc: NatsConnection, space: string, options: { acceptEnabled?: boolean } = {}): Promise<PluginChannelSpaceSnapshot> {
   try {
     const snapshot = await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), space);
-    if (snapshot.state.enabled) throw new PluginChannelMaintenanceUnsupportedError();
+    if (snapshot.state.enabled && !options.acceptEnabled) throw new PluginChannelMaintenanceUnsupportedError();
     return snapshot;
   } catch (error) {
     if (isStreamNotFound(error)) return { state: { version: 1, epoch: 0, enabled: false }, revision: 0 };
