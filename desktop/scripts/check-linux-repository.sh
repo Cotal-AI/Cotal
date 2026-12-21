@@ -193,6 +193,56 @@ published_rpm_kept() {
   grep -Fx "The published $name is not signed by the pinned key. Nothing was built." "$root/unsigned.log"
   [[ ! -e $root/unsigned-build ]]
   printf '%s\n' 'PASS: a rebuild refuses a published package with other contents or another signer, and builds nothing'
+  two_key_pin_refused "$package" "$arch" "$name"
+  published_path_refused "$package"
+}
+
+# rpmkeys trusts every key in the pinned file, so a second key there would let its signer's package be kept. The build
+# refuses such a file before it reads any package.
+two_key_pin_refused() {
+  local package=$1 arch=$2 name=$3 two=$root/two-pinned.asc
+  { cat "$root/cotal.asc"; GNUPGHOME="$root/wrong" gpg --batch --armor --export "$wrong"; } > "$two"
+  [[ $(gpg --batch --with-colons --show-keys "$two" | awk -F: '$1 == "pub"' | wc -l) == 2 ]] \
+    || { printf '%s\n' 'FAIL: control: the two-key pin does not hold two public keys' >&2; exit 1; }
+  mkdir "$root/two-rpmdb" "$root/two-candidate" "$root/two-empty"
+  rpmkeys --dbpath "$root/two-rpmdb" --import "$two"
+  cp "$root/bad/rpm/$arch/$name" "$root/two-candidate/$name"
+  rpmkeys --dbpath "$root/two-rpmdb" --define '_pkgverify_level signature' --checksig "$root/two-candidate/$name" > /dev/null \
+    || { printf '%s\n' 'FAIL: control: an rpmdb holding the two-key pin refuses the second signer' >&2; exit 1; }
+  local candidate fresh
+  candidate=$(digest_pair "$root/two-candidate/$name")
+  fresh=$(digest_pair "$package")
+  [[ $candidate == "$fresh" ]] || { printf '%s\n' 'FAIL: control: the second signer signed other contents' >&2; exit 1; }
+  local dir
+  for dir in two-candidate two-empty; do
+    if COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$root/$dir COTAL_LINUX_REPOSITORY_PINNED_KEY=$two \
+      bash "$builder" "$root/$dir-build" "$package" > "$root/$dir.log" 2>&1; then
+      printf 'FAIL: a two-key pin built a repository from %s\n' "$dir" >&2; exit 1
+    fi
+    grep -Fx 'The pinned key file must hold exactly one public key.' "$root/$dir.log"
+    [[ ! -e $root/$dir-build ]] || { printf 'FAIL: a refused build left %s-build\n' "$dir" >&2; exit 1; }
+  done
+  printf '%s\n' 'PASS: a pinned key file with a second key is refused before any package, which that key would otherwise let in'
+}
+
+# Reconciling with the bucket needs the fetched packages; a path that is not a directory is refused, not read as empty.
+# Unreadable directories are refused too, but have no case here: these checks run as root, which reads a mode-000 directory.
+published_path_refused() {
+  local package=$1 path
+  mkdir "$root/published-empty"
+  COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$root/published-empty COTAL_LINUX_REPOSITORY_PINNED_KEY=$root/cotal.asc \
+    bash "$builder" "$root/published-empty-build" "$package" > /dev/null \
+    || { printf '%s\n' 'FAIL: control: an empty published directory does not build' >&2; exit 1; }
+  printf 'not a directory\n' > "$root/published-file"
+  for path in "$root/published-missing" "$root/published-file"; do
+    if COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$path COTAL_LINUX_REPOSITORY_PINNED_KEY=$root/cotal.asc \
+      bash "$builder" "$path-build" "$package" > "$path.log" 2>&1; then
+      printf 'FAIL: a published path that is not a directory built: %s\n' "$path" >&2; exit 1
+    fi
+    grep -Fx "The published packages directory is not a readable directory: $path" "$path.log"
+    [[ ! -e $path-build ]] || { printf 'FAIL: a refused build left %s-build\n' "$path" >&2; exit 1; }
+  done
+  printf '%s\n' 'PASS: a published path that is missing or a file is refused, and an empty directory builds'
 }
 
 # Upload order cannot close one window: a reader that fetches the next repomd.xml before its signature lands sees the

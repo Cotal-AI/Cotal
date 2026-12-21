@@ -22,6 +22,13 @@ fingerprint=${COTAL_LINUX_REPO_SIGNING_FINGERPRINT:-}
 published=${COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS:-}
 pinned=${COTAL_LINUX_REPOSITORY_PINNED_KEY:-}
 [[ -z $published && -z $pinned ]] || [[ -n $published && -f $pinned ]] || usage
+if [[ -n $published ]]; then
+  # rpmkeys imports every key in the file, so a second key there would count as pinned when a package is kept.
+  [[ $(gpg --batch --with-colons --show-keys "$pinned" | awk -F: '$1 == "pub"' | wc -l) == 1 ]] \
+    || fail 'The pinned key file must hold exactly one public key.'
+  [[ -d $published && -r $published && -x $published ]] \
+    || fail "The published packages directory is not a readable directory: $published"
+fi
 
 inputs=()
 for input in "$@"; do
