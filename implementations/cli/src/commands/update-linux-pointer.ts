@@ -1,9 +1,10 @@
 /**
- * The system updater's last-installed pointer as `cotal update` reads it, split the way the desktop window's reader splits it
- * (`desktop/src-tauri/src/linux_update_record.rs`): a pointer naming one run, absent, broken (present but not one exact pointer: not
- * a regular file, a symbolic link, more than 4096 bytes, or bytes that are not the one form the worker writes), or unreadable (any
- * other failure to open or read it). Of these, broken is a reason the worker pauses on, as its own read of the file is; unreadable
- * says nothing either way, since the worker reads as root.
+ * The system updater's records as `cotal update` reads them: the two pointer files and the run files, each through one bounded read.
+ * A pointer is split the way the desktop window's reader splits it (`desktop/src-tauri/src/linux_update_record.rs`): naming one
+ * run, absent, broken (present but not one exact pointer: not a regular file, a symbolic link, more than 4096 bytes, or bytes that
+ * are not the one form the worker writes), or unreadable (any other failure to open or read it). Of these, broken is a reason the
+ * worker pauses on, as its own read of the file is; unreadable says nothing either way, since the worker reads as root. A run file
+ * is its text when the read gives the whole file, and nothing otherwise.
  */
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 
@@ -34,13 +35,16 @@ const NODE_IO: PointerIo = {
   close: fd => closeSync(fd),
 };
 
+/** What a bounded read gave: the whole file's bytes, or which of absent, broken or unreadable it is. */
+type BoundedRead = { readonly bytes: Buffer } | { readonly reading: "absent" | "broken" | "unreadable" };
+
 /**
- * The pointer at `path`. No file is absent, and a link refused by O_NOFOLLOW (ELOOP) is broken. Any other failed open asks what the
- * path itself is: something other than a regular file (a socket, which cannot be opened, among them) is broken, and a regular file,
- * or a path that cannot be read either, is unreadable. Once open, it is read to its end: something other than a regular file, more
- * than 4096 bytes or other bytes is broken, and a failed stat or read is unreadable.
+ * The file at `path`, read whole. No file is absent, and a link refused by O_NOFOLLOW (ELOOP) is broken. Any other failed open asks
+ * what the path itself is: something other than a regular file (a socket, which cannot be opened, among them) is broken, and a
+ * regular file, or a path that cannot be read either, is unreadable. Once open, it is read to its end: something other than a
+ * regular file, or more than 4096 bytes, is broken, and a failed stat or read is unreadable.
  */
-export function readPointer(path: string, io: PointerIo = NODE_IO): PointerReading {
+function readBounded(path: string, io: PointerIo): BoundedRead {
   let fd: number;
   try {
     fd = io.open(path);
@@ -63,11 +67,24 @@ export function readPointer(path: string, io: PointerIo = NODE_IO): PointerReadi
       length += got;
       if (length > MAX_BYTES) return { reading: "broken" };
     }
-    const run = POINTER.exec(Buffer.concat(parts).toString("utf8"))?.[1];
-    return run === undefined ? { reading: "broken" } : { reading: "names", run };
+    return { bytes: Buffer.concat(parts) };
   } catch {
     return { reading: "unreadable" };
   } finally {
     try { io.close(fd); } catch { /* closing a descriptor opened read-only changes nothing */ }
   }
+}
+
+/** The pointer at `path`: the bounded read, and broken when its bytes are not the one form the worker writes. */
+export function readPointer(path: string, io: PointerIo = NODE_IO): PointerReading {
+  const read = readBounded(path, io);
+  if (!("bytes" in read)) return read;
+  const run = POINTER.exec(read.bytes.toString("utf8"))?.[1];
+  return run === undefined ? { reading: "broken" } : { reading: "names", run };
+}
+
+/** A run file's text by the same bounded read, or undefined unless the read gave the whole file. */
+export function readText(path: string, io: PointerIo = NODE_IO): string | undefined {
+  const read = readBounded(path, io);
+  return "bytes" in read ? read.bytes.toString("utf8") : undefined;
 }

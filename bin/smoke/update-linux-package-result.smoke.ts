@@ -52,6 +52,11 @@
  *      run's file, then last-installed: two agreeing passes end the read; a run that wrote last-install and ended between two
  *      passes, a run that ended between two passes, and a last-installed that moved each take a third pass; a last-install that
  *      never holds still gives up after four passes as unreadable; a run still running claims nothing;
+ *  R15 a run file read through the same bounded read as the pointers (`update-linux-pointer.ts` readText), driven by the real
+ *      collectPointers in the paused state: last-install names B, last-installed names A, and B's valid ended file is given whole,
+ *      one byte per read, in two parts split inside the JSON, padded to 4096 bytes in parts of 100 (each reads ended, so a proven
+ *      check keeps its result and gets the pause note), padded to 5000 bytes in parts of 100, and with every read failing (each
+ *      reads none, with no note). Every row counts its reads;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -65,7 +70,7 @@ import { exitCode, type ErrorCode, type Outcome } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
-const EXPECTED_CELLS = 11;
+const EXPECTED_CELLS = 12;
 const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 68, reconcile: 9, attribution: 15 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -96,7 +101,7 @@ type Pointers = {
 const namesRun = (run: string): PointerRead => ({ reading: "names", run });
 const readAs = (reading: "absent" | "broken" | "unreadable"): PointerRead => ({ reading });
 interface PointerIo { open(path: string): number; isOther(path: string): boolean; isFile(fd: number): boolean; read(fd: number, buffer: Buffer): number; close(fd: number): void }
-interface PointerModule { readPointer(path: string, io?: PointerIo): { readonly reading: string; readonly run?: string } }
+interface PointerModule { readText?(path: string, io?: PointerIo): string | undefined; readPointer(path: string, io?: PointerIo): { readonly reading: string; readonly run?: string } }
 interface ReadingModule {
   reconcileRun(file: unknown, unit: unknown): Reading;
   attributeStart(input: unknown): Reading;
@@ -126,6 +131,7 @@ const names = {
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
   r14: "every pointer value by every run outcome gives its written exit, sentence, remedy and warning, and the collector reads until two passes agree",
+  r15: "a run file read through the pointers' bounded read, in parts or whole, reads ended, so a proven check keeps its result and the pause note",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -515,6 +521,66 @@ try {
     cell(names.r14, reading !== undefined && product.length === 45 && cells === 360 && complete && productWrong.length === 0
       && rows.length === 6 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note
       && collected.length === 8 && collectedWrong.length === 0 && reading.POINTER_ATTEMPTS === 3);
+  }
+
+  {
+    // R15: B's run file through the shipped reader, driven by the real collectPointers, with the reads given in parts.
+    const pointerModule = await load<PointerModule>("update-linux-pointer.js");
+    const a = "a".repeat(32), b = "b".repeat(32);
+    const file = JSON.stringify({
+      kind: "cotal-linux-package-update-run", schema: 1, run: b, mode: "install", started: 1000, state: "ended", stage: "install",
+      outcome: "failed", code: "install", changed: "maybe", installedBefore: "0.206.0", candidate: "0.207.0", installedAfter: null,
+      resolvedBy: null, ended: 2000,
+    });
+    const none = fileOf(fixture, "parse: up to date");
+    const note = "Installs are paused because Cotal couldn\u2019t confirm whether an earlier update finished. An administrator can install the update with `systemctl start cotal-package-update@admin-install.service`.";
+    // Each open of B's file gives its bytes again, in parts of at most `size` bytes; `fails` makes every read throw.
+    const delivered = (bytes: Buffer, size: number, fails = false) => {
+      const count = { reads: 0 };
+      let left = Buffer.alloc(0);
+      const io: PointerIo = {
+        open: () => { left = Buffer.from(bytes); return 3; }, isOther: () => false, isFile: () => true, close: () => undefined,
+        read: (_fd, buffer) => {
+          count.reads++;
+          if (fails) throw Object.assign(new Error("EIO"), { code: "EIO" });
+          const got = Math.min(size, left.length, buffer.length);
+          left.copy(buffer, 0, 0, got);
+          left = left.subarray(got);
+          return got;
+        },
+      };
+      return { io, count };
+    };
+    const padded = (to: number) => Buffer.from(file + " ".repeat(to - Buffer.byteLength(file)));
+    const whole = Buffer.from(file);
+    type Row = { readonly label: string; readonly bytes: Buffer; readonly size: number; readonly fails?: boolean; readonly reads: number; readonly state: string; readonly noted: boolean };
+    const rows: readonly Row[] = [
+      { label: "control_whole", bytes: whole, size: whole.length, reads: 4, state: "ended", noted: true },
+      { label: "one_byte", bytes: whole, size: 1, reads: 634, state: "ended", noted: true },
+      { label: "mid_json", bytes: whole, size: 158, reads: 6, state: "ended", noted: true },
+      { label: "control_padded_4096", bytes: padded(4096), size: 100, reads: 84, state: "ended", noted: true },
+      { label: "over_4096", bytes: padded(5000), size: 100, reads: 82, state: "none", noted: false },
+      { label: "read_fails", bytes: whole, size: 1, fails: true, reads: 2, state: "none", noted: false },
+    ];
+    const wrong = rows.filter(row => {
+      const { io, count } = delivered(row.bytes, row.size, row.fails);
+      const calls = { install: 0, installed: 0, runs: 0 };
+      try {
+        const got = reading?.collectPointers?.({
+          pointer: name => { if (name === "last-install.json") { calls.install++; return namesRun(b); } calls.installed++; return namesRun(a); },
+          runText: id => { calls.runs++; return pointerModule?.readText?.(`/run-files/${id}.json`, io); },
+        });
+        if (!got) return true;
+        const result = reading?.resultOf({ reading: "latest-run-of-mode", run: String(none.run) }, none, { ...got, policy: "on" });
+        return got.lastInstallRun !== row.state || count.reads !== row.reads || calls.install !== 2 || calls.installed !== 2 || calls.runs !== 2
+          || result?.outcome !== "no-op" || result.message !== fixture.sentences.current || (result.warning === note) !== row.noted
+          || (row.noted ? false : result.warning !== undefined);
+      } catch { return true; }
+    });
+    const reads = rows.map(row => ` ${row.label}=${row.reads}`).join("");
+    console.log(`  COUNT run_reading rows=${rows.length} wrong=${wrong.length}${wrong.map(row => ` ${row.label}`).join("")} reads${reads}`);
+    if (!pointerModule?.readText) notReached(names.r15, "update-linux-pointer.ts has no readText");
+    else cell(names.r15, reading !== undefined && rows.length === 6 && wrong.length === 0);
   }
 
   const unit = await load<UnitModule>("update-linux-unit.js");

@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CommandFailure, writeResult, type Presentation } from "@cotal-ai/workspace";
 import { cliPackageRoot } from "../seed/paths.js";
 import type { CommandResult } from "./update-process.js";
-import { readPointer } from "./update-linux-pointer.js";
+import { readPointer, readText } from "./update-linux-pointer.js";
 import { attributeStart, collectPointers, resultOf, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
 import { parseRunFile, type RunFile } from "./update-linux-runs.js";
 import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from "./update-linux-unit.js";
@@ -13,7 +13,6 @@ import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from ".
 const STATE = "/var/lib/cotal-package-update";
 const RUNS = join(STATE, "runs");
 const RUN_NAME = /^[0-9a-f]{32}\.json$/;
-const MAX_BYTES = 4096;
 /** At most this many run files are read; above it nothing is graded (v8 §9 bounds). */
 const MAX_RUNS = 64;
 /** How long one systemctl read may take. The start has no such bound: it may wait for a run, or for an administrator's approval. */
@@ -122,10 +121,10 @@ function runNames(): string[] | undefined {
   return names.length > MAX_RUNS ? undefined : names;
 }
 
-/** One run file's text, or undefined unless it is a regular file of at most 4096 bytes that reads. Opened non-blocking, so a FIFO or
- *  other special entry is never waited on, and without following a link; its type is read from the open descriptor. */
+/** One run file's text through the pointers' bounded read (update-linux-pointer.ts readText), or undefined unless it gives the whole
+ *  file: a regular file of at most 4096 bytes, read to its end. */
 function runText(name: string): string | undefined {
-  return boundedText(join(RUNS, name));
+  return readText(join(RUNS, name));
 }
 
 /**
@@ -135,21 +134,6 @@ function runText(name: string): string | undefined {
 function pointers(): LinuxUpdatePointers {
   const read = collectPointers({ pointer: name => readPointer(join(STATE, name)), runText: run => runText(`${run}.json`) });
   return { ...read, policy: installPolicy(STATE) };
-}
-
-function boundedText(path: string): string | undefined {
-  let fd: number | undefined;
-  try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    if (!fstatSync(fd).isFile()) return undefined;
-    const buffer = Buffer.alloc(MAX_BYTES + 1);
-    const length = readSync(fd, buffer, 0, buffer.length, 0);
-    return length > MAX_BYTES ? undefined : buffer.subarray(0, length).toString("utf8");
-  } catch {
-    return undefined;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
 }
 
 /** The runs as they read now: each file that parses, and the name of each that does not, or undefined when they cannot be listed. */
