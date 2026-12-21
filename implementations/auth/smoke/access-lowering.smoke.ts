@@ -24,6 +24,7 @@
  *  H3  a governed observer's stream reads, refused by the broker (_access-history-live.ts)
  *  C1, C2, C3, C4  the call forbid lowering: rows, the profiles that carry request rows, the refusals, and the broker's own refusals (_access-call-cells.ts)
  *  X1  every signed credential that carries an endpoint request row is minted through permissionsFor or is on a named list, read from the syntax tree, and every file naming a request builder or subject function is classified (_access-call-census.ts)
+ *  cell 88, cell 89, cell 90  the rows under a forbid: sub-patterns, launch grants and forbidden names (_access-compile-cells.ts)
  *
  * Run: pnpm smoke:access-lowering   (needs nats-server on PATH for L1 and L2)
  */
@@ -45,6 +46,7 @@ import { historyRowCells } from "./_access-history-cells.js";
 import { historyLiveCells } from "./_access-history-live.js";
 import { callLiveCells, callRowCells } from "./_access-call-cells.js";
 import { censusCell } from "./_access-call-census.js";
+import { compileCells } from "./_access-compile-cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
   NON_AGENT_MINTS, a0Space, accessInput, addAgent, addAgentFrom, addPerson, addRule, addTag, agent, agentId, agentObject, aliceRule, channelId, channelObject,
@@ -765,5 +767,6 @@ await cell("G2 an observer and an admin with no governed input are the stock cre
 await historyRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, optsFor });
 await callRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, optsFor });
 await censusCell(cell);
+await compileCells(cell);
 
 finish();
