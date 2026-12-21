@@ -26,7 +26,7 @@ The manager launches the *real* `claude` (no wrapper):
 ```
 claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
        --dangerously-load-development-channels server:cotal \
-       --permission-mode bypassPermissions
+       --permission-mode auto
 # env: COTAL_SPACE, COTAL_NAME, COTAL_ROLE, COTAL_CHANNEL=1, plus claude's documented auth vars
 ```
 
@@ -46,19 +46,12 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   would read it as an option. Values given through `--opt` are passed to Claude as written and are
   not covered by these rules.
 
-- **Tool permissions.** A managed seat has no human at its terminal, so it launches with
-  `--permission-mode bypassPermissions`: a prompt under the default mode would stop its first mesh
-  tool call until someone answered it, and nobody can. To get prompts back, pass
-  `--opt permission-mode=default` (or another mode); the connector adds the default only when the
-  launch options carry neither `permission-mode` nor `dangerously-skip-permissions`. A foreground
-  `cotal spawn` runs in your terminal, so it keeps Claude's own permission mode and you answer its
-  prompts there. With a mode that asks, the agent's owner can also answer each
-  tool permission ([Tool permissions](#tool-permissions)). Claude refuses
-  the bypass mode as root and under a policy that disables it; such a host must pass a mode.
-  Claude also asks each user to accept the bypass mode once, in a warning only that user may answer.
-  Cotal never answers it. A managed seat that stops on it fails at the startup bound, and the error
-  names both ways forward: accept it yourself once with `claude --permission-mode bypassPermissions`
-  in a terminal, or launch with `--opt permission-mode=default`. A launch with `askPermissions`
+- **Tool permissions.** Managed terminal launches use `--permission-mode auto` unless you pass
+  `permission-mode` or `dangerously-skip-permissions`. Claude checks actions in Auto. A foreground
+  launch keeps Claude's own mode. For normal prompts, pass `--opt permission-mode=default`.
+  The owner can answer [tool permissions](#tool-permissions) from another session.
+  Cotal never accepts Full access or changes your personal Auto preference for you.
+  A launch with `askPermissions`
   ([opt-in launch fields](connector-runtime-reference.mdx)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or
   `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
@@ -130,7 +123,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   within 15 seconds, the seat ends with a bounded error naming the unmatched prompt instead of
   hanging silently or answering another dialog. The PTY runtimes include a short excerpt from the
   last visible screen, or say that no text was visible. Claude's first-run screens, the text style picker and
-  the login method choice, and its Bypass Permissions warning are screens Cotal never answers. When
+  the login method choice, its Auto preference and its Bypass Permissions warning are screens Cotal never answers. When
   the bound ends on one of them, the error names it and the step that clears it, such as running
   `claude` once in a terminal as that user to finish setup and log in. The PTY runtime writes that error to the seat's output and
   stops the child as a graceful stop does, so a child that ignores SIGTERM is killed 3 seconds
@@ -771,8 +764,7 @@ plugin registers, with their matchers, are listed in the
 A hook-based seat that Cotal launched serves Claude's tool permissions on its own `agent`
 endpoint ([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)). The agent's owner can read and answer
 them from another session. Cotal's structured Claude launch has its own prompt path and disables the
-plan-mode tools, so the plan card below does not apply to it. No Manager has to run, and nothing is stored on the broker. A managed seat
-launches with `bypassPermissions` and asks nothing, so launch it with `askPermissions`, or pass
+plan-mode tools, so the plan card below does not apply to it. No Manager has to run, and nothing is stored on the broker. For normal prompts on a managed seat, use `askPermissions`, or pass
 `--opt permission-mode=default` or another mode that asks. A conversation that joined with
 `cotal_connect` serves them too while its connection runs, with the differences in
 [a linked conversation's permissions](#linked-permissions).

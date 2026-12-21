@@ -19,8 +19,7 @@ export const CLAUDE_WORKSPACE_TRUST_REPLIES: readonly StartupReply[] = Object.fr
 export const CLAUDE_READY_TEXTS: readonly string[] = Object.freeze(["(shift+tab to cycle)", "? for shortcuts", "manual mode on"]);
 
 /** Screens Claude shows before its input screen that only its user may answer: the first-run text
- * style picker, the login method choice, and the Bypass Permissions warning that a managed seat's
- * default mode raises until its user accepts it once. Cotal never answers them; a seat that stops on
+ * style picker, the login method choice, the Bypass Permissions warning and the Auto preference dialog. Cotal never answers them; a seat that stops on
  * one fails at the startup bound with the step that clears it. */
 export const CLAUDE_STARTUP_BLOCKERS: readonly StartupBlocker[] = Object.freeze([
   Object.freeze({
@@ -33,6 +32,10 @@ export const CLAUDE_STARTUP_BLOCKERS: readonly StartupBlocker[] = Object.freeze(
   }),
   Object.freeze({
     prompt: "WARNING: Claude Code running in Bypass Permissions mode",
-    reason: "Claude Code asks this user to accept Bypass Permissions mode, which a managed seat uses by default, and Cotal never accepts it for you. Accept it once yourself with `claude --permission-mode bypassPermissions` in a terminal, or launch with permission-mode=default (`--opt permission-mode=default`, or `launchOptions` in a manifest).",
+    reason: "Claude Code asks this user to accept Bypass Permissions mode. Cotal never accepts it for you. Choose Auto or Ask, or confirm Full access yourself in Claude Code.",
+  }),
+  Object.freeze({
+    prompt: "Make auto mode your default permission mode",
+    reason: "Claude Code is asking whether to make Auto your personal default. Open Claude Code on this computer and answer that question yourself, then launch again.",
   }),
 ]);
