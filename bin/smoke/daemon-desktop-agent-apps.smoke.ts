@@ -36,6 +36,12 @@
  *      It answers `not-found` with that attempt, and the held sign-in's login is alive. The control in the same cell, a cancel
  *      naming the held sign-in's own attempt, answers `cancelled` and its login is gone. COUNT
  *      `sign_in_cancel_not_found reply=not-found attempt_matches=1 held_alive=1 control_reply=cancelled control_left=0`.
+ *  C8: the shipped run() (desktop-agent-apps.ts) on a stand-in login whose stdout a grandchild in its own session (setsid) keeps
+ *      open for about a second after the login's process group is killed, so the child's close comes late. With a 200 ms time
+ *      limit, the limit fires first, and the signal is aborted after it and before the close: the run reports timed out and not
+ *      cancelled. The control in the same cell, with a 60 s limit, aborts first: the run reports cancelled and not timed out.
+ *      One check, so the file's total goes from 241 to 242. COUNT
+ *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 abort_before_close=1 control_timed_out=0 control_cancelled=1`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
