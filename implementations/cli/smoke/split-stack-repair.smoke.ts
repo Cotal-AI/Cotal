@@ -10,20 +10,30 @@
  *
  * THE FIXTURE MAKES THE STATE THE WAY THAT RELEASE MADE IT, with the two library calls its fence
  * made, in its order: `stopLocalProcess(DELIVERY_PROCESS, ctx)` on a stack `cotal up` started, then
- * `ensureDelivery({ space, server, open: !spaceAuth })`. A stand-in Manager process and its records
- * follow, because the update's census of local roots reads a live Manager record, and
- * `ensureDelivery` refuses to start a daemon beside a Manager with no delivery-aware marker. The
- * stand-in answers nothing on the mesh, so the cut asks it for a status, gets no reply and moves
- * on, which is the post-cut world this state lives in.
+ * `ensureDelivery({ space, server, open: !spaceAuth })`.
+ *
+ * THE MANAGER IS THE PRODUCT'S OWN. `space create` plus `up -d` starts the broker, the delivery
+ * member and a real Manager under the service controller, the route
+ * implementations/cli/smoke/spawn-folder-live.smoke.ts uses for the stack it then asks over the
+ * mesh. An earlier revision of this suite stood a sleeping process in for the Manager and the
+ * update never reached the repair: the continuity check asks the Manager for its status over the
+ * mesh at update-continuity.ts:467 and throws at :476 when nothing answers a pinned instance, which
+ * fails the whole update at :149 before the extension pass and the repair step. A stand-in that
+ * answered those calls would be a second implementation of the Manager, and the suite would be
+ * grading the stand-in, so the product's own Manager runs instead.
  *
  * THE CONTROLS ARE IN THE CELLS. The repair cell requires the split state before it grades the
  * update, so a green cell cannot come from a folder that was never split. The second cell runs the
  * same `cotal update` over a healthy stack and requires it to say nothing and change no pid, so a
- * repair that fires on every folder fails here.
+ * repair that fires on every folder fails here. Both cells first require the update to have reached
+ * the step at all, because an update that stops early prints no repair line either, and a silent
+ * early exit would otherwise grade as the healthy cell passing.
  *
  * EACH CELL STOPS THE STACK IT STARTED AND PROVES IT. The teardown reads every pid the stack
  * recorded, from the journal member row and the member's instance record, never from a program
- * name or an argument pattern, and fails its own cell when one outlives the stop.
+ * name or an argument pattern, and ends every one that outlived `cotal down` by that exact recorded
+ * pid. It reports what it had to signal either way. It fails its own cell when a process survives
+ * that, and when a cell whose own rows all passed still left the teardown something to end.
  *
  * NOT COVERED HERE: the path where the plain daemon stops and the member start then fails. No
  * entry point reaches it without changing product code or planting a record the product never
@@ -39,32 +49,28 @@
  *
  * Usage: pnpm smoke:split-stack-repair
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mintLifecycleUid, newIdentity, type SpaceAuth } from "@cotal-ai/core";
-import { createSuite, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { type SpaceAuth } from "@cotal-ai/core";
+import { createSuite, freePort } from "@cotal-ai/smoke-kit";
 import {
   authDir,
-  createManagerInstanceIdentity,
   DELIVERY_PIDFILE,
   DELIVERY_PROCESS,
   loadSpaceAuth,
   localProcessPath,
-  MANAGER_DELIVERY_AWARE_MARKER,
   MANAGER_PIDFILE,
   parsePid,
   readPidfile,
-  writePidPair,
 } from "@cotal-ai/workspace";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
-import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, type ServiceProcessState } from "../src/lib/service-instances.js";
 import { readStackJournal, STACK_DEFINITION } from "../src/lib/stack-journal.js";
 
-const { check, finish } = createSuite();
+const { check, failed, finish } = createSuite();
 
 /** The line the repair prints for the folder it put back. */
 const repairLine = (space: string) => `repaired the delivery record of ${space}`;
@@ -81,6 +87,39 @@ function stripAnsi(text: string): string {
 
 function oneLine(text: string, max = 220): string {
   return stripAnsi(text).trim().replace(/\s+/g, " ").slice(0, max);
+}
+
+/**
+ * What a failing cell prints about a CLI run: every line the run marked as a refusal, with a count
+ * so a cut is visible, and the tail where the last one sits.
+ *
+ * A cell that printed the first 220 characters of `cotal update` lost the refusal itself. The run
+ * that found it showed only the version banner and a cut `✗ running mana`, and naming the cause
+ * took a second read of the source rather than the output the cell already had.
+ */
+function diagnosis(run: CliRun, marksMax = 900, tailMax = 600): string {
+  const clean = stripAnsi(`${run.stdout}\n${run.stderr}`).trim();
+  const marks = clean.split("\n").map((line) => line.trim()).filter((line) => /^[✗!]/.test(line));
+  const joined = marks.join(" | ").replace(/\s+/g, " ");
+  const shown = joined.length <= marksMax ? joined : `${joined.slice(0, marksMax)}…`;
+  const tail = clean.slice(-tailMax).replace(/\s+/g, " ");
+  return `exit=${String(run.status)} marks=${marks.length}[${shown}] tail=${tail}`;
+}
+
+/** The update's extension heading, printed once its Manager continuity check admitted this folder
+ *  (update.ts:845). Before it, the command has already returned. */
+const PAST_CONTINUITY = "Built-in connectors and extensions";
+/** The line the update prints when its extension pass reported current (update.ts:898), which is
+ *  the one gate the repair step runs behind (update.ts:914). */
+const PAST_EXTENSION_GATE = "Cotal updates the managed pi connector";
+
+/** Whether this `cotal update` ran far enough for the repair step to be reached at all. A run that
+ *  stopped earlier prints no repair line either, so without this a cell asserting silence passes
+ *  on an update that never looked. */
+function reachedRepairStep(output: string): { ok: boolean; detail: string } {
+  const admitted = output.includes(PAST_CONTINUITY);
+  const gate = output.includes(PAST_EXTENSION_GATE);
+  return { ok: admitted && gate, detail: `pastContinuity=${admitted} pastExtensionGate=${gate}` };
 }
 
 function sandboxedCliEnv(
@@ -242,10 +281,10 @@ interface ControllerStackFixture {
   /** Add this folder's recorded pids to the set the teardown proves gone. A `down` that works
    *  removes the records with them, so every generation is read while its records are still there. */
   readonly notePids: () => void;
-  /** Stop the stand-in Manager record through the product's own local stop. A live legacy manager
-   *  record refuses a whole-stack stop, and the stand-in is fixture scaffolding, not the subject. */
-  readonly stopStandinRecord: () => Promise<boolean>;
-  readonly close: () => Promise<TeardownVerdict>;
+  /** Stop the stack and end every recorded process that outlives it. `cellFailed` says whether the
+   *  cell's own rows already reported a failure: the cleanup runs and is reported either way, and
+   *  only a healthy cell is additionally held to a `down` that needed no signal after it. */
+  readonly close: (cellFailed: boolean) => Promise<TeardownVerdict>;
 }
 
 async function openControllerStack(
@@ -264,14 +303,9 @@ async function openControllerStack(
   const cli = async (args: readonly string[], timeoutMs = 180_000) =>
     await runCliAsync([distCli, ...args], { cwd: ws, env, timeoutMs });
   const tail = (r: CliRun) => oneLine(`${r.stdout}\n${r.stderr}`).slice(-220);
-  const upArgs = ["up", "-d", "--no-manager", "--server", server, "--space", space];
-
-  let standin: ChildProcess | undefined;
-  let standinStopped = false;
-  const stopStandinRecord = async (): Promise<boolean> => {
-    standinStopped = await inFolder(ws, cotalHome, () => stopLocalProcess(MANAGER_PROCESS, { root: ws, space })).catch(() => false);
-    return standinStopped;
-  };
+  // The product's own Manager, not a stand-in: the update's continuity check asks it for its status
+  // over the mesh and fails the whole command when nothing answers.
+  const upArgs = ["up", "-d", "--server", server, "--space", space];
 
   const recorded = new Map<number, string>();
   const notePids = (): void => {
@@ -282,47 +316,54 @@ async function openControllerStack(
     }
   };
 
-  const close = async (): Promise<TeardownVerdict> => {
-    if (!standinStopped) await stopStandinRecord();
-    if (standin) await killAndAwaitExit(standin, "SIGTERM", 3_000).catch(() => {});
+  const close = async (cellFailed: boolean): Promise<TeardownVerdict> => {
     notePids();
+    // A cell that already stopped its own stack leaves nothing to stop, and a second `down` over a
+    // stopped mesh answers about that, not about this teardown. Only a stack still running is
+    // stopped here.
+    const standing = [...recorded].filter(([pid]) => livePidAlive(pid));
     let down: CliRun | undefined;
     let threw: string | undefined;
-    try { down = await cli(["down", "--yes", "--space", space], 120_000); }
-    catch (error) { threw = error instanceof Error ? error.message : String(error); }
+    if (standing.length) {
+      try { down = await cli(["down", "--yes", "--space", space], 120_000); }
+      catch (error) { threw = error instanceof Error ? error.message : String(error); }
+    }
+    // `down` refuses while the folder is split, which is the defect itself, so the teardown never
+    // depends on it: every recorded pid is ended afterwards whatever it answered.
     const left: string[] = [];
+    const survived: string[] = [];
     for (const [pid, role] of recorded) {
       const ended = await endRecordedProcess(pid);
-      if (ended !== "stopped") left.push(`${role}:${pid}:${ended}`);
+      if (ended === "stopped") continue;
+      left.push(`${role}:${pid}:${ended}`);
+      if (ended === "left-running-and-survived-sigkill") survived.push(`${role}:${pid}`);
     }
-    const detail = `space=${space} down=${down ? String(down.status) : `threw:${oneLine(threw ?? "", 120)}`} recordedPids=${recorded.size} left=${left.length ? left.join(",") : "none"}`;
-    return { ok: left.length === 0, detail };
+    const ran = down ? String(down.status) : threw === undefined ? "skipped-nothing-alive" : `threw:${oneLine(threw, 120)}`;
+    const detail = `space=${space} down=${ran} recordedPids=${recorded.size} standing=${standing.length}`
+      + ` left=${left.length ? left.join(",") : "none"} survived=${survived.length ? survived.join(",") : "none"} cellFailed=${cellFailed}`
+      + (down && down.status !== 0 ? ` down-said=${diagnosis(down)}` : "");
+    // A process the teardown could not end is always this cell's failure. Anything it had to end by
+    // signal is this cell's failure too, unless the cell already reported why.
+    return { ok: survived.length === 0 && (cellFailed || left.length === 0), detail };
   };
 
   try {
     const created = await cli(["space", "create", space]);
     if (created.status !== 0) throw new Error(`space-create-refused:${tail(created)}`);
     const up = await cli(upArgs);
-    if (up.status !== 0) throw new Error(`no-manager-up-refused:${tail(up)}`);
+    if (up.status !== 0) throw new Error(`up-refused:${tail(up)}`);
     const deliveryPid = pidfilePid(ws, space, DELIVERY_PIDFILE);
-    if (deliveryPid === undefined || !livePidAlive(deliveryPid)) throw new Error(`no-manager-up-recorded-no-delivery:${tail(up)}`);
+    if (deliveryPid === undefined || !livePidAlive(deliveryPid)) throw new Error(`up-recorded-no-delivery:${tail(up)}`);
+    // The Manager this update's continuity check reads. `up` writes its instance identity and the
+    // delivery-aware marker itself, so nothing here plants a Manager record.
+    const managerMember = withCotalHome(cotalHome, () => {
+      const journal = readStackJournal(ws)?.journal;
+      return journal?.space === space ? journal.members.find((row) => row.role === "manager")?.instanceId : undefined;
+    });
+    if (managerMember === undefined) throw new Error(`up-started-no-manager-member:${tail(up)}`);
 
     const auth = withCotalHome(cotalHome, (): SpaceAuth | undefined => loadSpaceAuth(authDir(ws), space));
     if (!auth) throw new Error("space-auth-written-by-up-not-readable");
-
-    withCotalHome(cotalHome, () => {
-      // The update's census of local roots reads this identity record for the Manager's instance,
-      // and refuses the whole census when a registered root has none.
-      createManagerInstanceIdentity(ws, space, () => ({ instanceId: mintLifecycleUid(), serveIdentity: newIdentity() }));
-      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", distCli, "__daemon-manager", "--space", space, "--server", server], { cwd: ws, stdio: "ignore" });
-      standin = child;
-      if (!child.pid) throw new Error("standin-no-pid");
-      writePidPair(localProcessPath(MANAGER_PIDFILE, { root: ws, space }), child.pid);
-      // The record's sibling: this stand-in stands in for a Manager of this build, which does not
-      // host Plane 3. Without it `ensureDelivery` reads the record as a pre-delivery-aware Manager
-      // and refuses to start the daemon, which is a refusal the product keeps.
-      writeFileSync(localProcessPath(MANAGER_DELIVERY_AWARE_MARKER, { root: ws, space }), String(child.pid), { mode: 0o600 });
-    });
 
     const update = async (): Promise<CliRun> => await runCliAsync([distCli, "update", "--space", space], {
       cwd: ws,
@@ -331,9 +372,9 @@ async function openControllerStack(
     });
 
     notePids();
-    return { ws, cotalHome, server, deliveryPid, open: !auth, upArgs, cli, update, notePids, stopStandinRecord, close };
+    return { ws, cotalHome, server, deliveryPid, open: !auth, upArgs, cli, update, notePids, close };
   } catch (error) {
-    const verdict = await close();
+    const verdict = await close(true);
     throw new Error(`${error instanceof Error ? error.message : String(error)} · teardown[${verdict.ok ? "ok" : "FAILED"}]:${verdict.detail}`);
   }
 }
@@ -392,11 +433,12 @@ const HEALTHY_SPACE = "repair_healthy_cell";
 
 async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli: string): Promise<void> {
   const name = "update-repairs-a-split-delivery-record";
+  const failedBefore = failed();
   let live: ControllerStackFixture;
   try {
     live = await openControllerStack(scratchRoot, "repair-split", REPAIR_SPACE, distCli, sharedXdgHome);
   } catch (error) {
-    check(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error))}`);
+    check(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error), 900)}`);
     return;
   }
 
@@ -424,8 +466,10 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
     const repaired = memberPid(live.ws, live.cotalHome, REPAIR_SPACE);
     const plain = pidfilePid(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE);
 
-    check(`${name}-update-exit`, update.status === 0, `${control} · exit=${String(update.status)} · out=${oneLine(output)}`);
-    check(`${name}-update-says-so`, output.includes(repairLine(REPAIR_SPACE)), `out=${oneLine(output)}`);
+    const reached = reachedRepairStep(output);
+    check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
+    check(`${name}-update-reached-the-repair-step`, reached.ok, `${reached.detail} · ${diagnosis(update)}`);
+    check(`${name}-update-says-so`, output.includes(repairLine(REPAIR_SPACE)), `${reached.detail} · ${diagnosis(update)}`);
     check(
       `${name}-record-follows-the-serving-daemon`,
       repaired !== undefined && plain !== undefined && repaired === plain && livePidAlive(repaired),
@@ -442,26 +486,26 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
       `polls=${bare.polls} exit=${String(bare.run.status)} · row=${oneLine(`${bare.run.stdout}\n${bare.run.stderr}`)}`,
     );
 
-    // The stand-in Manager record is fixture scaffolding, and a live legacy manager record refuses
-    // a whole-stack stop whatever the delivery record says. It goes before the two stack commands.
-    await live.stopStandinRecord();
+    // The two commands the split state refused. Both run against the stack the repair put back,
+    // with its own Manager still up, which is the state an operator is left in.
     const up = await live.cli(live.upArgs);
-    check(`${name}-up-exits-zero`, up.status === 0, `exit=${String(up.status)} · out=${oneLine(`${up.stdout}\n${up.stderr}`)}`);
+    check(`${name}-up-exits-zero`, up.status === 0, diagnosis(up));
     const down = await live.cli(["down", "--yes", "--space", REPAIR_SPACE], 120_000);
-    check(`${name}-down-exits-zero`, down.status === 0, `exit=${String(down.status)} · out=${oneLine(`${down.stdout}\n${down.stderr}`)}`);
+    check(`${name}-down-exits-zero`, down.status === 0, diagnosis(down));
   } finally {
-    const teardown = await live.close();
+    const teardown = await live.close(failed() > failedBefore);
     check(`${name}-teardown`, teardown.ok, teardown.detail);
   }
 }
 
 async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCli: string): Promise<void> {
   const name = "update-leaves-a-healthy-delivery-record-alone";
+  const failedBefore = failed();
   let live: ControllerStackFixture;
   try {
     live = await openControllerStack(scratchRoot, "repair-healthy", HEALTHY_SPACE, distCli, sharedXdgHome);
   } catch (error) {
-    check(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error))}`);
+    check(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error), 900)}`);
     return;
   }
 
@@ -481,8 +525,12 @@ async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCl
     const after = memberPid(live.ws, live.cotalHome, HEALTHY_SPACE);
     const afterState = memberState(live.ws, live.cotalHome, HEALTHY_SPACE);
     const afterPlain = pidfilePid(live.ws, HEALTHY_SPACE, DELIVERY_PIDFILE);
-    check(`${name}-update-exit`, update.status === 0, `${control} · exit=${String(update.status)} · out=${oneLine(output)}`);
-    check(`${name}-says-nothing`, !output.includes(repairLine(HEALTHY_SPACE)), `out=${oneLine(output)}`);
+    const reached = reachedRepairStep(output);
+    check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
+    // Silence is only evidence once the update looked. Without this row an update that stopped at
+    // its continuity check grades as the repair correctly leaving a healthy folder alone.
+    check(`${name}-update-reached-the-repair-step`, reached.ok, `${reached.detail} · ${diagnosis(update)}`);
+    check(`${name}-says-nothing`, !output.includes(repairLine(HEALTHY_SPACE)), `${reached.detail} · ${diagnosis(update)}`);
     // The row the narrowed test binds: this member is not gone while a plain record stands beside
     // it naming its own process, and the update neither stops that daemon nor rewrites the record.
     check(
@@ -496,7 +544,7 @@ async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCl
       `${control} · after=${after ?? "none"} afterPlain=${afterPlain ?? "none"} alive=${livePidAlive(after)}`,
     );
   } finally {
-    const teardown = await live.close();
+    const teardown = await live.close(failed() > failedBefore);
     check(`${name}-teardown`, teardown.ok, teardown.detail);
   }
 }
@@ -513,7 +561,7 @@ try {
     try {
       await run(scratchRoot, sharedXdgHome, distCli);
     } catch (error) {
-      check(`${cell}-cell`, false, `cell-threw:${oneLine(error instanceof Error ? error.message : String(error))}`);
+      check(`${cell}-cell`, false, `cell-threw:${oneLine(error instanceof Error ? error.message : String(error), 900)}`);
     }
   }
 } finally {

@@ -20,12 +20,14 @@
  * It exits non-zero only when the fixture did not reach the split state, or when its own teardown
  * left a process running.
  *
- * THE FIXTURE IS THE REAL CLI'S OWN STACK: `space create` plus `up -d --no-manager` starts the
- * broker and a real delivery member under the service controller. A stand-in Manager process and
- * its records follow, because the update's own census of local roots reads a live Manager record,
- * and `ensureDelivery` refuses to start a daemon beside a Manager with no delivery-aware marker.
- * The stand-in answers nothing on the mesh: the cut asks its Manager for a status, gets no reply
- * and moves on, which is the post-cut world this state lives in.
+ * THE FIXTURE IS THE REAL CLI'S OWN STACK: `space create` plus `up -d` starts the broker, a real
+ * delivery member and a real Manager under the service controller, the route
+ * implementations/cli/smoke/spawn-folder-live.smoke.ts uses for the stack it then asks over the
+ * mesh. An earlier revision of this script stood a sleeping process in for the Manager, and
+ * `cotal update` exited 1 without reaching anything this observes: its continuity check asks the
+ * Manager for its status over the mesh at update-continuity.ts:467 and throws at :476 when nothing
+ * answers a pinned instance. A stand-in that answered would be a second implementation of the
+ * Manager, so the product's own Manager runs instead.
  *
  * PROCESSES ARE NAMED ONLY BY THE PIDS THE PRODUCT RECORDED: a journal member row, that member's
  * service instance record, and the manager and delivery pidfiles. Nothing here reads a process
@@ -37,31 +39,27 @@
  *
  * Usage: pnpm exec tsx implementations/cli/smoke/split-stack-repair.observation.ts
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mintLifecycleUid, newIdentity, type SpaceAuth } from "@cotal-ai/core";
-import { freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { type SpaceAuth } from "@cotal-ai/core";
+import { freePort } from "@cotal-ai/smoke-kit";
 import {
   authDir,
   BOUNDARY_CODES,
-  createManagerInstanceIdentity,
   DELIVERY_PIDFILE,
   DELIVERY_PROCESS,
   loadSpaceAuth,
   localProcessPath,
-  MANAGER_DELIVERY_AWARE_MARKER,
   MANAGER_PIDFILE,
   parsePid,
   readPidfile,
   USAGE_CODES,
   verifyIdentityPin,
-  writePidPair,
 } from "@cotal-ai/workspace";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
-import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
 import { instanceProjection, serviceInstances } from "../src/lib/service-instances.js";
 import { readStackJournal, STACK_DEFINITION, type StackMember } from "../src/lib/stack-journal.js";
 
@@ -220,9 +218,6 @@ interface ControllerStackFixture {
   /** The `up` the fixture started this stack with, flags included, for the step that repeats it. */
   readonly upArgs: readonly string[];
   readonly cli: (args: readonly string[], timeoutMs?: number) => Promise<CliRun>;
-  /** Stops the stand-in process this fixture started outside the product. The stack's own stop is
-   *  the teardown step's. */
-  readonly release: () => Promise<void>;
 }
 
 async function openControllerStack(
@@ -241,41 +236,30 @@ async function openControllerStack(
   const cli = async (args: readonly string[], timeoutMs = 180_000) =>
     await runCliAsync([distCli, ...args], { cwd: ws, env, timeoutMs });
   const tail = (r: CliRun) => `${r.stdout}\n${r.stderr}`.trim().replace(/\s+/g, " ").slice(-220);
-  const upArgs = ["up", "-d", "--no-manager", "--server", server, "--space", space];
-
-  let standin: ChildProcess | undefined;
-  const release = async (): Promise<void> => {
-    if (standin) await killAndAwaitExit(standin, "SIGTERM", 3_000).catch(() => {});
-  };
+  // The product's own Manager, not a stand-in: the update's continuity check asks it for its status
+  // over the mesh and fails the whole command when nothing answers.
+  const upArgs = ["up", "-d", "--server", server, "--space", space];
 
   try {
     const created = await cli(["space", "create", space]);
     if (created.status !== 0) throw new Error(`space-create-refused:${tail(created)}`);
     const up = await cli(upArgs);
-    if (up.status !== 0) throw new Error(`no-manager-up-refused:${tail(up)}`);
+    if (up.status !== 0) throw new Error(`up-refused:${tail(up)}`);
     const deliveryPid = pidfilePid(ws, space, DELIVERY_PIDFILE);
-    if (deliveryPid === undefined || !livePidAlive(deliveryPid)) throw new Error(`no-manager-up-recorded-no-delivery:${tail(up)}`);
+    if (deliveryPid === undefined || !livePidAlive(deliveryPid)) throw new Error(`up-recorded-no-delivery:${tail(up)}`);
+    // `up` writes the Manager's instance identity and its delivery-aware marker itself, so nothing
+    // here plants a Manager record.
+    const managerMember = withCotalHome(cotalHome, () => {
+      const journal = readStackJournal(ws)?.journal;
+      return journal?.space === space ? journal.members.find((row) => row.role === "manager")?.instanceId : undefined;
+    });
+    if (managerMember === undefined) throw new Error(`up-started-no-manager-member:${tail(up)}`);
 
     const auth = withCotalHome(cotalHome, (): SpaceAuth | undefined => loadSpaceAuth(authDir(ws), space));
     if (!auth) throw new Error("space-auth-written-by-up-not-readable");
 
-    withCotalHome(cotalHome, () => {
-      // The update's census of local roots reads this identity record for the Manager's instance,
-      // and refuses the whole census when a registered root has none.
-      createManagerInstanceIdentity(ws, space, () => ({ instanceId: mintLifecycleUid(), serveIdentity: newIdentity() }));
-      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", distCli, "__daemon-manager", "--space", space, "--server", server], { cwd: ws, stdio: "ignore" });
-      standin = child;
-      if (!child.pid) throw new Error("standin-no-pid");
-      writePidPair(localProcessPath(MANAGER_PIDFILE, { root: ws, space }), child.pid);
-      // The record's sibling: this stand-in stands in for a Manager of this build, which does not
-      // host Plane 3. Without it `ensureDelivery` reads the record as a pre-delivery-aware Manager
-      // and refuses to start the daemon, which is a refusal the product keeps.
-      writeFileSync(localProcessPath(MANAGER_DELIVERY_AWARE_MARKER, { root: ws, space }), String(child.pid), { mode: 0o600 });
-    });
-
-    return { ws, cotalHome, server, deliveryPid, open: !auth, upArgs, cli, release };
+    return { ws, cotalHome, server, deliveryPid, open: !auth, upArgs, cli };
   } catch (error) {
-    await release();
     await cli(["down", "--yes", "--space", space], 120_000).catch(() => undefined);
     throw error;
   }
@@ -529,11 +513,9 @@ async function observe(scratchRoot: string, sharedXdgHome: string): Promise<bool
 
     return found.split;
   } finally {
-    // 6. The teardown. It always runs, it stops the stand-in Manager record through the product's
-    // own local stop, and it reports every recorded pid that outlived the stack's own stop.
+    // 6. The teardown. It always runs and reports every recorded pid that outlived the stack's own
+    // stop, the Manager's included: `up` started it, so `down` owns stopping it.
     await step("teardown", async () => {
-      obs("teardown.managerStopped", await stopReplacementManager(live.ws, live.cotalHome, SPACE).catch(() => false));
-      await live.release();
       notePids(live.ws, live.cotalHome, SPACE);
       const run = await live.cli(["down", "--yes", "--space", SPACE], 120_000).catch((error: unknown) => {
         obs("teardown.down.threw", clip(error instanceof Error ? error.message : String(error)));
@@ -552,19 +534,6 @@ async function observe(scratchRoot: string, sharedXdgHome: string): Promise<bool
       obs("teardown.ended", ended.length === 0 ? "none" : ended.join(","));
       teardownLeft = left.map(([pid]) => pid);
     });
-  }
-}
-
-/** The product's own local stop for the stand-in Manager record, with the fixture's `COTAL_HOME`
- *  set for the whole call rather than only while the promise is made. */
-async function stopReplacementManager(ws: string, cotalHome: string, space: string): Promise<boolean> {
-  const prevHome = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = cotalHome;
-  try {
-    return await stopLocalProcess(MANAGER_PROCESS, { root: ws, space });
-  } finally {
-    if (prevHome === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = prevHome;
   }
 }
 
