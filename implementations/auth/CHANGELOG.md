@@ -1,5 +1,17 @@
 # @cotal-ai/auth
 
+## 0.216.0
+
+### Minor Changes
+
+- e870dff: Service owners can appoint a person to manage caller grants for their services. An appointment does not give the person permission to use a service.
+
+### Patch Changes
+
+- @cotal-ai/core@0.216.0
+  - @cotal-ai/lang@0.216.0
+  - @cotal-ai/workspace@0.216.0
+
 ## 0.215.0
 
 ### Minor Changes
