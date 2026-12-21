@@ -20,7 +20,7 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlink
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
-import { stackPluginDir, stackSkillsDir } from "@cotal-ai/connector-core";
+import { stackPluginDir, stackSkillsDir, type AgentConfig } from "@cotal-ai/connector-core";
 import { claudeConnector } from "@cotal-ai/connector-claude-code";
 import { opencodeConnector } from "@cotal-ai/connector-opencode";
 import { codexConnector } from "@cotal-ai/connector-codex";
@@ -126,13 +126,17 @@ try {
       (on.spec.env?.COTAL_STACK_SKILLS ?? "").includes(SKILLS), on.spec.env?.COTAL_STACK_SKILLS);
     check("a persona without a stack carries nothing", off.spec.env?.COTAL_STACK_SKILLS === undefined && !off.text.includes("cstack"), off.spec.env?.COTAL_STACK_SKILLS);
     // The profile the launcher regenerates per launch, written here with the same inputs.
+    const config: AgentConfig = {
+      space: "smoke", name: "hermes-on", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
+      subscribe: [], allowSubscribe: [], allowPublish: [],
+    };
     const profile = join(root, "hermes-profile");
-    setupProfile(profile, { model: "vendor/m", config: { space: "smoke", name: "hermes-on" } as never, skills: [SKILLS] });
+    setupProfile(profile, { model: "vendor/m", config, skills: [SKILLS] });
     const yaml = readFileSync(join(profile, "config.yaml"), "utf8");
     check("the managed profile declares the folder under skills.external_dirs",
       /^skills:\n {2}external_dirs:\n {4}- "/m.test(yaml) && yaml.includes(SKILLS), yaml);
     const bare = join(root, "hermes-profile-bare");
-    setupProfile(bare, { model: "vendor/m", config: { space: "smoke", name: "hermes-off" } as never });
+    setupProfile(bare, { model: "vendor/m", config: { ...config, name: "hermes-off" } });
     check("and a profile for a persona without a stack declares no skills at all", !readFileSync(join(bare, "config.yaml"), "utf8").includes("skills"), readFileSync(join(bare, "config.yaml"), "utf8"));
     discardLaunchArtifacts(on.spec.artifacts);
     discardLaunchArtifacts(off.spec.artifacts);
