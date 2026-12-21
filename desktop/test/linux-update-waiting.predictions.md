@@ -140,3 +140,13 @@ failureReasons covers both words.
 - The CLI's R5 compares a fixed list of words, so it is unchanged: `COUNT sentences compared=` as at the base, unequal 0.
 - desktop/README.md gains one sentence, and a changeset names only "cotal-ai" as a patch.
 - No change to package-update, the run file's rules, the CLI or the paused branch.
+
+### Revision 2a: one existing test changes
+
+Written before the change, after the revision above was committed. linux_update_unresolved_tests.rs
+a_run_stopped_before_the_install_command_is_unconfirmed_but_not_unresolved reads P proven and U, a scheduled run left running
+at stage download with changed no, with both pointers on P and the unit answering inactive. It asserted ("unconfirmed", not
+unresolved). U is the newest run, not named by last-install, and reconcile reads it StoppedBeforeInstall, so after this change
+it reads ("failed", reason stopped-before-install, not unresolved). Its point, that the gate lets the next install through
+and the window shows no pause, still holds: unresolved stays absent and resolve_starts stays false. Its name and doc comment
+change to say so, and it asserts the reason and resolve_starts as well. Every other existing test keeps its result.
