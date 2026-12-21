@@ -2,8 +2,8 @@
  * The agent-app sign-ins this service is running, each named by a service-minted attempt.
  *
  * A cancel names the attempt it means, so a cancel aimed at a finished attempt never stops a later one. It is answered only
- * after the named attempt has settled, meaning the provider's login process group has ended, and it answers with what
- * happened: `cancelled` when a cancel stopped it, `completed` when it ended on its own, and `not-found` for an attempt this
+ * after the named attempt has settled, meaning its request has ended: the provider's login process, if it started, has exited
+ * and closed its output, and the change it held is released. It answers with what happened: `cancelled` when a cancel stopped it, `completed` when it ended on its own, and `not-found` for an attempt this
  * service never started or no longer remembers. A cancel naming an attempt that isn't running stops nothing.
  */
 import { randomBytes } from "node:crypto";
@@ -16,11 +16,14 @@ type Outcome = "cancelled" | "completed";
 
 export interface SignInAttempt {
   readonly attempt: string;
-  /** Aborted by a cancel naming this attempt. The run kills the provider's process group on it. */
+  /** Aborted by a cancel naming this attempt. On it the run kills the provider's login: its whole process group on Linux and
+   *  macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not wait for it. */
   readonly signal: AbortSignal;
-  /** The run calls this when the abort, not the provider, ended the process group. */
+  /** The sign-in calls this when the abort, not the provider, ended it: the abort came before the login started, or the login
+   *  ended after it with anything but exit code 0, a kill included. */
   readonly stoppedByCancel: () => void;
-  /** The caller calls this once, after the sign-in has ended in any way, so after its process group has ended. */
+  /** The caller calls this once, after the sign-in has ended in any way: after the login process, if it started, has exited
+   *  and closed its output, and after the change it held is released. */
   readonly settled: () => void;
 }
 

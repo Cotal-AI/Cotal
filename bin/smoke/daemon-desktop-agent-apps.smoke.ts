@@ -1134,6 +1134,8 @@ async function routingCells(target: Isolated) {
     let dropMutation = false;
     let refusal: { code: string; message: string } | undefined;
     let cancelAnswer = false;
+    // C3: when set, the stand-in's sign-in sends one progress frame with this line before its result, with the attempt if given.
+    let signInProgress: { line: string; attempt?: string } | undefined;
     mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
     const lifetime = holdLifetime(paths.lock);
     const blocked = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
@@ -1160,6 +1162,8 @@ async function routingCells(target: Isolated) {
             return;
           }
           const row = { name: "claude", title: "Claude Code", state: "signed-in", version: "9.8.7" };
+          if (op === "agent-app-sign-in" && signInProgress)
+            peer.write(`${JSON.stringify({ id, v, ok: true, event: "agent-app-progress", line: signInProgress.line, ...(signInProgress.attempt ? { attempt: signInProgress.attempt } : {}) })}\n`);
           const reply = op === "agent-app-sign-in-cancel" && cancelAnswer ? { ok: true, result: { outcome: "cancelled", attempt: wire.attempt } }
             : op === "agent-app-sign-in" ? { ok: true, result: { app: row } }
             : op === "agent-apps" ? { ok: true, result: { apps: [row], management: "service", serviceAppPickup: true } }
@@ -1200,19 +1204,28 @@ async function routingCells(target: Isolated) {
       check(readFileSync(target.env.CURL_CALLS!, "utf8") === downloads, "the Desktop sidecar did not run a second installer");
       check(readFileSync(unitPath, "utf8") === unit && readFileSync(receiptFile, "utf8") === receipt, "the unit and its receipt are unchanged");
       check(!existsSync(systemctlCalls), `the service was never reloaded or restarted: ${existsSync(systemctlCalls) ? readFileSync(systemctlCalls, "utf8") : ""}`);
-      // C3: an older service sends no attempt and answers the cancel op UNKNOWN_OP; the same rig answering cancelled is the control.
+      // C3: an older service relays a progress line with no attempt and answers the cancel op UNKNOWN_OP. The controls: the same
+      // line with an attempt is relayed with it, and the same rig answering cancelled is relayed as cancelled.
       refusal = undefined;
-      const older = await request(target, { op: "agent-app-sign-in", name: "claude" });
-      const relayed = older.some(frame => "attempt" in frame) ? 1 : 0;
+      const line = "Opening the sign-in page in your browser…";
       const attempt = "BBBBBBBBBBBBBBBBBBBBBB";
+      const progressLines = (frames: Frame[]) => (frames as (Frame & { attempt?: string })[]).filter(frame => frame.event === "agent-app-progress" && frame.line === line);
+      signInProgress = { line };
+      const older = progressLines(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      signInProgress = { line, attempt };
+      const newer = progressLines(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      signInProgress = undefined;
+      const relayedLine = older.length;
+      const relayed = older.filter(frame => "attempt" in frame).length;
+      const controlRelayed = newer.filter(frame => frame.attempt === attempt).length;
       const unknown = resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
       cancelAnswer = true;
       const answered = resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
       cancelAnswer = false;
-      console.log(`  COUNT sign_in_cancel_older relayed_attempt=${relayed} cancel_code=${unknown.error?.code} control_reply=${(answered.result as { outcome?: string } | undefined)?.outcome}`);
-      check(relayed === 0 && unknown.ok === false && unknown.error?.code === "UNKNOWN_OP" && answered.ok === true
+      console.log(`  COUNT sign_in_cancel_older relayed_line=${relayedLine} relayed_attempt=${relayed} control_relayed_attempt=${controlRelayed} cancel_code=${unknown.error?.code} control_reply=${(answered.result as { outcome?: string } | undefined)?.outcome}`);
+      check(relayedLine === 1 && relayed === 0 && newer.length === 1 && controlRelayed === 1 && unknown.ok === false && unknown.error?.code === "UNKNOWN_OP" && answered.ok === true
         && (answered.result as { outcome?: string; attempt?: string }).outcome === "cancelled" && (answered.result as { attempt?: string }).attempt === attempt,
-        `C3: ${JSON.stringify({ unknown, answered })}`);
+        `C3: ${JSON.stringify({ older, newer, unknown, answered })}`);
     } finally {
       await new Promise<void>(resolve => daemon.close(() => resolve()));
       lifetime.release();
