@@ -1,7 +1,8 @@
 # Predictions for AGTEC-9388 slice 1: readers accept `busy`, and an install failure that changed nothing
 
-Written before the code and before any run. Nothing here was run on the base. The local base is main 73a9d893 with #13412
-f6 merged in (899e1c8b). It is not pushed and will be rebased onto the main that merges #13412.
+Written before the code and before any run. Nothing here was run on the base. It was written on a local base, main 73a9d893
+with #13412 f6 merged in (899e1c8b), which was never pushed. The four commits were then rebased unchanged onto main 9177c76c,
+which holds #13423 (0814377e), the bounded read that replaced #13412. The predicted values below do not change.
 
 Slice 1 changes the readers and the shared contract, and no worker. It follows lab/9388/SLICE-PLAN.md (sha256 34fb7686…),
 with these decisions:
@@ -73,7 +74,7 @@ CLI result smoke (update-linux-package-result.smoke.ts):
 
 - R1: 73 parse cases, 0 wrong.
 - R5: sentencePairs' failure list gains busy, so it compares 1 more pair, with unequal 0.
-- The other cells don't change. The suite stays at 12 cells, 12 passed (with f6's R15).
+- The other cells don't change. The suite stays at 12 cells, 12 passed (with #13423's R15).
 
 Window (app-update.test.ts):
 
@@ -84,5 +85,6 @@ Window (app-update.test.ts):
 
 ## Changeset
 
-@cotal-ai/desktop, @cotal-ai/cli and cotal-ai patch, from the plan. Its headline is "On Linux, the app and `cotal update` can
+@cotal-ai/desktop, @cotal-ai/cli and cotal-ai patch, from the plan, in two files: the window's names @cotal-ai/desktop and
+cotal-ai, and the command line's names @cotal-ai/cli and cotal-ai. The version step consumes both through cotal-ai. Its headline is "On Linux, the app and `cotal update` can
 now show that an update didn't run because another software update was running." No worker writes busy yet. Slice 2 does.
