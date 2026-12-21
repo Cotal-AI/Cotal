@@ -491,14 +491,19 @@ writeFileSync(standInFile, STAND_IN, { mode: 0o755 });
 const mvWrapperFile = join(scratch, "mv-wrapper");
 writeFileSync(mvWrapperFile, MV_WRAPPER, { mode: 0o755 });
 /** /usr/sbin/chmod for W102 and W103, found before the real /usr/bin/chmod on the worker's PATH. For a call on the lock it logs
- *  yes or no: whether the calling worker then holds a descriptor on the lock. Every call runs the real chmod. */
+ *  `<open>:<before>><after>`: yes or no for whether the calling worker then holds a descriptor on the lock, and the lock's octal
+ *  mode just before and just after the real chmod. Every call runs the real chmod, and the stand-in exits with its status. */
 const CHMOD_STAND_IN = String.raw`#!/bin/bash
-if [[ ${"$"}{@: -1} == /var/lib/cotal-package-update/lock ]]; then
-  open=no
-  for fd in /proc/$PPID/fd/*; do [[ $(readlink "$fd" 2>/dev/null) == /var/lib/cotal-package-update/lock ]] && open=yes; done
-  printf '%s\n' "$open" >> /run/chmod.log
-fi
-exec /usr/bin/chmod "$@"
+lock=/var/lib/cotal-package-update/lock
+if [[ ${"$"}{@: -1} != "$lock" ]]; then exec /usr/bin/chmod "$@"; fi
+open=no
+for fd in /proc/$PPID/fd/*; do [[ $(readlink "$fd" 2>/dev/null) == "$lock" ]] && open=yes; done
+before=$(stat -c %a -- "$lock" 2>/dev/null || echo none)
+/usr/bin/chmod "$@"
+status=$?
+after=$(stat -c %a -- "$lock" 2>/dev/null || echo none)
+printf '%s:%s>%s\n' "$open" "$before" "$after" >> /run/chmod.log
+exit "$status"
 `;
 const chmodStandInFile = join(scratch, "chmod-stand-in");
 writeFileSync(chmodStandInFile, CHMOD_STAND_IN, { mode: 0o755 });
@@ -1710,7 +1715,7 @@ try {
     if (r.status === null) return "the worker run did not end";
     const log = chmodLog(box), lock = lockStat(box), same = sameFile(box);
     console.log(`  COUNT lock_narrowed_first exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")} same_file=${same ? 1 : 0}`);
-    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "no,yes" && lock === "600 root:root" && same;
+    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "no:644>600,yes:600>600" && lock === "600 root:root" && same;
   });
   inBoxWhy(names.w103, box => {
     const absent = shell(box, `stat ${LOCK}`).status !== 0;
@@ -1720,7 +1725,7 @@ try {
     if (r.status === null) return "the worker run did not end";
     const log = chmodLog(box), lock = lockStat(box);
     console.log(`  COUNT lock_created absent_before=${absent ? 1 : 0} exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")}`);
-    return absent && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "yes" && lock === "600 root:root";
+    return absent && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "yes:600>600" && lock === "600 root:root";
   });
   for (const [name, late, label] of [[names.w74, "drift", "drift_before_install"], [names.w75, "drift-fails", "drift_read_fails"]] as const) {
     inBoxWhy(name, box => {
