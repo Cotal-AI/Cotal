@@ -16,20 +16,15 @@ const THINKING_SUMMARIES = { showThinkingSummaries: true };
  *  claude reads `--effort ultracode` as xhigh plus ultracode, and a later `--effort` cancels it. */
 const CLAUDE_MODE_SETTINGS: Readonly<Record<string, string>> = { fast: "fastMode", ultracode: "ultracode" };
 
-/**
- * The permission flags. `askPermissions` launches in Claude's `default` mode, which asks before a tool
- * runs, so its prompts reach the agent endpoint. Otherwise a managed seat (marked by `cwd`) bypasses
- * prompts: nobody sits at its terminal, and a seat whose first mesh tool call stalled on a prompt
- * looked dead to its peers. The operator's own permission option replaces that default, and a
- * foreground launch keeps Claude's own mode, answered in the operator's terminal.
- */
+/** Managed seats use Claude's Auto checks unless the operator chooses a mode. A foreground
+ *  launch leaves the choice to Claude. The structured launcher has its own permission policy. */
 function permissionArgs(opts: LaunchOpts, passthrough: Passthrough): string[] {
   const own = passthrough.find(([k]) => PERMISSION_KEYS.includes(k));
   if (opts.askPermissions) {
     if (own) throw new Error(`claude connector: askPermissions sets --permission-mode default, and the launch options set ${own[0]} too; pass one of them`);
     return ["--permission-mode", "default"];
   }
-  return opts.cwd && !own ? ["--permission-mode", "bypassPermissions"] : [];
+  return opts.cwd && !own ? ["--permission-mode", "auto"] : [];
 }
 
 /** The settings that set the launch's modes. A mode turned off is written as false, so a setting the
