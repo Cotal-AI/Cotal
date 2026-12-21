@@ -1060,28 +1060,34 @@ async function runCell23(root: string): Promise<void> {
  *  an interrupted cut. The control is in the cell: both runs raise the same error from the same
  *  step, and only the observation differs. */
 async function runCell25(root: string): Promise<void> {
+  // ONE error string for both runs, from one step, so the only difference between them is what the
+  // probe observed. A different message in each would leave the outcome explainable by the text.
+  const stopError = "stopping the manager failed";
   const stillUp = await runScriptedCut(root, "cell25-stop-threw-alive", "cut_stop_alive", {
     restore: async () => ({ running: true, responderBound: true }),
     recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
-    stopThrows: "reading the manager instance record failed",
+    stopThrows: stopError,
     sourceAnswers: true,
   });
   const stayLine = legacyStayLine("cut_stop_alive", "0.205.1");
   const stillUpOk = stillUp.out.kind === "stayed" && stillUp.out.stops === 0 &&
     stillUp.out.userLine === stayLine && stillUp.order.includes("probe-source") &&
+    (stillUp.out.detail ?? "").includes("it is still answering") &&
+    (stillUp.out.detail ?? "").includes(stopError) &&
     !stillUp.order.includes("recover") && !stillUp.order.includes("start-candidate") &&
     stillUp.order.includes("release") && stillUp.out.deliveryRestarted === true;
 
   const gone = await runScriptedCut(root, "cell25-stop-threw-gone", "cut_stop_gone", {
     restore: async () => ({ running: true, responderBound: true }),
     recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
-    stopThrows: "clearing the manager artifacts failed after the process was killed",
+    stopThrows: stopError,
     sourceAnswers: false,
   });
   const goneOk = gone.out.kind === "interrupted" && gone.out.reason === "post-stop-failure" &&
     gone.out.userLine !== legacyStayLine("cut_stop_gone", "0.205.1") &&
     gone.order.includes("probe-source") && gone.order.includes("recover") &&
-    !gone.order.includes("start-candidate");
+    !gone.order.includes("start-candidate") && cutoverOutcomeOk(gone.out) === false &&
+    cutoverOutcomeOk(stillUp.out) === true;
 
   record(
     "caller-observes-whether-the-source-manager-is-gone-after-a-failed-stop",
@@ -1098,12 +1104,14 @@ async function runCell26(root: string): Promise<void> {
     commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
   });
   const threwOk = threw.kind === "stayed" && threw.deliveryDown === true &&
-    threw.deliveryRestarted === false && (threw.detail ?? "").includes("delivery did not come back");
+    threw.deliveryRestarted === false && (threw.detail ?? "").includes("delivery did not come back") &&
+    cutoverOutcomeOk(threw) === false;
 
   const reportedDown = await runScriptedCutDown(root, "cell26-release-down", "cut_rel_down_pre", { running: false }, {
     commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
   });
-  const downOk = reportedDown.kind === "stayed" && reportedDown.deliveryDown === true;
+  const downOk = reportedDown.kind === "stayed" && reportedDown.deliveryDown === true &&
+    cutoverOutcomeOk(reportedDown) === false;
 
   // The throwing release through the OUTER catch, which is the path that used to lose it: the
   // release handle is cleared before the await, so the catch found nothing left to report.
@@ -1121,7 +1129,7 @@ async function runCell26(root: string): Promise<void> {
   });
   const controlOk = [up, upOuter].every((out) =>
     out.kind === "stayed" && out.deliveryDown === undefined && out.deliveryRestarted === true &&
-    !(out.detail ?? "").includes("did not come back"));
+    cutoverOutcomeOk(out) === true && !(out.detail ?? "").includes("did not come back"));
 
   record(
     "caller-reads-a-thrown-delivery-release-as-delivery-down",
@@ -1139,7 +1147,8 @@ async function runCell27(root: string): Promise<void> {
   const auth = await runScriptedCutDown(root, "cell27-auth-unbound", "cut_unbound_auth", unbound, {
     commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
   });
-  const authOk = auth.kind === "stayed" && auth.deliveryDown === true && auth.deliveryRestarted === false;
+  const authOk = auth.kind === "stayed" && auth.deliveryDown === true &&
+    auth.deliveryRestarted === false && cutoverOutcomeOk(auth) === false;
 
   const open = await runScriptedCutDown(root, "cell27-open-unbound", "cut_unbound_open", unbound, {
     commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
@@ -1147,7 +1156,8 @@ async function runCell27(root: string): Promise<void> {
   // `detail` naming the commit refusal is what proves the open run reached the fence at all: an
   // open cut refused by its broker proof never releases one, and would pass this cell for free.
   const openOk = open.kind === "stayed" && open.deliveryDown === undefined &&
-    open.deliveryRestarted === true && (open.detail ?? "").includes("commit-preservation refused");
+    open.deliveryRestarted === true && cutoverOutcomeOk(open) === true &&
+    (open.detail ?? "").includes("commit-preservation refused");
 
   // The grading rule itself, over every shape a release can produce, so the two runs above cannot
   // be passing for a reason other than the one they name.
@@ -1332,12 +1342,20 @@ async function runCell30(root: string): Promise<void> {
     const deps = buildLiveCutoverDeps(managers[0]!, target, "pidfile", live.auth, live.sourceEpoch);
 
     const whileUp = await deps.sourceManagerAnswers();
+    // The same live Manager read for a DIFFERENT generation. A probe that answered "yes" to any
+    // Manager would report a stay over a host whose replacement is the one answering.
+    const otherEpoch = buildLiveCutoverDeps(managers[0]!, target, "pidfile", live.auth, live.sourceEpoch + 1);
+    const wrongEpoch = await otherEpoch.sourceManagerAnswers();
     await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space: "cut_probe" }).catch(() => {});
     // The fixture stops its endpoint when the stand-in exits, so a second probe reads silence.
     await new Promise((done) => setTimeout(done, 1_000));
     const whileDown = await deps.sourceManagerAnswers();
 
-    record(name, whileUp === true && whileDown === false, `answersWhileUp=${whileUp} answersWhileDown=${whileDown} sourceEpoch=${live.sourceEpoch}`);
+    record(
+      name,
+      whileUp === true && wrongEpoch === false && whileDown === false,
+      `answersWhileUp=${whileUp} answersAtOtherEpoch=${wrongEpoch} answersWhileDown=${whileDown} sourceEpoch=${live.sourceEpoch}`,
+    );
   } catch (error) {
     noteNotReached(name, `live-probe:${error instanceof Error ? error.message : String(error)}`);
   } finally {
