@@ -163,6 +163,20 @@
  *      download, the download, and the decision again before the install), counted from the stand-in's own record of each call
  *      it was invoked for. Every one names the run's own folder as its logdir: the folder the call ran in, a fresh one under
  *      /tmp, gone once the run ends. This rig has no real DNF5, so whether DNF5 honours the option is not shown here.
+ * W80's state reached by a real worker rather than seeded. /usr/bin/mv is a wrapper (the worker's PATH is fixed, so it must be
+ * there): it runs the real mv, moved to /usr/bin/mv.real, and logs each call. When the destination is runs/<INVOCATION_ID>.json
+ * and that file now holds "state":"ended" and "outcome":"installed", it logs a match, and with WRAPPER_KILL_WORKER set it sends
+ * SIGKILL to the worker (/run/worker.pid, as STANDIN_KILL_WORKER does) and logs the kill. R is the run installed under the
+ * wrapper, P the prior verified install. Predictions, as literals:
+ *  W96 control: the wrapper with no kill. A plain install of 0.207.0 exits 0, installs once, and R's run file reads ended,
+ *      installed, stage install, changed yes; last-install.json and last-installed.json both name R. The wrapper logged at
+ *      least one call, exactly one match naming R's run file, and no kill;
+ *  W97 control: after P, the wrapper kills the worker after R's record is renamed into place (R installs 0.208.0). The worker
+ *      exits 137, with exactly one install; R's run file reads ended, installed, stage install, changed yes; last-install.json
+ *      names R and last-installed.json still names P. The wrapper logged exactly one match and exactly one kill, both naming
+ *      R's run file, and R's last logged call is that run file. A plain install after it, offering 0.209.0, ends `refused
+ *      unresolved` at check, changed no, nothing downloaded or installed, both pointers and R's run file byte for byte as
+ *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -201,7 +215,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 100;
+const EXPECTED_CELLS = 102;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -411,9 +425,25 @@ printf 'unrecognized\n' >> /run/standin.events
 exit 1
 `;
 
+/** /usr/bin/mv for W96 and W97: the real mv, then a log line per call, a match line for this run's ended installed record, and
+ *  with WRAPPER_KILL_WORKER the worker's SIGKILL right after that rename. */
+const MV_WRAPPER = String.raw`#!/bin/bash
+/usr/bin/mv.real "$@" || exit
+dest=${"$"}{@: -1}
+printf 'call %s\n' "$dest" >> /run/mv.log
+if [[ -n ${"$"}{INVOCATION_ID:-} && $dest == /var/lib/cotal-package-update/runs/$INVOCATION_ID.json ]] &&
+   grep -qF '"state":"ended"' "$dest" && grep -qF '"outcome":"installed"' "$dest"; then
+  printf 'match %s\n' "$dest" >> /run/mv.log
+  if [[ -n ${"$"}{WRAPPER_KILL_WORKER:-} ]]; then printf 'kill %s\n' "$dest" >> /run/mv.log; kill -KILL "$(cat /run/worker.pid)"; fi
+fi
+exit 0
+`;
+
 const scratch = mkdtempSync(join(tmpdir(), "linux-package-worker-"));
 const standInFile = join(scratch, "stand-in");
 writeFileSync(standInFile, STAND_IN, { mode: 0o755 });
+const mvWrapperFile = join(scratch, "mv-wrapper");
+writeFileSync(mvWrapperFile, MV_WRAPPER, { mode: 0o755 });
 
 const docker = (args: readonly string[], timeout = 120_000) => spawnSync("docker", args, { encoding: "utf8", timeout });
 
@@ -571,6 +601,8 @@ const names = {
   w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
   w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
   w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
+  w96: "with an mv wrapper that kills nothing, a plain install ends installed and both pointers name its run",
+  w97: "a worker killed right after its ended installed record is renamed leaves last-installed on the run before, and a plain install refuses unresolved",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -1365,6 +1397,67 @@ try {
     const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
     console.log(`  COUNT stopped_before_install_not_gated exit=${r.status} downloads=${downloads} installs=${installs}`);
     return r.status === 0 && installs === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
+  });
+  // W96 and W97: the mv wrapper in place of /usr/bin/mv, its log emptied, so its counts are this cell's runs only.
+  const withMvWrapper = (box: Box): boolean =>
+    docker(["cp", mvWrapperFile, `${box.id}:/run/mv-wrapper`]).status === 0 &&
+    shell(box, "/usr/bin/mv /usr/bin/mv /usr/bin/mv.real && install -m 755 /run/mv-wrapper /usr/bin/mv && : > /run/mv.log").status === 0;
+  const mvLog = (box: Box): readonly string[] => (raw(box, "/run/mv.log") ?? "").split("\n").filter(entry => entry !== "");
+  const mvCount = (log: readonly string[], kind: string, path?: string): number =>
+    log.filter(entry => path ? entry === `${kind} ${path}` : entry.startsWith(`${kind} `)).length;
+  /** W96's control: with the wrapper and no kill, a plain install of 0.207.0 ends installed and both pointers name its run. */
+  const wrapperControl = (box: Box): boolean | string => {
+    if (!withMvWrapper(box)) return "the mv wrapper could not be installed";
+    const e0 = eventsNow(box);
+    const r = runId();
+    const ran = work(box, "install", r);
+    if (ran.status === null) return "the worker run did not end";
+    const installs = count(eventsNow(box), "install") - count(e0, "install");
+    const log = mvLog(box), file = `${STATE}/runs/${r}.json`;
+    const calls = mvCount(log, "call"), matches = mvCount(log, "match"), matchR = mvCount(log, "match", file), kills = mvCount(log, "kill");
+    const installed = ended(runFile(box, r), "installed", null, "install", "yes");
+    const both = POINTERS.every(name => pointerNames(json(box, `${STATE}/${name}`), r));
+    console.log(`  COUNT mv_wrapper_no_kill exit=${ran.status} installs=${installs} installed=${installed ? 1 : 0} pointers_name_run=${both ? 1 : 0} calls=${calls} matches=${matches} match_run=${matchR} kills=${kills}`);
+    return ran.status === 0 && installs === 1 && installed && both && calls >= 1 && matches === 1 && matchR === 1 && kills === 0;
+  };
+  inBoxWhy(names.w96, wrapperControl);
+  inBoxWhy(names.w97, box => {
+    const p = provenP(box);
+    if (!p) return NO_P;
+    if (!withMvWrapper(box)) return "the mv wrapper could not be installed";
+    const e0 = eventsNow(box);
+    const r = runId();
+    const killed = work(box, "install", r, { STANDIN_CANDIDATE: "0.208.0", WRAPPER_KILL_WORKER: "1" });
+    // The wrapper, a child of the worker, keeps the lock's descriptor until it exits; wait for the lock, as unresolvedU does.
+    if (shell(box, `for i in $(seq 1 100); do flock -n ${STATE}/lock true && exit 0; sleep 0.1; done; exit 1`).status !== 0) return "the install lock was not freed";
+    const rInstalls = count(eventsNow(box), "install") - count(e0, "install");
+    const file = `${STATE}/runs/${r}.json`, log = mvLog(box);
+    const matches = mvCount(log, "match"), matchR = mvCount(log, "match", file), kills = mvCount(log, "kill"), killR = mvCount(log, "kill", file);
+    const lastCall = log.filter(entry => entry.startsWith("call ")).at(-1);
+    const installedR = ended(runFile(box, r), "installed", null, "install", "yes");
+    const lagging = pointerNames(json(box, `${STATE}/last-install.json`), r) && pointerNames(json(box, `${STATE}/last-installed.json`), p);
+    console.log(`  COUNT mv_wrapper_kill exit=${killed.status ?? "none"} installs=${rInstalls} installed=${installedR ? 1 : 0} last_install_names_run=${pointerNames(json(box, `${STATE}/last-install.json`), r) ? 1 : 0} last_installed_names_p=${pointerNames(json(box, `${STATE}/last-installed.json`), p) ? 1 : 0} matches=${matches} match_run=${matchR} kills=${kills} kill_run=${killR} last_call_is_run=${lastCall === `call ${file}` ? 1 : 0}`);
+    const reached = killed.status === 137 && rInstalls === 1 && installedR && lagging && matches === 1 && matchR === 1 && kills === 1 && killR === 1 &&
+      lastCall === `call ${file}`;
+    if (!reached) return false;
+    const before = records(box, r);
+    const e1 = eventsNow(box);
+    const id = runId();
+    const after = work(box, "install", id, AFTER_U);
+    if (after.status === null) return "the worker run did not end";
+    const e2 = eventsNow(box);
+    const installs = count(e2, "install") - count(e1, "install"), downloads = count(e2, "download") - count(e1, "download");
+    const unchanged = records(box, r).every((text, i) => text === before[i]);
+    const terminal = ended(runFile(box, id), "refused", "unresolved", "check", "no");
+    const logAfter = mvLog(box);
+    const stillOnce = mvCount(logAfter, "match") === 1 && mvCount(logAfter, "kill") === 1;
+    console.log(`  COUNT mv_wrapper_kill_then_install exit=${after.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0} match_kill_still_once=${stillOnce ? 1 : 0}`);
+    if (!(terminal && installs === 0 && downloads === 0 && unchanged && stillOnce)) return false;
+    // W96's control, in its own container: the same wrapper without the kill changes nothing.
+    const control = prepare();
+    if (!control) return "the control's container could not be prepared";
+    const controlled = wrapperControl(control);
+    return typeof controlled === "string" ? `the control: ${controlled}` : controlled;
   });
   for (const [name, late, label] of [[names.w74, "drift", "drift_before_install"], [names.w75, "drift-fails", "drift_read_fails"]] as const) {
     inBoxWhy(name, box => {
