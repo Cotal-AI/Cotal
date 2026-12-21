@@ -658,7 +658,12 @@ Move the file aside so Cotal can create the folder when it next saves configurat
 
 On Linux and macOS, an installed CLI keeps `extensions/` and `seed/` under
 `installs/<sha256>/sets/<version>/cotal/` in the configuration directory above. The hash identifies
-the logical CLI entry path. Spaces and projects using that installation share its stores.
+the logical CLI entry path after known installer version and cache segments are made stable. This
+keeps one installation identity across pnpm global versions, `npx` cache entries, and Node versions
+managed by nvm, fnm, or asdf. When an older release wrote the same installation under its raw entry
+path, reconciliation accepts one newest protected lineage and migrates its complete connector state.
+It refuses an unreadable or ambiguous lineage before writing a new set. Spaces and projects using
+that installation share its stores.
 `cotal ext root` prints the extension prefix, including before its first seed, without creating it.
 The first `cotal ext seed` keeps extensions already installed in that prefix.
 A new version reads its retained predecessor until reconciliation copies and selects a new set.
