@@ -43,7 +43,7 @@ export { pinnedPath } from "./desktop-path.js";
 export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-win32.js";
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
-import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
+import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile, startupRecoveryReceiptLockFile } from "./startup-recovery.js";
 import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked } from "./install-source-edit.js";
 import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
 import { finishNativeInstall, installNativeSource, pendingNativeInstall, resumeNativeInstall } from "./install-native-intent.js";
@@ -679,13 +679,21 @@ export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daem
   return true;
 }
 
-/** Read the native registration without creating a unit, including when its receipt was lost. */
-export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string): "absent" | "present" | "unavailable" {
+/**
+ * Read the native registration without creating a unit, including when its receipt was lost. With `observe`, on Linux, it moves
+ * nothing: it refuses on a parked receipt instead of restoring it, and while another live process holds the startup-recovery
+ * lock, which a recovery can hold with neither receipt in place. A stale recovery lock does not refuse.
+ */
+export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string, observe = false): "absent" | "present" | "unavailable" {
   if (process.platform !== "linux") {
     const plan = planInstall(paths, daemonHome);
     return plan.alreadyInstalled || plan.recovered ? "present" : "absent";
   }
-  assertNoServiceRepair(paths);
+  assertNoServiceRepair(paths, undefined, observe ? "observe" : false);
+  if (observe) {
+    const recovery = inspectLock(startupRecoveryReceiptLockFile(paths));
+    if (recovery.state === "active" && recovery.owner.pid !== process.pid) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
+  }
   const name = daemonUnitName(daemonHome);
   const path = join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
   try { lstatSync(path); return "present"; }

@@ -1,7 +1,6 @@
 /** The desktop shell's bounded stdio adapter. It holds no login session or broker credentials. */
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { join } from "node:path";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
@@ -10,11 +9,10 @@ import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMe
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
-import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, daemonUnitName, daemonUserServiceEnv } from "./endpoint.js";
-import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
+import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
+import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
-import { startupRecoveryParkedReceiptFile, startupRecoveryReceiptLockFile } from "./startup-recovery.js";
-import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
+import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
@@ -200,21 +198,15 @@ function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTar
 }
 
 /**
- * Whether a status read has shown that no service is set up: no service receipt, none parked by startup recovery and no
- * recovery lock, and no unit file at the path install writes. Linux only; any read that fails, or any other platform, shows
- * nothing.
+ * Whether nativeDaemonPresence (install.ts), in its observe mode, finds no service: no unit file at install's path and the user
+ * manager reporting the unit not found, with no repair, parked receipt or startup recovery under way. Linux only; any other
+ * answer, a throw included, shows nothing. On a status read with no receipt this asks the user manager up to twice: for its unit
+ * directory (2 s bound) and for the unit's LoadState (3 s bound).
  */
 function noServiceShown(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean {
   if (process.platform !== "linux") return false;
-  const absent = (path: string): boolean => {
-    try { lstatSync(path); return false; }
-    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
-  };
-  try {
-    if (!absent(unitReceiptFile(target.paths)) || !absent(startupRecoveryParkedReceiptFile(target.paths))
-      || !absent(startupRecoveryReceiptLockFile(target.paths))) return false;
-    return absent(join(systemdUserUnitDirectory(daemonUserServiceEnv()), daemonUnitName(target.home)));
-  } catch { return false; }
+  try { return nativeDaemonPresence(target.paths, target.home, true) === "absent"; }
+  catch { return false; }
 }
 
 /** True only when the person stopped the service. A disabled unit on its own is not enough. */
@@ -984,8 +976,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     const stoppedService = installation === true;
-    // A status read marks installed false only when it has shown no service receipt, none parked or being parked by startup
-    // recovery, and no service unit.
+    // A status read marks installed false only with no service receipt, and nativeDaemonPresence (install.ts) finding no service.
     const noService = statusRead && code === "NOT_RUNNING" && target !== undefined && installation === false && noServiceShown(target);
     const stoppedByYou = stoppedService && statusRead && target !== undefined && intentionalStop(target);
     const stoppedAccount = stoppedService && statusRead ? stoppedServiceAccountDetail(target?.home) : undefined;

@@ -520,6 +520,9 @@ try {
 
 // First prove that the real installed-service path can reach an answering foreground daemon.
 const control = isolated("control");
+// The user manager reports a unit with no unit file as not found, as systemd does, so the first status read finds no service.
+const controlContext = JSON.parse(readFileSync(join(control.dir, "context.json"), "utf8"));
+writeFileSync(join(control.dir, "context.json"), JSON.stringify({ ...controlContext, observeMissingUnit: true }), { mode: 0o600 });
 const absent = await request(control, "status");
 assert.equal(absent.error?.code, "NOT_RUNNING");
 assert.equal(absent.error?.message, "The background service is not running on this computer. Choose Start service to set it up and start it.");
@@ -545,10 +548,10 @@ try {
   assert.equal(ready.result?.status.pid, daemon.pid);
   checkInstallation(control);
   const before = operations(control.calls);
-  // The preceding status read found no receipt, so it asked the user manager for its unit directory to show no unit is there.
-  // Install searches for a receipt-less source, then plans the new unit. Each lookup resolves the
+  // The preceding status read found no receipt, so install's presence check asked the user manager for its unit directory and
+  // the unit's LoadState. Install searches for a receipt-less source, then plans the new unit. Each lookup resolves the
   // user manager's directory before any service effect.
-  assert.deepEqual(before, ["directory-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+  assert.deepEqual(before, ["directory-read", "unit-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   const alreadyRunning = await request(control, "install");
   assert.equal(alreadyRunning.ok, true);
   // An answering daemon only needs recorded-service validation, not a new install plan.

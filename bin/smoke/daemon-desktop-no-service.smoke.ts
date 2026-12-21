@@ -1,6 +1,8 @@
-/** The desktop bridge's refusal when no service answers: a status read marks installed false only when it has shown no service. */
+/** The desktop bridge's refusal when no service answers: a status read marks installed false only when install's own presence check finds no service. */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
@@ -13,29 +15,52 @@ if (process.platform !== "linux") skipSuite("daemon-desktop-no-service: Linux ru
 const root = mkdtempSync(join(tmpdir(), "cotal-no-service-"));
 const fixture = readFileSync(new URL("fixtures/daemon-systemd-tool.mjs", import.meta.url), "utf8");
 const savedPath = process.env.PATH, savedFixture = process.env.DAEMON_UNIT_FIXTURE;
+// The shipped lock, loaded in a child that holds it: the same module install and startup recovery take their locks with.
+const advisoryLock = createRequire(import.meta.url).resolve("@cotal-ai/core/advisory-lock");
 
-type Setup = { receipt?: boolean; stoppedByYou?: boolean; unitFile?: boolean; parked?: boolean; recoveryLock?: boolean; unitFolderUnreadable?: boolean };
+type Setup = {
+  receipt?: boolean; stoppedByYou?: boolean; unitFile?: boolean; parked?: boolean; unitFolderUnreadable?: boolean;
+  loaded?: boolean; unitReadFails?: boolean;
+};
 
 /**
  * A daemon home of its own, whose runtime folder does not exist, so no daemon answers and every read is NOT_RUNNING. The shared
  * systemd fixture answers `systemctl --user show-environment` with this row's own config folder, so the unit folder install
- * uses is `<row>/config/systemd/user`, and the unit is the one install names for this daemon home. The home is the row's own, so
- * no account outside the row is read.
+ * uses is `<row>/config/systemd/user`, and the unit is the one install names for this daemon home. Unless the row says the unit
+ * is loaded, `observeMissingUnit` makes the fixture read LoadState `not-found` while no unit file exists; a row whose unit read
+ * fails leaves the unit out of the fixture's list, so it refuses the read. The home is the row's own, so no account outside the
+ * row is read.
  */
 function home(name: string, setup: Setup): { paths: DaemonPaths; home: string; unitFolder: string } {
   const dir = join(root, name), state = join(dir, "daemon"), config = join(dir, "config"), unitFolder = join(config, "systemd", "user");
   for (const folder of [state, unitFolder, join(dir, "native")]) mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const context = join(dir, "context.json");
-  writeFileSync(context, JSON.stringify({ home: dir, config, calls: join(dir, "calls.jsonl"), units: [daemonUnitName(dir)] }), { mode: 0o600 });
+  const unit = daemonUnitName(dir), unitPath = join(unitFolder, unit);
+  writeFileSync(join(dir, "context.json"), JSON.stringify({ home: dir, config, calls: join(dir, "calls.jsonl"),
+    units: setup.unitReadFails ? [] : [unit], ...(setup.loaded ? {} : { observeMissingUnit: true }) }), { mode: 0o600 });
   writeFileSync(join(dir, "native", "systemctl"), `#!${process.execPath}\n${fixture}`, { mode: 0o700 });
-  const unitPath = join(unitFolder, daemonUnitName(dir));
-  if (setup.receipt) writeReceipt({ state }, { v: 1, unit: daemonUnitName(dir), unitPath, unitSha256: "0".repeat(64), installedAt: "2026-12-01T00:00:00.000Z" });
+  if (setup.receipt) writeReceipt({ state }, { v: 1, unit, unitPath, unitSha256: "0".repeat(64), installedAt: "2026-12-01T00:00:00.000Z" });
   if (setup.stoppedByYou) writeFileSync(join(state, "service-stopped-by-you"), "stopped\n", { mode: 0o600 });
   if (setup.unitFile) writeFileSync(unitPath, "[Unit]\n", { mode: 0o600 });
   if (setup.parked) writeFileSync(join(state, "service-startup-recovery.json"), "{}\n", { mode: 0o600 });
-  if (setup.recoveryLock) writeFileSync(join(state, "service-startup-recovery.lock"), "{}\n", { mode: 0o600 });
   const runtime = join(dir, "rt");
   return { paths: { dir: runtime, socket: join(runtime, "daemon.sock"), state, lock: join(state, "daemon.lock") }, home: dir, unitFolder };
+}
+
+/** A child process that takes `path` with the shipped acquireLock and holds it until it is killed. Resolves once the lock is held. */
+async function holdLock(path: string): Promise<ChildProcess> {
+  const child = spawn(process.execPath, ["--input-type=module", "-e",
+    `const { acquireLock } = await import(${JSON.stringify(advisoryLock)}); acquireLock(${JSON.stringify(path)}, { waitMs: 0 }); console.log("held"); setInterval(() => {}, 1000);`],
+  { stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout!.on("data", chunk => { if (String(chunk).includes("held")) resolve(); });
+    child.once("exit", code => reject(new Error(`the lock holder exited ${code}`)));
+  });
+  return child;
+}
+async function stop(child: ChildProcess): Promise<void> {
+  const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+  child.kill("SIGKILL");
+  await exited;
 }
 
 /** One request through the bridge, with this row's fixture first on PATH and this row's daemon home. */
@@ -60,6 +85,7 @@ async function ask(request: object, target: { paths: DaemonPaths; home: string }
 }
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const notRunning = (reply: { code?: string; detail?: unknown }, detail: unknown) => reply.code === "NOT_RUNNING" && same(reply.detail, detail);
 try {
   const unreadable = home("unit-folder-unreadable", {});
   chmodSync(unreadable.unitFolder, 0o000);
@@ -72,25 +98,41 @@ try {
   const parked = await ask({ op: "status" }, home("parked", { parked: true }));
   const folderUnreadable = await ask({ op: "status" }, unreadable);
   chmodSync(unreadable.unitFolder, 0o700);
-  const locked = await ask({ op: "status" }, home("recovery-lock", { recoveryLock: true }));
+  const loaded = await ask({ op: "status" }, home("unit-loaded", { loaded: true }));
+  const repairHome = home("repair-lock", {});
+  const repairHolder = await holdLock(join(repairHome.paths.state, "service-repair.lock"));
+  const repairHeld = await ask({ op: "status" }, repairHome).finally(() => stop(repairHolder));
+  const readFails = await ask({ op: "status" }, home("unit-read-fails", { unitReadFails: true }));
+  const recoveryHome = home("recovery-lock", {});
+  const recoveryLock = join(recoveryHome.paths.state, "service-startup-recovery.lock");
+  const recoveryHolder = await holdLock(recoveryLock);
+  const recoveryHeld = await ask({ op: "status" }, recoveryHome);
+  await stop(recoveryHolder);
+  const staleLeft = existsSync(recoveryLock);
+  const recoveryStale = await ask({ op: "status" }, recoveryHome);
   const rows = [
-    ["status_no_receipt", absent.code === "NOT_RUNNING" && same(absent.detail, { installed: false })
+    ["status_no_receipt", notRunning(absent, { installed: false })
       && absent.message === "The background service is not running on this computer. Choose Start service to set it up and start it."],
-    ["status_receipt", installed.code === "NOT_RUNNING" && same(installed.detail, { installed: true })
-      && byYou.code === "NOT_RUNNING" && same(byYou.detail, { installed: true, stopped: "by-you" })],
-    ["target_unresolved", unresolved.code === "NOT_RUNNING" && unresolved.detail === undefined],
-    ["name_no_receipt", named.code === "NOT_RUNNING" && named.detail === undefined],
-    ["unit_present", unitPresent.code === "NOT_RUNNING" && unitPresent.detail === undefined],
-    ["parked_receipt", parked.code === "NOT_RUNNING" && parked.detail === undefined],
-    ["unit_folder_unreadable", folderUnreadable.code === "NOT_RUNNING" && folderUnreadable.detail === undefined],
-    ["recovery_lock_present", locked.code === "NOT_RUNNING" && locked.detail === undefined],
+    ["status_receipt", notRunning(installed, { installed: true }) && notRunning(byYou, { installed: true, stopped: "by-you" })],
+    ["target_unresolved", notRunning(unresolved, undefined)],
+    ["name_no_receipt", notRunning(named, undefined)],
+    ["unit_present", notRunning(unitPresent, undefined)],
+    ["parked_receipt", notRunning(parked, undefined)],
+    ["unit_folder_unreadable", notRunning(folderUnreadable, undefined)],
+    ["unit_loaded", notRunning(loaded, undefined)],
+    ["repair_lock_held", notRunning(repairHeld, undefined)],
+    ["load_state_read_fails", notRunning(readFails, undefined)],
+    ["recovery_lock_held", notRunning(recoveryHeld, undefined)],
+    ["recovery_lock_stale", staleLeft && notRunning(recoveryStale, { installed: false })],
   ] as const;
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
   console.log(`  COUNT bridge_no_service rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
   for (const [label, reply] of [["status_no_receipt", absent], ["status_receipt", installed], ["status_stopped_by_you", byYou], ["target_unresolved", unresolved],
-    ["name_no_receipt", named], ["unit_present", unitPresent], ["parked_receipt", parked], ["unit_folder_unreadable", folderUnreadable], ["recovery_lock_present", locked]] as const) {
+    ["name_no_receipt", named], ["unit_present", unitPresent], ["parked_receipt", parked], ["unit_folder_unreadable", folderUnreadable], ["unit_loaded", loaded],
+    ["repair_lock_held", repairHeld], ["load_state_read_fails", readFails], ["recovery_lock_held", recoveryHeld], ["recovery_lock_stale", recoveryStale]] as const) {
     console.log(`  ${label}: ${JSON.stringify(reply)}`);
   }
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 8, wrong: [] });
+  console.log(`  stale recovery lock file left: ${staleLeft}`);
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 12, wrong: [] });
   console.log("daemon-desktop-no-service: passed");
 } finally { rmSync(root, { recursive: true, force: true }); }
