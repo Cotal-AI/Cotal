@@ -307,19 +307,22 @@ async function waitForCandidateManagerReady(
   }
 }
 
-/** The running delivery member of this folder's stack, when its journal names one for `space`.
+const DELIVERY_RECORD_REMEDY = "run `cotal up` in this folder, which records the stack's delivery member again, then run `cotal update`";
+
+/** The delivery member of this folder's stack, when its journal names one for `space`.
  *
- *  The branch is read from the delivery record itself rather than from the Manager's stack kind. A
- *  folder can run a controller-owned delivery daemon beside a Manager that is not a controller
- *  instance, and it is the delivery record that says who owns the daemon.
+ *  WHO OWNS DELIVERY IS READ FROM THE JOURNAL ALONE, never from whether the member happens to be
+ *  running. A member whose daemon crashed, or one an earlier release's cut stopped and replaced with
+ *  an unrecorded plain daemon, is still the controller's: reading ownership from the observation
+ *  instead would hand those stacks to the plain path, which stops whatever pid record it finds and
+ *  starts a daemon the stack records nothing about. That is the disagreement between the two status
+ *  surfaces this branch exists to remove, and the state a cut now heals rather than repeats.
  *
- *  A journal member whose instance runs and whose definition cannot be read refuses here, before
- *  anything is stopped. The controller restart cannot be established without that definition, and
- *  treating a daemon the journal says the controller owns as plain local state would stop it and
- *  leave an unrecorded one in its place, which is the disagreement between the two status surfaces
- *  this branch exists to remove. Every other absence returns undefined: no controller-owned daemon
- *  is running, so the plain local-process path is the right one. */
-function runningDeliveryMember(
+ *  Undefined means the journal names no delivery member, so the controller owns no daemon here and
+ *  the plain local-process path is the right one. A named member whose instance record or definition
+ *  is missing refuses instead: its controller stop and restart cannot be established, and nothing
+ *  has been stopped at that point. */
+function stackDeliveryMember(
   root: string,
   space: string,
 ): { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot } | undefined {
@@ -327,29 +330,44 @@ function runningDeliveryMember(
   const instanceId = journal?.space === space ? journal.members.find((row) => row.role === "delivery")?.instanceId : undefined;
   if (!instanceId) return undefined;
   const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
-  if (!instance || observeServiceProcess(instance.record.value) !== "running") return undefined;
+  if (!instance)
+    throw new CommandFailure("refused", "CONFLICT", `the stack's delivery member ${instanceId} has no instance record, so its controller stop and restart could not be established and nothing was stopped`, {
+      target: { space, definition: STACK_DEFINITION.delivery, instance: instanceId },
+      remedy: DELIVERY_RECORD_REMEDY,
+    });
   const definition = serviceDefinitionStore(space).read(instance.record.value.definition);
   if (!definition)
-    throw new CommandFailure("refused", "CONFLICT", `the stack's running delivery member ${instance.name} has no readable definition, so its controller restart could not be established and nothing was stopped`, {
+    throw new CommandFailure("refused", "CONFLICT", `the stack's delivery member ${instance.name} has no readable definition, so its controller stop and restart could not be established and nothing was stopped`, {
       target: { space, definition: instance.record.value.definition, instance: instance.name },
-      remedy: "run `cotal up` in this folder, which saves a missing stack definition again, then run `cotal update`",
+      remedy: DELIVERY_RECORD_REMEDY,
     });
   return { definition, instance };
 }
 
-/** The Plane-3 fence for a delivery member the service controller owns.
+/** The Plane-3 fence for a stack whose journal names a delivery member. `ensureDelivery` is never
+ *  called here: the controller owns this daemon, so the controller stops and starts it.
  *
- *  The stop is the generic exact-PID stop, which records its own exit receipt, and the release
- *  starts that same instance again through the call that starts a stack member. The instance record
- *  follows the process across the cut, so every reader of the stack's delivery record sees the
- *  daemon that serves, and the daemon keeps the credential its recorded definition names. A stop
- *  that returns has observed the daemon gone, with or without a signal of its own, so the release
- *  starts that instance either way; a stop that could not establish the exit throws, and no release
- *  is handed back. */
+ *  The stop runs whatever the member's process shows. For a process observed gone it returns and
+ *  settles the record to `stopped`; for a foreign or unreadable one, or an exit it cannot establish,
+ *  it throws, and those throws escape. A plain delivery pid record left beside the member is then
+ *  cleared through the local stop, which signals nothing for a record whose process is gone and
+ *  removes it: that record is the daemon an earlier release's cut started outside the controller,
+ *  or a husk its crash left.
+ *
+ *  The release starts the member's own instance again, so the record names the process that serves
+ *  and the daemon keeps the credential its recorded definition names. A fence that found nothing
+ *  serving, neither a running member nor a plain record, hands back the no-op release the plain path
+ *  gives an unrecorded daemon: a cut does not start a daemon this folder was not running. */
 async function fenceControllerDelivery(
+  root: string,
+  space: string,
   member: { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot },
 ): Promise<() => Promise<void>> {
+  const ctx = { root, space };
+  const wasServing = observeServiceProcess(member.instance.record.value) === "running" || processRecorded(DELIVERY_PROCESS, ctx);
   await stopProcessService(member.definition, member.instance);
+  if (processRecorded(DELIVERY_PROCESS, ctx)) await stopLocalProcess(DELIVERY_PROCESS, ctx);
+  if (!wasServing) return async () => {};
   return async () => { await startProcessService(member.definition, { instance: member.instance.name }); };
 }
 
@@ -398,8 +416,8 @@ export function buildLiveCutoverDeps(
       return state === "idle" || state === "ready" || state === "exited";
     },
     fenceDelivery: async () => {
-      const member = runningDeliveryMember(manager.root, manager.space);
-      if (member) return await fenceControllerDelivery(member);
+      const member = stackDeliveryMember(manager.root, manager.space);
+      if (member) return await fenceControllerDelivery(manager.root, manager.space, member);
       const ctx = { root: manager.root, space: manager.space };
       if (!processRecorded(DELIVERY_PROCESS, ctx)) return async () => {};
       await stopLocalProcess(DELIVERY_PROCESS, ctx);
@@ -545,6 +563,11 @@ export async function cutoverLocalLegacyManagers(
       deps: buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch),
     });
     if (outcome.userLine) userLines.push(outcome.userLine);
+    // A stay that a throw caused says why, under the line that says the host did not move. Without
+    // it the operator of a stack whose delivery records a cut cannot read is told only that nothing
+    // happened.
+    if (outcome.refusal)
+      userLines.push(outcome.refusal.remedy ? `${outcome.refusal.message}. ${outcome.refusal.remedy}.` : `${outcome.refusal.message}.`);
     if (outcome.kind === "interrupted") ok = false;
   }
   return { ok, userLines };

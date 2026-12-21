@@ -6,6 +6,7 @@ import {
   acquireMaintenanceLock,
   BOUNDARY_HOLD_LOG,
   createBoundaryHoldLoop,
+  isCommandFailure,
   isMaintenanceError,
   readMaintenanceJournal,
   releaseMaintenanceLock,
@@ -101,6 +102,12 @@ export interface LocalLegacyCutoverOutcome {
   readonly reason?: "cap-reached" | "aborted-post-prepare" | "refused" | "custodied" | "outside-custody" | "post-stop-failure";
   readonly detail?: string;
   readonly userLine?: string;
+  /** The message, and the remedy when the error carried one, of a step that THREW before the stop
+   *  call. The stay line alone says the host did not move and not why, which leaves an operator
+   *  whose stack records a cut cannot read with nothing to act on. It is set only in that catch, so
+   *  a stay with a token reason of its own (`cap-reached`, `maintenance-lock-held`) carries none,
+   *  and never for a message naming the attempt id. */
+  readonly refusal?: { readonly message: string; readonly remedy?: string };
   readonly attemptId?: string;
   readonly newVersion?: string;
   readonly resumedLifecycleUids?: readonly string[];
@@ -482,11 +489,12 @@ export async function runLocalLegacyBoundaryCutover(
   const stayed = (
     reason: "cap-reached" | "aborted-post-prepare" | "refused",
     resolvedLift: BoundaryHoldReleaseResult,
-    extra: { detail?: string; attemptId?: string } = {},
+    extra: { detail?: string; attemptId?: string; refusal?: { message: string; remedy?: string } } = {},
   ): LocalLegacyCutoverOutcome => ({
     kind: "stayed",
     reason,
     ...(extra.detail ? { detail: extra.detail } : {}),
+    ...(extra.refusal ? { refusal: extra.refusal } : {}),
     userLine: legacyStayLine(opts.space, opts.oldVersion),
     ...(extra.attemptId ? { attemptId: extra.attemptId } : {}),
     holdsPlaced,
@@ -553,8 +561,14 @@ export async function runLocalLegacyBoundaryCutover(
       } catch { /* the release failed; the field stays false */ }
     }
     const rawDetail = error instanceof Error ? error.message : String(error);
-    const detail = currentAttemptId && rawDetail.includes(currentAttemptId) ? "cutover-step-refused" : rawDetail;
-    return stayed("refused", await finishLift(), { detail });
+    const namesAttempt = Boolean(currentAttemptId && rawDetail.includes(currentAttemptId));
+    const detail = namesAttempt ? "cutover-step-refused" : rawDetail;
+    // A message naming the attempt id is not shown: the id belongs to this cut's bookkeeping and
+    // says nothing an operator can act on.
+    const refusal = namesAttempt
+      ? undefined
+      : { message: rawDetail, ...(isCommandFailure(error) && error.remedy ? { remedy: error.remedy } : {}) };
+    return stayed("refused", await finishLift(), { detail, ...(refusal ? { refusal } : {}) });
   } finally {
     if (cutLock) {
       try { releaseMaintenanceLock(cutLock); } catch { /* ignore */ }
