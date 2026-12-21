@@ -41,7 +41,7 @@ pub(crate) struct Run {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal { Unreadable, Unrecognized }
 
-const CODES: [&str; 7] = ["opted-out", "held", "unsupported", "network", "metadata", "signature", "install"];
+const CODES: [&str; 8] = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install"];
 
 impl Run {
     /// The file's own fields, each in its closed set (v8 §3).
@@ -72,7 +72,7 @@ impl Run {
         // 4: a code iff refused or failed. 5: opted-out and held only with refused, and refused only with them. 6: each code
         // only at its stage.
         let at_stage = code.map_or(true, |code| match code {
-            "opted-out" | "held" | "unsupported" => stage == "check",
+            "opted-out" | "held" | "unresolved" | "unsupported" => stage == "check",
             "network" => one_of(stage, &["check", "download"]),
             "metadata" => one_of(stage, &["check", "download", "verify"]),
             "signature" => one_of(stage, &["check", "verify"]),
@@ -81,9 +81,9 @@ impl Run {
         let by_outcome = match self.outcome.as_deref() {
             None => code.is_none(),
             // 5 and 9.
-            Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held"]) && stage == "check" && changed == "no",
+            Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held", "unresolved"]) && stage == "check" && changed == "no",
             // 4, 5 and 7.
-            Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held"]))
+            Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held", "unresolved"]))
                 && changed == (if stage == "install" { "maybe" } else { "no" }),
             // 8 and 12: installed at install, changed yes, after equal to the candidate; a check never installs.
             Some("installed") => code.is_none() && stage == "install" && changed == "yes" && self.mode != "check"
@@ -153,8 +153,13 @@ impl Reconciled {
 #[serde(deny_unknown_fields)]
 struct PointerFile { kind: String, schema: u8, run: String }
 
-/// A pointer file: absent, naming one run, or present and not one exact pointer.
-pub(crate) enum Pointer { Absent, Names(String), Unreadable }
+/// A pointer file: absent, naming one run, present and not one exact pointer (Invalid, the worker's own reason to pause), or
+/// not read at all (Unknown: what the file holds is not known, so it says nothing about the pause).
+pub(crate) enum Pointer { Absent, Names(String), Invalid, Unknown }
+
+/// Why a bounded read gave no bytes: the file is present and is not a regular file of at most MAX_BYTES (Invalid), or the read
+/// itself failed (Failed), so what the file holds is not known.
+pub(crate) enum Fault { Invalid, Failed }
 
 fn one_of(word: &str, words: &[&str]) -> bool { words.iter().any(|w| *w == word) }
 
@@ -168,18 +173,18 @@ fn version(text: &str) -> bool {
 }
 
 /// A regular file of at most 4096 bytes, never through a symbolic link. Ok(None) is absent.
-fn bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+fn bounded(path: &Path) -> Result<Option<Vec<u8>>, Fault> {
     let link = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
+        Err(_) => return Err(Fault::Failed),
     };
-    if !link.file_type().is_file() { return Err(()); }
-    let file = fs::File::open(path).map_err(drop)?;
-    if !same_file(&link, &file.metadata().map_err(drop)?) { return Err(()); }
+    if !link.file_type().is_file() { return Err(Fault::Invalid); }
+    let file = fs::File::open(path).map_err(|_| Fault::Failed)?;
+    if !same_file(&link, &file.metadata().map_err(|_| Fault::Failed)?) { return Err(Fault::Failed); }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(drop)?;
-    if bytes.len() as u64 > MAX_BYTES { return Err(()); }
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Fault::Failed)?;
+    if bytes.len() as u64 > MAX_BYTES { return Err(Fault::Invalid); }
     Ok(Some(bytes))
 }
 
@@ -193,21 +198,25 @@ fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn same_file(_: &fs::Metadata, opened: &fs::Metadata) -> bool { opened.is_file() }
 
-pub(crate) fn read_pointer(path: &Path) -> Pointer {
-    let pointer = match bounded(path) {
+pub(crate) fn read_pointer(path: &Path) -> Pointer { pointer_from(bounded(path)) }
+
+/// A pointer from what its bounded read gave: complete bytes are one exact pointer or Invalid; a failed read is Unknown.
+pub(crate) fn pointer_from(read: Result<Option<Vec<u8>>, Fault>) -> Pointer {
+    let bytes = match read {
         Ok(None) => return Pointer::Absent,
-        Ok(Some(bytes)) => serde_json::from_slice::<PointerFile>(&bytes).ok(),
-        Err(()) => None,
+        Ok(Some(bytes)) => bytes,
+        Err(Fault::Invalid) => return Pointer::Invalid,
+        Err(Fault::Failed) => return Pointer::Unknown,
     };
-    match pointer {
-        Some(p) if p.kind == POINTER_KIND && p.schema == 1 && id(&p.run) => Pointer::Names(p.run),
-        _ => Pointer::Unreadable,
+    match serde_json::from_slice::<PointerFile>(&bytes) {
+        Ok(p) if p.kind == POINTER_KIND && p.schema == 1 && id(&p.run) => Pointer::Names(p.run),
+        _ => Pointer::Invalid,
     }
 }
 
 /// The run `runs/<id>.json`. A missing, refused or mismatched file is an error.
 pub(crate) fn read_run(state: &Path, run: &str) -> Result<Run, Refusal> {
-    let bytes = bounded(&state.join("runs").join(format!("{run}.json"))).map_err(|()| Refusal::Unreadable)?.ok_or(Refusal::Unreadable)?;
+    let bytes = bounded(&state.join("runs").join(format!("{run}.json"))).map_err(|_| Refusal::Unreadable)?.ok_or(Refusal::Unreadable)?;
     let record: Run = serde_json::from_slice(&bytes).map_err(|_| Refusal::Unreadable)?;
     record.check(run).map(|()| record)
 }

@@ -672,5 +672,5 @@ test('a pull request starts the same jobs as before, and the proof dispatch star
   assert.deepEqual(before, [...DEFAULTS].sort());
   assert.deepEqual(started('pull_request', {}), before);
   assert.deepEqual(started('schedule', {}), before);
-  assert.deepEqual(started('workflow_dispatch', { linux_package_update: true }), ['package-update-build', 'package-update-proof']);
+  assert.deepEqual(started('workflow_dispatch', { linux_package_update: true }), ['package-update-build', 'package-update-proof', 'package-update-worker']);
 });

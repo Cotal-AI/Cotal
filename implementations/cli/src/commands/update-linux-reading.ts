@@ -35,7 +35,7 @@ export const LINUX_UPDATE_SENTENCES: Readonly<Record<string, string>> = {
   ready: "Cotal {version} is installed.",
   current: "You are up to date.",
   available: "Cotal {version} is available.",
-  unconfirmed: "Cotal couldn\u2019t confirm whether the update finished.",
+  unconfirmed: "Cotal couldn\u2019t confirm whether the update finished. It may have changed the installed Cotal.",
 };
 
 /** The sentence for each failure code a run can end with, as the shared cases give them. */
@@ -52,6 +52,7 @@ export const LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | nu
 export const LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>> = {
   "opted-out": "Automatic updates are off on this computer. An administrator can approve an update with `cotal update --self`.",
   held: "This computer\u2019s package policy blocked the Cotal update. Ask the administrator to check the package hold or version pin.",
+  unresolved: "refused: an earlier update\u2019s result is unconfirmed, so installs are paused until an administrator installs the update",
   "administrator-refused": "the system did not allow this account to start the update",
 };
 
@@ -140,19 +141,25 @@ export interface LinuxUpdateResult {
 const unconfirmed = (): LinuxUpdateResult => ({ outcome: "unknown", code: "OPERATION_UNKNOWN", message: LINUX_UPDATE_SENTENCES.unconfirmed! });
 const withVersion = (sentence: string, version: string | null): string => sentence.replace("{version}", version ?? "");
 
+/** The pointers read with a run: the run last-installed.json names, when one is read. */
+export interface LinuxUpdatePointers { readonly lastInstalled?: string }
+
 /** The result of an ended run file: what it says, unless anything in it could have changed and is not confirmed. */
-function resultOfFile(file: RunFile): LinuxUpdateResult {
+function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdateResult {
   if (readingOf(file, file.run) !== "valid") return unconfirmed();
   // Whatever the outcome word, a run that may have changed the installation without proof is unknown.
   if (file.changed === "maybe" || file.state !== "ended") return unconfirmed();
   switch (file.outcome) {
-    case "installed": return { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) };
+    // Only a pointer proves an install, as the window reads it: a run that ended installed with last-installed naming another
+    // run, or none, is not proven.
+    case "installed": return pointers.lastInstalled === file.run
+      ? { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) } : unconfirmed();
     case "none": return { outcome: "no-op", message: LINUX_UPDATE_SENTENCES.current! };
     case "newer-available": return { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.available!, file.candidate) };
     case "refused": {
       // A worker policy's refusal before anything changed: automatic updates off, or the package held or pinned.
       const sentence = LINUX_UPDATE_REFUSAL_SENTENCES[file.code ?? ""];
-      return sentence && (file.code === "opted-out" || file.code === "held")
+      return sentence && (file.code === "opted-out" || file.code === "held" || file.code === "unresolved")
         ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed();
     }
     case "failed": {
@@ -165,11 +172,11 @@ function resultOfFile(file: RunFile): LinuxUpdateResult {
 
 /** A reading's outcome, error code and sentence. Every reading that proves nothing is unknown, observe only (v8 §9); only a
  *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. */
-export function resultOf(reading: LinuxUpdateReading, file?: unknown): LinuxUpdateResult {
+export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = {}): LinuxUpdateResult {
   switch (reading.reading) {
     case "latest-run-of-mode":
     case "joined":
-      return isFile(file) && file.run === reading.run ? resultOfFile(file) : unconfirmed();
+      return isFile(file) && file.run === reading.run ? resultOfFile(file, pointers) : unconfirmed();
     case "administrator-refused":
       return { outcome: "refused", code: "PERMISSION_DENIED", message: LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!,
         remedy: LINUX_UPDATE_REFUSAL_REMEDIES["administrator-refused"]! };

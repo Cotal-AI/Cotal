@@ -36,6 +36,8 @@ export interface AppUpdate {
   reasonCode?: "status-timeout" | "agents-running";
   moveRequired?: boolean;
   policy?: LinuxUpdatePolicy;
+  /** Linux: the package worker pauses installs until an administrator's install, because an earlier result is unresolved. */
+  unresolved?: true;
 }
 
 const LINUX_PHASES = new Set<string>([
@@ -87,7 +89,8 @@ const LINUX_SCHEDULES = new Set<string>(["scheduled", "not-scheduled", "unread"]
 
 const LINUX_UNSUPPORTED_SENTENCE = "Automatic updates aren’t available on this Linux system.";
 const LINUX_UNPACKAGED_SENTENCE = "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer.";
-const LINUX_UNCONFIRMED_FINISH = "Cotal couldn’t confirm whether the update finished.";
+const LINUX_UNCONFIRMED_FINISH = "Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal.";
+const LINUX_PAUSED = "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.";
 const LINUX_OFF_PRECLICK = "Updating now requires administrator approval. Automatic updates will stay off.";
 const LINUX_FAILURE_SENTENCES: Record<string, string> = {
   signature: "Cotal couldn’t verify the update.",
@@ -98,6 +101,9 @@ const LINUX_FAILURE_SENTENCES: Record<string, string> = {
   locked: LINUX_UNCONFIRMED_FINISH,
   interrupted: LINUX_UNCONFIRMED_FINISH,
   "unreadable-result": "Cotal couldn’t check the updater.",
+  // The app's own state for a view it refused at the boundary: never a native reason (it is not in LINUX_FAILURE_REASONS), so it
+  // says nothing about the updater's record and offers no administrator install. The words are the unreadable result's.
+  "rejected-view": "Cotal couldn’t check the updater.",
 };
 const LINUX_REQUEST_UNCONFIRMED: Record<"install" | "switch" | "check", string> = {
   install: "Cotal couldn’t confirm whether the update started.",
@@ -113,7 +119,7 @@ const LINUX_SCHEDULE_SENTENCES: Record<LinuxUpdateSchedule, string> = {
 /** Validates a native update view at the ingest boundary before any consumer reads it. */
 export function parseAppUpdate(value: unknown, platform: string): AppUpdate | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const { phase, version, reason, checkedAt, downloaded, total, moveRequired, policy, reasonCode } = value as Record<string, unknown>;
+  const { phase, version, reason, checkedAt, downloaded, total, moveRequired, policy, reasonCode, unresolved } = value as Record<string, unknown>;
   if (typeof phase !== "string") return undefined;
   if (version !== undefined && typeof version !== "string") return undefined;
   if (reason !== undefined && typeof reason !== "string") return undefined;
@@ -125,6 +131,7 @@ export function parseAppUpdate(value: unknown, platform: string): AppUpdate | un
   if (platform === "linux") {
     if (!LINUX_PHASES.has(phase)) return undefined;
     if (policy !== undefined && (typeof policy !== "string" || !LINUX_POLICIES.has(policy))) return undefined;
+    if (unresolved !== undefined && (unresolved !== true || phase !== "unconfirmed")) return undefined;
     if ((phase === "available" || phase === "ready") && !version) return undefined;
     // The package worker can be running before the check has selected a candidate.
     if (phase === "installing" && version === "") return undefined;
@@ -138,6 +145,7 @@ export function parseAppUpdate(value: unknown, platform: string): AppUpdate | un
     if (reason !== undefined) parsed.reason = reason;
     if (moveRequired !== undefined) parsed.moveRequired = moveRequired;
     if (policy !== undefined) parsed.policy = policy as LinuxUpdatePolicy;
+    if (unresolved === true) parsed.unresolved = true;
     return parsed;
   }
 
@@ -179,6 +187,17 @@ export function linuxRequestMessage(word: unknown, action: "install" | "switch" 
   return LINUX_REQUEST_UNCONFIRMED[action];
 }
 
+/**
+ * The one way out of paused installs: an administrator's install, offered while the result is unresolved, and while the app
+ * cannot read the updater's record. From an unreadable record the app can say neither paused nor not paused; the updater reads the
+ * record itself, so its administrator install either ends the pause or is the same install Update sends while automatic installs
+ * are off. Update installs only from an available update, so without this nothing could install from that state.
+ */
+export function linuxResolveAction(state: AppUpdate): { label: string; mode: "admin-install" } | undefined {
+  const offered = (state.phase === "unconfirmed" && state.unresolved) || (state.phase === "failed" && state.reason === "unreadable-result");
+  return offered ? { label: "Install as administrator", mode: "admin-install" } : undefined;
+}
+
 export function linuxScheduleDescription(schedule: LinuxUpdateSchedule | undefined): string {
   return LINUX_SCHEDULE_SENTENCES[schedule ?? "unread"];
 }
@@ -187,7 +206,8 @@ export function linuxNeedsCheckAgain(state: AppUpdate | undefined, policy: Linux
   if (requestUnconfirmed || policy === "unknown") return true;
   if (!state) return false;
   if (state.phase === "setup-unreadable" || state.phase === "unconfirmed") return true;
-  return state.phase === "failed" && (state.reason === "unreadable-result" || state.reason === "interrupted" || state.reason === "locked");
+  return state.phase === "failed"
+    && (state.reason === "unreadable-result" || state.reason === "rejected-view" || state.reason === "interrupted" || state.reason === "locked");
 }
 
 export interface AppUpdateReceipt {
@@ -410,7 +430,7 @@ function linuxPhaseSummary(state: AppUpdate): string {
     case "installing": return state.version === undefined ? "Checking for updates…" : `Installing Cotal ${state.version}…`;
     case "ready": return `Cotal ${state.version} is installed.`;
     case "unsupported": return LINUX_UNSUPPORTED_SENTENCE;
-    case "unconfirmed": return LINUX_UNCONFIRMED_FINISH;
+    case "unconfirmed": return state.unresolved && state.policy === "on" ? LINUX_PAUSED : LINUX_UNCONFIRMED_FINISH;
     case "setup-incomplete": return "Cotal’s updater isn’t set up.";
     case "setup-unreadable": return "Cotal couldn’t check the updater.";
     case "failed": return (state.reason && LINUX_FAILURE_SENTENCES[state.reason]) || "Cotal couldn’t check the updater.";

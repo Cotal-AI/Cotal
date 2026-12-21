@@ -31,6 +31,7 @@ export const progressCopy = {
   saveUpdatePolicy: "Saving…",
   downloadUpdate: (percent?: number) => `Downloading the update${percent === undefined ? "" : ` (${percent}%)`}…`,
   applyUpdate: "Installing Cotal…",
+  resolveUpdate: "Installing Cotal as administrator…",
   moveApp: "Moving Cotal to Applications…",
   openApp: "Opening Cotal…",
   readApps: "Checking your agent apps…",

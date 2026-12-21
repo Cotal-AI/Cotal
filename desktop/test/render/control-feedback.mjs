@@ -61,7 +61,7 @@ function observePress(control) {
   let pressed = false;
   native.invoke = (command, args) => {
     if (pressed && command === "daemon_request" && !passive.has(args.request.op)) return hold(args.request.op);
-    if (pressed && (/^app_update_(check|apply|download)$/.test(command) || ["open_browser", "set_login_preference", "pin_to_taskbar", "dismiss_presence_offer", "move_to_applications", "open_installed_app", "open_codex_recovery"].includes(command))) return hold(command);
+    if (pressed && (/^app_update_(check|apply|download|resolve)$/.test(command) || ["open_browser", "set_login_preference", "pin_to_taskbar", "dismiss_presence_offer", "move_to_applications", "open_installed_app", "open_codex_recovery"].includes(command))) return hold(command);
     return invoke.call(native, command, args);
   };
   const writeText = navigator.clipboard.writeText;

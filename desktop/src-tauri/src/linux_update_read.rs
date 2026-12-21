@@ -42,8 +42,9 @@ pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> 
         Ok(Some(receipt)) => receipt,
         Ok(None) => return view,
         Err(_) => {
+            // The updater's record could not be read, as when a pointer cannot be: the same closed reason, and the same way out.
             view.phase = "failed";
-            view.reason = Some("Cotal couldn't read the automatic update result.".into());
+            view.reason = Some(UNREADABLE.into());
             return view;
         }
     };
@@ -74,11 +75,13 @@ fn has_record(state: &Path) -> bool {
 }
 
 /// The run last-installed.json names, which must have ended installed. A pointer that names nothing readable is an error.
-fn last_installed(state: &Path) -> Result<Option<Run>, ()> {
-    match read_pointer(&state.join("last-installed.json")) {
+fn last_installed(state: &Path) -> Result<Option<Run>, ()> { last_installed_with(state, &read_pointer) }
+
+fn last_installed_with(state: &Path, read: &impl Fn(&Path) -> Pointer) -> Result<Option<Run>, ()> {
+    match read(&state.join("last-installed.json")) {
         Pointer::Absent => Ok(None),
         Pointer::Names(run) => read_run(state, &run).ok().filter(Run::installed).map(Some).ok_or(()),
-        Pointer::Unreadable => Err(()),
+        Pointer::Invalid | Pointer::Unknown => Err(()),
     }
 }
 
@@ -102,20 +105,39 @@ fn phase_view(phase: &'static str, version: Option<String>, reason: Option<&str>
 /// the proven one is unconfirmed, whatever ran after it; otherwise the single newest run says what was last seen. Nothing
 /// unknown reads as installed, ready, current or available, and the legacy files are not read.
 fn record_view(state: &Path, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
-    let Ok(proven) = last_installed(state) else { return unreadable() };
-    let pending = match read_pointer(&state.join("last-install.json")) {
+    record_view_with(state, current, unit, read_pointer)
+}
+
+/// record_view with every pointer read on its path made through `read`, so a test can give a pointer the app cannot read even
+/// where the test runs as root.
+pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl FnOnce(&str) -> UnitAnswer, read: impl Fn(&Path) -> Pointer)
+    -> UpdateView {
+    // The window shows the pause only when it can see the worker's own reason itself: a pointer file present and not one exact
+    // pointer. A pointer the app could not read is unknown and shows the unreadable result below, never a pause; so does a
+    // pointer that reads but names a run that does not.
+    if ["last-install.json", "last-installed.json"].iter().any(|name| matches!(read(&state.join(name)), Pointer::Invalid)) {
+        let mut view = phase_view("unconfirmed", None, None);
+        view.unresolved = Some(true);
+        return view;
+    }
+    let Ok(proven) = last_installed_with(state, &read) else { return unreadable() };
+    let pending = match read(&state.join("last-install.json")) {
         Pointer::Absent => None,
         Pointer::Names(run) if proven.as_ref().is_some_and(|proven| proven.run == run) => None,
         Pointer::Names(run) => Some(run),
-        Pointer::Unreadable => return unreadable(),
+        Pointer::Invalid | Pointer::Unknown => return unreadable(),
     };
     let Ok(runs) = read_runs(state) else { return unreadable() };
     let Ok(latest) = latest(&runs) else { return unreadable() };
     if let Some(run) = pending {
-        return match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
+        let mut view = match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
             Some(latest) => unended_view(latest, unit),
             None => phase_view("unconfirmed", None, None),
         };
+        // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one,
+        // even when its run ended installed), so installs pause until an administrator's verified install.
+        if view.phase == "unconfirmed" { view.unresolved = Some(true); }
+        return view;
     }
     let Some(latest) = latest else { return phase_view("idle", None, None) };
     let mut view = latest_view(latest, current, unit);

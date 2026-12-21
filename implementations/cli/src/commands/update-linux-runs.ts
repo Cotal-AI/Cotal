@@ -29,7 +29,7 @@ export interface RunFile {
 const MAX_BYTES = 4096;
 const FIELDS = ["kind", "schema", "run", "mode", "started", "state", "stage", "outcome", "code", "changed", "installedBefore", "candidate",
   "installedAfter", "resolvedBy", "ended"] as const;
-const CODES = ["opted-out", "held", "unsupported", "network", "metadata", "signature", "install"];
+const CODES = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install"];
 const ID = /^[0-9a-f]{32}$/;
 
 const oneOf = (word: unknown, words: readonly string[]): boolean => typeof word === "string" && words.includes(word);
@@ -66,15 +66,15 @@ function rulesHold(file: RunFile): boolean {
   const unended = state === "waiting" ? stage === "lock" && changed === "no" : state === "running" ? stage !== "lock" && maybeAtInstall : true;
   // 6.
   const atStage = code === null ? true
-    : code === "opted-out" || code === "held" || code === "unsupported" ? stage === "check"
+    : code === "opted-out" || code === "held" || code === "unresolved" || code === "unsupported" ? stage === "check"
       : code === "network" ? oneOf(stage, ["check", "download"])
         : code === "metadata" ? oneOf(stage, ["check", "download", "verify"])
           : code === "signature" ? oneOf(stage, ["check", "verify"])
             : stage === "install";
   // 4, 5, 7, 8, 9, 11 and 12.
   const byOutcome = outcome === null ? code === null
-    : outcome === "refused" ? oneOf(code, ["opted-out", "held"]) && stage === "check" && changed === "no"
-      : outcome === "failed" ? code !== null && !oneOf(code, ["opted-out", "held"]) && maybeAtInstall
+    : outcome === "refused" ? oneOf(code, ["opted-out", "held", "unresolved"]) && stage === "check" && changed === "no"
+      : outcome === "failed" ? code !== null && !oneOf(code, ["opted-out", "held", "unresolved"]) && maybeAtInstall
         : outcome === "installed" ? code === null && stage === "install" && changed === "yes" && file.mode !== "check"
           && file.installedAfter !== null && file.installedAfter === file.candidate
           : outcome === "none" || outcome === "newer-available" ? code === null && stage === "check" && changed === "no"

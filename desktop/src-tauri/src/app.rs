@@ -621,6 +621,7 @@ pub fn run() {
             crate::updater::app_update_check,
             crate::updater::app_update_download,
             crate::updater::app_update_apply,
+            crate::updater::app_update_resolve,
             crate::updater::app_update_receipt,
             crate::updater::app_update_service_record,
             crate::linux_package::linux_package_format

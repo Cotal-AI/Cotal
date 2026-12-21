@@ -50,10 +50,42 @@ const counters = page => page.evaluate(() => ({
   releaseChecks: window.__renderState.releaseChecks ?? 0,
   policyReads: window.__renderState.policyReads ?? 0,
   policyWrites: window.__renderState.policyWrites ?? 0,
+  resolves: window.__renderState.appResolves ?? 0,
   manualChecks: (window.__renderState.appChecks ?? []).filter(check => check.manual).length,
 }));
 
 export const linuxUpdateScenarios = [
+  // An earlier install whose result is unresolved pauses installs. With automatic updates on, Settings says so and offers
+  // the one way out: Install as administrator, which asks the system updater for the administrator install through its own
+  // command, never through the Update button's apply.
+  {
+    name: "linux-unresolved-paused",
+    state: linuxManaged({ appUpdate: { phase: "unconfirmed", unresolved: true, policy: "on" } }),
+    act: openSettings,
+    expect: async page => {
+      const summary = page.locator("#settings-update-summary");
+      assert.equal(await summary.textContent(), "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.");
+      const button = page.locator("#resolve-update");
+      assert.equal(await button.isVisible(), true, "Install as administrator is offered");
+      assert.equal(await button.textContent(), "Install as administrator");
+      await button.click();
+      await page.waitForFunction(() => (window.__renderState.appResolves ?? 0) > 0);
+      const got = await counters(page);
+      assert.equal(got.resolves, 1, "the button asks for the administrator install once");
+      assert.deepEqual(got.applies, [], "it never goes through the Update button's apply");
+      // invoke("app_update_resolve") from @tauri-apps/api/core sends its default {}: one call, carrying no arguments.
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appResolveArgs), [{}], "the administrator install takes no arguments");
+    },
+  },
+  {
+    name: "linux-unconfirmed-not-unresolved",
+    state: linuxManaged({ appUpdate: { phase: "unconfirmed", policy: "on" } }),
+    act: openSettings,
+    expect: async page => {
+      assert.equal(await page.locator("#resolve-update").isVisible(), false, "no administrator install without unresolved");
+      assert.equal((await counters(page)).resolves, 0);
+    },
+  },
   {
     name: "linux-unconfirmed-run",
     state: linuxManaged({ appUpdate: { phase: "unconfirmed", policy: "on" }, appUpdateAfterCheck: { phase: "current", policy: "on" } }),
@@ -117,6 +149,17 @@ export const linuxUpdateScenarios = [
       assert.equal(await summary.textContent(), failureSentence("unreadable-result"));
       assert.equal(await summary.getAttribute("data-update-state"), "failed");
       assert.equal(await page.locator("#restart-update").isVisible(), false);
+      // The app cannot read the updater's record, so it can say neither paused nor not paused: Install as administrator is
+      // offered, and asks for the administrator install once, with no arguments, never through the Update button's apply.
+      const resolve = page.locator("#resolve-update");
+      assert.equal(await resolve.isVisible(), true, "Install as administrator is offered");
+      await resolve.click();
+      await page.waitForFunction(() => (window.__renderState.appResolves ?? 0) > 0);
+      await resolve.waitFor();
+      const resolved = await counters(page);
+      assert.equal(resolved.resolves, 1, "the button asks for the administrator install once");
+      assert.deepEqual(resolved.applies, [], "it never goes through the Update button's apply");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appResolveArgs), [{}], "the administrator install takes no arguments");
       assert.equal(await page.locator("#check-updates").textContent(), "Check again");
       await page.click("#check-updates");
       await page.waitForFunction(() => !document.querySelector("#check-updates").disabled);
@@ -352,6 +395,8 @@ export const linuxUpdateScenarios = [
       await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "downloading", version: "0.161.0", downloaded: 1, total: 2 }));
       await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("unreadable-result"));
       assert.equal(await page.locator("#restart-update").isVisible(), false, "no stale Update button after rejection");
+      // A refused view says nothing about the updater's record: the same words, and no administrator install.
+      assert.equal(await page.locator("#resolve-update").isVisible(), false, "a refused view offers no administrator install");
       assert.equal(await page.locator("#check-updates").textContent(), "Check again");
 
       // Explicit click attempt + passive hide after rejection; counters checked outside any conditional.
@@ -379,6 +424,11 @@ export const linuxUpdateScenarios = [
       const afterValid = await counters(page);
       assert.deepEqual(afterValid.applies, [{ explicit: true }], "matching valid control applies once");
       assert.equal(afterValid.downloads, 0);
+
+      // Control: only the native side reports an unreadable record, and then Install as administrator is offered.
+      await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "failed", reason: "unreadable-result", policy: "on" }));
+      await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("unreadable-result"));
+      assert.equal(await page.locator("#resolve-update").isVisible(), true, "a native unreadable result offers Install as administrator");
     },
   },
 

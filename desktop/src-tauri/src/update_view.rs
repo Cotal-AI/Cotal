@@ -21,6 +21,9 @@ pub struct UpdateView {
     /// The Linux package's automatic-install policy word: on, off or unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<&'static str>,
+    /// Linux: set only when the package worker pauses installs because an earlier install's result is unresolved. Display only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<bool>,
 }
 
 #[derive(Clone, Serialize)]
@@ -34,7 +37,7 @@ pub(crate) enum UpdateReasonCode {
 
 impl UpdateView {
     pub fn disabled() -> Self {
-        Self { phase: "unconfigured", version: None, checked_at: None, downloaded: None, total: None, move_required: None, reason_code: None, policy: None,
+        Self { phase: "unconfigured", version: None, checked_at: None, downloaded: None, total: None, move_required: None, reason_code: None, policy: None, unresolved: None,
             reason: Some(if cfg!(target_os = "linux") { "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer." } else { "This build cannot update itself. Use the installer to update Cotal." }.into()) }
     }
 }

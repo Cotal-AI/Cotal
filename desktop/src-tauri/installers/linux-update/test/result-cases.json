@@ -42,7 +42,7 @@
   "unsupported": "Automatic updates aren’t available on this Linux system.",
   "setup-incomplete": "Cotal’s updater isn’t set up.",
   "setup-unreadable": "Cotal couldn’t check the updater.",
-  "unconfirmed": "Cotal couldn’t confirm whether the update finished.",
+  "unconfirmed": "Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal.",
   "partial": "Cotal’s installation is incomplete.",
   "unconfigured": "existing"
  },
@@ -59,7 +59,8 @@
  "refusalSentences": {
   "opted-out": "Automatic updates are off on this computer. An administrator can approve an update with `cotal update --self`.",
   "held": "This computer’s package policy blocked the Cotal update. Ask the administrator to check the package hold or version pin.",
-  "administrator-refused": "the system did not allow this account to start the update"
+  "administrator-refused": "the system did not allow this account to start the update",
+  "unresolved": "refused: an earlier update’s result is unconfirmed, so installs are paused until an administrator installs the update"
  },
  "refusalRemedies": {
   "administrator-refused": "no update was started; an administrator can run `cotal update --self`"
@@ -217,6 +218,33 @@
      "stage": "check",
      "outcome": "refused",
      "code": "opted-out",
+     "changed": "no",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "valid"
+   }
+  },
+  {
+   "name": "parse: refused unresolved",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "scheduled",
+     "started": 1000,
+     "state": "ended",
+     "stage": "check",
+     "outcome": "refused",
+     "code": "unresolved",
      "changed": "no",
      "installedBefore": "0.206.0",
      "candidate": "0.207.0",
@@ -2347,6 +2375,33 @@
      "stage": "check",
      "outcome": "refused",
      "code": "network",
+     "changed": "no",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule refused-unresolved-at-check: breach",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "install",
+     "started": 1000,
+     "state": "ended",
+     "stage": "download",
+     "outcome": "refused",
+     "code": "unresolved",
      "changed": "no",
      "installedBefore": "0.206.0",
      "candidate": "0.207.0",

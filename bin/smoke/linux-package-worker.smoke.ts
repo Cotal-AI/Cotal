@@ -90,6 +90,69 @@
  *  W51 RED: `dnf` resolving to dnf-3 ends `failed unsupported` at check, changed no, refused on the binary's name before any dnf
  *      call: no version read, no lookup, no decision, nothing fetched;
  *  W52 RED: a binary named dnf5 whose first version line is not a DNF5 version ends the same way after exactly one version read;
+ * The unresolved pause. "U" is a genuine unresolved attempt: after P, an install the worker itself was stopped in during the install
+ * command (the W9 stop), so last-install.json names U, U's run file is at running/install/maybe, and last-installed.json still
+ * names P. The stand-in records U's candidate (0.208.0) as installed even though the worker was stopped, so each run after U
+ * offers 0.209.0, a version still newer, and reaches the gate. Nothing in U's run file or either pointer may change in a run that
+ * does not install (no repair from history):
+ *  W68 RED: with U, a plain install ends `refused unresolved` at check, changed no, nothing fetched or installed;
+ *  W69 RED: the same for the timer's run with automatic installs on;
+ *  W70 control: with U, a check still ends newer-available at check, nothing fetched;
+ *  W71 RED: a last-install pointer that does not read as one pointer is unresolved: the plain install refuses the same way;
+ *  W72 RED: a last-install pointer naming a run whose file is gone is unresolved: the plain install refuses the same way;
+ *  W73 control: with U, the administrator unit is not paused: it installs once, its run ends installed, and both pointers then
+ *      name its run, which resolves the pause; U's run file is kept as it was. It holds today, and must still hold with the gate;
+ * The installed version read again just before the install (before_install), from its second read on (STANDIN_LATE):
+ *  W74 RED: a version that drifted from the one read at check ends the run `failed metadata` at verify, changed no, never left
+ *      running, nothing installed and no pointer written;
+ *  W75 RED: a version read that fails just before the install ends the run the same way.
+ * The administrator's way out, under access_control's conditions (recorded on the issue):
+ *  W76 RED: with U, an administrator install that fails at the install command does not resolve the pause: its run is now the
+ *      unresolved one (last-install names it, last-installed still names P), and a plain install after it still refuses
+ *      `refused unresolved` and changes no record;
+ *  W77 RED: with U and its unit still active by systemd's own answer (a stand-in `systemctl` that answers per unit name:
+ *      U's unit, cotal-package-update@install.service, activating with U's invocation id; every other unit inactive), the
+ *      administrator unit refuses `refused unresolved` at check: nothing fetched or installed, no record changed. Control in the
+ *      same cell, in its own container: U's unit inactive and the administrator unit active with the administrator run's own
+ *      invocation id is not another live run, so the administrator unit installs once and both pointers name its run;
+ *  W78 control: with U, a dpkg hold on cotal stops the administrator unit as `refused held`, nothing fetched, no record changed;
+ *  W82 control: with U, an APT pin that keeps cotal at its installed version (APT's candidate under the pins is the installed
+ *      version while a newer signed one exists, as in W56) stops the administrator unit the same way;
+ *  W79 RED: with U and the install lock held by another process (flock on the state folder's lock for 20 s), the administrator
+ *      unit refuses `refused unresolved` at check rather than waiting for the lock: nothing fetched or installed, no record changed;
+ *  W80 RED: a run that ended installed whose last-installed pointer still names the run before it (only a pointer proves an
+ *      install) is unresolved: a plain install after it refuses `refused unresolved` and changes no record.
+ *  W81 control: the not-gated state the window's reader also pins (linux_update_unresolved_tests.rs): after P, a run left at
+ *      running/download (stopped before the install command, so both pointers still name P) does not trip the gate: a plain
+ *      install installs once. W68 (gated), W80 (installed, pointer lagging) and W81 are the reader's three states, put
+ *      through the gate itself.
+ * access_control's further cells on the administrator's way out and on who may write the records:
+ *  W83 RED: with U, an administrator install stopped inside the install command (the W9 stop) leaves the pause on, with that run
+ *      the unresolved one (last-install names it, last-installed still names P), and a plain install after it still refuses
+ *      `refused unresolved` and changes no record: the unknown outcome of an administrator install resolves nothing;
+ *  W84 RED: while an administrator install holds the install lock (the stand-in's install command waits on STANDIN_INSTALL_WAIT,
+ *      then fails, so the pause stays on, now on that run), a plain install and then the timer's run, started meanwhile, install
+ *      nothing: each waits for the lock or refuses, and ends `refused unresolved` at check, with no pointer naming it;
+ *  W85-W88 RED: W77 for each state other than inactive and failed that systemd can report for U's unit, named as
+ *      cotal-package-update@install.service: active, activating, deactivating and reloading. The administrator unit refuses
+ *      `refused unresolved` in each and changes no record;
+ *  W89 control: a local non-root user (a real account made in the container, the worker's files left as the worker made them) can
+ *      write, create or replace none of last-install.json, last-installed.json and the run files: each attempt is refused by the
+ *      kernel, the bytes are unchanged afterwards, and the state folder and runs folder are root-owned with no group or other
+ *      write bit, read from stat.
+ * The installed version already the newest signed one, with an unresolved earlier install (U on deb, whose stopped install
+ * left its candidate installed; on rpm a seeded run at running/install named by last-install). Each cell carries its control in
+ * a second container with P only, not unresolved, the same mode and the same up-to-date state: it ends `none` at check,
+ * installs nothing, as before:
+ *  W90 RED: deb, the administrator unit reinstalls the installed version once (APT simulates it only with --reinstall), its run
+ *      ends installed, and both pointers name its run, which ends the pause;
+ *  W91 RED: rpm, the administrator unit cannot reinstall the installed version, so it ends `refused unresolved` at check, installs
+ *      nothing, and changes no record: the pause stays on;
+ *  W92 RED: a plain install ends `refused unresolved` at check, installs nothing and changes no record;
+ *  W93 RED: the timer's run with automatic installs on ends the same way;
+ *  W94 control: the timer's run with automatic installs off is a check, as it is for a newer version: it ends `none` as before.
+ * W76, W77 and W79 name the refusal `unresolved` at check, the code the gate already uses; W77 and W79 read systemd and the lock
+ * through the stock answers only (`systemctl show`, flock).
  *  W50 control: a unit given a German locale (LANG, LANGUAGE and LC_ALL) still reads DNF's decision in the C locale: the rpm
  *      check of a newer, unheld candidate ends newer-available, and every decision the stand-in saw was asked in C.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
@@ -107,7 +170,8 @@
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
- * Needs docker and the debian:12 image. Run: tsx bin/smoke/linux-package-worker.smoke.ts
+ * Needs docker and the debian:12 image. Run: tsx bin/smoke/linux-package-worker.smoke.ts. With --image it prints that image
+ * reference and exits, which is how desktop.yml's package-update-worker job pulls it.
  */
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -116,16 +180,18 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 
+const IMAGE = "debian:12";
+// The workflow pulls the image this suite runs by asking for it here, so the reference is written once.
+if (process.argv.includes("--image")) { console.log(IMAGE); process.exit(0); }
 if (process.platform !== "linux") skipSuite("the package worker is Linux only");
 if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).status !== 0) skipSuite("docker is not available");
 
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
-const IMAGE = "debian:12";
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 71;
+const EXPECTED_CELLS = 98;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
-const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3"];
+const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -137,10 +203,15 @@ printf '%s %s\n' "$name" "$*" >> /run/standin.log
 installed=$(cat /run/standin-installed 2>/dev/null || echo "${"$"}{STANDIN_INSTALLED:-0.206.0}")
 candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
 # STANDIN_LATE changes one answer from its second read on: hold or selection-fails (dpkg's selection), pin or policy-fails (APT's
-# policy under the pins). The first read answers as usual.
+# policy under the pins), drift or drift-fails (the installed version dpkg-query reports). The first read answers as usual.
 late() { local n; n=$(cat "/run/late-$1" 2>/dev/null || echo 0); echo $((n + 1)) > "/run/late-$1"; (( n >= 1 )); }
 case $name in
-  dpkg-query) printf 'installed %s\n' "$installed"; exit 0 ;;
+  dpkg-query)
+    if [[ ${"$"}{STANDIN_LATE:-} == drift || ${"$"}{STANDIN_LATE:-} == drift-fails ]] && late query; then
+      [[ $STANDIN_LATE == drift-fails ]] && { echo 'dpkg-query: error: cannot access the dpkg status area' >&2; exit 2; }
+      printf 'installed 0.205.0\n'; exit 0
+    fi
+    printf 'installed %s\n' "$installed"; exit 0 ;;
   apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
   apt-cache)
     [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && exit "${"$"}STANDIN_POLICY_EXIT"
@@ -164,6 +235,8 @@ case $name in
         if [[ -n ${"$"}{STANDIN_DASH_NAME:-} ]]; then : > "-cotal_${"$"}{candidate}_amd64.deb"; else : > "cotal_${"$"}{candidate}_amd64.deb"; fi
         printf 'download\n' >> /run/standin.events; exit 0 ;;
       *" --simulate "*)
+        # As apt 3.0.4 answers: the installed version is simulated only with --reinstall, and without it there is no Inst line.
+        if [[ $installed == "$candidate" && " $* " != *" --reinstall "* ]]; then printf 'cotal is already the newest version (%s).\n' "$installed"; exit 0; fi
         printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"
         [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && printf 'Inst libother [1.0] (1.1 Debian:stable [amd64])\n'
         exit 0 ;;
@@ -205,6 +278,8 @@ case $name in
       *" --install "*)
         printf 'path %s\n' "${"$"}{@: -1}" >> /run/standin.paths
         printf 'install\n' >> /run/standin.events
+        [[ -n ${"$"}{STANDIN_INSTALL_WAIT:-} ]] && { : > /run/standin-installing; sleep "$STANDIN_INSTALL_WAIT"; }
+        [[ -n ${"$"}{STANDIN_INSTALL_EXIT:-} ]] && { echo 'dpkg: error processing archive (--install)' >&2; exit "$STANDIN_INSTALL_EXIT"; }
         if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
         printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
     esac ;;
@@ -218,6 +293,26 @@ case $name in
       *" -F "*) printf 'install\n' >> /run/standin.events; printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
     esac ;;
   rpmkeys) exit 0 ;;
+  systemctl)
+    # A labelled stand-in fact for the worker's units: systemd's own ActiveState and InvocationID for the one unit named, as
+    # 'systemctl show' answers them. STANDIN_UNITS lists '<mode>=<state>:<invocation>' entries, space separated; a unit it does not
+    # name is inactive with no invocation.
+    printf 'systemctl\n' >> /run/standin.events
+    unit='' unit_state=inactive unit_invocation=''
+    for arg in "$@"; do [[ $arg == cotal-package-update@*.service ]] && { unit=${"$"}{arg#cotal-package-update@}; unit=${"$"}{unit%.service}; }; done
+    for entry in ${"$"}{STANDIN_UNITS:-}; do
+      [[ -n $unit && ${"$"}{entry%%=*} == "$unit" ]] && { value=${"$"}{entry#*=}; unit_state=${"$"}{value%%:*}; unit_invocation=${"$"}{value#*:}; }
+    done
+    if [[ " $* " == *" show "* ]]; then
+      for arg in "$@"; do
+        case $arg in
+          --property=ActiveState) printf 'ActiveState=%s\n' "$unit_state" ;;
+          --property=InvocationID) printf 'InvocationID=%s\n' "$unit_invocation" ;;
+        esac
+      done
+      exit 0
+    fi
+    [[ " $* " == *" is-active "* ]] && { printf '%s\n' "$unit_state"; [[ $unit_state == active || $unit_state == activating ]]; exit $?; } ;;
   dnf5|dnf-3)
     # The version report the worker reads first: Fedora 45's DNF5 lines, or CentOS Stream 10's DNF4 lines for dnf-3.
     # STANDIN_DNF_VERSION=bad makes dnf5 print a first line that is not a DNF5 version.
@@ -385,6 +480,33 @@ const names = {
   w66: "a pointer that is a symlink is not followed: it reads as unreadable, and nothing is pruned",
   w67: "a downloaded file name starting with a dash reaches dpkg-deb and dpkg as ./<name>",
   w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
+  w68: "with an unresolved earlier install, a plain install ends refused unresolved at check and changes no record",
+  w69: "with an unresolved earlier install, the timer's run ends refused unresolved at check and changes no record",
+  w70: "with an unresolved earlier install, a check still ends newer-available and changes no record",
+  w71: "a last-install pointer that does not read is unresolved: a plain install refuses and changes no record",
+  w72: "a last-install pointer naming a missing run is unresolved: a plain install refuses and changes no record",
+  w73: "with an unresolved earlier install, the administrator unit installs once and its run resolves both pointers",
+  w74: "an installed version that drifted just before the install ends the run failed metadata, installing nothing",
+  w75: "an installed version read that fails just before the install ends the run failed metadata, installing nothing",
+  w76: "with an unresolved earlier install, a failed administrator install leaves the pause on, now on its own run",
+  w77: "with an unresolved earlier install whose unit is still active, the administrator unit refuses and changes no record",
+  w78: "with an unresolved earlier install, a dpkg hold still stops the administrator unit as held",
+  w79: "with an unresolved earlier install and the install lock held, the administrator unit refuses instead of waiting",
+  w80: "a run that ended installed but whose last-installed pointer lags is unresolved: a plain install refuses",
+  w81: "a run stopped before the install command, with both pointers on the proven install, does not trip the gate",
+  w82: "with an unresolved earlier install, an APT pin keeping the installed version still stops the administrator unit as held",
+  w83: "with an unresolved earlier install, an administrator install stopped inside the install command leaves the pause on",
+  w84: "while an administrator install holds the install lock, a plain install and the timer's run install nothing",
+  w85: "with an unresolved earlier install whose unit is active, the administrator unit refuses and changes no record",
+  w86: "with an unresolved earlier install whose unit is activating, the administrator unit refuses and changes no record",
+  w87: "with an unresolved earlier install whose unit is deactivating, the administrator unit refuses and changes no record",
+  w88: "with an unresolved earlier install whose unit is reloading, the administrator unit refuses and changes no record",
+  w89: "a local non-root user can write, create or replace neither pointer nor any run file",
+  w90: "deb: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
+  w91: "rpm: with an unresolved earlier install and the newest version installed, the administrator unit refuses unresolved",
+  w92: "with an unresolved earlier install and the newest version installed, a plain install refuses unresolved",
+  w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
+  w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -857,6 +979,294 @@ try {
   noAdvance(names.w45, "check_newer_after_p", true, "check", newer, "newer-available", null);
   noAdvance(names.w46, "up_to_date_fresh", false, "install", { STANDIN_CANDIDATE: "0.206.0" }, "none", null);
   noAdvance(names.w47, "up_to_date_after_p", true, "install", {}, "none", null);
+
+  // U: after P, an install stopped inside the install command, as W37 makes it. Undefined when either could not be set up.
+  const unresolvedU = (box: Box): { p: string; u: string } | undefined => {
+    const p = provenP(box);
+    if (!p) return undefined;
+    const u = runId();
+    work(box, "install", u, { STANDIN_KILL_WORKER: "1", STANDIN_CANDIDATE: "0.208.0" });
+    const file = runFile(box, u);
+    const stopped = file?.state === "running" && file.stage === "install" && file.changed === "maybe";
+    if (!stopped || !pointerNames(json(box, `${STATE}/last-install.json`), u) || !pointerNames(json(box, `${STATE}/last-installed.json`), p)) return undefined;
+    // docker exec leaves the stand-in install command alive for 5 s after the worker is killed, holding the lock's descriptor;
+    // systemd would end the unit's control group. Wait for the lock, as U's run would leave it under systemd.
+    const freed = shell(box, `for i in $(seq 1 100); do flock -n ${STATE}/lock true && exit 0; sleep 0.1; done; exit 1`).status === 0;
+    return freed ? { p, u } : undefined;
+  };
+  const NO_U = "the unresolved earlier install U could not be set up";
+  const AFTER_U = { STANDIN_CANDIDATE: "0.209.0" };
+  const records = (box: Box, u?: string): readonly (string | undefined)[] =>
+    [...POINTERS.map(file => raw(box, `${STATE}/${file}`)), ...(u ? [raw(box, `${STATE}/runs/${u}.json`)] : [])];
+  const paused = (name: string, label: string, mode: string, outcome: string, code: string | null,
+    seed?: (box: Box, u: string) => boolean): void => {
+    inBoxWhy(name, box => {
+      const prior = unresolvedU(box);
+      if (!prior) return NO_U;
+      if (seed && !seed(box, prior.u)) return "the pointer could not be seeded";
+      const before = records(box, seed ? undefined : prior.u);
+      const e0 = eventsNow(box);
+      const id = runId();
+      const r = work(box, mode, id, AFTER_U);
+      if (r.status === null) return "the worker run did not end";
+      const e1 = eventsNow(box);
+      const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+      const unchanged = records(box, seed ? undefined : prior.u).every((text, i) => text === before[i]);
+      const terminal = ended(runFile(box, id), outcome, code, "check", "no");
+      console.log(`  COUNT ${label} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0}`);
+      return terminal && installs === 0 && downloads === 0 && unchanged;
+    });
+  };
+  paused(names.w68, "unresolved_install", "install", "refused", "unresolved");
+  paused(names.w69, "unresolved_scheduled", "scheduled", "refused", "unresolved");
+  paused(names.w70, "unresolved_check", "check", "newer-available", null);
+  paused(names.w71, "unresolved_pointer_unreadable", "install", "refused", "unresolved",
+    box => shell(box, `printf '{"kind":"other"}\\n' > ${STATE}/last-install.json`).status === 0);
+  paused(names.w72, "unresolved_run_missing", "install", "refused", "unresolved",
+    (box, u) => shell(box, `rm -f -- ${STATE}/runs/${u}.json`).status === 0);
+  inBoxWhy(names.w73, box => {
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const uBefore = raw(box, `${STATE}/runs/${prior.u}.json`);
+    const e0 = eventsNow(box);
+    const id = runId();
+    const r = work(box, "admin-install", id, AFTER_U);
+    if (r.status === null) return "the worker run did not end";
+    const installs = count(eventsNow(box), "install") - count(e0, "install");
+    const installed = ended(runFile(box, id), "installed", null, "install", "yes");
+    const resolved = POINTERS.every(file => pointerNames(json(box, `${STATE}/${file}`), id));
+    const uKept = uBefore !== undefined && raw(box, `${STATE}/runs/${prior.u}.json`) === uBefore;
+    console.log(`  COUNT unresolved_admin_install exit=${r.status} installs=${installs} installed=${installed ? 1 : 0} pointers_name_run=${resolved ? 1 : 0} u_kept=${uKept ? 1 : 0}`);
+    return r.status === 0 && installs === 1 && installed && resolved && uKept;
+  });
+  inBoxWhy(names.w76, box => {
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const admin = runId();
+    const a = work(box, "admin-install", admin, { ...AFTER_U, STANDIN_INSTALL_EXIT: "1" });
+    if (a.status === null) return "the administrator run did not end";
+    const adminFile = runFile(box, admin);
+    const adminUnresolved = adminFile?.state === "ended" && adminFile.changed === "maybe" && pointerNames(json(box, `${STATE}/last-install.json`), admin)
+      && pointerNames(json(box, `${STATE}/last-installed.json`), prior.p);
+    const before = records(box, admin);
+    const e0 = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, AFTER_U);
+    if (r.status === null) return "the worker run did not end";
+    const e1 = eventsNow(box);
+    const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+    const unchanged = records(box, admin).every((text, i) => text === before[i]);
+    const terminal = ended(runFile(box, id), "refused", "unresolved", "check", "no");
+    console.log(`  COUNT unresolved_admin_failed admin_unresolved=${adminUnresolved ? 1 : 0} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0}`);
+    return adminUnresolved && terminal && installs === 0 && downloads === 0 && unchanged;
+  });
+  const adminPausedBody = (label: string, env: (u: string) => Readonly<Record<string, string>>, outcome: string, code: string,
+    hold?: (box: Box) => boolean) => (box: Box): boolean | string => {
+      const prior = unresolvedU(box);
+      if (!prior) return NO_U;
+      if (hold && !hold(box)) return "the install lock could not be held";
+      const before = records(box, prior.u);
+      const e0 = eventsNow(box);
+      const id = runId();
+      const r = work(box, "admin-install", id, { ...AFTER_U, ...env(prior.u) });
+      if (r.status === null) return "the worker run did not end";
+      const e1 = eventsNow(box);
+      const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+      const unchanged = records(box, prior.u).every((text, i) => text === before[i]);
+      const terminal = ended(runFile(box, id), outcome, code, "check", "no");
+      console.log(`  COUNT ${label} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0}`);
+      return terminal && installs === 0 && downloads === 0 && unchanged;
+    };
+  const adminPaused = (name: string, label: string, env: (u: string) => Readonly<Record<string, string>>, outcome: string, code: string,
+    hold?: (box: Box) => boolean): void => inBoxWhy(name, adminPausedBody(label, env, outcome, code, hold));
+  inBoxWhy(names.w77, box => {
+    const refused = adminPausedBody("unresolved_admin_unit_active", u => ({ STANDIN_UNITS: `install=activating:${u}` }), "refused", "unresolved")(box);
+    if (typeof refused === "string") return refused;
+    // Control: U's unit inactive, and the administrator unit active with this run's own invocation id: no other run is live.
+    const control = prepare();
+    if (!control) return "the control's container could not be prepared";
+    const prior = unresolvedU(control);
+    if (!prior) return NO_U;
+    const e0 = eventsNow(control);
+    const id = runId();
+    const r = work(control, "admin-install", id, { ...AFTER_U, STANDIN_UNITS: `install=inactive: admin-install=active:${id}` });
+    if (r.status === null) return "the control's worker run did not end";
+    const installs = count(eventsNow(control), "install") - count(e0, "install");
+    const resolved = ended(runFile(control, id), "installed", null, "install", "yes") && POINTERS.every(file => pointerNames(json(control, `${STATE}/${file}`), id));
+    console.log(`  COUNT unresolved_admin_own_unit_active exit=${r.status} installs=${installs} resolved=${resolved ? 1 : 0}`);
+    return refused && r.status === 0 && installs === 1 && resolved;
+  });
+  adminPaused(names.w78, "unresolved_admin_held", () => STANDIN_HOLD("cotal"), "refused", "held");
+  // After U the stand-in reports U's candidate, 0.208.0, as installed; the pin keeps APT's candidate there while 0.209.0 is signed.
+  adminPaused(names.w82, "unresolved_admin_pinned", () => ({ STANDIN_NEWEST: "0.209.0", STANDIN_CANDIDATE: "0.208.0" }), "refused", "held");
+  adminPaused(names.w79, "unresolved_admin_lock_held", () => ({}), "refused", "unresolved",
+    box => shell(box, `(flock ${STATE}/lock sleep 20 &) ; for i in $(seq 1 50); do flock -n ${STATE}/lock true || exit 0; sleep 0.1; done; exit 1`).status === 0);
+  inBoxWhy(names.w83, box => {
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const admin = runId();
+    work(box, "admin-install", admin, { ...AFTER_U, STANDIN_KILL_WORKER: "1" });
+    const adminFile = runFile(box, admin);
+    const stopped = adminFile?.state === "running" && adminFile.stage === "install" && adminFile.changed === "maybe";
+    const adminUnresolved = stopped && pointerNames(json(box, `${STATE}/last-install.json`), admin) && pointerNames(json(box, `${STATE}/last-installed.json`), prior.p);
+    const before = records(box, admin);
+    const e0 = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_CANDIDATE: "0.210.0" });
+    if (r.status === null) return "the worker run did not end";
+    const e1 = eventsNow(box);
+    const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+    const unchanged = records(box, admin).every((text, i) => text === before[i]);
+    const terminal = ended(runFile(box, id), "refused", "unresolved", "check", "no");
+    console.log(`  COUNT unresolved_admin_stopped admin_unresolved=${adminUnresolved ? 1 : 0} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0}`);
+    return adminUnresolved && terminal && installs === 0 && downloads === 0 && unchanged;
+  });
+  inBoxWhy(names.w84, box => {
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const admin = runId();
+    // The administrator run waits inside its install command, holding the lock, while the other two are started.
+    const flags = ["-e", `INVOCATION_ID=${admin}`, "-e", "STANDIN_CANDIDATE=0.209.0", "-e", "STANDIN_INSTALL_WAIT=25", "-e", "STANDIN_INSTALL_EXIT=1"];
+    const started = docker(["exec", "-d", ...flags, box.id, "bash", "-c", "exec bash /usr/lib/Cotal/package-update admin-install"]);
+    if (started.status !== 0) return "the administrator run could not be started";
+    if (shell(box, "for i in $(seq 1 200); do [ -e /run/standin-installing ] && exit 0; sleep 0.1; done; exit 1").status !== 0)
+      return "the administrator run did not reach its install command";
+    const e0 = eventsNow(box);
+    const plain = runId(), timer = runId();
+    const rp = work(box, "install", plain, { STANDIN_CANDIDATE: "0.209.0" });
+    const rt = work(box, "scheduled", timer, { STANDIN_CANDIDATE: "0.209.0" });
+    if (rp.status === null || rt.status === null) return "a run did not end";
+    const installs = count(eventsNow(box), "install") - count(e0, "install");
+    const quiet = (id: string) => { const file = runFile(box, id); return file?.state === "ended" && file.changed === "no" && file.outcome !== "installed"; };
+    const noOwnPointer = ![plain, timer].some(id => pointerNames(json(box, `${STATE}/last-install.json`), id) || pointerNames(json(box, `${STATE}/last-installed.json`), id));
+    const words = [plain, timer].map(id => `${runFile(box, id)?.outcome ?? "none"}/${runFile(box, id)?.code ?? "none"}`).join(",");
+    console.log(`  COUNT admin_holds_lock installs_meanwhile=${installs} plain_and_timer=${words} ended_without_change=${quiet(plain) && quiet(timer) ? 1 : 0} no_own_pointer=${noOwnPointer ? 1 : 0}`);
+    const refusedBoth = [plain, timer].every(id => ended(runFile(box, id), "refused", "unresolved", "check", "no"));
+    return installs === 0 && refusedBoth && noOwnPointer;
+  });
+  for (const [name, state] of [[names.w85, "active"], [names.w86, "activating"], [names.w87, "deactivating"], [names.w88, "reloading"]] as const)
+    adminPaused(name, `unresolved_admin_unit_${state}`, u => ({ STANDIN_UNITS: `install=${state}:${u}` }), "refused", "unresolved");
+  // An unresolved earlier install on rpm, whose stand-in cannot be stopped inside its install: after P, a run at running/install
+  // that last-install names and last-installed does not, as U is.
+  const seededU = (box: Box): { p: string; u: string } | undefined => {
+    const p = provenP(box);
+    const started = p ? runFile(box, p)?.started : undefined;
+    if (!p || typeof started !== "number") return undefined;
+    const u = runId();
+    const run = `{"kind":"cotal-linux-package-update-run","schema":1,"run":"${u}","mode":"install","started":${started + 1},"state":"running","stage":"install","outcome":null,"code":null,"changed":"maybe","installedBefore":"0.207.0","candidate":"0.208.0","installedAfter":null,"resolvedBy":null,"ended":null}`;
+    const pointer = `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${u}"}`;
+    return shell(box, `printf '%s\\n' '${run}' > ${STATE}/runs/${u}.json && printf '%s\\n' '${pointer}' > ${STATE}/last-install.json`).status === 0 ? { p, u } : undefined;
+  };
+  // The newest signed version already installed: U left 0.208.0 on deb, P 0.207.0 on rpm and in the control.
+  const sameVersion = (name: string, label: string, format: "deb" | "rpm", mode: string, off: boolean, expect: "installed" | "refused" | "none"): void =>
+    inBoxWhy(name, box => {
+      const prior = format === "deb" ? unresolvedU(box) : seededU(box);
+      if (!prior) return NO_U;
+      if (off) shell(box, `touch ${STATE}/automatic-off`);
+      const before = records(box, prior.u);
+      const e0 = eventsNow(box);
+      const id = runId();
+      const r = work(box, mode, id, { STANDIN_CANDIDATE: format === "deb" ? "0.208.0" : "0.207.0" });
+      if (r.status === null) return "the worker run did not end";
+      const e1 = eventsNow(box);
+      const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+      const unchanged = records(box, prior.u).every((text, i) => text === before[i]);
+      const result = expect === "installed"
+        ? r.status === 0 && installs === 1 && ended(runFile(box, id), "installed", null, "install", "yes")
+          && POINTERS.every(file => pointerNames(json(box, `${STATE}/${file}`), id))
+        : installs === 0 && downloads === 0 && unchanged
+          && (expect === "refused" ? ended(runFile(box, id), "refused", "unresolved", "check", "no") : ended(runFile(box, id), "none", null, "check", "no"));
+      const control = prepare(format);
+      if (!control) return "the control's container could not be prepared";
+      if (!provenP(control)) return NO_P;
+      if (off) shell(control, `touch ${STATE}/automatic-off`);
+      const c0 = eventsNow(control);
+      const cid = runId();
+      const c = work(control, mode, cid, { STANDIN_CANDIDATE: "0.207.0" });
+      if (c.status === null) return "the control's worker run did not end";
+      const cInstalls = count(eventsNow(control), "install") - count(c0, "install");
+      const controlNone = cInstalls === 0 && ended(runFile(control, cid), "none", null, "check", "no");
+      console.log(`  COUNT ${label} exit=${r.status} downloads=${downloads} installs=${installs} result=${result ? 1 : 0} control_none=${controlNone ? 1 : 0}`);
+      return result && controlNone;
+    }, format);
+  sameVersion(names.w90, "same_version_admin_deb", "deb", "admin-install", false, "installed");
+  sameVersion(names.w91, "same_version_admin_rpm", "rpm", "admin-install", false, "refused");
+  sameVersion(names.w92, "same_version_install", "deb", "install", false, "refused");
+  sameVersion(names.w93, "same_version_scheduled_on", "deb", "scheduled", false, "refused");
+  sameVersion(names.w94, "same_version_scheduled_off", "deb", "scheduled", true, "none");
+  inBoxWhy(names.w89, box => {
+    const p = provenP(box);
+    if (!p) return NO_P;
+    if (shell(box, "useradd -M -s /bin/bash smokeuser").status !== 0) return "the non-root account could not be made";
+    const targets = [...POINTERS.map(file => `${STATE}/${file}`), `${STATE}/runs/${p}.json`];
+    const before = targets.map(path => raw(box, path));
+    const as = (script: string) => docker(["exec", "-u", "smokeuser", box.id, "bash", "-c", script]);
+    const attempts = targets.flatMap(path => [
+      as(`printf x > '${path}'`),
+      as(`printf x >> '${path}'`),
+      as(`printf x > '${path}.new' && mv -f '${path}.new' '${path}'`),
+      as(`rm -f '${path}'`),
+    ]);
+    const created = [as(`printf x > '${STATE}/last-install.json.x'`), as(`printf x > '${STATE}/runs/${"f".repeat(32)}.json'`)];
+    const refused = [...attempts, ...created].every(run => run.status !== 0);
+    const unchanged = targets.every((path, i) => raw(box, path) === before[i]);
+    const modes = shell(box, `stat -c '%U %a' ${STATE} ${STATE}/runs ${targets.join(" ")}`).stdout.trim().split("\n");
+    const rootOwned = modes.every(line => line.startsWith("root "));
+    const noGroupOrOtherWrite = modes.every(line => { const mode = parseInt(line.split(" ")[1] ?? "777", 8); return (mode & 0o022) === 0; });
+    console.log(`  COUNT non_root_writes attempts=${attempts.length + created.length} all_refused=${refused ? 1 : 0} unchanged=${unchanged ? 1 : 0} root_owned=${rootOwned ? 1 : 0} no_group_other_write=${noGroupOrOtherWrite ? 1 : 0} modes=${modes.map(line => line.split(" ")[1]).join(",")}`);
+    return refused && unchanged && rootOwned && noGroupOrOtherWrite;
+  });
+  inBoxWhy(names.w80, box => {
+    const p = provenP(box);
+    if (!p) return NO_P;
+    const a = runId();
+    const r1 = work(box, "install", a, { STANDIN_CANDIDATE: "0.208.0" });
+    if (r1.status !== 0 || !ended(runFile(box, a), "installed", null, "install", "yes")) return "the second verified install could not be set up";
+    // Only the last-installed write is undone, as if it alone had failed: the run says installed, the pointer still names P.
+    const pointerP = `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${p}"}`;
+    if (shell(box, `printf '%s\\n' '${pointerP}' > ${STATE}/last-installed.json`).status !== 0) return "the lagging pointer could not be seeded";
+    const before = records(box, a);
+    const e0 = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, AFTER_U);
+    if (r.status === null) return "the worker run did not end";
+    const e1 = eventsNow(box);
+    const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+    const unchanged = records(box, a).every((text, i) => text === before[i]);
+    const terminal = ended(runFile(box, id), "refused", "unresolved", "check", "no");
+    console.log(`  COUNT installed_pointer_lags exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0}`);
+    return terminal && installs === 0 && downloads === 0 && unchanged;
+  });
+  inBoxWhy(names.w81, box => {
+    const p = provenP(box);
+    if (!p) return NO_P;
+    const pStarted = runFile(box, p)?.started;
+    if (typeof pStarted !== "number") return NO_P;
+    const s = runId();
+    const stopped = `{"kind":"cotal-linux-package-update-run","schema":1,"run":"${s}","mode":"scheduled","started":${pStarted + 1},"state":"running","stage":"download","outcome":null,"code":null,"changed":"no","installedBefore":"0.207.0","candidate":"0.208.0","installedAfter":null,"resolvedBy":null,"ended":null}`;
+    if (shell(box, `printf '%s\\n' '${stopped}' > ${STATE}/runs/${s}.json`).status !== 0) return "the stopped run could not be seeded";
+    // The events file is per box, and provenP already installed once in this one: count this run's events only.
+    const e0 = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_CANDIDATE: "0.208.0" });
+    if (r.status === null) return "the worker run did not end";
+    const e1 = eventsNow(box);
+    const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+    console.log(`  COUNT stopped_before_install_not_gated exit=${r.status} downloads=${downloads} installs=${installs}`);
+    return r.status === 0 && installs === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
+  });
+  for (const [name, late, label] of [[names.w74, "drift", "drift_before_install"], [names.w75, "drift-fails", "drift_read_fails"]] as const) {
+    inBoxWhy(name, box => {
+      const id = runId();
+      const r = work(box, "install", id, { STANDIN_LATE: late });
+      if (r.status === null) return "the worker run did not end";
+      const file = runFile(box, id);
+      const terminal = ended(file, "failed", "metadata", "verify", "no");
+      const pointers = POINTERS.every(pointer => raw(box, `${STATE}/${pointer}`) === undefined);
+      console.log(`  COUNT ${label} exit=${r.status} state=${file?.state ?? "none"} terminal_outcome=${terminal ? 1 : 0} downloads=${count(r.events, "download")} installs=${count(r.events, "install")} pointers_absent=${pointers ? 1 : 0}`);
+      return terminal && count(r.events, "install") === 0 && pointers;
+    });
+  }
 
   {
     const box = prepare("deb");
