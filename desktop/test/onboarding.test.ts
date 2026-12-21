@@ -2162,22 +2162,26 @@ test("an applied update on a computer with no background service shows as instal
       }]),
     // A status watch frame that answers ends the mark when it arrives, also while the window is busy and holds the frame for
     // later. The window opens on a ready read at another version, which opens the watch and verifies nothing; a space change,
-    // which is not an action, then reads status alone, refused and marked, which sets the mark. The frame answers at that other
-    // version, so only the mark clearing ends "done".
+    // which is not an action, then reads status alone, refused and marked, which sets the mark. A held manual update check keeps
+    // the window busy on the native check alone, with no status read of its own. The frame answers at that other version, so
+    // only the mark clearing ends "done".
     ...([["answer_while_busy_clears", true, true], ["answer_while_idle_clears", false, true], ["no_frame_mark_holds", true, false]] as const)
       .map(([label, busy, frame]): [string, () => Promise<boolean>] => [label, async () => {
         const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, count: 2, statusErrorDetail: () => ({ installed: false }), appReceipt: receipt,
-          homeStatus: { state: "ready", version: "0.214.0", compatibleServiceVersion: true, managers: [] } });
+          appUpdate: { phase: "current" }, homeStatus: { state: "ready", version: "0.214.0", compatibleServiceVersion: true, managers: [] } });
         try {
           const watched = a.calls.some(r => r.op === "status-watch");
           a.options.statusOnlyError = "NOT_RUNNING";
           const select = a.node<HTMLSelectElement>("space");
           select.value = "other"; select.dispatchEvent(new a.dom.window.Event("change")); await settle();
           const marked = a.node("applied-update").textContent === updated;
-          if (busy) await a.click("login");
+          const reads = a.calls.filter(r => r.op === "status").length;
+          if (busy) { a.pauseCheck(); await a.emit("desktop-open-settings"); await a.click("check-updates"); }
           if (frame) await a.push();
           const shown = a.node("applied-update").textContent === updated;
-          return watched && marked && (frame ? !shown : shown);
+          const noRead = a.calls.filter(r => r.op === "status").length === reads;
+          if (busy) await a.finishCheck();
+          return watched && marked && noRead && (frame ? !shown : shown);
         } finally { a.dom.window.close(); }
       }]),
   ];
