@@ -162,8 +162,13 @@ Cell A gains a check on the fixture's calls log for each row: how many LoadState
 | A6 `parked_receipt` | 0 (refused first) | none | no `detail` |
 | A7 `unit_folder_unreadable` | 0 (the lstat fails first) | none | no `detail` |
 
-The fixture logs a LoadState read as `unit-read`. To tell the answers apart, it now also writes the LoadState it gave to the
-calls log, or `failed` when it refused the read. `COUNT bridge_no_service rows=12 wrong=0`.
+The fixture logs a LoadState read as `unit-read`. To tell the answers apart, it also writes the LoadState it gave to the calls
+log, or `failed` when it refused the read, but only when the row's context sets `recordLoadState`. Only this cell sets it, so
+every other smoke's calls log is unchanged. `COUNT bridge_no_service rows=12 wrong=0`.
+
+This paragraph was corrected after the code was written. As first written, it said the fixture writes the LoadState for every
+read. The code writes it only when `recordLoadState` is set, so that the eight other smokes that load the fixture keep
+byte-identical calls logs. The row counts and answers predicted above are unchanged.
 
 The lock holder child imports `acquireLock` from `@cotal-ai/core`, as install.ts does.
 
