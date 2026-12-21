@@ -36,8 +36,9 @@
  *  W16 control: on an rpm package with automatic installs on, a plain install installs once;
  *  W17 RED: on an rpm package with automatic installs off, the plain install unit ends `refused opted-out` and fetches nothing;
  *  W18 control: an argument after the mode selects nothing: the worker installs only its own newest candidate, once;
- *  W19 NOT REACHED here: an APT preferences pin that keeps cotal at its installed version is a hold (see below);
- *  W20 NOT REACHED here: an APT preferences pin for another package refuses nothing (see below);
+ *  W19 control: an APT preferences pin that keeps cotal at its installed version is a hold: the plain install ends `refused held`
+ *      at check and fetches nothing;
+ *  W20 control: an APT preferences pin for another package refuses nothing: the plain install installs once;
  *  W21 RED: an rpm versionlock entry for cotal is a hold: the plain install ends `refused held`;
  *  W22 RED: an rpm `excludepkgs` naming cotal is a hold: the plain install ends `refused held`;
  *  W23 control: an rpm versionlock entry for another package refuses nothing: the plain install installs once;
@@ -169,8 +170,12 @@
  *    and the stand-in answers that with the words DNF5 5.2.17 printed in the real control (a transaction listing cotal, "only
  *    packages excluded by versionlock", "only excluded packages", or "Nothing to do."). The files' paths and forms are only the
  *    stand-in's inputs; the real policy is proven on real DNF5 by the separate control.
- *  - APT pin (W19, W20): NOT REACHED. apt applies a pin when it chooses the candidate, and this rig's apt-cache is a stand-in with
- *    no repository, so apt's own reading cannot be reached here; that part of the product stays held.
+ *  - APT pin (W19, W20): an inert FIXTURE FILE, /etc/apt/preferences.d/cotal-fixture, that the stand-in apt-cache reads, never the
+ *    worker. The worker reads no preferences file: it asks `apt-cache policy cotal` under the system's preferences and again with
+ *    them left out, and the stand-in answers both with the words real APT 2.6.2 and 2.8.4 printed with a signed local repository
+ *    and a real dpkg install (a pin keeping cotal at the installed version names it the candidate at priority 1001; a pin on
+ *    another package changes nothing). The file's path and form are only the stand-in's input; the real reading is proven on
+ *    real APT by the separate control.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
@@ -209,6 +214,14 @@ candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
 # STANDIN_LATE changes one answer from its second read on: hold or selection-fails (dpkg's selection), pin or policy-fails (APT's
 # policy under the pins), drift or drift-fails (the installed version dpkg-query reports). The first read answers as usual.
 late() { local n; n=$(cat "/run/late-$1" 2>/dev/null || echo 0); echo $((n + 1)) > "/run/late-$1"; (( n >= 1 )); }
+# apt-cache policy cotal as real APT 2.6.2 and 2.8.4 printed it, with cotal <installed> installed and <newest> newer in the
+# updater's repository: pin_policy <candidate> <the installed version's priority> <newest>. The repository line names this rig's
+# own source. Only the pin fixture answers in this layout; every other cell reads the shorter answer below, as before.
+pin_policy() {
+  printf 'cotal:\n  Installed: %s\n  Candidate: %s\n  Version table:\n' "$installed" "$1"
+  printf '     %s 500\n        500 file:/run/cotal-repo/apt stable/main amd64 Packages\n' "$3"
+  printf ' *** %s %s\n        500 file:/run/cotal-repo/apt stable/main amd64 Packages\n        100 /var/lib/dpkg/status\n' "$installed" "$2"
+}
 case $name in
   dpkg-query)
     if [[ ${"$"}{STANDIN_LATE:-} == drift || ${"$"}{STANDIN_LATE:-} == drift-fails ]] && late query; then
@@ -225,6 +238,18 @@ case $name in
   Installed: %s
   Candidate: %s
 ' "$installed" "$installed"; exit 0
+    fi
+    # An inert fixture pin, read here and never by the worker (W19, W20). A fixture naming cotal makes both reads answer as real
+    # APT did under "Package: cotal / Pin: version <installed> / Pin-Priority: 1001": under the pins, the installed version is the
+    # candidate at 1001; with preference pins left out, the newest is. A fixture naming another package answers as real APT did
+    # under a pin on another package: the newest, in both reads.
+    if [[ " $* " == *" policy cotal "* && -e /etc/apt/preferences.d/cotal-fixture ]]; then
+      if [[ " $* " == *" Dir::Etc::Preferences=/dev/null "* ]] || ! grep -qsx 'Package: cotal' /etc/apt/preferences.d/cotal-fixture; then
+        pin_policy "$candidate" 500 "$candidate"
+      else
+        pin_policy "$installed" 1001 "$candidate"
+      fi
+      exit 0
     fi
     # With preference pins left out, the candidate is the newest signed version: STANDIN_NEWEST, or the pinned candidate when
     # none is set, so a cell that sets no pin reads both alike.
@@ -753,9 +778,21 @@ try {
   const installedOnce = (box: Box, id: string, r: Run): boolean =>
     r.status === 0 && count(r.events, "install") === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
   const versionlock = (pkg: string) => `install -d /etc/dnf/plugins && printf '${pkg}-0:0.206.0-1.*\\n' > /etc/dnf/plugins/versionlock.list`;
-  const pinUnreached = "apt applies a pin when it chooses the candidate; this rig's apt-cache is a stand-in with no repository (no network, no signed index), so apt's own reading of the pin cannot be reached here and the pin part of the product stays held";
-  notReached(names.w19, pinUnreached);
-  notReached(names.w20, pinUnreached);
+  /** An inert APT preferences fixture the stand-in apt-cache reads; the worker reads no preferences file. */
+  const aptPin = (pkg: string) => `install -d /etc/apt/preferences.d && printf 'Package: ${pkg}\\nPin: version 0.206.0\\nPin-Priority: 1001\\n' > /etc/apt/preferences.d/cotal-fixture`;
+  for (const [name, setup, expect, label] of [
+    [names.w19, aptPin("cotal"), "held", "install_apt_pin_cotal"],
+    [names.w20, aptPin("libother"), "installed", "install_apt_pin_other"],
+  ] as const) {
+    inBox(name, box => {
+      if (shell(box, setup).status !== 0) return "unreached";
+      const id = runId();
+      const r = work(box, "install", id);
+      line(label, r);
+      if (r.status === null) return "unreached";
+      return expect === "held" ? r.status === 0 && refusedHeld(box, id, r) : installedOnce(box, id, r);
+    });
+  }
   /** Unsupported at check before any dnf call but the version read: one version read, nothing after it, nothing fetched. */
   /** Unsupported at check with exactly `versionReads` version reads and no other dnf call: no lookup, no decision, nothing
    *  fetched or installed. A dnf that is not named dnf5 is refused before its version is read; a dnf5 is read once. */
