@@ -99,7 +99,10 @@ case $mode in enable|disable) ;; *) can_run || exit 0; install -d -m 755 "$state
 paused_admin=no
 [[ $mode == admin-install ]] && unresolved && paused_admin=yes
 # Only root may open the install lock: any user who could open it could hold it and stall every run. A lock an earlier worker
-# created 0644 is narrowed in place, on the same inode, before the lock is taken, so the narrowing never waits on a holder.
+# created 0644 is narrowed in place, on the same inode, before this worker opens it, so no other user can open it after that
+# point. The second chmod covers a lock a worker from before this change creates 0644 between the first chmod and the open.
+# Neither chmod takes the lock, so neither waits on a holder.
+[[ -e $state/lock ]] && chmod 600 -- "$state/lock"
 umask 077
 exec 9> "$state/lock"
 umask 022

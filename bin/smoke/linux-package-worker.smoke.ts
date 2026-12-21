@@ -235,7 +235,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 106;
+const EXPECTED_CELLS = 108;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -464,6 +464,18 @@ const standInFile = join(scratch, "stand-in");
 writeFileSync(standInFile, STAND_IN, { mode: 0o755 });
 const mvWrapperFile = join(scratch, "mv-wrapper");
 writeFileSync(mvWrapperFile, MV_WRAPPER, { mode: 0o755 });
+/** /usr/sbin/chmod for W102 and W103, found before the real /usr/bin/chmod on the worker's PATH. For a call on the lock it logs
+ *  yes or no: whether the calling worker then holds a descriptor on the lock. Every call runs the real chmod. */
+const CHMOD_STAND_IN = String.raw`#!/bin/bash
+if [[ ${"$"}{@: -1} == /var/lib/cotal-package-update/lock ]]; then
+  open=no
+  for fd in /proc/$PPID/fd/*; do [[ $(readlink "$fd" 2>/dev/null) == /var/lib/cotal-package-update/lock ]] && open=yes; done
+  printf '%s\n' "$open" >> /run/chmod.log
+fi
+exec /usr/bin/chmod "$@"
+`;
+const chmodStandInFile = join(scratch, "chmod-stand-in");
+writeFileSync(chmodStandInFile, CHMOD_STAND_IN, { mode: 0o755 });
 
 const docker = (args: readonly string[], timeout = 120_000) => spawnSync("docker", args, { encoding: "utf8", timeout });
 
@@ -626,6 +638,8 @@ const names = {
   w98: "a new install lock is 0600 root:root, and the run folder, the run file and both pointers keep their modes",
   w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 on the same inode",
   w100: "a non-root user cannot open the narrowed install lock, and a check then runs without waiting",
+  w102: "a 0644 install lock is narrowed before the worker opens it, and again after",
+  w103: "with no install lock before the run, the one narrowing comes after the open",
   w101: "a descriptor a non-root user opened before the narrowing still makes a check wait until it is closed",
 };
 
@@ -1543,6 +1557,32 @@ try {
     const held = waiting?.state === "waiting" && waiting.stage === "lock";
     console.log(`  COUNT lock_stale_descriptor waiting_at_5s=${held ? 1 : 0} running_at_5s=${stillRunning ? 1 : 0} nobody_new_open=${refused ?? "none"} exit=${exit} at_least_14s=${(ms ?? 0) >= 14_000 ? 1 : 0}`);
     return held && stillRunning && refused === 66 && exit === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && (ms ?? 0) >= 14_000;
+  });
+  // W102 and W103: the order of the narrowing and the open, read by the chmod stand-in.
+  const withChmodStandIn = (box: Box): boolean =>
+    docker(["cp", chmodStandInFile, `${box.id}:/run/chmod-stand-in`]).status === 0 &&
+    shell(box, "install -m 755 /run/chmod-stand-in /usr/sbin/chmod && : > /run/chmod.log").status === 0;
+  const chmodLog = (box: Box): string => (raw(box, "/run/chmod.log") ?? "").trim().split("\n").join(",");
+  inBoxWhy(names.w102, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    const inodeBefore = inode(box);
+    if (!withChmodStandIn(box)) return "the chmod stand-in could not be installed";
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const log = chmodLog(box), lock = lockStat(box), sameInode = inodeBefore !== "" && inode(box) === inodeBefore;
+    console.log(`  COUNT lock_narrowed_first exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")} same_inode=${sameInode ? 1 : 0}`);
+    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "no,yes" && lock === "600 root:root" && sameInode;
+  });
+  inBoxWhy(names.w103, box => {
+    const absent = shell(box, `stat ${LOCK}`).status !== 0;
+    if (!withChmodStandIn(box)) return "the chmod stand-in could not be installed";
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const log = chmodLog(box), lock = lockStat(box);
+    console.log(`  COUNT lock_created absent_before=${absent ? 1 : 0} exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")}`);
+    return absent && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "yes" && lock === "600 root:root";
   });
   for (const [name, late, label] of [[names.w74, "drift", "drift_before_install"], [names.w75, "drift-fails", "drift_read_fails"]] as const) {
     inBoxWhy(name, box => {
