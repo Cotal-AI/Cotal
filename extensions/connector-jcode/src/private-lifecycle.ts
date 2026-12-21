@@ -76,6 +76,12 @@ function processMatches(identity: ProcessIdentity): boolean {
   return stat !== undefined && stat.start === identity.start;
 }
 
+/** Whether the process `identity` names still runs: the same start token, and not a zombie. */
+export function processRuns(identity: ProcessIdentity): boolean {
+  const stat = processStat(identity.pid);
+  return stat !== undefined && stat.start === identity.start && !stat.zombie;
+}
+
 function processPids(): number[] {
   try {
     if (process.platform === "linux")
@@ -138,7 +144,7 @@ function processHasLaunchIdentityFromPs(
  * that `alive` reads as dead. In that window the environ read fails or returns empty while
  * /proc/<pid>/stat still reports a live state and the same start token. Reporting that as a missing
  * identity would convict a bridge that is merely dying, so it is answered as unprovable. */
-function launchIdentityProof(pid: number, identityValue: string, probe: ProcessIdentityProbe): boolean | undefined {
+export function launchIdentityProof(pid: number, identityValue: string, probe: ProcessIdentityProbe = processIdentityProbe): boolean | undefined {
   if (process.platform === "linux") {
     let environ: string;
     try {
