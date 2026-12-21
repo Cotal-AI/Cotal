@@ -394,7 +394,8 @@ try {
   }
   if (needState(names.r7)) {
     const id = "f".repeat(32);
-    // The same joined run twice: with no last-installed pointer it is not proven, and with the worker's pointer it is.
+    // The same joined run three times: with no last-installed pointer, and with a pointer naming another run, it is not proven;
+    // with the worker's pointer naming it, it is.
     setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
     const unproven = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(unproven);
@@ -402,15 +403,24 @@ try {
     const unprovenInstalling = unproven.output.split(INSTALLING).length - 1;
     console.log(`  COUNT unit_activating_no_pointer installing_lines=${unprovenInstalling}`);
     setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
+    writeFileSync(own(POINTER_FILE), pointerOf("e".repeat(32)), { flag: "wx" });
+    const otherPointer = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
+    allRuns.push(otherPointer);
+    line("package_owned_unit_activating_other_pointer", otherPointer);
+    const otherInstalling = otherPointer.output.split(INSTALLING).length - 1;
+    console.log(`  COUNT unit_activating_other_pointer installing_lines=${otherInstalling}`);
+    setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
     writeFileSync(own(POINTER_FILE), pointerOf(id), { flag: "wx" });
     const alreadyActive = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(alreadyActive);
     line("package_owned_unit_activating", alreadyActive);
     const installingLines = alreadyActive.output.split(INSTALLING).length - 1;
     console.log(`  COUNT unit_activating installing_lines=${installingLines}`);
-    if (unproven.status === null || alreadyActive.status === null) notReached(names.r7, "the run did not end");
+    if (unproven.status === null || otherPointer.status === null || alreadyActive.status === null) notReached(names.r7, "the run did not end");
     else cell(names.r7, starts(unproven) === 0 && unprovenInstalling === 0 && unproven.status === 3 && unproven.output.includes(UNCONFIRMED)
       && !unproven.output.includes(READY)
+      && starts(otherPointer) === 0 && otherInstalling === 0 && otherPointer.status === 3 && otherPointer.output.includes(UNCONFIRMED)
+      && !otherPointer.output.includes(READY)
       && starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY)
       && !alreadyActive.output.includes(UNCONFIRMED));
   }
