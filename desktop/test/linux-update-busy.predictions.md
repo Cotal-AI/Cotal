@@ -12,7 +12,7 @@ linux-update-views.predictions.md.
 - linux_update_record.rs: CODES gains "busy". at_stage gives busy only at install. by_outcome failed allows changed no at
   install for busy and install, and busy requires changed no.
 - update-linux-runs.ts: the same three rules.
-- linux_update_decide.rs: LEGACY_FAILURE_REASONS gains "busy".
+- linux_update_decide.rs: LEGACY_FAILURE_REASONS is unchanged, without "busy" (see "After review" below).
 - app-update.ts: LINUX_FAILURE_REASONS and LINUX_FAILURE_SENTENCES gain busy with the sentence above. linuxResolveAction and
   linuxNeedsCheckAgain are unchanged: no administrator install, and the button stays at Check now.
 - update-linux-reading.ts: LINUX_UPDATE_FAILURE_SENTENCES gains busy with the same sentence.
@@ -45,3 +45,22 @@ The views file's own predictions are in linux-update-views.predictions.md. The t
   has no backtick and no "cotal update".
 
 No worker writes busy yet; a later change does.
+
+## After review
+
+Written after the review and before the change, and before any run.
+
+The list of legacy failure reasons no longer gains `busy`. A legacy receipt has no `changed` field, so it can't prove that a
+failure changed nothing. Only a run file at stage install with changed no can prove busy. A legacy receipt that names busy is
+filtered like any other reason the list doesn't hold. The worker that writes busy may also write it into the legacy receipt,
+and no reader trusts it there.
+
+New linux_update_read.rs test, a_legacy_busy_receipt_is_not_trusted_as_busy. It uses a state folder with only receipt.json,
+holding a legacy failed receipt from 0.206.0 to 0.207.0, and no run files or pointers. It reads both readers:
+- with reason `busy`: phase `failed`, reason None, the same as a legacy receipt with an unknown reason;
+- the control, with reason `install`: phase `failed`, reason `install`.
+
+That makes 2 rows. The test prints `2 rows read`.
+
+The Rust lib tests gain this one test. Every other prediction in this file and in the crossing's file stays as written. The
+crossing's case "control: legacy failed receipt with an unknown code" still reads rejected.
