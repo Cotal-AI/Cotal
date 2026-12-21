@@ -9,6 +9,11 @@ on:
   schedule:
     - cron: '29 7 * * 2,5'
   workflow_dispatch:
+    inputs:
+      allow_expired:
+        description: Re-sign APT metadata that has already expired. Every other check still runs first and still refuses.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -95,6 +100,8 @@ jobs:
         env:
           PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
           COTAL_LINUX_RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          # A scheduled run has no inputs, so it never skips the expiry refusal.
+          COTAL_LINUX_REPOSITORY_ALLOW_EXPIRED: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_expired == true }}
           COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
           COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
           AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
