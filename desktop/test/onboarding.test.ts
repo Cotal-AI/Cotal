@@ -1154,6 +1154,15 @@ test("a Linux package with its system updater offers Update and starts nothing u
   } finally { a.dom.window.close(); }
 });
 
+// The Linux summary follows the switch. The update view carries its own copy of the policy, so after a switch the window
+// confirms, it reads the view again with app_update_check { manual: false }, which on Linux returns the updater's view and
+// starts no check (src-tauri/src/updater.rs app_update_check). Predictions, with 0.214.1 available:
+//  - off to on, confirmed: the summary reads "Cotal 0.214.1 is available.", with 0 checks and 1 view read;
+//  - on to off, confirmed: it reads "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic
+//    updates will stay off.", with 0 checks and 1 view read;
+//  - control: off to on, not confirmed: the summary stays "Cotal 0.214.1 is available. Updating now requires administrator
+//    approval. Automatic updates will stay off.", with 0 checks and 0 view reads.
+
 test("desktop auto off reports the manifest version and does not download", async () => {
   const a = await app({ installed: true, connected: true, autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0" } });
   try {
