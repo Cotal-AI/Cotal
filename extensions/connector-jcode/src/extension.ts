@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { userJcodeHome } from "@1jehuang/jcode-sdk";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type OnceSeat } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv, materializeStackSkills, stackDirs } from "@cotal-ai/connector-core";
 import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
 import { assertJcodeNode } from "./node-floor.js";
 import { discardOnceReceipt, retireOnceTree } from "./private-lifecycle.js";
@@ -191,7 +191,15 @@ export const jcodeConnector: Connector = {
         `jcode connector: launch options are not supported by the Harness API host (first option: ${launchOptions[0][0]})`,
       );
 
+    // Jcode reads its skills from `<JCODE_HOME>/skills` and takes no flag or config key for another
+    // folder. This seat's JCODE_HOME is the private home this connector derives and the seat's
+    // lifecycle disposes of (`jcodeSeatHome`, under the workspace's own `.cotal/jcode`), never the
+    // person's own, so the stack is materialized there as links to the shipped folders. A relaunch
+    // after an upgrade re-points the links it made and leaves no second entry, and anything else
+    // already at one of those names refuses the launch instead of being followed or replaced.
+    const stackSkills = stackDirs("jcode", opts.stacks ?? [], "skills");
     if (opts.validateOnly) return { command: "", args: [] };
+    if (stackSkills.length) materializeStackSkills("jcode", join(seatHome, "skills"), opts.stacks!);
     // Creds, broker URL and the control token ride a 0600 file written after every refusal above.
     // Its directory is a launch artifact the launcher removes once the child has exited. The control
     // endpoint is minted here too, after every refusal, because minting makes its socket directory.

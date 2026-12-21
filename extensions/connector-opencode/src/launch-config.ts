@@ -5,7 +5,7 @@
  */
 import { resolve } from "node:path";
 import type { LaunchOpts } from "@cotal-ai/core";
-import { connectorLaunchOptions } from "@cotal-ai/connector-core";
+import { connectorLaunchOptions, stackDirs } from "@cotal-ai/connector-core";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { SEAT_CONFIG_ENV } from "./seat-own-env.js";
@@ -43,6 +43,12 @@ export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpt
     command: { [RECONNECT_COMMAND.name]: { description: RECONNECT_COMMAND.description, template: RECONNECT_COMMAND.template } },
   };
   if (opts.configPath) env.COTAL_AGENT_FILE = resolve(opts.configPath);
+  // The persona's skill stacks, as the 2.x line reads them: a list of folders OpenCode lists by
+  // name and description and loads a body from only when the session uses one. The launcher
+  // converts this to the 1.x shape when the binary it resolves is on that line
+  // (`seatSkillsForLine`), because the line is not known until `opencode --version` runs. A name
+  // this build does not ship refuses here, before any launch file exists.
+  if (opts.stacks?.length) config.skills = stackDirs("opencode", opts.stacks, "skills");
   const { model, variant } = opts;
   const cotalAgent: Record<string, unknown> = { mode: "primary" };
   if (model) {

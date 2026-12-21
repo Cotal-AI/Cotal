@@ -16,6 +16,7 @@ import {
   STACK_NAMES,
   STACK_SKILLS_ENV,
   materializeStackSkills,
+  stackDirs,
   stackPluginDir,
   stackRefusal,
   stackSkillNames,
@@ -64,15 +65,21 @@ check("an unknown stack name throws and names the stacks this build ships", (() 
 check("one bad name in a list adds nothing", (() => {
   try { stackSkillsDirs(["coding", "cooking"]); return false; } catch { return true; }
 })());
+check("a connector resolving an unknown name refuses in the shared shape, naming the harness", (() => {
+  try { stackDirs("opencode", ["cooking"], "skills"); return false; }
+  catch (e) { return (e as Error).message === 'the opencode connector cannot load the "cooking" skill stack for this launch: this build ships "coding"'; }
+})());
+check("the plugin kind resolves the bundle root and the skills kind its skills folder",
+  stackDirs("claude", ["coding"], "plugin")[0] === stackPluginDir("coding") && stackDirs("claude", ["coding"], "skills")[0] === stackSkillsDir("coding"));
 check("the refusal shape names the harness and the stack",
   stackRefusal("hermes", "coding", "that profile is the person's own") === 'the hermes connector cannot load the "coding" skill stack for this launch: that profile is the person\'s own',
   stackRefusal("hermes", "coding", "that profile is the person's own"));
 
 console.log("\nthe env carrier");
-check("a launch with no stacks sets no carrier", Object.keys(stackSkillsEnv(undefined)).length === 0 && Object.keys(stackSkillsEnv([])).length === 0);
-check("a launch with the coding stack carries its skills folder", stackSkillsEnv(["coding"])[STACK_SKILLS_ENV] === JSON.stringify([stackSkillsDir("coding")]));
+check("a launch with no stacks sets no carrier", Object.keys(stackSkillsEnv("hermes", undefined)).length === 0 && Object.keys(stackSkillsEnv("hermes", [])).length === 0);
+check("a launch with the coding stack carries its skills folder", stackSkillsEnv("hermes", ["coding"])[STACK_SKILLS_ENV] === JSON.stringify([stackSkillsDir("coding")]));
 check("the seat reads back what the launch carried", (() => {
-  const dirs = stackSkillsFromEnv({ [STACK_SKILLS_ENV]: stackSkillsEnv(["coding"])[STACK_SKILLS_ENV] });
+  const dirs = stackSkillsFromEnv({ [STACK_SKILLS_ENV]: stackSkillsEnv("hermes", ["coding"])[STACK_SKILLS_ENV] });
   return dirs.length === 1 && dirs[0] === stackSkillsDir("coding");
 })());
 check("an absent carrier reads as no folders", stackSkillsFromEnv({}).length === 0);
