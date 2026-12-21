@@ -212,16 +212,20 @@ const rowMemory = new Map<string, Held<RowWord>>();
 let updateServiceWaitSince: number | undefined;
 let updateWaitStarted: number | undefined;
 let verifiedUpdate: AppUpdateReceipt | undefined;
-/** The applied update the latest status read found with no service set up, so there is no service to restart. Unlike
- *  verifiedUpdate it is not kept: observeNoServiceMark clears it on a refused status read without the mark, or made during the
- *  window's own setup or action, and showStatus clears it on a read that answers. */
-let noServiceUpdate: AppUpdateReceipt | undefined;
+/** The target version of the applied update the latest status read found with no service set up, so there is no service to
+ *  restart. It records only that latest read: observeNoServiceMark clears it on a refused status read without the mark, or made
+ *  during the window's own setup or action, and a read that answers clears it when it arrives, in showStatus and in the watch
+ *  before a busy window defers the frame. */
+let noServiceTarget: string | undefined;
 /** A refused status read without the no-service mark, or one made during the window's own setup or action, ends that mark. */
 function observeNoServiceMark(error: unknown): void {
-  if (!noServiceSetUp(error) || setupActive || busy) noServiceUpdate = undefined;
+  if (!noServiceSetUp(error) || setupActive || busy) noServiceTarget = undefined;
 }
-/** Whether `receipt` needs no more waiting: a ready service at its target verified it, or the latest read found no service. */
-const updateDone = (receipt: AppUpdateReceipt | undefined) => !!receipt && (receipt === verifiedUpdate || receipt === noServiceUpdate);
+/** Whether `receipt` needs no more waiting: a ready service at its target verified it, or the latest read found no service for
+ *  an installed update of the running version with no continuity loss. The mark names the target, so a receipt the updater's
+ *  service record replaced for the same target stays done, whatever that record says. */
+const updateDone = (receipt: AppUpdateReceipt | undefined) => !!receipt && (receipt === verifiedUpdate
+  || receipt.phase === "installed" && receipt.target === noServiceTarget && receipt.target === appVersion && !continuityLoss(receipt));
 /** A service reply belongs beside the connection, not in place of its controls. */
 function activationLine(): string | undefined {
   if (continuityLoss(appliedUpdate) || appliedUpdate?.phase === "failed" || setupActive) return;
@@ -1834,7 +1838,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   selectionPending = false;
   serviceStatus = status;
   statusReadDone = true;
-  noServiceUpdate = undefined;
+  noServiceTarget = undefined;
   if (appliedUpdate?.phase === "installed" && appVersion === appliedUpdate.target && !appliedUpdateProgress(appliedUpdate, status)) verifiedUpdate = appliedUpdate;
   updateServiceWaitSince = undefined;
   serviceAvailability = undefined;
@@ -2007,7 +2011,7 @@ function observeUpdateServiceGap(error: unknown): boolean {
   // nothing: setup can move the service and its receipt.
   const noService = noServiceSetUp(error) && !setupActive && !busy;
   if (appliedUpdate?.phase !== "installed" || appliedUpdate === verifiedUpdate || appVersion !== appliedUpdate.target || continuityLoss(appliedUpdate)) return false;
-  if (noService) { noServiceUpdate = appliedUpdate; updateServiceWaitSince = undefined; return false; }
+  if (noService) { noServiceTarget = appliedUpdate.target; updateServiceWaitSince = undefined; return false; }
   if (!(error instanceof DaemonRefusal) || !["NOT_RUNNING", "SERVICE_STOPPED", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.native ?? error.code)) return false;
   updateServiceWaitSince ??= Date.now();
   serviceAvailability = undefined;
@@ -2051,6 +2055,8 @@ function startStatusWatch(): void {
     watchStarting = false;
     watchActive = true;
     setWatchMode(typeof frame.watchMode === "string" ? frame.watchMode : "push");
+    // The service answered, so no read now says no service is set up, even while the frame itself waits for the window.
+    if (noServiceTarget !== undefined) { noServiceTarget = undefined; renderSettings(); showStage(stage); }
     if (busy || rowOperation || selectionPending || appApplyRunning) {
       if (addingSpace) picker.observe(statusAccount(frame.result));
       deferredStatus = frame.result; return;

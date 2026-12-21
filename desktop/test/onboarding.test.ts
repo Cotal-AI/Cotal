@@ -59,7 +59,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; statusErrorDetail?: () => Record<string, unknown> | undefined; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined | Promise<Record<string, unknown> | undefined>; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; policyPending?: boolean; policyHold?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; statusErrorDetail?: () => Record<string, unknown> | undefined; statusOnlyError?: string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; setup?: { phase: "running" | "ready" | "ended"; mutex: "held" | "released" | "unknown" }; loadedReceipt?: AppUpdateReceipt; agentsRead?: boolean; unreadableResult?: boolean; deliveryFailures?: { count: number; when: "before-take" | "after-take" }; storageFrom?: { local: Record<string, string>; session: Record<string, string> }; retainedOutcome?: { result: unknown; taken?: "startup" | "late"; attempt?: string }; sessionStorageThrows?: boolean; holdResultRead?: boolean; legacyStartup?: boolean; applyRefusedReason?: string; setupEndsAtFirstRead?: Record<string, unknown>; finishedStoppedUpdate?: string; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -349,6 +349,8 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return await new Promise<Frame>(resolve => { closeWatch = resolve; });
       }
       if (r.op === "status") {
+        // Refuses `status` alone, so a watch the window already holds keeps answering. Unset, it changes nothing.
+        if (options.statusOnlyError) return { v: 1, event: "result", ok: false, error: { code: options.statusOnlyError, message: "The service did not answer.", ...statusErrorDetail() } };
         if (options.serviceState === "missing-receipt") return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is not running on this computer. Choose Start service to set it up and start it." } } satisfies Frame;
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: typeof options.statusError === "string" ? options.statusError : "NOT_ANSWERING", message: "The service did not answer.", ...statusErrorDetail() } };
@@ -2141,10 +2143,47 @@ test("an applied update on a computer with no background service shows as instal
           return first && a.node("connection-description").textContent === "Restarting the background service…" && !page(a).includes(updated);
         } finally { a.dom.window.close(); }
       }]),
+    // The updater's service record replaces the receipt with a new object for the same target. The mark names the target, so
+    // the update stays done whatever that record says; a record for another target leaves the receipt as it was.
+    ...([["enriched_receipt_stays_done", "0.214.1"], ["enriched_other_target", "0.214.0"]] as const)
+      .map(([label, target]): [string, () => Promise<boolean>] => [label, async () => {
+        let detail: Record<string, unknown> | undefined = { installed: false };
+        const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING", statusErrorDetail: () => detail, appReceipt: receipt });
+        try {
+          await a.emit("desktop-update-service", { target, outcome: "started-unconfirmed", code: 23 });
+          const done = a.node("applied-update").textContent === updated && !restarting.test(a.node("connection-description").textContent ?? "");
+          if (label === "enriched_other_target") return done;
+          // The control: a later read with no mark ends it, and the record's own sentence shows.
+          detail = undefined;
+          await a.tick();
+          return done && a.node("connection-description").textContent === "Cotal 0.214.1 is installed, but its background service has not answered. Repair starts it."
+            && !page(a).includes(updated);
+        } finally { a.dom.window.close(); }
+      }]),
+    // A status watch frame that answers ends the mark when it arrives, also while the window is busy and holds the frame for
+    // later. The window opens on a ready read at another version, which opens the watch and verifies nothing; a space change,
+    // which is not an action, then reads status alone, refused and marked, which sets the mark. The frame answers at that other
+    // version, so only the mark clearing ends "done".
+    ...([["answer_while_busy_clears", true, true], ["answer_while_idle_clears", false, true], ["no_frame_mark_holds", true, false]] as const)
+      .map(([label, busy, frame]): [string, () => Promise<boolean>] => [label, async () => {
+        const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, count: 2, statusErrorDetail: () => ({ installed: false }), appReceipt: receipt,
+          homeStatus: { state: "ready", version: "0.214.0", compatibleServiceVersion: true, managers: [] } });
+        try {
+          const watched = a.calls.some(r => r.op === "status-watch");
+          a.options.statusOnlyError = "NOT_RUNNING";
+          const select = a.node<HTMLSelectElement>("space");
+          select.value = "other"; select.dispatchEvent(new a.dom.window.Event("change")); await settle();
+          const marked = a.node("applied-update").textContent === updated;
+          if (busy) await a.click("login");
+          if (frame) await a.push();
+          const shown = a.node("applied-update").textContent === updated;
+          return watched && marked && (frame ? !shown : shown);
+        } finally { a.dom.window.close(); }
+      }]),
   ];
   const wrong: string[] = [];
   for (const [label, run] of rows) if (!await run()) wrong.push(label);
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 8, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 13, wrong: [] });
 });
 
 test("a continuity loss reports the installed version and no update recovery button", async () => {

@@ -19,7 +19,7 @@ const core = import.meta.resolve("@cotal-ai/core");
 
 type Setup = {
   receipt?: boolean; stoppedByYou?: boolean; unitFile?: boolean; parked?: boolean; unitFolderUnreadable?: boolean;
-  loaded?: boolean; unitReadFails?: boolean; pause?: boolean; pauseAt?: number; managerKnows?: boolean;
+  loaded?: boolean; unitReadFails?: boolean; pause?: boolean; pauseAt?: number; managerKnows?: boolean; unitFileUnknown?: boolean;
 };
 
 /**
@@ -30,6 +30,7 @@ type Setup = {
  * fails leaves the unit out of the fixture's list, so it refuses the read. `recordLoadState` makes the fixture log each LoadState
  * read with its answer. With `pause`, the fixture holds LoadState read number `pauseAt` (the first unless set) until the test lets
  * it answer. With `managerKnows`, the fixture's user manager knows the unit while `<row>/manager-knows` exists, with no unit file.
+ * With `unitFileUnknown`, the fixture's user manager reports the unit not found even while its unit file exists.
  * The home is the row's own, so no account outside the row is read.
  */
 function home(name: string, setup: Setup): { paths: DaemonPaths; home: string; unitFolder: string } {
@@ -38,7 +39,8 @@ function home(name: string, setup: Setup): { paths: DaemonPaths; home: string; u
   const unit = daemonUnitName(dir), unitPath = join(unitFolder, unit);
   writeFileSync(join(dir, "context.json"), JSON.stringify({ home: dir, config, calls: join(dir, "calls.jsonl"),
     units: setup.unitReadFails ? [] : [unit], recordLoadState: true, ...(setup.loaded ? {} : { observeMissingUnit: true }),
-    ...(setup.pause ? { pauseLoadState: join(dir, "pause"), ...(setup.pauseAt ? { pauseAt: setup.pauseAt } : {}) } : {}), ...(setup.managerKnows ? { managerKnows: join(dir, "manager-knows") } : {}) }), { mode: 0o600 });
+    ...(setup.pause ? { pauseLoadState: join(dir, "pause"), ...(setup.pauseAt ? { pauseAt: setup.pauseAt } : {}) } : {}), ...(setup.managerKnows ? { managerKnows: join(dir, "manager-knows") } : {}),
+    ...(setup.unitFileUnknown ? { unitFileUnknown: true } : {}) }), { mode: 0o600 });
   writeFileSync(join(dir, "native", "systemctl"), `#!${process.execPath}\n${fixture}`, { mode: 0o700 });
   if (setup.receipt) writeReceipt({ state }, { v: 1, unit, unitPath, unitSha256: "0".repeat(64), installedAt: "2026-12-01T00:00:00.000Z" });
   if (setup.stoppedByYou) writeFileSync(join(state, "service-stopped-by-you"), "stopped\n", { mode: 0o600 });
@@ -163,8 +165,13 @@ try {
   const byYou = await ask({ op: "status" }, home("stopped", { receipt: true, stoppedByYou: true }));
   const unresolved = await ask({ op: "status" }, () => { throw new EndpointRefusal("NOT_RUNNING", "no daemon home could be resolved"); });
   const named = await ask({ op: "name" }, home("named", {}));
-  const unitPresentHome = home("unit-present", { unitFile: true }), parkedHome = home("parked", { parked: true });
+  // The manager reports the unit not found, so only the local check can find the unit file. The control removes the file.
+  const unitPresentHome = home("unit-present", { unitFile: true, unitFileUnknown: true }), parkedHome = home("parked", { parked: true });
   const unitPresent = await ask({ op: "status" }, unitPresentHome);
+  const unitPresentReads = loadStates(unitPresentHome);
+  rmSync(join(unitPresentHome.unitFolder, daemonUnitName(unitPresentHome.home)));
+  const unitRemoved = await ask({ op: "status" }, unitPresentHome);
+  const unitRemovedReads = loadStates(unitPresentHome).slice(unitPresentReads.length);
   const parked = await ask({ op: "status" }, parkedHome);
   const folderUnreadable = await ask({ op: "status" }, unreadable);
   chmodSync(unreadable.unitFolder, 0o700);
@@ -234,7 +241,8 @@ try {
     ["status_receipt", notRunning(installed, { installed: true }) && notRunning(byYou, { installed: true, stopped: "by-you" })],
     ["target_unresolved", notRunning(unresolved, undefined)],
     ["name_no_receipt", notRunning(named, undefined)],
-    ["unit_present", notRunning(unitPresent, undefined) && same(loadStates(unitPresentHome), ["loaded"])],
+    ["unit_present", notRunning(unitPresent, undefined) && same(unitPresentReads, ["not-found"])
+      && notRunning(unitRemoved, { installed: false }) && same(unitRemovedReads, ["not-found", "not-found"])],
     ["parked_receipt", notRunning(parked, undefined) && same(loadStates(parkedHome), ["not-found"])],
     ["unit_folder_unreadable", notRunning(folderUnreadable, undefined) && same(loadStates(unreadable), ["not-found"])],
     ["unit_loaded", notRunning(loaded, undefined) && same(loadStates(loadedHome), ["loaded"])],
@@ -260,7 +268,7 @@ try {
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
   console.log(`  COUNT bridge_no_service rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
   for (const [label, reply] of [["status_no_receipt", absent], ["status_receipt", installed], ["status_stopped_by_you", byYou], ["target_unresolved", unresolved],
-    ["name_no_receipt", named], ["unit_present", unitPresent], ["parked_receipt", parked], ["unit_folder_unreadable", folderUnreadable], ["unit_loaded", loaded],
+    ["name_no_receipt", named], ["unit_present", unitPresent], ["unit_present_removed", unitRemoved], ["parked_receipt", parked], ["unit_folder_unreadable", folderUnreadable], ["unit_loaded", loaded],
     ["repair_lock_held", repairHeld], ["load_state_read_fails", readFails], ["recovery_lock_held", recoveryHeld], ["recovery_lock_stale", recoveryStale],
     ["concurrent_install_holding", installHolding.reply], ["concurrent_install_released", installReleased.reply], ["recovery_lock_during_read", recoveryDuring.reply],
     ["paused_read_nothing_changes", quiet], ["state_folder_read_only", readOnly.reply], ["manager_unit_during_read", managerDuring.reply],
@@ -273,7 +281,7 @@ try {
   console.log(`  PAUSED ran holding=${installHolding.ran} released=${installReleased.ran} recovery=${recoveryDuring.ran} manager=${managerDuring.ran} quiet=${quietRan} readOnly=${readOnly.ran} lockOnly=${lockOnly.ran} lockOnlyControl=${lockOnlyControl.ran}`);
   console.log(`  READONLY locks before=${readOnly.before.join(",")} after=${readOnly.after.join(",")}; control lock take status=${readOnly.lockTry?.status} EACCES=${readOnly.lockTry?.stderr.includes("EACCES")}`);
   console.log(`  FIXTURE separate status=${separate.status} stdout=${JSON.stringify(separate.stdout.trim())}; joined status=${joined.status} stdout=${JSON.stringify(joined.stdout.trim())}`);
-  for (const [label, reads] of [["status_no_receipt", loadStates(noneHome)], ["unit_present", loadStates(unitPresentHome)], ["parked_receipt", loadStates(parkedHome)],
+  for (const [label, reads] of [["status_no_receipt", loadStates(noneHome)], ["unit_present", unitPresentReads], ["unit_present_removed", unitRemovedReads], ["parked_receipt", loadStates(parkedHome)],
     ["unit_folder_unreadable", loadStates(unreadable)], ["unit_loaded", loadStates(loadedHome)], ["repair_lock_held", loadStates(repairHome)],
     ["load_state_read_fails", loadStates(readFailsHome)], ["recovery_lock_held", recoveryHeldReads], ["recovery_lock_stale", recoveryStaleReads],
     ["concurrent_install_holding", installHolding.reads], ["concurrent_install_released", installReleased.reads], ["recovery_lock_during_read", recoveryDuring.reads],

@@ -76,7 +76,8 @@ if (basename(process.argv[1]) === "loginctl") {
   const fields = {
     Id: unit,
     // With `managerKnows` naming a file, the user manager knows the unit while that file exists, with or without a unit file.
-    LoadState: context.observeMissingUnit && !existsSync(`${context.config}/systemd/user/${unit}`)
+    // With `unitFileUnknown`, it reports the unit not found even while its unit file exists.
+    LoadState: context.unitFileUnknown === true || context.observeMissingUnit && !existsSync(`${context.config}/systemd/user/${unit}`)
       && !(typeof context.managerKnows === "string" && existsSync(context.managerKnows)) ? "not-found" : "loaded",
     FragmentPath: `${context.config}/systemd/user/${unit}`,
     DropInPaths: context.dropInPaths ?? "",
