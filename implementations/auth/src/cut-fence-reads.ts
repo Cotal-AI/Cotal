@@ -67,8 +67,9 @@ export function membershipBeforeBranch(head: RegistrationHead, profile: Membersh
  * comes from its record or its link journal and a chat session's from its row, where its owner is its
  * parent's person key; a person subject carries its own key. A person and a chat session carry no chain.
  * An agent and a pending later link carry the agent's chain record, or undefined when none is recorded;
- * a pending first link carries the journal's `startChain`, absent when none was recorded. An absent
- * chain is not the empty chain: an explicit `[]` is a chain that records no starter.
+ * a pending first link carries the journal's `startChain`, absent when none was recorded. An explicit
+ * `[]` is a readable chain that records no starter; an absent chain is read as `[]` only on a head
+ * that has not started enablement and holds no intent.
  */
 type FenceSubject =
   | { kind: "person"; person: string }
