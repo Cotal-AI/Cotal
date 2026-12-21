@@ -17,6 +17,7 @@
  */
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { drainAndClose } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
   authorizeServeGrant,
@@ -34,6 +35,7 @@ import {
   newIdentity,
   principalKey,
   provisionAgent,
+  readPluginChannelSpaceState,
   provisionEndpointGateOpen,
   publishContractArtifact,
   readEndpointGateGeneration,
@@ -255,6 +257,7 @@ export async function provisionLinearCaller(
   const identity = newIdentity();
   const lifecycleUid = mintLifecycleUid();
   const channels = opts.channels ?? [];
+  let provisionerConnection: NatsConnection | undefined;
   const prov = new CotalEndpoint({
     space: target.space,
     servers: target.servers,
@@ -265,17 +268,23 @@ export async function provisionLinearCaller(
     registerPresence: false,
     watchPresence: false,
     watchChannels: false,
+    onConnection: (nc) => { provisionerConnection = nc; },
     card: { name: "linear-caller-provisioner", role: "provisioner", kind: "endpoint" },
   });
   prov.on("error", () => {});
   try {
     await prov.start();
+    if (!provisionerConnection) throw new Error("plugin-channel-state-unavailable: the Linear caller provisioner connection is not available");
+    let pluginChannelsEnabled: boolean;
+    try { pluginChannelsEnabled = (await readPluginChannelSpaceState(await jetstreamManager(provisionerConnection), target.space)).state.enabled; }
+    catch (error) { throw new Error(`plugin-channel-state-unavailable: ${(error as Error).message}`, { cause: error }); }
     const creds = await provisionAgent(prov, auth, identity, {
       lifecycleUid,
       endpointCapabilities: linearCallerCapabilities(endpoint),
       allowSubscribe: channels,
       allowPublish: channels,
       subscribe: channels,
+      pluginChannelsEnabled,
       ...(opts.expiresInSeconds !== undefined ? { expiresInSeconds: opts.expiresInSeconds } : {}),
     });
     return { creds, identity: identity.id, lifecycleUid };
