@@ -97,9 +97,9 @@ export interface RunAdmission {
    *  it together with the starter's current ledger row, so a grant the starter gains later is never
    *  handed on. The issuing host writes it; a static admission carries none. */
   readonly delegation?: RunDelegation;
-  /** The entity the run's start chains begin with (SPEC 14.8). This release reads the field and
-   *  writes nothing into it; an admission without it has no starter. A present value that is not a
-   *  well-formed agent or person makes the whole admission unreadable. */
+  /** The entity the run's start chains begin with (SPEC 14.8). The issuing host writes nothing into
+   *  it while the link switch is off; an admission without it has no starter. A present value that
+   *  is not a well-formed agent or person makes the whole admission unreadable. */
   readonly starter?: RunStarter;
 }
 

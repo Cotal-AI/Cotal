@@ -14,6 +14,7 @@ import { readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecyc
 import type { RunCancelObservations } from "./run-cancel-observation.js";
 import { findActorUnified } from "./ledger.js";
 import { recordIssuedParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
+import { runStarterOf } from "./run-starter.js";
 import { readCancellationAdmission, type RunDelegation } from "@cotal-ai/core";
 import type { managerGateReads } from "./callout-authority.js";
 import type { AuthorityClient, AuthorityClientOpts } from "./authority-client.js";
@@ -90,6 +91,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         observeManagerGate: observeLegacyManagerGate, issued: session.store, sourceIsLive: composedSourceIsLive(session),
         takeObserved: takeObservedRunRequest,
         delegationOf: ledgerDelegation,
+        starterOf: runStarterOf(barrierReg, opts.dir),
         recordParentAdmission: (admission, caller) => recordIssuedParentAdmission(opts.dir, space, "run", runParentAdmissionKey(admission), caller),
         registeredCommand: async (instanceId, registrationRevision, command) => {
           const registered = remoteManagerSurface(await registeredManagerCluster(owner, instanceId, { registrationRevision }))[command];
@@ -131,6 +133,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
             sourceIsLive: composedSourceIsLive(session),
             takeObserved: takeObservedRunRequest,
             delegationOf: ledgerDelegation,
+            starterOf: runStarterOf(barrierReg, opts.dir),
             recordParentAdmission: (admission, caller) => recordIssuedParentAdmission(opts.dir, space, "run", runParentAdmissionKey(admission), caller),
             admissions: await new Kvm(admitterNc).open(admissionBucket(space)),
           });

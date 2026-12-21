@@ -276,6 +276,43 @@ export async function committedLinkOf(reg: LifecycleRegistry, run: Run): Promise
   return await committedWinner(authKv, journal.row) === undefined ? undefined : { agentUid: journal.row.agentUid, linkSeq: journal.row.linkSeq };
 }
 
+/**
+ * The agent whose identity record names this lifecycle, with that record's state, found through the
+ * lifecycle's binding row. Undefined when the lifecycle has no binding or its agent has no record
+ * that names it. The binding is checked as `boundJournal` checks it, but the journal's stage and
+ * binding revision are not read: the identity record alone decides whether it names the lifecycle.
+ * A damaged binding or record, or a record that names the lifecycle for another owner or actor, throws.
+ */
+export async function readIdentityNaming(
+  reg: LifecycleRegistry, run: Run,
+): Promise<{ agentUid: string; state: AgentIdentityRecord["state"] } | undefined> {
+  const { authKv, space } = registryStores(reg);
+  const binding = await entry(authKv, bindingKey(run.lifecycleUid));
+  if (!binding) return undefined;
+  const named = readJson(binding.value);
+  if (!named || typeof named !== "object" || Array.isArray(named)) return refuseLink("has an invalid binding row");
+  const field = (key: string): string => {
+    const value: unknown = Reflect.get(named, key);
+    return typeof value === "string" ? value : refuseLink("has an invalid binding row");
+  };
+  const target = linkTarget({
+    space: field("space"), agentUid: field("agentUid"), operationId: field("operationId"),
+    owner: field("owner"), actor: field("actor"), lifecycleUid: field("lifecycleUid"),
+  }, space);
+  if (target.owner !== run.owner || target.actor !== run.actor || target.lifecycleUid !== run.lifecycleUid) {
+    return refuseLink("binding names another run");
+  }
+  const key = agentIdentityKey(target.agentUid);
+  const identity = await entry(authKv, key);
+  if (!identity) return undefined;
+  const record = parseAgentIdentityRecord(key, readJson(identity.value));
+  if (record.current.lifecycleUid !== run.lifecycleUid) return undefined;
+  if (record.owner !== run.owner || record.current.actor !== run.actor) {
+    return refuseLink("identity record names this lifecycle for another owner or actor");
+  }
+  return { agentUid: target.agentUid, state: record.state };
+}
+
 type Settlement = AgentLinkRequest["predecessor"];
 type AgentLinkWinner = NonNullable<AgentLinkRequest["winner"]>;
 
