@@ -11,10 +11,11 @@ delivery member again through the service controller.
 The step prints `✓ repaired the delivery record of <space> (pid <pid>)` when the repair succeeds,
 with the PID omitted when the start recorded none. A failed attempt prints ``! the delivery record
 of <space> was not repaired: <reason>. <delivery-state> To repair it yourself, stop the delivery
-daemon and run `cotal up`.`` The delivery state is `The delivery daemon runs as a plain process.` or
-`No delivery daemon runs.` If another whole-stack operation holds the root's lock, it prints ``! the
-delivery record of <space> was not repaired: <reason>. No delivery daemon was stopped. To repair it
-yourself, stop the delivery daemon and run `cotal up`.``
+daemon and run `cotal up`.`` The delivery state is `A delivery daemon runs.` or `No delivery daemon
+runs.`, and it does not say whether the running daemon is the plain one or the stack's member. If
+another whole-stack operation holds the root's lock, it prints ``! the delivery record of <space>
+was not repaired: <reason>. No delivery daemon was stopped. To repair it yourself, stop the delivery
+daemon and run `cotal up`.``
 
 Any other state is left as it was and this step says nothing about it. `cotal up` or `cotal down` in
 that folder reports what is wrong there. The repair never changes the update's outcome or exit code.

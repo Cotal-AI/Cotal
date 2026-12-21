@@ -102,7 +102,8 @@ The step can print three lines:
   not record one.
 - ``! the delivery record of <space> was not repaired: <reason>. <delivery-state> To repair it
   yourself, stop the delivery daemon and run `cotal up`.`` after it tried the repair. The delivery
-  state says `The delivery daemon runs as a plain process.` or `No delivery daemon runs.`
+  state says `A delivery daemon runs.` or `No delivery daemon runs.` It does not say whether the
+  running daemon is the plain one or the stack's member.
 - ``! the delivery record of <space> was not repaired: <reason>. No delivery daemon was stopped. To
   repair it yourself, stop the delivery daemon and run `cotal up`.`` when another whole-stack
   operation holds the root's lock.

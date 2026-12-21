@@ -17,8 +17,8 @@
 import {
   authDir,
   brokerAddressKey,
-  CommandFailure,
   DELIVERY_PROCESS,
+  isCommandFailure,
   loadSpaceAuth,
   localMeshesForRoot,
   localProcessPath,
@@ -123,9 +123,10 @@ interface RepairFolder {
 
 /** Start the plain daemon after a repair that could not put the record back, with the call the
  *  fence that made this state used for its own restore. Delivery is not left down because the
- *  repair tried. It reports what is there rather than what the repair meant to do: a daemon the
- *  failed stop left running is adopted and reported running, because `ensureDelivery` reuses a
- *  record it reads alive instead of starting a second daemon on the same fanout. */
+ *  repair tried. It reports what is there rather than what the repair meant to do, and it does not
+ *  say which daemon: `ensureDelivery` reuses a record it reads alive instead of starting a second
+ *  daemon on the same fanout, so a daemon the failed stop left running is adopted and reported
+ *  running, and so is a stack member whose start threw after its process had recorded itself. */
 async function restorePlainDaemon(folder: RepairFolder): Promise<boolean> {
   const previous = process.cwd();
   try {
@@ -155,7 +156,7 @@ function outcomeLine(folder: RepairFolder, outcome: RootOutcome): string {
     case "repaired":
       return c.green(`✓ repaired the delivery record of ${folder.space}${outcome.pid === undefined ? "" : ` (pid ${outcome.pid})`}`);
     case "not-repaired":
-      return `${head} was not repaired: ${outcome.detail}. ${outcome.running ? "The delivery daemon runs as a plain process." : "No delivery daemon runs."} To repair it yourself, ${MANUAL_REMEDY}.`;
+      return `${head} was not repaired: ${outcome.detail}. ${outcome.running ? "A delivery daemon runs." : "No delivery daemon runs."} To repair it yourself, ${MANUAL_REMEDY}.`;
     case "held":
       return `${head} was not repaired: ${outcome.detail}. No delivery daemon was stopped. To repair it yourself, ${MANUAL_REMEDY}.`;
   }
@@ -188,7 +189,7 @@ async function repairOneFolder(folder: RepairFolder): Promise<RootOutcome | unde
   try {
     lock = acquireStackOperationLock(folder.root, "update delivery repair");
   } catch (error) {
-    return error instanceof CommandFailure && error.code === "LIFECYCLE_BLOCKED"
+    return isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED"
       ? { kind: "held", detail: detailOf(error) }
       : undefined;
   }
