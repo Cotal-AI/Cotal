@@ -641,3 +641,83 @@ It prints `  COUNT during_action marked_reads=1 status_after_install=true`.
 The row's companions in the same cell are its controls: `no_service`, where a mark read outside an action shows the update as
 done; and `installed` and `absent`, where a read with no mark keeps the wait. The cell stays `rows: 8, wrong: []`. No product
 code changes, and the desktop totals are unchanged.
+
+## Revision 11: the mark names a target and clears on any answer (written before the change, not run)
+
+Every cited line is at 822e8bde.
+
+### What was wrong, checked against the code
+
+1. **An enriched receipt lost the mark.** `updateDone` compared by object: `receipt === noServiceUpdate` (`desktop/src/main.ts:224`).
+   The `desktop-update-service` listener (`:3042-3045`) sets `appliedUpdate = withServiceRecord(appliedUpdate, event.payload)`.
+   For a record whose target matches, that is a new object with `outcome` and `code` added (`desktop/src/app-update.ts:246-249`).
+   So after that event, `updateDone(appliedUpdate)` was false, and the restart wait came back with no new status read.
+2. **A deferred answer left the mark.** The watch's `onmessage` (`main.ts:2048-2058`) stores a frame that arrives while `busy`,
+   `rowOperation`, `selectionPending` or `appApplyRunning` as `deferredStatus` and returns before `showStatus`. Only `showStatus`
+   cleared `noServiceUpdate` on an answer (`:1837`). So while the window was busy, a service that answered left the update
+   shown as done.
+3. **`unit_present` never reached the file check.** Its home has the unit file and no `observeMissingUnit`
+   (`bin/smoke/daemon-desktop-no-service.smoke.ts:166`). The fixture's LoadState is `loaded` unless `observeMissingUnit` is set and
+   no unit file exists (`bin/smoke/fixtures/daemon-systemd-tool.mjs:79-80`). So the round returned `present` from the manager
+   (`bin/daemon/install-presence-observe.ts:55-56`) and never read the local file.
+
+### The rule
+
+- **The mark records what the latest status read found.** `noServiceTarget` holds the target version the latest refused,
+  marked status read named. A status read that answers clears it when it arrives: in `showStatus` (`:1837`), and in the watch's
+  `onmessage` before the deferral, so a frame held for later still clears it at once. `observeNoServiceMark` (refusals) and
+  `observeUpdateServiceGap` (which sets it) are unchanged apart from naming the target.
+- **The mark names the update by its target.** `updateDone(receipt)` holds when `receipt === verifiedUpdate`, or when all of these
+  hold: `receipt.phase === "installed"`, `receipt.target === noServiceTarget`, `receipt.target === appVersion`, and
+  `!continuityLoss(receipt)`. A receipt replaced by `withServiceRecord` for the same target stays done.
+- **Render order while the mark holds.** `updateDone(appliedUpdate)` is checked before the service record is used everywhere it
+  decides what is shown:
+  - the applied line `:717` shows "Updated to Cotal <target>." unless `activation` or `continuityLoss` come first;
+  - `updateProgress` returns nothing past `:238` (`installed` false);
+  - `activationLine` returns at `:232`, after `activationSummary`. That reads only a ready status or a generation, and the
+    window holds no status while every read is refused.
+
+  So while the mark holds, the window shows the update done whatever service record the receipt carries, `started-unconfirmed`
+  included.
+
+  The Settings row is the one exception it doesn't change. With a `started-unconfirmed` record, `unconfirmedService`
+  (`:758`) is true there and the summary reads `restartWaitProgress`'s own sentence (`:782`). That sentence doesn't test
+  `updateDone`, and it says the service has not answered, which is what the record says. The applied line, which is what this
+  rule covers, still says "Updated to Cotal <target>."
+
+### Cell B (`desktop/test/onboarding.test.ts`): 11 rows
+
+Rows B1-B8 keep their expected results, unchanged: `no_service`, `installed`, `absent`, `no_update`, `during_action` (with
+`COUNT during_action marked_reads=1 status_after_install=true`), `mark_then_no_mark`, `mark_then_unit_found`, `mark_then_mark`.
+
+New rows, each with the B1 receipt, platform `linux` and app version 0.214.1:
+
+| Row | Steps | Expected | Control in the same row |
+| --- | --- | --- | --- |
+| B9 `enriched_receipt_stays_done` | every read marked `{ installed: false }`; then `desktop-update-service` with `{ target: "0.214.1", outcome: "started-unconfirmed", code: 23 }` | the applied line still reads "Updated to Cotal 0.214.1.", and the connection description has no "Restarting the background service" | a later read with no mark: the restart wait returns ("Restarting the background service…") |
+| B10 `answer_while_busy_clears` | the mark set by a refused, marked read; the window goes busy (a sign-in held at `login`); a status watch frame that answers, at an older version, arrives while busy | right after that frame, while still busy, the applied line no longer reads "Updated to Cotal 0.214.1." | the same frame with the window not busy: the mark clears there too, through `showStatus` |
+| B11 `enriched_other_target` | as B9, but the record names target 0.214.0 | `withServiceRecord` leaves the receipt as it was (target differs), so the update stays done | (B9 is its matching side) |
+
+B10's frame answers with a version other than the target, so it never verifies the update: what ends "done" is the mark
+clearing, not `verifiedUpdate`.
+
+`rows: 11, wrong: []`.
+
+### Cell A (`bin/smoke/daemon-desktop-no-service.smoke.ts`): `unit_present` reaches the file
+
+`unit_present`'s home gains `observeMissingUnit`. The fixture then answers LoadState `not-found` only while no unit file exists,
+and the unit file is there. So the manager's read must not be what finds it.
+
+To reach the local check, the row gives the fixture a LoadState of `not-found` with the file present. The fixture's existing
+`managerKnows` cannot do that, so it gains a context field `unitFileUnknown: true`: LoadState `not-found` whatever the file.
+Only this row sets it.
+
+| Row | State | Expected | Control in the same row |
+| --- | --- | --- | --- |
+| A5 `unit_present` | the unit file present, `unitFileUnknown` | no `detail`; LoadState reads `["not-found"]`: round 1 reads not-found, then the local check finds the file and answers present | the file removed from the same home, read again: `{ installed: false }`, reads `["not-found", "not-found"]` |
+
+Every other A-row keeps its reply and its reads. `COUNT bridge_no_service rows=23 wrong=0`.
+
+### Totals
+
+The desktop suite gains no test (B9-B11 are rows in the existing cell) and keeps its counts.
