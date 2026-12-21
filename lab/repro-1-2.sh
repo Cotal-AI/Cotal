@@ -132,33 +132,33 @@ for name in Release Release.gpg InRelease; do
 done
 COTAL_LINUX_RELEASE_TAG=v1.0.0 case_run R1 bash /tree/desktop/scripts/refresh-linux-repository.sh check $root/w-r1 $root/pinned.asc "$deb" "$rpm"
 
-step 'C2 and R2: one staged repository, published to buckets c2 and r2 and stopped after checkpoint a'
+step 'C2 and R2: one staged repository, published to buckets lab-c2 and lab-r2 and stopped after checkpoint a'
 bash /tree/desktop/scripts/build-linux-repository.sh $root/p1 "$deb" "$rpm"
-for bucket in c2 r2; do
+for bucket in lab-c2 lab-r2; do
   s3 create-bucket --bucket $bucket > /dev/null
   COTAL_LINUX_REPOSITORY_BUCKET=$bucket COTAL_LINUX_REPOSITORY_STOP_AFTER=a \
     bash /tree/desktop/scripts/publish-linux-repository.sh $root/p1 $root/pinned.asc | tee $root/stop-$bucket.txt
   [[ $(cat $root/stop-$bucket.txt) == 'Stopped after a.' ]]
 done
-objects c2 | tee $root/c2-before.txt
+objects lab-c2 | tee $root/c2-before.txt
 [[ -s $root/c2-before.txt ]]
 sleep 2
 
-step 'C2: the same staged repository published again to c2'
-COTAL_LINUX_REPOSITORY_BUCKET=c2 case_run C2 bash /tree/desktop/scripts/publish-linux-repository.sh $root/p1 $root/pinned.asc
-objects c2 > $root/c2-after.txt
+step 'C2: the same staged repository published again to lab-c2'
+COTAL_LINUX_REPOSITORY_BUCKET=lab-c2 case_run C2 bash /tree/desktop/scripts/publish-linux-repository.sh $root/p1 $root/pinned.asc
+objects lab-c2 > $root/c2-after.txt
 # Replaced nothing: every object checkpoint a wrote is still there with its ETag and LastModified.
 if comm -23 $root/c2-before.txt $root/c2-after.txt | grep -q .; then echo kept=no > $root/C2.kept; else echo kept=yes > $root/C2.kept; fi
 echo "C2 objects written by checkpoint a, unchanged after the second publish: $(cat $root/C2.kept)"
 
-step 'R2: the same packages built again, which re-signs the rpm, then published to r2'
+step 'R2: the same packages built again, which re-signs the rpm, then published to lab-r2'
 bash /tree/desktop/scripts/build-linux-repository.sh $root/p2 "$deb" "$rpm"
 query='%{SHA256HEADER} %{PAYLOADDIGEST}'
 for file in $root/p1/rpm/*/*.rpm $root/p2/rpm/*/*.rpm; do
   printf '%s sha256=%s header/payload=%s\n' "${file#$root/}" "$(sha256sum < "$file" | cut -c1-64)" \
     "$(rpm -qp --nosignature --queryformat "$query" "$file")"
 done
-COTAL_LINUX_REPOSITORY_BUCKET=r2 case_run R2 bash /tree/desktop/scripts/publish-linux-repository.sh $root/p2 $root/pinned.asc
+COTAL_LINUX_REPOSITORY_BUCKET=lab-r2 case_run R2 bash /tree/desktop/scripts/publish-linux-repository.sh $root/p2 $root/pinned.asc
 
 step 'results'
 verdict() { # verdict <case> <expected exit> <expected sentence pattern> <yes> <no>
