@@ -138,3 +138,10 @@ comparison calls changed and the reading reads `other`. The other five cells' li
   install never runs apt-get, so nothing there invokes it.
 
 No reader changes here. The readers that accept `busy` are a separate change, which this one follows.
+
+After main was taken in at 45fd344db7763167eae6aac39b0307133b6ac2dd, both readers accept `busy`. The run file a busy run writes is
+failed, code busy, at stage install with changed no, in mode install, scheduled or admin-install. Both readers read it as
+valid: linux_update_record.rs CODES :44 and the failed arm :92, and update-linux-runs.ts CODES :32 and failedChanged :65. The
+window then shows the busy sentence, and `cotal update` reports it as a failure with exit 5, as the docs say. No cell in this
+suite reads a run file through either reader: every cell compares the run file's own fields. So no cell's line, name or count
+changes with the merge, and the suite stays at 112 cells, all predicted to pass.
