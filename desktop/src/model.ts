@@ -167,8 +167,9 @@ export function serviceSilence(error: { code?: string; native?: string; detail?:
   if (code === "NOT_ANSWERING" || code === "DAEMON_LOST") return true;
   return code === "NOT_RUNNING" && error?.detail?.installed === true && error.detail.stopped !== "by-you";
 }
-/** Whether a refused read says that no background service is set up on this computer: the bridge marks a status read that
- *  found no service receipt with installed false. A missing mark says nothing either way. */
+/** Whether a refused read says that no background service is set up on this computer: the bridge marks a status read with
+ *  installed false only when it has shown no service receipt, none parked, and no service unit. A missing mark says nothing
+ *  either way. */
 export function noServiceSetUp(error: unknown): boolean {
   return error instanceof DaemonRefusal && error.code === "NOT_RUNNING" && error.detail?.installed === false;
 }

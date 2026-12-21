@@ -1,6 +1,7 @@
 /** The desktop shell's bounded stdio adapter. It holds no login session or broker credentials. */
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
@@ -9,10 +10,11 @@ import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMe
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
-import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
+import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, daemonUnitName, daemonUserServiceEnv } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
-import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
+import { startupRecoveryParkedReceiptFile, startupRecoveryReceiptLockFile } from "./startup-recovery.js";
+import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
@@ -195,6 +197,24 @@ function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTar
     return true;
   }
   catch (error) { return error instanceof InvalidServiceReceipt ? error : false; }
+}
+
+/**
+ * Whether a status read has shown that no service is set up: no service receipt, none parked by startup recovery and no
+ * recovery lock, and no unit file at the path install writes. Linux only; any read that fails, or any other platform, shows
+ * nothing.
+ */
+function noServiceShown(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean {
+  if (process.platform !== "linux") return false;
+  const absent = (path: string): boolean => {
+    try { lstatSync(path); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+  };
+  try {
+    if (!absent(unitReceiptFile(target.paths)) || !absent(startupRecoveryParkedReceiptFile(target.paths))
+      || !absent(startupRecoveryReceiptLockFile(target.paths))) return false;
+    return absent(join(systemdUserUnitDirectory(daemonUserServiceEnv()), daemonUnitName(target.home)));
+  } catch { return false; }
 }
 
 /** True only when the person stopped the service. A disabled unit on its own is not enough. */
@@ -964,8 +984,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     const stoppedService = installation === true;
-    // A status read that found no service receipt says so, so the app can tell no service from one it could not check.
-    const noService = statusRead && code === "NOT_RUNNING" && target !== undefined && installation === false;
+    // A status read marks installed false only when it has shown no service receipt, none parked, and no service unit.
+    const noService = statusRead && code === "NOT_RUNNING" && target !== undefined && installation === false && noServiceShown(target);
     const stoppedByYou = stoppedService && statusRead && target !== undefined && intentionalStop(target);
     const stoppedAccount = stoppedService && statusRead ? stoppedServiceAccountDetail(target?.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
