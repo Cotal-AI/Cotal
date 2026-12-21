@@ -64,7 +64,6 @@ function forbidList(value: unknown): readonly CallForbid[] {
  */
 export function lowerCallForbids(space: string, permissions: Record<string, unknown>, forbids: unknown): Record<string, unknown> {
   const list = forbidList(forbids);
-  if (list.length === 0) return permissions;
   const denied = list.flatMap((forbid) => denyPatterns(space, forbid));
   const pub = permissions.pub;
   if (typeof pub !== "object" || pub === null) throw new Error("permissionsFor: call forbids need a publish row set to lower into");
@@ -73,5 +72,6 @@ export function lowerCallForbids(space: string, permissions: Record<string, unkn
   const kept = allow.filter((row) => !denied.some((pattern) => subjectPatternCovers(pattern, row)));
   if (kept.length === 0)
     throw new Error("permissionsFor: callForbids leave no publish allow row, and an empty allow list would be read as no restriction (SPEC 15.4)");
+  if (list.length === 0) return permissions;
   return { ...permissions, pub: { ...pub, allow: kept, deny: [...new Set([...deny, ...denied])] } };
 }

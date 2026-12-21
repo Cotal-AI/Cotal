@@ -465,7 +465,7 @@ export interface MintOpts {
   denyPublish?: string[];
   /** The `call` forbids stored against the principal: each names one endpoint instance and its commands. The
    *  mint denies every request form that can reach them and drops the grants those denies cover (SPEC 15.4). Only
-   *  the profiles whose minted rows hold an endpoint request row accept it, and the mint refuses a value that is no array or forbids that leave no publish allow row. Omitted or empty leaves the credential as built. */
+   *  the profiles whose minted rows hold an endpoint request row accept it, and the mint refuses a value that is no array or forbids that leave no publish allow row. Omitted leaves the credential as built. An empty list does too on a profile that accepts the input, and every other profile refuses any value, an empty list included. */
   callForbids?: readonly CallForbid[];
   /** The actors of the principal's own owner whose event channels its read forbids leave open. A
    *  read deny that overlaps a wide payload or event row replaces that row with one per actor. */
