@@ -321,7 +321,7 @@ try {
       // The cell proves the refusal it names: Jcode refused the kickoff while the pickup turn ran,
       // no kickoff ran before that turn's end, and exactly one ran after it.
       const order = entriesOf(receiptLog);
-      const isKickoff = (entry: { content?: unknown }) => String(entry.content).includes("KICKOFF-AFTER-STEER-RECEIPT");
+      const isKickoff = (entry: { ev: string; [key: string]: unknown }) => String(entry.content).includes("KICKOFF-AFTER-STEER-RECEIPT");
       const pickupEnd = order.findIndex((entry) => entry.ev === "pickup_turn_done");
       const refused = order.filter((entry, index) => entry.ev === "busy_message_refused" && isKickoff(entry) && index < pickupEnd);
       const runsBefore = order.filter((entry, index) => entry.ev === "turn_run" && isKickoff(entry) && index < pickupEnd);
