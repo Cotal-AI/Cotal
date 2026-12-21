@@ -15,6 +15,11 @@ packages/workspace/native/node-sdk.json text eol=lf
 packages/workspace/scripts/build-native.mjs text eol=lf
 packages/workspace/scripts/native-contract.mjs text eol=lf
 
+# The bundled skill stacks are shipped files, and the desktop runtime check holds each skill file to
+# a recorded digest. A CRLF checkout rewrites them, so that check fails on Windows and the Windows
+# app would carry different bytes from the published package.
+packages/workspace/stacks/** text eol=lf
+
 # The vendored OpenCode tree, its patches and its type excerpts are hashed byte for byte against
 # UPSTREAM.json by implementations/tui/scripts/check-vendor.mjs, which the package's build runs
 # first. Without these rules a CRLF checkout rewrites all 86 of them, the vendor check fails, and
