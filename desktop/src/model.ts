@@ -169,7 +169,7 @@ export function serviceSilence(error: { code?: string; native?: string; detail?:
 }
 /** Whether a refused read says that no background service is set up on this computer: the bridge marks a status read with
  *  installed false only with no service receipt, and the presence check in install.ts (nativeDaemonPresence) finding no service
- *  before and after its unit read. A missing mark says nothing either way. */
+ *  in its two rounds. A missing mark says nothing either way. */
 export function noServiceSetUp(error: unknown): boolean {
   return error instanceof DaemonRefusal && error.code === "NOT_RUNNING" && error.detail?.installed === false;
 }
