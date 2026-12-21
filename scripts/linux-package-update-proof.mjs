@@ -410,8 +410,9 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   // 0644. Then every folder from its parent up to / must be a real folder, not a symlink, owned by uid 0, with no group or other
   // write bit, since a user who can write a folder above the hook can rename it away and put another in its place. Anything else
   // is refused. Controls: a symlink to the real hook in this proof's own folder, and a root-owned 0644 copy in a root-owned 0777
-  // folder. That folder is under /var/lib, not the proof's temp folder: /tmp is writable by every user, so a copy there would be
-  // refused because of /tmp, not because of its own folder.
+  // folder, whose own file reading is printed beside it, so its refusal can only come from the folder walk. That folder is under
+  // /var/lib, not the proof's temp folder: /tmp is writable by every user, so a copy there would be refused because of /tmp, not
+  // because of its own folder.
   const fileReading = path => {
     const hook = lstatSync(path);
     if (!hook.isFile()) return 'refused';
@@ -434,18 +435,22 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   const controlFolder = '/var/lib/cotal-proof-hook-control';
   // mkdir without -p: a folder already there is refused, never reused.
   await requireCall('make the hook control folder', call('sudo', ['-n', 'mkdir', '--', controlFolder]));
-  let hookWritable;
+  let hookCopy, hookWritable;
   try {
     await requireCall('open the hook control folder', call('sudo', ['-n', 'chmod', '0777', '--', controlFolder]));
     await requireCall('copy the hook into the control folder', call('sudo', ['-n', 'install', '-o', 'root', '-g', 'root', '-m', '644', '--', hookFile, join(controlFolder, 'package-update-pre-invoke')]));
+    hookCopy = fileReading(join(controlFolder, 'package-update-pre-invoke'));
     hookWritable = hookReading(join(controlFolder, 'package-update-pre-invoke'));
   } finally {
     await call('sudo', ['-n', 'rm', '-rf', '--', controlFolder]);
   }
+  // Read after the finally, so a removal that failed shows without masking an earlier error.
+  const controlRemoved = !existsSync(controlFolder);
   const hookReal = fileReading(hookFile), parents = folderReading(hookFile), hookLinked = hookReading(hookLink);
-  say(`hook file: real=${hookReal} parents=${parents} symlink=${hookLinked} writable_parent=${hookWritable}`);
-  assertRehearsal(hookReading(hookFile) === 'root:root 644' && hookReal === 'root:root 644' && parents === 'root-only' && hookLinked === 'refused' && hookWritable === 'refused',
-    'the install hook is not a root:root 0644 file in root-only folders, or the check follows a symlink or accepts a writable folder');
+  say(`hook file: real=${hookReal} parents=${parents} symlink=${hookLinked} copy=${hookCopy} writable_parent=${hookWritable} control_removed=${controlRemoved ? 1 : 0}`);
+  assertRehearsal(hookReading(hookFile) === 'root:root 644' && hookReal === 'root:root 644' && parents === 'root-only' && hookLinked === 'refused' &&
+    hookCopy === 'root:root 644' && hookWritable === 'refused' && controlRemoved,
+    'the install hook is not a root:root 0644 file in root-only folders, or the check follows a symlink or accepts a writable folder, or the control folder was not removed');
   // The route moves the package; a timer run during the setup would move it too early.
   await requireCall('stop the updater timer', call('sudo', ['-n', 'systemctl', 'stop', timer]));
   setStage('serve the loopback repository');
