@@ -234,7 +234,11 @@ class FakeClient extends EventEmitter {
   answerCancel(): void {
     this.heldCancels.shift()?.();
   }
-  async close(): Promise<void> {}
+  /** How many times the host closed this connection, as it does when it retires it. */
+  closeCalls = 0;
+  async close(): Promise<void> {
+    this.closeCalls++;
+  }
 }
 
 /** A seat over the shipped turn closures. `eventsOn` gives it an event holder that settles a moment
@@ -2377,11 +2381,14 @@ for (const c of [
     s.accept("P");
     if (c.suffix) s.client.infoReply = { v: 1, ev: "error", code: "internal", message: "session is not busy" };
     else s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
+    const closedBefore = s.client.closeCalls;
     await waitProbes(s, 1);
     await tick(150);
     replacement = s.hostState.client as unknown as JcodeClient;
+    // Recovery awaits the old connection's close before it connects the replacement.
     check(`control: the ${c.trigger} retired the connection, and a replacement attached (${status} snapshot)`,
-      replacement !== (s.client as unknown) && !s.hostState.reconnecting, { reconnecting: s.hostState.reconnecting });
+      closedBefore === 0 && s.client.closeCalls === 1 && replacement !== (s.client as unknown) && !s.hostState.reconnecting,
+      { closedBefore, closeCalls: s.client.closeCalls, reconnecting: s.hostState.reconnecting });
     const unseen = s.closes.includes("error: Jcode's terminal turn ended without a turn end this seat could see.");
     if (status === "idle") {
       check(`a reattach that finds the session idle releases P unacked and closes its run as an unseen end${c.suffix}`,
@@ -2420,12 +2427,14 @@ for (const status of ["idle", "processing"]) {
       s.client.cancels.some((ids) => ids.includes(id)) && !s.named("P") && !s.releasedKeys.includes("P"), { released: s.releasedKeys, cancels: s.client.cancels });
     s.hostState.instance = { socketPath: bridge.path } as never;
     s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
+    const closedBefore = s.client.closeCalls;
     s.frame("peer_user_message", { content: "native prompt" });
     await waitProbes(s, probes(s) + 1);
     await tick(150);
     replacement = s.hostState.client as unknown as JcodeClient;
     check(`control: the timed-out \`info\` retired the connection, and a replacement attached (held P, ${status} snapshot)`,
-      replacement !== (s.client as unknown) && !s.hostState.reconnecting, { reconnecting: s.hostState.reconnecting });
+      closedBefore === 0 && s.client.closeCalls === 1 && replacement !== (s.client as unknown) && !s.hostState.reconnecting,
+      { closedBefore, closeCalls: s.client.closeCalls, reconnecting: s.hostState.reconnecting });
     if (status === "idle") {
       check("an idle reattach is the terminal P was held for: P is released unacked",
         s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), { released: s.releasedKeys, acked: s.acked });
