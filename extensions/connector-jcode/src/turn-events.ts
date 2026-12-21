@@ -30,11 +30,17 @@ function nativeTurnError(
   return failure ?? (stop === undefined ? undefined : new Error(`Jcode reported that the terminal turn stopped: ${stop}.`));
 }
 
-/** The native turn that held the session ended after Jcode's bridge had dropped its record of that
- *  turn, so no turn_done came: its deliveries go back, and its run closes as an end of unknown outcome. */
-function endUnseenNativeTurn(hostState: HostTurnState, deps: Pick<HostTurnDeps, "agent" | "closeEventRun" | "releaseUnansweredSteers" | "handovers">): void {
+/** A native turn ended with no turn_done this seat could see: its run closes as an end of unknown
+ *  outcome, and its deliveries go back unacked, so no later turn's end can ack them. */
+export function closeUnseenNativeTurn(hostState: HostTurnState, deps: Pick<HostTurnDeps, "agent" | "closeEventRun">): void {
   deps.closeEventRun(new Error("Jcode's terminal turn ended without a turn end this seat could see."));
   settleNative(hostState, deps.agent, "release");
+}
+
+/** The native turn that held the session ended after Jcode's bridge had dropped its record of that
+ *  turn, so no turn_done came: it is closed as unseen, and that end is its terminal boundary. */
+function endUnseenNativeTurn(hostState: HostTurnState, deps: Pick<HostTurnDeps, "agent" | "closeEventRun" | "releaseUnansweredSteers" | "handovers">): void {
+  closeUnseenNativeTurn(hostState, deps);
   deps.handovers.terminal();
   deps.releaseUnansweredSteers();
 }
@@ -85,7 +91,7 @@ export function watchTurnEvents(
     // Jcode's bridge turns the daemon's subscribe notice into `attached`, apart from the attach
     // reply and in either order with it. It says nothing about a turn.
     if (event.status === "attached") return;
-    if (event.status === "idle") return idle();
+    if (event.status === "idle") return void (inference.idled(), idle());
     inference.restored();
     busy();
   });

@@ -2134,7 +2134,7 @@ console.log("a busy state that rests only on a late echo, and a native turn that
   s.stop();
 }
 
-console.log("only Jcode's own refusal keeps an inferred busy state, no answer frees nothing, and a newer echo starts a fresh wait");
+console.log("only Jcode's result for this session's `info` frees an inferred busy state, any other reply retires the connection, and a newer echo starts a fresh wait");
 // Waits on the probe's schedule: the first `info` 1.5 s after the echo, then 3 s after that.
 const probes = (s: ReturnType<typeof seat>) => s.client.infoAsked.filter((x) => x === `${SESSION}:info`).length;
 const waitProbes = async (s: ReturnType<typeof seat>, n: number) => {
@@ -2172,26 +2172,34 @@ const waitProbes = async (s: ReturnType<typeof seat>, n: number) => {
     s.stop();
   }
 }
-{
-  // Control first: Jcode's refusal of the session lock keeps the state. Then another error, which is
-  // an answer that no turn holds the session, frees it.
+for (const c of [
+  // Replies that say nothing about the session: none frees the seat, and each retires the connection.
+  { reply: { v: 1, ev: "error", code: "internal", message: "session is not busy" }, name: "another error from `info`, though its text says busy" },
+  { reply: { v: 1, ev: "ok" }, name: "a bare `ok` to `info`" },
+  { reply: { v: 1, ev: "runtime_command_result", session_id: "session_other", command: "info", data: {}, message: "{}" }, name: "an `info` result for another session" },
+  { reply: { v: 1, ev: "runtime_command_result", session_id: SESSION, command: "fast", data: {}, message: "{}" }, name: "a result for another command" },
+  // Control: Jcode's refusal of the session lock keeps the seat busy and retires nothing.
+  { reply: { v: 1, ev: "error", code: "internal", message: "Session is busy. Retry this runtime command after the current turn." }, name: "control: Jcode's refusal of the session lock", control: true },
+]) {
   const s = seat();
   try {
     s.hostState.briefed = true;
-    s.client.infoBusy = true;
+    const lost: unknown[] = [];
+    s.hostState.replyLost = (client) => { lost.push(client); };
+    s.client.infoReply = c.reply;
     s.frame("session_status", { status: "busy" });
     s.frame("turn_done", { success: true });
     s.frame("peer_user_message", { content: "native prompt" });
     s.queue({ text: "owner words", images: [] });
     void s.drive();
     await waitProbes(s, 1);
-    check("control: Jcode's refusal of the session lock keeps the owner prompt queued",
-      probes(s) === 1 && s.client.sent.length === 0 && s.hostState.turnActive, { probes: probes(s), sent: s.client.sent.map((x) => x.content) });
-    s.client.infoReply = { v: 1, ev: "error", code: "internal", message: "session is not busy" };
-    await waitProbes(s, 2);
-    check("another error from `info`, though its text says busy, frees the seat: the owner prompt is sent once, then started",
-      s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]',
-      { probes: probes(s), outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+    check(`${c.name}: the owner prompt stays queued, nothing sent, the seat still busy`,
+      probes(s) === 1 && s.client.sent.length === 0 && s.outcomes.length === 0 && s.hostState.turnActive,
+      { probes: probes(s), sent: s.client.sent.map((x) => x.content), outcomes: s.outcomes });
+    check(c.control ? `${c.name}: no connection is retired` : `${c.name}: the connection is retired, as a lost reply's is`,
+      c.control ? lost.length === 0 : lost.length === 1 && lost[0] === s.client, lost.length);
+    s.frame("turn_done", { success: true });
+    await tick(60);
     s.client.sent[0]?.finish();
     await tick();
   } finally {
@@ -2295,6 +2303,95 @@ console.log("a native turn whose end Jcode's bridge dropped after a refused `inf
     await tick();
   } finally {
     s.stop();
+  }
+}
+
+{
+  // After the refusal, an idle status is that turn's end too: P goes back unacked and the run closes
+  // as unknown, so P leaves the native ledger before any later turn's end could ack it.
+  const s = seat();
+  try {
+    s.hostState.briefed = true;
+    s.dm("P");
+    s.frame("peer_user_message", { content: "native prompt" });
+    s.accept("P");
+    s.client.infoBusy = true;
+    await waitProbes(s, 1);
+    s.client.infoBusy = false;
+    s.frame("session_status", { status: "idle" });
+    await tick();
+    check("an idle status after a refused `info` releases P unacked and closes its run as an unseen end",
+      probes(s) === 1 && s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.hostState.native.ids.includes("P") &&
+        s.closes.includes("error: Jcode's terminal turn ended without a turn end this seat could see.") && s.hostState.nativeTurn !== true,
+      { released: s.releasedKeys, acked: s.acked, native: s.hostState.native.ids, closes: s.closes, probes: probes(s) });
+    for (const x of s.client.sent) x.finish();
+    await tick();
+  } finally {
+    s.stop();
+  }
+}
+{
+  // Control: the same refusal, then that turn's own turn_done, then the idle status: P is acked once
+  // at the turn's clean end, and the idle records no unseen end.
+  const s = seat();
+  try {
+    s.hostState.briefed = true;
+    s.dm("P");
+    s.frame("peer_user_message", { content: "native prompt" });
+    s.accept("P");
+    s.client.infoBusy = true;
+    await waitProbes(s, 1);
+    s.client.infoBusy = false;
+    s.frame("turn_done", { success: true });
+    s.frame("session_status", { status: "idle" });
+    await tick();
+    check("control: with its turn_done before the idle status, P is acked once and no unseen end is recorded",
+      probes(s) === 1 && s.acked.filter((k) => k === "P").length === 1 && !s.closes.some((c) => c.includes("without a turn end")),
+      { released: s.releasedKeys, acked: s.acked, closes: s.closes, probes: probes(s) });
+    for (const x of s.client.sent) x.finish();
+    await tick();
+  } finally {
+    s.stop();
+  }
+}
+
+console.log("a native turn still open when a timed-out `info` retires the connection");
+for (const status of ["idle", "processing"]) {
+  // The native turn holding P is known only from its echo; `info` times out, which retires the
+  // connection. The same-session reattach's snapshot says whether that turn is still running.
+  const s = seat();
+  const bridge = await fakeBridge(undefined, undefined, status);
+  let replacement: JcodeClient | undefined;
+  try {
+    s.hostState.briefed = true;
+    s.hostState.instance = { socketPath: bridge.path } as never;
+    s.dm("P");
+    s.frame("peer_user_message", { content: "native prompt" });
+    s.accept("P");
+    s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
+    await waitProbes(s, 1);
+    await tick(150);
+    replacement = s.hostState.client as unknown as JcodeClient;
+    check(`control: the timed-out \`info\` retired the connection, and a replacement attached (${status} snapshot)`,
+      replacement !== (s.client as unknown) && !s.hostState.reconnecting, { reconnecting: s.hostState.reconnecting });
+    const unseen = s.closes.includes("error: Jcode's terminal turn ended without a turn end this seat could see.");
+    if (status === "idle") {
+      check("a reattach that finds the session idle releases P unacked and closes its run as an unseen end",
+        s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.hostState.native.ids.includes("P") && unseen,
+        { released: s.releasedKeys, acked: s.acked, native: s.hostState.native.ids, closes: s.closes });
+    } else {
+      check("control: a reattach that finds the session busy keeps P with its turn, unsettled",
+        s.hostState.native.ids.includes("P") && !s.releasedKeys.includes("P") && !s.acked.includes("P") && !unseen,
+        { released: s.releasedKeys, acked: s.acked, native: s.hostState.native.ids, closes: s.closes });
+      bridge.send({ ev: "turn_done", session_id: SESSION, success: true });
+      await tick(20);
+      check("control: that turn's clean turn_done on the new connection acks P once",
+        s.acked.filter((k) => k === "P").length === 1 && !s.hostState.native.ids.includes("P"), { released: s.releasedKeys, acked: s.acked });
+    }
+  } finally {
+    s.stop();
+    await replacement?.close();
+    bridge.close();
   }
 }
 

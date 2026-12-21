@@ -10,9 +10,10 @@ import { BRIDGE_RECOVERY_WINDOW_MS, permanentBridgeRecoveryFailure } from "./hos
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
 import type { SoftHandovers } from "./soft-handover.js";
 import { settleNative } from "./turn-ledgers.js";
+import { closeUnseenNativeTurn } from "./turn-events.js";
 
 /** What bridge recovery reads from createHostTurns: host deps plus three of its sibling closures. */
-export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "handovers" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
+export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "closeEventRun" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "handovers" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
   drive: () => Promise<void>;
   unservedAutomatic: () => InboxItem[];
   watchClient: (connected: JcodeClient) => void;
@@ -91,6 +92,8 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     hostState.bridgeRecoveryUsed = true;
     hostState.reconnecting = true;
     hostState.sessionSteerChanged?.();
+    // A native turn still open at the loss: its turn_done can only reach the lost connection.
+    const nativeOpen = hostState.nativeTurn === true || hostState.native.ids.length > 0;
     hostState.turnActive = hostState.nativeTurn = false;
     hostState.driving = false;
     hostState.nativeTreePreserved = preserveInstance;
@@ -157,6 +160,10 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           // Do not redrive into a TUI turn that is still running. The snapshot is the session's state as
           // of the reply; a native change the watcher read after the reply is newer and stands.
           if (preserveInstance && !attached.newer) hostState.turnActive = hostState.nativeTurn = attached.status !== "idle";
+          // An idle snapshot with no newer frame says that turn ended unseen, so it is settled before
+          // any work is redriven. A busy one keeps it: the bridge tracks it again from the snapshot
+          // (translate.rs:1730-1735), so its turn_done reaches this connection.
+          if (preserveInstance && nativeOpen && !attached.newer && attached.status === "idle") closeUnseenNativeTurn(hostState, deps);
           if (handovers.pending) { handovers.cancelLost(); releaseUnansweredSteers(); }
           writeJcodeDiagnostic(`[cotal-jcode] recovered private Harness connection for session ${hostState.sessionId}\n`);
           void agent.setStatus(hostState.turnActive ? "working" : "idle").catch(() => {});

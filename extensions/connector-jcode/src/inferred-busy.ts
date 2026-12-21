@@ -11,9 +11,13 @@
  * lock when it starts (server/client_processing.rs:231) and its spawned run holds it for the whole
  * run (server/client_processing.rs:395-401, server/turn_failover.rs:330). Jcode's refusal of that
  * try_lock keeps the state and asks again later; so does a request that gets no answer, because no
- * answer says nothing about the session. A request that times out is also a reply lost on this
- * connection, which retires it as a lost steer reply does, so a connection that stops answering
- * cannot hold the seat busy for good. Any other answer clears the state. A newer echo starts a fresh
+ * answer says nothing about the session. Only Jcode's result for this session's `info` clears the
+ * state: `info` took the lock, so no turn held the session. At the tag `info` fails only at that
+ * try_lock, and the daemon sends any failure as an error with its message unchanged
+ * (server/client_lifecycle.rs:2463), so any other reply says nothing about the session either. Such a
+ * reply, or a request that times out, retires the connection as a lost steer reply does: the
+ * replacement's attach snapshot then says whether a turn holds the session, and a connection that
+ * keeps failing cannot hold the seat busy for good. A newer echo starts a fresh
  * wait, and an answer applies only to the wait it was asked in. `RuntimeCommand::Info` only builds
  * JSON from the agent's getters (server/runtime_commands.rs:131-143), so the probe changes nothing in
  * the daemon's session; its refusal does change the bridge's record of the turn, as below.
@@ -37,8 +41,9 @@ const SESSION_BUSY_REFUSAL = "Session is busy. Retry this runtime command after 
 
 type Host = Pick<HostTurnState, "client" | "sessionId" | "stopping" | "driving" | "turnActive" | "nativeTurn" | "nativeStateChanges" | "replyLost">;
 
-/** What one `info` request told the seat: a turn holds the session, none does, or nothing. */
-type SessionProbe = "held" | "free" | "no-answer";
+/** What one `info` request told the seat: a turn holds the session, none does, a reply that says
+ *  neither, or nothing. */
+type SessionProbe = "held" | "free" | "unreadable" | "no-answer";
 
 /** The inferred busy state of one connection, as the turn watcher drives it. */
 export interface InferredBusy {
@@ -52,19 +57,22 @@ export interface InferredBusy {
   refused(): void;
   /** A native turn's terminal reached the seat. */
   ended(): void;
+  /** Jcode reported the session idle, so the native turn is over. After a refusal the bridge may drop
+   *  that turn's turn_done, so its end is settled here as unseen, before the seat is freed. */
+  idled(): void;
 }
 
 /** Follows the inferred busy state of `connected`. When Jcode answers that no turn holds the session,
  *  or the bridge runs no runtime commands, the native turn is cleared and the seat drives what waited.
  *
  *  Jcode's bridge does not list `runtime_command` among the requests whose error is only a reply
- *  (translate/control_replies.rs:48-56), so a refused probe takes its turn-error branch and clears the
- *  bridge's own record that a turn runs (translate.rs:2532-2538), as a refused host send does. A
- *  native turn's `done` then becomes a turn_done only if a later phase or status restored that record
- *  (translate.rs:2027-2033; 1628, 1733). So after such a refusal the seat keeps asking, even when a
- *  frame ended the wait before the refusal's answer came, and an answer that no turn holds the
- *  session, with no native terminal or restoring frame seen since, is that turn's end: `endedUnseen`
- *  settles it as an end of unknown outcome before the state clears. */
+ *  (translate/control_replies.rs:48-56), so any error a probe gets, the refusal included, takes its
+ *  turn-error branch and clears the bridge's own record that a turn runs (translate.rs:2532-2538), as
+ *  a refused host send does. A native turn's `done` then becomes a turn_done only if a later phase or
+ *  status restored that record (translate.rs:2027-2033; 1628, 1733). So after such a reply the seat
+ *  keeps asking, even when a frame ended the wait before the reply came, and an answer that no turn
+ *  holds the session, or an idle status, with no native terminal or restoring frame seen since, is
+ *  that turn's end: `endedUnseen` settles it as an end of unknown outcome before the seat is freed. */
 export function followInferredBusy(
   connected: JcodeClient,
   host: Host,
@@ -109,12 +117,13 @@ export function followInferredBusy(
       }
       if (typeof connected.supports !== "function" || !connected.supports("runtime_commands")) return clear();
       void probeSession(connected, host.sessionId!, () => host.replyLost?.(connected)).then((probe) => {
-        if (probe === "held") recordCleared = true;
+        const cleared = probe === "held" || probe === "unreadable";
+        if (cleared) recordCleared = true;
         if (current()) return probe === "free" ? clear() : arm(Math.min(delay * 2, INFERRED_BUSY_MAX_MS));
         if (mine === generation) waiting = false;
-        // The wait ended while this probe was out. A refusal the bridge took after the frame that
+        // The wait ended while this probe was out. A reply the bridge took after the frame that
         // ended it cleared the bridge's record again, so the turn's end may never come: keep asking.
-        if (probe === "held" && !waiting && live()) arm(INFERRED_BUSY_CHECK_MS);
+        if (cleared && !waiting && live()) arm(INFERRED_BUSY_CHECK_MS);
       });
     }, delay);
     timer.unref?.();
@@ -134,21 +143,34 @@ export function followInferredBusy(
     ended: () => {
       recordCleared = false;
     },
+    idled: () => {
+      if (!recordCleared) return;
+      recordCleared = false;
+      endedUnseen();
+    },
   };
 }
 
-/** Asks Jcode whether a turn holds `sessionId` now. Only Jcode's own refusal of the session lock means
- *  held, and any other reply means free. A request that failed is no answer; one that timed out is
- *  also reported through `lost`, as a reply lost on this connection. */
+/** Asks Jcode whether a turn holds `sessionId` now. Only Jcode's result for this session's `info`
+ *  means free, and only its refusal of the session lock means held. Any other reply is unreadable, and
+ *  a request that failed is no answer. An unreadable reply, or a request that timed out, is also
+ *  reported through `lost`, as a reply this connection could not answer. */
 async function probeSession(client: JcodeClient, sessionId: string, lost: () => void): Promise<SessionProbe> {
-  try {
-    // The SDK 1.1.0 request union predates `runtime_command`, which the bridge serves.
-    const reply = (await client.request({ req: "runtime_command", session_id: sessionId, command: "info" } as unknown as Parameters<JcodeClient["request"]>[0])) as unknown as Record<string, unknown>;
-    return reply.ev === "error" && reply.message === SESSION_BUSY_REFUSAL ? "held" : "free";
-  } catch (error) {
-    if (error instanceof HarnessError && error.code === "timeout") lost();
-    return "no-answer";
-  }
+  // The SDK 1.1.0 request union predates `runtime_command`, which the bridge serves.
+  const reply = await client.request({ req: "runtime_command", session_id: sessionId, command: "info" } as unknown as Parameters<JcodeClient["request"]>[0]).then(
+    (answer) => answer as unknown as Record<string, unknown>,
+    (error: unknown) => {
+      if (error instanceof HarnessError && error.code === "timeout") lost();
+      return undefined;
+    },
+  );
+  if (reply === undefined) return "no-answer";
+  // The bridge answers with the attached session's id and the command it ran (translate.rs:1584-1591;
+  // jcode-harness-api events.rs:23-28, which names the command in snake_case, runtime_commands.rs:5-10).
+  if (reply.ev === "runtime_command_result" && reply.session_id === sessionId && reply.command === "info") return "free";
+  if (reply.ev === "error" && reply.message === SESSION_BUSY_REFUSAL) return "held";
+  lost();
+  return "unreadable";
 }
 
 /** Jcode refused a host send because a turn this seat did not see holds the session
