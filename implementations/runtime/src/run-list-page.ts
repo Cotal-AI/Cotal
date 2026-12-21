@@ -67,8 +67,10 @@ export async function listRunPage(
   const filter = `${prefix}run.${endpointFilter === null ? "*" : endpointToken(endpointFilter)}.*.spec`;
   const expected = { v: 1 as const, space: planes.space, endpointFilter, ...context.responder, stream };
   let cursor: Cursor = req.page.cursor === undefined ? { ...expected, cutSeq: 0, nextSeq: 1 } : decodeCursor(req.page.cursor, expected);
-  // A row's own reads: its spec, its status, its revocation marker, and the starter when the caller
-  // answers one. The starter costs a read like the others, so it is reserved and counted like them.
+  // What a row is expected to cost before it is started: its spec, its status, its revocation
+  // marker, and the starter's point read when the caller answers one. The row that opens the
+  // starter's store pays one call more than this; the gate below refuses anything over the budget,
+  // so the expectation keeps a row from starting it cannot finish, it does not bound it.
   const rowReads = context.starter === undefined ? 3 : 4;
   let storageReads = 0;
   const items: RunListPageRow[] = [];
@@ -138,12 +140,19 @@ export async function listRunPage(
     const revoked = await readRunRevocation(planes.jsm, planes.space, endpoint, runId);
     let started: RunStartedBy | undefined;
     if (context.starter !== undefined) {
-      // Checked again here, immediately before the call it gates: the revocation read above was
-      // awaited, so a reservation taken before it says nothing about where the clock stands now, and
-      // the deadline is the instant after which no new call is issued, not a count.
-      if (!canIssue(1)) return finish("read-budget");
-      storageReads++;
-      started = await context.starter(endpoint, runId);
+      // The starter's calls are reserved one at a time, by this gate, immediately before each is
+      // issued. It opens its store and then reads one key, with an await between them, so a single
+      // check before the first would leave the second to be issued past a deadline that passed while
+      // the open was in flight. The deadline is the instant after which no new call is issued, not a
+      // count. A refused call means this row was never finished, which is why the gate reports it:
+      // the read's own answer cannot tell that apart from a run this reader is told nothing for.
+      let refused = false;
+      started = await context.starter(endpoint, runId, () => {
+        if (!canIssue(1)) { refused = true; return false; }
+        storageReads++;
+        return true;
+      });
+      if (refused) return finish("read-budget");
     }
     const row: RunListPageRow = {
       endpoint, runId, specRevision: message.seq, startedAt: spec.pins.startedAt, observedAt: Date.now(),

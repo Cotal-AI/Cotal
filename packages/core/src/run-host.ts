@@ -215,6 +215,15 @@ export interface RunListPageRow {
   readonly startedBy?: RunStartedBy;
 }
 
+/** Asked immediately before each storage call a starter read is about to issue. `true` reserves that
+ *  one call against the asking read's budget and deadline; `false` means it must not be issued, and
+ *  the read answers nothing. A read that issues two calls with an await between them asks twice, so
+ *  the second is weighed against where the clock stands when the first has returned. */
+export type RunStarterIssue = () => boolean;
+
+/** The gate of a read that no reply limit measures and no deadline bounds: every call may be issued. */
+export const ISSUE_UNBOUNDED: RunStarterIssue = () => true;
+
 /** Who started one run, answered by the serving caller that holds the reader's identity: both who
  *  the record names and whether this reader may be told, in one call.
  *
@@ -222,8 +231,10 @@ export interface RunListPageRow {
  *  the field is part of what it fits and nothing is added to a measured reply afterwards. A run
  *  this answers nothing for carries no field, and one run's answer never speaks for another.
  *
- *  One call costs one leader-served read, which a host that bounds its reads counts as its own. */
-export type RunStarterReader = (endpoint: string, runId: string) => Promise<RunStartedBy | undefined>;
+ *  A read costs one or more leader-served calls, each gated by `issue`. A host that bounds its reads
+ *  counts them there, and reads a refusal as this row being unfinished rather than as a run with no
+ *  starter: the two are told apart by what the gate answered, not by what this read returns. */
+export type RunStarterReader = (endpoint: string, runId: string, issue: RunStarterIssue) => Promise<RunStartedBy | undefined>;
 
 export interface RunListPage {
   readonly v: 1;
@@ -246,7 +257,8 @@ export interface RunListPageContext {
   /** Monotonic deadline after which no new storage call is issued, not a total wall-time bound. */
   readonly issueUntil: number;
   readonly replyFits: (data: unknown, ceiling: number) => boolean;
-  /** Asked for each row the page is about to measure. Omitted leaves every row without the field. */
+  /** Asked for each row the page is about to measure, under a gate the page holds to the deadline
+   *  above. Omitted leaves every row without the field. */
   readonly starter?: RunStarterReader;
 }
 

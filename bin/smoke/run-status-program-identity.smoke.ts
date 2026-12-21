@@ -23,9 +23,10 @@
  * A diagnostic inventory page carries the field inside what the page measures, and so does a journal
  * page: the rows a reader of the run's owner is answered are the rows that fit with the field
  * present, and a single row that fits without it and not with it is refused `resource-exhausted`, as
- * a row that fits neither already is. A record that also names a `starter`, in either entity form,
- * is readable and answers its caller; one whose starter is malformed is unreadable and answers
- * nothing, while the listing itself still answers.
+ * a row that fits neither already is. The page also counts what that field costs it: every call the
+ * starter issues, the one that opens the admission store included. A record that also names a
+ * `starter`, in either entity form, is readable and answers its caller; one whose starter is
+ * malformed is unreadable and answers nothing, while the listing itself still answers.
  *
  * Lives under bin/smoke because it composes the manager AND the runtime.
  * Needs nats-server on PATH. Run: pnpm smoke:run-status-program-identity
@@ -439,6 +440,18 @@ try {
       && !("startedBy" in (servedPage.items[0] ?? {})) && bytesOf(servedRow) <= PAGE_CEILING,
     { refused: refusedRow.ok ? "ok" : refusedRow.error, served: servedRow.ok ? bytesOf(servedRow) : servedRow.error, items: servedPage?.items.length, fieldBytes, pageOverhead });
 
+  console.log("8. every storage call the starter makes is counted, the store it opens included");
+  // A row costs its spec, its status, its revocation marker and one starter point read. The first row
+  // of a request pays one more, for the open the starter does once, and a page that takes its own cut
+  // pays one before any row. The walked page is the one cell g weighed: it stopped on bytes, so it
+  // also read the row it then refused to carry.
+  const ROW_CALLS = 4;
+  const pinnedReads = wideMine.ok ? (wideMine.data as RunListPage).storageReads : undefined;
+  c("m: a page of one row counts the open beside that row's four calls, and the walked page counts four for every row it read plus its cut and that open",
+    pinnedReads === ROW_CALLS + 1 && myPage !== undefined
+      && myPage.storageReads === ROW_CALLS * (myPage.items.length + 1) + 2,
+    { pinned: pinnedReads, walked: myPage?.storageReads, served: myPage?.items.length });
+
   // Each record is rewritten through that run's own driver row, the narrowest credential that can
   // write it; the manager's instance id pins it as it pins a real drive.
   const asDriver = async <T>(runId: string, view: RunStatusView, fn: (kv: Awaited<ReturnType<typeof core.openRecordsBucket>>, key: string) => Promise<T>): Promise<T> => {
@@ -452,7 +465,7 @@ try {
     } finally { await dnc.close(); }
   };
 
-  console.log("8. a run whose program record is gone has no programHash, in the list or the status");
+  console.log("9. a run whose program record is gone has no programHash, in the list or the status");
   await asDriver(runs.c, before.c, (kv, key) => kv.delete(key));
   const missing = await status(runs.c);
   const rowsAfterDelete = await list();
@@ -461,7 +474,7 @@ try {
     { status: missing.programHash, unreadable: missing.programUnreadable, row: rowsAfterDelete.get(runs.c) });
   c("run c: the rest of its view is unchanged", JSON.stringify({ ...missing }) === JSON.stringify((({ programHash: _h, ...rest }) => rest)(before.c)), { missing, before: before.c });
 
-  console.log("9. a garbled program record breaks the full list, but no other run's status reads it");
+  console.log("10. a garbled program record breaks the full list, but no other run's status reads it");
   await asDriver(runs.b, before.b, (kv, key) => kv.put(key, new TextEncoder().encode(JSON.stringify({ v: 1, run: runs.b, source: SOURCES.b, at: 1, extra: true }))));
   const ps = await call("run-ps", {});
   c("run-ps, which parses every run's program, now refuses internal on run b's record",
@@ -476,7 +489,7 @@ try {
     garbled.endpoint === "manager" && JSON.stringify(garbled.spec) === JSON.stringify(before.b.spec) && JSON.stringify(garbled.status) === JSON.stringify(before.b.status)
       && garbled.revoked === undefined && garbled.revocationUnreadable === undefined && JSON.stringify(garbled.journal) === JSON.stringify(before.b.journal));
 
-  console.log("10. no readable program, no outline; a program this Manager refuses is reported as such");
+  console.log("11. no readable program, no outline; a program this Manager refuses is reported as such");
   const missingAsked = await status(runs.c, { outline: true });
   c("run c, whose program record is gone: neither outline nor outlineUnreadable", !("outline" in missingAsked) && !("outlineUnreadable" in missingAsked), Object.keys(missingAsked));
   const garbledAsked = await status(runs.b, { outline: true });
@@ -490,7 +503,7 @@ try {
 
   // Last, because the padded record below is larger than one reply: every unpaged read of this run,
   // and the full listing that carries its holder, is over the broker's limit from here on.
-  console.log("11. a journal page measures the field too, so its owner's reader is answered a smaller page, not a refusal");
+  console.log("12. a journal page measures the field too, so its owner's reader is answered a smaller page, not a refusal");
   const SLEEPS = `${program("e")}${Array.from({ length: 6 }, (_, i) => `await sleep("1ms", { name: "s${i}" });\n`).join("")}`;
   const startedSleeps = await call("run-start", { source: SLEEPS, file: "e.cotal.js" });
   if (!startedSleeps.ok) throw new Error(`run-start e: ${JSON.stringify(startedSleeps.error)}`);
@@ -508,9 +521,9 @@ try {
   const smallestRow = basis === undefined ? 0 : Math.min(...basis.journal.map((row) => bytesOf(row)));
   const recorded = basis?.status;
   if (field === undefined || basis === undefined || recorded === undefined)
-    console.log("  cell m is not reached: one of the two paged reads was refused, or this run records no status");
+    console.log("  cell n is not reached: one of the two paged reads was refused, or this run records no status");
   else if (basis.journal.length < 2 || field <= 0 || smallestRow < field - Math.floor(field / 2) || ceiling <= bytesOf(otherPre))
-    console.log(`  cell m is not reached: ${JSON.stringify({ rows: basis.journal.length, field, smallestRow, ceiling, replyBytes: bytesOf(otherPre) })}`);
+    console.log(`  cell n is not reached: ${JSON.stringify({ rows: basis.journal.length, field, smallestRow, ceiling, replyBytes: bytesOf(otherPre) })}`);
   else {
     const pad = ceiling - Math.floor(field / 2) - bytesOf(otherPre);
     // Written through this run's own driver row, as the program records above are, and written
@@ -531,7 +544,7 @@ try {
     const oneRowMore = mineView === undefined
       ? undefined
       : bytesOf({ ...minePage, data: { ...mineView, journal: basis.journal.slice(0, mineView.journal.length + 1) } });
-    c("m: the owner's reader is answered the rows that fit WITH the field, not a refusal, while the other owner's reply has no field and holds one row more",
+    c("n: the owner's reader is answered the rows that fit WITH the field, not a refusal, while the other owner's reply has no field and holds one row more",
       minePage.ok && otherPage.ok && mineView !== undefined && otherView !== undefined
         && same(mineView.startedBy) && !("startedBy" in otherView)
         && mineView.journal.length >= 1 && otherView.journal.length === mineView.journal.length + 1

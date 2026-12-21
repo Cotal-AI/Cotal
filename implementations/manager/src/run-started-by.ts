@@ -7,12 +7,16 @@
  * body, and a call with no served context (a local drive) has no reader and gets no field.
  *
  * The admission store allows no direct get, so each read is the leader-served point read the run
- * operator already holds on that stream: one for a single run's status, and one per listed row for
- * a listing, by that row's own key. The full listing is not measured against a reply limit, so it
- * resolves its rows {@link ADMISSION_READS_IN_FLIGHT} at a time once the host has built them, and
- * its cost is that many round trips fewer than one read after another. The two answers a host
- * measures, a status journal page and an inventory page, instead take {@link runStarter} itself and
- * ask it for a run before they measure it, so the field is inside what they fit.
+ * operator already holds on that stream: one per run, by that run's own key, plus the one call that
+ * opens the store for whichever read asks first. Every one of them is asked for through the gate the
+ * asking read hands in, immediately before it is issued, so a read under a deadline never issues the
+ * second call of a pair on the strength of a check taken before the first.
+ *
+ * The full listing is not measured against a reply limit, so it resolves its rows
+ * {@link ADMISSION_READS_IN_FLIGHT} at a time once the host has built them, and its cost is that
+ * many round trips fewer than one read after another. The two answers a host measures, a status
+ * journal page and an inventory page, instead take {@link runStarter} itself and ask it for a run
+ * before they measure it, so the field is inside what they fit.
  *
  * The field is positive evidence only. A run with no admission record, a record that does not
  * parse, and a read this reader could not complete all answer the same way, so a reader learns
@@ -25,6 +29,7 @@ import {
   admissionBucket,
   admissionKey,
   admissionSnapshot,
+  ISSUE_UNBOUNDED,
   type EpCaller,
   type RunHostPlanes,
   type RunListRow,
@@ -82,19 +87,31 @@ async function readStarter(admissions: KV, space: string, endpoint: string, runI
  *
  * The store is opened once for the read that asks, and never held across requests. A failed open
  * leaves every run without the field, as a failed point read leaves its own run without it, and
- * neither refuses the answer the caller is building.
+ * neither refuses the answer the caller is building. A call the gate refuses also returns nothing,
+ * which is why the gate, not this answer, is what tells the asking read that a row is unfinished.
  */
 export function runStarter(planes: RunHostPlanes, reader: EpCaller | undefined): RunStarterReader | undefined {
   if (reader === undefined) return undefined;
   let admissions: Promise<KV> | undefined;
-  return async (endpoint, runId) => {
-    admissions ??= openAdmissions(planes);
+  return async (endpoint, runId, issue) => {
+    // Two storage calls with an await between them: opening the store, then the point read. Each is
+    // asked for immediately before it is issued, so a deadline that passes while the open is in
+    // flight stops this read instead of letting the point read out past it. Both asks sit outside
+    // the catch below, because a gate that refuses is the asking read's decision to carry out, not
+    // an unreadable record to swallow.
+    if (admissions === undefined) {
+      if (!issue()) return undefined;
+      admissions = openAdmissions(planes);
+    }
+    let store: KV;
     try {
-      const caller = await readStarter(await admissions, planes.space, endpoint, runId);
-      return caller?.owner === reader.owner ? caller : undefined;
+      store = await admissions;
     } catch {
       return undefined;
     }
+    if (!issue()) return undefined;
+    const caller = await readStarter(store, planes.space, endpoint, runId);
+    return caller?.owner === reader.owner ? caller : undefined;
   };
 }
 
@@ -113,7 +130,9 @@ export async function listStartedBy(
   const read = async (): Promise<void> => {
     for (let at = next++; at < out.length; at = next++) {
       const row = out[at]!;
-      const caller = await starter(row.endpoint, row.runId);
+      // No reply limit measures this answer and no deadline bounds it, so every call this read is
+      // about to issue may be issued, and no row is ever left unfinished by the gate.
+      const caller = await starter(row.endpoint, row.runId, ISSUE_UNBOUNDED);
       if (caller !== undefined) out[at] = { ...row, startedBy: caller };
     }
   };

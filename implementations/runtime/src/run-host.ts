@@ -27,6 +27,7 @@ import {
   endpointNameOf,
   admissionBucket,
   revocationSnapshot,
+  ISSUE_UNBOUNDED,
   RUN_HOST_KIND,
   COTAL_LANG_RUN_HOST,
   type RunHost,
@@ -477,8 +478,10 @@ export const cotalLangRunHost: RunHost = {
       program = { programUnreadable: (error as Error).message };
     }
     // Asked before the view is built, so a journal page measures the field it will answer with
-    // rather than growing past its own measurement after it has chosen how many rows to send.
-    const started = context?.starter === undefined ? undefined : await context.starter(req.endpoint, req.runId);
+    // rather than growing past its own measurement after it has chosen how many rows to send. This
+    // read issues no storage call under a budget or a deadline, so every call it asks for is one it
+    // may issue, and no row of this view is ever left unfinished by the gate.
+    const started = context?.starter === undefined ? undefined : await context.starter(req.endpoint, req.runId, ISSUE_UNBOUNDED);
     const view: RunStatusView = {
       runId: req.runId,
       endpoint: req.endpoint,
