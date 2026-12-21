@@ -177,6 +177,18 @@
  *      R's run file, and R's last logged call is that run file. A plain install after it, offering 0.209.0, ends `refused
  *      unresolved` at check, changed no, nothing downloaded or installed, both pointers and R's run file byte for byte as
  *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
+ * The install lock, $STATE/lock, opened by root only. "nobody" is uid 65534; its open is `flock -n -s` on the lock, whose exit is 66
+ * when the file cannot be opened. Predictions, as literals:
+ *  W98 RED: with no lock file before the run (stat fails: the control), a plain install exits 0 and installs once; the lock it
+ *      creates reads `600 root:root`; runs/ reads 755, the run file 644, last-install.json 644 and last-installed.json 644;
+ *  W99 RED: a lock file made 0644 as an earlier worker made it reads `644 root:root` before a check (the control); after the
+ *      check, which exits 0 and ends newer-available, it reads `600 root:root` with the same inode number;
+ *  W100 RED: on such a 0644 lock nobody's open exits 0 (the control). After one check, nobody's open exits 66, and a second
+ *      check exits 0, ends newer-available, and takes under 10 s;
+ *  W101 control, a stated limit: nobody opens the 0644 lock and holds it for 20 s before the change reaches it. A check then
+ *      narrows the file (after it, a new nobody open exits 66: the control) but still waits behind that descriptor: 5 s after it
+ *      starts it has not exited and its run file reads waiting, stage lock; it exits 0 and ends newer-available at least 14 s
+ *      after it started. The narrowing cannot revoke a descriptor opened before it; the holder's exit ends the wait.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
