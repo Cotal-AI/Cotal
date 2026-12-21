@@ -272,8 +272,8 @@ try {
     check(`${name} control: the same connect without a transition is admitted once`, result.status === "connected" && result.handedOut === 1, result);
   };
 
-  const mintRace = await grant("mint-race");
-  const mintRaceBearer = await issuer.issue({ owner: OWNER, space, actor: "mint-race", scope: ["spawn"], lifecycleUid: mintRace.uid, credentialId: mintRace.credid });
+  const mintRace = await grant("mint_race");
+  const mintRaceBearer = await issuer.issue({ owner: OWNER, space, actor: "mint_race", scope: ["spawn"], lifecycleUid: mintRace.uid, credentialId: mintRace.credid });
   userTransition = () => setRouting(1, false);
   const epochRaised = await attemptMint(mintRaceBearer);
   check("C1 user arm, epoch raised: the connect is refused after writing one unreleased issuance row, and names the changed state",
