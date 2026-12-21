@@ -205,8 +205,10 @@
  * worker's wait. For a call on fd 9 it first tries `/usr/bin/flock -n 9`: if that takes the lock it logs `free`; otherwise it logs
  * `held`, runs the real call with the worker's own arguments, logs `acquired` once it takes the lock and exits with that call's
  * status. The lock stays with the worker's inherited fd 9 either way. Every other call goes straight to /usr/bin/flock.
- *  W100: on such a 0644 lock nobody's open exits 0 (the control). After one check, nobody's open exits 66, and a second
- *      check exits 0 and ends newer-available, and the stand-in logged `free` for it: its wait found the lock free;
+ *  W100: on such a 0644 lock nobody's open exits 0 (the control). After one check the lock reads `600 root:root` and is the
+ *      same file, and nobody's open exits 66; a second check exits 0 and ends newer-available, and the stand-in logged `free`
+ *      for it: its wait found the lock free. COUNT `lock_refused nobody_at_644=0 after_first=600_root:root same_file=1
+ *      nobody_after=66 exit=0 wait=free`;
  *  W101 control, a stated limit: nobody opens the 0644 lock and holds it before the change reaches it. A check then narrows the
  *      file (after it, a new nobody open exits 66: the control) but still waits behind that descriptor. The holder's last steps
  *      before it exits copy the check's run file and append `holder-exit` to the stand-in's log. The copy reads waiting, stage
@@ -223,6 +225,34 @@
  *      same file;
  *  W103 control: with no lock before the run, a check exits 0 and ends newer-available; the stand-in logged `yes:600>600`: one
  *      call, after the open, on the lock the open created 600; the lock reads `600 root:root`.
+ * A chown stand-in at /usr/sbin/chown, ahead of the real /usr/bin/chown on the worker's own PATH, logs each call whose last
+ * argument is the lock as `<open>:<status>`: whether the calling worker then holds a descriptor on the lock, and the status it
+ * returns. It runs the real chown, except that the cell can make one call fail with status 1 instead (`/run/chown.fail` names it:
+ * `before` for a call with no descriptor open, `after` for one with it open), and then it changes nothing. A run that cannot
+ * make the lock root's own ends failed unsupported at check, changed no, which the window shows as "The update didn't start."
+ * (app-update.ts LINUX_FAILURE_SENTENCES.unsupported) and the command line as the same sentence
+ * (update-linux-reading.ts LINUX_UPDATE_FAILURE_SENTENCES.unsupported). Predictions, as literals:
+ *  W118: a 0644 root lock with a witness; the chown before the open fails. COUNT `lock_chown_before_refused exit=1 refused=1
+ *      chown_calls=no:1 lock=644_root:root same_file=1 calls=0 control_exit=0 control_chown_calls=no:0,yes:0
+ *      control_lock=600_root:root`: the control in the same cell lets every chown pass, and a second check ends
+ *      newer-available;
+ *  W119: the same lock; the chown after the open fails. COUNT `lock_chown_after_refused exit=1 refused=1 chown_calls=no:0,yes:1
+ *      calls=0`. W118's control is its control.
+ * The sweep: what else would make each row's final expression true, and what the row reads to rule it out.
+ *  W98: an install that wrote nothing at the lock path, so `stat` fails: ruled out by `600 root:root` read after the run.
+ *  W99: a lock replaced by a new 0600 file: ruled out by `same_file` and its replaced-file control.
+ *  W100: a first check that deleted the seeded lock, so nobody's open fails: now ruled out by `after_first` and `same_file`.
+ *  W101: a check that never waited: ruled out by the log order `held,holder-exit,acquired`.
+ *  W102: a chmod that did nothing: ruled out by the `before>after` modes it logs.
+ *  W103: a chmod that did nothing on a lock created 0644: ruled out by `yes:600>600` and `600 root:root`.
+ *  W104: an owner left as nobody, or a new file: ruled out by `600 root:root` and `same_file`.
+ *  W105: a target deleted and remade: ruled out by `target_same_file` and `target_content_kept`; a run that stopped for another
+ *      reason: ruled out by code unsupported at check and `calls=0`.
+ *  W106: a FIFO replaced by a regular file: ruled out by `still_fifo`.
+ *  W117: a target created then removed: ruled out by `target_absent` (neither -e nor -L) after the run.
+ *  W118: a lock deleted, which `644 root:root` could not then read: ruled out by `same_file`; a refusal for another reason:
+ *      ruled out by the log `no:1` and `calls=0`.
+ *  W119: a refusal before the open: ruled out by the log `no:0,yes:1`, whose first entry passed.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
