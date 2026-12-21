@@ -28,6 +28,7 @@
   "network",
   "metadata",
   "install",
+  "busy",
   "unsupported",
   "refused",
   "locked",
@@ -52,6 +53,7 @@
   "network": "Cotal couldn’t reach the update service.",
   "metadata": "Cotal couldn’t read the update information.",
   "install": "Cotal couldn’t install the update.",
+  "busy": "Another software update was running, so Cotal didn’t update.",
   "unsupported": "The update didn’t start.",
   "refused": "The update didn’t start.",
   "locked": null,
@@ -599,7 +601,7 @@
      "state": "ended",
      "stage": "check",
      "outcome": "failed",
-     "code": "busy",
+     "code": "stalled",
      "changed": "no",
      "installedBefore": "0.206.0",
      "candidate": "0.207.0",
@@ -2808,7 +2810,7 @@
      "state": "ended",
      "stage": "install",
      "outcome": "failed",
-     "code": "install",
+     "code": "network",
      "changed": "no",
      "installedBefore": "0.206.0",
      "candidate": "0.207.0",
@@ -2819,6 +2821,141 @@
    },
    "expect": {
     "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule busy-at-install-changed-no: valid",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "install",
+     "started": 1000,
+     "state": "ended",
+     "stage": "install",
+     "outcome": "failed",
+     "code": "busy",
+     "changed": "no",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "valid"
+   }
+  },
+  {
+   "name": "rule busy-changed-maybe: breach",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "install",
+     "started": 1000,
+     "state": "ended",
+     "stage": "install",
+     "outcome": "failed",
+     "code": "busy",
+     "changed": "maybe",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule busy-at-verify: breach",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "install",
+     "started": 1000,
+     "state": "ended",
+     "stage": "verify",
+     "outcome": "failed",
+     "code": "busy",
+     "changed": "no",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule busy-refused: breach",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "install",
+     "started": 1000,
+     "state": "ended",
+     "stage": "check",
+     "outcome": "refused",
+     "code": "busy",
+     "changed": "no",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "unreadable"
+   }
+  },
+  {
+   "name": "rule install-at-install-changed-no: valid",
+   "kind": "parse",
+   "input": {
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "file": {
+     "kind": "cotal-linux-package-update-run",
+     "schema": 1,
+     "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "mode": "install",
+     "started": 1000,
+     "state": "ended",
+     "stage": "install",
+     "outcome": "failed",
+     "code": "install",
+     "changed": "no",
+     "installedBefore": "0.206.0",
+     "candidate": "0.207.0",
+     "installedAfter": null,
+     "resolvedBy": null,
+     "ended": 2000
+    }
+   },
+   "expect": {
+    "reading": "valid"
    }
   },
   {

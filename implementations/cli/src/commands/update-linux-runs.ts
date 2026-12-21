@@ -29,7 +29,7 @@ export interface RunFile {
 const MAX_BYTES = 4096;
 const FIELDS = ["kind", "schema", "run", "mode", "started", "state", "stage", "outcome", "code", "changed", "installedBefore", "candidate",
   "installedAfter", "resolvedBy", "ended"] as const;
-const CODES = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install"];
+const CODES = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install", "busy"];
 const ID = /^[0-9a-f]{32}$/;
 
 const oneOf = (word: unknown, words: readonly string[]): boolean => typeof word === "string" && words.includes(word);
@@ -58,6 +58,14 @@ function fieldsClosed(file: RunFile, name: string): boolean {
     && (file.resolvedBy === null || (typeof file.resolvedBy === "string" && ID.test(file.resolvedBy)));
 }
 
+/** What a failed run may say it changed: busy, a lock refusal proven to have changed nothing, is always no; install at install may
+ *  be no too, when the worker proved the package manager never started; any other code is maybe at install and no before it. */
+function failedChanged(code: string, stage: string, changed: string): boolean {
+  if (code === "busy") return changed === "no";
+  if (code === "install" && stage === "install") return oneOf(changed, ["maybe", "no"]);
+  return changed === (stage === "install" ? "maybe" : "no");
+}
+
 /** The cross-field rules of a run file (v8a rules 1 to 12, with v8d's `metadata` at `verify`). */
 function rulesHold(file: RunFile): boolean {
   const { state, stage, changed, code, outcome } = file;
@@ -74,7 +82,7 @@ function rulesHold(file: RunFile): boolean {
   // 4, 5, 7, 8, 9, 11 and 12.
   const byOutcome = outcome === null ? code === null
     : outcome === "refused" ? oneOf(code, ["opted-out", "held", "unresolved"]) && stage === "check" && changed === "no"
-      : outcome === "failed" ? code !== null && !oneOf(code, ["opted-out", "held", "unresolved"]) && maybeAtInstall
+      : outcome === "failed" ? code !== null && !oneOf(code, ["opted-out", "held", "unresolved"]) && failedChanged(code, stage, changed)
         : outcome === "installed" ? code === null && stage === "install" && changed === "yes" && file.mode !== "check"
           && file.installedAfter !== null && file.installedAfter === file.candidate
           : outcome === "none" || outcome === "newer-available" ? code === null && stage === "check" && changed === "no"

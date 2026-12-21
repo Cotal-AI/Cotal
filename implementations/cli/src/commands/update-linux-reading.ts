@@ -45,6 +45,7 @@ export const LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | nu
   network: "Cotal couldn\u2019t reach the update service.",
   metadata: "Cotal couldn\u2019t read the update information.",
   install: "Cotal couldn\u2019t install the update.",
+  busy: "Another software update was running, so Cotal didn\u2019t update.",
   unsupported: "The update didn\u2019t start.",
 };
 

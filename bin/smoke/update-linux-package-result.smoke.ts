@@ -65,7 +65,7 @@ import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
 const EXPECTED_CELLS = 12;
-const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 68, reconcile: 9, attribution: 15 };
+const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 73, reconcile: 9, attribution: 15 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -164,7 +164,7 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
 /** The pairs R5 compares: the entry's sentence and the shared cases' sentence, for each reading word the entry uses. */
 function sentencePairs(fixture: Fixture, reading: ReadingModule): readonly [string | null | undefined, string | null | undefined][] {
   const words = ["ready", "current", "available", "unconfirmed"];
-  const failures = ["signature", "network", "metadata", "install", "unsupported"];
+  const failures = ["signature", "network", "metadata", "install", "busy", "unsupported"];
   const refusals = ["opted-out", "held", "unresolved", "administrator-refused"];
   const remedies = ["administrator-refused"];
   return [

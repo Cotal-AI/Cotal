@@ -36,7 +36,7 @@ pub(crate) fn support_word(format: Option<&str>, exists: impl Fn(&str) -> bool) 
 /// The reasons the worker writes into a legacy failed receipt: package-update's `fail` passes its word to `receipt failed`, and
 /// these are the words its callers pass. interrupted, unreadable-result and refused are never written there: only the reader
 /// makes them.
-const LEGACY_FAILURE_REASONS: [&str; 6] = ["signature", "locked", "metadata", "unsupported", "network", "install"];
+const LEGACY_FAILURE_REASONS: [&str; 7] = ["signature", "locked", "metadata", "unsupported", "network", "install", "busy"];
 
 /// What the worker's receipt means for a window running `current`. `job_running` is asked only for a receipt left at installing.
 pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce() -> bool) -> UpdateView {

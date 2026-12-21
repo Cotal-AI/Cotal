@@ -1,7 +1,7 @@
 # Predictions for linux-update-views.cell.ts
 
-Written before any run. Rust's `linux_update_view_cases::views_for_the_window` writes 24 views. The cell runs one test
-per view, plus the count test first and the comparison count last, so 26 tests.
+Written before any run. Rust's `linux_update_view_cases::views_for_the_window` writes 26 views. The cell runs one test
+per view, plus the count test first and the comparison count last, so 28 tests.
 
 ## The sentence each case expects
 
@@ -15,6 +15,8 @@ table.
 | failed run, code metadata | failed, metadata | Cotal couldn’t read the update information. (`failureSentences.metadata`) | no |
 | failed run, code install | failed, install | Cotal couldn’t install the update. (`failureSentences.install`) | no |
 | failed run, code unsupported | failed, unsupported | The update didn’t start. (`failureSentences.unsupported`) | no |
+| failed run, code busy, changed nothing | failed, busy | Another software update was running, so Cotal didn’t update. (`failureSentences.busy`) | no |
+| failed run, code install, changed nothing | failed, install | Cotal couldn’t install the update. (`failureSentences.install`) | no |
 | legacy failed receipt, reason locked | failed, locked | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
 | refused run, opted-out, reads as the update didn't start | failed, refused | The update didn’t start. (`failureSentences.refused`) | no |
 | refused run, held, reads as the update didn't start | failed, refused | The update didn’t start. (`failureSentences.refused`) | no |
@@ -48,7 +50,7 @@ sentence is not in result-cases.json.
 
 Each case records in the views file whether the window offers the administrator install, and the cell asserts that from
 the case. Two accepted views offer it: the paused case and the unreadable-result control. For the four rejected views the
-cell asserts only that the parser refuses them. The last test prints and asserts `20 of 20 accepted views compared, 0
+cell asserts only that the parser refuses them. The last test prints and asserts `22 of 22 accepted views compared, 0
 unequal`.
 
 The two new controls are legacy receipts that decode and name a word only the reader makes. The reader copies a legacy
@@ -67,4 +69,5 @@ folder missing and no systemd. The paused view is the reader's pause, which main
 
 ## At the fix
 
-All 26 tests pass.
+All 28 tests pass. The two failures that changed nothing, added for the package lock wait, are read as their own codes:
+busy has its own sentence, and install with changed no reads as install does.

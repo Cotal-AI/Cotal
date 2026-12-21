@@ -565,4 +565,23 @@ mod tests {
         seed_legacy_available(&state);
         assert_unknown_latest(&state);
     }
+
+    /// A failure at install that the worker proved changed nothing, read as the newest run with both pointers on the earlier
+    /// proven install: busy reads as busy, and install as install. Neither offers the administrator install.
+    #[test]
+    fn a_busy_run_reads_as_busy_with_no_administrator_install() {
+        let rows = [("busy", "busy"), ("install", "install")];
+        for (code, reason) in rows {
+            let state = state();
+            put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, "0.205.0", WINDOW));
+            put(&state, &format!("runs/{B}.json"), &run(B, "install", 2000, "install", "failed", Some(code), "no", WINDOW, "0.207.0", None));
+            put(&state, "last-install.json", &pointer(A));
+            put(&state, "last-installed.json", &pointer(A));
+            let (view, _) = read(&state);
+            assert_eq!((view.phase, view.reason.as_deref()), ("failed", Some(reason)), "{code}");
+            assert!(!crate::linux_update_decide::resolve_starts(&view), "{code}: no administrator install");
+        }
+        println!("{} rows read", rows.len());
+        assert_eq!(rows.len(), 2);
+    }
 }
