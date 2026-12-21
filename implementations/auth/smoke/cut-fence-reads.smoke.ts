@@ -256,8 +256,8 @@ function cell82run22(ck: Ck) {
 function cell82run24(ck: Ck) {
   const x5 = bound(planOf({ agent: X5, owner: N, lifecycle: 24, actor: "alias24", linkSeq: 1 }));
   const written = recordOf({ agent: X5, owner: N, linkSeq: 1, lifecycle: 24, actor: "alias24" });
-  ck.eq("cell 82 run 24: X5 is refused while N is retired", member(headOf(endedN, cutOf(started)), firstLinkOf(N)), "ended");
-  ck.eq("cell 82 run 24: X5 is admitted after N's readmission", member(headOf(readmittedN, cutOf(started)), firstLinkOf(N)), "admitted");
+  ck.eq("cell 82 run 24: X5, judged on the owner of its identity record, is refused while N is retired", member(headOf(endedN, cutOf(started)), recordedAgent(written.owner)), "ended");
+  ck.eq("cell 82 run 24: X5 is admitted after N's readmission", member(headOf(readmittedN, cutOf(started)), recordedAgent(written.owner)), "admitted");
   ck.eq("cell 82 run 24: the record naming this lifecycle at linkSeq 1 makes X5 a pending link by arm (b)", pending({ journal: x5, record: written }), "pending:b-first-link");
   ck.eq("cell 82 run 24 control, run 14 (d): with the record absent the same journal is arm (a)", pending({ journal: x5 }), "pending:a");
 }
