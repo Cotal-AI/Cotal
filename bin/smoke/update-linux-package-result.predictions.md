@@ -156,3 +156,52 @@ Predicted:
 - The Rust record parse test prints `linux_update_record contract: ran 75 of 75 parse cases, 0 disagree`.
 - cargo lib: 146 passed, 0 failed, as at 528274837c.
 - The crossing: 28 tests, `22 of 22 accepted views compared, 0 unequal`, unchanged.
+
+## A run left waiting at the lock (R4): 16 rows, wrong 0
+
+Written before the change and before any run. The base is main 4bc06aab951b94cb3a760a8eaf73b88ead16b36b.
+
+A run file that still says `waiting` is a run that never got past the updater's own lock (package-update :96, :105, :112), so
+nothing changed. resultOf gives its reading, `did-not-run`, the outcome `failed`, the code OPERATION_FAILED, exit 5, and the
+sentence "The update didn’t start." (LINUX_UPDATE_FAILURE_SENTENCES.unsupported), with no remedy. Every other reading that
+proves nothing stays unknown, exit 3.
+
+R4 (resultRows) gains three rows, each a reading with no file:
+
+| row | reading | outcome | code | exit |
+| --- | --- | --- | --- | --- |
+| did_not_run | did-not-run | failed | OPERATION_FAILED | 5 |
+| in_progress (control) | in-progress | unknown | OPERATION_UNKNOWN | 3 |
+| stopped_before_install (control) | stopped-before-install | unknown | OPERATION_UNKNOWN | 3 |
+
+The existing row `unconfirmed` stays unknown, exit 3. R4 goes from 13 rows to 16. Predicted: `COUNT results rows=16 wrong=0`.
+The suite stays at 12 cells, 12 passed. R2's reconcile cases are unchanged: "a waiting file whose unit failed" and "a dead
+waiting file" still read `did-not-run`.
+
+## The update command after a start that left a run waiting (bin/smoke/update-linux-package.smoke.ts W1, W2)
+
+The update entry reads a new run of its mode that has not ended as `unproven` (attributeStart A), and that gave the
+unconfirmed sentence, exit 3. The entry now reads the unit and then that run file again. A file that still says `waiting`
+with the unit not activating with its id is `did-not-run`, reported as above. Every other state is reported as before.
+
+The cells need the test-owned state folder, as P1 to D3 do. Each is a plain install with automatic installs on, whose stand-in
+start copies one run file of mode install into runs/ and then exits with the given status, with the unit read as inactive
+after:
+
+| cell | the run file the start leaves | start exit | exit | output |
+| --- | --- | --- | --- | --- |
+| W1 | waiting, at stage lock, changed no | 1 | 5 | "The update didn’t start.", and not the unconfirmed sentence |
+| W2 (control) | running, at stage install, changed maybe | 1 | 3 | the unconfirmed sentence |
+
+Each makes one start, calls no npm and writes no update record. D1 to D3 stay as they are. EXPECTED_CELLS goes from 29 to 31.
+Predicted: `update-linux-package.smoke: 31 passed, 0 failed, 0 not reached` on a host with the test-owned state folder.
+
+## Docs and changeset
+
+docs/cli-installation.mdx gains this sentence after "A run the command cannot confirm exits 3.":
+
+"A run that never got past the updater's own lock, because another update held it too long or the run was stopped while it
+waited, is reported as "The update didn’t start." (exit 5)."
+
+A changeset naming only "cotal-ai" as a patch: "On Linux, Cotal no longer says an update may have changed the installed version
+when the update never got past the updater's lock. The app and `cotal update` now say the update didn't start."
