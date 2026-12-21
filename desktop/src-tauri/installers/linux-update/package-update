@@ -98,14 +98,17 @@ case $mode in enable|disable) ;; *) can_run || exit 0; install -d -m 755 "$state
 # waits when the lock is held, and checks the units once it holds the lock.
 paused_admin=no
 [[ $mode == admin-install ]] && unresolved && paused_admin=yes
-# Only root may open the install lock: any user who could open it could hold it and stall every run. A lock an earlier worker
-# created 0644 is narrowed in place, on the same inode, before this worker opens it, so no other user can open it after that
-# point. The second chmod covers a lock a worker from before this change creates 0644 between the first chmod and the open.
-# Neither chmod takes the lock, so neither waits on a holder.
-[[ -e $state/lock ]] && chmod 600 -- "$state/lock"
+# Only root may open the install lock: any user who could open it could hold it and stall every run. An existing lock, whatever
+# its owner or mode, is made root:root 0600 in place, on the same inode, before this worker opens it, so no other user can open
+# it after that point. The second chown and chmod cover a lock a worker from before this change creates 0644 between the first
+# pair and the open. Neither takes the lock, so neither waits on a holder. This holds against users without root because only
+# root can create or replace the lock: /var/lib is root's, the package creates the state folder root 0755, and only root can
+# change that folder's owner or mode.
+[[ -e $state/lock ]] && chown root:root -- "$state/lock" && chmod 600 -- "$state/lock"
 umask 077
 exec 9> "$state/lock"
 umask 022
+chown root:root -- "$state/lock"
 chmod 600 -- "$state/lock"
 if [[ $paused_admin == yes ]]; then
   flock -n 9 || { stage=check; record ended refused unresolved no; exit 0; }

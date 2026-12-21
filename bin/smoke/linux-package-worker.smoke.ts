@@ -245,7 +245,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 108;
+const EXPECTED_CELLS = 109;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -488,13 +488,13 @@ const chmodStandInFile = join(scratch, "chmod-stand-in");
 writeFileSync(chmodStandInFile, CHMOD_STAND_IN, { mode: 0o755 });
 /** /usr/sbin/flock for W100 and W101, found before the real /usr/bin/flock on the worker's PATH. A call on fd 9 first tries the lock
  *  without waiting and logs `free` when it takes it; otherwise it logs `held`, runs the real call with the worker's own arguments,
- *  and logs `acquired <epoch ms>` when that takes it. Either way the lock is held through the worker's inherited fd 9. */
+ *  and logs `acquired` when that takes it. Either way the lock is held through the worker's inherited fd 9. */
 const FLOCK_STAND_IN = String.raw`#!/bin/bash
 if [[ ${"$"}{@: -1} == 9 ]]; then
   if /usr/bin/flock -n 9; then printf 'free\n' >> /run/flock.log; exit 0; fi
   printf 'held\n' >> /run/flock.log
   /usr/bin/flock "$@"; status=$?
-  (( status == 0 )) && printf 'acquired %s\n' "$(date +%s%3N)" >> /run/flock.log
+  (( status == 0 )) && printf 'acquired\n' >> /run/flock.log
   exit "$status"
 fi
 exec /usr/bin/flock "$@"
@@ -664,6 +664,7 @@ const names = {
   w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 on the same inode",
   w100: "a non-root user cannot open the narrowed install lock, and a check's wait then finds it free",
   w102: "a 0644 install lock is narrowed before the worker opens it, and again after",
+  w104: "an install lock owned by another user is made root-owned 0600 on the same inode, and that user's open is then refused",
   w103: "with no install lock before the run, the one narrowing comes after the open",
   w101: "a descriptor a non-root user opened before the narrowing makes a check wait, and it takes the lock only after that holder ends",
 };
@@ -1555,6 +1556,18 @@ try {
     docker(["cp", flockStandInFile, `${box.id}:/run/flock-stand-in`]).status === 0 &&
     shell(box, "install -m 755 /run/flock-stand-in /usr/sbin/flock && : > /run/flock.log").status === 0;
   const flockLog = (box: Box): string[] => (raw(box, "/run/flock.log") ?? "").trim().split("\n").filter(line => line !== "");
+  inBoxWhy(names.w104, box => {
+    // Root makes this lock: only root can create a file in the root-owned 0755 state folder.
+    if (shell(box, `${LOCK_0644} && chown 65534:65534 ${LOCK}`).status !== 0) return "the nobody-owned lock could not be made";
+    const before = lockStat(box), inodeBefore = inode(box), control = nobodyOpen(box);
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const after = lockStat(box), sameInode = inodeBefore !== "" && inode(box) === inodeBefore, refused = nobodyOpen(box);
+    console.log(`  COUNT lock_owner_reset before=${before.replace(" ", "_")} nobody_before=${control ?? "none"} exit=${r.status} after=${after.replace(" ", "_")} same_inode=${sameInode ? 1 : 0} nobody_after=${refused ?? "none"}`);
+    return before === "644 nobody:nogroup" && control === 0 && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") &&
+      after === "600 root:root" && sameInode && refused === 66;
+  });
   inBoxWhy(names.w100, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
     const control = nobodyOpen(box);
@@ -1572,11 +1585,13 @@ try {
   inBoxWhy(names.w101, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
     if (!withFlockStandIn(box)) return "the flock stand-in could not be installed";
+    // The holder appends its last step to the stand-in's log, so the log is the one order of events.
+    if (shell(box, "chmod 666 /run/flock.log").status !== 0) return "the stand-in's log could not be opened to the holder";
     const id = runId();
     // The holder's last steps before it exits: once the check's wait shows in the stand-in's log, copy the check's run file, then
-    // write the time. Its lock goes with its exit.
+    // append holder-exit to that log. Its lock goes with its exit.
     const last = `for i in $(seq 1 300); do grep -qx held /run/flock.log && break; sleep 0.1; done; ` +
-      `cp ${STATE}/runs/${id}.json /tmp/w101.copy; date +%s%3N > /tmp/w101.marker`;
+      `cp ${STATE}/runs/${id}.json /tmp/w101.copy; printf 'holder-exit\\n' >> /run/flock.log`;
     if (docker(["exec", "-d", "-u", "65534", box.id, "flock", "-s", LOCK, "bash", "-c", last]).status !== 0) return "the non-root holder could not be started";
     if (shell(box, `for i in $(seq 1 50); do flock -n ${LOCK} true || exit 0; sleep 0.1; done; exit 1`).status !== 0) return "the non-root holder did not take the lock";
     const script = "bash /usr/lib/Cotal/package-update check; printf '%s\\n' $? > /run/w101.new; mv /run/w101.new /run/w101.done";
@@ -1586,14 +1601,12 @@ try {
     const refused = nobodyOpen(box);
     let copy: Record<string, unknown> | undefined;
     try { copy = JSON.parse(raw(box, "/tmp/w101.copy") ?? "") as Record<string, unknown>; } catch { copy = undefined; }
-    const marker = Number((raw(box, "/tmp/w101.marker") ?? "").trim());
     const log = flockLog(box);
-    const acquired = Number(log.find(line => line.startsWith("acquired "))?.slice("acquired ".length));
     const file = runFile(box, id);
     const waited = copy?.state === "waiting" && copy.stage === "lock";
-    const order = Number.isFinite(marker) && marker > 0 && acquired > marker && typeof file?.ended === "number" && file.ended > marker;
-    console.log(`  COUNT lock_stale_descriptor copy_waiting=${waited ? 1 : 0} wait=${log.filter(line => !line.startsWith("acquired ")).join(",")} acquired_after_holder=${acquired > marker ? 1 : 0} ended_after_holder=${typeof file?.ended === "number" && file.ended > marker ? 1 : 0} nobody_new_open=${refused ?? "none"} exit=${exit}`);
-    return waited && log[0] === "held" && order && refused === 66 && exit === 0 && ended(file, "newer-available", null, "check", "no");
+    const order = log.join(",") === "held,holder-exit,acquired";
+    console.log(`  COUNT lock_stale_descriptor copy_waiting=${waited ? 1 : 0} log=${log.join(",")} nobody_new_open=${refused ?? "none"} exit=${exit}`);
+    return waited && order && refused === 66 && exit === 0 && ended(file, "newer-available", null, "check", "no");
   });
   // W102 and W103: the order of the narrowing and the open, read by the chmod stand-in.
   const withChmodStandIn = (box: Box): boolean =>
