@@ -155,6 +155,10 @@
  * through the stock answers only (`systemctl show`, flock).
  *  W50 control: a unit given a German locale (LANG, LANGUAGE and LC_ALL) still reads DNF's decision in the C locale: the rpm
  *      check of a newer, unheld candidate ends newer-available, and every decision the stand-in saw was asked in C.
+ *  W95 RED: an rpm install that goes through makes five dnf calls (the version read, the lookup, the decision before the
+ *      download, the download, and the decision again before the install), counted from the stand-in's own record of each call
+ *      it was invoked for. Every one names the run's own folder as its logdir: the folder the call ran in, a fresh one under
+ *      /tmp, gone once the run ends. This rig has no real DNF5, so whether DNF5 honours the option is not shown here.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -189,7 +193,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 98;
+const EXPECTED_CELLS = 99;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -316,7 +320,11 @@ case $name in
   dnf5|dnf-3)
     # The version report the worker reads first: Fedora 45's DNF5 lines, or CentOS Stream 10's DNF4 lines for dnf-3.
     # STANDIN_DNF_VERSION=bad makes dnf5 print a first line that is not a DNF5 version.
-    if [[ " $* " == " --version " ]]; then
+    # Each call's logdir and the folder it ran in, for W95. The worker passes logdir as one --setopt=logdir=<path> argument.
+    logdir=''
+    for arg in "$@"; do [[ $arg == --setopt=logdir=* ]] && logdir=${"$"}{arg#--setopt=logdir=}; done
+    printf '%s\t%s\t%s\n' "$*" "${"$"}{logdir:-none}" "$PWD" >> /run/standin.dnf
+    if [[ " $* " == *" --version " ]]; then
       printf 'version\n' >> /run/standin.events
       if [[ $name == dnf-3 ]]; then printf '4.20.0\n  Installed: dnf-0:4.20.0-29.el10.noarch at Mon Jan  1 00:00:00 2026\n  Built    : builder@centos.org at Mon Jan  1 00:00:00 2026\n'
       elif [[ ${"$"}{STANDIN_DNF_VERSION:-} == bad ]]; then printf 'dnf5 version 4.20.0\ndnf5 plugin API version 2.0\nlibdnf5 version 4.20.0\n'
@@ -507,6 +515,7 @@ const names = {
   w92: "with an unresolved earlier install and the newest version installed, a plain install refuses unresolved",
   w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
   w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
+  w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -790,6 +799,19 @@ try {
     line("install_rpm_dnf5_bad_version", r);
     if (r.status === null) return "unreached";
     return unsupportedBeforeLookup(box, id, r, 1);
+  }, "rpm");
+  inBox(names.w95, box => {
+    const id = runId();
+    const r = work(box, "install", id);
+    line("install_rpm_logdir", r);
+    if (r.status === null) return "unreached";
+    const calls = docker(["exec", box.id, "cat", "/run/standin.dnf"]).stdout.split("\n").filter(entry => entry !== "").map(entry => entry.split("\t"));
+    const folders = new Set(calls.map(([, logdir]) => logdir));
+    const [folder] = folders;
+    const own = calls.length === 5 && calls.every(([, logdir, cwd]) => logdir === cwd) && folders.size === 1 && /^\/tmp\/tmp\.[A-Za-z0-9]+$/.test(folder ?? "");
+    const gone = folder !== undefined && shell(box, `[ ! -e '${folder}' ]`).status === 0;
+    console.log(`  COUNT install_rpm_logdir calls=${calls.length} version_calls=${calls.filter(([args]) => args.endsWith(" --version")).length} own_folder=${own ? 1 : 0} gone=${gone ? 1 : 0}`);
+    return installedOnce(box, id, r) && own && gone;
   }, "rpm");
   inBox(names.w50, box => {
     const id = runId();
