@@ -197,3 +197,59 @@ the same skips as main. Revision f1 was +11 over that base, and this revision ad
 | B2k's name | test | the close, apart and idle parts above |
 | B2a, B2f and B3 names: "asks the window to say the reason" | test | they assert the host's recorded `announce` calls |
 | the header | test | B2k and R1 import `announceIn`; the other click rows read the recorded calls |
+
+## Revision: the first press on a new reason marks its frame (written before the change, not run)
+
+### What was missed
+
+When the region held a different sentence, the first press wrote the reason at once and left nothing waiting. A second press in
+a separate task before the next frame found the reason already there, emptied the region and set it again a frame later. So two
+presses less than one frame apart could be heard twice. B2k did not see it: its region already held the reason, and both clicks
+ran in one task.
+
+### The rule now
+
+`announceIn` with `again`, for a sentence the region does not hold, writes it at once and leaves a one-frame mark: a pending
+entry for that sentence with nothing left to write. A second call for the same sentence inside that frame finds the mark and
+returns. The frame clears the mark and writes nothing. A press after the frame repeats, as before. A different sentence still
+cancels any pending entry or mark and is written at once. A call without `again` leaves no mark, as before.
+
+### Rows
+
+B2k is split in two, and the total becomes eleven rows.
+
+| Row | Start | Presses | Expected |
+| --- | --- | --- | --- |
+| B2k | the region holds `Sign in to Claude Code in your browser.`; the frame is one the cell fires itself | two focused clicks on the blocked Codex Install, with a macrotask (`setImmediate`) between them, both before the frame fires | the region became the reason exactly once after the two presses; still once after the frame fires; it ends as the reason; requests `[]` |
+| B2k control, same cell | the same region, after that frame | one more focused click, then the frame fires | the count becomes exactly 2, so the counter sees a repeat |
+| B2k idle control | nothing running | one focused click | the first request is `agent-app-install:codex` |
+| B2r | the region already holds the reason (the earlier B2k) | two clicks with no frame between, then the same two a frame apart | once and twice, as before; requests `[]` |
+
+B2k's name: `B2k: from another sentence, two presses in separate tasks before one frame are said once, and a press after it again`.
+Its assertion message is exactly:
+`` `B2k and its controls: close=${close} afterFrame=${afterFrame} again=${again} sent=${sent}` ``, which reads
+`B2k and its controls: close=1 afterFrame=1 again=2 sent=0` when it holds.
+
+B2r's name: `B2r: from the reason already shown, two presses less than a frame apart are said once, a frame apart twice, and
+neither sends anything`. Its message is the earlier B2k message with `B2r` in place of `B2k`.
+
+R1 is unchanged: its region holds a different sentence, so its first press now leaves a mark, which the frame between presses
+clears. It still counts 3 pressed and 0 plain.
+
+`COUNT busy_reason rows=11 wrong=0`: B1, B2a, B2f, B2k, B2r, B3, B4, B5, T1, P1, R1. `COUNT busy_reason_kinds rows=5 wrong=0`.
+
+The desktop suite at a trial merge on current main: main's own count plus 12 tests and plus 12 passes, 0 failed, the same
+skips. The earlier revision was +11, and B2r adds one test.
+
+### Sentence map
+
+| Sentence | Where | The line that makes it true |
+| --- | --- | --- |
+| "Presses closer together than one animation frame are said once" | `announcer.ts` docs; `agent-apps.ts` `AgentAppsHost.announce` doc | the first press on a new sentence leaves a mark for one frame, and a repeat finds the mark or the waiting write and returns |
+| "a different sentence cancels any pending entry or mark and is written at once" | `announcer.ts` doc | `cancelAnimationFrame` of the pending frame, then the write |
+| "Presses closer together than one screen refresh are said once." | changeset (unchanged) | as above; B2k and B2r |
+| "That action can still be pressed: a click, Enter or Space says why it waits and starts nothing." | changeset (unchanged) | a click: B2a, B2f, B2k, B2r, B3; Enter and Space: native activation on the enabled button and the real-window check |
+| B2k's and B2r's names | test | their parts above |
+| B2a, B2f, B3: "asks the window to say the reason" | test (unchanged) | they assert the host's recorded calls |
+| R1: "the press path makes the live region say the same reason again, and the plain path does not" | test (unchanged) | 3 pressed, 0 plain |
+| the header: "B2k and R1 drive the real announcer module" | test | B2k, B2r and R1 import `announceIn`; the header names all three |
