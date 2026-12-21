@@ -42,7 +42,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mintLifecycleUid, newIdentity } from "@cotal-ai/core";
+import { mintLifecycleUid, newIdentity, type SpaceAuth } from "@cotal-ai/core";
 import { freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import {
   authDir,
@@ -59,7 +59,6 @@ import {
   USAGE_CODES,
   verifyIdentityPin,
   writePidPair,
-  type SpaceAuth,
 } from "@cotal-ai/workspace";
 import { ensureDelivery } from "../src/lib/delivery-proc.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
@@ -281,8 +280,6 @@ interface DeliveryMemberFacts {
   /** The pid of the service instance record the member names, else the journal row's own. */
   readonly pid: number | undefined;
 }
-
-const UNREAD_MEMBER: DeliveryMemberFacts = { state: "not-read", observed: "not-read", pid: undefined };
 
 /** The journal's delivery member and the service instance record it names, as values. */
 function deliveryMemberFacts(ws: string, cotalHome: string, space: string): DeliveryMemberFacts {
