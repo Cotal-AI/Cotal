@@ -4,13 +4,15 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import type { AgentApp } from "../src/agent-apps-model.ts";
+import { announceIn } from "../src/announcer.ts";
 import { PANEL, panelParts } from "./agent-apps-panel.ts";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
-// While one app's change runs, another app's row says why it waits. Its action stays a real button, so a pointer click, Enter or
-// Space reaches it, and each press says the reason once and sends nothing. A progress frame from an earlier attempt can't change a
-// retry. These cells drive the real panel class, bundled for a jsdom window, with every request and announcement recorded.
-// The predictions are in agent-apps-busy-reason.predictions.md, written before the change.
+// While one app's change runs, another app's row says why it waits. Its action stays a real, enabled button, and each click on it
+// says the reason once, through the press path that is heard again, and sends nothing. A progress frame from an earlier attempt
+// can't change a retry. These cells drive the real panel class, bundled for a jsdom window, with every request and announcement
+// recorded; R1 drives the real announcer module on a live region. jsdom turns no key into a click, so Enter and Space are checked
+// on the real window. The predictions are in agent-apps-busy-reason.predictions.md, written before the change.
 let bundled: Promise<string> | undefined;
 function panelBundle(): Promise<string> {
   return bundled ??= (async () => {
@@ -38,13 +40,15 @@ type Held = { op: string; name?: string; resolve: (frame: unknown) => void; prog
 async function openPanel(listed: AgentApp[], hold: string[] = [], answer?: (request: { op: string; name?: string }) => unknown) {
   const requests: string[] = [];
   const announced: string[] = [];
+  /** Each announcement's sentence, and whether it took the press path that is heard again. */
+  const said: Array<{ text: string; again: boolean }> = [];
   const held: Held[] = [];
   let holdList = false;
   const heldLists: Array<() => void> = [];
   const reply = (result: Record<string, unknown>) => ({ v: 1, event: "result", ok: true, result });
   const host = {
     platform: () => "linux",
-    announce: (text: string) => { announced.push(text); },
+    announce: (text: string, options?: { again?: boolean }) => { announced.push(text); said.push({ text, again: options?.again === true }); },
     openUrl: () => {},
     changed: () => {},
     async request(request: { op: string; name?: string }, events?: { onmessage?: (frame: unknown) => void }) {
@@ -77,16 +81,15 @@ async function openPanel(listed: AgentApp[], hold: string[] = [], answer?: (requ
   const row = (name: string) => list.querySelector<HTMLElement>(`[data-app="${name}"]`)!;
   const button = (name: string) => row(name).querySelector<HTMLButtonElement>(".app-action button")!;
   const line = (name: string) => row(name).querySelector<HTMLElement>(".app-extra .app-line");
-  /** The press a key makes on a real button: the button must be focused and not disabled for the key to reach it, and then the
-   *  browser turns Enter or Space into a click on it. jsdom makes no click from a key, so the cell dispatches that click itself;
-   *  the key-to-click step is checked on the real window. Undefined when the key could not reach the button. */
-  const key = (target: HTMLButtonElement): true | undefined => {
+  /** A focused control activated by a click: the button must be focused and not disabled, then `click()` runs on it. Undefined
+   *  when it could not be focused or is disabled. */
+  const focusedClick = (target: HTMLButtonElement): true | undefined => {
     target.focus();
     if (doc.activeElement !== target || target.disabled) return undefined;
     target.click();
     return true;
   };
-  return { dom, doc, panel, render, row, button, line, key, requests, announced, held, list, detail, opening,
+  return { dom, doc, panel, render, row, button, line, focusedClick, requests, announced, said, held, list, detail, opening,
     holdNextList: () => { holdList = true; }, releaseList: () => heldLists.shift()!() };
 }
 
@@ -126,8 +129,7 @@ test("B1: during Claude Code's held sign-in, Codex's row says why it waits and i
 
 for (const [id, label, press] of [
   ["B2a", "a pointer click", (a: Panel) => { a.button("codex").click(); }],
-  ["B2b", "Enter on the focused button", (a: Panel) => { assert.ok(a.key(a.button("codex")), "Enter reaches the focused, enabled button"); }],
-  ["B2c", "Space on the focused button", (a: Panel) => { assert.ok(a.key(a.button("codex")), "Space reaches the focused, enabled button"); }],
+  ["B2f", "a click on the focused button", (a: Panel) => { assert.ok(a.focusedClick(a.button("codex")), "the button is focused and enabled"); }],
 ] as const) {
   test(`${id}: ${label} on the blocked Codex Install says the reason once, in the same frame, and sends nothing`, async () => {
     const a = await signInHeld();
@@ -151,17 +153,18 @@ for (const [id, label, press] of [
   });
 }
 
-test("B2k: Enter and then Space on the focused blocked Install each say the reason once and send nothing", async () => {
+test("B2k: two clicks in a row on the focused blocked Install each say the reason, by the press path, and send nothing", async () => {
   const a = await signInHeld();
   try {
-    const requests = a.requests.length, announced = a.announced.length;
-    const reached = !!a.key(a.button("codex")) && !!a.key(a.button("codex"));
+    const requests = a.requests.length, said = a.said.length;
+    const reached = !!a.focusedClick(a.button("codex")) && !!a.focusedClick(a.button("codex"));
     await settle();
-    const ok = reached && a.requests.slice(requests).length === 0 && JSON.stringify(a.announced.slice(announced)) === JSON.stringify([REASON, REASON]);
+    const ok = reached && a.requests.slice(requests).length === 0
+      && JSON.stringify(a.said.slice(said)) === JSON.stringify([{ text: REASON, again: true }, { text: REASON, again: true }]);
     const c = await idle();
     try {
       const before = c.requests.length;
-      const reachedIdle = !!c.key(c.button("codex"));
+      const reachedIdle = !!c.focusedClick(c.button("codex"));
       await settle();
       const control = reachedIdle && c.requests.slice(before)[0] === "agent-app-install:codex";
       assert.ok(row("B2k", ok && control), "B2k and its control");
@@ -169,7 +172,7 @@ test("B2k: Enter and then Space on the focused blocked Install each say the reas
   } finally { a.dom.window.close(); }
 });
 
-test("B3: Codex's own detail says the same, and every input says it and sends nothing", async () => {
+test("B3: Codex's own detail says the same, and each of three focused clicks says it and sends nothing", async () => {
   const a = await signInHeld();
   try {
     a.panel.open("codex"); a.render();
@@ -177,11 +180,11 @@ test("B3: Codex's own detail says the same, and every input says it and sends no
     const reason = a.detail.body.querySelector<HTMLElement>(".app-reason");
     const shown = reason?.textContent === REASON && blocked(action(), reason?.id);
     const requests = a.requests.length, announced = a.announced.length;
-    action().click();
-    a.render(); const enter = !!a.key(action());
-    a.render(); const space = !!a.key(action());
+    const clicks = [!!a.focusedClick(action())];
+    a.render(); clicks.push(!!a.focusedClick(action()));
+    a.render(); clicks.push(!!a.focusedClick(action()));
     await settle();
-    const pressed = enter && space && a.requests.slice(requests).length === 0 && JSON.stringify(a.announced.slice(announced)) === JSON.stringify([REASON, REASON, REASON]);
+    const pressed = clicks.every(Boolean) && a.requests.slice(requests).length === 0 && JSON.stringify(a.announced.slice(announced)) === JSON.stringify([REASON, REASON, REASON]);
     const c = await idle();
     try {
       c.panel.open("codex"); c.render();
@@ -220,8 +223,9 @@ test("B4: each kind of running change gives the other row its own sentence, and 
     await a.panel.install("codex", true); a.render();
     a.row("codex").querySelector<HTMLButtonElement>(".app-action button")!.click(); await settle(); a.render();
     if (a.line("claude")?.textContent !== "Waiting for Windows to open the Codex folder.") wrong.push(`opening-recovery:${a.line("claude")?.textContent ?? "none"}`);
-    // Let the folder open, so its progress ends before the window closes.
-    a.opening.forEach(release => release()); await settle();
+    // Let the folder open, so its progress ends before the window closes, and the waiting reason goes.
+    a.opening.forEach(release => release()); await settle(); a.render();
+    if ((a.line("claude")?.textContent ?? "").startsWith("Waiting for")) wrong.push("opening-recovery:still waiting after release");
   } finally { a.dom.window.close(); }
   console.log(`  COUNT busy_reason_kinds rows=5 wrong=${wrong.length}${wrong.map(w => ` ${w}`).join("")}`);
   assert.ok(row("B4", wrong.length === 0), `B4: ${wrong.join(", ")}`);
@@ -262,8 +266,46 @@ test("T1: a late progress frame from an earlier sign-in can't change the retry, 
   } finally { a.dom.window.close(); }
 });
 
+test("P1: the pressed mark goes when the reason it was pressed for changes", async () => {
+  const a = await openPanel([app("claude", "missing"), app("codex", "missing")], ["agent-app-install", "agent-app-sign-in"]);
+  try {
+    a.button("claude").click(); await settle(); a.render();
+    a.button("codex").click(); a.render();
+    const before = a.line("codex")?.textContent === "Waiting for Claude Code to finish installing." && a.line("codex")!.hasAttribute("data-pressed");
+    // Claude Code's install answers signed out, so the window goes on to its sign-in, which is held.
+    const install = a.held.shift()!;
+    install.resolve({ v: 1, event: "result", ok: true, result: { app: { ...app("claude", "signed-out"), missing: [] } } }); await settle(); a.render();
+    const after = a.held.length === 1 && a.held[0]!.op === "agent-app-sign-in"
+      && a.line("codex")?.textContent === REASON && !a.line("codex")!.hasAttribute("data-pressed");
+    assert.ok(row("P1", before && after), `P1 and its control: before=${before} after=${after}`);
+  } finally { a.dom.window.close(); }
+});
+
+test("R1: the press path makes the live region say the same reason again, and the plain path does not", async () => {
+  const dom = new JSDOM(`<div id="announcer" role="status" aria-live="polite" aria-atomic="true">Installing Claude Code.</div>`, { pretendToBeVisual: true });
+  const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame };
+  globalThis.requestAnimationFrame = dom.window.requestAnimationFrame.bind(dom.window);
+  globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(dom.window);
+  try {
+    const region = dom.window.document.getElementById("announcer") as HTMLElement;
+    let became = 0;
+    const observer = new dom.window.MutationObserver(() => { if (region.textContent === REASON) became++; });
+    observer.observe(region, { childList: true, characterData: true, subtree: true });
+    const frame = () => new Promise<void>(resolve => dom.window.requestAnimationFrame(() => setImmediate(resolve)));
+    for (let press = 0; press < 3; press++) { announceIn(region, REASON, { again: true }); await frame(); await settle(); }
+    const pressed = became;
+    announceIn(region, REASON); await frame(); await settle();
+    const plain = became - pressed;
+    observer.disconnect();
+    assert.ok(row("R1", pressed === 3 && plain === 0 && region.textContent === REASON), `R1: pressed=${pressed} plain=${plain}`);
+  } finally {
+    globalThis.requestAnimationFrame = saved.raf; globalThis.cancelAnimationFrame = saved.caf;
+    dom.window.close();
+  }
+});
+
 test("COUNT: every row and its control", () => {
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
   console.log(`  COUNT busy_reason rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 9, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 10, wrong: [] });
 });

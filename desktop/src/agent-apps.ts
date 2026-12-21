@@ -214,7 +214,8 @@ export interface AppDetailView { root: HTMLElement; logo: HTMLElement; title: HT
 export interface AgentAppsHost {
   platform(): string;
   request: ReturnType<typeof daemonRequests>["send"];
-  announce(message: string): void;
+  /** Say `message` to a screen reader. `again` is for a person's press: it is said again even when it is the last thing said. */
+  announce(message: string, options?: { again?: boolean }): void;
   openUrl(url: string): void;
   /** The space selected on Home, whose sign-in the chat setup is for. */
   space?(): string | undefined;
@@ -312,8 +313,8 @@ export class AgentApps {
     return busyReason(this.apps?.find(app => app.name === holder.name)?.title ?? holder.name, holder.kind);
   }
 
-  /** The row a press found blocked, so its reason line shows that it was pressed. */
-  private pressed: string | undefined;
+  /** The row a press found blocked, and the reason it found, so that row's line shows the press while that reason stands. */
+  private pressed: { name: string; reason: string } | undefined;
 
   get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "setting-up" || item.kind === "opening-recovery"); }
 
@@ -648,7 +649,7 @@ export class AgentApps {
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
     // Another app's change is running: say why, on the row and to a screen reader, and send nothing.
     const reason = kind === "open-page" ? undefined : this.blockedReason(app.name);
-    if (reason) { this.pressed = app.name; this.host.announce(reason); this.host.changed(); return; }
+    if (reason) { this.pressed = { name: app.name, reason }; this.host.announce(reason, { again: true }); this.host.changed(); return; }
     if (kind === "open-chats" || kind === "set-up-chats" && this.selected !== app.name) { this.open(app.name); return; }
     if (kind === "set-up-chats") { void showActionProgress("Setting up chats…", () => this.setUpChats(app.name)); return; }
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
@@ -709,9 +710,9 @@ export class AgentApps {
       const line = row.querySelector<HTMLElement>(".app-extra .app-line");
       if (line) {
         line.id = `app-line-${app.name}`;
-        if (reason && this.pressed === app.name) line.dataset.pressed = ""; else delete line.dataset.pressed;
+        if (reason && this.pressed?.name === app.name && this.pressed.reason === reason) line.dataset.pressed = ""; else delete line.dataset.pressed;
       }
-      if (!reason && this.pressed === app.name) this.pressed = undefined;
+      if (this.pressed?.name === app.name && this.pressed.reason !== reason) this.pressed = undefined;
       row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => setActionState(button, disabled, reason ? line?.id : undefined));
     });
     const shown = this.apps.find(app => app.name === this.selected);
