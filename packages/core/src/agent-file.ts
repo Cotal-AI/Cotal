@@ -74,7 +74,7 @@ export interface AgentDef {
    *  harness at the matching bundle for that one session. Omitted means none, so a persona that
    *  does not ask gets nothing, whichever harness it runs on. Core validates the SHAPE only — a
    *  list of non-empty names — and never the names themselves: which stacks exist is a property of
-   *  the build that ships them, and a connector refuses a name it cannot load. */
+   *  the composition root that ships them, which refuses a name it cannot resolve. */
   stacks?: string[];
   /** Model override handed to the agent CLI (e.g. `claude --model`). */
   model?: string;

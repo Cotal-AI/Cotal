@@ -20,7 +20,8 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlink
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
-import { stackPluginDir, stackSkillsDir, type AgentConfig } from "@cotal-ai/connector-core";
+import { type AgentConfig } from "@cotal-ai/connector-core";
+import { resolveSkillStacks } from "@cotal-ai/workspace";
 import { claudeConnector } from "@cotal-ai/connector-claude-code";
 import { opencodeConnector } from "@cotal-ai/connector-opencode";
 import { codexConnector } from "@cotal-ai/connector-codex";
@@ -34,7 +35,8 @@ import { createSuite } from "@cotal-ai/smoke-kit";
 
 const { check, finish, passed, failed } = createSuite();
 const root = mkdtempSync(join(tmpdir(), "cotal-stack-connectors-"));
-const SKILLS = stackSkillsDir("coding");
+const STACK = resolveSkillStacks("smoke", ["coding"])![0]!;
+const SKILLS = join(STACK.root, "skills");
 const A_SKILL = "cstack-fix-bug";
 
 const base = {
@@ -56,6 +58,8 @@ function built(connector: Connector, opts: Partial<LaunchOpts>): { spec: LaunchS
   return { spec, text: launchText(spec) };
 }
 
+const stacksFor = (harness: string, names: string[] | undefined) => resolveSkillStacks(harness, names);
+
 const argPair = (args: readonly string[], flag: string, val: string): boolean => {
   for (let i = 0; i < args.length; i++) if (args[i] === flag && args[i + 1] === val) return true;
   return false;
@@ -64,7 +68,7 @@ const argPair = (args: readonly string[], flag: string, val: string): boolean =>
 /** Every connector refuses a stack this build does not ship, in the one shared shape. */
 function refusesUnknown(label: string, connector: Connector, harness: string): void {
   try {
-    const spec = connector.buildLaunch({ ...base, name: "unknown-stack", stacks: ["cooking"] } as LaunchOpts);
+    const spec = connector.buildLaunch({ ...base, name: "unknown-stack", stacks: stacksFor(harness, ["cooking"]) } as LaunchOpts);
     discardLaunchArtifacts(spec.artifacts);
     check(`${label} refuses a stack this build does not ship`, false, "did not throw");
   } catch (e) {
@@ -77,9 +81,9 @@ function refusesUnknown(label: string, connector: Connector, harness: string): v
 try {
   console.log("claude code — one more --plugin-dir");
   {
-    const on = built(claudeConnector, { name: "claude-on", stacks: ["coding"] });
+    const on = built(claudeConnector, { name: "claude-on", stacks: stacksFor("claude", ["coding"]) });
     const off = built(claudeConnector, { name: "claude-off" });
-    check("the launch adds a plugin directory for the stack", argPair(on.spec.args, "--plugin-dir", stackPluginDir("coding")), on.spec.args);
+    check("the launch adds a plugin directory for the stack", argPair(on.spec.args, "--plugin-dir", STACK.root), on.spec.args);
     check("and keeps the connector's own plugin directory before it",
       on.spec.args.filter((a) => a === "--plugin-dir").length === 2, on.spec.args);
     check("a persona without a stack gets no trace of the bundle", !off.text.includes(SKILLS) && !off.text.includes("cstack"), off.spec.args);
@@ -90,7 +94,7 @@ try {
 
   console.log("\npi — one --skill folder per stack");
   {
-    const on = built(piConnector, { name: "pi-on", stacks: ["coding"] });
+    const on = built(piConnector, { name: "pi-on", stacks: stacksFor("pi", ["coding"]) });
     const off = built(piConnector, { name: "pi-off" });
     check("the launch names the stack's skills folder", argPair(on.spec.args, "--skill", SKILLS), on.spec.args);
     check("a persona without a stack gets no trace of the bundle", !off.text.includes(SKILLS) && !off.text.includes("cstack"), off.spec.args);
@@ -101,7 +105,7 @@ try {
 
   console.log("\nopencode — the inline config's skills");
   {
-    const on = built(opencodeConnector, { name: "opencode-on", stacks: ["coding"] });
+    const on = built(opencodeConnector, { name: "opencode-on", stacks: stacksFor("opencode", ["coding"]) });
     const off = built(opencodeConnector, { name: "opencode-off" });
     const config = JSON.parse(on.spec.env!.OPENCODE_CONFIG_CONTENT!) as Record<string, unknown>;
     check("the launch writes the 2.x shape: a list of folders", JSON.stringify(config.skills) === JSON.stringify([SKILLS]), config.skills);
@@ -120,7 +124,7 @@ try {
 
   console.log("\nhermes — the managed profile's skills.external_dirs");
   {
-    const on = built(hermesConnector, { name: "hermes-on", model: "vendor/m", stacks: ["coding"] });
+    const on = built(hermesConnector, { name: "hermes-on", model: "vendor/m", stacks: stacksFor("hermes", ["coding"]) });
     const off = built(hermesConnector, { name: "hermes-off", model: "vendor/m" });
     check("the launch carries the stack's skills folder to the profile the launcher writes",
       (on.spec.env?.COTAL_STACK_SKILLS ?? "").includes(SKILLS), on.spec.env?.COTAL_STACK_SKILLS);
@@ -146,7 +150,7 @@ try {
     // The adopted profile is the person's own and this mode does not edit its config.yaml.
     process.env.COTAL_HERMES_ADOPT_HOME = root;
     try {
-      const spec = hermesConnector.buildLaunch({ ...base, name: "hermes-adopt", model: "vendor/m", stacks: ["coding"] } as LaunchOpts);
+      const spec = hermesConnector.buildLaunch({ ...base, name: "hermes-adopt", model: "vendor/m", stacks: stacksFor("hermes", ["coding"]) } as LaunchOpts);
       discardLaunchArtifacts(spec.artifacts);
       check("hermes refuses a stack on an adopted profile", false, "did not throw");
     } catch (e) {
@@ -158,7 +162,7 @@ try {
 
   console.log("\njcode — links in the seat's own JCODE_HOME");
   {
-    const on = built(jcodeConnector, { name: "jcode-on", stacks: ["coding"] });
+    const on = built(jcodeConnector, { name: "jcode-on", stacks: stacksFor("jcode", ["coding"]) });
     const home = readdirSync(join(root, ".cotal", "jcode")).find((d) => d.startsWith("smoke-jcode-on"))!;
     const skills = join(root, ".cotal", "jcode", home, "skills");
     check("the seat's private home carries one link per skill", readdirSync(skills).length === 17, readdirSync(skills).length);
@@ -175,7 +179,7 @@ try {
 
   console.log("\ncodex — links in the seat's own CODEX_HOME (unproven against the real binary)");
   {
-    const on = built(codexConnector, { name: "codex-on", stacks: ["coding"] });
+    const on = built(codexConnector, { name: "codex-on", stacks: stacksFor("codex", ["coding"]) });
     const skills = codexStackSkillsRoot({ space: "smoke", name: "codex-on", workspaceRoot: root });
     check("the seat's private home carries one link per skill", readdirSync(skills).length === 17, readdirSync(skills).length);
     check("and each link names the shipped folder",

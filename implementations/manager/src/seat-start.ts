@@ -2,8 +2,8 @@ import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
+import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSkillStack, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, resolveSkillStacks, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
@@ -401,7 +401,7 @@ export class SeatStart {
     let model = opts.model;
     let variant = opts.variant;
     // The persona's skill stacks. A manifest launch has no slot for them, so its seats carry none.
-    let stacks: string[] | undefined;
+    let stackNames: string[] | undefined;
     let launchOptions = opts.launchOptions;
     let prompt = opts.prompt;
     // The read set the persona and the overrides name, before `join` adds to it: what a saved copy keeps.
@@ -475,9 +475,12 @@ export class SeatStart {
       // reports the model ABSENT - a false "no model pinned" for a seat that has one.
       model = opts.model ?? def.model;
       variant = opts.variant ?? def.variant;
-      stacks = def.stacks;
+      stackNames = def.stacks;
       launchOptions = mergeLaunchOptions(def.launchOptions, opts.launchOptions);
     }
+    let stacks: LaunchSkillStack[] | undefined;
+    try { stacks = resolveSkillStacks(connector.name, stackNames); }
+    catch (error) { return { ok: false, error: rejectionText(error) }; }
     // Resolved once for both branches, because this one list is granted, minted, recorded on the
     // launch and forwarded to the session, and each of those must read the list the provisioner does.
     try {

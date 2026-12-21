@@ -1,7 +1,7 @@
 import type { ExecutionConnector } from "./execution-connector.js";
 import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
 import type { ControlReply, LaunchOpts, LaunchSpec, MeshLaunchAgent, Presence, RuntimeReference, UserAuthLaunch } from "@cotal-ai/core";
-import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, userAuthStateDir, decideLaunchConsent } from "@cotal-ai/workspace";
+import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, resolveSkillStacks, userAuthStateDir, decideLaunchConsent } from "@cotal-ai/workspace";
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -1015,7 +1015,7 @@ export class PreservedResume {
 
       let launchOptions: Record<string, unknown> | undefined;
       // Re-read from the persona, as launchOptions is. A manifest launch has no slot for them.
-      let stacks: string[] | undefined;
+      let stackNames: string[] | undefined;
       let exact = false;
       if (entry.launch.source.kind === "manifest") {
         const launchSource = entry.launch.source;
@@ -1041,7 +1041,7 @@ export class PreservedResume {
           const checked = loadTrustCheckedPersona(entry.launch.source.configPath, "agent");
           if (checked.refusal) return { ok: false, error: checked.refusal };
           launchOptions = checked.def.launchOptions;
-          stacks = checked.def.stacks;
+          stackNames = checked.def.stacks;
         } catch (e) {
           return { ok: false, error: rejectionText(e) };
         }
@@ -1082,7 +1082,7 @@ export class PreservedResume {
           model: entry.launch.model,
           variant: entry.launch.variant,
           modes: entry.launch.modes,
-          stacks,
+          stacks: resolveSkillStacks(connector.name, stackNames),
           launchOptions,
           resume: retainedSession ? undefined : entry.launch.forkSource,
           continueSession: exact ? undefined : retainedSession,

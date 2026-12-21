@@ -1,6 +1,7 @@
 ---
 "@cotal-ai/core": minor
 "@cotal-ai/connector-core": minor
+"@cotal-ai/workspace": minor
 "@cotal-ai/manager": minor
 "@cotal-ai/cli": minor
 "@cotal-ai/connector-claude-code": minor
@@ -28,6 +29,10 @@ folders, no configuration of theirs is edited, nothing is installed machine-wide
 enters a prompt, a relaunch leaves no duplicate, and live sessions are not restarted. A harness that
 cannot load the stack for a launch refuses the launch and names the harness and the stack, as Hermes
 does for a launch pointed at a person's own profile.
+
+The published binary ships the stack once through its workspace package. The Manager and direct CLI
+launch resolve each name to that bundle before calling a connector, so built-in and later-installed
+connectors receive the same absolute bundle root without looking for data beside their own bundle.
 
 A manifest launch and an inline persona record carry no stacks: both are closed records with no
 field for them. A `stacks` list in a `cotal_persona` prompt's frontmatter is saved to the catalog and

@@ -25,7 +25,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stackPluginDir } from "@cotal-ai/connector-core";
+import { resolveSkillStacks } from "@cotal-ai/workspace";
 
 const SKILL = "cstack-fix-bug";
 const INSTALL_MS = 300_000;
@@ -76,7 +76,7 @@ async function debugOf(bin: string, args: string[], file: string): Promise<strin
 
 try {
   for (const dir of ["home", "tmp", "config", "work"]) mkdirSync(join(root, dir), { recursive: true });
-  const bundle = stackPluginDir("coding");
+  const bundle = resolveSkillStacks("claude", ["coding"])![0]!.root;
 
   let bin = process.env.CLAUDE_PROOF_BIN?.trim();
   if (!bin) {

@@ -29,6 +29,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { materializeStackSkills } from "@cotal-ai/connector-core";
+import { resolveSkillStacks } from "@cotal-ai/workspace";
 import { askAppServer } from "../../extensions/connector-codex/src/app-server-once.js";
 
 const SKILL = "cstack-fix-bug";
@@ -94,7 +95,7 @@ try {
     const withoutStack = join(root, "home-without-stack");
     mkdirSync(withStack, { recursive: true });
     mkdirSync(withoutStack, { recursive: true });
-    materializeStackSkills("codex", join(withStack, "skills"), ["coding"]);
+    materializeStackSkills("codex", join(withStack, "skills"), resolveSkillStacks("codex", ["coding"])!);
 
     const names = async (home: string): Promise<string[]> => {
       const answer = await askAppServer({

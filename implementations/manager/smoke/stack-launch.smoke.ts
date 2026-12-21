@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { composeWirePersona, principalKey, registry, saveAgentFile, DEV_OWNER, type AgentHandle, type Connector, type LaunchOpts, type LaunchSpec, type MeshLaunchAgent } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
+import { resolveSkillStacks } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 
 const { check, finish, passed, failed } = createSuite();
@@ -62,7 +63,7 @@ registry.register({
   resetOpts();
   const reply = await mgr.startAgent({ name: "coder", agent: "smoke-stacks", events: false });
   check("a persona with stacks: [coding] spawns", reply.ok === true, reply);
-  check("its launch carries the stack", j(lastOpts?.stacks) === j(["coding"]), lastOpts?.stacks);
+  check("its launch carries the resolved stack", j(lastOpts?.stacks) === j(resolveSkillStacks("smoke-stacks", ["coding"])), lastOpts?.stacks);
 }
 
 // 2 — the same harness, a persona that does not ask: no trace of the bundle.
@@ -78,7 +79,7 @@ registry.register({
   resetOpts();
   const reply = await mgr.startAgent({ name: "defined", agent: "smoke-stacks", events: false });
   check("a spawn of a persona defined over the wire reaches buildLaunch with its stacks",
-    reply.ok === true && j(lastOpts?.stacks) === j(["coding"]), { reply, stacks: lastOpts?.stacks });
+    reply.ok === true && j(lastOpts?.stacks) === j(resolveSkillStacks("smoke-stacks", ["coding"])), { reply, stacks: lastOpts?.stacks });
 }
 
 // 4 — an in-place relaunch re-uses the launch the spawn recorded, so the seat keeps its stacks.
@@ -86,7 +87,7 @@ registry.register({
   const recorded = (mgr as unknown as { agents: Map<string, { restart?: { opts: LaunchOpts } }> }).agents;
   const coder = [...recorded.values()].find((a) => a.restart?.opts.stacks !== undefined);
   check("the seat's restart record carries the stacks its relaunch rebuilds the launch from",
-    j(coder?.restart?.opts.stacks) === j(["coding"]), coder?.restart?.opts.stacks);
+    j(coder?.restart?.opts.stacks) === j(resolveSkillStacks("smoke-stacks", ["coding"])), coder?.restart?.opts.stacks);
   const greeter = [...recorded.entries()].find(([name]) => name.startsWith("greeter"))?.[1];
   check("and the seat that asked for none records a launch with none", greeter?.restart !== undefined && greeter.restart.opts.stacks === undefined, greeter?.restart?.opts);
 }

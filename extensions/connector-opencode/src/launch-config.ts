@@ -5,7 +5,7 @@
  */
 import { resolve } from "node:path";
 import type { LaunchOpts } from "@cotal-ai/core";
-import { connectorLaunchOptions, stackDirs } from "@cotal-ai/connector-core";
+import { connectorLaunchOptions, stackSkillsDirs } from "@cotal-ai/connector-core";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { SEAT_CONFIG_ENV } from "./seat-own-env.js";
@@ -48,7 +48,7 @@ export function applyOpenCodeConfig(env: Record<string, string>, opts: LaunchOpt
   // converts this to the 1.x shape when the binary it resolves is on that line
   // (`seatSkillsForLine`), because the line is not known until `opencode --version` runs. A name
   // this build does not ship refuses here, before any launch file exists.
-  if (opts.stacks?.length) config.skills = stackDirs("opencode", opts.stacks, "skills");
+  if (opts.stacks?.length) config.skills = stackSkillsDirs(opts.stacks);
   const { model, variant } = opts;
   const cotalAgent: Record<string, unknown> = { mode: "primary" };
   if (model) {

@@ -80,6 +80,10 @@ stacks: [coding]
 An agent whose persona does not name a stack gets none, whichever harness it runs on. The list is a
 launch profile, so the choice is per agent and never per harness.
 
+The installed Cotal binary ships one copy of each stack. The Manager or direct CLI launch resolves
+the name to that installed bundle before the connector runs. Connectors added with `cotal ext` use
+the same resolved bundle and do not need to ship their own copy.
+
 Each harness loads the stack through its own on-demand skill loading, which lists every skill's name
 and description and reads a body only when the agent uses that skill. Nothing is copied into your
 own skill folders, no machine-wide install happens, your own skills and configuration are not

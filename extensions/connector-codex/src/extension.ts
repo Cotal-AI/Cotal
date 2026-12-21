@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, stackDirs } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, stackSkillsDirs } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
 import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV } from "./fork-bundle.js";
@@ -338,7 +338,7 @@ export const codexConnector: Connector = {
 
     // A stack name this build does not ship refuses before anything is written. Where the stack
     // then goes, and what would confirm or refute it, is the whole subject of stack-skills.ts.
-    stackDirs("codex", opts.stacks ?? [], "skills");
+    stackSkillsDirs(opts.stacks ?? []);
     if (opts.validateOnly) return { command: "", args: [] };
     materializeCodexStackSkills(opts);
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
