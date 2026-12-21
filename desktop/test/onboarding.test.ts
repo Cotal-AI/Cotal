@@ -1155,19 +1155,22 @@ test("a Linux package with its system updater offers Update and starts nothing u
 });
 
 // The Linux summary follows the switch. The summary reads the policy from the update view's own copy, so once the updater
-// confirms a switch, the window writes the confirmed policy into that copy. It reads nothing more: no check and no view read.
-// Predictions, with 0.214.1 available:
-//  - off to on, confirmed: the summary reads "Cotal 0.214.1 is available.", with 0 checks and 0 view reads;
-//  - on to off, confirmed: it reads "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic
+// answers a switch with a known policy, on or off, the window writes it into that copy. An answer whose policy is unknown leaves
+// the copy as it was. The window reads nothing more: no check and no view read. Predictions, with 0.214.1 available:
+//  - off to on, answered on: the summary reads "Cotal 0.214.1 is available.", with 0 checks and 0 view reads;
+//  - on to off, answered off: it reads "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic
 //    updates will stay off.", with 0 checks and 0 view reads;
-//  - control: off to on, not confirmed: the summary stays "Cotal 0.214.1 is available. Updating now requires administrator
-//    approval. Automatic updates will stay off.", with 0 checks and 0 view reads.
+//  - control: off to on, answered with a malformed {}: the summary stays "Cotal 0.214.1 is available. Updating now requires
+//    administrator approval. Automatic updates will stay off.", with 0 checks and 0 view reads;
+//  - control: off to on, answered with a complete answer whose policy is unknown: the summary stays "Cotal 0.214.1 is
+//    available. Updating now requires administrator approval. Automatic updates will stay off.", with 0 checks and 0 view reads.
 const LINUX_AVAILABLE = "Cotal 0.214.1 is available.";
 const LINUX_AVAILABLE_OFF = "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic updates will stay off.";
-for (const [label, from, to, confirmed, summary, reads] of [
-  ["off to on", "off", "on", true, LINUX_AVAILABLE, 0],
-  ["on to off", "on", "off", true, LINUX_AVAILABLE_OFF, 0],
-  ["off to on, not confirmed (control)", "off", "on", false, LINUX_AVAILABLE_OFF, 0],
+for (const [label, from, to, answer, summary, reads] of [
+  ["off to on", "off", "on", "known", LINUX_AVAILABLE, 0],
+  ["on to off", "on", "off", "known", LINUX_AVAILABLE_OFF, 0],
+  ["off to on, answered with a malformed answer (control)", "off", "on", "malformed", LINUX_AVAILABLE_OFF, 0],
+  ["off to on, answered with an unknown policy (control)", "off", "on", "unknown", LINUX_AVAILABLE_OFF, 0],
 ] as const) {
   test(`the Linux update summary follows the automatic-updates switch: ${label}`, async () => {
     // The stand-in updater keeps one policy: the view it returns and the policy answer both carry it, as the native side does.
@@ -1177,7 +1180,8 @@ for (const [label, from, to, confirmed, summary, reads] of [
       serviceControl: (r: Request) => {
         if (r.op !== "update-policy") return undefined;
         if (r.auto !== undefined) {
-          if (!confirmed) return {};
+          if (answer === "malformed") return {};
+          if (answer === "unknown") return { v: 1, policy: "unknown", schedule: "scheduled", notify: true };
           policy = r.auto ? "on" : "off";
           options.appUpdate = { phase: "available", version: "0.214.1", policy };
         }
