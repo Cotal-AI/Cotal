@@ -6,6 +6,8 @@ umask 022
 usage() {
   printf 'Usage: %s <new-output-directory> <package.deb|package.rpm>...\n' "$0" >&2
   printf 'Set COTAL_LINUX_REPO_SIGNING_FINGERPRINT to the full OpenPGP fingerprint in GNUPGHOME.\n' >&2
+  printf 'To keep RPM packages a bucket already holds, set COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS to their directory and\n' >&2
+  printf 'COTAL_LINUX_REPOSITORY_PINNED_KEY to the pinned public key, both or neither.\n' >&2
   exit 2
 }
 
@@ -17,6 +19,9 @@ shift
 fingerprint=${COTAL_LINUX_REPO_SIGNING_FINGERPRINT:-}
 [[ $fingerprint =~ ^[[:xdigit:]]{40}$ ]] || usage
 [[ ! -e $output && ! -L $output ]] || fail "Repository output already exists: $output"
+published=${COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS:-}
+pinned=${COTAL_LINUX_REPOSITORY_PINNED_KEY:-}
+[[ -z $published && -z $pinned ]] || [[ -n $published && -f $pinned ]] || usage
 
 inputs=()
 for input in "$@"; do
@@ -25,7 +30,8 @@ for input in "$@"; do
 done
 
 stage=$(mktemp -d -- "$(dirname -- "$output")/.cotal-repository.XXXXXXXX")
-trap 'rm -rf -- "$stage"' EXIT
+keys=$(mktemp -d)
+trap 'rm -rf -- "$stage" "$keys"' EXIT
 chmod 755 "$stage"
 
 add_deb() {
@@ -46,6 +52,27 @@ add_rpm() {
   add_package "$file" "rpm/$arch"
   dest="$stage/rpm/$arch/${file##*/}"
   rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name ${fingerprint}!" --resign "$dest"
+  keep_published "$dest"
+}
+
+# Signing stamps a new signature time, so a rebuilt package differs from the one an interrupted publication already put in
+# the bucket, which never replaces an object. The published package is kept when it is the same package signed by the
+# pinned key, and it enters the stage before the metadata is generated, so the metadata lists its bytes.
+keep_published() {
+  local fresh=$1 kept name=${1##*/} query='%{SHA256HEADER} %{PAYLOADDIGEST}'
+  [[ -n $published ]] || return 0
+  kept=$published/$name
+  [[ -f $kept ]] || return 0
+  if [[ ! -d $keys/rpmdb ]]; then
+    mkdir "$keys/rpmdb"
+    rpmkeys --dbpath "$keys/rpmdb" --import "$pinned"
+  fi
+  rpmkeys --dbpath "$keys/rpmdb" --define '_pkgverify_level signature' --checksig "$kept" > /dev/null \
+    || fail "The published $name is not signed by the pinned key. Nothing was built."
+  [[ $(rpm -qp --nosignature --queryformat "$query" "$kept") == "$(rpm -qp --nosignature --queryformat "$query" "$fresh")" ]] \
+    || fail "The published $name is another package than this one. Nothing was built."
+  install -m 644 -- "$kept" "$fresh"
+  printf 'Kept the published %s.\n' "$name"
 }
 
 add_package() {
@@ -105,4 +132,5 @@ if [[ -d $stage/rpm ]]; then
 fi
 mv -Tn -- "$stage" "$output"
 [[ ! -e $stage ]] || fail "Repository output already exists: $output"
+rm -rf -- "$keys"
 trap - EXIT

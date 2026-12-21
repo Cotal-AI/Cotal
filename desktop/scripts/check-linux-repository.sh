@@ -137,6 +137,50 @@ SPEC
   test "$(rpm --root "$installroot" -q --queryformat '%{VERSION}' cotal)" = 1.0.1
   mismatched_pair_refused "$package" "$arch" "${dnf_opts[@]}"
   rpm --root "$installroot" -e cotal
+  published_rpm_kept "$package" "$arch" "${dnf_opts[@]}"
+}
+
+# A rebuild keeps the package an interrupted publication left in the bucket when it is the same package signed by the
+# pinned key, and lists those bytes in its metadata; any other published package stops the build.
+published_rpm_kept() {
+  local package=$1 arch=$2 name=${1##*/} first=$root/good/rpm/$2/${1##*/} kept
+  shift 2
+  mkdir "$root/none" "$root/published" "$root/other" "$root/unsigned"
+  kept_build() { COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$1 COTAL_LINUX_REPOSITORY_PINNED_KEY=$root/cotal.asc bash "$builder" "$2" "$package"; }
+  sleep 1
+  kept_build "$root/none" "$root/fresh" > /dev/null
+  cmp -s "$first" "$root/fresh/rpm/$arch/$name" \
+    && { printf '%s\n' 'FAIL: control: a rebuild with no published package reproduced the first build byte for byte' >&2; exit 1; }
+  cp "$first" "$root/published/$name"
+  kept_build "$root/published" "$root/kept" | grep -Fx "Kept the published $name."
+  kept=$root/kept/rpm/$arch/$name
+  cmp "$first" "$kept"
+  # DNF checks each package against the digest the signed metadata lists, so this install fails unless it lists these bytes.
+  rpm --root "$installroot" -i "$root/rpmbuild/RPMS/$arch/cotal-1.0.0-1.$arch.rpm"
+  rpm_source kept "$arch"
+  dnf -y "$@" --setopt="system_cachedir=$root/kept-cache" upgrade cotal
+  test "$(rpm --root "$installroot" -q --queryformat '%{VERSION}' cotal)" = 1.0.1
+  rpm --root "$installroot" -e cotal
+  printf '%s\n' 'PASS: a rebuild keeps the published package signed by the pinned key, and DNF installs it from the new metadata'
+  cp "$root/rpmbuild/RPMS/$arch/cotal-1.0.0-1.$arch.rpm" "$root/other/$name"
+  rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name ${COTAL_LINUX_REPO_SIGNING_FINGERPRINT}!" --resign "$root/other/$name" > /dev/null
+  rpmkeys --dbpath "$root/rpmdb" --define '_pkgverify_level signature' --checksig "$root/other/$name" > /dev/null \
+    || { printf '%s\n' 'FAIL: control: the other package is not signed by the pinned key' >&2; exit 1; }
+  if kept_build "$root/other" "$root/other-build" > "$root/other.log" 2>&1; then
+    printf '%s\n' 'FAIL: a rebuild kept a published package with other contents' >&2; exit 1
+  fi
+  grep -Fx "The published $name is another package than this one. Nothing was built." "$root/other.log"
+  [[ ! -e $root/other-build ]]
+  cp "$root/bad/rpm/$arch/$name" "$root/unsigned/$name"
+  local query='%{SHA256HEADER} %{PAYLOADDIGEST}'
+  [[ $(rpm -qp --nosignature --queryformat "$query" "$root/unsigned/$name") == "$(rpm -qp --nosignature --queryformat "$query" "$package")" ]] \
+    || { printf '%s\n' 'FAIL: control: the package signed by another key has other contents' >&2; exit 1; }
+  if kept_build "$root/unsigned" "$root/unsigned-build" > "$root/unsigned.log" 2>&1; then
+    printf '%s\n' 'FAIL: a rebuild kept a published package signed by another key' >&2; exit 1
+  fi
+  grep -Fx "The published $name is not signed by the pinned key. Nothing was built." "$root/unsigned.log"
+  [[ ! -e $root/unsigned-build ]]
+  printf '%s\n' 'PASS: a rebuild refuses a published package with other contents or another signer, and builds nothing'
 }
 
 # Upload order cannot close one window: a reader that fetches the next repomd.xml before its signature lands sees the
