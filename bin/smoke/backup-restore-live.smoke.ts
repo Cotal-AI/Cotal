@@ -24,6 +24,7 @@ import {
   loadSoleSpaceAuth,
   prepareAlternateRestore,
   readMaintenanceJournal,
+  recordMesh,
   releaseMaintenanceLock,
   resolveOnPath,
   rollbackRestore,
@@ -42,6 +43,7 @@ import {
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 import { openSigned } from "../../packages/core/smoke/_snapshot-ack.js";
 import { brokerUnavailable } from "../../packages/core/smoke/fixtures/broker-available.js";
+import { startEnabledPluginSpace } from "../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../packages/core/src/plugin-channel-projection.js";
 import { PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelSubject } from "../../packages/core/src/plugin-channel-route.js";
 import { PLUGIN_CHANNEL_SPACE_STATE_KEY, pluginChannelSpaceStateSubject } from "../../packages/core/src/plugin-channel-space-state.js";
@@ -2456,8 +2458,7 @@ async function pluginHistoryScenario(): Promise<void> {
       assert.match(output, /this release does not support enabled plugin channels/);
       assert.doesNotMatch(output, /could not read plugin channel state/);
     };
-    refuses("history", "limit", "--plain");
-    refuses("history", "limit", "--per-sender", "50", "--yes", "--plain");
+    refusesWith(/cannot show the limits of the plugin channel streams yet/, "history", "limit", "--plain");
     refuses("history", "clear", "--yes", "--plain");
     refuses("clean", "history", "--force");
     refusesWith(/plugin channel state is unsupported or could not be verified.*no delete request was submitted/s, "space", "delete", space, "--dry-run", "--plain");
@@ -2680,9 +2681,121 @@ async function timed(name: string, run: () => Promise<unknown>): Promise<void> {
   console.log(`scenario end: ${name} (${Math.round((Date.now() - started) / 1000)}s)`);
 }
 
+type PluginSpace = Awaited<ReturnType<typeof startEnabledPluginSpace>>;
+
+/** A fixture space registered on a private root, so the shipped binary acts on it. */
+async function registeredPluginSpace(options: { switchedOn?: boolean } = {}) {
+  const fixture = await startEnabledPluginSpace(options);
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-enabled-space-root-")));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-enabled-space-home-")));
+  const close = async () => {
+    try { await fixture.close(); }
+    finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  };
+  try {
+    const { env, sandbox } = sandboxRun(root, home);
+    saveSpaceAuth(authDir(root), fixture.auth);
+    const priorHome = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = home;
+    try { recordMesh({ space: fixture.space, server: fixture.servers, root, mode: "auth", origin: "manual", ts: new Date().toISOString() }); }
+    finally {
+      if (priorHome === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = priorHome;
+    }
+    const run = (...args: string[]) => {
+      const options = { cwd: root, env, encoding: "utf8" as const, timeout: 120_000 };
+      assertSmokeSandboxDown(sandbox, args, options);
+      return spawnSync(process.execPath, [join(worktree, "bin", "dist", "cotal.js"), ...args, "--space", fixture.space], options);
+    };
+    const must = (...args: string[]) => {
+      const result = run(...args);
+      assert.equal(result.status, 0, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
+      return result;
+    };
+    const held = async (stream: string) => (await fixture.jsm.streams.info(stream)).state.messages;
+    return { fixture, run, must, held, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+/** One agent that posts on the ordinary channel, and on the plugin thread where the space has one. */
+async function pluginSpacePoster(fixture: PluginSpace, switchedOn = true) {
+  const channels = switchedOn ? [fixture.chatChannel, fixture.channel] : [fixture.chatChannel];
+  const agent = await fixture.mintAgent({ read: channels, post: channels, legacy: !switchedOn });
+  const ep = fixture.endpoint({ creds: agent.creds, lifecycleUid: agent.lifecycleUid, channels: [], consume: false, registerPresence: false, card: { name: "poster", kind: "agent" } });
+  await ep.start();
+  return async (channel: string, count: number) => {
+    for (let i = 0; i < count; i++) await ep.multicast(`post ${i}`, { channel });
+  };
+}
+
+async function switchPluginChannelsOff(fixture: PluginSpace): Promise<void> {
+  await fixture.writeAuthority({ version: 1, enabled: false, epoch: 2 });
+  await fixture.registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: 2 }));
+}
+
+/** Needs nats-server 2.12 or newer on PATH.
+ *  `history limit` reading and lowering limits with plugin channels switched on, with the same calls
+ *  on a space where they were never on and after they were switched off with history retained. */
+async function enabledPluginHistoryLimitCell(): Promise<void> {
+  const unavailable = brokerUnavailable();
+  if (unavailable) return console.log(`SKIP enabled plugin history limit: ${unavailable}`);
+  const never = await registeredPluginSpace({ switchedOn: false });
+  const switched = await registeredPluginSpace().catch(async (error) => { await never.close(); throw error; });
+  try {
+    const chat = chatStream(switched.fixture.space), [history] = spacePluginStreams(switched.fixture.space);
+    const readStreams = (space: typeof never) => (JSON.parse(space.must("history", "limit", "--json").stdout) as { result: { streams: unknown[] } }).result.streams.length;
+    const lower = async (space: typeof never, keep: number) => {
+      const stream = chatStream(space.fixture.space);
+      const before = await space.held(stream);
+      const receipt = space.must("history", "limit", "--per-sender", String(keep), "--yes", "--plain").stdout.replace(/\s+/g, " ");
+      return { removed: before - await space.held(stream), receipt };
+    };
+
+    await (await pluginSpacePoster(never.fixture, false))(never.fixture.chatChannel, 3);
+    const neverRead = readStreams(never);
+    const neverLowered = await lower(never, 2);
+
+    const post = await pluginSpacePoster(switched.fixture);
+    await post(switched.fixture.chatChannel, 3);
+    await post(switched.fixture.channel, 2);
+    const refused = switched.run("history", "limit", "--json");
+    assert.equal(refused.status, 2, `${refused.stdout}\n${refused.stderr}`);
+    const envelope = JSON.parse(refused.stdout) as { target?: { reason?: string }; error?: { code?: string; message?: string } };
+    assert.equal(envelope.error?.code, "UNSUPPORTED");
+    assert.equal(envelope.target?.reason, "plugin-channels-limit-read");
+    assert.match(envelope.error?.message ?? "", /cannot show the limits of the plugin channel streams yet/);
+    const enabledLowered = await lower(switched, 2);
+    assert.equal(await switched.held(history!), 2, "enabled: the plugin posts are kept");
+    assert.equal((await switched.fixture.jsm.streams.info(history!)).config.max_msgs_per_subject, 1000, "enabled: the plugin limit is unchanged");
+
+    await switchPluginChannelsOff(switched.fixture);
+    const retainedRead = readStreams(switched);
+    assert.match(switched.must("history", "limit", "--plain").stdout.replace(/\s+/g, " "), /Limits unavailable/);
+    const retainedLowered = await lower(switched, 1);
+    assert.equal(await switched.held(history!), 2, "retained: the plugin posts are kept");
+    assert.equal(await switched.held(chat), 1);
+
+    assert.deepEqual([neverRead, retainedRead], [4, 4]);
+    assert.deepEqual([neverLowered.removed, enabledLowered.removed, retainedLowered.removed], [1, 1, 1]);
+    assert.match(enabledLowered.receipt, /limits were not changed/);
+    for (const { receipt } of [neverLowered, retainedLowered]) assert.doesNotMatch(receipt, /limits were not changed/);
+    console.log(`enabled plugin history limit: streams read never=${neverRead} retained=${retainedRead} enabled=refused; chat posts removed never=${neverLowered.removed} enabled=${enabledLowered.removed} retained=${retainedLowered.removed}; plugin posts kept=2`);
+  } finally {
+    try { await switched.close(); }
+    finally { await never.close(); }
+  }
+}
+
 /** The cells for storage commands on a space with plugin channels switched on. */
 async function enabledPluginCells(): Promise<void> {
   await timed("enabledPluginBackupCell()", () => enabledPluginBackupCell());
+  await timed("enabledPluginHistoryLimitCell()", () => enabledPluginHistoryLimitCell());
 }
 
 if (process.argv.includes("--enabled-plugin-only")) {
