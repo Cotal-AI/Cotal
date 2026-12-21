@@ -405,7 +405,7 @@ export class SessionRecovery {
         // at its first launch only.
         // The host fields are this read's, never the ones the record kept: a read that has none removes them.
         // The stacks are resolved again from the names the record kept, as a resume and a wake resolve
-        // theirs, so a bundle that is no longer there refuses this restart by harness and stack name.
+        // theirs, so a missing bundle refuses this restart by harness and stack name.
         const stacks = resolveSkillStacks(connector.name, restart.opts.stacks?.map((stack) => stack.name));
         const named = { ...restart.opts, stacks, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
         const opts: LaunchOpts = {
