@@ -317,6 +317,24 @@ function chainFailureCell(ck: Ck) {
   ck.ok("the absent-chain reason cites the SPEC refusal and names the policy-enabled condition", absent.includes("10651-10653") && absent.includes("policy-enabled"));
 }
 
+function chainFailureKeysCell(ck: Ck) {
+  const intents = tableOf(openCut(46, [agentRef(T)]));
+  const withD = headOf(activeMembers, cutOf({ ...started, intents, enforce: tableOf(openRecord(80, agentRef(D))) }));
+  const withOther = headOf(activeMembers, cutOf({ ...started, intents, enforce: tableOf(openRecord(81, agentRef(OTHER))) }));
+  const noRecord = headOf(activeMembers, cutOf({ ...started, intents }));
+  const asRecorded = (chain: AgentChainRecord): FenceSubject => ({ kind: "agent", record: { agentUid: D }, chain });
+  const key = enforceKey(lifecycle(80));
+  const mismatch = fencedRead(withD, asRecorded(chainRecord(U, chainOfD)));
+  ck.eq("a mismatched chain record still names the open enforcement of its principal", mismatch.enforcements, [key]);
+  ck.eq("the mismatch stays fenced as a chain mismatch", mismatch.why, "chain-mismatch");
+  ck.eq("control: the matching chain record is reached and names the same enforcement key", fencedRead(withD, asRecorded(chainRecord(D, chainOfD))).enforcements, [key]);
+  ck.eq("a mismatched chain record names no enforcement key where the principal has none", fencedRead(noRecord, asRecorded(chainRecord(U, chainOfD))).enforcements, []);
+  ck.eq("an absent chain names the open enforcement of its principal", fencedRead(withD, { kind: "agent", record: { agentUid: D }, chain: undefined }).enforcements, [key]);
+  ck.eq("an unreadable chain names the open enforcement of its principal", fencedRead(withD, asRecorded(chainRecord(D, [agentEntry(T), agentEntry(T)]))).enforcements, [key]);
+  ck.eq("an open enforcement of another agent is not named", fencedRead(withOther, asRecorded(chainRecord(U, chainOfD))).enforcements, []);
+  ck.eq("a principal outside its grammar names no enforcement key", fencedRead(withD, { kind: "person", person: M.toUpperCase() }).enforcements, []);
+}
+
 function cell46run3(ck: Ck) {
   const l1 = planOf({ agent: D, owner: M, lifecycle: 31, actor: "alias1", linkSeq: 1 });
   const l2 = bound(planOf({ agent: D, owner: M, lifecycle: 32, actor: "alias2", linkSeq: 2 }));
@@ -454,6 +472,7 @@ for (const [name, run] of [
   ["cell 46 run 2: a descendant on its first link is fenced through its chain", cell46run2],
   ["a subject's chain comes from its chain record, and a mismatched record is fenced", chainCell],
   ["an absent or unreadable start chain is fenced, beside the empty and readable chains and a head with no cut", chainFailureCell],
+  ["a chain failure still names the open enforcement keys of the principal", chainFailureKeysCell],
   ["cell 46 run 3: a later link over its earlier record, and a first link with no record", cell46run3],
   ["a committed answer counts only for the journal it describes", committedCell],
   ["cell 46 runs 4 and 5: a link that prepared its release is not pending", cell46runs4and5],
@@ -465,5 +484,5 @@ for (const [name, run] of [
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 21) suite.check(`cell count: ran ${total}, expected 21`, false);
+if (total !== 22) suite.check(`cell count: ran ${total}, expected 22`, false);
 suite.finish();

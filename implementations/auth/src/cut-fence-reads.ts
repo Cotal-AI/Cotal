@@ -159,7 +159,9 @@ function failClosed(why: FailClosedWhy, reason: string, intents: string[], enfor
  * revision. `clear` says the head holds no intent and no open record of the principal. A subject whose
  * principal is outside its grammar, a subject whose chain record names another agent, a subject whose
  * chain breaks the chain grammar, and an open intent under a head with no policy revision, answer
- * `fenced`. A subject with no recorded chain answers `fenced` once the head has started enablement or
+ * `fenced`. Each of those but the first still names every open enforcement key of the principal, and
+ * every stored intent key, since no chain can be matched to an intent; the first names no enforcement
+ * key, for no record can be matched to a principal outside its grammar. A subject with no recorded chain answers `fenced` once the head has started enablement or
  * holds an open intent, for a policy-enabled space refuses a subject with no chain as unreadable; on
  * any other head it reads as no chain. An explicit empty chain is a readable chain that records no
  * starter.
@@ -169,11 +171,11 @@ export function issuanceFenceRead(head: RegistrationHead, subject: FenceSubject)
   const open = Object.entries(head.cut?.intents ?? {});
   const stored = open.map(([key]) => key);
   if (!readablePrincipal(who)) return failClosed("unreadable-subject", UNREADABLE, stored, []);
+  const enforcements = Object.entries(head.cut?.enforce ?? {}).filter(([, record]) => opens(record, who)).map(([key]) => key);
   const read = chainFor(head, subject, open.length > 0);
-  if ("failure" in read) return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, []);
+  if ("failure" in read) return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, enforcements);
   const { chain } = read;
   const intents = open.filter(([, intent]) => reaches(intent, who, chain)).map(([key]) => key);
-  const enforcements = Object.entries(head.cut?.enforce ?? {}).filter(([, record]) => opens(record, who)).map(([key]) => key);
   if (intents.length > 0 || enforcements.length > 0) return { answer: "fenced", why: "reached", intents, enforcements, reason: REACHED };
   if (open.length === 0) return { answer: "clear" };
   const { revision } = readChannelTagPolicy(head);
