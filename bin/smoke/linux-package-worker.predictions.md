@@ -243,3 +243,17 @@ It has 2 rows, and asserts that count:
 It runs in `smoke:desktop-linux-split`, which gains this one test. Every other test there keeps its result.
 
 Predicted: the worker suite at 112 passed, 0 failed, 0 not reached, unchanged.
+
+## After main took the install lock change in (5eab8a723db5eff23965679c255d881815e41f9a)
+
+Written before the merge and before any run. The base is 8a67439d6fca26df12920182999335e8b64bae23.
+
+Main now holds the change that lets only root open the install lock, with its own cells W98 to W106 and W117 to W119 in this
+suite and EXPECTED_CELLS at 114. This change takes main in by a merge, not a rebase. The suite then holds both sets of cells:
+main's 114 and this change's 10 (W107 to W116), so EXPECTED_CELLS is 124.
+
+- Every line of W98 to W106 and W117 to W119, their names, COUNT literals and header lines, is as on main.
+- Every line of W107 to W116 is as on this branch, as predicted above.
+- The worker, package-update, auto-merges: main's lock lines and this change's install lines are apart.
+
+Predicted: `linux-package-worker.smoke: 124 passed, 0 failed, 0 not reached`.
