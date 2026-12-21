@@ -103,9 +103,10 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const tail: string[] = [];
-    // What stopped the child first: its time limit, a cancel, or the app going away. Only the first is kept, so a cancel that
-    // arrives after the time limit fired, and before the child closed, does not take that stop as its own.
-    let stoppedBy: "time-limit" | "cancel" | "caller-gone" | undefined;
+    // What stopped the child first: its own exit, its time limit, a cancel, or the app going away. Only the first is kept, so a
+    // cancel or a time limit that comes after the child exited, or a cancel after the time limit fired, and before the child
+    // closed its output, does not take that stop as its own.
+    let stoppedBy: "exit" | "time-limit" | "cancel" | "caller-gone" | undefined;
     let partial = "";
     let blockedFolder: string | undefined;
     const take = (chunk: Buffer) => {
@@ -146,6 +147,7 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop("caller-gone"); } }, 2_000);
     const settle = () => { clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); };
+    child.once("exit", () => { stoppedBy ??= "exit"; });
     child.once("error", error => { settle(); reject(error); });
     child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut: stoppedBy === "time-limit", cancelled: stoppedBy === "cancel" && code !== 0, tail, blockedFolder }); });
   });
@@ -551,9 +553,10 @@ export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed 
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
  *  sign-in for `agent-app-sign-in-cancel`. On a cancel the login is killed, as run() kills it, and, unless the login had already
- *  exited with code 0 or its time limit had already stopped it, the sign-in refuses as cancelled once the login process has
+ *  exited by itself or its time limit had already stopped it, the sign-in refuses as cancelled once the login process has
  *  exited and closed its output, or at once if the login had not started. A login its time limit stopped first fails as timed
- *  out. */
+ *  out. A login that exited by itself first ends on its own exit code, even when a cancel or the time limit comes before its
+ *  output closes. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;

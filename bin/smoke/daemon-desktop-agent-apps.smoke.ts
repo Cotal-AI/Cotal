@@ -286,6 +286,73 @@ async function signInCancelAfterTimeLimit() {
     `C8: ${JSON.stringify({ abortBeforeClose, timed: { timedOut: timed.timedOut, cancelled: timed.cancelled }, control: { timedOut: control.timedOut, cancelled: control.cancelled } })}`);
 }
 
+/** C9 and C10 in the header: the shipped run() keeps the login's own exit as the first thing that stopped it. The stand-in
+ *  login starts a grandchild in its own session that holds its output for about a second, writes a marker and exits. */
+async function ownExitFirst() {
+  const dir = mkdtempSync(join(root, "c9-"));
+  const login = join(dir, "login"), looping = join(dir, "looping"), marker = join(dir, "marker");
+  writeFileSync(login, `#!/bin/sh\nsetsid sh -c 'sleep 1' &\ntouch "$MARKER"\nexit "$CODE"\n`, { mode: 0o700 });
+  writeFileSync(looping, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
+  const env = (code: number) => ({ PATH: process.env.PATH ?? "/usr/bin:/bin", MARKER: marker, CODE: String(code) });
+  // C9: the login exits 3 by itself, then the abort, before the close.
+  {
+    const abort = new AbortController();
+    let closed = false;
+    const ran = runChild(login, [], { env: env(3), timeoutMs: 60_000, signal: abort.signal }).finally(() => { closed = true; });
+    await waitFor(() => existsSync(marker), "the login's marker");
+    await delay(200);
+    const markerBeforeAbort = existsSync(marker);
+    const abortBeforeClose = !closed;
+    abort.abort();
+    const own = await ran;
+    const early = new AbortController();
+    const second = runChild(looping, [], { env: env(0), timeoutMs: 60_000, signal: early.signal });
+    await delay(100);
+    early.abort();
+    const control = await second;
+    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} marker_before_abort=${markerBeforeAbort ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+    check(own.code === 3 && !own.cancelled && !own.timedOut && markerBeforeAbort && abortBeforeClose && control.cancelled === true,
+      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, markerBeforeAbort, abortBeforeClose, control: { cancelled: control.cancelled } })}`);
+  }
+  rmSync(marker, { force: true });
+  // C10: the login exits 0 by itself, then its 200 ms limit, before the close.
+  {
+    let closed = false;
+    const ran = runChild(login, [], { env: env(0), timeoutMs: 200 }).finally(() => { closed = true; });
+    await delay(400);
+    const limitBeforeClose = !closed;
+    const own = await ran;
+    const control = await runChild(looping, [], { env: env(0), timeoutMs: 200 });
+    console.log(`  COUNT own_exit_before_time_limit code=${own.code} timed_out=${own.timedOut ? 1 : 0} limit_before_close=${limitBeforeClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && limitBeforeClose && control.timedOut,
+      `C10: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, limitBeforeClose, control: { timedOut: control.timedOut } })}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** C11 in the header: a running service reads a version whose output is held past the read's limit after an exit 0. */
+async function ownExitVersion() {
+  const target = isolated("own-exit-version");
+  recordService(target);
+  const native = fakeSystemd(target);
+  const bin = join(target.home, ".local", "bin");
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync)!;
+  writeFileSync(join(bin, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) ${setsid} sh -c 'sleep 11' &\n    echo "9.8.7 (Claude Code)"; exit 0;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+  writeFileSync(join(bin, "codex"), `#!/bin/sh\ncase "$1" in\n  --version) echo "codex-cli 0.1.0"; sleep 30;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+  const running = launchService(target);
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    const listed = resultOf(await request(target, { op: "agent-apps" }));
+    const apps = (listed.result?.apps ?? []) as App[];
+    const version = apps.find(app => app.name === "claude")?.version;
+    const control = apps.find(app => app.name === "codex")?.version;
+    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} control_version=${control ?? "none"}`);
+    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && control === undefined, `C11: ${JSON.stringify(listed)}`);
+  } finally { await running.stop(); }
+}
+
 /** Cancelling a waiting sign-in through a running service: C1, C2, C5, C6 and C7 in the header. */
 async function signInCancelCells() {
   const target = isolated("sign-in-cancel");
@@ -1147,6 +1214,8 @@ async function standardCells() {
     await routingCells(target);
     await signInCancelCells();
     await signInCancelAfterTimeLimit();
+    await ownExitFirst();
+    await ownExitVersion();
     await foreignOwnerCells();
     await ownedInstall();
     await checkAgainAfterSeat();
