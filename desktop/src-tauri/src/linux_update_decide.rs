@@ -3,33 +3,21 @@
 use crate::{update_receipt::Receipt, update_view::UpdateView};
 use std::time::SystemTime;
 
-pub(crate) const UNSUPPORTED: &str = "Automatic updates aren't available on this Linux system.";
-
 /// The view of a packaged install that this machine cannot update, or None when the updater can run. `snapshot` returns it
-/// before reading any record.
+/// before reading any record. The window words it: an unsupported view carries the missing prerequisite's word, and a
+/// machine without the updater's state folder is setup-incomplete.
 pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<UpdateView> {
-    let reason = setup_reason(format, exists, state_dir)?;
     let mut view = UpdateView::disabled();
-    view.phase = "unsupported";
-    view.reason = Some(reason.into());
+    view.reason = None;
+    if let Some(word) = support_word(format, exists) {
+        view.phase = "unsupported";
+        view.reason = Some(word.into());
+    } else if !state_dir {
+        view.phase = "setup-incomplete";
+    } else {
+        return None;
+    }
     Some(view)
-}
-
-fn setup_reason(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<&'static str> {
-    support_reason(format, exists).or_else(|| {
-        (!state_dir).then_some("Automatic updates aren't available because Cotal's updater setup is incomplete.")
-    })
-}
-
-fn support_reason(format: Option<&str>, exists: impl Fn(&str) -> bool) -> Option<&'static str> {
-    support_word(format, exists).map(|word| match word {
-        "image-based" => "Automatic updates aren't available on this image-based Linux system.",
-        "no-systemd" => "Automatic updates need systemd on this Linux system.",
-        "no-polkit" => "Automatic updates need the system authorization service on this Linux system.",
-        "no-apt" => "Automatic updates need APT on this Linux system.",
-        "no-dnf" => "Automatic updates need DNF on this Linux system.",
-        _ => "Automatic updates aren't available because Cotal couldn't identify its Linux package format.",
-    })
 }
 
 /// What this machine lacks for the updater, as one of the closed unsupported reasons, or None when it has everything.
@@ -64,25 +52,20 @@ pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce()
                 view.version = Some(receipt.target);
             } else {
                 view.phase = "failed";
-                view.reason = Some("The automatic update was interrupted.".into());
+                view.reason = Some("interrupted".into());
             }
         }
         _ => {
+            // The worker's code as it is: the window holds the only list of words and refuses a view with any other.
             view.phase = "failed";
-            view.reason = Some(match reason {
-                "signature" => "The update signature could not be verified. No update was installed.",
-                "locked" => "Another software update is running.",
-                "network" => "Cotal couldn't reach the update repository.",
-                "unsupported" => UNSUPPORTED,
-                _ => "Cotal couldn't install the automatic update.",
-            }.into());
+            view.reason = receipt.reason.clone();
         }
     }
     view
 }
 
 /// Whether a check the person asked for is skipped, by the phase before it.
-pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsupported") }
+pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsupported" | "setup-incomplete") }
 
 pub enum ApplyAction { Nothing, Install }
 
@@ -194,7 +177,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, policy_word, prompts, request_word, schedule_word, support_reason, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, policy_word, prompts, request_word, schedule_word, support_word, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
@@ -225,25 +208,24 @@ mod tests {
     fn reports_each_missing_package_updater_prerequisite() {
         let files = ["/run/systemd/system", "/usr/bin/systemctl", "/usr/libexec/polkitd", "/usr/bin/apt-get", "/usr/bin/dnf"];
         for (format, absent, expected) in [
-            (Some("deb"), "/run/systemd/system", "systemd"),
-            (Some("rpm"), "/usr/bin/systemctl", "systemd"),
-            (Some("deb"), "/usr/libexec/polkitd", "authorization service"),
-            (Some("deb"), "/usr/bin/apt-get", "APT"),
-            (Some("rpm"), "/usr/bin/dnf", "DNF"),
-            (None, "", "package format"),
-            (Some("other"), "", "package format"),
+            (Some("deb"), "/run/systemd/system", "no-systemd"),
+            (Some("rpm"), "/usr/bin/systemctl", "no-systemd"),
+            (Some("deb"), "/usr/libexec/polkitd", "no-polkit"),
+            (Some("deb"), "/usr/bin/apt-get", "no-apt"),
+            (Some("rpm"), "/usr/bin/dnf", "no-dnf"),
+            (None, "", "unknown-format"),
+            (Some("other"), "", "unknown-format"),
         ] {
-            let reason = support_reason(format, |p| files.contains(&p) && p != absent).unwrap();
-            assert!(reason.contains(expected), "{reason}");
+            assert_eq!(support_word(format, |p| files.contains(&p) && p != absent), Some(expected), "{absent}");
         }
-        assert!(support_reason(Some("rpm"), |_| true).unwrap().contains("image-based"));
-        assert_eq!(support_reason(Some("deb"), |p| files.contains(&p)), None);
-        assert_eq!(support_reason(Some("rpm"), |p| files.contains(&p)), None);
+        assert_eq!(support_word(Some("rpm"), |_| true), Some("image-based"));
+        assert_eq!(support_word(Some("deb"), |p| files.contains(&p)), None);
+        assert_eq!(support_word(Some("rpm"), |p| files.contains(&p)), None);
     }
 
     #[test]
     fn check_now_checks_when_a_newer_version_is_installed() {
-        assert!(check_skips("unconfigured") && check_skips("unsupported"), "control: nothing to check without the updater");
+        assert!(check_skips("unconfigured") && check_skips("unsupported") && check_skips("setup-incomplete"), "control: nothing to check without the updater");
         assert!(!check_skips("ready"), "a window older than the installed package still checks for a newer release");
     }
 

@@ -170,8 +170,8 @@ fn latest_view(run: &Run, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) 
         (Some("none"), _) => as_receipt("installed", run.installed_before.as_ref(), None),
         (Some("installed"), _) => as_receipt("installed", run.installed_after.as_ref(), None),
         (Some("newer-available"), _) => as_receipt("installing", run.candidate.as_ref(), Some("available")),
-        (Some("refused"), _) => return phase_view("failed", None, Some("The update didn't start.")),
-        (Some("interrupted"), _) => return phase_view("failed", None, Some("The automatic update was interrupted.")),
+        (Some("refused"), _) => return phase_view("failed", None, Some("unsupported")),
+        (Some("interrupted"), _) => return phase_view("failed", None, Some("interrupted")),
         (_, code) => Some(Receipt { phase: "failed".into(), reason: code.map(Into::into), ..proven(run) }),
     };
     match receipt { Some(receipt) => decide(current, receipt, || false), None => unreadable() }
