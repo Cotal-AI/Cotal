@@ -20,7 +20,7 @@ Each run's calls to the stand-in `systemctl` that name the updater's unit are ex
 1. `--system --no-pager show --property=ExecStart --value cotal-package-update@install.service`, the unit's definition read.
 2. `--system --no-pager show --property=ActiveState --property=InvocationID cotal-package-update@install.service`, its state read.
 
-The stand-in logs each call as `"$*"`, its arguments joined by single spaces (update-linux-package.smoke.ts :129). The CLI makes the
+The stand-in logs each call as `"$*"`, its arguments joined by single spaces (the stand-in's first command, `printf '%s\n' "$*"`). The CLI makes the
 calls through `readUnit` (update-linux-package.ts :66-69), which passes `--system --no-pager show`, the properties, then
 `UNIT(mode)` (:24). The definition read is `unitOwner` (:73, called at :194), and the state read is `unitState` (:108, called at
 :197). Mode is `install`, since automatic installs are on. With the unit activating, `startExit` is 0 and no start is spawned

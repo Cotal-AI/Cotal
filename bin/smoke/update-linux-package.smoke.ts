@@ -99,6 +99,9 @@ const REGISTRY_CHECK = "Registry latest";
 const START_INSTALL = "--system --no-ask-password start cotal-package-update@install.service";
 const START_CHECK = "--system --no-ask-password start cotal-package-update@check.service";
 const START_ADMIN = "--system start cotal-package-update@admin-install.service";
+/** The two reads of the install unit a joined run makes, as the stand-in logs them (update-linux-package.ts readUnit). */
+const READ_INSTALL_DEFINITION = "--system --no-pager show --property=ExecStart --value cotal-package-update@install.service";
+const READ_INSTALL_STATE = "--system --no-pager show --property=ActiveState --property=InvocationID cotal-package-update@install.service";
 const RECORDS = ["update-attempt.json", "update-recovery.json", "update-recovery-observed.json"];
 let passed = 0, failed = 0, unreached = 0;
 const allRuns: Run[] = [];
@@ -395,23 +398,27 @@ try {
     else cell(name, starts(answered) === 0 && answered.status !== 0 && answered.recordsAfter === 0);
   }
   if (needState(names.r7)) {
-    const id = "f".repeat(32);
-    // The same joined run three times: with no last-installed pointer, and with a pointer naming another run, it is not proven;
-    // with the worker's pointer naming it, it is.
-    setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
+    const id = "f".repeat(32), other = "e".repeat(32);
+    // The same joined run three times, beside a second ended installed run in its own file: with no last-installed pointer, and with
+    // a pointer naming the second run, it is not proven; with the worker's pointer naming it, it is. Only the pointer changes.
+    const joinedState = [{ name: `${id}.json`, text: installRun(id) }, { name: `${other}.json`, text: installRun(other) }];
+    // Each run reads the unit's definition and then its state, and calls nothing else on the unit: it joined and started nothing.
+    const joinedReads = (r: Run): boolean => updaterCalls(r).length === 2 && updaterCalls(r)[0] === READ_INSTALL_DEFINITION
+      && updaterCalls(r)[1] === READ_INSTALL_STATE;
+    setState(false, joinedState);
     const unproven = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(unproven);
     line("package_owned_unit_activating_no_pointer", unproven);
     const unprovenInstalling = unproven.output.split(INSTALLING).length - 1;
     console.log(`  COUNT unit_activating_no_pointer installing_lines=${unprovenInstalling}`);
-    setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
-    writeFileSync(own(POINTER_FILE), pointerOf("e".repeat(32)), { flag: "wx" });
+    setState(false, joinedState);
+    writeFileSync(own(POINTER_FILE), pointerOf(other), { flag: "wx" });
     const otherPointer = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(otherPointer);
     line("package_owned_unit_activating_other_pointer", otherPointer);
     const otherInstalling = otherPointer.output.split(INSTALLING).length - 1;
     console.log(`  COUNT unit_activating_other_pointer installing_lines=${otherInstalling}`);
-    setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
+    setState(false, joinedState);
     writeFileSync(own(POINTER_FILE), pointerOf(id), { flag: "wx" });
     const alreadyActive = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(alreadyActive);
@@ -419,11 +426,11 @@ try {
     const installingLines = alreadyActive.output.split(INSTALLING).length - 1;
     console.log(`  COUNT unit_activating installing_lines=${installingLines}`);
     if (unproven.status === null || otherPointer.status === null || alreadyActive.status === null) notReached(names.r7, "the run did not end");
-    else cell(names.r7, starts(unproven) === 0 && unprovenInstalling === 0 && unproven.status === 3 && unproven.output.includes(UNCONFIRMED)
+    else cell(names.r7, joinedReads(unproven) && unprovenInstalling === 0 && unproven.status === 3 && unproven.output.includes(UNCONFIRMED)
       && !unproven.output.includes(READY)
-      && starts(otherPointer) === 0 && otherInstalling === 0 && otherPointer.status === 3 && otherPointer.output.includes(UNCONFIRMED)
+      && joinedReads(otherPointer) && otherInstalling === 0 && otherPointer.status === 3 && otherPointer.output.includes(UNCONFIRMED)
       && !otherPointer.output.includes(READY)
-      && starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY)
+      && joinedReads(alreadyActive) && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY)
       && !alreadyActive.output.includes(UNCONFIRMED));
   }
 
