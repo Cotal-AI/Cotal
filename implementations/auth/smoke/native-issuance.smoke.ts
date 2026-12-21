@@ -167,7 +167,7 @@ try {
   const connectReader = await openConnectReader(setup.nc, space);
   let serviceTransition: (() => Promise<void>) | undefined, assignmentReads = 0;
   const serviceAuthority = createNativeServiceCalloutAuthority({ registry: reg, reader: () => connectReader, dataAccount,
-    resolveAssignment: async () => { assignmentReads++; if (assignmentReads === 3) await serviceTransition?.(); return binding; },
+    resolveAssignment: async () => { assignmentReads++; if (assignmentReads === 2) await serviceTransition?.(); return binding; },
     readClusterArtifact, assertOpen: () => {} });
 
   let hook: ((i: NativeIssuance) => Promise<void>) | undefined;
