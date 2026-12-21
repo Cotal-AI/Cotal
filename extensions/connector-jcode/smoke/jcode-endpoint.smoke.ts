@@ -236,8 +236,17 @@ class FakeClient extends EventEmitter {
   }
   /** How many times the host closed this connection, as it does when it retires it. */
   closeCalls = 0;
+  /** Keep each close pending until `releaseClose`, so a cell can see what the host does before the
+   *  close settles. */
+  holdClose = false;
+  readonly heldCloses: Array<() => void> = [];
   async close(): Promise<void> {
     this.closeCalls++;
+    if (this.holdClose) await new Promise<void>((settle) => this.heldCloses.push(() => settle()));
+  }
+  /** Settle every close held so far. */
+  releaseClose(): void {
+    for (const settle of this.heldCloses.splice(0)) settle();
   }
 }
 
@@ -1755,15 +1764,18 @@ console.log("a same-daemon recovery watches before it attaches");
  *  answers every cancel not_queued. `sameRead` writes its frames with the `attached` reply, in one write;
  *  `beforeReply` writes its frames ahead of the reply in that same write. `status` is the attach's snapshot.
  *  `sent` lists the content of each `send_message` it reads, which it never answers. `failFirstAttach`
- *  answers the first attach with an `error` after `beforeReply`, and later attaches as usual. */
+ *  answers the first attach with an `error` after `beforeReply`, and later attaches as usual.
+ *  `connections()` counts the connections it accepted. */
 async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, unknown>[], beforeReply?: Record<string, unknown> | Record<string, unknown>[], status = "busy", failFirstAttach = false) {
   const dir = mkdtempSync(join(tmpdir(), "jcode-endpoint-"));
   const path = join(dir, "api.sock");
   const sent: string[] = [];
   let attaches = 0;
+  let connections = 0;
   let conn: Socket | undefined;
   const send = (...frames: Record<string, unknown>[]) => conn?.write(frames.map((f) => `${JSON.stringify({ v: 1, ...f })}\n`).join(""));
   const server = createServer((socket) => {
+    connections++;
     conn = socket;
     let buffer = "";
     socket.on("data", (chunk) => {
@@ -1782,7 +1794,7 @@ async function fakeBridge(sameRead?: Record<string, unknown> | Record<string, un
     });
   });
   await new Promise<void>((resolve) => server.listen(path, resolve));
-  return { path, send, sent, close: () => { conn?.destroy(); server.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { path, send, sent, connections: () => connections, close: () => { conn?.destroy(); server.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 for (const sameRead of [true, false]) {
   const s = await handedSeat();
@@ -2381,14 +2393,20 @@ for (const c of [
     s.accept("P");
     if (c.suffix) s.client.infoReply = { v: 1, ev: "error", code: "internal", message: "session is not busy" };
     else s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
+    s.client.holdClose = true;
     const closedBefore = s.client.closeCalls;
     await waitProbes(s, 1);
     await tick(150);
+    // Recovery awaits the old connection's close before it connects the replacement: while that
+    // close is held, nothing connects to the bridge. Released, the replacement connects and attaches.
+    const whileHeld = { closeCalls: s.client.closeCalls, connections: bridge.connections() };
+    s.client.releaseClose();
+    await tick(150);
     replacement = s.hostState.client as unknown as JcodeClient;
-    // Recovery awaits the old connection's close before it connects the replacement.
-    check(`control: the ${c.trigger} retired the connection, and a replacement attached (${status} snapshot)`,
-      closedBefore === 0 && s.client.closeCalls === 1 && replacement !== (s.client as unknown) && !s.hostState.reconnecting,
-      { closedBefore, closeCalls: s.client.closeCalls, reconnecting: s.hostState.reconnecting });
+    check(`control: the ${c.trigger} retired the connection, and a replacement connected only after its close settled (${status} snapshot)`,
+      closedBefore === 0 && whileHeld.closeCalls === 1 && whileHeld.connections === 0 && s.client.closeCalls === 1 &&
+        bridge.connections() === 1 && replacement !== (s.client as unknown) && !s.hostState.reconnecting,
+      { closedBefore, whileHeld, closeCalls: s.client.closeCalls, connections: bridge.connections(), reconnecting: s.hostState.reconnecting });
     const unseen = s.closes.includes("error: Jcode's terminal turn ended without a turn end this seat could see.");
     if (status === "idle") {
       check(`a reattach that finds the session idle releases P unacked and closes its run as an unseen end${c.suffix}`,
@@ -2407,6 +2425,7 @@ for (const c of [
     s.stop();
     await replacement?.close();
     bridge.close();
+    s.client.releaseClose();
   }
 }
 
@@ -2427,14 +2446,19 @@ for (const status of ["idle", "processing"]) {
       s.client.cancels.some((ids) => ids.includes(id)) && !s.named("P") && !s.releasedKeys.includes("P"), { released: s.releasedKeys, cancels: s.client.cancels });
     s.hostState.instance = { socketPath: bridge.path } as never;
     s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
+    s.client.holdClose = true;
     const closedBefore = s.client.closeCalls;
     s.frame("peer_user_message", { content: "native prompt" });
     await waitProbes(s, probes(s) + 1);
     await tick(150);
+    const whileHeld = { closeCalls: s.client.closeCalls, connections: bridge.connections() };
+    s.client.releaseClose();
+    await tick(150);
     replacement = s.hostState.client as unknown as JcodeClient;
-    check(`control: the timed-out \`info\` retired the connection, and a replacement attached (held P, ${status} snapshot)`,
-      closedBefore === 0 && s.client.closeCalls === 1 && replacement !== (s.client as unknown) && !s.hostState.reconnecting,
-      { closedBefore, closeCalls: s.client.closeCalls, reconnecting: s.hostState.reconnecting });
+    check(`control: the timed-out \`info\` retired the connection, and a replacement connected only after its close settled (held P, ${status} snapshot)`,
+      closedBefore === 0 && whileHeld.closeCalls === 1 && whileHeld.connections === 0 && s.client.closeCalls === 1 &&
+        bridge.connections() === 1 && replacement !== (s.client as unknown) && !s.hostState.reconnecting,
+      { closedBefore, whileHeld, closeCalls: s.client.closeCalls, connections: bridge.connections(), reconnecting: s.hostState.reconnecting });
     if (status === "idle") {
       check("an idle reattach is the terminal P was held for: P is released unacked",
         s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), { released: s.releasedKeys, acked: s.acked });
@@ -2449,6 +2473,7 @@ for (const status of ["idle", "processing"]) {
     s.stop();
     await replacement?.close();
     bridge.close();
+    s.client.releaseClose();
   }
 }
 
