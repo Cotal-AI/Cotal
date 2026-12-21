@@ -183,7 +183,7 @@ function walkStep(records: Records, who: AccessPrincipal, action: AccessAction):
   };
 }
 
-/** The patterns of the grants and rules that can supply `subject` the action, through its authors, owners, spawners and tag writers, and of the forbids that reach any of them. Undefined once there are more than `CLOSURE_LIMIT`. */
+/** The patterns of the grants and rules that can supply `subject` the action, through its authors, owners, spawners and the writers of the tags on it, and of the forbids that reach any of them. Undefined once there are more than `CLOSURE_LIMIT`. */
 function supplyPatterns(records: Records, subject: AccessPrincipal, action: AccessAction): Set<string> | undefined {
   const named = new Set<string>();
   const queue: AccessPrincipal[] = [subject];
