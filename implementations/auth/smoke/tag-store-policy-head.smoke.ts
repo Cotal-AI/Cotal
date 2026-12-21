@@ -439,7 +439,9 @@ function evaluatorFixture(head: RegistrationHead, secondIsSpaceOwner: boolean) {
 
 function outputsOf({ f, worker }: ReturnType<typeof evaluatorFixture>) {
   const decisions = evaluateAccess(accessInput(f, [{ subject: agent(worker), action: "read", object: channelObject("ops.room") }]));
-  const rows = compileChannelRows(compileInput(f), agent(worker));
+  const compiled = compileChannelRows(compileInput(f), agent(worker));
+  if (compiled.kind !== "complete") throw new Error(`the channel rows compile is ${compiled.kind}, and this fixture expects a complete one`);
+  const rows = compiled.rows;
   const credentials = permissionsFor("agent", "tagspace", PR, { allowSubscribe: [...rows.read.exact], literalSubscribe: [...rows.read.literals, ...rows.read.patterns],
     denySubscribe: [...rows.read.deny], allowPublish: [...rows.post.exact], literalPublish: [...rows.post.literals, ...rows.post.patterns],
     denyPublish: [...rows.post.deny], eventActors: [...rows.eventActors], lifecycleUid: PR.lifecycleUid });
