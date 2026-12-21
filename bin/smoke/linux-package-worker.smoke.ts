@@ -140,6 +140,17 @@
  *      write, create or replace none of last-install.json, last-installed.json and the run files: each attempt is refused by the
  *      kernel, the bytes are unchanged afterwards, and the state folder and runs folder are root-owned with no group or other
  *      write bit, read from stat.
+ * The installed version already the newest signed one, with an unresolved earlier install (U on deb, whose stopped install
+ * left its candidate installed; on rpm a seeded run at running/install named by last-install). Each cell carries its control in
+ * a second container with P only, not unresolved, the same mode and the same up-to-date state: it ends `none` at check,
+ * installs nothing, as before:
+ *  W90 RED: deb, the administrator unit reinstalls the installed version once (APT simulates it only with --reinstall), its run
+ *      ends installed, and both pointers name its run, which ends the pause;
+ *  W91 RED: rpm, the administrator unit cannot reinstall the installed version, so it ends `refused unresolved` at check, installs
+ *      nothing, and changes no record: the pause stays on and is never reported up to date;
+ *  W92 RED: a plain install ends `refused unresolved` at check, installs nothing and changes no record;
+ *  W93 RED: the timer's run with automatic installs on ends the same way;
+ *  W94 control: the timer's run with automatic installs off is a check, as it is for a newer version: it ends `none` as before.
  * W76, W77 and W79 name the refusal `unresolved` at check, the code the gate already uses; W77 and W79 read systemd and the lock
  * through the stock answers only (`systemctl show`, flock).
  *  W50 control: a unit given a German locale (LANG, LANGUAGE and LC_ALL) still reads DNF's decision in the C locale: the rpm
@@ -178,7 +189,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 93;
+const EXPECTED_CELLS = 98;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -224,6 +235,8 @@ case $name in
         if [[ -n ${"$"}{STANDIN_DASH_NAME:-} ]]; then : > "-cotal_${"$"}{candidate}_amd64.deb"; else : > "cotal_${"$"}{candidate}_amd64.deb"; fi
         printf 'download\n' >> /run/standin.events; exit 0 ;;
       *" --simulate "*)
+        # As apt 3.0.4 answers: the installed version is simulated only with --reinstall, and without it there is no Inst line.
+        if [[ $installed == "$candidate" && " $* " != *" --reinstall "* ]]; then printf 'cotal is already the newest version (%s).\n' "$installed"; exit 0; fi
         printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"
         [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && printf 'Inst libother [1.0] (1.1 Debian:stable [amd64])\n'
         exit 0 ;;
@@ -489,6 +502,11 @@ const names = {
   w87: "with an unresolved earlier install whose unit is deactivating, the administrator unit refuses and changes no record",
   w88: "with an unresolved earlier install whose unit is reloading, the administrator unit refuses and changes no record",
   w89: "a local non-root user can write, create or replace neither pointer nor any run file",
+  w90: "deb: with an unresolved earlier install and the newest version installed, the administrator unit reinstalls it and ends the pause",
+  w91: "rpm: with an unresolved earlier install and the newest version installed, the administrator unit refuses unresolved",
+  w92: "with an unresolved earlier install and the newest version installed, a plain install refuses unresolved",
+  w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
+  w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -1128,6 +1146,54 @@ try {
   });
   for (const [name, state] of [[names.w85, "active"], [names.w86, "activating"], [names.w87, "deactivating"], [names.w88, "reloading"]] as const)
     adminPaused(name, `unresolved_admin_unit_${state}`, u => ({ STANDIN_UNITS: `install=${state}:${u}` }), "refused", "unresolved");
+  // An unresolved earlier install on rpm, whose stand-in cannot be stopped inside its install: after P, a run at running/install
+  // that last-install names and last-installed does not, as U is.
+  const seededU = (box: Box): { p: string; u: string } | undefined => {
+    const p = provenP(box);
+    const started = p ? runFile(box, p)?.started : undefined;
+    if (!p || typeof started !== "number") return undefined;
+    const u = runId();
+    const run = `{"kind":"cotal-linux-package-update-run","schema":1,"run":"${u}","mode":"install","started":${started + 1},"state":"running","stage":"install","outcome":null,"code":null,"changed":"maybe","installedBefore":"0.207.0","candidate":"0.208.0","installedAfter":null,"resolvedBy":null,"ended":null}`;
+    const pointer = `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${u}"}`;
+    return shell(box, `printf '%s\\n' '${run}' > ${STATE}/runs/${u}.json && printf '%s\\n' '${pointer}' > ${STATE}/last-install.json`).status === 0 ? { p, u } : undefined;
+  };
+  // The newest signed version already installed: U left 0.208.0 on deb, P 0.207.0 on rpm and in the control.
+  const sameVersion = (name: string, label: string, format: "deb" | "rpm", mode: string, off: boolean, expect: "installed" | "refused" | "none"): void =>
+    inBoxWhy(name, box => {
+      const prior = format === "deb" ? unresolvedU(box) : seededU(box);
+      if (!prior) return NO_U;
+      if (off) shell(box, `touch ${STATE}/automatic-off`);
+      const before = records(box, prior.u);
+      const e0 = eventsNow(box);
+      const id = runId();
+      const r = work(box, mode, id, { STANDIN_CANDIDATE: format === "deb" ? "0.208.0" : "0.207.0" });
+      if (r.status === null) return "the worker run did not end";
+      const e1 = eventsNow(box);
+      const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
+      const unchanged = records(box, prior.u).every((text, i) => text === before[i]);
+      const result = expect === "installed"
+        ? r.status === 0 && installs === 1 && ended(runFile(box, id), "installed", null, "install", "yes")
+          && POINTERS.every(file => pointerNames(json(box, `${STATE}/${file}`), id))
+        : installs === 0 && downloads === 0 && unchanged
+          && (expect === "refused" ? ended(runFile(box, id), "refused", "unresolved", "check", "no") : ended(runFile(box, id), "none", null, "check", "no"));
+      const control = prepare(format);
+      if (!control) return "the control's container could not be prepared";
+      if (!provenP(control)) return NO_P;
+      if (off) shell(control, `touch ${STATE}/automatic-off`);
+      const c0 = eventsNow(control);
+      const cid = runId();
+      const c = work(control, mode, cid, { STANDIN_CANDIDATE: "0.207.0" });
+      if (c.status === null) return "the control's worker run did not end";
+      const cInstalls = count(eventsNow(control), "install") - count(c0, "install");
+      const controlNone = cInstalls === 0 && ended(runFile(control, cid), "none", null, "check", "no");
+      console.log(`  COUNT ${label} exit=${r.status} downloads=${downloads} installs=${installs} result=${result ? 1 : 0} control_none=${controlNone ? 1 : 0}`);
+      return result && controlNone;
+    }, format);
+  sameVersion(names.w90, "same_version_admin_deb", "deb", "admin-install", false, "installed");
+  sameVersion(names.w91, "same_version_admin_rpm", "rpm", "admin-install", false, "refused");
+  sameVersion(names.w92, "same_version_install", "deb", "install", false, "refused");
+  sameVersion(names.w93, "same_version_scheduled_on", "deb", "scheduled", false, "refused");
+  sameVersion(names.w94, "same_version_scheduled_off", "deb", "scheduled", true, "none");
   inBoxWhy(names.w89, box => {
     const p = provenP(box);
     if (!p) return NO_P;
