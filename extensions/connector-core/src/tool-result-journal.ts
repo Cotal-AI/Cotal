@@ -100,22 +100,22 @@ function cutToBytes(content: string, max: number): { kept: string; truncated: bo
 export class ToolResultJournal {
   readonly #entries = new Map<string, Entry>();
   /**
-   * Calls whose entry this journal removed BEFORE retention let it go, each under that entry's own
-   * START. Two things remove an entry early: the `maxEntries` count, and a revocation that empties
-   * its audience (§13.19.4).
+   * Every call this journal has seen a START for and holds no entry for, each under the one start it
+   * sampled for that call. Three things put a call here: the `maxEntries` count removing its entry, a
+   * revocation that empties its audience (§13.19.4), and a START this journal refused outright,
+   * because the floor stood or because no consent was eligible for it.
    *
-   * It exists because either of those can take an entry out from under a call that is still
-   * running. The audience of that call was fixed at its START (§13.19.3), so a repeat of that START
-   * must not open a second entry and fix a wider one; {@link start} refuses a key held here. An
-   * entry this journal EXPIRED leaves nothing here: past retention the call is one the journal has
-   * let go, and a repeat of its START is a new call.
+   * It exists because the audience of a call is fixed at its START (§13.19.3), so a repeat of that
+   * START must not open an entry and fix a wider one; {@link start} refuses a key held here. An entry
+   * this journal EXPIRED leaves nothing here: past retention the call is one the journal has let go,
+   * and a repeat of its START is a new call.
    *
-   * A shadow is an id and a time. It has no audience, no result and no content, {@link read}
-   * answers `missing` for it like any call the journal holds nothing for, and nothing can capture
-   * into it, so it is not an entry in the sense §13.19.5 bounds. It is held to this journal's own
-   * `maxEntries` as a separate count and to this journal's own retention, measured from the START
-   * the entry itself recorded. Counting shadows against the entry bound would let a shadow evict a
-   * stored result, which is the one thing these bounds exist to protect.
+   * A shadow is an id and a time. It has no audience, no result and no content, {@link read} answers
+   * `missing` for it like any call the journal holds nothing for, and nothing can capture into it, so
+   * it is not an entry in the sense §13.19.5 bounds. It is held to this journal's own `maxEntries` as
+   * a separate count and to this journal's own retention, measured from that one start. Counting
+   * shadows against the entry bound would let a shadow evict a stored result, which is the one thing
+   * these bounds exist to protect.
    */
   readonly #retired = new Map<string, number>();
   /**
@@ -255,13 +255,15 @@ export class ToolResultJournal {
   }
 
   /**
-   * Hold a retired call's id under its entry's start, to this journal's own count bound.
+   * Hold one call's id under a start time, to this journal's own count bound. A retired call is held
+   * under its entry's start; a call a refusal turned away is held under the clock at that refusal,
+   * which is the only start this journal sampled for it.
    *
    * Aged shadows go before the bound is applied, so the count never drops one whose call is still
    * inside its retention while holding one retention has let go. What the bound then drops is the
-   * EARLIEST START, not the earliest insertion: a shadow is made when its call's entry is removed
-   * and not when the call began, so insertion order here is retirement order, and bounding by it
-   * would drop whichever call was retired first even when most of its retention is left.
+   * EARLIEST START, not the earliest insertion: a shadow arrives when its call's entry is removed or
+   * its START is refused, not when the call began, so insertion order here is removal order, and
+   * bounding by it would drop whichever call left first even when most of its retention remains.
    */
   #shadow(k: string, startedAt: number): void {
     this.#retired.set(k, startedAt);
