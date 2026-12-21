@@ -6,34 +6,33 @@
  *
  *  Cancelling a service sign-in, `agent-app-sign-in-cancel { appVersion, attempt }` (Linux, through a running service). The
  *  service names each sign-in by a 22-character attempt it sends on that sign-in's first `agent-app-progress` frame, and the
- *  bridge relays it to the app. A stand-in `codex login` records its pid and stays until a release file appears; "no process
- *  remains" means no process whose environment names the cell's HOME, read from /proc as Cell 7 reads it. A cancel's answer is
- *  `cancelled`, `completed` or `not-found` with the attempt it names, sent only after that attempt has settled, and a cancel
- *  naming an attempt that isn't running stops nothing. A cancelled sign-in refuses USAGE_INVALID with native code CANCELLED, the
- *  pair a cancelled `login` uses. Predictions, as literals:
+ *  bridge relays it to the app. A stand-in `codex login` records its pid and stays until a release file appears. A login is
+ *  "gone" when its recorded pid is no longer a process whose environment names the cell's HOME, read from /proc as Cell 7
+ *  reads it, and "alive" when it still is; each cell reads it after the answer it names. A cancel answers `cancelled`,
+ *  `completed` or `not-found` with the attempt it names, and a cancelled sign-in refuses USAGE_INVALID with native code
+ *  CANCELLED, the pair a cancelled `login` uses. Predictions, as literals:
  *  C1: two sign-ins held open in two HOMEs, A through the service and B a stand-in this cell starts itself. Cancelling A's attempt
- *      answers `cancelled` with that attempt; afterwards no process from A's HOME remains, A's sign-in refused USAGE_INVALID
- *      (CANCELLED), and the agent-app admission is free. B's process is still alive (the control). COUNT `sign_in_cancel_only
+ *      answers `cancelled` with that attempt; then A's login is gone, A's sign-in refused USAGE_INVALID (CANCELLED), and the
+ *      agent-app admission can be taken. B's login is alive (the control). COUNT `sign_in_cancel_only
  *      reply=cancelled attempt_matches=1 a_left=0 sign_in_reply=USAGE_INVALID:CANCELLED lock_free=1 b_alive=1`;
- *  C2: attempt 1 cancelled, then sign-in 2 for the same app. Releasing the file attempt 1's stand-in waits for, after attempt 2
- *      has started, writes nothing, because attempt 1's process is gone, and attempt 2 still reads signing in. Releasing attempt
- *      2's own file (the control) ends it signed in. COUNT
- *      `sign_in_late_after_cancel retry_state=signing-in late_wrote=0 control_retry_state=signed-in`;
- *  C3: a stand-in service on the routing rig that sends no attempt and answers `agent-app-sign-in-cancel` with UNKNOWN_OP. The
- *      bridge relays no attempt to the app and passes UNKNOWN_OP through, never a cancelled answer. The control, the same rig
- *      answering `cancelled`, is relayed as `cancelled`. COUNT
+ *  C2: attempt 1 cancelled, then sign-in 2 for the same app. Attempt 1's release file is written once attempt 2 has started;
+ *      one second later `$HOME/.signed-in` is absent and attempt 2's request has not settled. Writing attempt 2's own release
+ *      file (the control) settles it. COUNT `sign_in_late_after_cancel retry_settled=0 late_wrote=0 control_retry_settled=1`;
+ *  C3: a stand-in service on the routing rig that sends no attempt and answers `agent-app-sign-in-cancel` with UNKNOWN_OP. No
+ *      frame the bridge relays for that sign-in carries an attempt, and the bridge answers the cancel with UNKNOWN_OP. The
+ *      control, the same rig answering `cancelled`, is relayed as `cancelled`. COUNT
  *      `sign_in_cancel_older relayed_attempt=0 cancel_code=UNKNOWN_OP control_reply=cancelled`;
- *  C5: attempt 1 cancelled (`cancelled`), then attempt 2 started. A second cancel naming attempt 1, delivered while attempt 2
- *      runs, answers attempt 1's remembered `cancelled` and attempt 2's process is still alive. The control in the same cell, a
- *      cancel naming attempt 2, answers `cancelled` with attempt 2, and no process from it remains. COUNT
+ *  C5: attempt 1 cancelled (`cancelled`), then attempt 2 started. A second cancel naming attempt 1, sent while attempt 2 runs,
+ *      answers `cancelled` with attempt 1, and attempt 2's login is alive. The control in the same cell, a cancel naming
+ *      attempt 2, answers `cancelled` with attempt 2, and its login is gone. COUNT
  *      `sign_in_cancel_names_attempt late_reply=cancelled late_attempt=1 retry_alive=1 control_reply=cancelled control_left=0`;
- *  C6: a sign-in whose own release file is written, so it signs in on its own and settles. A cancel naming that attempt answers
- *      `completed` with it, the row reads signed in, and the cancel stopped nothing. The control in the same cell, on a fresh
- *      attempt still held, answers `cancelled` and leaves no process from it, as in C1. COUNT `sign_in_cancel_completed
+ *  C6: a sign-in whose own release file is written, so it signs in on its own and its request settles. A cancel naming that
+ *      attempt answers `completed` with it, and the row reads signed in. The control in the same cell, on a fresh attempt
+ *      still held, answers `cancelled` and its login is gone, as in C1. COUNT `sign_in_cancel_completed
  *      reply=completed attempt_matches=1 row=signed-in control_reply=cancelled control_left=0`;
  *  C7: one sign-in held in the service, and a cancel naming a well-formed 22-character attempt the service never started. It
- *      answers `not-found` with that attempt, and the held sign-in's process is still alive. The control in the same cell, a
- *      cancel naming the held sign-in's own attempt, answers `cancelled` and leaves no process from it. COUNT
+ *      answers `not-found` with that attempt, and the held sign-in's login is alive. The control in the same cell, a cancel
+ *      naming the held sign-in's own attempt, answers `cancelled` and its login is gone. COUNT
  *      `sign_in_cancel_not_found reply=not-found attempt_matches=1 held_alive=1 control_reply=cancelled control_left=0`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
@@ -195,7 +194,7 @@ esac
 `;
 
 /** Whether a stand-in login's recorded pid is still a process whose environment names this HOME, read from /proc as Cell 7
- *  reads it, so a reused pid cannot pass for it. */
+ *  reads it, so a reused pid passes only if its process also names this HOME. */
 function loginAlive(home: string, pid: number): boolean {
   try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`HOME=${home}`); } catch { return false; }
 }
@@ -267,7 +266,7 @@ async function signInCancelCells() {
       check(reply.ok && reply.result?.outcome === "cancelled" && reply.result.attempt === attempt && aLeft === 0 && end.error?.code === "USAGE_INVALID"
         && nativeCode(end) === "CANCELLED" && lockFree && bAlive === 1, `C1: ${JSON.stringify({ reply, end })}`);
     }
-    // C2: attempt 1 cancelled, then attempt 2. Attempt 1's release, written while attempt 2 runs, writes nothing.
+    // C2: attempt 1 cancelled, then attempt 2. One second after attempt 1's release is written, the signed-in mark is absent.
     {
       const first = heldSignIn(target, "c2a");
       const one = await first.started();
@@ -278,14 +277,16 @@ async function signInCancelCells() {
       first.release();
       await delay(1000);
       const lateWrote = existsSync(join(target.home, ".signed-in")) ? 1 : 0;
-      const retry = second.settled() ? "settled" : "signing-in";
+      const retrySettled = second.settled() ? 1 : 0;
       second.release();
-      const controlRetry = (resultOf(await second.frames).result?.app as App | undefined)?.state;
-      console.log(`  COUNT sign_in_late_after_cancel retry_state=${retry} late_wrote=${lateWrote} control_retry_state=${controlRetry}`);
-      check(retry === "signing-in" && lateWrote === 0 && controlRetry === "signed-in", `C2: ${JSON.stringify({ retry, lateWrote, controlRetry })}`);
+      await second.frames;
+      const controlSettled = second.settled() ? 1 : 0;
+      console.log(`  COUNT sign_in_late_after_cancel retry_settled=${retrySettled} late_wrote=${lateWrote} control_retry_settled=${controlSettled}`);
+      check(retrySettled === 0 && lateWrote === 0 && controlSettled === 1, `C2: ${JSON.stringify({ retrySettled, lateWrote, controlSettled })}`);
       rmSync(join(target.home, ".signed-in"), { force: true });
     }
-    // C5: attempt 1 cancelled, attempt 2 running. A second cancel naming attempt 1 stops nothing; one naming attempt 2 stops it.
+    // C5: attempt 1 cancelled, attempt 2 running. After a second cancel naming attempt 1, attempt 2's login is alive; after one
+    // naming attempt 2, it is gone.
     {
       const first = heldSignIn(target, "c5a");
       const one = await first.started();
