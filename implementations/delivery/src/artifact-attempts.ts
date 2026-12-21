@@ -27,7 +27,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { KV } from "@nats-io/kv";
 import {
   ARTIFACT_ATTEMPT_ACCEPTED_TTL_MS, ARTIFACT_ATTEMPT_MAX_OPEN, ARTIFACT_ATTEMPT_MAX_PENDING, ARTIFACT_ATTEMPT_PENDING_TTL_MS,
-  ARTIFACTS_ATTEMPT_FETCH_REFUSAL, ARTIFACTS_ATTESTER_ABSENT_DETAIL, canonicalJson, EpEnvelopeError, liveKvEntries, verifyArtifactSignature,
+  ARTIFACTS_ATTEMPT_FETCH_REFUSAL, ARTIFACTS_ATTESTER_ABSENT_DETAIL, ARTIFACTS_REQUEST_BINDING_ABSENT_DETAIL, canonicalJson, EpEnvelopeError, liveKvEntries, verifyArtifactSignature,
   type ArtifactAttemptEnd, type ArtifactAttemptScope, type ArtifactAttemptState, type ArtifactAttemptStatement, type ArtifactAttesterRole,
   type ArtifactsAttachAcceptInput, type ArtifactsAttachBeginInput, type ArtifactsAttachBeginOutput, type ArtifactsAttachCancelInput,
   type ArtifactsAttachStateInput, type ArtifactsAttachStateOutput, type ArtifactStoreSpace, type EpCaller, type EpServeContext,
@@ -125,6 +125,11 @@ export class AttemptVerbs {
     let caller: Caller;
     try { caller = await this.deps.fenceCaller(sctx.subject.caller, "attach-begin"); }
     catch { throw refused(ATTEMPT_REFUSALS.begin); }
+    // A reply attempt's recipient comes only from an attestation of the request it answers, and this
+    // space issues none: refused before anything is read or written, never with an endpoint-named `to`.
+    if (!("to" in args))
+      throw notExecuted("failed-precondition", "attach-begin: this space cannot attest the request a reply answers, so it admits no reply attempt",
+        [{ kind: ARTIFACTS_REQUEST_BINDING_ABSENT_DETAIL }]);
     const { index, objects, scan } = this.stores("attach-begin");
     const to = args.to, attemptScope = args.scope;
     // A turn is given by its seat's own owner; a DM or turn never names its own sender.

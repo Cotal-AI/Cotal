@@ -84,6 +84,10 @@ export const ARTIFACT_ATTEMPT_STATE_MAX_IDS = 64;
 export const ARTIFACT_ATTACHMENT_PART_KIND = "ai.cotal.attachment";
 /** The detail kind of an `attach-begin` refused because the space trusts no attester for the scope. */
 export const ARTIFACTS_ATTESTER_ABSENT_DETAIL = "ai.cotal.artifacts.attester-absent";
+/** The detail kind of an `attach-begin` with a `reply` scope, refused because the space cannot attest
+ *  the request a reply answers. A reply attempt's recipient is taken only from such an attestation,
+ *  never from the endpoint's arguments, so without one no reply attempt is admitted. */
+export const ARTIFACTS_REQUEST_BINDING_ABSENT_DETAIL = "ai.cotal.artifacts.request-binding-absent";
 /** The one refusal of every attempt read the caller is not entitled to, whether or not the attempt
  *  exists. */
 export const ARTIFACTS_ATTEMPT_FETCH_REFUSAL = "fetch: not authorized for that attempt";
@@ -218,7 +222,13 @@ export interface ArtifactAttemptEnd { owner: string; actor: string; lifecycleUid
 export type ArtifactAttemptScope = { dm: Record<string, never> } | { turn: { runtimeId: string } };
 /** The attester role each scope's acceptance needs. */
 export type ArtifactAttesterRole = "dm-send" | "turn-admit";
-export interface ArtifactsAttachBeginInput { digest: string; to: ArtifactAttemptEnd; scope: ArtifactAttemptScope }
+/** A command's output for the caller of one request: the answering instance, and the attestation of
+ *  the request it answers. The recipient comes from the attestation alone. */
+export interface ArtifactReplyScope { reply: { endpoint: string; instanceId: string; command: string; request: Record<string, unknown> } }
+/** `to` is sent with a `dm` or `turn` scope, and never with a `reply` scope. */
+export type ArtifactsAttachBeginInput =
+  | { digest: string; to: ArtifactAttemptEnd; scope: ArtifactAttemptScope }
+  | { digest: string; scope: ArtifactReplyScope };
 export interface ArtifactsAttachBeginOutput { attemptId: string }
 /** A hosted sender's statement that the broker stored one direct message carrying the attempt. */
 export interface ArtifactDmAcceptStatement {
@@ -306,7 +316,17 @@ const STATEMENT = {
   ],
 };
 const ATTEMPT_STATE = { enum: ["pending", "accepted", "cancelled", "lapsed", "refused"] } as const;
-const ATTACH_BEGIN_INPUT = closed(["digest", "to", "scope"], { digest: DIGEST, to: END, scope: SCOPE });
+const REPLY_SCOPE = closed(["reply"], {
+  reply: closed(["endpoint", "instanceId", "command", "request"], {
+    endpoint: TOKEN_TEXT, instanceId: TOKEN_TEXT, command: TOKEN_TEXT, request: { type: "object", maxProperties: 32 },
+  }),
+});
+const ATTACH_BEGIN_INPUT = {
+  oneOf: [
+    closed(["digest", "to", "scope"], { digest: DIGEST, to: END, scope: SCOPE }),
+    closed(["digest", "scope"], { digest: DIGEST, scope: REPLY_SCOPE }),
+  ],
+};
 const ATTACH_BEGIN_OUTPUT = closed(["attemptId"], { attemptId: ATTEMPT_ID });
 const ATTACH_ACCEPT_INPUT = closed(["attemptId", "statement"], { attemptId: ATTEMPT_ID, statement: STATEMENT });
 const ATTACH_CANCEL_INPUT = closed(["attemptId"], { attemptId: ATTEMPT_ID });

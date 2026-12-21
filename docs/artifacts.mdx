@@ -108,6 +108,12 @@ A space with no `attest.<role>` record trusts no attester for that role, and `at
 scope is refused, naming the scope. Only an operator writes the record; registering an anchor does
 not.
 
+`attach-begin` also takes a `{reply: {endpoint, instanceId, command, request}}` scope, with no `to`,
+for a command's output to the caller of one request. Its recipient may come only from an
+attestation of that request, and a space cannot issue one yet, so every reply attempt is refused
+with `failed-precondition` and the detail `ai.cotal.artifacts.request-binding-absent`. The daemon
+never takes a reply's recipient from a `to` the endpoint names.
+
 The sender can ask what became of its attempts with `attach-state`: `pending`, `accepted`,
 `cancelled` or `lapsed`. Anyone else asking about an attempt, the recipient included, reads
 `refused`.

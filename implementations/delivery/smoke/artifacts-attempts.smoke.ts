@@ -24,7 +24,7 @@ import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  ARTIFACT_ATTACHMENT_PART_KIND, ARTIFACT_ATTEMPT_ACCEPTED_TTL_MS, ARTIFACTS_ATTESTER_ABSENT_DETAIL, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT,
+  ARTIFACT_ATTACHMENT_PART_KIND, ARTIFACT_ATTEMPT_ACCEPTED_TTL_MS, ARTIFACTS_ATTESTER_ABSENT_DETAIL, ARTIFACTS_REQUEST_BINDING_ABSENT_DETAIL, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT,
   ARTIFACTS_ATTACH_BEGIN_COMMAND, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, attachAccept, attachBegin, attachCancel,
   attachState, canonicalJson, composeSpaceAuth, confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER,
   fetchArtifact, fetchAttempt, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
@@ -42,7 +42,7 @@ import { DigestLocks } from "../src/artifact-verbs.js";
 import { ArtifactObjects } from "../src/stores/jetstream-store.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 19;
+const EXPECTED_CELLS = 20;
 const { check, finish, passed, failed } = createSuite();
 
 const requireCore = createRequire(new URL("../../../packages/core/package.json", import.meta.url));
@@ -166,6 +166,19 @@ try {
   check("attach-begin refuses a DM attempt while the space trusts no dm-send attester, naming the scope; with the record written it opens one",
     absentParsed.code === "failed-precondition" && absentParsed.outcome === "not-executed" && absentParsed.details?.[0]?.kind === ARTIFACTS_ATTESTER_ABSENT_DETAIL
       && absentParsed.details[0].scope === "dm" && /^[A-Za-z0-9_-]{22}$/.test(opened.attemptId), { absent, opened });
+
+  // ---- a reply attempt: refused while the space cannot attest the request it answers ----
+  const replyScope = { reply: { endpoint: "reports", instanceId: "inst1", command: "render", request: { id: "req1" } } };
+  const replyBegin = await alice.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_ATTACH_BEGIN_COMMAND, { digest: d1, scope: replyScope });
+  // The contract refuses a `to` beside a `reply` scope; the caller's own check refuses it before it is sent.
+  const replyNamed = JSON.parse(await refusal(alice.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_ATTACH_BEGIN_COMMAND, { digest: d1, to: bob.end, scope: replyScope })
+    .then((r) => { if (!r.reply.ok) throw r.reply.error; }))) as { code?: string; outcome?: string };
+  const pendingAfterReply = await attachState(alice.ep, [opened.attemptId]);
+  check("a reply attempt is refused failed-precondition with the request-binding-absent detail, and one naming its own recipient is refused as malformed; the same caller's DM attempt opened",
+    !replyBegin.reply.ok && replyBegin.reply.error?.code === "failed-precondition" && replyBegin.reply.error.outcome === "not-executed"
+      && (replyBegin.reply.error.details as { kind?: string }[] | undefined)?.[0]?.kind === ARTIFACTS_REQUEST_BINDING_ABSENT_DETAIL
+      && replyNamed.code === "bad-request" && replyNamed.outcome === "not-executed" && pendingAfterReply[0] === "pending",
+    { replyBegin: replyBegin.reply, replyNamed, pendingAfterReply });
 
   // ---- only a holder of the digest opens an attempt for it ----
   const eveBegin = await refusal(attachBegin(eve.ep, { digest: d1, to: bob.end, scope: { dm: {} } }));
