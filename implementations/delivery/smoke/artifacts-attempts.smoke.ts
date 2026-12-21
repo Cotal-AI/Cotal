@@ -171,13 +171,13 @@ try {
   const replyScope = { reply: { endpoint: "reports", instanceId: "inst1", command: "render", request: { id: "req1" } } };
   const replyBegin = await alice.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_ATTACH_BEGIN_COMMAND, { digest: d1, scope: replyScope });
   // The contract refuses a `to` beside a `reply` scope; the caller's own check refuses it before it is sent.
-  const replyNamed = JSON.parse(await refusal(alice.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_ATTACH_BEGIN_COMMAND, { digest: d1, to: bob.end, scope: replyScope })
-    .then((r) => { if (!r.reply.ok) throw r.reply.error; }))) as { code?: string; outcome?: string };
+  const replyNamed = await refusal(alice.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_ATTACH_BEGIN_COMMAND, { digest: d1, to: bob.end, scope: replyScope })
+    .then((r) => { if (!r.reply.ok) throw r.reply.error; }));
   const pendingAfterReply = await attachState(alice.ep, [opened.attemptId]);
   check("a reply attempt is refused failed-precondition with the request-binding-absent detail, and one naming its own recipient is refused as malformed; the same caller's DM attempt opened",
     !replyBegin.reply.ok && replyBegin.reply.error?.code === "failed-precondition" && replyBegin.reply.error.outcome === "not-executed"
       && (replyBegin.reply.error.details as { kind?: string }[] | undefined)?.[0]?.kind === ARTIFACTS_REQUEST_BINDING_ABSENT_DETAIL
-      && replyNamed.code === "bad-request" && replyNamed.outcome === "not-executed" && pendingAfterReply[0] === "pending",
+      && /"code":"bad-request"/.test(replyNamed) && /"outcome":"not-executed"/.test(replyNamed) && pendingAfterReply[0] === "pending",
     { replyBegin: replyBegin.reply, replyNamed, pendingAfterReply });
 
   // ---- only a holder of the digest opens an attempt for it ----
