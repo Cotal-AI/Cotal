@@ -168,10 +168,10 @@
  * and that file now holds "state":"ended" and "outcome":"installed", it logs a match, and with WRAPPER_KILL_WORKER set it sends
  * SIGKILL to the worker (/run/worker.pid, as STANDIN_KILL_WORKER does) and logs the kill. R is the run installed under the
  * wrapper, P the prior verified install. Predictions, as literals:
- *  W96 control (Wx): the wrapper with no kill. A plain install of 0.207.0 exits 0, installs once, and R's run file reads ended,
+ *  W96 control: the wrapper with no kill. A plain install of 0.207.0 exits 0, installs once, and R's run file reads ended,
  *      installed, stage install, changed yes; last-install.json and last-installed.json both name R. The wrapper logged at
  *      least one call, exactly one match naming R's run file, and no kill;
- *  W97 RED (Wy): after P, the wrapper kills the worker after R's record is renamed into place (R installs 0.208.0). The worker
+ *  W97 control: after P, the wrapper kills the worker after R's record is renamed into place (R installs 0.208.0). The worker
  *      exits 137, with exactly one install; R's run file reads ended, installed, stage install, changed yes; last-install.json
  *      names R and last-installed.json still names P. The wrapper logged exactly one match and exactly one kill, both naming
  *      R's run file, and R's last logged call is that run file. A plain install after it, offering 0.209.0, ends `refused
@@ -1453,7 +1453,7 @@ try {
     const stillOnce = mvCount(logAfter, "match") === 1 && mvCount(logAfter, "kill") === 1;
     console.log(`  COUNT mv_wrapper_kill_then_install exit=${after.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0} match_kill_still_once=${stillOnce ? 1 : 0}`);
     if (!(terminal && installs === 0 && downloads === 0 && unchanged && stillOnce)) return false;
-    // Wx, the control, in its own container: the same wrapper without the kill changes nothing.
+    // W96's control, in its own container: the same wrapper without the kill changes nothing.
     const control = prepare();
     if (!control) return "the control's container could not be prepared";
     const controlled = wrapperControl(control);
