@@ -12,7 +12,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -33,7 +33,7 @@ const args = (op: string) => [cli, "daemon", op, "--daemon-home", home];
 function call(op: string, ...flags: string[]) {
   const child = spawnSync(process.execPath, [...args(op), "--json", ...flags], { env, cwd: root, encoding: "utf8", timeout: 20_000 });
   assert.ok(child.stdout, child.stderr || child.error?.message);
-  return JSON.parse(child.stdout) as { result?: { state?: string; recovered?: boolean; pid?: number; startedAt?: string }; error?: { code: string; cause?: { code: string } } };
+  return JSON.parse(child.stdout) as { result?: { state?: string; recovered?: boolean; pid?: number; startedAt?: string }; error?: { code: string; message?: string; cause?: { code: string } } };
 }
 
 function desktop(request: Record<string, unknown>) {
@@ -57,6 +57,18 @@ try {
   assert.ok(incumbent.result?.startedAt);
   native.running(daemon.pid!, undefined, 0);
   const before = readFileSync(native.calls, "utf8").length;
+  // A home that held state before the command, missing only its retained service Node copy and its receipt: both are refused.
+  rmSync(join(home, "service-node"), { recursive: true });
+  rmSync(receipt);
+  assert.ok(readdirSync(home).length > 0, "the home still holds state");
+  const keptDry = call("install", "--dry-run"), kept = call("install");
+  const conflict = "the surviving daemon source does not match this installation's protected unit; nothing was changed";
+  assert.equal(keptDry.error?.code, "CONFLICT", JSON.stringify(keptDry));
+  assert.equal(keptDry.error?.message, conflict);
+  assert.equal(kept.error?.code, "CONFLICT", JSON.stringify(kept));
+  assert.equal(kept.error?.message, conflict);
+  assert.equal(existsSync(receipt), false);
+  // The control: the whole home removed, which the dry run and the real install both recover.
   rmSync(home, { recursive: true });
   assert.equal(call("install", "--dry-run").result?.recovered, true);
   assert.equal(call("install").result?.recovered, true);
