@@ -440,13 +440,16 @@ async function engine($) {
   const [major, minor, patch] = String(version).split('.').map(Number);
   if (!(major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= ENGINE_FLOOR))))) return {};
   const mode = (await $.state.get({ plugin: 'engine', key: 'mode' })).value;
-  const servers = engineList((await $.state.get({ plugin: 'engine', key: 'servers' })).value, ['connected', 'pending', 'failed', 'needs-auth', 'disabled']);
+  const rawServers = (await $.state.get({ plugin: 'engine', key: 'servers' })).value;
+  const servers = engineList(rawServers, ['connected', 'pending', 'failed', 'needs-auth', 'disabled']);
   const plugins = engineList((await $.state.get({ plugin: 'engine', key: 'plugins' })).value, ['enabled', 'disabled', 'failed']);
   return {
     // `$.session.load` comes with the same release, so a rewind is offered from here on.
     rewind: true,
     ...(typeof mode === 'string' && /^[A-Za-z]{1,32}$/.test(mode) ? { mode } : {}),
     ...(servers ? { servers } : {}),
+    // Whether the list holds every server the engine named, none filtered or cut.
+    ...(servers && servers.length === rawServers.length ? { serversComplete: true } : {}),
     ...(plugins ? { plugins } : {}),
   };
 }

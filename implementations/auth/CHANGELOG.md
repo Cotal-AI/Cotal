@@ -1,5 +1,28 @@
 # @cotal-ai/auth
 
+## 0.215.0
+
+### Minor Changes
+
+- d751603: The authority can keep an agent's start chain in its own create-only record. A first link writes `agentchain.<agentUid>` as `{ v: 1, agentUid, startChain }` before it writes the identity record, and the link commits when its winner row is recorded after both. A first link is checked against its ID's reservation, the identity row and the chain row at commit, before its chain, identity and winner rows are written. A first link that is refused there leaves the proof pin, reservation, journal and binding it wrote when it was reserved and bound. A later link never rewrites the chain record. Core exports the record's key and strict parsers, and auth gains a reader that returns the recorded chain once the first link's winner row is recorded, whichever link is current later, and a check that a managed row's chain equals the record. Nothing writes one yet in a running space: a bound link still waits for the link switch, which this release refuses.
+- 27823df: The tag store's head can hold space owners and the records of a cut, which nothing writes or reads yet. The head gains two optional fields: `owners`, a flag per person beside `members`, and `cut`, with the rule, receipt, intent, enforcement and end records and the two enablement marks. A head that carries neither is read and written exactly as before, and a log refuses a genesis head that carries either. The records have closed parsers, key builders and pure append builders, and the policy revision that tag saves raise now comes from one shared helper.
+
+### Patch Changes
+
+- 2aa2b3f: The access evaluator now decides a `call` action, and the credential builder can lower a `call` forbid to broker rows. A forbid on one endpoint instance and its commands becomes a publish deny on every request form that can reach it: the class, scatter and instance rails on both rail versions, and the journal subject. The allow rows those denies cover are dropped, because a deny on a class form cannot name one instance and the queue group routes it to any. The `callForbids` option of `permissionsFor` carries the forbids, only the profiles whose credential holds endpoint request rows accept it, a value that is no array or forbids that leave no publish allow row are refused, and a mint without it is byte for byte what it was. Nothing passes the option yet, so no credential changes until a later release wires it in.
+- b9387be: The auth service's sealed ledger scanner can now read every credential row of a space and every link journal of one agent ID. Each is one more closed read over the same frozen scanner, with its filter forced from a validated id, and nothing in a serving path calls either yet. Each row is classified by the UID reservation of its lifecycle: a service reservation yields a typed service root checked against that reservation, and an ordinary reservation yields a root row when its lineage is exactly the root, or a descendant row when it is a duplicate-free handle chain or one session credential. Any other lineage, a marker, an unparseable row or a row whose key does not rebuild refuses with `failed-precondition`, except the empty marker a per-key expiry leaves under `cred.`, which is skipped.
+- Updated dependencies [d751603]
+- Updated dependencies [9c0b435]
+- Updated dependencies [5b65223]
+- Updated dependencies [90bf2de]
+- Updated dependencies [2aa2b3f]
+- Updated dependencies [0455e35]
+- Updated dependencies [b03dc27]
+- Updated dependencies [41c1410]
+  - @cotal-ai/core@0.215.0
+  - @cotal-ai/workspace@0.215.0
+  - @cotal-ai/lang@0.215.0
+
 ## 0.214.0
 
 ### Patch Changes

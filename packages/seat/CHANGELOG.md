@@ -1,5 +1,9 @@
 # @cotal-ai/seat
 
+## 0.215.0
+
+No changes in this release.
+
 ## 0.214.0
 
 No changes in this release.
