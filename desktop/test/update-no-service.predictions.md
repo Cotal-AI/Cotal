@@ -495,3 +495,70 @@ and no test hook is added for it.
 Every A-row keeps its reply and its LoadState reads, since the manager read is still first in each round. A11
 `recovery_lock_held` and A15 `recovery_lock_during_read` now read the receipt (absent) before they refuse on the recovery lock;
 their replies and reads are unchanged: no `detail`, and `["not-found"]` each. `COUNT bridge_no_service rows=21 wrong=0`.
+
+## Revision 8: every record a service change leaves (written before the change, not run)
+
+### The records in the daemon state folder
+
+Lines are at b6b8f118. "Observe" is the observe arm of a presence round: `assertNoServiceRepair`'s observe mode
+(install.ts:322-323) and `observedRecoveryOrReceipt` (install-presence-observe.ts:15-17).
+
+| # | Record | Written | Removed | Observe reads it today |
+| --- | --- | --- | --- | --- |
+| 1 | `service-repair.json`, the program-repair intent | install.ts:903, :935 | install.ts:880, :942, :958 | yes, install.ts:322 (`readServiceRepair`) |
+| 2 | `service-policy-repair.json`, the OOMPolicy intent | install-linux-repair.ts:489 | install-linux-repair.ts:388, :495 | yes, install.ts:322 (`readServiceRepair` of that file) |
+| 3 | `service-source-edit.json` | install-source-edit.ts:50 | install-source-edit.ts:56, :76 | yes, install.ts:322 (`readSourceEdit`) |
+| 4 | `service-startup-recovery.json`, the parked receipt | startup-recovery.ts:546 (rename of the receipt) | startup-recovery.ts:473, :570 (rename back) | yes, install.ts:323, any entry |
+| 5 | `service-removal.json`, the removal journal | install-removal.ts:19, called at install.ts:1275 | install-removal.ts:23, through :46 and :76 | **no** |
+| 6 | `service-startup-rollback.json`, the native rollback intent | startup-recovery.ts:376, called at command.ts:778 and :783 | startup-recovery.ts:406 | **no** |
+| 7 | `service-install.json`, the native install intent | install-native-intent.ts:31 | install-native-intent.ts:35, :47, :53 | not on Linux: `pendingNativeInstall` reads it only on macOS and Windows (:15-16), and observe is Linux only |
+| 8 | `service-repair.lock` and `service-startup-recovery.lock` | each by `acquireLock` | on release | yes: install.ts:316-322 and install-presence-observe.ts:16-17 |
+
+Three files in that folder are not records of a service change:
+
+- `service-stopped-by-you` (service-stop.ts:100, written :108): the person's stop marker. It means something only beside a receipt.
+- `service-node/` (service-node.ts:7, written from :46): a retained Node copy. A failed install may leave one with no service
+  (install.ts:419-420), so it proves nothing.
+- `~/.cotal/update-recovery.json`: update custody in the Cotal home, not the daemon state folder, and not a service change.
+
+### Why (5) and (6) can each be the only trace
+
+- (5): an uninstall writes the journal (install.ts:1275), removes the unit file (:1276), reloads and removes the receipt
+  (install-removal.ts:42-44), then removes the journal (:46). A process that dies after :44 and before :46 leaves the journal
+  alone. Its lock is then stale.
+- (6): `finishNativeStartupRollback` restores the parked receipt (startup-recovery.ts:403) and only then removes the intent
+  (:406), and it swallows every error (:411). A run that restored the receipt and then failed leaves the intent beside the
+  receipt. A later uninstall that removes the receipt and finishes its own journal leaves the intent alone.
+
+### The change
+
+The observe arm also refuses on (5) and (6): any entry, whether present, unreadable or of any content, withholds absence with
+the parked receipt's refusal ("the daemon service is recovering an interrupted update"), as (4) does. The path without observe
+does not change.
+
+### New rows
+
+| Row | State | Expected | Control in the same cell |
+| --- | --- | --- | --- |
+| A21 `removal_journal_alone` | nothing set up, and a `service-removal.json` holding `{}` | no `detail`; LoadState reads `["not-found"]` | the journal removed, everything else unchanged: `{ installed: false }`, reads `["not-found", "not-found"]` |
+| A22 `rollback_intent_alone` | nothing set up, and a `service-startup-rollback.json` holding `{}` | no `detail`; LoadState reads `["not-found"]` | the intent removed: `{ installed: false }`, reads `["not-found", "not-found"]` |
+
+Each control is the same home after the one file is removed, read again. The control's reads are the reads after the first
+read's one: the cell slices them as A12 does.
+
+`COUNT bridge_no_service rows=23 wrong=0`. Rows A1-A20 and F1 keep their replies and their LoadState reads.
+
+### The changeset's line 5, against the list
+
+It says the reply is marked only when "no service change holds its lock or has left an unfinished record". With this change:
+
+- "holds its lock" is (8);
+- "has left an unfinished record" is (1)-(6), each read by the observe arm;
+- (7) cannot be on Linux.
+
+So the sentence holds against the full list and stays as it is.
+
+### Names
+
+The rows A21 and A22 are named for the one file each holds. No other row's name changes; each still says only what its cell
+reads.
