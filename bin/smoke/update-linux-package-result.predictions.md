@@ -380,3 +380,83 @@ before installing. It didn’t change the installed Cotal." (exit 5)."
 The changeset, still naming only "cotal-ai" as a patch, becomes: "On Linux, `cotal update` no longer says an update may have
 changed the installed version when an update it started never got past the system updater's lock. It now says the update didn't
 start, with exit 5. An update it started that stopped before it installed anything now says so, with exit 5."
+
+## After the second review: only a run that answered this command's own start request
+
+Written before the change and before any run. The base is 978e7e6bbe8478a8aee25549d1998f2e9daad1ba.
+
+### What was wrong
+
+The entry read the one new run of its mode after an unproven attribution even when it had joined a run already in progress and
+started nothing. A joined invocation whose file was not yet listed when the command began then looked new, and its waiting or
+pre-install file gave exit 5. resultOf also gave exit 5 to the bare words did-not-run and stopped-before-install, whatever
+produced them.
+
+### How the command knows its request was the one answered
+
+The worker's run id is its invocation id (package-update :12 and :16: `run_id=$INVOCATION_ID`, refused unless it is 32 hex
+digits). When `systemctl start` returns, systemd has answered the request either with a new invocation or by merging it into
+the start job already in flight. Either way, the run that answered it is the unit's invocation at that moment. So the entry
+reads, after the start has returned:
+
+1. that it spawned the start itself: the unit read before the start was not `activating`, so it did not join a run;
+2. exactly one new run file of its mode, with no new unreadable name;
+3. the unit, whose InvocationID equals that file's run id and so its file name;
+4. that file again, through the listing's parser, which requires its run to equal its file name, and not ended.
+
+Only then is the reading did-not-run or stopped-before-install, from the existing reconcileRun, and it carries the run id and
+the mark `answeredOwnStart: true`. A run merged with one requested a moment earlier answered this request too, so it is
+included. A run found already running and joined is not: step 1 never reads it, and it stays unknown, exit 3.
+
+A third start that lands after this one and before the unit read either leaves a second new file, which step 2 refuses, or
+moves the unit to another invocation, which step 3 refuses. Both keep the old path, unknown, exit 3.
+
+### resultOf
+
+did-not-run and stopped-before-install give failed, OPERATION_FAILED, exit 5, only with `answeredOwnStart: true`, a run id, and a
+file whose run equals that id, which is valid and has not ended. A bare word, or a marked reading without its file, gives
+unknown, OPERATION_UNKNOWN, exit 3, as on main.
+
+### R4 (bin/smoke/update-linux-package-result.smoke.ts)
+
+R4 goes from 16 rows to 19:
+
+| row | reading | file | outcome | code | exit |
+| --- | --- | --- | --- | --- | --- |
+| did_not_run (bare) | did-not-run | none | unknown | OPERATION_UNKNOWN | 3 |
+| stopped_before_install (bare) | stopped-before-install | none | unknown | OPERATION_UNKNOWN | 3 |
+| did_not_run_own_start | did-not-run, run a…a, answeredOwnStart | "reconcile: a dead waiting file" | failed | OPERATION_FAILED | 5 |
+| stopped_before_install_own_start | stopped-before-install, run a…a, answeredOwnStart | "reconcile: inactive at download" | failed | OPERATION_FAILED | 5 |
+| own_start_other_file (control) | did-not-run, run b…b, answeredOwnStart | "reconcile: a dead waiting file" (run a…a) | unknown | OPERATION_UNKNOWN | 3 |
+
+Predicted: `COUNT results rows=19 wrong=0`, and the suite stays at 12 cells.
+
+### The cells (bin/smoke/update-linux-package.smoke.ts)
+
+The stand-in already answers a failed unit with an InvocationID after the start (STAND_IN_AFTER_INVOCATION), so it needs no
+change for that. Every W cell's read after the start now answers with the run's own id, except W9. W1 to W7 keep their results.
+
+- W9: W1's run, with the read after the start answering failed with a different id. Expected: one start, unknown, exit 3,
+  the unconfirmed sentence and neither new one.
+- W8: the first unit read answers activating with A, and no A file is listed. The stand-in, at that read, schedules A's
+  waiting file to appear one second later, after the listing, and the unit to read failed with A from then on. Expected: no
+  start, unknown, exit 3, the unconfirmed sentence and neither new one, and A's file present at the end. The stand-in gains
+  STAND_IN_LATE_SOURCE for this.
+
+On the base, W8 gives exit 5 with "The update didn’t start.", which is the finding.
+
+EXPECTED_CELLS goes from 37 to 39. Predicted, in the container with the test-owned state folder: 36 passed, 1 failed (R7, the
+base red that fails the same way on main), 2 not reached. On the host without it: 12 passed, 27 not reached. W8 takes about
+10 s, because the join path reads the runs up to 10 times while A has not ended.
+
+### Wording
+
+Docs, changeset, comments and the R4 header say "a run that answered this command's own start request" in place of "a run
+this command started":
+
+- docs: "A run that answered this command's own start request and never got past the updater's own lock, …, is reported as
+  "The update didn’t start." (exit 5). A run that answered this command's own start request and stopped before it reached the
+  install, …, is reported as "The update stopped before installing. It didn’t change the installed Cotal." (exit 5). A run the
+  command found already running and joined is reported as unconfirmed (exit 3)."
+- changeset: "… when an update that answered its own start request never got past the system updater's lock. … An update that
+  answered its own start request and stopped before it installed anything now says so, with exit 5."
