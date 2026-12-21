@@ -7,7 +7,7 @@ import type { AssignmentRecord } from "./channel-tag-policy.js";
 import type { TagControl } from "./channel-tag-staging.js";
 import { recordedTagActor, type PersonId, type Registration, type RegistrationHead } from "./channel-tag-store.js";
 import { boundedTagReference, type StoredTagTerminal } from "./channel-tag-terminal.js";
-import { nextPolicyRevision } from "./policy-head.js";
+import { nextPolicyRevision } from "./channel-tag-policy-head.js";
 import { prepareTagWrite, proposeTagMutation } from "./tag-store-proposal.js";
 import { closedFields, positiveInteger, type TagAssignment, type VerifiedRetiredTagWriter,
   type VerifiedTagObject, type VerifiedTagOwner, type VerifiedTagWriter } from "./tag-store-records.js";

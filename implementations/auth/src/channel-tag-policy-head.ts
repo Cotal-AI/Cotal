@@ -218,7 +218,7 @@ export function policyFieldsReadable(raw: Record<string, unknown>): boolean {
   } catch { return false; }
 }
 
-/** The one place a policy revision is raised: tag saves and the builders below both call it. */
+/** The policy revision after `current`: refuses one that is not a decimal string without leading zeros, otherwise adds one. */
 export function nextPolicyRevision(current: string): string {
   if (!isTagPolicyRevision(current)) return fail("a policy revision is a decimal string without leading zeros");
   return String(BigInt(current) + 1n);

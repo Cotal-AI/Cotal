@@ -12,9 +12,9 @@ import {
   clearOwner, coalesceEnforcement, commitCut, commitMembershipEnd, completeEnforcement, endKey, enforceKey, intentKey, nextPolicyRevision,
   openIntent, ownerKey, POLICY_HEAD_CAPS, receiptKey, setForbidMarker, setOwner, setStartedMark, updateEnforcement,
   type Built, type Enforcement, type PolicyHeadState,
-} from "../src/policy-head.js";
+} from "../src/channel-tag-policy-head.js";
 import { tagRecordFits } from "../src/tag-store-head.js";
-import { accessInput, addPerson, addAgent, agent, channelObject, compileInput, emptyFixture, person, standing, addTag } from "./_access-lowering-fixture.js";
+import { accessInput, agent, channelObject, compileInput, emptyFixture, person, standing, addTag } from "./_access-lowering-fixture.js";
 
 const suite = createSuite();
 const space = "tagspace";
@@ -334,23 +334,24 @@ function evaluatorFixture(head: RegistrationHead, secondIsSpaceOwner: boolean) {
   const f = emptyFixture();
   const keys = Object.entries(head.members).filter(([, interval]) => interval !== null).map(([key]) => JSON.parse(key) as string);
   assert.equal(keys.length, 2, "the fixture people come from members, which every reader keeps");
-  const [first, second] = keys as [string, string], third = addPerson(f);
-  f.people.push({ key: first, active: true, spaceOwner: true }, { key: second, active: true, spaceOwner: secondIsSpaceOwner });
+  const [first, second] = keys as [string, string], third = personKey(3);
+  f.people.push({ key: third, active: true, spaceOwner: false }, { key: first, active: true, spaceOwner: true },
+    { key: second, active: true, spaceOwner: secondIsSpaceOwner });
   for (const key of [first, second, third]) {
     standing(f, person(key), "read", { kind: "channel", pattern: ">" });
     standing(f, person(key), "tags", { kind: "agent" });
     standing(f, person(key), "access", { kind: "agent" });
     standing(f, person(key), "access", { kind: "person" });
   }
-  const worker = addAgent(f, third);
+  const worker = agentUid(2);
+  f.agents.push({ agentUid: worker, owner: third, active: true, startChain: [] });
   addTag(f, { kind: "agent", id: worker }, "team:ops", second);
   f.rules.push({ v: 1, id: hex(40), who: { kind: "agent", tags: ["team:ops"] }, action: "read", which: { kind: "channel", id: "ops.room" }, effect: "may",
     author: person(first), authorOwner: first, reach: "space", spaceOwnerTags: true, createdAt: 1_700_000_000_000 });
   return { f, worker };
 }
 
-function outputsOf(head: RegistrationHead, secondOwnerIsSpaceOwner: boolean) {
-  const { f, worker } = evaluatorFixture(head, secondOwnerIsSpaceOwner);
+function outputsOf({ f, worker }: ReturnType<typeof evaluatorFixture>) {
   const decisions = evaluateAccess(accessInput(f, [{ subject: agent(worker), action: "read", object: channelObject("ops.room") }]));
   const rows = compileChannelRows(compileInput(f), agent(worker));
   const credentials = permissionsFor("agent", "tagspace", PR, { allowSubscribe: [...rows.read.exact], literalSubscribe: [...rows.read.literals, ...rows.read.patterns],
@@ -362,10 +363,14 @@ function outputsOf(head: RegistrationHead, secondOwnerIsSpaceOwner: boolean) {
 function ownersAreInert() {
   const without = headOf(), withOwners = headOf({ owners: { [ownerKey(alice)]: true, [ownerKey(bob)]: true } });
   assert.deepEqual(Object.keys(withOwners.owners ?? {}).length, 2, "the head under test carries the flag");
-  const [a, b] = [outputsOf(without, true), outputsOf(withOwners, true)];
+  const apartFromOwners = (head: RegistrationHead) => JSON.stringify({ ...head, owners: undefined });
+  assert.equal(apartFromOwners(withOwners), apartFromOwners(without), "the two heads differ only in owners");
+  const [fixtureWithout, fixtureWith] = [evaluatorFixture(without, true), evaluatorFixture(withOwners, true)];
+  assert.deepEqual(fixtureWith, fixtureWithout, "the two fixtures hold the same people, agents and ids in the same order");
+  const [a, b] = [outputsOf(fixtureWithout), outputsOf(fixtureWith)];
   assert.deepEqual(b, a, "a head with owners gives the same answers, rows and credential bytes");
   assert.equal(a.allowed, true, "the fixture's own space-owner record decides the answer");
-  const flipped = outputsOf(withOwners, false);
+  const flipped = outputsOf(evaluatorFixture(withOwners, false));
   assert.equal(flipped.allowed, false, "control: the fixture's own flag changes the answer");
   assert.notEqual(flipped.decisions, a.decisions);
 }
@@ -393,18 +398,18 @@ function genesis() {
 
 function dormancy() {
   const dir = fileURLToPath(new URL("../src/", import.meta.url));
-  const files = readdirSync(dir).filter(name => name.endsWith(".ts") && name !== "policy-head.ts");
+  const files = readdirSync(dir).filter(name => name.endsWith(".ts") && name !== "channel-tag-policy-head.ts");
   const text = new Map(files.map((name): [string, string] => [name, readFileSync(dir + name, "utf8")]));
   const mentions = files.filter(name => text.get(name)!.includes("policy-head")).sort();
   assert.deepEqual(mentions, ["channel-tag-save-records.ts", "channel-tag-store.ts"], "control: the two known importers are found");
-  const names = (file: string) => [...text.get(file)!.matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/policy-head\.js"/g)]
+  const names = (file: string) => [...text.get(file)!.matchAll(/import\s*\{([^}]*)\}\s*from\s*"\.\/channel-tag-policy-head\.js"/g)]
     .flatMap(found => found[1]!.split(",").map(item => item.trim().replace(/^type\s+/, ""))).sort();
   assert.deepEqual(names("channel-tag-store.ts"), ["PolicyHeadState", "policyFieldsReadable"]);
   assert.deepEqual(names("channel-tag-save-records.ts"), ["nextPolicyRevision"]);
   for (const word of ["policy-head", "channel-tag", "tag-store"]) assert.ok(!text.get("service.ts")!.includes(word), `service.ts names no ${word} module`);
   const readers = files.filter(name => /\bhead\.(owners|cut)\b/.test(text.get(name)!));
   assert.deepEqual(readers, [], "no module reads the new fields from a head");
-  assert.ok(/\bhead\.(owners|cut)\b/.test(readFileSync(dir + "policy-head.ts", "utf8")), "control: the builders do read them");
+  assert.ok(/\bhead\.(owners|cut)\b/.test(readFileSync(dir + "channel-tag-policy-head.ts", "utf8")), "control: the builders do read them");
 }
 
 function fullHead(nameLength: number): RegistrationHead {

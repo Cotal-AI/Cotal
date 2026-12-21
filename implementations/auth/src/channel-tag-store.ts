@@ -4,7 +4,7 @@ import { isCasLoss, isDerivedOwner, isWellFormedUnicode, parseAgentUid, assertLi
 import { operationStamp, type ChannelTagTuple } from "./channel-tag-input.js";
 import type { TagActor } from "./channel-tag-match.js";
 import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
-import { policyFieldsReadable, type PolicyHeadState } from "./policy-head.js";
+import { policyFieldsReadable, type PolicyHeadState } from "./channel-tag-policy-head.js";
 
 export type PersonId = string;
 export type Standing =
