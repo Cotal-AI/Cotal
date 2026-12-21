@@ -2457,6 +2457,12 @@ async function enabledPluginRestoreCell(): Promise<void> {
     const destinationCompared = await refusals(never.dir, "plugin-channels-restore-destination",
       /does not support a space whose preserved store has plugin channels switched on/);
 
+    // The half-on case: a destination whose server record is off meets a backup that has them on.
+    must("up", "--detach");
+    await stack.switchTo(false, 4);
+    must("down", "--preserve-state");
+    const offCompared = await refusals(enabled.dir, "plugin-channels-restore-artifact", carried);
+
     // An artifact adapted to drop the history stream still records plugin channels as on.
     const bare = join(root, "enabled-without-history");
     cpSync(enabled.dir, bare, { recursive: true });
@@ -2479,8 +2485,8 @@ async function enabledPluginRestoreCell(): Promise<void> {
     assert.deepEqual(await preservedSequences(stack), before, "no stream of the destination was written");
 
     assert.deepEqual([ontoNever, ontoRetained], [1, 1]);
-    assert.deepEqual([retainedCompared, enabledCompared, destinationCompared], [13, 13, 13]);
-    console.log(`enabled plugin restore: registry-only restores onto never=${ontoNever} retained=${ontoRetained} stream; refused backup with history and switched-on destination, streams compared unchanged=${retainedCompared},${enabledCompared},${destinationCompared}`);
+    assert.deepEqual([retainedCompared, enabledCompared, destinationCompared, offCompared], [13, 13, 13, 13]);
+    console.log(`enabled plugin restore: registry-only restores onto never=${ontoNever} retained=${ontoRetained} stream; refused backup with history and switched-on destination, streams compared unchanged=${retainedCompared},${enabledCompared},${destinationCompared},${offCompared}`);
   } finally { stack.close(); }
 }
 
