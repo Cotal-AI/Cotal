@@ -81,7 +81,7 @@ import {
   MANAGER_PIDFILE,
   writePidPair,
 } from "@cotal-ai/workspace";
-import { legacyStayLine, type LocalLegacyCutoverSeat } from "../src/commands/update-legacy-cutover.js";
+import type { LocalLegacyCutoverSeat } from "../src/commands/update-legacy-cutover.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
 import { instanceProjection, serviceInstances, serviceInstanceStore } from "../src/lib/service-instances.js";
