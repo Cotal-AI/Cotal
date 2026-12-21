@@ -4,7 +4,7 @@
  */
 import { channelInAllow, eventChannelPrincipal, patternCovers } from "@cotal-ai/core";
 import type { AccessAction, AccessDecision, AccessObject, AccessPrincipal, AccessQuery, ChannelGap, ChannelRowSet } from "./access-evaluator.js";
-import { patternClosure, payloadHolders, sourcesAt, uniformPattern } from "./access-grants.js";
+import { payloadHolders, relevantClosure, sourcesAt, uniformPattern } from "./access-grants.js";
 import { forbidHits, forbidReaches, forbidRules, principalKey, type Records } from "./access-match.js";
 
 export type Decide = (query: AccessQuery) => AccessDecision;
@@ -68,9 +68,8 @@ function denyUnder(regions: readonly Region[], pattern: string, plugin: boolean)
 type PatternRows = Pick<ChannelRowSet, "patterns" | "deny"> & { readonly gaps: readonly ChannelGap[] };
 
 /** The widest patterns the subject holds whole, each with the regions under it that it is refused. A pattern whose refused regions hold allowed ones has no row and is returned as a gap, and the narrower patterns inside it are taken in its place. */
-function patternRows(records: Records, decide: Decide, subject: AccessPrincipal, action: ChannelGap["action"], names: readonly string[]): PatternRows {
+function patternRows(records: Records, decide: Decide, subject: AccessPrincipal, action: ChannelGap["action"], names: readonly string[], closure: readonly string[]): PatternRows {
   const plugin = records.pluginChannelsEnabled;
-  const closure = patternClosure(records, action);
   const regions = regionsOf(records, decide, subject, action, names, closure);
   let pending = sorted(regions.filter(region => region.allowed && closure.includes(region.pattern)).map(region => region.pattern));
   const patterns: string[] = [], deny: string[] = [], gaps: ChannelGap[] = [];
@@ -110,8 +109,12 @@ function nameRows(records: Records, decide: Decide, subject: AccessPrincipal, ac
   return { exact: sorted(exact), literals: sorted(literals) };
 }
 
-/** The rows of one action, and the patterns the rows cannot hold whole. */
-export function rowsFor(records: Records, decide: Decide, subject: AccessPrincipal, action: ChannelGap["action"], names: readonly string[]): { readonly set: ChannelRowSet; readonly gaps: readonly ChannelGap[] } {
-  const { patterns, deny, gaps } = patternRows(records, decide, subject, action, names);
-  return { set: { ...nameRows(records, decide, subject, action, names, patterns), patterns, deny: sorted([...deny, ...denyRows(records, subject, action, names)]) }, gaps };
+type ActionRows = { readonly kind: "rows"; readonly set: ChannelRowSet; readonly gaps: readonly ChannelGap[] } | { readonly kind: "over-limit" };
+
+/** The rows of one action and the patterns they cannot hold whole, or over-limit when the patterns that matter to the subject pass the limit. */
+export function rowsFor(records: Records, decide: Decide, subject: AccessPrincipal, action: ChannelGap["action"], names: readonly string[]): ActionRows {
+  const closure = relevantClosure(records, subject, action);
+  if (closure.kind === "over-limit") return closure;
+  const { patterns, deny, gaps } = patternRows(records, decide, subject, action, names, closure.patterns);
+  return { kind: "rows", set: { ...nameRows(records, decide, subject, action, names, patterns), patterns, deny: sorted([...deny, ...denyRows(records, subject, action, names)]) }, gaps };
 }

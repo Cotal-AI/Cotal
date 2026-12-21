@@ -1,9 +1,9 @@
 /**
  * Cells for the row compile (SPEC 15.4): the compiled rows are the evaluator's decision, so every cell
  * compiles the records of each state it builds and asserts, inside the cell, that the rows and
- * evaluateAccess agree on every recorded and unrecorded name it touches. Every cell carries its
- * control in the same run, and the one cell that shows a limit of the rows names it and never asserts
- * agreement.
+ * evaluateAccess agree on every recorded and unrecorded name it touches, and that the compile is
+ * complete. Every cell carries its control in the same run. The cells that show a limit of the rows
+ * (88d, 88g) assert a partial compile and name each name on which the rows and evaluateAccess differ.
  *
  *  cell 88   a forbid keeps every widest sub-pattern that the author and the subject hold, and never widens a list
  *  cell 88b  a pattern an author holds through a chain of rules reaches the subject
@@ -11,7 +11,9 @@
  *  cell 88d  the limit: an allowed region inside a refused one inside a held pattern drops the wider pattern
  *  cell 88g  a recorded name in the dropped part keeps its literal row, and a name no record names has none
  *  cell 88e  a pattern is judged at a name of its own region, not at a name of a narrower pattern
- *  cell 88f  the compile refuses more than 256 channel patterns
+ *  cell 88f  a principal that nothing supplies is complete with no allow row beside 257 stored patterns, and one that holds 257 is over-limit
+ *  cell 88h  n patterns that each fix one position meet in 2^n patterns, and the bound is per principal
+ *  cell 88i  the pattern of a rule whose author holds nothing is in the closure and gives no allow row
  *  cell 89   a launch grant keeps its pattern while its spawner is forbidden, and a forbid outside its chain is a deny
  *  cell 90   a forbid names a row for the principals it does not reach, and a forbid on an author removes the pattern it supplies
  *  cell 90b  a forbid on an unrelated principal changes no row of T and C, and a forbid that reaches T removes the name
@@ -22,7 +24,7 @@ import {
   accessInput, addAgent, addPerson, addRule, addTag, agent, agentId, agentObject, agentTags, channelId, channelObject, channelPattern, completeRows, compileInput,
   emptyFixture, launch, person, personId, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
-import { compileChannelRows, evaluateAccess, type AccessQuery, type AccessSelector, type AccessTarget, type ChannelGap, type ChannelRowSet, type ChannelRowsResult } from "../src/access-evaluator.js";
+import { compileChannelRows, evaluateAccess, type AccessPrincipal, type AccessQuery, type AccessSelector, type AccessTarget, type ChannelGap, type ChannelRowSet, type ChannelRowsResult } from "../src/access-evaluator.js";
 import type { Ck } from "./_access-history-live.js";
 
 type Cell = (name: string, body: (ck: Ck) => Promise<void> | void) => Promise<void>;
@@ -430,30 +432,78 @@ function cell90c(ck: Ck): void {
   ck.eq("control: it reads the plugin names and no chat name", decided(f, plugin, PLUGIN_NAMES), [false, false, true, true]);
 }
 
-const LIMIT_MESSAGE = "channel row compile: more than 256 channel patterns";
-
-/** O holds `count` disjoint patterns, and A is O's agent with no rule. */
-function manyPatterns(count: number): { f: Fixture; a: string } {
-  const f = emptyFixture();
-  const o = addPerson(f);
-  for (let i = 0; i < count; i++) standing(f, person(o), "read", { kind: "channel", pattern: `p${i}.>` });
-  return { f, a: addAgent(f, o) };
+/** Gives the principal read on each of the patterns, as standing grants. */
+function holdAll(f: Fixture, who: AccessPrincipal, patterns: readonly string[]): void {
+  for (const pattern of patterns) standing(f, who, "read", { kind: "channel", pattern });
 }
 
-function refusal(make: () => unknown): string | null {
-  try {
-    make();
-    return null;
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+const numbered = (prefix: string, count: number): string[] => Array.from({ length: count }, (_, i) => `${prefix}${i}.>`);
+
+type Many = { readonly f: Fixture; readonly a: string; readonly b: string; readonly b256: string; readonly c: string };
+
+/** O holds 257 disjoint patterns and forbids its agent A the name p0.secret. B holds 257 other patterns and B256 holds 256, each by standing grants, and C holds two. A has no rule and no grant. */
+function many(withBig: boolean): Many {
+  const f = emptyFixture();
+  const o = addPerson(f);
+  holdAll(f, person(o), numbered("p", 257));
+  const a = addAgent(f, o), b = addAgent(f, o), b256 = addAgent(f, o), c = addAgent(f, o);
+  byO(f, o, agentId(a), channelId("p0.secret"), "may-not");
+  if (withBig) {
+    holdAll(f, agent(b), numbered("b", 257));
+    holdAll(f, agent(b256), numbered("d", 256));
   }
+  holdAll(f, agent(c), ["c0.>", "c1.>"]);
+  return { f, a, b, b256, c };
 }
 
 function cell88f(ck: Ck): void {
-  const limit256 = manyPatterns(256), limit257 = manyPatterns(257);
-  ck.eq("control: 256 patterns compile", refusal(() => rowsOf(limit256.f, limit256.a)), null);
-  ck.eq("and the agent, who holds none of them, has no row", shape(rowsOf(limit256.f, limit256.a)), want({}));
-  ck.eq("257 patterns are refused with the stated message", refusal(() => rowsOf(limit257.f, limit257.a)), LIMIT_MESSAGE);
+  const m = many(true);
+  ck.eq("A, whom O's 257 patterns do not reach, compiles complete", compiled(m.f, m.a).kind, "complete");
+  ck.eq("and its read rows hold no allow row, only the deny of the name O forbids it", shape(rowsOf(m.f, m.a)), want({ deny: ["p0.secret"] }));
+  agree(ck, "A, on the name O forbids it and on a name O holds and A does not", m.f, m.a, ["p0.secret", "p0.other"]);
+  ck.eq("control: B, who holds 257 patterns, is over-limit with the limit", compiled(m.f, m.b), { kind: "over-limit", limit: 256 });
+  const at = compiled(m.f, m.b256);
+  ck.eq("control: B256, who holds 256, is complete", at.kind, "complete");
+  ck.eq("and holds all 256", at.kind === "complete" ? at.rows.read.patterns.length : -1, 256);
+  const alone = many(false);
+  ck.eq("C, beside B's refusal, holds its two patterns", [compiled(m.f, m.c).kind, shape(rowsOf(m.f, m.c))], ["complete", want({ patterns: ["c0.>", "c1.>"] })]);
+  ck.eq("control: and holds the same where B and B256 hold nothing", shape(rowsOf(alone.f, alone.c)), shape(rowsOf(m.f, m.c)));
+}
+
+/** n patterns, each with one token `a` at its own position and `*` at every other, so that every subset of them meets in a pattern of its own. */
+const crossing = (n: number): string[] => Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (j === i ? "a" : "*")).join("."));
+
+function cell88h(ck: Ck): void {
+  const f = emptyFixture();
+  const o = addPerson(f);
+  const small = addAgent(f, o), large = addAgent(f, o), none = addAgent(f, o);
+  holdAll(f, agent(small), crossing(7));
+  holdAll(f, agent(large), crossing(9));
+  ck.ok("7 patterns that each fix one position meet in 2^7-1 = 127 patterns, within 256, and 9 in 511, past it", 2 ** 7 - 1 <= 256 && 2 ** 9 - 1 > 256);
+  ck.eq("control: the agent holding 7 compiles complete with those 7 patterns", [compiled(f, small).kind, shape(rowsOf(f, small))], ["complete", want({ patterns: crossing(7).sort() })]);
+  agree(ck, "control: the agent holding 7", f, small, ["a.x.x.x.x.x.x", "x.a.x.a.x.x.x", "a.a.a.a.a.a.a", "x.x.x.x.x.x.x", "a.x.x.x.x.x.x.x", "a.x"]);
+  ck.eq("the agent holding 9 is over-limit with the limit", compiled(f, large), { kind: "over-limit", limit: 256 });
+  ck.eq("an agent that holds none of them beside it compiles complete with no row", [compiled(f, none).kind, shape(rowsOf(f, none))], ["complete", want({})]);
+}
+
+/** T holds y.> by a standing grant and x.> by a rule whose author Q holds nothing, so that the evaluator grants T no x. name. */
+function deadAuthor(extra: number): { f: Fixture; t: string } {
+  const f = emptyFixture();
+  const o = addPerson(f);
+  const t = addAgent(f, o), q = addAgent(f, o);
+  holdAll(f, agent(t), ["y.>", ...numbered("e", extra)]);
+  addRule(f, { who: agentId(t), action: "read", which: channelPattern("x.>"), effect: "may", author: agent(q), authorOwner: o });
+  return { f, t };
+}
+
+function cell88i(ck: Ck): void {
+  const d = deadAuthor(0);
+  ck.eq("T compiles complete with the row of y.> only: the rule of an author who holds nothing gives no allow row", [compiled(d.f, d.t).kind, shape(rowsOf(d.f, d.t))], ["complete", want({ patterns: ["y.>"] })]);
+  agree(ck, "T, on a name under x.> and on one under y.>", d.f, d.t, ["x.a", "y.a"]);
+  ck.eq("evaluateAccess refuses x.a and allows y.a", decided(d.f, d.t, ["x.a", "y.a"]), [false, true]);
+  const full = deadAuthor(255), spare = deadAuthor(254);
+  ck.eq("control: the pattern of that rule is in T's closure, so 256 grants and the rule make 257 patterns", compiled(full.f, full.t), { kind: "over-limit", limit: 256 });
+  ck.eq("control: with one grant fewer the same rule is within the limit", compiled(spare.f, spare.t).kind, "complete");
 }
 
 export async function compileCells(cell: Cell): Promise<void> {
@@ -463,7 +513,9 @@ export async function compileCells(cell: Cell): Promise<void> {
   await cell("cell 88d the named limit: an allowed region inside a refused one inside a held pattern drops the wider pattern", cell88d);
   await cell("cell 88g a recorded name in the dropped part keeps its literal row and an unrecorded one has none", cell88g);
   await cell("cell 88e a pattern is judged at a name of its own region and not at a name of a narrower pattern", cell88e);
-  await cell("cell 88f the compile refuses more than 256 channel patterns", cell88f);
+  await cell("cell 88f a principal that nothing supplies compiles complete beside 257 stored patterns, and one that holds 257 is over-limit", cell88f);
+  await cell("cell 88h n patterns that each fix one position meet in 2^n patterns, and a principal they all matter to is over-limit", cell88h);
+  await cell("cell 88i the pattern of a rule whose author holds nothing is in the closure and gives no allow row", cell88i);
   await cell("cell 89 a launch grant keeps its pattern while its spawner is forbidden and a forbid outside its chain is a deny", cell89);
   await cell("cell 90 a forbid on a new exact channel changes no row of the principals it does not reach", cell90);
   await cell("cell 90b a forbid on an unrelated principal changes no row of T and C, and a forbid that reaches T removes the name", cell90b);

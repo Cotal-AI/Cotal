@@ -1,7 +1,7 @@
 import { actionCovers, actionKey, isCall, isRegistered } from "./access-call.js";
 import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule, AccessSelector } from "./access-evaluator.js";
 import {
-  forbids, isLive, meetPattern, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
+  forbidReaches, forbidRules, forbids, isLive, meetPattern, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
   type Eligible, type Records,
 } from "./access-match.js";
 
@@ -13,8 +13,8 @@ export type Supplier = { readonly rule: AccessRule; readonly eligible: Eligible 
 
 const noTags: Eligible = () => false;
 
-/** The most channel patterns one compile builds rows from. */
-const CLOSURE_LIMIT = 256;
+/** The most channel patterns the compile of one principal builds rows from. Provisional. */
+export const CLOSURE_LIMIT = 256;
 
 function everyone(records: Records): AccessPrincipal[] {
   return [
@@ -161,27 +161,65 @@ const selectorPattern = (which: AccessSelector): string | undefined => ("pattern
 /** The pattern a rule supplies as a whole, or none for a rule with a channel-side condition or `same`. */
 export const uniformPattern = (rule: AccessRule): string | undefined => (rule.same === undefined ? selectorPattern(rule.which) : undefined);
 
-/** The channel patterns the records name for the action, and every pattern that two of them share, so that a region the patterns tell apart is itself a pattern of the list. A region that an exact ID or a tag condition makes is not in the list: the row pass judges those by name. Refuses a list longer than `CLOSURE_LIMIT`. */
-export function patternClosure(records: Records, action: AccessAction): string[] {
-  const plugin = records.pluginChannelsEnabled;
+/** Holds for everyone, so that a walk that asks `supplyingGrants` and `supplyingRules` finds every grant and rule that could supply a principal, a superset of what `holders` finds. */
+const anyone: Holds = () => true;
+
+type Walked = { readonly patterns: readonly (string | undefined)[]; readonly next: readonly AccessPrincipal[] };
+
+/** The patterns that can supply `who` the action or forbid it, and the principals whose own access those suppliers rest on. A principal nothing supplies gives neither. */
+function walkStep(records: Records, who: AccessPrincipal, action: AccessAction): Walked {
+  const grants = supplyingGrants(records, anyone, who, action);
+  const rules = supplyingRules(records, anyone, who, action);
+  if (grants.length === 0 && rules.length === 0) return { patterns: [], next: [] };
+  const spawner = grants.length > 0 ? spawnerOf(records, who) : undefined;
+  const tagged = records.assignments.get(principalKey(who)) ?? [];
+  const next: AccessPrincipal[] = spawner === undefined ? [] : [spawner];
+  for (const { rule, eligible } of rules) next.push(rule.author, ...tagged.filter(eligible).map(assignment => assignment.addedBy));
+  if (rules.length > 0 && who.kind === "agent") next.push({ kind: "person", id: ownerOf(records, who) });
+  const forbidden = forbidRules(records, who, action).filter(forbid => forbidReaches(records, forbid));
+  return {
+    patterns: [...grants.map(grant => selectorPattern(grant.which)), ...rules.map(({ rule }) => uniformPattern(rule)), ...forbidden.map(({ rule }) => uniformPattern(rule))],
+    next,
+  };
+}
+
+/** The patterns of the grants and rules that can supply `subject` the action, through its authors, owners, spawners and tag writers, and of the forbids that reach any of them. Undefined once there are more than `CLOSURE_LIMIT`. */
+function supplyPatterns(records: Records, subject: AccessPrincipal, action: AccessAction): Set<string> | undefined {
   const named = new Set<string>();
-  for (const grant of records.grants) if (actionCovers(grant.action, action)) addPattern(named, selectorPattern(grant.which));
-  for (const rule of records.rules) if (actionCovers(rule.action, action)) addPattern(named, uniformPattern(rule));
+  const queue: AccessPrincipal[] = [subject];
+  const seen = new Set([principalKey(subject)]);
+  for (const who of queue) {
+    const { patterns, next } = walkStep(records, who, action);
+    for (const pattern of patterns) {
+      if (pattern === undefined) continue;
+      named.add(pattern);
+      if (named.size > CLOSURE_LIMIT) return undefined;
+    }
+    for (const principal of next) if (!seen.has(principalKey(principal))) {
+      seen.add(principalKey(principal));
+      queue.push(principal);
+    }
+  }
+  return named;
+}
+
+/** The closure of one principal's patterns, or the refusal of a list past `CLOSURE_LIMIT`. */
+type Closure = { readonly kind: "closure"; readonly patterns: string[] } | { readonly kind: "over-limit" };
+
+/** The channel patterns that can matter to `subject` for the action, and every pattern that two of them share, so that a region the patterns tell apart is itself a pattern of the list. A region that an exact ID or a tag condition makes is not in the list: the row pass judges those by name. Stops as soon as the list would pass `CLOSURE_LIMIT`. */
+export function relevantClosure(records: Records, subject: AccessPrincipal, action: AccessAction): Closure {
+  const named = supplyPatterns(records, subject, action);
+  if (named === undefined) return { kind: "over-limit" };
+  const plugin = records.pluginChannelsEnabled;
   const closure = [...named].sort();
   for (let i = 0; i < closure.length; i++) {
     for (let j = 0; j < i; j++) {
       const meet = meetPattern(closure[i], closure[j], plugin);
       if (meet !== undefined && !closure.includes(meet)) closure.push(meet);
-      if (closure.length > CLOSURE_LIMIT) throw new Error(`channel row compile: more than ${CLOSURE_LIMIT} channel patterns`);
+      if (closure.length > CLOSURE_LIMIT) return { kind: "over-limit" };
     }
   }
-  return closure.sort();
-}
-
-function addPattern(into: Set<string>, pattern: string | undefined): void {
-  if (pattern === undefined) return;
-  into.add(pattern);
-  if (into.size > CLOSURE_LIMIT) throw new Error(`channel row compile: more than ${CLOSURE_LIMIT} channel patterns`);
+  return { kind: "closure", patterns: closure.sort() };
 }
 
 /** The grants and rules that give `who` the action on this one object, read against the holders `evaluateAccess` finds for it. */
