@@ -17,7 +17,8 @@ export type HomeRead = { readonly held: HeldLock } | { readonly dryRun: true };
 
 /** Whether the daemon home, read now, holds nothing but its lock. With the held lock, its single entry must be that lock,
  *  which inspectLock reads active with the held nonce. In the dry run it may be absent or empty, or its single entry the
- *  lock, which inspectLock reads stale or active. An entry inspectLock reads absent, or an inspectLock that throws, is not. */
+ *  lock, which inspectLock reads stale; a lock a live process holds is not, since the real install could not take it. An
+ *  entry inspectLock reads absent, or an inspectLock that throws, is not either. */
 function homeLost(state: string, read: HomeRead): boolean {
   let entries: string[];
   try { entries = readdirSync(state); }
@@ -27,7 +28,7 @@ function homeLost(state: string, read: HomeRead): boolean {
   let lock: LockInspection;
   try { lock = inspectLock(join(state, "service-repair.lock")); } catch { return false; }
   if ("held" in read) return lock.state === "active" && lock.owner.nonce === read.held.nonce;
-  return lock.state === "stale" || lock.state === "active";
+  return lock.state === "stale";
 }
 
 /** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`homeRead`), it is also

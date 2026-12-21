@@ -155,6 +155,14 @@ try {
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
 
+  /** A child that takes service-repair.lock through the shipped acquireLock and keeps it until its stdin ends. */
+  const holdLock = async () => {
+    const holder = spawn(process.execPath, ["--input-type=module", "-e", `import { acquireLock } from "@cotal-ai/core";
+const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); process.stdin.resume(); process.stdin.on("end", () => { held.release(); process.exit(0); });`, lockPath],
+      { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["pipe", "pipe", "inherit"] });
+    await new Promise<void>((resolve, reject) => { holder.stdout!.once("data", () => resolve()); holder.once("exit", code => reject(new Error(`the lock holder exited ${code}`))); });
+    return { pid: holder.pid!, release: async () => { holder.stdin!.end(); await once(holder, "exit"); } };
+  };
   // The home's lock entry: the dry run and the real install side by side, the same outcome from each.
   const lockPath = join(home, "service-repair.lock");
   const outside = join(root, "garbled");
@@ -194,26 +202,56 @@ try {
       assert.deepEqual(readdirSync(home).sort(), entries, `${row.name}: the home's entries are unchanged`);
     }
   }
-  assert.equal(rows.length, 7, "seven lock-entry rows");
+  // The eighth row, a live holder: the dry run alone, since the real install would wait out acquireLock's 300 s default.
+  {
+    empty();
+    const holder = await holdLock();
+    try {
+      const entries = readdirSync(home).sort();
+      const dry = call("install", "--dry-run");
+      console.log(`  ROW a live holder | dry run: ${answer(dry)} | real install: not run | receipt: ${existsSync(receipt) ? "written" : "absent"}`);
+      assert.equal(dry.error?.code, "CONFLICT", `a live holder, dry run: ${JSON.stringify(dry)}`);
+      assert.equal(dry.error?.message, conflict, "a live holder, dry run");
+      assert.equal(existsSync(receipt), false, "a live holder: the receipt stays absent");
+      assert.deepEqual(readdirSync(home).sort(), entries, "a live holder: the home's entries are unchanged");
+    } finally { await holder.release(); }
+  }
+  assert.equal(rows.length + 1, 8, "eight lock-entry rows");
   empty();
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
 
-  // A held service-repair.lock: startup recovery's put-back gives up after its wait and leaves the receipt where it was.
+  // Startup recovery cannot take the repair lock while another process holds it: it throws the lock's own refusal, parks
+  // nothing while it runs, and leaves the receipt as it was.
   {
     const before = readFileSync(receipt);
-    const holder = spawn(process.execPath, ["--input-type=module", "-e", `import { acquireLock } from "@cotal-ai/core";
-const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); process.stdin.resume(); process.stdin.on("end", () => { held.release(); process.exit(0); });`, lockPath],
-      { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["pipe", "pipe", "inherit"] });
-    await new Promise<void>((resolve, reject) => { holder.stdout!.once("data", () => resolve()); holder.once("exit", code => reject(new Error(`the lock holder exited ${code}`))); });
-    const reconcile = spawnSync(process.execPath, ["--input-type=module", "-e", `import { withNativeStartupRecoveryReconcile } from ${JSON.stringify(new URL("../dist/daemon/startup-recovery.js", import.meta.url).href)};
+    const parked = join(home, "service-startup-recovery.json");
+    const holder = await holdLock();
+    let parkedSeen = 0, polls = 0;
+    try {
+      const reconcile = spawn(process.execPath, ["--input-type=module", "-e", `import { withNativeStartupRecoveryReconcile } from ${JSON.stringify(new URL("../dist/daemon/startup-recovery.js", import.meta.url).href)};
 try { await withNativeStartupRecoveryReconcile(async () => "ran", { stateDir: process.argv[1], env: { COTAL_DAEMON_NATIVE_SERVICE: "1" } }); process.stdout.write("ran"); }
-catch (error) { process.stdout.write("threw"); }`, home], { encoding: "utf8", timeout: 30_000 });
-    holder.stdin!.end();
-    await once(holder, "exit");
-    assert.equal(reconcile.stdout, "threw", `the put-back gives up while the lock is held: ${reconcile.stdout} ${reconcile.stderr}`);
+catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? error.message : String(error))); }`, home], { stdio: ["ignore", "pipe", "ignore"] });
+      let out = "";
+      reconcile.stdout!.on("data", (chunk: Buffer) => { out += chunk; });
+      const exited = once(reconcile, "exit");
+      let running = true;
+      void exited.then(() => { running = false; });
+      while (running) {
+        polls++;
+        if (existsSync(parked)) parkedSeen++;
+        await delay(50);
+      }
+      await exited;
+      const message = JSON.parse(out) as string;
+      const expected = `the daemon service lock is held by a live process (pid ${holder.pid}) and did not release within 5s`;
+      console.log(`  STARTUP threw=${message.startsWith(expected) ? 1 : 0} parked_seen=${parkedSeen} polls_above_0=${polls > 0 ? 1 : 0} parked_after=${existsSync(parked) ? 1 : 0} receipt_same=${readFileSync(receipt).equals(before) ? 1 : 0}`);
+      assert.ok(message.startsWith(expected), `startup recovery throws the lock's own refusal: ${message}`);
+      assert.ok(polls > 0, "the parked file was polled while the call ran");
+      assert.equal(parkedSeen, 0, "no parked receipt exists while the call runs");
+    } finally { await holder.release(); }
+    assert.equal(existsSync(parked), false, "no parked receipt exists afterwards");
     assert.ok(readFileSync(receipt).equals(before), "the receipt is byte for byte as before");
-    assert.equal(existsSync(join(home, "service-startup-recovery.json")), false, "no parked receipt exists afterwards");
   }
 
   const restored = call("status");
