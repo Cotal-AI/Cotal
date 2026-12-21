@@ -36,6 +36,7 @@
   "auth-http:/manager-service-authority/verify-enrollment": "internal:manager enrollment verification the manager calls",
   "auth-http:/service-endpoint-authority": "internal:service endpoint authority a serving service calls to register, activate and renew",
   "auth-http:/service-endpoint-host": "current:service-endpoint",
+  "auth-http:/service-management": "internal:private embedding route for service owner appointments and delegated caller management",
   "auth-http:/tool-result-consent/issue": "internal:loopback host door that signs one tool-result consent for the host",
   "auth-http:/tool-result-human-proof/verify": "internal:loopback host door that decides one signed human proof for the host session",
   "cli:__complete": "internal:stable completion protocol entry that installed stubs call",
