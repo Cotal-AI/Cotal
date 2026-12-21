@@ -39,6 +39,9 @@ export const LINUX_UPDATE_SENTENCES: Readonly<Record<string, string>> = {
   unconfirmed: "Cotal couldn\u2019t confirm whether the update finished. It may have changed the installed Cotal.",
 };
 
+/** What the command says of a run whose record stopped before the install stage: it never reached the install command. */
+export const LINUX_UPDATE_STOPPED_BEFORE_INSTALL = "The update stopped before installing. It didn\u2019t change the installed Cotal.";
+
 /** The sentence for each failure code a run can end with, as the shared cases give them. */
 export const LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>> = {
   signature: "Cotal couldn\u2019t verify the update.",
@@ -224,11 +227,14 @@ export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: 
     case "did-not-run":
       // A run still waiting at the updater's own lock: it never started an install.
       return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_FAILURE_SENTENCES.unsupported! };
+    case "stopped-before-install":
+      // A run that stopped while running before stage install: changed is maybe only from there, so it changed nothing.
+      return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_STOPPED_BEFORE_INSTALL };
     case "administrator-refused":
       return { outcome: "refused", code: "PERMISSION_DENIED", message: LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!,
         remedy: LINUX_UPDATE_REFUSAL_REMEDIES["administrator-refused"]! };
     default:
-      // unproven, unreadable, unrecognized, unconfirmed, unknown, in-progress, stopped-before-install.
+      // unproven, unreadable, unrecognized, unconfirmed, unknown, in-progress.
       return unconfirmed();
   }
 }

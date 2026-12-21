@@ -53,6 +53,9 @@
  *      with the unit then read as failed: the update didn't start, exit 5, not the unconfirmed sentence;
  *  W2  control: the same with the run past the lock (running at install, changed maybe): unknown, exit 3, the unconfirmed sentence;
  *  W3  control: the same waiting run but changed maybe, which is not a run the record allows: unknown, exit 3, unconfirmed;
+ *  W4  a plain install whose start leaves its run running at stage check, changed no, outcome and ended null, and exits 1, with
+ *      the unit then read as failed: the update stopped before installing, exit 5, not the unconfirmed sentence;
+ *  W5  control: the same run but changed maybe, which the record allows only at stage install: unknown, exit 3, unconfirmed;
  *  J1  a check unit already activating while the runs folder cannot be listed (the suite's own runs/ made unreadable for this cell
  *      only, and restored before cleanup): no start, unknown (exit 3) with the unconfirmed sentence, never a refusal, no npm;
  * Over every run:
@@ -78,7 +81,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 32;
+const EXPECTED_CELLS = 34;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -236,6 +239,8 @@ const names = {
   w1: "a plain install whose run is left waiting at the lock, its unit failed, says the update didn't start, exit 5",
   w2: "a plain install whose run is left past the lock, its unit failed, stays unknown, exit 3",
   w3: "a plain install whose waiting run says changed maybe, its unit failed, stays unknown, exit 3",
+  w4: "a plain install whose run stopped at the check stage, its unit failed, says the update stopped before installing, exit 5",
+  w5: "a plain install whose run at the check stage says changed maybe, its unit failed, stays unknown, exit 3",
   j1: "a check unit already activating whose runs folder cannot be listed gets no start and ends unknown, not refused",
   a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
@@ -261,6 +266,7 @@ const unendedRun = (id: string, state: "waiting" | "running", stage: string, cha
   changed, installedBefore: "0.206.0", candidate: state === "waiting" ? null : "0.207.0", installedAfter: null, resolvedBy: null, ended: null,
 });
 const DIDNT_START = "The update didn\u2019t start.";
+const STOPPED_BEFORE = "The update stopped before installing. It didn\u2019t change the installed Cotal.";
 /** Whether the packaged run stopped short of the CLI's own registry check and of npm. */
 const stayedInPackage = (r: Run): boolean => r.npmCalls === 0 && !r.output.includes(REGISTRY_CHECK);
 /** The state folder is this suite's only when root made it for this account in a disposable container and said so. */
@@ -381,22 +387,24 @@ try {
     else cell(name, quiet && failedStart.status === 3 && failedStart.output.includes(UNCONFIRMED));
   }
   // A start whose run is left as the worker leaves it when its wait for the install lock runs out, or killed there: the unit failed.
-  for (const [key, file, expect] of [
-    ["w1", unendedRun("1".repeat(32), "waiting", "lock", "no"), "didnt-start"],
-    ["w2", unendedRun("2".repeat(32), "running", "install", "maybe"), "unknown"],
-    ["w3", unendedRun("3".repeat(32), "waiting", "lock", "maybe"), "unknown"],
+  for (const [key, id, file, expect] of [
+    ["w1", "1".repeat(32), unendedRun("1".repeat(32), "waiting", "lock", "no"), "didnt-start"],
+    ["w2", "2".repeat(32), unendedRun("2".repeat(32), "running", "install", "maybe"), "unknown"],
+    ["w3", "3".repeat(32), unendedRun("3".repeat(32), "waiting", "lock", "maybe"), "unknown"],
+    ["w4", "4".repeat(32), unendedRun("4".repeat(32), "running", "check", "no"), "stopped-before"],
+    ["w5", "5".repeat(32), unendedRun("5".repeat(32), "running", "check", "maybe"), "unknown"],
   ] as const) {
     const name = names[key];
     if (!needState(name)) continue;
     setState(false);
-    const id = key === "w1" ? "1".repeat(32) : key === "w2" ? "2".repeat(32) : "3".repeat(32);
     const left = run(bundleEntry, ["update", "--self"], 1, false, "valid", { unitState: "failed", runFile: { name: `${id}.json`, text: file } });
     allRuns.push(left);
     line(`package_owned_run_left_${key}`, left);
     if (left.status === null) { notReached(name, "the run did not end"); continue; }
     const quiet = starts(left) === 1 && left.recordsAfter === 0 && stayedInPackage(left);
     if (expect === "didnt-start") cell(name, quiet && left.status === 5 && left.output.includes(DIDNT_START) && !left.output.includes(UNCONFIRMED));
-    else cell(name, quiet && left.status === 3 && left.output.includes(UNCONFIRMED) && !left.output.includes(DIDNT_START));
+    else if (expect === "stopped-before") cell(name, quiet && left.status === 5 && left.output.includes(STOPPED_BEFORE) && !left.output.includes(UNCONFIRMED));
+    else cell(name, quiet && left.status === 3 && left.output.includes(UNCONFIRMED) && !left.output.includes(DIDNT_START) && !left.output.includes(STOPPED_BEFORE));
   }
   if (needState(names.o1)) {
     setState(true);

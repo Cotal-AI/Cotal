@@ -18,8 +18,8 @@
  *  R2  RED: each `reconcile` case reads its expected word through reconcileRun;
  *  R3  RED: each `attribution` case reads its expected word, run and newest run through attributeStart;
  *  R4  RED: each reading gives exactly its outcome, error code and exit: installed 0, up to date 0, newer available on a check 0,
- *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, a run still waiting at the updater's lock 5,
- *      anything else unproven 3, an administrator's refusal PERMISSION_DENIED 2; every row's error code is compared exactly, an
+ *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, a run still waiting at the updater's lock or
+ *      stopped before stage install 5, anything else unproven 3, an administrator's refusal PERMISSION_DENIED 2; every row's error code is compared exactly, an
  *      absent one included;
  *  R5  RED: the entry's sentences for the reading words it uses, its refusal sentences and its refusal remedy equal the shared
  *      cases' `sentences`, `failureSentences`, `refusalSentences` and `refusalRemedies`, word for word;
@@ -159,10 +159,11 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
     { label: "unreadable", reading: { reading: "unreadable" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "unconfirmed", reading: { reading: "unconfirmed" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "administrator_refused", reading: { reading: "administrator-refused" }, outcome: "refused", code: "PERMISSION_DENIED", exit: 2 },
-    // A run still waiting at the updater's own lock never started an install; the other readings that prove nothing stay unknown.
+    // A run still waiting at the updater's own lock, or stopped before stage install, never started an install; the other
+    // readings that prove nothing stay unknown.
     { label: "did_not_run", reading: { reading: "did-not-run" }, outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
     { label: "in_progress", reading: { reading: "in-progress" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
-    { label: "stopped_before_install", reading: { reading: "stopped-before-install" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
+    { label: "stopped_before_install", reading: { reading: "stopped-before-install" }, outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
   ];
 }
 

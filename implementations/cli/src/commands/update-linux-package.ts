@@ -207,18 +207,18 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
     : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
   const { reading, file } = attributed(mode, { names, unit }, startExit);
   if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
-  const waiting = reading.reading === "unproven" ? waitingRun(rt, mode, names) : undefined;
-  if (waiting) return report(presentation, mode, waiting, resultOf(waiting));
+  const unstarted = reading.reading === "unproven" ? unstartedRun(rt, mode, names) : undefined;
+  if (unstarted) return report(presentation, mode, unstarted, resultOf(unstarted));
   report(presentation, mode, reading, resultOf(reading, file, pointers()));
 }
 
 /**
- * A start whose one new run of this mode never got past the updater's own lock: its unit, read now, is not running it, and its
- * file, read again after the unit, still says waiting. The worker writes its waiting record before it takes the lock and its
- * running record as soon as it holds it, so a file still waiting changed nothing. Undefined for every other state, which keeps its
- * reading.
+ * A start whose one new run of this mode stopped before the install stage: its unit, read now, is not running it, and its file,
+ * read again after the unit, still says waiting (it never got past the updater's own lock) or running before stage install. The
+ * worker writes its waiting record before it takes the lock, a running record at each stage, and changed maybe only from stage
+ * install, so either changed nothing. Undefined for every other state, which keeps its reading.
  */
-function waitingRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: readonly string[]): LinuxUpdateReading | undefined {
+function unstartedRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: readonly string[]): LinuxUpdateReading | undefined {
   const after = runsNow();
   if (after === undefined) return undefined;
   const own = after.files.filter(isRun).filter(file => file.mode === mode && !before.includes(`${file.run}.json`));
@@ -231,7 +231,7 @@ function waitingRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: readonl
     const file = JSON.parse(text) as RunFile;
     if (file.state === "ended") return undefined;
     const reading = reconcileRun(file, unit);
-    return reading.reading === "did-not-run" ? reading : undefined;
+    return reading.reading === "did-not-run" || reading.reading === "stopped-before-install" ? reading : undefined;
   } catch { return undefined; }
 }
 
