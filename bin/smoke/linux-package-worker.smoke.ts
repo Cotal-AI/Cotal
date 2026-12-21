@@ -214,13 +214,15 @@
  *      other answer) and took the lock only after the holder's last step. The check exits 0 and ends newer-available. The
  *      narrowing cannot revoke a descriptor opened before it; the holder's exit ends the wait.
  * The order of the narrowing and the open. A chmod stand-in at /usr/sbin/chmod, ahead of the real /usr/bin/chmod on the worker's
- * own PATH, logs each call whose last argument is the lock, with whether the calling worker then holds a descriptor on the lock
- * (from /proc/<worker>/fd), and runs the real chmod. The chown before each chmod is not logged. Predictions, as literals:
- *  W102: with a 0644 lock left by an earlier worker, a check exits 0 and ends newer-available; the stand-in logged 2 calls on
- *      the lock, the first with no descriptor open and the second with one open; the lock reads `600 root:root` and is the
+ * own PATH, logs each call whose last argument is the lock as `<open>:<before>><after>`: whether the calling worker then holds a
+ * descriptor on the lock (from /proc/<worker>/fd), and the lock's octal mode just before and just after the real chmod, which it
+ * runs and whose exit status it returns. The chown before each chmod is not logged. Predictions, as literals:
+ *  W102: with a 0644 lock left by an earlier worker, a check exits 0 and ends newer-available; the stand-in logged
+ *      `no:644>600,yes:600>600`: the first call, before the open, narrowed the lock from 644 (the cell's own control, showing
+ *      the reading sees a mode not yet narrowed), and the second found it already 600; the lock reads `600 root:root` and is the
  *      same file;
- *  W103 control: with no lock before the run, a check exits 0 and ends newer-available; the stand-in logged 1 call on the lock,
- *      with a descriptor open; the lock reads `600 root:root`.
+ *  W103 control: with no lock before the run, a check exits 0 and ends newer-available; the stand-in logged `yes:600>600`: one
+ *      call, after the open, on the lock the open created 600; the lock reads `600 root:root`.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
