@@ -57,7 +57,8 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -119,7 +120,14 @@ try {
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
   // The home emptied, so the folder stays and holds nothing: both recover. Its control adds one unrelated file: both refuse.
-  const empty = () => { for (const entry of readdirSync(home)) rmSync(join(home, entry), { recursive: true }); };
+  // A mode-000 entry is made removable first; a symlink is removed as itself.
+  const empty = () => {
+    for (const entry of readdirSync(home)) {
+      const path = join(home, entry), stat = lstatSync(path);
+      if (stat.isFile()) chmodSync(path, 0o600);
+      rmSync(path, { recursive: true });
+    }
+  };
   empty();
   writeFileSync(join(home, "kept.txt"), "state\n");
   const heldDry = call("install", "--dry-run"), held = call("install");
@@ -133,6 +141,67 @@ try {
   assert.equal(call("install", "--dry-run").result?.recovered, true);
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
+
+  // The home's lock entry: the dry run and the real install side by side, the same outcome from each.
+  const lockPath = join(home, "service-repair.lock");
+  const outside = join(root, "garbled");
+  writeFileSync(outside, "not json\n");
+  const unreadable = (code: string) => `advisory lock path ${lockPath} is unreadable (${code}) - remove the stray file or directory there and retry`;
+  // `lockRefusal`: the real install refuses at taking the lock, before any plan, with the lock's own message.
+  const rows: { name: string; make: () => void; recovers: boolean; lockRefusal?: string; after?: () => void }[] = [
+    { name: "a directory at the lock", make: () => mkdirSync(lockPath), recovers: false, lockRefusal: unreadable("EISDIR") },
+    { name: "a mode-000 file at the lock", make: () => { writeFileSync(lockPath, "x"); chmodSync(lockPath, 0); }, recovers: false, lockRefusal: unreadable("EACCES") },
+    { name: "a garbled file at the lock", make: () => writeFileSync(lockPath, "not json\n"), recovers: true,
+      after: () => assert.ok(readdirSync(home).every(entry => !existsSync(join(home, entry)) || lstatSync(join(home, entry)).isDirectory()
+        || readFileSync(join(home, entry), "utf8") !== "not json\n"), "the reclaimed garbled entry is gone") },
+    { name: "a symlink at the lock to a garbled file", make: () => symlinkSync(outside, lockPath), recovers: true,
+      after: () => assert.equal(lstatSync(lockPath, { throwIfNoEntry: false })?.isSymbolicLink() ?? false, false, "no symlink is left at the lock") },
+    { name: "a .tmp leftover", make: () => writeFileSync(join(home, "service-repair.lock.0123456789abcdef.tmp"), "x"), recovers: false },
+    { name: "a .reclaim leftover", make: () => writeFileSync(join(home, "service-repair.lock.reclaim"), "x"), recovers: false },
+    { name: "a parked startup receipt", make: () => writeFileSync(join(home, "service-startup-recovery.json"), "{}\n"), recovers: false },
+  ];
+  const answer = (r: ReturnType<typeof call>) => r.result?.recovered === true ? "recovered" : `${r.error?.code}: ${r.error?.message}`;
+  for (const row of rows) {
+    empty();
+    row.make();
+    const entries = readdirSync(home).sort();
+    const dry = call("install", "--dry-run"), real = call("install");
+    console.log(`  ROW ${row.name} | dry run: ${answer(dry)} | real install: ${answer(real)} | receipt: ${existsSync(receipt) ? "written" : "absent"}`);
+    if (row.recovers) {
+      assert.equal(dry.result?.recovered, true, `${row.name}, dry run: ${JSON.stringify(dry)}`);
+      assert.equal(real.result?.recovered, true, `${row.name}, real install: ${JSON.stringify(real)}`);
+      assert.ok(existsSync(receipt), `${row.name}: the receipt is written`);
+      row.after?.();
+    } else {
+      assert.equal(dry.error?.code, "CONFLICT", `${row.name}, dry run: ${JSON.stringify(dry)}`);
+      assert.equal(dry.error?.message, conflict, `${row.name}, dry run`);
+      assert.equal(real.error?.code, row.lockRefusal ? "OPERATION_UNKNOWN" : "CONFLICT", `${row.name}, real install: ${JSON.stringify(real)}`);
+      assert.equal(real.error?.message, row.lockRefusal ?? conflict, `${row.name}, real install`);
+      assert.equal(existsSync(receipt), false, `${row.name}: the receipt stays absent`);
+      assert.deepEqual(readdirSync(home).sort(), entries, `${row.name}: the home's entries are unchanged`);
+    }
+  }
+  assert.equal(rows.length, 7, "seven lock-entry rows");
+  empty();
+  assert.equal(call("install").result?.recovered, true);
+  assert.ok(existsSync(receipt));
+
+  // A held service-repair.lock: startup recovery's put-back gives up after its wait and leaves the receipt where it was.
+  {
+    const before = readFileSync(receipt);
+    const holder = spawn(process.execPath, ["--input-type=module", "-e", `import { acquireLock } from "@cotal-ai/core";
+const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); process.stdin.resume(); process.stdin.on("end", () => { held.release(); process.exit(0); });`, lockPath],
+      { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["pipe", "pipe", "inherit"] });
+    await new Promise<void>((resolve, reject) => { holder.stdout!.once("data", () => resolve()); holder.once("exit", code => reject(new Error(`the lock holder exited ${code}`))); });
+    const reconcile = spawnSync(process.execPath, ["--input-type=module", "-e", `import { withNativeStartupRecoveryReconcile } from ${JSON.stringify(new URL("../dist/daemon/startup-recovery.js", import.meta.url).href)};
+try { await withNativeStartupRecoveryReconcile(async () => "ran", { stateDir: process.argv[1], env: { COTAL_DAEMON_NATIVE_SERVICE: "1" } }); process.stdout.write("ran"); }
+catch (error) { process.stdout.write("threw"); }`, home], { encoding: "utf8", timeout: 30_000 });
+    holder.stdin!.end();
+    await once(holder, "exit");
+    assert.equal(reconcile.stdout, "threw", `the put-back gives up while the lock is held: ${reconcile.stdout} ${reconcile.stderr}`);
+    assert.ok(readFileSync(receipt).equals(before), "the receipt is byte for byte as before");
+    assert.equal(existsSync(join(home, "service-startup-recovery.json")), false, "no parked receipt exists afterwards");
+  }
 
   const restored = call("status");
   assert.equal(restored.result?.pid, daemon.pid, `restored service status: ${JSON.stringify(restored)}`);

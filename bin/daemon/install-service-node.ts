@@ -1,5 +1,6 @@
 import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { inspectLock, type HeldLock, type LockInspection } from "@cotal-ai/core";
 import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace";
 import type { DaemonPaths } from "./endpoint.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
@@ -11,18 +12,27 @@ export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   if (isLinuxServiceNode(state, node)) retainLinuxServiceNode(state, node);
 }
 
-/** The install lock's own files: the lock, its reclaim sentinel and its temporary publish names (packages/core advisory-lock). */
-const LOCK_FILES = /^service-repair\.lock(?:\.reclaim|\.[0-9a-f]{16}\.tmp)?$/;
+/** Which plan reads the home: the real install with the lock it holds, or the dry run with none. */
+export type HomeRead = { readonly held: HeldLock } | { readonly dryRun: true };
 
-/** Whether the daemon home is absent or holds nothing but the install lock's own files, read now. */
-function homeLost(state: string): boolean {
-  try { return readdirSync(state).every(entry => LOCK_FILES.test(entry)); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
+/** Whether the daemon home, read now, holds nothing but its lock. With the held lock, its single entry must be that lock,
+ *  which inspectLock reads active with the held nonce. In the dry run it may be absent or empty, or its single entry the
+ *  lock, which inspectLock reads stale or active. An entry inspectLock reads absent, or an inspectLock that throws, is not. */
+function homeLost(state: string, read: HomeRead): boolean {
+  let entries: string[];
+  try { entries = readdirSync(state); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "dryRun" in read; throw error; }
+  if (entries.length === 0) return "dryRun" in read;
+  if (entries.length !== 1 || entries[0] !== "service-repair.lock") return false;
+  let lock: LockInspection;
+  try { lock = inspectLock(join(state, "service-repair.lock")); } catch { return false; }
+  if ("held" in read) return lock.state === "active" && lock.owner.nonce === read.held.nonce;
+  return lock.state === "stale" || lock.state === "active";
 }
 
-/** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`planned`), it is also
- *  tolerated when the home holds nothing but the install lock's own files; any other entry is state, and it is refused. */
-export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, planned = false): T {
+/** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`homeRead`), it is also
+ *  tolerated when the home holds nothing but its lock, as homeLost reads it; any other entry is state, and it is refused. */
+export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, homeRead?: HomeRead): T {
   const recoveredSource = readLocalRecordSource(unitPath, 64 * 1024, true)?.toString("utf8");
   if (!recoveredSource) throw new Error("the surviving daemon source could not be read");
   const existingNode = recordedSystemdArgv(recoveredSource)[0]!;
@@ -31,7 +41,7 @@ export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, ren
   if (retained && retained !== linuxServiceNodePath(state)) throw new Error("the retained service runtime does not match this Node");
   if (retained) {
     try { verifyLinuxServiceNode(state, retained); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT" || (existsSync(state) && !(planned && homeLost(state)))) throw error; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT" || (existsSync(state) && !(homeRead && homeLost(state, homeRead)))) throw error; }
   }
   return rendered;
 }

@@ -21,7 +21,7 @@ import { checkWindowsRecordedUnit } from "./ownership-win32.js";
 import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic } from "@cotal-ai/core";
+import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic, type HeldLock } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { checkDir, daemonUnitName, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
@@ -35,7 +35,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram } from "./install-service-node.js";
+import { recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram, type HomeRead } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -330,7 +330,7 @@ function nativeInstallPlan(service: NativeService, paths: DaemonPaths, daemonHom
 }
 
 /** Everything `install` would do, with no effect: the unit it would write and, on Linux, the linger it needs. */
-export function planInstall(paths: DaemonPaths, daemonHome: string | undefined): InstallPlan {
+export function planInstall(paths: DaemonPaths, daemonHome: string | undefined, held?: HeldLock): InstallPlan {
   const service = nativeService();
   if (service) {
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = nativeInstallPlan(service, paths, daemonHome);
@@ -351,7 +351,7 @@ export function planInstall(paths: DaemonPaths, daemonHome: string | undefined):
   try { lstatSync(rendered.unitPath); present = true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `${rendered.unitPath} could not be inspected; no absent unit was inferred`); }
   if (present) {
-    const recovered = recoveredLinuxUnit(daemonHome, undefined, true);
+    const recovered = recoveredLinuxUnit(daemonHome, undefined, held ? { held } : { dryRun: true });
     if (!recovered) throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed while planning recovery; nothing was changed");
     return { mechanism: "systemd-user", unit: recovered.unit, unitPath: recovered.unitPath, sha256: recovered.unitSha256, user, lingerAlready: lingerEnabled(user), restart: directive(rendered.bytes, "Restart"), wantedBy: directive(rendered.bytes, "WantedBy"), ...(daemonHome !== undefined ? { daemonHome } : {}), recovered: true };
   }
@@ -385,11 +385,11 @@ export async function applyInstall(paths: DaemonPaths, daemonHome: string | unde
   if (process.platform === "linux" && !existsSync(paths.state)) planInstall(paths, daemonHome);
   mkSecretDir(paths.state);
   const lock = acquireLock(join(paths.state, "service-repair.lock"));
-  try { return await applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries); }
+  try { return await applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries, lock); }
   finally { lock.release(); }
 }
 
-async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): Promise<InstallResult> {
+async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[], held?: HeldLock): Promise<InstallResult> {
   const omitted = omittedRelativePathEntries?.length ? { omittedRelativePathEntries } : {};
   const service = nativeService();
   if (service) {
@@ -407,10 +407,10 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = plan;
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
   }
-  const plan = planInstall(paths, daemonHome);
+  const plan = planInstall(paths, daemonHome, held);
   if (plan.alreadyInstalled) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
   if (plan.recovered) {
-    const receipt = recoveredLinuxUnit(daemonHome, undefined, true);
+    const receipt = recoveredLinuxUnit(daemonHome, undefined, held ? { held } : { dryRun: true });
     if (!receipt || receipt.unitSha256 !== plan.sha256) throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed; no service record was restored");
     recoverLinuxServiceNode(paths.state, receipt.unitPath);
     await restoreLinuxLifetime(paths, receipt);
@@ -485,8 +485,8 @@ export function withRecoveredVersion(plan: UninstallPlan, recoveredVersion: stri
   });
 }
 
-/** `planned` is true only for the install's own plan, dry run and real; every other caller keeps the absent-home rule. */
-function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: string, planned = false): UnitReceipt | undefined {
+/** `homeRead` is given only by the install's own plan, dry run and real; every other caller keeps the absent-home rule. */
+function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: string, homeRead?: HomeRead): UnitReceipt | undefined {
   if (process.platform !== "linux") return undefined;
   const unitDirectory = systemdUserUnitDirectory();
   const unitPath = join(unitDirectory, daemonUnitName(daemonHome));
@@ -496,7 +496,7 @@ function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: st
   const state = daemonHome ?? join(homeCotalDir(), "daemon");
   let rendered: RenderedUnit;
   try {
-    rendered = renderRecoveredLinuxUnit(state, unitPath, node => renderDaemonUnit(unitDirectory, daemonHome, applicationPath, node), planned);
+    rendered = renderRecoveredLinuxUnit(state, unitPath, node => renderDaemonUnit(unitDirectory, daemonHome, applicationPath, node), homeRead);
     assertSystemdSource(rendered.unitPath, rendered.sha256);
   }
   catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed"); }
