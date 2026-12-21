@@ -122,6 +122,16 @@ impl Run {
         self.outcome.as_deref() == Some("installed") && self.installed_before.is_some() && self.installed_after.is_some()
     }
 
+    /// Whether this run is a check, which never reaches the install command.
+    pub(crate) fn is_check(&self) -> bool { self.mode == "check" }
+
+    /// Whether `again`, this run's file read later, still has not ended and is where this read found it: the same state and
+    /// the same stage. The worker only moves a run file forward, so a file read after the unit answered and still here was here
+    /// when the unit answered.
+    pub(crate) fn still_at(&self, again: &Run) -> bool {
+        again.run == self.run && again.ended.is_none() && again.state == self.state && again.stage == self.stage
+    }
+
     /// A run read against its own mode's unit (v8 §9): `query` is asked once, with that unit's name. Only `activating` with this
     /// run's invocation id is in progress, whatever the run's file records; a failed read is unknown; any other answer is dead,
     /// read by how far the run got.

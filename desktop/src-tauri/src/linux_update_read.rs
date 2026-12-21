@@ -142,13 +142,13 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl FnOnce(&s
         });
     }
     let Some(latest) = latest else { return phase_view("idle", None, None) };
-    let mut view = latest_view(latest, current, unit);
+    let mut view = latest_view(state, latest, current, unit);
     view.checked_at = latest.ended;
     view
 }
 
-/// A run that has not ended, reconciled against its own mode's unit. The display keeps its two words: in progress is installing,
-/// and every other reading, unknown included, is unconfirmed.
+/// A run last-install names that has not ended, reconciled against its own mode's unit: in progress is installing, and every
+/// other reading, unknown included, is unconfirmed, which the caller marks unresolved, as the worker's gate reads it.
 fn unended_view(run: &Run, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
     match run.reconcile(unit) {
         Reconciled::InProgress => phase_view("installing", run.candidate.clone(), None),
@@ -174,11 +174,31 @@ fn latest(runs: &[Run]) -> Result<Option<&Run>, ()> {
     match (at.next(), at.next()) { (Some(run), None) => Ok(Some(run)), _ => Err(()) }
 }
 
+/// The newest run, when it has not ended and no pointer names it. In progress is installing. A run its unit is not running
+/// that the reconcile reads as never past the updater's lock (DidNotRun) or as stopped before stage install
+/// (StoppedBeforeInstall) is read again after the unit's answer, through read_run, the listing's own validated read (its run
+/// must equal its file name). Only a file still where the first read found it is shown by how far it got: a check couldn't
+/// check for updates, and any other run didn't start, or stopped before installing. Every other reading, and a second read
+/// that fails or finds the file moved, is unconfirmed.
+fn unended_latest_view(state: &Path, run: &Run, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
+    let reason = match run.reconcile(unit) {
+        Reconciled::InProgress => return phase_view("installing", run.candidate.clone(), None),
+        Reconciled::DidNotRun | Reconciled::StoppedBeforeInstall if run.is_check() => "check-incomplete",
+        Reconciled::DidNotRun => "refused",
+        Reconciled::StoppedBeforeInstall => "stopped-before-install",
+        Reconciled::Unconfirmed | Reconciled::Unknown => return phase_view("unconfirmed", None, None),
+    };
+    match read_run(state, &run.run) {
+        Ok(again) if run.still_at(&again) => phase_view("failed", None, Some(reason)),
+        _ => phase_view("unconfirmed", None, None),
+    }
+}
+
 /// What the newest run means for a window running `current`, by the same decision the legacy result used.
-fn latest_view(run: &Run, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
+fn latest_view(state: &Path, run: &Run, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
     let as_receipt = |phase: &str, target: Option<&String>, reason: Option<&str>| target.map(|target| Receipt {
         phase: phase.into(), target: target.clone(), reason: reason.map(Into::into), ..proven(run) });
-    if run.outcome.is_none() { return unended_view(run, unit); }
+    if run.outcome.is_none() { return unended_latest_view(state, run, unit); }
     let receipt = match (run.outcome.as_deref(), run.code.as_deref()) {
         (Some("none"), _) => as_receipt("installed", run.installed_before.as_ref(), None),
         (Some("installed"), _) => as_receipt("installed", run.installed_after.as_ref(), None),
@@ -605,6 +625,63 @@ mod tests {
         }
         println!("{} rows read", rows.len());
         assert_eq!(rows.len(), 2);
+    }
+
+    /// An unended run file: waiting at the lock, or running at `stage`, where changed is maybe only at install.
+    fn unended(id: &str, mode: &str, started: u64, state: &str, stage: &str) -> String {
+        let changed = if stage == "install" { "maybe" } else { "no" };
+        let candidate = if state == "waiting" { "null".to_owned() } else { "\"0.207.0\"".to_owned() };
+        format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{id}\",\"mode\":\"{mode}\",\"started\":{started},\
+\"state\":\"{state}\",\"stage\":\"{stage}\",\"outcome\":null,\"code\":null,\"changed\":\"{changed}\",\"installedBefore\":\"{WINDOW}\",\
+\"candidate\":{candidate},\"installedAfter\":null,\"resolvedBy\":null,\"ended\":null}}")
+    }
+
+    /// The newest run B has not ended and no pointer names it, except in the paused row. A is the proven install before it. Each
+    /// row gives B's unit answer, and may replace B's file from inside that answer, so the replacement lands after the unit read
+    /// and before the second file read. Only a file still where the first read found it, read through the validated read, is
+    /// shown by how far it got; a check says it couldn't check for updates.
+    #[test]
+    fn an_unended_run_whose_unit_is_not_running_it_reads_by_how_far_it_got() {
+        let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
+        let inactive = || answer("inactive", "");
+        let ended_busy = run(B, "install", 2000, "install", "failed", Some("busy"), "no", WINDOW, "0.207.0", None);
+        type Row = (&'static str, &'static str, &'static str, &'static str, UnitAnswer, Option<String>, bool,
+            (&'static str, Option<&'static str>, Option<bool>, bool));
+        let rows: Vec<Row> = vec![
+            ("1 install waiting, unit inactive", "install", "waiting", "lock", inactive(), None, false, ("failed", Some("refused"), None, false)),
+            ("2 install stopped at download", "install", "running", "download", inactive(), None, false, ("failed", Some("stopped-before-install"), None, false)),
+            ("3 check waiting", "check", "waiting", "lock", inactive(), None, false, ("failed", Some("check-incomplete"), None, false)),
+            ("4 check stopped at check", "check", "running", "check", inactive(), None, false, ("failed", Some("check-incomplete"), None, false)),
+            ("5 scheduled waiting, unit failed", "scheduled", "waiting", "lock", answer("failed", ""), None, false, ("failed", Some("refused"), None, false)),
+            ("6 control: install waiting, still running it", "install", "waiting", "lock", answer("activating", B), None, false, ("installing", None, None, false)),
+            ("7 control: check at check, still running it", "check", "running", "check", answer("activating", B), None, false, ("installing", None, None, false)),
+            ("8 control: install at install", "install", "running", "install", inactive(), None, false, ("unconfirmed", None, None, false)),
+            ("9 control: install waiting, read failed", "install", "waiting", "lock", UnitAnswer::Failed, None, false, ("unconfirmed", None, None, false)),
+            ("10 control: check waiting, read failed", "check", "waiting", "lock", UnitAnswer::Failed, None, false, ("unconfirmed", None, None, false)),
+            ("11 replaced by another run's record", "install", "waiting", "lock", inactive(), Some(unended(C, "install", 2000, "waiting", "lock")), false, ("unconfirmed", None, None, false)),
+            ("12 control: replaced by B's own record", "install", "waiting", "lock", inactive(), Some(unended(B, "install", 2000, "waiting", "lock")), false, ("failed", Some("refused"), None, false)),
+            ("13 replaced by B past the lock", "install", "waiting", "lock", inactive(), Some(unended(B, "install", 2000, "running", "download")), false, ("unconfirmed", None, None, false)),
+            ("14 replaced by B ended busy", "install", "waiting", "lock", inactive(), Some(ended_busy), false, ("unconfirmed", None, None, false)),
+            ("15 control: paused, last-install names B", "install", "running", "verify", inactive(), None, true, ("unconfirmed", None, Some(true), true)),
+        ];
+        for (name, mode, file_state, stage, given, replace, paused, expected) in &rows {
+            let state = state();
+            put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, "0.205.0", WINDOW));
+            put(&state, &format!("runs/{B}.json"), &unended(B, mode, 2000, file_state, stage));
+            put(&state, "last-install.json", &pointer(if *paused { B } else { A }));
+            put(&state, "last-installed.json", &pointer(A));
+            let asked = std::cell::RefCell::new(Vec::new());
+            let view = read_view(&state.0, WINDOW, || true, || false, |unit| {
+                asked.borrow_mut().push(unit.to_owned());
+                if let Some(text) = replace { put(&state, &format!("runs/{B}.json"), text); }
+                given.clone()
+            });
+            let starts = crate::linux_update_decide::resolve_starts(&view);
+            assert_eq!((view.phase, view.reason.as_deref(), view.unresolved, starts), *expected, "{name}");
+            assert_eq!(asked.into_inner(), [format!("cotal-package-update@{mode}.service")], "{name}: B's own unit, asked once");
+        }
+        println!("{} rows read", rows.len());
+        assert_eq!(rows.len(), 15);
     }
 
     /// A legacy receipt has no changed field, so naming busy proves nothing: it reads with no reason, as an unknown legacy reason

@@ -33,7 +33,9 @@
   "refused",
   "locked",
   "interrupted",
-  "unreadable-result"
+  "unreadable-result",
+  "stopped-before-install",
+  "check-incomplete"
  ],
  "sentences": {
   "available": "Cotal {version} is available.",
@@ -58,7 +60,9 @@
   "refused": "The update didn’t start.",
   "locked": null,
   "interrupted": null,
-  "unreadable-result": "Cotal couldn’t check the updater."
+  "unreadable-result": "Cotal couldn’t check the updater.",
+  "stopped-before-install": "The update stopped before installing. It didn’t change the installed Cotal.",
+  "check-incomplete": "Cotal couldn’t check for updates."
  },
  "refusalSentences": {
   "opted-out": "Automatic updates are off on this computer. An administrator can approve an update with `cotal update --self`.",

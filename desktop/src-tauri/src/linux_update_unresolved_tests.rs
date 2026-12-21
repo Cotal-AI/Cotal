@@ -2,7 +2,7 @@
 //! run other than last-installed.json's and that run did not end installed (only a pointer proves an install). The window
 //! words the pause from the same predicate and from nothing else: the field is display only, and the worker's gate stays
 //! the only enforcement. Three states from the same files: a run stopped before the install command (equal pointers, the
-//! latest run never ended), the gated state, and a proven install. The landed reader tests in linux_update_read.rs are not
+//! latest run never ended, read as stopped before installing), the gated state, and a proven install. The landed reader tests in linux_update_read.rs are not
 //! touched.
 use crate::linux_update_read::read_view;
 use crate::linux_update_record::UnitAnswer;
@@ -53,14 +53,16 @@ fn unresolved(view: &UpdateView) -> Option<bool> {
 }
 
 #[test]
-fn a_run_stopped_before_the_install_command_is_unconfirmed_but_not_unresolved() {
+fn a_run_stopped_before_the_install_command_reads_as_stopped_but_not_unresolved() {
     let state = state();
     put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
     put(&state, &format!("runs/{U}.json"), &running(U, 2000, "download"));
     put(&state, "last-install.json", &pointer(P));
     put(&state, "last-installed.json", &pointer(P));
     let view = view(&state);
-    assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", None), "the gate lets the next install through here");
+    assert_eq!((view.phase, view.reason.as_deref(), unresolved(&view)), ("failed", Some("stopped-before-install"), None),
+        "the gate lets the next install through here");
+    assert!(!crate::linux_update_decide::resolve_starts(&view), "no administrator install");
 }
 
 #[test]

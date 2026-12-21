@@ -358,6 +358,22 @@ test("Linux failed busy says another software update was running, with no admini
   assert.equal(linuxNeedsCheckAgain(state, "on", false), false, "the button stays Check now");
 });
 
+test("Linux failed stopped-before-install and check-incomplete say their own sentence, with no administrator install and Check now", async () => {
+  const rows = ["stopped-before-install", "check-incomplete"];
+  for (const word of rows) {
+    assert.ok(resultWords.failureReasons.includes(word), `${word} is in failureReasons`);
+    const view = renderLinux({ phase: "failed", reason: word });
+    assert.equal(view.text, resultFailureSentence(word), word);
+    assert.equal(view.state, "failed", word);
+    assert.doesNotMatch(view.text, /confirm whether|may have changed|retry|next check|Desktop update failed/i, word);
+    const state = { phase: "failed", reason: word } as AppUpdate;
+    assert.equal((await resolveAction())(state), undefined, `${word} offers no administrator install`);
+    assert.equal(linuxNeedsCheckAgain(state, "on", false), false, `${word}: the button stays Check now`);
+  }
+  console.log(`${rows.length} rows rendered`);
+  assert.equal(rows.length, 2);
+});
+
 test("Linux failed unsupported is the proven pre-start sentence with no retry suffix", () => {
   const view = renderLinux({ phase: "failed", reason: "unsupported" });
   assert.equal(view.text, resultFailureSentence("unsupported"));

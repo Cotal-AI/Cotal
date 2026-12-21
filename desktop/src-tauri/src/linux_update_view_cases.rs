@@ -89,6 +89,18 @@ fn paused() -> UpdateView {
         pointer("last-install.json", C), pointer("last-installed.json", A), ("automatic-off".into(), String::new())])
 }
 
+/// A run file that has not ended, B, newest after an install A proven by both pointers, read with its unit answering inactive.
+fn unended(mode: &str, file_state: &str, stage: &str) -> UpdateView {
+    let folder = state();
+    let candidate = if file_state == "waiting" { "null" } else { "\"0.207.0\"" };
+    let files = [run(A, "scheduled", 1000, "installed", None, "install", None), pointer("last-install.json", A), pointer("last-installed.json", A),
+        (format!("runs/{B}.json"), format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{B}\",\"mode\":\"{mode}\",\
+\"started\":2000,\"state\":\"{file_state}\",\"stage\":\"{stage}\",\"outcome\":null,\"code\":null,\"changed\":\"no\",\"installedBefore\":\"{WINDOW}\",\
+\"candidate\":{candidate},\"installedAfter\":null,\"resolvedBy\":null,\"ended\":null}}"))];
+    for (name, text) in &files { fs::write(folder.0.join(name), text).unwrap(); }
+    read_view(&folder.0, WINDOW, || true, || false, |_| UnitAnswer::Read { active_state: "inactive".into(), invocation_id: String::new() })
+}
+
 /// Each case: its name, the view the window must accept or `rejected`, whether the window offers the administrator install for
 /// it, and the view the readers made.
 fn cases() -> Vec<(String, Value, bool, UpdateView)> {
@@ -107,6 +119,11 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
     }
     cases.push(("refused run, unresolved, behind an unproven install, reads as paused".into(),
         json!({ "phase": "unconfirmed", "reason": null, "unresolved": true }), true, paused()));
+    cases.push(("install left waiting at the lock, its unit not running it".into(), accepted("failed", Some("refused")), false, unended("install", "waiting", "lock")));
+    cases.push(("install stopped at download, its unit not running it".into(), accepted("failed", Some("stopped-before-install")), false,
+        unended("install", "running", "download")));
+    cases.push(("check left waiting at the lock, its unit not running it".into(), accepted("failed", Some("check-incomplete")), false, unended("check", "waiting", "lock")));
+    cases.push(("check stopped at check, its unit not running it".into(), accepted("failed", Some("check-incomplete")), false, unended("check", "running", "check")));
     cases.push(("interrupted run".into(), accepted("failed", Some("interrupted")), false, read(&[ended("interrupted", None, "install", Some(B))])));
     cases.push(("legacy receipt left installing with no job".into(), accepted("failed", Some("interrupted")), false, read(&[legacy("installing", None)])));
     for (word, format, absent, present) in [("image-based", Some("deb"), "", &["/run/ostree-booted"][..]), ("no-systemd", Some("deb"), "/run/systemd/system", &[][..]),
