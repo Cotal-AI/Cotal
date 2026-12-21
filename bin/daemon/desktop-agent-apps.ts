@@ -97,13 +97,16 @@ export function shownLine(raw: string): string {
 interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
 
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
- *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. */
-function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
+ *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. Exported for the smoke only. */
+export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const tail: string[] = [];
-    let timedOut = false, cancelled = false, partial = "";
+    // What stopped the child first: its time limit, a cancel, or the app going away. Only the first is kept, so a cancel that
+    // arrives after the time limit fired, and before the child closed, does not take that stop as its own.
+    let stoppedBy: "time-limit" | "cancel" | "caller-gone" | undefined;
+    let partial = "";
     let blockedFolder: string | undefined;
     const take = (chunk: Buffer) => {
       const parts = (partial + chunk.toString("utf8")).split(/\r\n|\r|\n/);
@@ -124,6 +127,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     };
     child.stdout!.on("data", take); child.stderr!.on("data", take);
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
+    const stop = (cause: NonNullable<typeof stoppedBy>) => { stoppedBy ??= cause; kill(); };
     const kill = () => {
       try {
         if (posixGroup && child.pid) process.kill(-child.pid, "SIGKILL");
@@ -131,19 +135,19 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
         else child.kill("SIGKILL");
       } catch { /* already ended */ }
     };
-    const timer = setTimeout(() => { timedOut = true; kill(); }, opts.timeoutMs);
+    const timer = setTimeout(() => stop("time-limit"), opts.timeoutMs);
     // A cancel kills as the time limit does: the login's process group on Linux and macOS; on Windows it starts `taskkill /T /F`
     // on the login's process tree and does not wait for it, or, when SystemRoot is unset, kills only the login's own process.
     // The run still settles only once the child has exited and closed its output.
-    const cancel = () => { cancelled = true; kill(); };
+    const cancel = () => stop("cancel");
     if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
     // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in
     // either, so it stops instead of outliving the app.
     const caller = process.ppid;
-    const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") kill(); } }, 2_000);
+    const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop("caller-gone"); } }, 2_000);
     const settle = () => { clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); };
     child.once("error", error => { settle(); reject(error); });
-    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, cancelled: cancelled && code !== 0, tail, blockedFolder }); });
+    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut: stoppedBy === "time-limit", cancelled: stoppedBy === "cancel" && code !== 0, tail, blockedFolder }); });
   });
 }
 
@@ -547,8 +551,9 @@ export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed 
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
  *  sign-in for `agent-app-sign-in-cancel`. On a cancel the login is killed, as run() kills it, and, unless the login had already
- *  exited with code 0, the sign-in refuses as cancelled once the login process has exited and closed its output, or at once if
- *  the login had not started. */
+ *  exited with code 0 or its time limit had already stopped it, the sign-in refuses as cancelled once the login process has
+ *  exited and closed its output, or at once if the login had not started. A login its time limit stopped first fails as timed
+ *  out. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;

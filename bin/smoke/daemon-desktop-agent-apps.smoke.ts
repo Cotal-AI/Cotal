@@ -61,7 +61,7 @@ import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
 import { statusReading } from "../daemon/agent-app-status.js";
-import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
+import { daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
@@ -242,6 +242,33 @@ function heldSignIn(target: Isolated, name: string) {
 
 const cancelSignIn = async (target: Isolated, attempt: string) => resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
 const nativeCode = (frame: Frame) => (frame.error?.native as { code?: string } | undefined)?.code;
+
+/** C8 in the header: the shipped run() keeps the first thing that stopped its child. The stand-in login starts a grandchild in
+ *  its own session that holds the login's stdout for about a second, so the kill of the login's group leaves the close late. */
+async function signInCancelAfterTimeLimit() {
+  const dir = mkdtempSync(join(root, "c8-"));
+  const login = join(dir, "login");
+  writeFileSync(login, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  // The time limit first, then the abort before the close: the abort lands while the grandchild still holds the output.
+  const late = new AbortController();
+  let closed = false;
+  const first = runChild(login, [], { env, timeoutMs: 200, signal: late.signal }).finally(() => { closed = true; });
+  await delay(400);
+  const abortBeforeClose = !closed;
+  late.abort();
+  const timed = await first;
+  // The control: the abort first, with a time limit far off.
+  const early = new AbortController();
+  const second = runChild(login, [], { env, timeoutMs: 60_000, signal: early.signal });
+  await delay(100);
+  early.abort();
+  const control = await second;
+  rmSync(dir, { recursive: true, force: true });
+  console.log(`  COUNT sign_in_cancel_after_timeout timed_out=${timed.timedOut ? 1 : 0} cancelled=${timed.cancelled ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+  check(abortBeforeClose && timed.timedOut && !timed.cancelled && !control.timedOut && control.cancelled === true,
+    `C8: ${JSON.stringify({ abortBeforeClose, timed: { timedOut: timed.timedOut, cancelled: timed.cancelled }, control: { timedOut: control.timedOut, cancelled: control.cancelled } })}`);
+}
 
 /** Cancelling a waiting sign-in through a running service: C1, C2, C5, C6 and C7 in the header. */
 async function signInCancelCells() {
@@ -1103,6 +1130,7 @@ async function standardCells() {
   if (process.platform === "linux") {
     await routingCells(target);
     await signInCancelCells();
+    await signInCancelAfterTimeLimit();
     await foreignOwnerCells();
     await ownedInstall();
     await checkAgainAfterSeat();
