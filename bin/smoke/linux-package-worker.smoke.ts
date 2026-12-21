@@ -240,15 +240,20 @@ case $name in
   Candidate: %s
 ' "$installed" "$installed"; exit 0
     fi
-    # An inert fixture pin, read here and never by the worker (W19, W20). A fixture naming cotal makes both reads answer as real
-    # APT did under "Package: cotal / Pin: version <installed> / Pin-Priority: 1001": under the pins, the installed version is the
-    # candidate at 1001; with preference pins left out, the newest is. A fixture naming another package answers as real APT did
-    # under a pin on another package: the newest, in both reads.
+    # An inert fixture pin, read here and never by the worker (W19, W20). Only the two files real APT was measured under are
+    # known, compared byte for byte: "Package: cotal / Pin: version <installed> / Pin-Priority: 1001" answers, under the pins,
+    # the installed version as the candidate at 1001, and with preference pins left out the newest; "Package: libother / Pin:
+    # version 0.206.0 / Pin-Priority: 1001" answers the newest in both reads. Any other content fails closed, as apt-cache does
+    # on a preferences file it cannot parse: an E: line on stderr and exit 100.
     if [[ " $* " == *" policy cotal "* && -e /etc/apt/preferences.d/cotal-fixture ]]; then
-      if [[ " $* " == *" Dir::Etc::Preferences=/dev/null "* ]] || ! grep -qsx 'Package: cotal' /etc/apt/preferences.d/cotal-fixture; then
+      fixture=/etc/apt/preferences.d/cotal-fixture
+      if cmp -s "$fixture" <(printf 'Package: cotal\nPin: version %s\nPin-Priority: 1001\n' "$installed"); then
+        if [[ " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then pin_policy "$candidate" 500 "$candidate"
+        else pin_policy "$installed" 1001 "$candidate"; fi
+      elif cmp -s "$fixture" <(printf 'Package: libother\nPin: version 0.206.0\nPin-Priority: 1001\n'); then
         pin_policy "$candidate" 500 "$candidate"
       else
-        pin_policy "$installed" 1001 "$candidate"
+        echo "E: Invalid record in the preferences file $fixture" >&2; exit 100
       fi
       exit 0
     fi
