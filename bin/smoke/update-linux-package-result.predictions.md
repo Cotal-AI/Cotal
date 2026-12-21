@@ -107,3 +107,32 @@ reads none does so because of its delivery, not because of B's content. On 9b99c
 one_byte and mid_json would read none and lose the note. That is predicted from the code, not run.
 
 Cell R15 makes the result smoke 12 cells, 12 passed.
+
+## pointer_collect order (R14): 8 rows and 1 control, wrong 0
+
+Written before the change and before any run; nothing here was run at 37ef9c0f5e80d7b91d6045a4ca858f7e3e6f800c.
+
+The three stand-in readers write to one ordered log. `I` is a read of last-install, `R` a read of the run file it names,
+and `D` a read of last-installed. A pass is `I R D` when last-install names a run and `I D` when it doesn't. That is the order
+collectPointers' pass makes them (update-linux-reading.ts :236-240). Every row asserts its whole log as one literal string,
+in place of the three totals.
+
+| row | log |
+|---|---|
+| restart_sees_later_run | I R D I R D I R D |
+| never_holds_still | I R D I R D I R D I R D |
+| control_stable_both_a | I R D I R D |
+| b_running | I R D I R D |
+| window_b_ended_installed_old | I R D I R D |
+| b_ends_between | I R D I R D I R D |
+| installed_moves | I R D I R D I R D |
+| control_b_running_every_pass | I R D I R D |
+
+Every row's values (paused, last-install, its run's state, last-installed) are unchanged from the table above.
+
+The order check is a function of a log alone: a log is in order when it splits into passes that are each `I R D` or `I D`.
+Its control is one literal log, `I I R R D D`, which has the same counts as two `I R D` passes, read grouped. The check must
+call it wrong. The cell needs the 8 rows right and the control wrong.
+
+Predicted: `COUNT pointer_collect rows=8 wrong=0 attempts=3 order_control=wrong`, and R14 passes. The suite stays at 12
+cells, 12 passed.
