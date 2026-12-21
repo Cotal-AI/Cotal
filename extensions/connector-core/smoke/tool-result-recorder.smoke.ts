@@ -1575,6 +1575,153 @@ try {
       );
     }
 
+    // A CALL THE FLOOR REFUSED IS A CALL THE JOURNAL HAS SEEN. The reader's sequence: the same five
+    // starts raise a floor for a fence started at 0, a call arrives at 100 and is refused, and at 101
+    // the floor lifts. The refused call must not open then, because its own START was one tick before
+    // and a consent placed since was not in its audience.
+    {
+      let clock = 0;
+      const journal = new ToolResultJournal({ maxEntries: 2, retentionMs: 100, now: () => clock });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
+      for (const id of ["f-1", "f-2", "f-3", "f-4", "f-5"]) r.observe([start(id)], `f-${id}`, () => [CONSENT]);
+      clock = 100;
+      r.observe([start("f-x")], "f-x-first", () => [CONSENT]);
+      const refusedAt = r.drops["recording-saturated"];
+      clock = 101;
+      // The floor has lifted. The replay carries the later consent as well, and its result follows.
+      r.observe([start("f-x")], "f-x-replay", widened);
+      r.observe(finish("f-x"), "f-x-result", widened);
+      const toLater = r.read({ threadId: THREAD, toolCallId: "f-x", consentIds: [OUTSIDER] });
+      // CONTROL in the same cell: a call this journal has never seen opens at that same instant, so
+      // the refusal above is about this call and not about the journal still being shut.
+      r.observe([start("f-fresh")], "f-fresh", widened);
+      const fresh = later(r, "f-fresh").state;
+      c(
+        "9 a call the floor refused is fenced under the clock at that refusal, so the moment the floor lifts its replay opens nothing and the later consent reads missing with no result, while a call the journal never saw opens at the same instant",
+        toLater.state === "missing" && !JSON.stringify(toLater).includes(MARK_RESULT) && fresh === "pending" && refusedAt === 1,
+        { toLater: toLater.state, fresh, refusedAt },
+      );
+
+      // THE FENCE LIFTS ON THE REFUSED CALL'S OWN START, NOT ON THE FLOOR'S. f-x was fenced at 100
+      // with a hundred milliseconds of retention, so it is refused through 200 and opens at 201,
+      // long after the floor that caused the refusal was gone.
+      clock = 200;
+      r.observe([start("f-x")], "f-x-200", widened);
+      const at200 = r.read({ threadId: THREAD, toolCallId: "f-x", consentIds: [OUTSIDER] }).state;
+      clock = 201;
+      r.observe([start("f-x")], "f-x-201", widened);
+      const at201 = r.read({ threadId: THREAD, toolCallId: "f-x", consentIds: [OUTSIDER] }).state;
+      // CONTROL: an id this journal sees for the first time past that retention opens too, so the
+      // refusal at 200 was this call's fence and not the journal still being shut.
+      r.observe([start("f-after")], "f-after", widened);
+      const after = later(r, "f-after").state;
+      c(
+        "9 and that fence is let go on the refused call's own retention: refused at 200 and open at 201, where the floor it was made under had already lifted at 101, and an id first seen past that retention opens as well",
+        at200 === "missing" && at201 === "pending" && after === "pending",
+        { at200, at201, after },
+      );
+    }
+
+    // A CALL NO CONSENT WAS ELIGIBLE FOR IS A CALL THE JOURNAL HAS SEEN. Nothing is recorded for it,
+    // and nothing can be: a consent placed afterwards sits at a position after this call's START. So
+    // a repeat of that START inside the call's own retention must not open it, which is the same
+    // invariant a removed call and a floor refusal are held to.
+    {
+      let clock = 0;
+      const journal = new ToolResultJournal({ retentionMs: 100, now: () => clock });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
+      r.observe([start("m-1")], "m-1-first", () => []);
+      const unseen = r.read({ threadId: THREAD, toolCallId: "m-1", consentIds: [CONSENT] }).state;
+      clock = 50;
+      // A consent is placed, and this call's START is seen again at a position that consent admits.
+      r.observe([start("m-1")], "m-1-replay", () => [CONSENT]);
+      r.observe(finish("m-1"), "m-1-result", () => [CONSENT]);
+      const replayed = r.read({ threadId: THREAD, toolCallId: "m-1", consentIds: [CONSENT] });
+      // CONTROL past that call's own retention: the same replay opens, so the refusal was the fence
+      // ageing from its first START and not a permanent ban on the id.
+      clock = 101;
+      r.observe([start("m-1")], "m-1-past", () => [CONSENT]);
+      const past = r.read({ threadId: THREAD, toolCallId: "m-1", consentIds: [CONSENT] }).state;
+      c(
+        "9 a call no consent was eligible for is fenced from its own START, so a replay after a consent is placed opens nothing and reads missing with no result, and the same replay opens once that call's retention has passed",
+        unseen === "missing" && replayed.state === "missing" && !JSON.stringify(replayed).includes(MARK_RESULT) && past === "pending",
+        { unseen, replayed: replayed.state, past },
+      );
+      c(
+        "9 and none of that was the floor: this journal is the shipped size, so two fences never reached its count",
+        r.drops["recording-saturated"] === 0,
+        r.drops,
+      );
+    }
+
+    // A FENCED CALL THAT NEVER OPENED ANSWERS LIKE ANY REMOVED ONE, and the counter separates the two
+    // refusals: the floor's is counted once per START it turns away, the fence's is not counted at
+    // all, which is what a repeat refused by an entry or a removed call's fence does today.
+    {
+      let clock = 0;
+      const journal = new ToolResultJournal({ maxEntries: 2, retentionMs: 100, now: () => clock });
+      const r = new ToolResultRecorder({ threadId: THREAD, journal });
+      for (const id of ["k-1", "k-2", "k-3", "k-4", "k-5"]) r.observe([start(id)], `k-${id}`, () => [CONSENT]);
+      clock = 50;
+      r.observe([start("k-x")], "k-x-first", () => [CONSENT]);
+      const countedFloor = r.drops["recording-saturated"];
+      // Its own fence refuses the repeat from here, and that refusal is not a drop.
+      r.observe([start("k-x")], "k-x-again", widened);
+      const countedAfterFence = r.drops["recording-saturated"];
+      c(
+        "9 the floor counts one drop for each START it turns away, and the fence that refusal left counts none for the repeat it turns away",
+        countedFloor === 1 && countedAfterFence === 1,
+        { countedFloor, countedAfterFence },
+      );
+      // The journal holds no entry for it, so every other operation answers as it does for a call it
+      // removed: nothing to abandon, nothing to capture into, and nothing to read.
+      const abandoned = journal.abandon({ threadId: THREAD, toolCallId: "k-x" });
+      const captured = journal.capture({ threadId: THREAD, toolCallId: "k-x", content: MARK_RESULT, error: false });
+      const answer = journal.read({ threadId: THREAD, toolCallId: "k-x", consentIds: [CONSENT, OUTSIDER] });
+      c(
+        "9 and a fenced call the journal never opened has nothing to abandon, refuses a capture for want of an entry and reads missing, exactly as a removed call does",
+        abandoned === false && captured === "no-entry" && answer.state === "missing" && Object.keys(answer).join(",") === "state",
+        { abandoned, captured, answer },
+      );
+    }
+
+    // WHAT A REFUSED CALL'S FENCE DOES TO THE FLOOR. The fence store is at its bound whenever a floor
+    // stands, so a refusal drops the earliest fence and raises the floor to it. Where that earliest
+    // fence is the one the floor already answers for, the floor does not move and lifts when it was
+    // going to. Where it is a later one, the floor moves out to it. Both halves run here, each
+    // against the instant the first floor would have lifted.
+    {
+      const sequence = (refusals: number): { r: ToolResultRecorder; tick: (to: number) => void } => {
+        const box = { clock: 0 };
+        const journal = new ToolResultJournal({ maxEntries: 2, retentionMs: 100, now: () => box.clock });
+        const r = new ToolResultRecorder({ threadId: THREAD, journal });
+        for (const id of ["g-1", "g-2", "g-3", "g-4", "g-5"]) r.observe([start(id)], `g-${id}`, () => [CONSENT]);
+        box.clock = 100;
+        for (let i = 0; i < refusals; i++) r.observe([start(`g-ref-${i}`)], `g-ref-${i}`, () => [CONSENT]);
+        return { r, tick: (to: number) => { box.clock = to; } };
+      };
+      // ONE refusal: the dropped fence is one started at 0, the same instant the floor answers for,
+      // so the floor stays there and lifts at 101.
+      const light = sequence(1);
+      light.tick(101);
+      light.r.observe([start("g-after-light")], "g-after-light", () => [CONSENT]);
+      const lightState = light.r.read({ threadId: THREAD, toolCallId: "g-after-light", consentIds: [CONSENT] }).state;
+      // THREE refusals: by the third, both fences started at 0 have been dropped and the earliest in
+      // the store is one started at 100, so the floor moves out to 100 and lifts at 201.
+      const heavy = sequence(3);
+      heavy.tick(101);
+      heavy.r.observe([start("h-at-101")], "h-at-101", () => [CONSENT]);
+      const heavyAtOld = heavy.r.read({ threadId: THREAD, toolCallId: "h-at-101", consentIds: [CONSENT] }).state;
+      heavy.tick(201);
+      heavy.r.observe([start("h-at-201")], "h-at-201", () => [CONSENT]);
+      const heavyAtNew = heavy.r.read({ threadId: THREAD, toolCallId: "h-at-201", consentIds: [CONSENT] }).state;
+      c(
+        "9 a refusal that drops a fence the floor already answers for leaves the floor where it was, so recording returns at its original instant, while one that drops a later fence moves the floor out to it",
+        lightState === "pending" && heavyAtOld === "missing" && heavyAtNew === "pending",
+        { lightState, heavyAtOld, heavyAtNew },
+      );
+    }
+
     // A REVOCATION'S LEFTOVER IS BOUNDED BY THE SAME COUNT, AND RAISES THE SAME FLOOR WHEN IT GOES.
     // A journal built for two holds two of these leftovers whatever made them. Later retirements
     // push the oldest out, and because that one was still refusing, the journal stops recording
