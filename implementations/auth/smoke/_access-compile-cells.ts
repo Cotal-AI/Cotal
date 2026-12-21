@@ -24,6 +24,8 @@ import {
   accessInput, addAgent, addPerson, addRule, addTag, agent, agentId, agentObject, agentTags, channelId, channelObject, channelPattern, completeRows, compileInput,
   emptyFixture, launch, person, personId, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
+import { relevantClosure } from "../src/access-grants.js";
+import { readInput, readRecords } from "../src/access-records.js";
 import { compileChannelRows, evaluateAccess, type AccessPrincipal, type AccessQuery, type AccessSelector, type AccessTarget, type ChannelGap, type ChannelRowSet, type ChannelRowsResult } from "../src/access-evaluator.js";
 import type { Ck } from "./_access-history-live.js";
 
@@ -446,7 +448,7 @@ type Many = { readonly f: Fixture; readonly a: string; readonly b: string; reado
 /** O holds 257 disjoint patterns and forbids its agent A the name p0.secret. B holds 257 other patterns and B256 holds 256, each by standing grants, and C holds two. A has no rule and no grant. */
 function many(withBig: boolean): Many {
   const f = emptyFixture();
-  const o = addPerson(f);
+  const o = addPerson(f, true);
   holdAll(f, person(o), numbered("p", 257));
   const a = addAgent(f, o), b = addAgent(f, o), b256 = addAgent(f, o), c = addAgent(f, o);
   byO(f, o, agentId(a), channelId("p0.secret"), "may-not");
@@ -462,7 +464,8 @@ function cell88f(ck: Ck): void {
   const m = many(true);
   ck.eq("A, whom O's 257 patterns do not reach, compiles complete", compiled(m.f, m.a).kind, "complete");
   ck.eq("and its read rows hold no allow row, only the deny of the name O forbids it", shape(rowsOf(m.f, m.a)), want({ deny: ["p0.secret"] }));
-  agree(ck, "A, on the name O forbids it and on a name O holds and A does not", m.f, m.a, ["p0.secret", "p0.other"]);
+  agree(ck, "A, on the name O forbids it", m.f, m.a, ["p0.secret"]);
+  agree(ck, "A, on a name O holds and A does not", m.f, m.a, ["p0.other"]);
   ck.eq("control: B, who holds 257 patterns, is over-limit with the limit", compiled(m.f, m.b), { kind: "over-limit", limit: 256 });
   const at = compiled(m.f, m.b256);
   ck.eq("control: B256, who holds 256, is complete", at.kind, "complete");
@@ -475,13 +478,22 @@ function cell88f(ck: Ck): void {
 /** n patterns, each with one token `a` at its own position and `*` at every other, so that every subset of them meets in a pattern of its own. */
 const crossing = (n: number): string[] => Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (j === i ? "a" : "*")).join("."));
 
+/** How many patterns the closure of the agent's read patterns holds, or undefined when the closure is over the limit. */
+function closureSize(f: Fixture, uid: string): number | undefined {
+  const closure = relevantClosure(readRecords(readInput(accessInput(f, []))), agent(uid), "read");
+  return closure.kind === "closure" ? closure.patterns.length : undefined;
+}
+
 function cell88h(ck: Ck): void {
   const f = emptyFixture();
   const o = addPerson(f);
   const small = addAgent(f, o), large = addAgent(f, o), none = addAgent(f, o);
   holdAll(f, agent(small), crossing(7));
   holdAll(f, agent(large), crossing(9));
-  ck.ok("7 patterns that each fix one position meet in 2^7-1 = 127 patterns, within 256, and 9 in 511, past it", 2 ** 7 - 1 <= 256 && 2 ** 9 - 1 > 256);
+  const three = addAgent(f, o);
+  holdAll(f, agent(three), crossing(3));
+  ck.eq("3 and 7 patterns that each fix one position have closures of 2^3-1 and 2^7-1 patterns", [closureSize(f, three), closureSize(f, small)], [2 ** 3 - 1, 2 ** 7 - 1]);
+  ck.eq("9 of them would need 2^9-1 = 511 patterns, past the limit, and the closure stops with none", [closureSize(f, large), 2 ** 9 - 1 > 256], [undefined, true]);
   ck.eq("control: the agent holding 7 compiles complete with those 7 patterns", [compiled(f, small).kind, shape(rowsOf(f, small))], ["complete", want({ patterns: crossing(7).sort() })]);
   agree(ck, "control: the agent holding 7", f, small, ["a.x.x.x.x.x.x", "x.a.x.a.x.x.x", "a.a.a.a.a.a.a", "x.x.x.x.x.x.x", "a.x.x.x.x.x.x.x", "a.x"]);
   ck.eq("the agent holding 9 is over-limit with the limit", compiled(f, large), { kind: "over-limit", limit: 256 });
