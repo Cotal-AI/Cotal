@@ -1,6 +1,7 @@
 /**
- * A lock name can be occupied by a symbolic link even when reading through that link reports ENOENT.
- * Acquirers must refuse a dangling link without changing the read-side probes or following the link.
+ * A canonical lock or reclaim sentinel name can be occupied by a symbolic link even when reading
+ * through that link reports ENOENT. Acquirers must refuse either dangling link without changing the
+ * read-side probes or following the link.
  * Every acquisition runs in a child with a hard deadline so a regression cannot hang this suite.
  *
  * Run: pnpm smoke:advisory-lock-link
