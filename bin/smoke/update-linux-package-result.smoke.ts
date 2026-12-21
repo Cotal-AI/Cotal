@@ -42,18 +42,21 @@
  *      reader must add up in more than one read, stopping at the first part that takes the total past 4096. Controls in the cell:
  *      the same failure given at open with ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
  *      two parts whose second makes it other bytes are broken;
- *  R14 the result while installs are paused, by the updater's own rule said only from a settled state (either pointer broken, or
- *      last-install naming a run whose file has ended and that last-installed does not name), and with a pointer the command cannot
- *      read. Each names how an administrator installs, by the setting: `cotal update --self` with automatic installs off, the
- *      administrator unit with systemctl otherwise. An installed run the pointers do not prove stays unknown (exit 3): paused, it
- *      says the window's paused sentence with automatic installs on and the unconfirmed one otherwise, with the remedy. A refusal
- *      while paused stays refused (exit 2), with the remedy. A result the command proves (an install last-installed names, a
- *      check's answer) keeps its outcome and exit, and while paused gains one warning, the note that installs are paused with the
- *      remedy. An unreadable pointer claims no pause: it adds only the remedy, and only to a result that is not proven. A
- *      last-install naming a run still running, or one with no run file, is an install in progress or nothing to go on: no pause is
- *      said, so a check stays clean and an unproven install is plainly unconfirmed. Controls in the cell: both pointers naming the
- *      run is installed with nothing added, and an installed run no pointer proves, with no last-install, is unconfirmed with no
- *      remedy;
+ *  R14 the result while installs are paused, by the updater's own rule (either pointer broken, or last-install naming a run the
+ *      updater records as ended and that last-installed does not name), and with a pointer the command cannot read. Each names how
+ *      an administrator installs, by the setting: `cotal update --self` with automatic installs off, the administrator unit with
+ *      systemctl otherwise. An installed run the pointers do not prove stays unknown (exit 3): paused, it says the window's paused
+ *      sentence with automatic installs on and the unconfirmed one otherwise, with the remedy. A refusal while paused stays refused
+ *      (exit 2), with the remedy. A result the command proves (an install last-installed names, a check's answer) keeps its outcome
+ *      and exit, and while paused gains one warning, the note that installs are paused with the remedy. An unreadable pointer
+ *      claims no pause: it adds only the remedy, and only to a result that is not proven. A last-install naming a run still
+ *      running, or one with no run file, is an install in progress or nothing to go on: no pause is said, so a check stays clean
+ *      and an unproven install is plainly unconfirmed. The collector that reads the pointers (collectPointers) is driven through
+ *      scripted reads, with each read counted: a run that wrote last-install between two reads makes the read start again and then
+ *      sees the pause; a last-install that never holds still gives up after three passes and claims nothing; and a run the updater
+ *      records as ended while last-installed still names the run before is paused, the worker's window before it writes
+ *      last-installed. Controls in the cell: both pointers naming the run is installed with nothing added, and an installed run no
+ *      pointer proves, with no last-install, is unconfirmed with no remedy;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -109,6 +112,11 @@ interface ReadingModule {
   readonly LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_PAUSED?: string;
   readonly LINUX_UPDATE_PAUSED_NOTE?: string;
+  readonly POINTER_ATTEMPTS?: number;
+  collectPointers?(source: {
+    pointer(name: "last-install.json" | "last-installed.json"): PointerRead;
+    runText(run: string): string | undefined;
+  }): Omit<Pointers, "policy">;
 }
 
 const names = {
@@ -381,7 +389,55 @@ try {
         || got.warning !== want.warning;
     });
     console.log(`  COUNT pointer_results rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
-    cell(names.r14, reading !== undefined && rows.length === 22 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note);
+
+    // The collector itself, driven through scripted reads: each read of a pointer takes the next answer its script has for that file
+    // (the last answer repeats), and a run's file is that run's text. Every pointer read and run-file read is counted.
+    const runFile = (id: string, state: "ended" | "running"): string => JSON.stringify({
+      kind: "cotal-linux-package-update-run", schema: 1, run: id, mode: "install", started: 1000, state, stage: "install",
+      outcome: state === "ended" ? "failed" : null, code: state === "ended" ? "install" : null, changed: "maybe", installedBefore: "0.206.0",
+      candidate: "0.207.0", installedAfter: null, resolvedBy: null, ended: state === "ended" ? 2000 : null,
+    });
+    const a = "a".repeat(32), b = "b".repeat(32);
+    type Script = { readonly install: readonly PointerRead[]; readonly installed: readonly PointerRead[]; readonly runs: Readonly<Record<string, string>> };
+    const collect = (script: Script) => {
+      const calls = { install: 0, installed: 0, runs: 0 };
+      const take = (list: readonly PointerRead[], n: number): PointerRead => list[Math.min(n, list.length - 1)]!;
+      const got = reading?.collectPointers?.({
+        pointer: name => name === "last-install.json" ? take(script.install, calls.install++) : take(script.installed, calls.installed++),
+        runText: run => { calls.runs++; return script.runs[run]; },
+      });
+      return { got, calls };
+    };
+    type Collected = { readonly label: string; readonly script: Script; readonly paused: boolean; readonly lastInstallRun?: string;
+      readonly calls: { readonly install: number; readonly installed: number; readonly runs: number } };
+    const collected: readonly Collected[] = [
+      // The reader's sequence: last-install A and A's ended file, then a run B writes last-install and ends; last-installed is still A;
+      // the second read sees B. The read starts again and sees B, B ended, A, B: paused.
+      { label: "restart_sees_later_run", script: { install: [namesRun(a), namesRun(b), namesRun(b), namesRun(b)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended"), [b]: runFile(b, "ended") } },
+        paused: true, lastInstallRun: "ended", calls: { install: 4, installed: 2, runs: 2 } },
+      // last-install changes on every read: the read gives up after POINTER_ATTEMPTS and claims nothing.
+      { label: "never_holds_still", script: { install: [namesRun(a), namesRun(b), namesRun(a), namesRun(b), namesRun(a), namesRun(b), namesRun(a)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended"), [b]: runFile(b, "ended") } },
+        paused: false, lastInstallRun: "none", calls: { install: 6, installed: 3, runs: 3 } },
+      // Control: A named by both, A ended, holding still: no pause, in one pass.
+      { label: "control_stable_both_a", script: { install: [namesRun(a)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended") } },
+        paused: false, lastInstallRun: "ended", calls: { install: 2, installed: 1, runs: 1 } },
+      // B still running: no claim.
+      { label: "b_running", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: runFile(b, "running") } },
+        paused: false, lastInstallRun: "running", calls: { install: 2, installed: 1, runs: 1 } },
+      // The worker's window between recording B ended and writing last-installed, holding still: paused, as the comment says.
+      { label: "window_b_ended_installed_old", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: runFile(b, "ended") } },
+        paused: true, lastInstallRun: "ended", calls: { install: 2, installed: 1, runs: 1 } },
+    ];
+    const collectedWrong = collected.filter(row => {
+      const { got, calls } = collect(row.script);
+      if (!got) return true;
+      const pausedNow = reading?.resultOf({ reading: "latest-run-of-mode", run: String(none.run) }, none, { ...got, policy: "on" })?.warning !== undefined;
+      return pausedNow !== row.paused || got.lastInstallRun !== row.lastInstallRun
+        || calls.install !== row.calls.install || calls.installed !== row.calls.installed || calls.runs !== row.calls.runs;
+    });
+    console.log(`  COUNT pointer_collect rows=${collected.length} wrong=${collectedWrong.length}${collectedWrong.map(row => ` ${row.label}`).join("")} attempts=${reading?.POINTER_ATTEMPTS ?? "none"}`);
+    cell(names.r14, reading !== undefined && rows.length === 22 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note
+      && collected.length === 5 && collectedWrong.length === 0 && reading.POINTER_ATTEMPTS === 3);
   }
 
   const unit = await load<UnitModule>("update-linux-unit.js");

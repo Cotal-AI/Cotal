@@ -5,7 +5,7 @@
  */
 import type { ErrorCode, Outcome } from "@cotal-ai/workspace";
 import type { PointerReading } from "./update-linux-pointer.js";
-import { readingOf, type RunFile } from "./update-linux-runs.js";
+import { parseRunFile, readingOf, type RunFile } from "./update-linux-runs.js";
 
 /** A reading: a fixed word, the run it is about when there is one, and the newest run when several are new. */
 export interface LinuxUpdateReading {
@@ -181,14 +181,12 @@ const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
   };
 };
 /**
- * Whether installs are paused, by the updater's own rule (package-update, `unresolved`), said only from a state that has settled.
- * Either pointer broken is paused. Otherwise last-install names a run B, and the pause is said only when B's run file reads as a run
- * that has ended and last-installed does not name B. The worker writes last-install before its install and last-installed after,
- * under its lock, so while B is still running that mismatch is an install in progress, not a pause: with B running, or its file
- * absent or not a run, nothing is said. pointers() reads last-installed after it has seen B ended, so a pair read across one
- * install's two writes cannot be taken for a pause, except in the moment after the worker records B ended and before it writes
- * last-installed. pointers() then reads last-install again and, when a later run wrote it between the reads, gives B's run as
- * "none", so a pair from two different moments says nothing either. A pointer the command could not read says nothing either way.
+ * Whether installs are paused, by the updater's own rule (package-update, `unresolved`). Either pointer broken is paused. Otherwise
+ * last-install names a run B, and a pause is claimed only from a run the updater records as ended: B's run file reads as ended, and
+ * last-installed does not name B. While the updater records B as running, or B's file is absent or not a run, nothing is said. The
+ * worker records a run ended a moment before it writes last-installed, so a read in that moment claims a pause the next write clears;
+ * that window closes when the worker writes last-installed first, which is its own change. A pointer the command could not read says
+ * nothing either way.
  */
 export function pausedBy(pointers: LinuxUpdatePointers): boolean {
   const install = pointers.lastInstall ?? { reading: "absent" }, installed = pointers.lastInstalled;
@@ -214,6 +212,46 @@ export interface LinuxUpdatePointers {
   readonly lastInstall?: PointerReading;
   readonly lastInstallRun?: "ended" | "running" | "none";
   readonly policy?: "on" | "off" | "unknown";
+}
+
+/** The reads collectPointers makes: a pointer file by name, and a run's file text by run id (undefined when it does not read). */
+export interface PointerSource {
+  pointer(name: "last-install.json" | "last-installed.json"): PointerReading;
+  runText(run: string): string | undefined;
+}
+
+/** How many times collectPointers reads the pointers through before it gives up on them holding still. */
+export const POINTER_ATTEMPTS = 3;
+
+/**
+ * Both pointers, read in the order pausedBy relies on: last-install; when it names a run, that run's file through the run-file
+ * reader; then last-installed, so it is read after that run was seen ended; then last-install again. When the second last-install
+ * read differs from the first, a run wrote it between the reads, and the whole read starts again, up to POINTER_ATTEMPTS times. If it
+ * never holds still, last-install's run is given as "none", which says nothing about a pause.
+ */
+export function collectPointers(source: PointerSource): Omit<LinuxUpdatePointers, "policy"> {
+  let last: Omit<LinuxUpdatePointers, "policy"> | undefined;
+  for (let attempt = 0; attempt < POINTER_ATTEMPTS; attempt++) {
+    const lastInstall = source.pointer("last-install.json");
+    const lastInstallRun = lastInstall.reading === "names" ? runState(lastInstall.run, source.runText(lastInstall.run)) : undefined;
+    const lastInstalled = source.pointer("last-installed.json");
+    last = { lastInstalled, lastInstall, ...(lastInstallRun === undefined ? {} : { lastInstallRun }) };
+    if (samePointer(lastInstall, source.pointer("last-install.json"))) return last;
+  }
+  return { ...last!, ...(last!.lastInstall?.reading === "names" ? { lastInstallRun: "none" as const } : {}) };
+}
+
+/** Whether two reads of a pointer gave the same answer: the same word, and the same run when they name one. */
+function samePointer(first: PointerReading, second: PointerReading): boolean {
+  return first.reading === second.reading && (first.reading !== "names" || (second.reading === "names" && first.run === second.run));
+}
+
+/** Whether a run's file reads as a valid run that has ended, one still running, or neither (absent, unreadable, or not a run). */
+function runState(run: string, text: string | undefined): "ended" | "running" | "none" {
+  const name = `${run}.json`;
+  if (text === undefined || parseRunFile(name, text).reading !== "valid") return "none";
+  const state = (JSON.parse(text) as RunFile).state;
+  return state === "ended" ? "ended" : state === "running" || state === "waiting" ? "running" : "none";
 }
 
 /** No pointer read: as if last-installed.json were absent. */

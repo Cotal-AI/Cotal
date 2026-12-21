@@ -4,8 +4,8 @@ import { dirname, join } from "node:path";
 import { CommandFailure, writeResult, type Presentation } from "@cotal-ai/workspace";
 import { cliPackageRoot } from "../seed/paths.js";
 import type { CommandResult } from "./update-process.js";
-import { readPointer, type PointerReading } from "./update-linux-pointer.js";
-import { attributeStart, resultOf, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
+import { readPointer } from "./update-linux-pointer.js";
+import { attributeStart, collectPointers, resultOf, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
 import { parseRunFile, type RunFile } from "./update-linux-runs.js";
 import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from "./update-linux-unit.js";
 
@@ -129,31 +129,12 @@ function runText(name: string): string | undefined {
 }
 
 /**
- * Both pointers as readPointer read them, in the order pausedBy relies on: last-install; when it names a run, that run's file through
- * the run-file reader; then last-installed, so it is read after that run was seen ended. last-install is then read once more, and
- * when that second read differs from the first, a later run wrote it between the reads, so its run is given as "none", which says
- * nothing about a pause. With the automatic-install setting, which picks the words while installs are paused and the administrator
- * remedy.
+ * Both pointers as collectPointers reads them from the state folder, with the automatic-install setting, which picks the words while
+ * installs are paused and the administrator remedy.
  */
 function pointers(): LinuxUpdatePointers {
-  const lastInstall = readPointer(join(STATE, "last-install.json"));
-  let lastInstallRun = lastInstall.reading === "names" ? runState(lastInstall.run) : undefined;
-  const lastInstalled = readPointer(join(STATE, "last-installed.json"));
-  if (lastInstallRun !== undefined && !samePointer(lastInstall, readPointer(join(STATE, "last-install.json")))) lastInstallRun = "none";
-  return { lastInstalled, lastInstall, ...(lastInstallRun === undefined ? {} : { lastInstallRun }), policy: installPolicy(STATE) };
-}
-
-/** Whether two reads of a pointer gave the same answer: the same word, and the same run when they name one. */
-function samePointer(first: PointerReading, second: PointerReading): boolean {
-  return first.reading === second.reading && (first.reading !== "names" || (second.reading === "names" && first.run === second.run));
-}
-
-/** Whether a run's file reads as a valid run that has ended, one still running, or neither (absent, unreadable, or not a run). */
-function runState(run: string): "ended" | "running" | "none" {
-  const name = `${run}.json`, text = runText(name);
-  if (text === undefined || parseRunFile(name, text).reading !== "valid") return "none";
-  const state = (JSON.parse(text) as RunFile).state;
-  return state === "ended" ? "ended" : state === "running" || state === "waiting" ? "running" : "none";
+  const read = collectPointers({ pointer: name => readPointer(join(STATE, name)), runText: run => runText(`${run}.json`) });
+  return { ...read, policy: installPolicy(STATE) };
 }
 
 function boundedText(path: string): string | undefined {
