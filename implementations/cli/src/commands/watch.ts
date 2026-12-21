@@ -56,7 +56,7 @@ export async function watch(args: ParsedArgs): Promise<void> {
     const remedy = refusal && spaceChoiceRemedy(refusal.cause, "watch", args, args.raw);
     const failure = isCommandFailure(error) ? error : refusal?.failure(remedy !== undefined ? () => remedy
       : refusal.parts?.restartRoot !== undefined ? crossFolderRemedy : hasMovedStackRemedy(refusal.cause) ? displayRemedy : undefined);
-    if (failure) recordTelemetryFailure(failure.outcome, failure.code);
+    if (failure) recordTelemetryFailure(failure.outcome, failure.code, refusal);
     const refusedSpace = refusal?.target?.space;
     const space = resolved.space ?? (typeof refusedSpace === "string" ? refusedSpace : undefined);
     for (const record of watchSetupFailureRecords(args, failure, space)) writeStreamRecord(record);
