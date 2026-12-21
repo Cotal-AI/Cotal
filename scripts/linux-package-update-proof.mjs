@@ -1,4 +1,5 @@
-// Moves an installed Linux .deb from N to N+1 through the package's own system worker on a disposable hosted runner,
+// Moves an installed Linux .deb or .rpm, as PROOF_FORMAT names, from N to N+1 through the package's own system worker on a
+// disposable hosted runner (the .rpm inside a Fedora container whose PID 1 is systemd),
 // with the desktop's user service and a hosted Manager running and the app closed, and writes one receipt in three
 // parts: who started the install, which versions then run, and whether the seat and its conversation carried across.
 // Each receipt line is appended as it is said, so a run that is cancelled or killed leaves every line said before it.
@@ -31,8 +32,30 @@ const scheduled = 'cotal-package-update@scheduled.service';
 const queuedText = 'update-proof:queued';
 const laterText = 'upgrade-proof:after';
 const replyWindowSeconds = 10;
+// What differs between the two package formats; every step below reads it and none is written twice.
+const formats = {
+  deb: {
+    sourceList: '/usr/lib/Cotal/cotal.sources',
+    file: v => `Cotal_${v}_amd64.deb`,
+    install: file => ['dpkg', '--install', file],
+    query: ['dpkg-query', ['-W', '-f=${db:Status-Status} ${Version}', 'cotal']],
+    installed: ({ stdout }) => { const [status, value] = stdout.trim().split(' '); return status === 'installed' ? value : undefined; },
+    served: 'apt/dists/stable/InRelease',
+  },
+  rpm: {
+    sourceList: '/usr/lib/Cotal/cotal.repo',
+    file: v => `Cotal-${v}-1.x86_64.rpm`,
+    install: file => ['dnf', '-y', 'install', file],
+    // The worker's own read of the installed version (package-update :180).
+    query: ['rpm', ['-q', '--queryformat', '%{VERSION}', 'cotal']],
+    installed: ({ exit, stdout }) => exit === 0 ? stdout.trim() : undefined,
+    served: 'rpm/x86_64/repodata/repomd.xml.asc',
+  },
+};
+const format = enumValue(process.env.PROOF_FORMAT, Object.keys(formats));
+const packaged = formats[format] ?? formats.deb;
 const hookFile = '/usr/lib/Cotal/package-update-pre-invoke';
-const updaterFiles = ['/usr/lib/Cotal/package-update', hookFile, '/usr/lib/Cotal/cotal.sources', '/usr/share/keyrings/cotal-archive.asc',
+const updaterFiles = ['/usr/lib/Cotal/package-update', hookFile, packaged.sourceList, '/usr/share/keyrings/cotal-archive.asc',
   '/usr/lib/systemd/system/cotal-package-update@.service', `/usr/lib/systemd/system/${timer}`,
   '/usr/share/polkit-1/rules.d/49-cotal-package-update.rules'];
 // Each counted line is the daemon's own, matched by a fixed part of its text.
@@ -77,9 +100,16 @@ async function hostedWorkflows(socket) {
 }
 
 async function installedVersion(call) {
-  const result = await call('dpkg-query', ['-W', '-f=${db:Status-Status} ${Version}', 'cotal']);
-  const [status, value] = result.stdout.trim().split(' ');
-  return status === 'installed' ? version(value) : null;
+  const result = await call(...packaged.query);
+  return version(packaged.installed(result)) ?? null;
+}
+
+/** The DNF the rpm worker requires (package-update :259-266): `dnf` resolves to dnf5 and reports a DNF5 version. */
+async function dnfVersion(call) {
+  const resolved = await call('readlink', ['-f', '/usr/bin/dnf']);
+  if (resolved.exit !== 0 || basename(resolved.stdout.trim()) !== 'dnf5') return null;
+  const report = await call(resolved.stdout.trim(), ['--version'], 30_000);
+  return report.exit === 0 ? /^dnf5 version (5\.\d+\.\d+\.\d+)$/.exec(report.stdout.split('\n', 1)[0])?.[1] ?? null : null;
 }
 
 function readReceipt(name) {
@@ -398,9 +428,15 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   setStage('check unused user unit');
   const initial = await requireCall('read unit load state', call('systemctl', ['--user', 'show', unit, '--property=LoadState']));
   assertRehearsal(/^LoadState=not-found$/m.test(initial.stdout), 'the proof requires an unused user unit');
+  if (format === 'rpm') {
+    setStage('check dnf');
+    const dnf = await dnfVersion(call);
+    say(`dnf: ${dnf ? `dnf5 ${dnf}` : 'not DNF5'}`);
+    assertRehearsal(dnf, 'dnf is not DNF5');
+  }
   setStage('install N');
   const packages = join(process.env.RUNNER_TEMP, 'proof/packages');
-  await requireCall('install N', call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', 'dpkg', '--install', join(packages, `Cotal_${versions.source}_amd64.deb`)], 300_000));
+  await requireCall('install N', call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', ...packaged.install(join(packages, packaged.file(versions.source)))], 300_000));
   const installedBefore = await installedVersion(call);
   say(`package before: ${installedBefore === versions.source ? 'N' : 'other'}`);
   const missing = updaterFiles.filter(file => !existsSync(file));
@@ -455,7 +491,7 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   await requireCall('stop the updater timer', call('sudo', ['-n', 'systemctl', 'stop', timer]));
   setStage('serve the loopback repository');
   participant.server = spawn('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1', '--directory', join(process.env.RUNNER_TEMP, 'proof/repository')], { stdio: 'ignore' });
-  const served = await waitFor(() => fetch(`http://127.0.0.1:${port}/apt/dists/stable/InRelease`).then(response => response.ok, () => false), Boolean, 20_000);
+  const served = await waitFor(() => fetch(`http://127.0.0.1:${port}/${packaged.served}`).then(response => response.ok, () => false), Boolean, 20_000);
   assertRehearsal(served, 'the loopback repository did not answer');
   setStage('prepare loopback participant');
   const fixtureReport = {};
@@ -604,6 +640,7 @@ async function main() {
   const route = enumValue(process.env.PROOF_ROUTE, routes);
   const versions = { source: version(process.env.PROOF_SOURCE), target: version(process.env.PROOF_TARGET) };
   assert(route && versions.source && versions.target && versions.source !== versions.target, 'select a route and the two versions');
+  assert(format, 'select the package format');
   const output = join(process.env.RUNNER_TEMP, 'package-update-evidence');
   mkdirSync(output, { mode: 0o700, recursive: true });
   const receipt = join(output, 'receipt.md');
@@ -612,6 +649,7 @@ async function main() {
   let stage = 'initialize the proof';
   const setStage = name => { stage = name; };
   say(`route ${route}`);
+  say(`format ${format}`);
   try {
     const root = mkdtempSync('/tmp/cotal-update-proof-');
     const project = join(root, 'project');
