@@ -9,10 +9,11 @@ import { PANEL, panelParts } from "./agent-apps-panel.ts";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 // While one app's change runs, another app's row says why it waits. Its action stays a real, enabled button, and each click on it
-// says the reason once, through the press path that is heard again, and sends nothing. A progress frame from an earlier attempt
-// can't change a retry. These cells drive the real panel class, bundled for a jsdom window, with every request and announcement
-// recorded; R1 drives the real announcer module on a live region. jsdom turns no key into a click, so Enter and Space are checked
-// on the real window. The predictions are in agent-apps-busy-reason.predictions.md, written before the change.
+// asks the window to say the reason, by the press path that is heard again, and sends nothing. A progress frame from an earlier
+// attempt can't change a retry. These cells drive the real panel class, bundled for a jsdom window, with every request and
+// announcement recorded. B2k and R1 drive the real announcer module on a live region, where presses closer together than one
+// frame are said once. jsdom turns no key into a click, so Enter and Space are checked on the real window. The predictions are in
+// agent-apps-busy-reason.predictions.md, written before the change.
 let bundled: Promise<string> | undefined;
 function panelBundle(): Promise<string> {
   return bundled ??= (async () => {
@@ -46,9 +47,11 @@ async function openPanel(listed: AgentApp[], hold: string[] = [], answer?: (requ
   let holdList = false;
   const heldLists: Array<() => void> = [];
   const reply = (result: Record<string, unknown>) => ({ v: 1, event: "result", ok: true, result });
+  /** Where announcements also go, once a cell sets it: the real announcer on a live region. */
+  let speak: ((text: string, options?: { again?: boolean }) => void) | undefined;
   const host = {
     platform: () => "linux",
-    announce: (text: string, options?: { again?: boolean }) => { announced.push(text); said.push({ text, again: options?.again === true }); },
+    announce: (text: string, options?: { again?: boolean }) => { announced.push(text); said.push({ text, again: options?.again === true }); speak?.(text, options); },
     openUrl: () => {},
     changed: () => {},
     async request(request: { op: string; name?: string }, events?: { onmessage?: (frame: unknown) => void }) {
@@ -90,6 +93,7 @@ async function openPanel(listed: AgentApp[], hold: string[] = [], answer?: (requ
     return true;
   };
   return { dom, doc, panel, render, row, button, line, focusedClick, requests, announced, said, held, list, detail, opening,
+    speakInto: (to: typeof speak) => { speak = to; },
     holdNextList: () => { holdList = true; }, releaseList: () => heldLists.shift()!() };
 }
 
@@ -131,7 +135,7 @@ for (const [id, label, press] of [
   ["B2a", "a pointer click", (a: Panel) => { a.button("codex").click(); }],
   ["B2f", "a click on the focused button", (a: Panel) => { assert.ok(a.focusedClick(a.button("codex")), "the button is focused and enabled"); }],
 ] as const) {
-  test(`${id}: ${label} on the blocked Codex Install says the reason once, in the same frame, and sends nothing`, async () => {
+  test(`${id}: ${label} on the blocked Codex Install asks the window to say the reason once, in the same frame, and sends nothing`, async () => {
     const a = await signInHeld();
     try {
       assert.equal(a.button("codex").disabled, false, "the button is not natively disabled");
@@ -153,26 +157,58 @@ for (const [id, label, press] of [
   });
 }
 
-test("B2k: two clicks in a row on the focused blocked Install each say the reason, by the press path, and send nothing", async () => {
+/** A live region holding the reason, in a window with animation frames, whose changes to the reason are counted. The panel's
+ *  announcements reach it through the real `announceIn`, as the window's do. */
+function liveRegion() {
+  const dom = new JSDOM(`<div id="announcer" role="status" aria-live="polite" aria-atomic="true">${REASON}</div>`, { pretendToBeVisual: true });
+  const region = dom.window.document.getElementById("announcer") as HTMLElement;
+  let became = 0;
+  const observer = new dom.window.MutationObserver(() => { if (region.textContent === REASON) became++; });
+  observer.observe(region, { childList: true, characterData: true, subtree: true });
+  const frame = () => new Promise<void>(resolve => dom.window.requestAnimationFrame(() => setImmediate(resolve)));
+  const speak = (text: string, options?: { again?: boolean }) => announceIn(region, text, options);
+  return { region, frame, speak, became: () => became, close: () => { observer.disconnect(); dom.window.close(); },
+    bind: () => {
+      const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame };
+      globalThis.requestAnimationFrame = dom.window.requestAnimationFrame.bind(dom.window);
+      globalThis.cancelAnimationFrame = dom.window.cancelAnimationFrame.bind(dom.window);
+      return () => { globalThis.requestAnimationFrame = saved.raf; globalThis.cancelAnimationFrame = saved.caf; };
+    } };
+}
+
+/** Two focused clicks on the blocked Codex Install, with a frame between them or not, through the real announcer. */
+async function twoPresses(apart: boolean): Promise<{ became: number; emptyBetween: boolean; ends: boolean; sent: number }> {
   const a = await signInHeld();
+  const live = liveRegion();
+  const unbind = live.bind();
   try {
-    const requests = a.requests.length, said = a.said.length;
-    const reached = !!a.focusedClick(a.button("codex")) && !!a.focusedClick(a.button("codex"));
     await settle();
-    const ok = reached && a.requests.slice(requests).length === 0
-      && JSON.stringify(a.said.slice(said)) === JSON.stringify([{ text: REASON, again: true }, { text: REASON, again: true }]);
-    const c = await idle();
-    try {
-      const before = c.requests.length;
-      const reachedIdle = !!c.focusedClick(c.button("codex"));
-      await settle();
-      const control = reachedIdle && c.requests.slice(before)[0] === "agent-app-install:codex";
-      assert.ok(row("B2k", ok && control), "B2k and its control");
-    } finally { c.dom.window.close(); }
-  } finally { a.dom.window.close(); }
+    a.speakInto(live.speak);
+    const requests = a.requests.length, before = live.became();
+    const first = !!a.focusedClick(a.button("codex"));
+    if (apart) { await live.frame(); await settle(); }
+    const second = !!a.focusedClick(a.button("codex"));
+    const emptyBetween = live.region.textContent === "";
+    await live.frame(); await settle();
+    return { became: first && second ? live.became() - before : -1, emptyBetween, ends: live.region.textContent === REASON, sent: a.requests.length - requests };
+  } finally { unbind(); live.close(); a.dom.window.close(); }
+}
+
+test("B2k: two presses less than a frame apart are said once, a frame apart twice, and neither sends anything", async () => {
+  const close = await twoPresses(false);
+  const apart = await twoPresses(true);
+  const c = await idle();
+  try {
+    const before = c.requests.length;
+    const reachedIdle = !!c.focusedClick(c.button("codex"));
+    await settle();
+    const control = reachedIdle && c.requests.slice(before)[0] === "agent-app-install:codex";
+    const ok = close.became === 1 && close.emptyBetween && close.ends && apart.became === 2 && apart.ends && close.sent + apart.sent === 0;
+    assert.ok(row("B2k", ok && control), `B2k and its controls: close=${close.became} emptyBetween=${close.emptyBetween} apart=${apart.became} sent=${close.sent + apart.sent}`);
+  } finally { c.dom.window.close(); }
 });
 
-test("B3: Codex's own detail says the same, and each of three focused clicks says it and sends nothing", async () => {
+test("B3: Codex's own detail says the same, and each of three focused clicks asks the window to say the reason and sends nothing", async () => {
   const a = await signInHeld();
   try {
     a.panel.open("codex"); a.render();

@@ -214,7 +214,8 @@ export interface AppDetailView { root: HTMLElement; logo: HTMLElement; title: HT
 export interface AgentAppsHost {
   platform(): string;
   request: ReturnType<typeof daemonRequests>["send"];
-  /** Say `message` to a screen reader. `again` is for a person's press: it is said again even when it is the last thing said. */
+  /** Say `message` to a screen reader. `again` is for a person's press: it is said again even when it is the last thing said.
+   *  Presses closer together than one animation frame are said once. */
   announce(message: string, options?: { again?: boolean }): void;
   openUrl(url: string): void;
   /** The space selected on Home, whose sign-in the chat setup is for. */
