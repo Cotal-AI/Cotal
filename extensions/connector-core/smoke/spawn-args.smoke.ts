@@ -222,9 +222,14 @@ const callsDisagreeing: Omit<Recorded, "endpoint">[] = [];
 const disagreementReply = await disagreeing.spawn("rev", undefined, { instance: explicit });
 check(
   "user mode: an explicit instance that differs from credential authority is refused before invoke",
-  disagreementReply.ok === false && /differs from this credential's instance authority/.test(disagreementReply.error ?? "") && callsDisagreeing.length === 0,
+  disagreementReply.ok === false && /differs from this credential's instance authority/.test(disagreementReply.error ?? "") &&
+    disagreementReply.error?.includes(authority) === true && /Cotal Cloud.*CLI on the target computer/.test(disagreementReply.error) && callsDisagreeing.length === 0,
   { reply: disagreementReply, calls: callsDisagreeing },
 );
+
+const otherCatalog = await disagreeing.listPersonas(explicit);
+check("a refused catalog pin identifies the launching Manager without invoking it",
+  !otherCatalog.ok && otherCatalog.error?.includes(authority) === true && callsDisagreeing.length === 0, otherCatalog);
 
 // #972: a requested pin that inspect does not record is a refusal, not a successful default-model seat.
 const dropped = new MeshAgent(cfg);
@@ -531,7 +536,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 86;
+const EXPECTED_CHECKS = 87;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);

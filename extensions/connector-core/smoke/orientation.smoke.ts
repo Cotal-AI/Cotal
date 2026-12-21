@@ -92,6 +92,19 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.ok(open.map((s) => s.name).includes("cotal_run"), "open mode ⇒ cotal_run shown");
 }
 
+// A Manager on the roster is not necessarily a target for this seat.
+{
+  const launcher = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const agent = agentStub({ roster: [presence("local.one", "one"), presence("local.two", "two")] });
+  const userAuth = { bearerCmd: ["not-executed"], sentinelCreds: "sentinel", owner: "u_x", actor: "caller" };
+  const roster = async (c: AgentConfig) => (await cotalToolSpecs(c).find(s => s.name === "cotal_roster")!.run(agent, c, {})).text;
+  const bound = await roster(cfg({ userAuth, managerInstanceId: launcher, capabilities: ["spawn"] }));
+  assert.ok(bound.includes(`cotal_spawn can only use the launching Manager (${launcher})`), bound);
+  assert.match(bound, /one — idle[\s\S]*two — idle/);
+  assert.doesNotMatch(await roster(cfg({ userAuth, capabilities: ["spawn"] })), /launching Manager/);
+  assert.doesNotMatch(await roster(cfg({ userAuth, managerInstanceId: launcher, capabilities: ["run"] })), /cotal_spawn/);
+}
+
 // 4b — a stuck presence writer makes orientation and roster say the view is not live.
 {
   const failure = {

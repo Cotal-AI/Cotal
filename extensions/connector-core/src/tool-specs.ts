@@ -719,7 +719,10 @@ export function cotalToolSpecs(
           const activity = p.activity ? `: ${presenceText(p.activity)}${age.activitySince === undefined ? "" : ` (set ${formatAge(age.activitySince)} ago)`}` : "";
           return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}${rosterDescription(p.card.description)}`;
         });
-        return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}`);
+        const placement = config.userAuth && config.managerInstanceId && canSpawn
+          ? `\nThis roster shows presence. For this seat, cotal_spawn can only use the launching Manager (${config.managerInstanceId}).`
+          : "";
+        return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}${placement}`);
       },
     },
     overviewToolSpec,
