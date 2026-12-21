@@ -349,7 +349,8 @@ function linuxManagedUpdater(): boolean {
 function acceptAppUpdate(raw: unknown): AppUpdate | undefined {
   const parsed = parseAppUpdate(raw, appPlatform);
   if (!parsed) {
-    if (appPlatform === "linux") appUpdate = { phase: "failed", reason: "unreadable-result" };
+    // A view the app could not parse says nothing about the updater's record: only the native side reports an unreadable record.
+    if (appPlatform === "linux") appUpdate = { phase: "failed", reason: "rejected-view" };
     return undefined;
   }
   appUpdate = parsed;

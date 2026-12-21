@@ -395,7 +395,8 @@ export const linuxUpdateScenarios = [
       await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "downloading", version: "0.161.0", downloaded: 1, total: 2 }));
       await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("unreadable-result"));
       assert.equal(await page.locator("#restart-update").isVisible(), false, "no stale Update button after rejection");
-      assert.equal(await page.locator("#resolve-update").isVisible(), true, "an unreadable result offers Install as administrator");
+      // A refused view says nothing about the updater's record: the same words, and no administrator install.
+      assert.equal(await page.locator("#resolve-update").isVisible(), false, "a refused view offers no administrator install");
       assert.equal(await page.locator("#check-updates").textContent(), "Check again");
 
       // Explicit click attempt + passive hide after rejection; counters checked outside any conditional.
@@ -423,6 +424,11 @@ export const linuxUpdateScenarios = [
       const afterValid = await counters(page);
       assert.deepEqual(afterValid.applies, [{ explicit: true }], "matching valid control applies once");
       assert.equal(afterValid.downloads, 0);
+
+      // Control: only the native side reports an unreadable record, and then Install as administrator is offered.
+      await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "failed", reason: "unreadable-result", policy: "on" }));
+      await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("unreadable-result"));
+      assert.equal(await page.locator("#resolve-update").isVisible(), true, "a native unreadable result offers Install as administrator");
     },
   },
 

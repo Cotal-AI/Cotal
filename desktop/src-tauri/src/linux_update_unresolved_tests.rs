@@ -188,6 +188,27 @@ fn a_pointer_the_app_cannot_read_claims_nothing_and_leaves_the_administrator_pat
     assert!(!resolve_starts(&control), "control: the real reads start nothing");
 }
 
+/// A legacy result file the app cannot read is the updater's record it cannot read, as a pointer is: the closed unreadable
+/// reason, the policy kept, and the administrator path open. Malformed bytes, never file modes, so it asserts as root too.
+/// Control: a valid legacy result in the same folder gives its decided view and starts nothing.
+#[test]
+fn a_legacy_result_the_app_cannot_read_is_the_unreadable_record_with_the_administrator_path() {
+    use crate::linux_update_decide::resolve_starts;
+    let state = state();
+    fs::remove_dir(state.0.join("runs")).unwrap();
+    put(&state, "receipt.json", "{");
+    assert!(crate::update_receipt::read(&state.0.join("receipt.json")).is_err(), "premise: the legacy result does not read");
+    let unreadable = view(&state);
+    assert_eq!((unreadable.phase, unreadable.reason.as_deref(), unresolved(&unreadable)), ("failed", Some("unreadable-result"), None));
+    assert_eq!(unreadable.policy, Some("on"), "the policy is kept");
+    assert!(resolve_starts(&unreadable), "the administrator path is open");
+    put(&state, "receipt.json", &format!("{{\"schema\":1,\"from\":\"0.205.0\",\"target\":\"{WINDOW}\",\"phase\":\"installed\",\"reopen\":false,\"reason\":null}}"));
+    assert!(matches!(crate::update_receipt::read(&state.0.join("receipt.json")), Ok(Some(_))), "control premise: it reads");
+    let valid = view(&state);
+    assert_ne!(valid.phase, "failed", "control: a readable legacy result");
+    assert!(!resolve_starts(&valid), "control: starts nothing");
+}
+
 /// How a pointer's bounded read is read: only complete bytes that are not one exact pointer, or a file that is not a regular
 /// file of at most 4096 bytes, are Invalid, the worker's reason to pause. A failed read is Unknown. Control: the worker's bytes.
 #[test]

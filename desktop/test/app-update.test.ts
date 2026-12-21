@@ -564,6 +564,20 @@ test("Linux offers Install as administrator when the app cannot read the updater
   assert.equal(resolve({ phase: "failed" } as AppUpdate), undefined, "failed with no reason offers none");
 });
 
+test("a Linux view the app refused is its own failure: same words, Check again, and no administrator install", async () => {
+  const parse = await linuxBoundary();
+  const resolve = await resolveAction();
+  const rejected = { phase: "failed", reason: "rejected-view" } as AppUpdate;
+  assert.equal(resolve(rejected), undefined, "a refused view says nothing about the updater's record");
+  assert.equal(linuxNeedsCheckAgain(rejected, "on", false), true);
+  assert.deepEqual(renderLinux(rejected), renderLinux({ phase: "failed", reason: "unreadable-result" }), "the words are the unreadable result's");
+  assert.equal(parse({ phase: "failed", reason: "rejected-view", policy: "on" }, "linux"), undefined, "native can never send it");
+  // Control: the native unreadable result still offers the administrator install.
+  const native = parse({ phase: "failed", reason: "unreadable-result", policy: "on" }, "linux");
+  assert.ok(native);
+  assert.deepEqual(resolve(native!), { label: "Install as administrator", mode: "admin-install" });
+});
+
 test("Linux offers another check when the package result is unconfirmed", async () => {
   const parse = await linuxBoundary();
   const view = { phase: "unconfirmed", policy: "on" };

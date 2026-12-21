@@ -42,8 +42,9 @@ pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> 
         Ok(Some(receipt)) => receipt,
         Ok(None) => return view,
         Err(_) => {
+            // The updater's record could not be read, as when a pointer cannot be: the same closed reason, and the same way out.
             view.phase = "failed";
-            view.reason = Some("Cotal couldn't read the automatic update result.".into());
+            view.reason = Some(UNREADABLE.into());
             return view;
         }
     };

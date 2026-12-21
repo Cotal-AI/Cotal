@@ -101,6 +101,9 @@ const LINUX_FAILURE_SENTENCES: Record<string, string> = {
   locked: LINUX_UNCONFIRMED_FINISH,
   interrupted: LINUX_UNCONFIRMED_FINISH,
   "unreadable-result": "Cotal couldn’t check the updater.",
+  // The app's own state for a view it refused at the boundary: never a native reason (it is not in LINUX_FAILURE_REASONS), so it
+  // says nothing about the updater's record and offers no administrator install. The words are the unreadable result's.
+  "rejected-view": "Cotal couldn’t check the updater.",
 };
 const LINUX_REQUEST_UNCONFIRMED: Record<"install" | "switch" | "check", string> = {
   install: "Cotal couldn’t confirm whether the update started.",
@@ -203,7 +206,8 @@ export function linuxNeedsCheckAgain(state: AppUpdate | undefined, policy: Linux
   if (requestUnconfirmed || policy === "unknown") return true;
   if (!state) return false;
   if (state.phase === "setup-unreadable" || state.phase === "unconfirmed") return true;
-  return state.phase === "failed" && (state.reason === "unreadable-result" || state.reason === "interrupted" || state.reason === "locked");
+  return state.phase === "failed"
+    && (state.reason === "unreadable-result" || state.reason === "rejected-view" || state.reason === "interrupted" || state.reason === "locked");
 }
 
 export interface AppUpdateReceipt {
