@@ -189,6 +189,8 @@
  *  W114: a lock line with the installed version moved by another package manager ends failed install, changed maybe;
  *  W115: after U, a busy administrator install leaves the pause as it was;
  *  W116: apt exiting 0 without running the hook ends failed install, changed maybe.
+ * A pointer reads as a run only in the exact form pointer() writes. W108, W109, W111, W112 and W115 also compare both pointer
+ * files' whole bytes before and after the run, with a control: a copy with the same run and another kind reads as changed.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -701,40 +703,66 @@ function inBox(name: string, body: (box: Box) => boolean | "unreached", format: 
   else cell(name, result);
 }
 
+/** A pointer's text read as a run only in the exact form package-update's pointer() writes, and as other otherwise. */
+const POINTER_FORM = /^\{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"([0-9a-f]{32})"\}\n$/;
+function pointerReading(text: string | undefined, id: string, who: Readonly<Record<string, string>>): string {
+  if (text === undefined) return "absent";
+  const run = POINTER_FORM.exec(text)?.[1];
+  return run === undefined ? "other" : run === id ? "R" : who[run] ?? "other";
+}
+/** Both pointer files' whole bytes, absent read as undefined, to compare one moment with another. */
+const pointerBytes = (box: Box): readonly (string | undefined)[] => POINTERS.map(file => raw(box, `${STATE}/${file}`));
+const sameBytes = (a: readonly (string | undefined)[], b: readonly (string | undefined)[]): boolean => a.every((text, i) => text === b[i]);
+/**
+ * The three fields of a cell that promises both pointers as they were: whether both files' bytes are those from before the run;
+ * the control, a copy of last-install's earlier text with the same run and another kind, written outside the state folder after
+ * the run, which the same comparison must call changed; and how the pointer reading reads that copy, which must be other.
+ */
+function keptFields(box: Box, kept: readonly (string | undefined)[], who: Readonly<Record<string, string>>): string {
+  const now = pointerBytes(box);
+  const earlier = kept[0] ?? "";
+  const copy = earlier.replace('"kind":"cotal-linux-package-update-pointer"', '"kind":"wrong"');
+  const written = shell(box, `printf '%s' '${copy.replace(/'/g, "'\\''")}' > /run/pointer-control.json`).status === 0;
+  const control = written ? raw(box, "/run/pointer-control.json") : undefined;
+  const changed = control !== undefined && copy !== earlier && !sameBytes([control, kept[1]], kept);
+  return ` pointers_kept=${sameBytes(now, kept) ? 1 : 0} compare_control=${changed ? 1 : 0} control_reads=${pointerReading(control, "", who)}`;
+}
+
 /** One run as the predictions write it: exit, the run file's words, the install and hook events it caused, the pointers by who
- *  they name, and whether a pending pointer is left. */
-function runLine(box: Box, id: string, r: Run, before: readonly string[], who: Readonly<Record<string, string>>): string {
+ *  they name in the exact form the worker writes, and whether a pending pointer is left. With `kept`, the bytes of both
+ *  pointers before the run, it adds keptFields. */
+function runLine(box: Box, id: string, r: Run, before: readonly string[], who: Readonly<Record<string, string>>,
+  kept?: readonly (string | undefined)[]): string {
   const file = runFile(box, id);
   const after = eventsNow(box);
-  const named = (name: string): string => {
-    const text = raw(box, `${STATE}/${name}`);
-    if (text === undefined) return "absent";
-    const run = (json(box, `${STATE}/${name}`) ?? {}).run;
-    return typeof run === "string" ? (run === id ? "R" : who[run] ?? "other") : "other";
-  };
+  const named = (name: string): string => pointerReading(raw(box, `${STATE}/${name}`), id, who);
   const pending = shell(box, `test -e ${STATE}/last-install.new`).status === 0 ? "present" : "absent";
   return `exit=${r.status ?? "none"} outcome=${String(file?.outcome ?? "none")} code=${String(file?.code ?? null)} stage=${String(file?.stage ?? "none")} `
     + `changed=${String(file?.changed ?? "none")} installs=${count(after, "install") - count(before, "install")} hooks=${count(after, "hook") - count(before, "hook")} `
-    + `last_install=${named("last-install.json")} last_installed=${named("last-installed.json")} pending=${pending}`;
+    + `last_install=${named("last-install.json")} last_installed=${named("last-installed.json")} pending=${pending}`
+    + (kept ? keptFields(box, kept, who) : "");
 }
 const INSTALLED_LINE = "exit=0 outcome=installed code=null stage=install changed=yes installs=1 hooks=1 last_install=R last_installed=R pending=absent";
 const BUSY_LINE = "exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent";
+const KEPT = " pointers_kept=1 compare_control=1 control_reads=other";
 
 /** W107-W116: the deb install through apt-get, its lock wait and its hook. */
 function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: string; u: string } | undefined, NO_U: string): void {
   const AFTER_P = { STANDIN_CANDIDATE: "0.208.0" };
-  // One run after P in its own container, with its line, or the reason it was not reached.
-  const afterP = (env: Readonly<Record<string, string>>, then?: (box: Box, p: string, first: string) => string[]): string[] | string => {
+  // One run after P in its own container, with its line, or the reason it was not reached. With `keep`, the line carries the
+  // pointers' byte comparison and its control.
+  const afterP = (env: Readonly<Record<string, string>>, then?: (box: Box, p: string, first: string) => string[], keep = false): string[] | string => {
     const box = prepare();
     if (!box) return "the container could not be prepared";
     const p = provenP(box);
     if (!p) return NO_P;
     shell(box, ": > /run/standin.apt");
     const before = eventsNow(box);
+    const kept = pointerBytes(box);
     const id = runId();
     const r = work(box, "install", id, { ...AFTER_P, ...env });
     if (r.status === null) return "the worker run did not end";
-    const first = runLine(box, id, r, before, { [p]: "P" });
+    const first = runLine(box, id, r, before, { [p]: "P" }, keep ? kept : undefined);
     return [first, ...(then ? then(box, p, id) : [])];
   };
   const judge = (name: string, label: string, lines: readonly (string[] | string)[], want: readonly (readonly string[])[]): void => {
@@ -755,8 +783,8 @@ function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: 
 
   judge(names.w107, "lock_none", [afterP({}, apt)], [[INSTALLED_LINE, "apt=apt-install timeout=300 hook=exact"]]);
   for (const [name, label, lock] of [[names.w108, "lock_frontend", "frontend"], [names.w109, "lock_inner", "inner"]] as const) {
-    judge(name, label, [afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "400" }, withReason), afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "5" })],
-      [[BUSY_LINE, "receipt=busy"], [INSTALLED_LINE]]);
+    judge(name, label, [afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "400" }, withReason, true), afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "5" })],
+      [[BUSY_LINE + KEPT, "receipt=busy"], [INSTALLED_LINE]]);
   }
   // W110's control: after U, a plain install refuses unresolved.
   const afterU = (): string[] | string => {
@@ -773,8 +801,8 @@ function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: 
   judge(names.w110, "busy_then_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, thenPlain), afterU()],
     [[BUSY_LINE, INSTALLED_LINE], ["exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent"]]);
   const HOOK_FAILED = "exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent";
-  judge(names.w111, "hook_missing", [afterP({ STANDIN_HOOK: "missing" }), afterP({})], [[HOOK_FAILED], [INSTALLED_LINE]]);
-  judge(names.w112, "hook_no_pending", [afterP({ STANDIN_HOOK: "no-new" }), afterP({})], [[HOOK_FAILED], [INSTALLED_LINE]]);
+  judge(names.w111, "hook_missing", [afterP({ STANDIN_HOOK: "missing" }, undefined, true), afterP({})], [[HOOK_FAILED + KEPT], [INSTALLED_LINE]]);
+  judge(names.w112, "hook_no_pending", [afterP({ STANDIN_HOOK: "no-new" }, undefined, true), afterP({})], [[HOOK_FAILED + KEPT], [INSTALLED_LINE]]);
   judge(names.w113, "dpkg_fails_after_hook", [afterP({ STANDIN_INSTALL_EXIT: "1" }, thenPlain), afterP({})],
     [["exit=1 outcome=failed code=install stage=install changed=maybe installs=1 hooks=1 last_install=R last_installed=P pending=absent",
       "exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=F last_installed=P pending=absent"], [INSTALLED_LINE]]);
@@ -789,10 +817,11 @@ function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: 
     if (!prior) return NO_U;
     const who = { [prior.p]: "P", [prior.u]: "U" };
     const before = eventsNow(box);
+    const kept = pointerBytes(box);
     const id = runId();
     const r = work(box, "admin-install", id, { STANDIN_CANDIDATE: "0.209.0", ...env });
     if (r.status === null) return "the administrator run did not end";
-    const lines = [runLine(box, id, r, before, who)];
+    const lines = [runLine(box, id, r, before, who, plain ? kept : undefined)];
     if (plain) {
       const next = eventsNow(box);
       const later = runId();
@@ -801,7 +830,7 @@ function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: 
     return lines;
   };
   judge(names.w115, "busy_admin_after_u", [adminAfterU({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, true), adminAfterU({}, false)],
-    [["exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent",
+    [["exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent" + KEPT,
       "exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent"], [INSTALLED_LINE]]);
   judge(names.w116, "apt_exit_0_without_hook", [afterP({ STANDIN_SKIP_HOOK: "1" }), afterP({})],
     [["exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent"], [INSTALLED_LINE]]);
