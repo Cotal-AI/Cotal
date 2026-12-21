@@ -1970,7 +1970,10 @@ attempt has settled: its provider's login process, if it started, has exited and
 and the change it held is released. On Linux and macOS a cancel kills the login's whole process
 group first. On Windows the answer does not wait for processes the login started to end. A cancel
 naming an attempt that isn't running stops nothing: it answers that attempt's remembered outcome,
-or `not-found`. A cancelled sign-in refuses `USAGE_INVALID` (`CANCELLED`).
+or `not-found`. The outcome is remembered only by the service process that ran the attempt; once
+that process is replaced, a cancel for an attempt that ended there answers `not-found`. A cancel
+for an attempt still running in a process that is being replaced still reaches it. A cancelled
+sign-in refuses `USAGE_INVALID` (`CANCELLED`).
 
 An unreadable `idp-sessions.json` or `space-catalogs.json` refuses sign-in with
 `DEPENDENCY_UNAVAILABLE` (`LOCAL-STATE-ERROR`) before contacting the provider or saving a session.

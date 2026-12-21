@@ -338,8 +338,8 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
       }
     }
     if (request.op === "agent-app-sign-in-cancel") {
-      // A cancel goes to the worker running the named attempt, a retiring one included. A worker that holds no such attempt
-      // answers from what it remembers, so the active worker takes any cancel no worker is running.
+      // A cancel goes to the worker running the named attempt, a retiring one included. A cancel no worker is running goes to the
+      // active worker, which answers from its own memory only: an attempt that ended in a worker since replaced answers not-found.
       const recipient = [...retiring, ...(peer ? [peer] : [])].find(candidate => [...candidate.pending.values()].some(p => p.signIn === request.attempt));
       if (recipient && recipient !== peer) {
         connection.replyTask(recipient.calls.call("cancel-agent-app-sign-in", [request.attempt]).then(result => connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: true, result: result as CancelResult }), () => connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "the retiring daemon worker did not confirm cancellation" } })));
