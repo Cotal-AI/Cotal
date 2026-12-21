@@ -159,12 +159,13 @@ function failClosed(why: FailClosedWhy, reason: string, intents: string[], enfor
  * revision. `clear` says the head holds no intent and no open record of the principal. A subject whose
  * principal is outside its grammar, a subject whose chain record names another agent, a subject whose
  * chain breaks the chain grammar, and an open intent under a head with no policy revision, answer
- * `fenced`. Each of those but the first still names every open enforcement key of the principal, and
- * every stored intent key, since no chain can be matched to an intent; the first names no enforcement
- * key, for no record can be matched to a principal outside its grammar. A subject with no recorded chain answers `fenced` once the head has started enablement or
- * holds an open intent, for a policy-enabled space refuses a subject with no chain as unreadable; on
- * any other head it reads as no chain. An explicit empty chain is a readable chain that records no
- * starter.
+ * `fenced`. A chain failure (absent, another agent's record or unreadable) names every stored intent
+ * key, since no chain can be matched to an intent, and every open enforcement key of the principal.
+ * A principal outside its grammar names the stored intent keys and no enforcement key, for no record
+ * can be matched to it. A subject with no recorded chain answers `fenced` once the head has started
+ * enablement or holds an open intent, for a policy-enabled space refuses a subject with no chain as
+ * unreadable; on any other head it reads as no chain. An explicit empty chain is a readable chain
+ * that records no starter.
  */
 export function issuanceFenceRead(head: RegistrationHead, subject: FenceSubject): FenceRead {
   const who = principalOf(subject);
@@ -242,9 +243,10 @@ function classifyRecorded(journal: LinkJournal, record: AgentIdentityRecord): Pe
  * commit adopts); (c) active, owned by the journal's owner, on a later link with a link sequence
  * exactly one below the journal's, since the commit writes the record's link sequence plus one. A
  * later link whose record is owned by another person, or is two or more links behind, answers
- * `record-refused`, each with its own reason. `committed` counts only when it names this journal's agent and link sequence. The answer reads the values as they
- * stand: it does not show the identity record's storage revision or whether the predecessor run has
- * settled, so `pending` says the record state fits the arm, not that the commit will succeed.
+ * `record-refused`, each with its own reason. `committed` counts only when it names this journal's
+ * agent and link sequence. The answer reads the values as they stand: it does not show the identity
+ * record's storage revision or whether the predecessor run has settled, so `pending` says the
+ * record state fits the arm, not that the commit will succeed.
  */
 export function classifyPendingLink(input: { journal: LinkJournal; committed: CommittedLink; record: AgentIdentityRecord | undefined }): PendingLinkRead {
   const { journal, committed, record } = input;
