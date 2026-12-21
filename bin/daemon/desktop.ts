@@ -199,10 +199,10 @@ function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTar
 
 /**
  * Whether nativeDaemonPresence (install.ts), in its observe mode, finds no service. It takes no lock. Each of its two rounds asks
- * the user manager first and then reads the service's locks, recorded intents, receipt and unit file, so a service set up, or
- * being set up, before those reads is not missed. Linux only; any other answer, a throw included, shows nothing. On a status read
- * with no receipt this asks the user manager up to three times: once for its unit directory (2 s bound), and once per round for
- * the unit's LoadState (3 s bound each).
+ * the user manager first and then reads the service's locks, recorded intents, receipt and unit file, so a service that Cotal sets
+ * up, or is setting up, before those reads is not missed; a unit only the user manager knows, learned after its last read, is not
+ * seen. Linux only; any other answer, a throw included, shows nothing. On a status read with no receipt this asks the user manager
+ * up to three times: once for its unit directory (2 s bound), and once per round for the unit's LoadState (3 s bound each).
  */
 function noServiceShown(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean {
   if (process.platform !== "linux") return false;

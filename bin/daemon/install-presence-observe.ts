@@ -47,8 +47,8 @@ export function presenceRounds(paths: Pick<DaemonPaths, "state">, name: string, 
     return undefined;
   };
   /** One round. Observing, it asks the user manager's LoadState first and reads `local` after; otherwise, under the caller's
-   *  lock, `local` comes first, as before. The unit directory is asked for once. Why this order is enough is traced in
-   *  desktop/test/update-no-service.predictions.md. */
+   *  lock, `local` comes first, as before. The unit directory is asked for once. What this order covers, and what it does not, is
+   *  traced in desktop/test/update-no-service.predictions.md. */
   const round = (): "absent" | "present" | "unavailable" => {
     if (observe) path ??= join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
     else { const found = local(); if (found) return found; }
