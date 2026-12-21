@@ -46,6 +46,7 @@ import { Kvm } from "@nats-io/kv";
 import { artifactDisplayLabelCut, declaredArtifactStreams, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { connectIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
 import { assertNoLostLabels, brokerErrorAnswer, DisplayLabelVerdict, validateStoredLabelSubjects } from "./display-label-store.js";
+import { pluginRestoreRefusal } from "./plugin-history.js";
 
 export const RESTORE_TIMEOUT_MS = 30 * 60 * 1000;
 const CHUNK_BYTES = 1024 * 1024;
@@ -544,11 +545,14 @@ export async function restoreAndValidate(
   }
 }
 
-/** Read the isolated records store with a separate read-only phase before listener exposure. */
-export async function restoredPluginState(broker: IsolatedBroker, space: string): ReturnType<typeof readPluginMaintenanceState> {
+/** Read the isolated records store with a separate read-only phase before listener exposure, and
+ *  refuse a store that has plugin channels switched on. `store` is the one `broker` serves. */
+export async function restoredPluginState(broker: IsolatedBroker, space: string, store: "restored" | "preserved"): ReturnType<typeof readPluginMaintenanceState> {
   const login = await broker.addLogin({ profile: "backup", scope: { operation: "plugin-state" } });
   const nc = await connectIsolatedBroker(broker, login);
   try {
-    return await readPluginMaintenanceState(nc, space);
+    const snapshot = await readPluginMaintenanceState(nc, space, { acceptEnabled: true });
+    if (snapshot.state.enabled) throw pluginRestoreRefusal(store === "preserved" ? "preserved store switched on" : "backup switched on", space);
+    return snapshot;
   } finally { await drainAndClose(nc).catch(() => {}); }
 }

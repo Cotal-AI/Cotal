@@ -102,6 +102,7 @@ import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
 import { BrokerAnsweredError, hasDisplayLabelFiles, labelFilesListed, startsStack, type BrokerCheckCaller } from "./display-label-store.js";
+import { pluginRestoreRefusal } from "./plugin-history.js";
 import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredLabelState, restoredPluginState, sealOrAcceptEmptyDisplayLabels, DriftedDisplayLabels } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
@@ -672,7 +673,7 @@ async function validateManifest(
 
 function assertOffRestoreArtifact(space: string, streams: readonly { stream: string }[]): void {
   if (spacePluginStreams(space).some((name) => streams.some(({ stream }) => stream === name)))
-    throw new CommandFailure("refused", "CONFLICT", "the backup contains plugin channel history, but the destination does not have plugin channels enabled; nothing was restored");
+    throw pluginRestoreRefusal("backup history", space);
 }
 
 function validateRestoreCheckpoints(manifest: BackupManifest, wanted: readonly string[], checkpoints: ReturnType<typeof readStagedCheckpoints>): void {
@@ -1266,7 +1267,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       openRestoreTarget({ ...brokerOptions, initialScope: { profile: "restore", scope: { operation, stream } } }, acceptBroker);
     broker = await startTarget("initiate", wanted[0]);
     await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true, false);
-    if (journal.mode === "auth" && !onlyRegistry) await restoredPluginState(broker, journal.space);
+    if (journal.mode === "auth" && !onlyRegistry) await restoredPluginState(broker, journal.space, "restored");
     // A newer cut can hold state the artifact lacks. Inspect the set-aside store on a private
     // clone before waiving consent, and use both brokers' journals to name rolled-back runs.
     const previousCutNewer = sourceExists && Date.parse(journal.cut.intentAt) > Date.parse(artifact.manifest.createdAt);

@@ -396,10 +396,12 @@ In an authenticated space with plugin channels switched on, or switched off with
 retained, a full backup includes the plugin history and the delivery consumer’s checkpoint. A
 registry-only backup omits both. While plugin channels are switched on,
 `backup create --only registry` refuses with `UNSUPPORTED` (exit 2); create a full backup instead.
-You can verify a backup containing plugin history, but this release refuses to restore it.
-Keep the original store.
-If inspection of the previous store finds plugin channels enabled, restore refuses even when
-you select only the registry or the backup contains only the registry.
+You can verify a backup containing plugin history, but this release refuses to restore it, also
+with `--only registry`: `backup restore` and `up --restore` answer `UNSUPPORTED` (exit 2) before
+anything is staged. Keep the backup and the original store.
+If inspection of the previous store finds plugin channels switched on, restore refuses with
+`UNSUPPORTED` too, even when you select only the registry or the backup contains only the registry.
+The preserved store is left as it was, and `cotal up` starts it again.
 
 Full backups retain tool arguments and results in the EVP payload stream. Restore preserves their
 owner and actor subjects without widening payload read permissions. Registry-only restores recreate

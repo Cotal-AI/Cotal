@@ -235,7 +235,7 @@ export async function inspectPreviousStore(options: {
     options.record({ owners: [broker.brokerOwner, broker.watchdogOwner], ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })) });
     const labelsEmpty = labelFiles === undefined ? undefined : await previousLabelsEmpty(broker, options.space, labelFiles);
     // A registry-only restore still replaces the destination's routing state.
-    if (options.mode !== "open") await restoredPluginState(broker, options.space);
+    if (options.mode !== "open") await restoredPluginState(broker, options.space, "preserved");
     if (!options.compareNewer) return { noUniqueState: false, runs: new Map(), labelsEmpty };
     const runs = await readRunJournals(broker, options.space);
     return { noUniqueState: labelsEmpty !== undefined && runs.size === 0 && await previousStoreHasNoUniqueState(broker, options.space, options.restoredDefault, options.recordedStreams), runs, labelsEmpty };
