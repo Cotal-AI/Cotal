@@ -64,9 +64,31 @@ function traceEsm(entry) {
 const esToolkitKeep = traceEsm(join(deploy, 'node_modules', 'es-toolkit', 'dist', 'compat', 'index.mjs'));
 const jsonSchemaLibraryKeep = traceEsm(join(deploy, 'node_modules', 'json-schema-library', 'dist', 'index.mjs'));
 
+// The coding skill stack's skill files are Markdown the runtime reads, so the Markdown prune below must keep them.
+const codingStackSkills = new Set([
+  'cstack-build-feature',
+  'cstack-check-blast-radius',
+  'cstack-design-change',
+  'cstack-fix-bug',
+  'cstack-handoff-or-resume',
+  'cstack-improve-performance',
+  'cstack-orchestrate-coding',
+  'cstack-plan-migration',
+  'cstack-prevent-repeat',
+  'cstack-refactor',
+  'cstack-review-access',
+  'cstack-review-change',
+  'cstack-trace-system',
+  'cstack-unblock-work',
+  'cstack-verify-release',
+  'cstack-verify-user-flow',
+  'cstack-why-this-design',
+].map((name) => `node_modules/@cotal-ai/workspace/stacks/coding/skills/${name}/SKILL.md`));
+
 function shouldPruneFile(rel, abs) {
   if (rel.startsWith('seeded-connectors/')) return false;
   if (rel.startsWith('node_modules/@cotal-ai/cli/cotal-skills/')) return false;
+  if (codingStackSkills.has(rel)) return false;
   if (rel.startsWith('node_modules/@eplightning/nats-server-')) return true;
   const base = basename(rel);
   const lower = base.toLowerCase();
