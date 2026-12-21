@@ -11,7 +11,7 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom");
 // While one app's change runs, another app's row says why it waits. Its action stays a real, enabled button, and each click on it
 // asks the window to say the reason, by the press path that is heard again, and sends nothing. A progress frame from an earlier
 // attempt can't change a retry. These cells drive the real panel class, bundled for a jsdom window, with every request and
-// announcement recorded. B2k and R1 drive the real announcer module on a live region, where presses closer together than one
+// announcement recorded. B2k, B2r and R1 drive the real announcer module on a live region, where presses closer together than one
 // frame are said once. jsdom turns no key into a click, so Enter and Space are checked on the real window. The predictions are in
 // agent-apps-busy-reason.predictions.md, written before the change.
 let bundled: Promise<string> | undefined;
@@ -157,10 +157,10 @@ for (const [id, label, press] of [
   });
 }
 
-/** A live region holding the reason, in a window with animation frames, whose changes to the reason are counted. The panel's
+/** A live region holding `initial`, in a window with animation frames, whose changes to the reason are counted. The panel's
  *  announcements reach it through the real `announceIn`, as the window's do. */
-function liveRegion() {
-  const dom = new JSDOM(`<div id="announcer" role="status" aria-live="polite" aria-atomic="true">${REASON}</div>`, { pretendToBeVisual: true });
+function liveRegion(initial = REASON) {
+  const dom = new JSDOM(`<div id="announcer" role="status" aria-live="polite" aria-atomic="true">${initial}</div>`, { pretendToBeVisual: true });
   const region = dom.window.document.getElementById("announcer") as HTMLElement;
   let became = 0;
   const observer = new dom.window.MutationObserver(() => { if (region.textContent === REASON) became++; });
@@ -175,6 +175,54 @@ function liveRegion() {
       return () => { globalThis.requestAnimationFrame = saved.raf; globalThis.cancelAnimationFrame = saved.caf; };
     } };
 }
+
+/** Frames the cell fires itself: `announceIn`'s requestAnimationFrame calls wait in a queue until `fire()` runs them. */
+function manualFrames() {
+  const queue = new Map<number, () => void>();
+  let next = 0;
+  const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame };
+  globalThis.requestAnimationFrame = ((callback: () => void) => { queue.set(++next, callback); return next; }) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = (id: number) => { queue.delete(id); };
+  return {
+    fire: () => { const due = [...queue.values()]; queue.clear(); due.forEach(callback => callback()); },
+    restore: () => { globalThis.requestAnimationFrame = saved.raf; globalThis.cancelAnimationFrame = saved.caf; },
+  };
+}
+
+const task = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test("B2k: from another sentence, two presses in separate tasks before one frame are said once, and a press after it again", async () => {
+  const a = await signInHeld();
+  const live = liveRegion("Sign in to Claude Code in your browser.");
+  const frames = manualFrames();
+  try {
+    await settle();
+    a.speakInto(live.speak);
+    const requests = a.requests.length;
+    const reached = [!!a.focusedClick(a.button("codex"))];
+    await task();
+    reached.push(!!a.focusedClick(a.button("codex")));
+    await task();
+    const close = live.became();
+    frames.fire(); await task();
+    const afterFrame = live.became();
+    // The control: one more press after the frame is heard again, so the counter sees a repeat.
+    reached.push(!!a.focusedClick(a.button("codex")));
+    await task(); frames.fire(); await task();
+    const again = live.became();
+    const sent = a.requests.length - requests;
+    const ends = live.region.textContent === REASON;
+    const c = await idle();
+    try {
+      const before = c.requests.length;
+      const reachedIdle = !!c.focusedClick(c.button("codex"));
+      await settle();
+      const control = reachedIdle && c.requests.slice(before)[0] === "agent-app-install:codex";
+      const ok = reached.every(Boolean) && close === 1 && afterFrame === 1 && again === 2 && ends && sent === 0;
+      assert.ok(row("B2k", ok && control), `B2k and its controls: close=${close} afterFrame=${afterFrame} again=${again} sent=${sent}`);
+    } finally { c.dom.window.close(); }
+  } finally { frames.restore(); live.close(); a.dom.window.close(); }
+});
 
 /** Two focused clicks on the blocked Codex Install, with a frame between them or not, through the real announcer. */
 async function twoPresses(apart: boolean): Promise<{ became: number; emptyBetween: boolean; ends: boolean; sent: number }> {
@@ -194,7 +242,7 @@ async function twoPresses(apart: boolean): Promise<{ became: number; emptyBetwee
   } finally { unbind(); live.close(); a.dom.window.close(); }
 }
 
-test("B2k: two presses less than a frame apart are said once, a frame apart twice, and neither sends anything", async () => {
+test("B2r: from the reason already shown, two presses less than a frame apart are said once, a frame apart twice, and neither sends anything", async () => {
   const close = await twoPresses(false);
   const apart = await twoPresses(true);
   const c = await idle();
@@ -204,7 +252,7 @@ test("B2k: two presses less than a frame apart are said once, a frame apart twic
     await settle();
     const control = reachedIdle && c.requests.slice(before)[0] === "agent-app-install:codex";
     const ok = close.became === 1 && close.emptyBetween && close.ends && apart.became === 2 && apart.ends && close.sent + apart.sent === 0;
-    assert.ok(row("B2k", ok && control), `B2k and its controls: close=${close.became} emptyBetween=${close.emptyBetween} apart=${apart.became} sent=${close.sent + apart.sent}`);
+    assert.ok(row("B2r", ok && control), `B2r and its controls: close=${close.became} emptyBetween=${close.emptyBetween} apart=${apart.became} sent=${close.sent + apart.sent}`);
   } finally { c.dom.window.close(); }
 });
 
@@ -345,5 +393,5 @@ test("R1: the press path makes the live region say the same reason again, and th
 test("COUNT: every row and its control", () => {
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
   console.log(`  COUNT busy_reason rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 10, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 11, wrong: [] });
 });
