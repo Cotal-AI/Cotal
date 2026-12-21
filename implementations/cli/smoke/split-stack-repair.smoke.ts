@@ -25,9 +25,12 @@
  * THE CONTROLS ARE IN THE CELLS. The repair cell requires the split state before it grades the
  * update, so a green cell cannot come from a folder that was never split. The second cell runs the
  * same `cotal update` over a healthy stack and requires it to say nothing and change no pid, so a
- * repair that fires on every folder fails here. Both cells first require the update to have reached
- * the step at all, because an update that stops early prints no repair line either, and a silent
- * early exit would otherwise grade as the healthy cell passing.
+ * repair that fires on every folder fails here, and it rejects every spelling the step prints about
+ * that folder rather than the success one alone. A third cell holds the root's whole-stack lock
+ * through the product's own `acquireStackOperationLock`, which is what a concurrent `cotal down`
+ * holds, and requires the repair to decline and to stop no daemon. Every cell first requires the
+ * update to have reached the step at all, because an update that stops early prints no repair line
+ * either, and a silent early exit would otherwise grade as the healthy cell passing.
  *
  * EACH CELL STOPS THE STACK IT STARTED AND PROVES IT. The teardown reads every pid the stack
  * recorded, from the journal member row and the member's instance record, never from a program
@@ -38,6 +41,11 @@
  * NOT COVERED HERE: the path where the plain daemon stops and the member start then fails. No
  * entry point reaches it without changing product code or planting a record the product never
  * writes, so the restore it runs is unproven by this suite.
+ *
+ * ALSO NOT COVERED: the two lines the step prints when it could not look. Both need a read to fail
+ * between the update's own Manager census and the step's, because a census or mesh registry that
+ * fails first stops the update at its admission, well before this step. Neither is reachable from a
+ * command, so neither is graded.
  *
  * ALSO NOT COVERED: the member states between the two cells. The repair fires only on a member the
  * product observes `gone`, and `running` is the one other state this fixture reaches through a real
@@ -65,15 +73,27 @@ import {
   MANAGER_PIDFILE,
   parsePid,
   readPidfile,
+  releaseMaintenanceLock,
 } from "@cotal-ai/workspace";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, type ServiceProcessState } from "../src/lib/service-instances.js";
-import { readStackJournal, STACK_DEFINITION } from "../src/lib/stack-journal.js";
+import { acquireStackOperationLock, readStackJournal, STACK_DEFINITION } from "../src/lib/stack-journal.js";
 
 const { check, failed, finish } = createSuite();
 
 /** The line the repair prints for the folder it put back. */
 const repairLine = (space: string) => `repaired the delivery record of ${space}`;
+
+/** Any line the repair step prints about one folder, whichever way it ended. The success spelling
+ *  is `✓ repaired the delivery record of <space>` and the failure spelling is `! the delivery
+ *  record of <space> was not repaired`, so a healthy cell that rejected only the first accepted a
+ *  run that attempted the repair and failed before signalling, leaving every later pid assertion
+ *  true. */
+const repairMention = (space: string) => `delivery record of ${space}`;
+
+/** The line the repair prints when it could not census the local roots at all. It names no folder,
+ *  so a healthy cell rejects it on its own. */
+const CENSUS_LINE = "the delivery records of this machine's local stacks were not checked";
 
 interface CliRun { status: number | null; stdout: string; stderr: string }
 
@@ -430,6 +450,7 @@ async function readBareRowUntilBound(
 
 const REPAIR_SPACE = "repair_split_cell";
 const HEALTHY_SPACE = "repair_healthy_cell";
+const LOCKED_SPACE = "repair_locked_cell";
 
 async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli: string): Promise<void> {
   const name = "update-repairs-a-split-delivery-record";
@@ -530,7 +551,13 @@ async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCl
     // Silence is only evidence once the update looked. Without this row an update that stopped at
     // its continuity check grades as the repair correctly leaving a healthy folder alone.
     check(`${name}-update-reached-the-repair-step`, reached.ok, `${reached.detail} · ${diagnosis(update)}`);
-    check(`${name}-says-nothing`, !output.includes(repairLine(HEALTHY_SPACE)), `${reached.detail} · ${diagnosis(update)}`);
+    // Every spelling, not only the success one: a repair that was attempted and failed before it
+    // signalled leaves the member and both pid reads unchanged, so the rows below would pass.
+    check(
+      `${name}-says-nothing`,
+      !output.includes(repairMention(HEALTHY_SPACE)) && !output.includes(CENSUS_LINE),
+      `${reached.detail} · ${diagnosis(update)}`,
+    );
     // The row the narrowed test binds: this member is not gone while a plain record stands beside
     // it naming its own process, and the update neither stops that daemon nor rewrites the record.
     check(
@@ -549,6 +576,75 @@ async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCl
   }
 }
 
+/**
+ * A whole-stack operation already holds the root, so the repair declines it.
+ *
+ * The lock is taken through the product's own `acquireStackOperationLock`, which is what every
+ * whole-stack operation takes and holds for its whole run, so the state is the one a concurrent
+ * `cotal down` puts the root in. Nothing is planted: the lock file is the product's own.
+ *
+ * This is the row that proves the serialization. Without the lock the repair stops the plain daemon
+ * and starts the member while a `down` that planned the member as gone is running, which ends that
+ * `down` partial while the repair reports success.
+ */
+async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli: string): Promise<void> {
+  const name = "update-declines-a-root-another-operation-holds";
+  const failedBefore = failed();
+  let live: ControllerStackFixture;
+  try {
+    live = await openControllerStack(scratchRoot, "repair-locked", LOCKED_SPACE, distCli, sharedXdgHome);
+  } catch (error) {
+    check(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error), 900)}`);
+    return;
+  }
+
+  try {
+    await splitTheStack(live, LOCKED_SPACE, distCli);
+    const splitMember = memberPid(live.ws, live.cotalHome, LOCKED_SPACE);
+    const splitState = memberState(live.ws, live.cotalHome, LOCKED_SPACE);
+    const splitPlain = pidfilePid(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
+    const control = `member=${splitMember ?? "none"} state=${splitState} plain=${splitPlain ?? "none"}`;
+    if (splitMember === undefined || splitState !== "gone" || splitPlain === undefined || !livePidAlive(splitPlain)) {
+      check(name, false, `the-fixture-did-not-reach-the-split-state · ${control}`);
+      return;
+    }
+
+    live.notePids();
+    const lock = withCotalHome(live.cotalHome, () => acquireStackOperationLock(live.ws, "down"));
+    let update: CliRun;
+    try {
+      update = await live.update();
+    } finally {
+      // Before the teardown, which runs `cotal down` and would be refused by this same lock.
+      try { releaseMaintenanceLock(lock); } catch { /* the teardown reports what still runs */ }
+    }
+    const output = stripAnsi(`${update.stdout}\n${update.stderr}`);
+    const reached = reachedRepairStep(output);
+    const plain = pidfilePid(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
+
+    check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
+    check(`${name}-update-reached-the-repair-step`, reached.ok, `${reached.detail} · ${diagnosis(update)}`);
+    check(
+      `${name}-says-it-did-not-repair`,
+      output.includes(`the delivery record of ${LOCKED_SPACE} was not repaired`)
+      && output.includes("No delivery daemon was stopped") && !output.includes(repairLine(LOCKED_SPACE)),
+      `${reached.detail} · ${diagnosis(update)}`,
+    );
+    // The lock's own refusal, so a reworded refusal fails here and not on the row above.
+    check(`${name}-names-the-holder`, output.includes("holds this root"), diagnosis(update));
+    // The point of the row: the daemon the split left serving is untouched, so no `down` running
+    // beside this update could have found a member it planned as gone running again.
+    check(
+      `${name}-stops-no-daemon`,
+      plain === splitPlain && livePidAlive(splitPlain) && memberState(live.ws, live.cotalHome, LOCKED_SPACE) === "gone",
+      `${control} · plainAfter=${plain ?? "none"} alive=${livePidAlive(splitPlain)} state=${memberState(live.ws, live.cotalHome, LOCKED_SPACE)}`,
+    );
+  } finally {
+    const teardown = await live.close(failed() > failedBefore);
+    check(`${name}-teardown`, teardown.ok, teardown.detail);
+  }
+}
+
 const scratchRoot = mkdtempSync(join(tmpdir(), "cotal-split-stack-repair-"));
 const sharedXdgHome = join(scratchRoot, "xdg");
 mkdirSync(sharedXdgHome, { recursive: true, mode: 0o700 });
@@ -557,6 +653,7 @@ try {
   for (const [cell, run] of [
     ["update-repairs-a-split-delivery-record", runRepairCell],
     ["update-leaves-a-healthy-delivery-record-alone", runHealthyCell],
+    ["update-declines-a-root-another-operation-holds", runLockedCell],
   ] as const) {
     try {
       await run(scratchRoot, sharedXdgHome, distCli);

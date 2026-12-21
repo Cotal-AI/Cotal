@@ -60,7 +60,7 @@ import { verifyGlobalEntry } from "./update-process.js";
 /** Whether at least one same-home local legacy Manager is registered and eligible for CLI cutover. */
 export async function hasEligibleLocalLegacyCutover(target: Record<string, unknown>): Promise<boolean> {
   if (typeof target.creds === "string") return false;
-  const own = selectOwnManagers(target);
+  const own = (await selectOwnManagers(target)).managers;
   for (const m of own) {
     try {
       if (readMaintenanceJournal(m.root) !== undefined) continue;
@@ -454,7 +454,7 @@ export async function cutoverLocalLegacyManagers(
   // observe, and why the update is not a success whatever else it did. Every other outcome keeps the
   // result this function had.
   let ok = true;
-  const own = selectOwnManagers(target);
+  const own = (await selectOwnManagers(target)).managers;
   for (const manager of own) {
     const controlTarget = await resolveControlTarget(
       { space: manager.space, server: manager.server },

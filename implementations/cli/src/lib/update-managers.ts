@@ -10,6 +10,7 @@ import {
 import { STACK_ADAPTER, STACK_DEFINITION } from "./stack-journal.js";
 import { entryScript } from "../seed/paths.js";
 import { observeServiceProcess, serviceInstances } from "./service-instances.js";
+import { managerPin } from "./manager-choice.js";
 import { isCliEntry, supervisorInstallScope, supervisorProcessUid } from "./manager-proc.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
@@ -59,23 +60,52 @@ function isOwnManager(manager: UpdateManager): manager is OwnUpdateManager {
   return manager.ownership !== "foreign";
 }
 
-/** The local Managers of this installation that `target` names, by space, broker address and
- *  instance. A census this update cannot complete selects none: the update's own steps over local
- *  roots are additions to it, and neither starts by failing the command. */
-export function selectOwnManagers(target: Record<string, unknown>): OwnUpdateManager[] {
+/** What one local-root selection observed. `unreadable` means the census did not complete, so the
+ *  empty list is not evidence that this installation runs no local Manager, and a caller that acts
+ *  on local roots says so rather than reporting the silence of a folder whose records agree. */
+export interface OwnManagerSelection {
+  readonly managers: OwnUpdateManager[];
+  readonly census: "read" | "unreadable";
+  readonly reason?: string;
+}
+
+/**
+ * The local Managers of this installation that `target` names, by space, broker address and
+ * instance. A census this update cannot complete selects none and says so: the update's own steps
+ * over local roots are additions to it, and neither starts by failing the command.
+ *
+ * A raw credential target selects none. `--creds` names one off-registry mesh by its file, and
+ * `localUpdateManagers` reads no such flag, so every locally owned Manager would come back for a
+ * target that named none of them.
+ *
+ * `--on` takes a manager's name or host on a user-auth mesh, so it is resolved to an instance id
+ * through the pin the continuity read uses before it is compared, and the resolved id is what the
+ * census is asked for. The raw selector matches no `instanceId`, so comparing it directly returned
+ * nothing for a selector the command supports.
+ */
+export async function selectOwnManagers(target: Record<string, unknown>): Promise<OwnManagerSelection> {
+  if (typeof target.creds === "string") return { managers: [], census: "read" };
+  const unreadable = (error: unknown): OwnManagerSelection =>
+    ({ managers: [], census: "unreadable", reason: error instanceof Error ? error.message : String(error) });
+  let on: string | undefined;
+  try { on = typeof target.on === "string" ? await managerPin(target, "cotal update") : undefined; }
+  catch (error) { return unreadable(error); }
   let observed: UpdateManager[];
   try {
-    observed = localUpdateManagers(target);
-  } catch {
-    return [];
+    observed = localUpdateManagers(on === undefined ? target : { ...target, on });
+  } catch (error) {
+    return unreadable(error);
   }
-  return observed.filter((m): m is OwnUpdateManager => {
-    if (!isOwnManager(m)) return false;
-    if (typeof target.space === "string" && m.space !== target.space) return false;
-    if (typeof target.server === "string" && brokerAddressKey(m.server) !== brokerAddressKey(target.server)) return false;
-    if (typeof target.on === "string" && m.instanceId !== target.on) return false;
-    return true;
-  });
+  return {
+    census: "read",
+    managers: observed.filter((m): m is OwnUpdateManager => {
+      if (!isOwnManager(m)) return false;
+      if (typeof target.space === "string" && m.space !== target.space) return false;
+      if (typeof target.server === "string" && brokerAddressKey(m.server) !== brokerAddressKey(target.server)) return false;
+      if (on !== undefined && m.instanceId !== on) return false;
+      return true;
+    }),
+  };
 }
 
 const mappedInstallManagers = new WeakSet<UpdateManager>();

@@ -92,6 +92,12 @@ its exit code. When the repair does not finish, the update reports whether a del
 running for that folder and leaves you the same repair by hand: stop the delivery daemon, then run
 `cotal up`.
 
+The repair holds the root's whole-stack lock while it stops the daemon and starts the member, so it
+never runs beside `cotal up`, `cotal down` or a restore on the same folder. A root one of those
+already holds is reported and left as it is, and nothing is stopped there. The update reports a root
+it could not read as well, so silence means a folder whose records agree. A `cotal update` given
+`--creds` names one mesh by its credential file and repairs no registered local folder.
+
 ## Updating the installation
 
 On Linux, when `cotal update --self` finds no newer CLI version and proves the installed package closure
