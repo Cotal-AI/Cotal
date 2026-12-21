@@ -79,8 +79,8 @@ export const LINUX_UPDATE_ADMINISTRATOR_REMEDIES: Readonly<Record<"on" | "off" |
 };
 
 /**
- * The note a result the command proves carries while installs are paused, under every setting: the result itself is proven, so
- * neither the window's paused sentence (which says automatic updates are paused) nor the unconfirmed one fits it.
+ * The note `proven`'s three results carry while installs are paused, under every setting: the result itself is proven, so neither
+ * the window's paused sentence (which says automatic updates are paused) nor the unconfirmed one fits it.
  */
 export const LINUX_UPDATE_PAUSED_NOTE = "Installs are paused because Cotal couldn\u2019t confirm whether an earlier update finished.";
 
@@ -159,7 +159,7 @@ export interface LinuxUpdateResult {
   readonly code?: ErrorCode;
   readonly message: string;
   readonly remedy?: string;
-  /** On a result that succeeded while installs are paused: the note and the administrator remedy, given as one warning. */
+  /** On `proven`'s three results while installs are paused: the note and the administrator remedy, given as one warning. */
   readonly warning?: string;
 }
 
@@ -194,7 +194,8 @@ export function pausedBy(pointers: LinuxUpdatePointers): boolean {
   if (installed.reading === "unreadable") return false;
   return !(installed.reading === "names" && installed.run === install.run);
 }
-/** A result the command proves, with the note and the administrator remedy added while installs are paused. */
+/** One of the three results that warn while installs are paused (an install last-installed names, up to date, a newer version
+ *  available), with the note and the administrator remedy added then. Refusals and failures are not passed through it. */
 const proven = (result: LinuxUpdateResult, pointers: LinuxUpdatePointers): LinuxUpdateResult => pausedBy(pointers)
   ? { ...result, warning: `${LINUX_UPDATE_PAUSED_NOTE} ${capitalized(administratorRemedy(pointers))}.` } : result;
 const capitalized = (sentence: string): string => sentence.charAt(0).toUpperCase() + sentence.slice(1);

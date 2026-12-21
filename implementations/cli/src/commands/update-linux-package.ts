@@ -179,7 +179,7 @@ function report(presentation: Presentation, mode: PackageUpdateMode, reading: Li
   writeResult(presentation, {
     command: "update", target: null, result: { kind: "update-package", mode, reading: reading.reading, message: result.message },
     noOp: result.outcome === "no-op",
-    // A result that succeeded while installs are paused keeps its outcome and exit, and says so as one warning.
+    // A result that carries the pause warning (only `proven`'s three, in update-linux-reading.ts) keeps its outcome and exit.
     ...(result.warning === undefined ? {} : { warnings: [{ code: "UPDATES_PAUSED", target: null, message: result.warning }] }),
   }, (r) => ({ sections: [{ blocks: [{ kind: "lines", lines: [r.message] }] }] }));
 }

@@ -377,9 +377,10 @@ reports ended installed but no record proves it, it reports the update as unconf
 automatic installs are on, it says the updates are paused instead. That unproven install names how an administrator installs while
 installs are paused, or when the command cannot read a record: `cotal update --self` while automatic installs are off, otherwise
 `systemctl start cotal-package-update@admin-install.service`. The updater's own refusal while installs are paused names the same
-way out; its other refusals keep their own sentence. A result the command can prove while installs are paused, such as a check's
-answer or an install last-installed names, keeps its outcome and exit code, and warns with `UPDATES_PAUSED`, naming the same way
-out. A record the command cannot read says nothing about a pause.
+way out; its other refusals keep their own sentence. While installs are paused, three results keep their outcome and exit code and
+warn with `UPDATES_PAUSED`, naming the same way out: an install last-installed names, an up-to-date answer, and a newer version that
+is available. A held or opted-out refusal and every failure keep their own sentence and exit code and say nothing about the pause.
+A record the command cannot read says nothing about a pause.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not

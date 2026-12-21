@@ -47,8 +47,10 @@
  *      last-installed (naming the reported run or another; absent; broken; unreadable), 45 rows, each against 8 run outcomes
  *      (installed, up to date, newer available, refused unresolved, held or opted out, a failed code, changed maybe). Each of the
  *      360 cells writes out its exit, sentence, remedy and warning, and the cell checks that the rows are the whole product, each
- *      once, with every outcome. Six rows give the remedy and the paused sentence by setting (`cotal update --self` with automatic
- *      installs off, the administrator unit otherwise). The collector's own rows count every read, a pass being last-install, that
+ *      once, with every outcome. While installs are paused only installed, up to date and newer available warn; held and opted-out
+ *      refusals and every failure keep their own sentence and exit with no warning, and an unresolved refusal names the way out.
+ *      Six rows give the remedy and the paused sentence by setting (`cotal update --self` with automatic installs off, the
+ *      administrator unit otherwise). The collector's own rows count every read, a pass being last-install, that
  *      run's file, then last-installed: two agreeing passes end the read; a run that wrote last-install and ended between two
  *      passes, a run that ended between two passes, and a last-installed that moved each take a third pass; a last-install that
  *      never holds still gives up after four passes as unreadable; a run still running claims nothing;
@@ -347,7 +349,8 @@ try {
     const unit = "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`";
     const paused = "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
     type Want = { readonly exit: number; readonly message: string; readonly remedy?: string; readonly warning?: string };
-    // The note a proven result carries while installs are paused, with the remedy for the setting.
+    // The note the three proven results (installed, up to date, newer available) carry while installs are paused, with the
+    // remedy for the setting.
     const note = "Installs are paused because Cotal couldn\u2019t confirm whether an earlier update finished.";
     const noteOn = `${note} An administrator can install the update with \`systemctl start cotal-package-update@admin-install.service\`.`;
     const noteOff = `${note} An administrator can install the update with \`cotal update --self\`.`;
