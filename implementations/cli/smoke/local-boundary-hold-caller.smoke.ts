@@ -88,7 +88,7 @@ import { entryScript } from "../src/seed/paths.js";
 import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   MAX_PAUSE_SLICE_MS,
-  hostRecoveredOtherVersionLine,
+  hostRecoveredUnconfirmedLine,
   gradeDelivery,
   hostRecoveredLine,
   hostStoppedLine,
@@ -270,7 +270,7 @@ function makeBaseDeps(
     commitPreservation: async () => ({ ok: true }),
     fenceDelivery: async () => async () => ({ running: true, responderBound: true }),
     stopSourceManager: async () => {},
-    recoverHost: async () => ({ delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 }),
+    recoverHost: async () => ({ delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 }),
     sourceManagerAnswers: async () => false,
     startCandidateManager: async (attempt) => { seenStartAttempts.push(attempt); },
     resumeCandidate: async () => {},
@@ -956,7 +956,7 @@ async function runScriptedCut(
 async function runCell21(root: string): Promise<void> {
   const good = await runScriptedCut(root, "cell21-release-ok", "cut_rel_ok", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
   });
   const goodOrder = good.order.join(">");
   const goodOk = good.out.kind === "moved" && good.out.deliveryRestarted &&
@@ -965,7 +965,7 @@ async function runCell21(root: string): Promise<void> {
   // The control: the same cut whose release reports the daemon is NOT running.
   const bad = await runScriptedCut(root, "cell21-release-down", "cut_rel_down", {
     restore: async () => ({ running: false }),
-    recovery: { delivery: false, managerServing: false },
+    recovery: { delivery: "down", managerServing: false },
   });
   const badOk = bad.out.kind === "interrupted" && bad.out.reason === "post-stop-failure" &&
     !bad.order.includes("start-candidate") && bad.order.includes("recover") &&
@@ -984,13 +984,13 @@ async function runCell21(root: string): Promise<void> {
 async function runCell22(root: string): Promise<void> {
   const moved = await runScriptedCut(root, "cell22-moved", "cut_honest_ok", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
   });
   const movedOk = moved.out.kind === "moved" && moved.out.userLine === undefined;
 
   const failed = await runScriptedCut(root, "cell22-failed", "cut_honest_bad", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: false },
+    recovery: { delivery: "restored", managerServing: false },
     candidateThrows: "candidate manager refused to start",
   });
   const stayLine = legacyStayLine("cut_honest_bad", "0.205.1");
@@ -1029,7 +1029,7 @@ async function runCell22(root: string): Promise<void> {
 async function runCell23(root: string): Promise<void> {
   const back = await runScriptedCut(root, "cell23-recovered", "cut_rec_ok", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1, detail: "the restarted Manager answered" },
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 1, detail: "the restarted Manager answered" },
     candidateThrows: "replacement manager did not answer within readiness deadline",
   });
   const backOk = back.out.kind === "interrupted" && back.order.includes("recover") &&
@@ -1040,7 +1040,7 @@ async function runCell23(root: string): Promise<void> {
   // The control: the same failure where the recovery could not bring a Manager back.
   const down = await runScriptedCut(root, "cell23-still-down", "cut_rec_down", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: false, detail: "the restarted Manager did not answer" },
+    recovery: { delivery: "restored", managerServing: false, detail: "the restarted Manager did not answer" },
     candidateThrows: "replacement manager did not answer within readiness deadline",
   });
   const wantLine = hostStoppedLine("cut_rec_down", down.ws);
@@ -1065,7 +1065,7 @@ async function runCell25(root: string): Promise<void> {
   const stopError = "stopping the manager failed";
   const stillUp = await runScriptedCut(root, "cell25-stop-threw-alive", "cut_stop_alive", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
     stopThrows: stopError,
     sourceAnswers: true,
   });
@@ -1079,7 +1079,7 @@ async function runCell25(root: string): Promise<void> {
 
   const gone = await runScriptedCut(root, "cell25-stop-threw-gone", "cut_stop_gone", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
     stopThrows: stopError,
     sourceAnswers: false,
   });
@@ -1159,14 +1159,39 @@ async function runCell27(root: string): Promise<void> {
     open.deliveryRestarted === true && cutoverOutcomeOk(open) === true &&
     (open.detail ?? "").includes("commit-preservation refused");
 
-  // The grading rule itself, over every shape a release can produce, so the two runs above cannot
-  // be passing for a reason other than the one they name.
+  // A LIVE PROCESS WITH NO RESPONDER READING AT ALL. On an authenticated space that is an
+  // unreadable reply, not a bound responder, so it is down for the same reason an explicit false
+  // is: nothing observed the responder serving.
+  const silent = await runScriptedCutDown(root, "cell27-auth-silent", "cut_silent_auth", { running: true }, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+  });
+  const silentOk = silent.kind === "stayed" && silent.deliveryDown === true &&
+    silent.deliveryRestarted === false && cutoverOutcomeOk(silent) === false;
+
+  // AND THE CASE THAT MUST NOT BECOME A REFUSAL: a space that runs no delivery daemon. Its restore
+  // reports no daemon, which is not a health state, so the cut neither claims delivery restored nor
+  // reports it down. Without this, requiring an observed responder would refuse every such space.
+  const noDaemon = await runScriptedCutDown(root, "cell27-no-daemon", "cut_no_daemon", undefined, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+    fenceDelivery: async () => async () => undefined,
+  });
+  const noDaemonOk = noDaemon.kind === "stayed" && noDaemon.deliveryDown === undefined &&
+    noDaemon.deliveryRestarted === false && cutoverOutcomeOk(noDaemon) === true &&
+    (noDaemon.detail ?? "").includes("commit-preservation refused") &&
+    !(noDaemon.detail ?? "").includes("did not come back");
+
+  // The grading rule itself, over every shape a release can produce, so the runs above cannot be
+  // passing for a reason other than the one they name.
   const grades = [
-    gradeDelivery(undefined, "auth") === "down",
+    gradeDelivery(undefined, "auth") === "none",
+    gradeDelivery(undefined, "open") === "none",
     gradeDelivery({ running: false }, "auth") === "down",
+    gradeDelivery({ running: true }, "auth") === "down",
+    gradeDelivery({ running: true }, "user") === "down",
     gradeDelivery({ running: true, responderBound: false }, "auth") === "down",
     gradeDelivery({ running: true, responderBound: false }, "user") === "down",
     gradeDelivery({ running: true, responderBound: true }, "auth") === "restored",
+    gradeDelivery({ running: true, responderBound: true }, "user") === "restored",
     gradeDelivery({ running: true }, "open") === "restored",
     gradeDelivery({ running: true, responderBound: false }, "open") === "restored",
     gradeDelivery({ running: false }, "open") === "down",
@@ -1174,8 +1199,8 @@ async function runCell27(root: string): Promise<void> {
 
   record(
     "caller-counts-an-unbound-responder-as-delivery-down-only-on-an-authenticated-space",
-    authOk && openOk && grades.every(Boolean),
-    `auth=${auth.kind}:${String(auth.deliveryDown)} open=${open.kind}:${String(open.deliveryDown)} grades=${grades.map((g) => (g ? "1" : "0")).join("")}`,
+    authOk && openOk && silentOk && noDaemonOk && grades.every(Boolean),
+    `auth=${auth.kind}:${String(auth.deliveryDown)} open=${open.kind}:${String(open.deliveryDown)} silent=${silent.kind}:${String(silent.deliveryDown)} noDaemon=${noDaemon.kind}:${String(noDaemon.deliveryDown)}:${noDaemon.detail ?? "none"} grades=${grades.map((g) => (g ? "1" : "0")).join("")}`,
   );
 }
 
@@ -1186,7 +1211,7 @@ async function runCell27(root: string): Promise<void> {
 async function runCell28(root: string): Promise<void> {
   const onTarget = await runScriptedCut(root, "cell28-interrupted-on-target", "cut_int_target", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
     candidateThrows: "replacement manager did not answer within readiness deadline",
     sourceEpoch: 3,
   });
@@ -1196,17 +1221,33 @@ async function runCell28(root: string): Promise<void> {
 
   const otherVersion = await runScriptedCut(root, "cell28-interrupted-other", "cut_int_other", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.205.1", managerEpoch: 9 },
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.205.1", managerEpoch: 9 },
     candidateThrows: "replacement manager did not answer within readiness deadline",
     sourceEpoch: 3,
   });
   const otherOk = otherVersion.out.kind === "interrupted" &&
-    otherVersion.out.userLine === hostRecoveredOtherVersionLine("cut_int_other", "0.205.1") &&
+    otherVersion.out.userLine === hostRecoveredUnconfirmedLine("cut_int_other", "0.205.1") &&
     cutoverOutcomeOk(otherVersion.out) === false;
+
+  // A Manager at the INSTALLED release but at a generation no later than the one the cut stopped.
+  // It is not the replacement, and the line must say that without claiming a version difference it
+  // did not observe: the version it names is the installed release.
+  const staleGeneration = await runScriptedCut(root, "cell28-interrupted-stale", "cut_int_stale", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 3 },
+    candidateThrows: "replacement manager did not answer within readiness deadline",
+    sourceEpoch: 3,
+  });
+  const staleLine = staleGeneration.out.userLine ?? "";
+  const staleOk = staleGeneration.out.kind === "interrupted" &&
+    staleLine === hostRecoveredUnconfirmedLine("cut_int_stale", "0.206.0") &&
+    staleLine.includes("0.206.0") && !staleLine.includes("is not the release") &&
+    staleLine !== hostRecoveredLine("cut_int_stale", "0.206.0") &&
+    cutoverOutcomeOk(staleGeneration.out) === false;
 
   const noManager = await runScriptedCut(root, "cell28-interrupted-down", "cut_int_down", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: false },
+    recovery: { delivery: "restored", managerServing: false },
     candidateThrows: "replacement manager did not answer within readiness deadline",
     sourceEpoch: 3,
   });
@@ -1217,7 +1258,7 @@ async function runCell28(root: string): Promise<void> {
   // THE CONTROL: the two outcomes that may still pass.
   const moved = await runScriptedCut(root, "cell28-moved", "cut_int_moved", {
     restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
     sourceEpoch: 3,
   });
   const stay = await runScriptedCutDown(root, "cell28-stay-ok", "cut_int_stay", { running: true, responderBound: true }, {
@@ -1228,8 +1269,50 @@ async function runCell28(root: string): Promise<void> {
 
   record(
     "caller-fails-the-update-for-every-interrupted-cut",
-    onTargetOk && otherOk && noManagerOk && controlOk,
-    `onTarget=${onTarget.out.kind}:${cutoverOutcomeOk(onTarget.out)} other=${otherVersion.out.kind}:${cutoverOutcomeOk(otherVersion.out)} none=${noManager.out.kind}:${cutoverOutcomeOk(noManager.out)} | moved=${moved.out.kind}:${cutoverOutcomeOk(moved.out)} stay=${stay.kind}:${cutoverOutcomeOk(stay)}`,
+    onTargetOk && otherOk && staleOk && noManagerOk && controlOk,
+    `onTarget=${onTarget.out.kind}:${cutoverOutcomeOk(onTarget.out)} other=${otherVersion.out.kind}:${cutoverOutcomeOk(otherVersion.out)} stale=${staleOk}:${staleLine} none=${noManager.out.kind}:${cutoverOutcomeOk(noManager.out)} | moved=${moved.out.kind}:${cutoverOutcomeOk(moved.out)} stay=${stay.kind}:${cutoverOutcomeOk(stay)}`,
+  );
+}
+
+/** Rule cell: on an interrupted cut, what the report says about delivery comes from the recovery
+ *  the cut ran LAST, not from the release it ran before it. Recovery starts the daemon again, so an
+ *  earlier release says what happened on the way and the recovery says what message delivery is.
+ *
+ *  Both directions are here with the same failing step, and each is the other's control: a release
+ *  that reported down followed by a recovery that brought delivery back is not down, and a release
+ *  that reported restored followed by a recovery that found it down is. The earlier failure is kept,
+ *  in `detail`. */
+async function runCell31(root: string): Promise<void> {
+  const downThenBack = await runScriptedCut(root, "cell31-down-then-back", "cut_dlv_back", {
+    restore: async () => ({ running: false }),
+    recovery: { delivery: "restored", managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
+    sourceEpoch: 3,
+  });
+  // Both runs are interrupted cuts, so both fail the update either way. What differs is the delivery
+  // field, and with it whether the operator is told message delivery is down.
+  const backOk = downThenBack.out.kind === "interrupted" &&
+    downThenBack.out.deliveryDown === undefined &&
+    downThenBack.out.deliveryRestarted === true &&
+    cutoverOutcomeOk(downThenBack.out) === false &&
+    (downThenBack.out.detail ?? "").includes("delivery did not come back") &&
+    !downThenBack.order.includes("start-candidate");
+
+  const upThenDown = await runScriptedCut(root, "cell31-up-then-down", "cut_dlv_lost", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: "down", managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
+    candidateThrows: "replacement manager did not answer within readiness deadline",
+    sourceEpoch: 3,
+  });
+  const lostOk = upThenDown.out.kind === "interrupted" &&
+    upThenDown.out.deliveryDown === true &&
+    upThenDown.out.deliveryRestarted === false &&
+    cutoverOutcomeOk(upThenDown.out) === false &&
+    (upThenDown.out.detail ?? "").includes("replacement manager did not answer");
+
+  record(
+    "caller-reports-delivery-from-the-recovery-it-ran-last",
+    backOk && lostOk,
+    `downThenBack=${downThenBack.out.kind}:down=${String(downThenBack.out.deliveryDown)}:restarted=${downThenBack.out.deliveryRestarted}:detail=${downThenBack.out.detail ?? "none"} | upThenDown=${upThenDown.out.kind}:down=${String(upThenDown.out.deliveryDown)}:restarted=${upThenDown.out.deliveryRestarted}`,
   );
 }
 
@@ -1275,36 +1358,66 @@ async function runScriptedCutDown(
   });
 }
 
-/** Rule cell: the printed command runs for ANY recorded folder and space, including the two shapes
- *  quoting alone cannot fix. A folder beginning with `-` is an option to `cd` however it is quoted,
- *  so the operands follow `--`; a space beginning with `-` is an option to the CLI parser however
- *  it is quoted, so the value is attached with `=`. The control is in the cell: ordinary values are
- *  still printed bare. */
+/** Rule cell: the WHOLE printed command runs for any recorded folder and space, asserted on what a
+ *  stand-in `cotal` first on PATH actually received. A space beginning with `-` is an option to an
+ *  argument parser however it is quoted, so the value is attached with `=` and has to arrive as one
+ *  argument. The control is in the cell: ordinary values are still printed bare.
+ *
+ *  The folder half is run rather than inspected, and the `cd` operands follow `--` so a relative
+ *  recorded root beginning with `-` could not be read as an option. This cell does not claim such a
+ *  root: the recorded root the product passes is absolute, so no folder operand it renders begins
+ *  with a dash. */
 async function runCell29(root: string): Promise<void> {
   const dir = join(root, "qcell");
+  const binDir = join(dir, "bin");
+  const recordFile = join(dir, "argv.txt");
+  mkdirSync(binDir, { recursive: true });
+  // A stand-in `cotal` first on PATH. It writes its own working directory and one argument per
+  // line, so the cell reads what a shell running the WHOLE printed command actually delivered.
+  writeFileSync(
+    join(binDir, "cotal"),
+    `#!/bin/sh\n{ pwd; for a in "$@"; do printf '%s\\n' "$a"; done; } > ${JSON.stringify(recordFile)}\n`,
+    { mode: 0o755 },
+  );
+
   const folders = {
     spaced: join(dir, "My Project"),
     quoted: join(dir, "it's mine"),
     plain: join(dir, "project"),
-    dashed: join(dir, "-dashed"),
   };
   for (const path of Object.values(folders)) mkdirSync(path, { recursive: true });
 
-  // The assertion is that a SHELL running the printed command enters the recorded folder. Text that
-  // only looks quoted still fails here.
-  const entersFolder = (space: string, folder: string): boolean => {
+  /** Run the whole rendered command and return the stand-in's cwd and exact arguments. */
+  const runWholeCommand = (space: string, folder: string): { cwd: string; args: string[]; status: number | null } => {
     const line = hostStoppedLine(space, folder);
-    const command = line.slice(line.indexOf("`cd ") + 1, line.lastIndexOf("`")).split(" && ")[0]!;
-    const res = spawnSync("sh", ["-c", `${command} && pwd`], { encoding: "utf8" });
-    return res.status === 0 && res.stdout.trim() === folder;
+    const command = line.slice(line.indexOf("`cd ") + 1, line.lastIndexOf("`"));
+    rmSync(recordFile, { force: true });
+    const res = spawnSync("sh", ["-c", command], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+    });
+    const lines = existsSync(recordFile) ? readFileSync(recordFile, "utf8").split("\n") : [];
+    return { cwd: lines[0] ?? "", args: lines.slice(1).filter((a) => a.length > 0), status: res.status };
   };
-  const runs = Object.entries(folders).map(([name, path]) => [name, entersFolder("cut_q", path)] as const);
 
-  // The space half: the CLI's own parser has to read a leading-dash space as the VALUE of --space.
-  // An attached value is the only form that does, so the printed text is asserted to use it.
-  const dashSpaceLine = hostStoppedLine("-prod", folders.plain);
-  const dashSpaceAttached = dashSpaceLine.includes("--space=-prod") && !dashSpaceLine.includes("--space -prod");
-  const quotedSpaceAttached = hostStoppedLine("my space", folders.plain).includes(`--space='my space'`);
+  const sameArgs = (args: readonly string[], want: readonly string[]) =>
+    args.length === want.length && args.every((a, i) => a === want[i]);
+
+  // The folder half: a shell running the command has to enter the recorded folder.
+  const runs = Object.entries(folders).map(([name, path]) => {
+    const got = runWholeCommand("cut_q", path);
+    return [name, got.status === 0 && got.cwd === path && sameArgs(got.args, ["up", "--space=cut_q"])] as const;
+  });
+
+  // The space half, through a real argument vector: a leading-dash space must arrive as the VALUE
+  // of --space and as ONE argument, which is what the attached form delivers and the separated form
+  // does not. An apostrophe and a space in the name have to survive the same way.
+  const dashSpace = runWholeCommand("-prod", folders.plain);
+  const dashSpaceOk = dashSpace.status === 0 && sameArgs(dashSpace.args, ["up", "--space=-prod"]);
+  const spacedSpace = runWholeCommand("my space", folders.plain);
+  const spacedSpaceOk = spacedSpace.status === 0 && sameArgs(spacedSpace.args, ["up", "--space=my space"]);
+  const quotedSpace = runWholeCommand("it's mine", folders.plain);
+  const quotedSpaceOk = quotedSpace.status === 0 && sameArgs(quotedSpace.args, ["up", "--space=it's mine"]);
 
   // THE CONTROL: ordinary values stay bare and readable, so the assertions above are not passing by
   // quoting and escaping everything into an unusable command.
@@ -1313,8 +1426,8 @@ async function runCell29(root: string): Promise<void> {
 
   record(
     "caller-prints-a-recovery-command-that-runs-for-any-recorded-folder-and-space",
-    runs.every(([, ok]) => ok) && dashSpaceAttached && quotedSpaceAttached && plainBare && quotedEscaped,
-    `${runs.map(([n, ok]) => `${n}=${ok}`).join(" ")} dashSpace=${dashSpaceAttached} quotedSpace=${quotedSpaceAttached} plainBare=${plainBare} quotedEscaped=${quotedEscaped}`,
+    runs.every(([, ok]) => ok) && dashSpaceOk && spacedSpaceOk && quotedSpaceOk && plainBare && quotedEscaped,
+    `${runs.map(([n, ok]) => `${n}=${ok}`).join(" ")} dashSpace=${dashSpaceOk}:${dashSpace.args.join("|")} spacedSpace=${spacedSpaceOk} quotedSpace=${quotedSpaceOk} plainBare=${plainBare} quotedEscaped=${quotedEscaped}`,
   );
 }
 
@@ -2202,7 +2315,7 @@ async function runCell15(root: string, sharedXdgHome: string): Promise<void> {
         abortPreservation: async () => {},
         commitPreservation: async () => ({ ok: true }),
         fenceDelivery: async () => async () => ({ running: true, responderBound: true }),
-        recoverHost: async () => ({ delivery: true, managerServing: false, detail: "fixture: no recovery in this cell" }),
+        recoverHost: async () => ({ delivery: "restored", managerServing: false, detail: "fixture: no recovery in this cell" }),
         sourceManagerAnswers: async () => false,
         stopSourceManager: async () => {
           await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space: "cut_wrong_attempt" });
@@ -2605,6 +2718,7 @@ try {
   await runCell("caller-reads-a-thrown-delivery-release-as-delivery-down", () => runCell26(scratchRoot));
   await runCell("caller-counts-an-unbound-responder-as-delivery-down-only-on-an-authenticated-space", () => runCell27(scratchRoot));
   await runCell("caller-fails-the-update-for-every-interrupted-cut", () => runCell28(scratchRoot));
+  await runCell("caller-reports-delivery-from-the-recovery-it-ran-last", () => runCell31(scratchRoot));
   await runCell("caller-prints-a-recovery-command-that-runs-for-any-recorded-folder-and-space", () => runCell29(scratchRoot));
   await runCell("live-adapter-observes-whether-the-source-manager-answers", () => runCell30(scratchRoot));
   await runCell("caller-live-cut-keeps-delivery-and-the-manager-serving", () => runCell24(scratchRoot, sharedXdgHome));

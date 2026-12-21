@@ -53,6 +53,7 @@ import {
   legacyStayLine,
   MAX_PAUSE_SLICE_MS,
   runLocalLegacyBoundaryCutover,
+  type DeliveryState,
   type HostRecovery,
   type LocalLegacyCutoverDeps,
   type LocalLegacyCutoverOutcome,
@@ -380,14 +381,18 @@ async function recoverStoppedHost(
   stoppedInstanceName: string | undefined,
 ): Promise<HostRecovery> {
   // Graded by the SAME function every other delivery observation uses, so recovery cannot call a
-  // live process with an unbound responder "restored" while the cut's own paths call it down.
-  let delivery = false;
+  // live process with an unbound responder "restored" while the cut's own paths call it down. An
+  // open mesh runs no delivery daemon, so it is graded `none` and never reported as down.
+  let delivery: DeliveryState = "none";
   let detail: string | undefined;
   try {
-    const state = await ensureDelivery({ space: manager.space, server: manager.server, open: !spaceAuth });
-    delivery = gradeDelivery(state, spaceAuth ? "auth" : "open") === "restored";
-    if (!delivery) detail = "delivery did not come back";
+    const state = spaceAuth
+      ? await ensureDelivery({ space: manager.space, server: manager.server })
+      : undefined;
+    delivery = gradeDelivery(state, spaceAuth ? "auth" : "open");
+    if (delivery === "down") detail = "delivery did not come back";
   } catch (e) {
+    delivery = "down";
     detail = `starting the delivery daemon failed: ${e instanceof Error ? e.message : String(e)}`;
   }
   const settled = await waitForAnyManagerServing(manager, RECOVERY_SETTLE_MS);
@@ -475,10 +480,11 @@ export function buildLiveCutoverDeps(
     },
     fenceDelivery: async () => {
       const ctx = { root: manager.root, space: manager.space };
-      // An open mesh runs no delivery daemon, so there is nothing to fence and nothing to restore.
-      // Saying `running: true` here is not a fallback: it is the honest answer for a space whose
-      // Plane 3 is live-only, and the cut's gate asks whether the daemon it stopped is back.
-      if (!processRecorded(DELIVERY_PROCESS, ctx)) return async () => ({ running: true });
+      // A space with no recorded delivery daemon has nothing to fence and nothing to restore, so the
+      // restore reports no daemon rather than a healthy-looking one. A `running: true` here would be
+      // read as an observation of a daemon serving, and on an authenticated space it would carry no
+      // responder reading at all.
+      if (!processRecorded(DELIVERY_PROCESS, ctx)) return async () => undefined;
       await stopLocalProcess(DELIVERY_PROCESS, ctx);
       return async () => {
         // `ensureDelivery` prints its own refusal and returns `running: false` rather than
