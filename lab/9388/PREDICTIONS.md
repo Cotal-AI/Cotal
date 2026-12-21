@@ -41,12 +41,15 @@ The hook is `touch <work>/dpkg-started && echo x >> <work>/hooks`. In the A5 row
 `{ [ ! -e <state>/last-install.new ] || mv -fT <state>/last-install.new <state>/last-install.json; } && touch … && echo …`.
 Before an A5 row, `last-install.json` names P and `last-install.new` names R.
 
-The lock holders are these:
+Every lock holder is a perl process (perl-base is in both images) holding a POSIX write lock with `fcntl(F_SETLK)`, which
+is how dpkg and apt take theirs. It is how AGTEC-9388 was reproduced on purpose. The holder writes a ready file once it
+holds the lock, and the row starts only after that. The holder releases the lock by exiting:
 
-- the frontend holder is a real `apt-get remove cotal` without `-y`, its stdin a FIFO the script keeps open. It holds
-  `lock-frontend` and `lock` at its prompt, and is released by writing `n`;
-- the inner holder is a perl process (perl-base is in both images) holding a POSIX write lock on `/var/lib/dpkg/lock`
-  with `fcntl(F_SETLK)`, as dpkg's own lock is taken.
+- the frontend holder locks `/var/lib/dpkg/lock-frontend`;
+- the inner holder locks `/var/lib/dpkg/lock`.
+
+The worker's work folder for apt is created as the worker creates it, with `lists/partial` and `archives/partial` added,
+because apt's install takes its archives lock under `Dir::Cache`.
 
 The run has no terminal. Every row runs under `docker exec` without `-t`, with stdin from `/dev/null`. A4 also runs under
 `setsid -w`.
@@ -55,11 +58,11 @@ The run has no terminal. Every row runs under `docker exec` without `-t`, with s
 
 - D0 control: today's install command, `dpkg --refuse-downgrade --install`, with the frontend holder. dpkg does not wait
   (`FILE_LOCK_NOWAIT`). It stops at once with exit 2, having changed nothing. Its message names the frontend lock, and the
-  worker's lock pattern matches the output through dpkg's note on lock files.
+  worker's lock pattern matches the output through dpkg's note on lock files. That note is in noble's dpkg. That
+  bookworm's dpkg 1.21 prints it is the least certain prediction in this table.
 - A0 control: the apt command with no holder. It installs N+1, the hook runs once, and dpkg.log names no package other
   than cotal.
-- A1: the frontend holder, released 10 s after the command starts. apt waits, then installs, and prints "Waiting for
-  cache lock".
+- A1: the frontend holder, released 10 s after the command starts. apt waits, then installs.
 - A2: the frontend holder kept past the 20 s timeout. apt exits 100 after about 20 s. The hook never runs, dpkg never runs
   and cotal is unchanged. The worker's lock pattern matches the output through apt's "Could not get lock … It is held by"
   waiting lines.
@@ -81,10 +84,9 @@ The run has no terminal. Every row runs under `docker exec` without `-t`, with s
 Columns: image, row, exit, marker, status, version, list, dpkglog, hooks, seconds (an inclusive band), checks. A check is
 `name=value`, and the checks are separated by `;`. The checks are these:
 
-- `dpkgmsg`: the output holds "dpkg frontend lock was locked by";
+- `dpkgmsg`: the output holds "dpkg frontend lock" and "locked";
 - `regex`: the worker's run() lock pattern `lock (file|directory)|lock.*held|another app|another program`, used with
   `grep -Eiq`, matches the output;
-- `waiting`: the output holds "Waiting for cache lock";
 - `others`: the number of packages other than cotal in dpkg.log's new lines;
 - `pointer`: what `last-install.json` names, P or R;
 - `new`: whether `last-install.new` is present;
@@ -94,25 +96,29 @@ Columns: image, row, exit, marker, status, version, list, dpkglog, hooks, second
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | debian | D0 | 2 | absent | ii | 1.0.0 | equal | none | 0 | 0-3 | dpkgmsg=yes;regex=yes |
 | debian | A0 | 0 | present | ii | 1.0.1 | differs | some | 1 | 0-10 | others=0 |
-| debian | A1 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | waiting=yes |
-| debian | A2 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | waiting=yes;regex=yes |
-| debian | A4 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | waiting=yes |
+| debian | A1 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | - |
+| debian | A2 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | regex=yes |
+| debian | A4 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | - |
 | debian | D1 | 100 | present | ii | 1.0.0 | equal | some | 1 | 0-10 | - |
 | debian | A5a | 0 | present | ii | 1.0.1 | differs | some | 1 | 0-10 | pointer=R;new=absent |
 | debian | A5b | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | pointer=P;new=present |
 | debian | A5c | 100 | absent | ii | 1.0.0 | equal | none | 0 | 0-10 | pointer=P;new=present;hookfail=yes |
 | ubuntu | D0 | 2 | absent | ii | 1.0.0 | equal | none | 0 | 0-3 | dpkgmsg=yes;regex=yes |
 | ubuntu | A0 | 0 | present | ii | 1.0.1 | differs | some | 1 | 0-10 | others=0 |
-| ubuntu | A1 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | waiting=yes |
-| ubuntu | A2 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | waiting=yes;regex=yes |
-| ubuntu | A3 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | waiting=yes;regex=yes |
-| ubuntu | A4 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | waiting=yes |
+| ubuntu | A1 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | - |
+| ubuntu | A2 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | regex=yes |
+| ubuntu | A3 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | regex=yes |
+| ubuntu | A4 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | - |
 | ubuntu | D1 | 100 | present | ii | 1.0.0 | equal | some | 1 | 0-10 | - |
 | ubuntu | A5a | 0 | present | ii | 1.0.1 | differs | some | 1 | 0-10 | pointer=R;new=absent |
 | ubuntu | A5b | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | pointer=P;new=present |
 | ubuntu | A5c | 100 | absent | ii | 1.0.0 | equal | none | 0 | 0-10 | pointer=P;new=present;hookfail=yes |
 
 There are 19 rows: 9 on debian and 10 on ubuntu.
+
+apt's "Waiting for cache lock" line is recorded as seen or not, and is not compared. apt prints it through its progress
+display, and with stdout not a terminal apt runs quiet, so whether the line appears is not a prediction made here. The
+wall time decides whether apt waited.
 
 ## What the rows decide
 
