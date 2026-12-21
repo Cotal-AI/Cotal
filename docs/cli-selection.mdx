@@ -414,7 +414,7 @@ It requires the broker's mode to match the registration, and a static connection
 confirm its current account and user identity. It reports the known first-party
 streams and bucket backing streams as present or absent, the broker-observed
 transfer-stream targets under a second exact-name grant in static mode, and the
-entries in the presence bucket. It counts retained plugin posts even after plugin channels are switched off. A presence name that is missing or only whitespace is shown as that participant's id. Both static connections must confirm their own
+entries in the presence bucket. It counts plugin channel posts whether plugin channels are switched on or off, and the live deletion removes their stream with the others. A presence name that is missing or only whitespace is shown as that participant's id. Both static connections must confirm their own
 identity and the same broker server ID. A failed or incomplete native read refuses
 instead of showing missing resources as absent. If the connection fails, the refusal shows the
 recorded broker address and points to `cotal space show <name>`. It tries no alternate address or
@@ -460,6 +460,10 @@ Next. `--json` carries the refusal as `applyBlockedBy` and as a `LIFECYCLE_BLOCK
 
 
 ### Live deletion
+
+In static mode the command reads the space's plugin channel record first. If that record cannot be
+read, the preview and the apply refuse with `CONFLICT`, exit 2, name the records store and the
+cause, and delete nothing.
 
 `space delete <name>` checks the local registration before requiring confirmation. If the exact
 name is neither registered nor prepared, it refuses with `TARGET_NOT_FOUND`, exit 2, without

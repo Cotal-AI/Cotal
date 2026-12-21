@@ -2459,7 +2459,8 @@ async function pluginHistoryScenario(): Promise<void> {
       assert.doesNotMatch(output, /could not read plugin channel state/);
     };
     refusesWith(/cannot show the limits of the plugin channel streams yet/, "history", "limit", "--plain");
-    refusesWith(/plugin channel state is unsupported or could not be verified.*no delete request was submitted/s, "space", "delete", space, "--dry-run", "--plain");
+    const switchedOn = JSON.parse(must("space", "delete", space, "--dry-run", "--json").stdout).result;
+    assert.equal(switchedOn.streams.find((row: { name: string }) => row.name === history)?.messages, 1);
     const reader = await fixture();
     try {
       const manager = await jetstreamManager(reader);
@@ -2703,18 +2704,19 @@ async function registeredPluginSpace(options: { switchedOn?: boolean } = {}) {
       if (priorHome === undefined) delete process.env.COTAL_HOME;
       else process.env.COTAL_HOME = priorHome;
     }
-    const run = (...args: string[]) => {
+    const cli = (...args: string[]) => {
       const options = { cwd: root, env, encoding: "utf8" as const, timeout: 120_000 };
       assertSmokeSandboxDown(sandbox, args, options);
-      return spawnSync(process.execPath, [join(worktree, "bin", "dist", "cotal.js"), ...args, "--space", fixture.space], options);
+      return spawnSync(process.execPath, [join(worktree, "bin", "dist", "cotal.js"), ...args], options);
     };
+    const run = (...args: string[]) => cli(...args, "--space", fixture.space);
     const must = (...args: string[]) => {
       const result = run(...args);
       assert.equal(result.status, 0, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
       return result;
     };
     const held = async (stream: string) => (await fixture.jsm.streams.info(stream)).state.messages;
-    return { fixture, run, must, held, close };
+    return { fixture, cli, run, must, held, close };
   } catch (error) {
     await close();
     throw error;
@@ -2727,9 +2729,10 @@ async function pluginSpacePoster(fixture: PluginSpace, switchedOn = true) {
   const agent = await fixture.mintAgent({ read: channels, post: channels, legacy: !switchedOn });
   const ep = fixture.endpoint({ creds: agent.creds, lifecycleUid: agent.lifecycleUid, channels: [], consume: false, registerPresence: false, card: { name: "poster", kind: "agent" } });
   await ep.start();
-  return async (channel: string, count: number) => {
+  const post = async (channel: string, count: number) => {
     for (let i = 0; i < count; i++) await ep.multicast(`post ${i}`, { channel });
   };
+  return Object.assign(post, { stop: () => ep.stop() });
 }
 
 async function switchPluginChannelsOff(fixture: PluginSpace): Promise<void> {
@@ -2832,11 +2835,62 @@ async function enabledPluginHistoryClearCell(): Promise<void> {
   }
 }
 
+/** Needs nats-server 2.12 or newer on PATH.
+ *  `space delete` with plugin channels switched on, with the same command on a space where they were
+ *  never on and after they were switched off with history retained. */
+async function enabledPluginSpaceDeleteCell(): Promise<void> {
+  const unavailable = brokerUnavailable();
+  if (unavailable) return console.log(`SKIP enabled plugin space delete: ${unavailable}`);
+  const deleteSpaceOf = async (state: "never" | "enabled" | "retained") => {
+    const space = await registeredPluginSpace({ switchedOn: state !== "never" });
+    try {
+      const { fixture } = space;
+      const [history] = spacePluginStreams(fixture.space);
+      const post = await pluginSpacePoster(fixture, state !== "never");
+      await post(fixture.chatChannel, 2);
+      if (state !== "never") await post(fixture.channel, 3);
+      await post.stop();
+      if (state === "retained") await switchPluginChannelsOff(fixture);
+      if (state === "enabled") {
+        await fixture.writeAuthority({ version: 1, enabled: "unknown", epoch: 1 });
+        const refused = space.cli("space", "delete", fixture.space, "--yes", "--json");
+        assert.equal(refused.status, 2, `${refused.stdout}\n${refused.stderr}`);
+        assert.match(refused.stdout, /could not read plugin channel state in records store .*no delete request was submitted/);
+        assert.equal(await space.held(chatStream(fixture.space)), 2, "the refusal deleted nothing");
+        await fixture.writeAuthority({ version: 1, enabled: true, epoch: 1 });
+      }
+      const json = (flag: string) => {
+        const result = space.cli("space", "delete", fixture.space, flag, "--json");
+        assert.equal(result.status, 0, `${state} space delete ${flag}\n${result.stdout}\n${result.stderr}`);
+        return (JSON.parse(result.stdout) as { result: unknown }).result;
+      };
+      const preview = json("--dry-run") as { streams: { name: string; state: string; messages: number | null }[] };
+      const present = preview.streams.filter((row) => row.state === "present").map((row) => row.name).sort();
+      const posts = (stream: string) => preview.streams.find((row) => row.name === stream)?.messages;
+      const receipt = json("--yes") as { acknowledged: string[]; postReadRemaining: string[] };
+      assert.deepEqual([...receipt.acknowledged].sort(), present, `${state}: every present stream was deleted`);
+      assert.deepEqual(receipt.postReadRemaining, []);
+      for (const stream of [chatStream(fixture.space), history!])
+        await assert.rejects(fixture.jsm.streams.info(stream), /stream not found/i, `${state} ${stream}`);
+      return { deleted: receipt.acknowledged.length, chat: posts(chatStream(fixture.space)), plugin: posts(history!) };
+    } finally {
+      await space.close();
+    }
+  };
+  const never = await deleteSpaceOf("never");
+  const enabled = await deleteSpaceOf("enabled");
+  const retained = await deleteSpaceOf("retained");
+  assert.deepEqual([never.chat, never.plugin], [2, undefined]);
+  for (const state of [enabled, retained]) assert.deepEqual(state, { deleted: never.deleted + 1, chat: 2, plugin: 3 });
+  console.log(`enabled plugin space delete: streams deleted never=${never.deleted} enabled=${enabled.deleted} retained=${retained.deleted}; plugin posts deleted enabled=${enabled.plugin} retained=${retained.plugin}`);
+}
+
 /** The cells for storage commands on a space with plugin channels switched on. */
 async function enabledPluginCells(): Promise<void> {
   await timed("enabledPluginBackupCell()", () => enabledPluginBackupCell());
   await timed("enabledPluginHistoryLimitCell()", () => enabledPluginHistoryLimitCell());
   await timed("enabledPluginHistoryClearCell()", () => enabledPluginHistoryClearCell());
+  await timed("enabledPluginSpaceDeleteCell()", () => enabledPluginSpaceDeleteCell());
 }
 
 if (process.argv.includes("--enabled-plugin-only")) {
