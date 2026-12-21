@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace";
 import type { DaemonPaths } from "./endpoint.js";
@@ -11,9 +11,18 @@ export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   if (isLinuxServiceNode(state, node)) retainLinuxServiceNode(state, node);
 }
 
-/** `createdHome` is true when the home was absent at this command's check just before it made the home. A missing service Node
- *  copy is tolerated only then, or while the home is still absent; a home present at that check keeps its copy, or is refused. */
-export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, createdHome = false): T {
+/** The install lock's own files: the lock, its reclaim sentinel and its temporary publish names (packages/core advisory-lock). */
+const LOCK_FILES = /^service-repair\.lock(?:\.reclaim|\.[0-9a-f]{16}\.tmp)?$/;
+
+/** Whether the daemon home is absent or holds nothing but the install lock's own files, read now. */
+function homeLost(state: string): boolean {
+  try { return readdirSync(state).every(entry => LOCK_FILES.test(entry)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
+}
+
+/** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`planned`), it is also
+ *  tolerated when the home holds nothing but the install lock's own files; any other entry is state, and it is refused. */
+export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, planned = false): T {
   const recoveredSource = readLocalRecordSource(unitPath, 64 * 1024, true)?.toString("utf8");
   if (!recoveredSource) throw new Error("the surviving daemon source could not be read");
   const existingNode = recordedSystemdArgv(recoveredSource)[0]!;
@@ -22,7 +31,7 @@ export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, ren
   if (retained && retained !== linuxServiceNodePath(state)) throw new Error("the retained service runtime does not match this Node");
   if (retained) {
     try { verifyLinuxServiceNode(state, retained); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT" || (existsSync(state) && !createdHome)) throw error; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT" || (existsSync(state) && !(planned && homeLost(state)))) throw error; }
   }
   return rendered;
 }

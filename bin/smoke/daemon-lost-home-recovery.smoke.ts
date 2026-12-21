@@ -28,7 +28,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -86,6 +86,21 @@ try {
   assert.equal(existsSync(receipt), false);
   // The control: the whole home removed, which the dry run and the real install both recover.
   rmSync(home, { recursive: true });
+  assert.equal(call("install", "--dry-run").result?.recovered, true);
+  assert.equal(call("install").result?.recovered, true);
+  assert.ok(existsSync(receipt));
+  // The home emptied, so the folder stays and holds nothing: both recover. Its control adds one unrelated file: both refuse.
+  const empty = () => { for (const entry of readdirSync(home)) rmSync(join(home, entry), { recursive: true }); };
+  empty();
+  writeFileSync(join(home, "kept.txt"), "state\n");
+  const heldDry = call("install", "--dry-run"), held = call("install");
+  assert.equal(heldDry.error?.code, "CONFLICT", JSON.stringify(heldDry));
+  assert.equal(heldDry.error?.message, conflict);
+  assert.equal(held.error?.code, "CONFLICT", JSON.stringify(held));
+  assert.equal(held.error?.message, conflict);
+  assert.equal(existsSync(receipt), false);
+  empty();
+  assert.deepEqual(readdirSync(home), [], "the home is empty");
   assert.equal(call("install", "--dry-run").result?.recovered, true);
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
