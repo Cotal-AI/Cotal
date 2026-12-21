@@ -9,13 +9,18 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  CotalEndpoint, createSpaceAuth, mintCreds, mintLifecycleUid,
-  newIdentity, seedChannelRegistry, setupSpaceStreams,
+  CotalEndpoint, DEV_OWNER, channelBucket, channelRoute, chatHistDurable, createSpaceAuth, credsClaims, mintCreds, mintLifecycleUid,
+  newIdentity, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
 } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
+import { connect } from "@nats-io/transport-node";
 import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin-channel-projection.js";
+import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { cotalPty, clean, type Pty } from "./_console-pty.js";
 
 const tree = resolve(import.meta.dirname, "../../..");
@@ -61,8 +66,8 @@ let daemon: CotalEndpoint | undefined;
 try {
   saveSpaceAuth(authDir(project), auth);
   recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
-  const provisioner = await mintCreds(auth, newIdentity(), "provisioner");
-  await setupSpaceStreams({ servers: broker.servers, space, creds: provisioner });
+  const provisioner = await mintCreds(auth, newIdentity(), "provisioner", { initializePluginChannelState: true, pluginChannelsEnabled: true });
+  await setupSpaceStreams({ servers: broker.servers, space, creds: provisioner, pluginChannels: true });
   await seedChannelRegistry({ servers: broker.servers, space, creds: provisioner, file: { channels: { general: {}, "review.code": {}, "-general": {} } } });
   daemon = new CotalEndpoint({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "delivery"), consume: false, registerPresence: false, card: { name: "delivery", kind: "endpoint" } });
   daemon.on("error", () => {});
@@ -71,6 +76,74 @@ try {
   await daemon.startPlane3((owner, uid) => daemon!.aclForOwner(owner, uid));
   await daemon.markDeliveryLeaseReady(0, lease);
   check("delivery responder has bound and marked its lease ready", true);
+
+  // S1 observes the shipped `cotal auth mint` issuer in all three protected-record states. It is
+  // deliberately green for either complete credential shape: the counts reject a mixed credential,
+  // while the printed shape records whether the issuer followed the state. The absent and later-off
+  // states are controls and must stay legacy.
+  {
+    const wire = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+    try {
+      const jsm = await jetstreamManager(wire);
+      const registry = await new Kvm(wire).open(channelBucket(space));
+      const channel = "ext.fixture.static-issuer";
+      const mintForState = async (label: string) => {
+        const file = join(dir, `routing-${label}.creds`);
+        const run = cli("auth", "mint", `routing_${label}`, "--space", space, "--provision", "--no-persona",
+          "--allow-subscribe", channel, "--allow-publish", channel, "--out", file);
+        const code = await run.exited;
+        check(`S1 ${label}: shipped auth mint writes one credential`, code === 0 && existsSync(file), run.output());
+        const claims = credsClaims(readFileSync(file, "utf8"));
+        const actor = claims.sub!;
+        const lifecycleUid = /^\s*Lifecycle:\s+(\S+)/m.exec(run.output())?.[1];
+        assert.ok(lifecycleUid, run.output());
+        const pub = claims.nats?.pub?.allow ?? [];
+        const sub = claims.nats?.sub?.allow ?? [];
+        const legacy = channelRoute(space, DEV_OWNER, actor, channel, "legacy");
+        const isolated = channelRoute(space, DEV_OWNER, actor, channel, "isolated");
+        const count = (rows: readonly string[], row: string) => rows.filter((entry) => entry === row).length;
+        const history = (route: typeof legacy) => pub.filter((entry) => entry === `$JS.API.CONSUMER.CREATE.${route.stream}.${chatHistDurable(DEV_OWNER, actor, lifecycleUid)}.${route.subject}`).length;
+        const legacyCounts = [count(pub, legacy.subject), count(sub, channelRoute(space, "*", "*", channel, "legacy").subject), history(legacy)];
+        const isolatedCounts = [count(pub, isolated.subject), count(sub, channelRoute(space, "*", "*", channel, "isolated").subject), history(isolated)];
+        const shape = legacyCounts.every((value) => value === 1) && isolatedCounts.every((value) => value === 0) ? "legacy"
+          : isolatedCounts.every((value) => value === 1) && legacyCounts.every((value) => value === 0) ? "isolated" : "mixed";
+        check(`S1 ${label}: publish, subscribe and history rows form one complete routing shape`, shape !== "mixed",
+          JSON.stringify({ legacyCounts, isolatedCounts }));
+        console.log(`  S1 ${label}: ${shape}; legacy rows ${legacyCounts.join("/")}; isolated rows ${isolatedCounts.join("/")}`);
+        return shape;
+      };
+      const absent = await mintForState("absent");
+      await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 1, enabled: true }));
+      await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 1 }));
+      const enabled = await mintForState("enabled");
+      await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 2, enabled: false }));
+      await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: 2 }));
+      const laterOff = await mintForState("later-off");
+      check("S1 controls: absent and later-off records mint the legacy shape", absent === "legacy" && laterOff === "legacy",
+        JSON.stringify({ absent, enabled, laterOff }));
+    } finally { await wire.close(); }
+  }
+
+  // S4 uses the same shipped command with an unreadable protected record. The later-off control
+  // above wrote its file. This cell rejects a split result and records whether this head stopped
+  // before publication or minted without reading the record.
+  {
+    const wire = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+    try {
+      await (await jetstreamManager(wire)).jetstream().publish(pluginChannelSpaceStateSubject(space), "not-json");
+    } finally { await wire.close(); }
+    const file = join(dir, "routing-unreadable.creds");
+    const run = cli("auth", "mint", "routing_unreadable", "--space", space, "--provision", "--no-persona",
+      "--allow-subscribe", "ext.fixture.static-issuer", "--allow-publish", "ext.fixture.static-issuer", "--out", file);
+    const code = await run.exited;
+    const outcome = code === 0 && existsSync(file) ? "minted" : code !== 0 && !existsSync(file) ? "stopped" : "split";
+    check("S4 unreadable protected record: shipped auth mint has one complete outcome", outcome !== "split", run.output());
+    console.log(`  S4 unreadable protected record: ${outcome}; exit ${code}; credential file ${existsSync(file) ? "present" : "absent"}`);
+    const wire2 = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+    try {
+      await (await jetstreamManager(wire2)).jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 3, enabled: false }));
+    } finally { await wire2.close(); }
+  }
 
   async function mint(name: string, ...grants: string[]) {
     const file = join(dir, `${name}.creds`);
