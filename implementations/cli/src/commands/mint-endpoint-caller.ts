@@ -3,11 +3,9 @@ import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
   CotalEndpoint, DEV_OWNER, acquireLock, credsClaims, identityFromCreds, mintCreds,
-  mintLifecycleUid, newIdentity, provisionAgent, readPluginChannelSpaceState, resolveService, writeSecretFileCreateOnly,
+  mintLifecycleUid, newIdentity, provisionAgent, resolveService, writeSecretFileCreateOnly,
   type EpCapability, type ParsedArgs,
 } from "@cotal-ai/core";
-import { jetstreamManager } from "@nats-io/jetstream";
-import type { NatsConnection } from "@nats-io/transport-node";
 import {
   CommandFailure, assertExternalCredentialExport, canonicalRoot, isCommandFailure,
   presentationOf, protectedCredentialReference, protectedLocalDirectory, readLocalRecordSource,
@@ -16,6 +14,7 @@ import {
 import { staticMintAuthority } from "../lib/credential-authority.js";
 import { openEndpointConnection, pairedCallerCommand } from "../lib/endpoint-client.js";
 import { endpointFailure } from "../lib/endpoint-errors.js";
+import { withPluginChannelProvisioner } from "../lib/provisioner.js";
 
 async function callerSurface(expected: { root: string; space: string; server: string; account: string; tlsRequired: boolean }, endpoint: string) {
   let connection: Awaited<ReturnType<typeof openEndpointConnection>> | undefined;
@@ -55,8 +54,6 @@ interface EndpointCallerReceipt {
   changed: Record<string, unknown>[];
 }
 
-class PluginChannelStateUnavailableError extends Error {}
-
 /** Native agent provisioning with explicit endpoint rows, not a hand-written permission profile.
  *  An immutable non-secret intent precedes the first footprint operation and blocks blind replay. */
 export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
@@ -69,7 +66,7 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
   let target: Record<string, unknown> = { name, endpoint, path: out, intentPath };
   const changed: Record<string, unknown>[] = [];
   let intentAttempted = false, submitted = false, closeConfirmed = false;
-  let held: ReturnType<typeof acquireLock> | undefined, provisioner: CotalEndpoint | undefined;
+  let held: ReturnType<typeof acquireLock> | undefined;
   let result: EndpointCallerReceipt | undefined;
   try {
     const { target: selected, auth, currentRoot } = await staticMintAuthority(values as { space?: string; server?: string }, target);
@@ -101,16 +98,10 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
     changed.push({ kind: "private-issuance-intent", path: intentPath, requestId, acknowledged: true });
     // start() and provisionAgent may affect broker state. The original intent is already durable;
     // any failure from here retains it and never issues another identity automatically.
-    let provisionerConnection: NatsConnection | undefined;
-    provisioner = new CotalEndpoint({ space: selected.space, servers: selected.server, tls: selected.tlsRequired, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false, onConnection: (nc) => { provisionerConnection = nc; }, card: { name: "endpoint-caller-provisioner", role: "provisioner", kind: "endpoint" } });
-    provisioner.on("error", () => {});
-    await provisioner.start();
-    if (!provisionerConnection) throw new PluginChannelStateUnavailableError("plugin-channel-state-unavailable: the endpoint caller provisioner connection is not available");
-    let pluginChannelsEnabled: boolean;
-    try { pluginChannelsEnabled = (await readPluginChannelSpaceState(await jetstreamManager(provisionerConnection), selected.space)).state.enabled; }
-    catch (error) { throw new PluginChannelStateUnavailableError(`plugin-channel-state-unavailable: ${(error as Error).message}`, { cause: error }); }
-    submitted = true;
-    const creds = await provisionAgent(provisioner, auth, identity, { lifecycleUid, capabilities: [], endpointCapabilities: scope.capabilities, allowSubscribe: channels, allowPublish: channels, subscribe: channels, pluginChannelsEnabled, ...(values["expires-in"] === undefined ? {} : { expiresInSeconds: Number(values["expires-in"]) }) });
+    const creds = await withPluginChannelProvisioner({ space: selected.space, servers: selected.server, tls: selected.tlsRequired, auth }, "endpoint-caller-provisioner", async (prov, pluginChannelsEnabled) => {
+      submitted = true;
+      return provisionAgent(prov, auth, identity, { lifecycleUid, capabilities: [], endpointCapabilities: scope.capabilities, allowSubscribe: channels, allowPublish: channels, subscribe: channels, pluginChannelsEnabled, ...(values["expires-in"] === undefined ? {} : { expiresInSeconds: Number(values["expires-in"]) }) });
+    }, { timeoutMs: 5000, observed: (confirmed) => { closeConfirmed = confirmed; } });
     changed.push({ kind: "native-caller-footprint", identity: identity.id, lifecycleUid, acknowledged: true });
     if (identityFromCreds(creds).id !== identity.id) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native caller result did not retain its intended identity; no credential bytes were published", { target, changed });
     protectedLocalDirectory(parent);
@@ -122,17 +113,12 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
     const claims = credsClaims(creds);
     result = { kind: "endpoint-caller-written", name, space: selected.space, endpoint, requestId, intentPath, identity: identity.id, lifecycleUid, owner: DEV_OWNER, output: out, channels, expiresAt: claims.exp ?? null, scope: scope.observation, nativeProvisioning: "acknowledged", managedSpawnSupport: false, seatStarted: false, secretOnStdout: false, cleanup: "not-checked", changed };
   } catch (error) {
-    if (error instanceof PluginChannelStateUnavailableError)
+    if (error instanceof Error && error.message.startsWith("plugin-channel-state-unavailable:"))
       throw new CommandFailure("partial", "OPERATION_PARTIAL", `${error.message}; no caller credential or broker footprint was minted`, { target, changed, remedy: "repair the protected plugin channel state, then inspect and remove the retained issuance intent before retrying" });
     if (!intentAttempted && !submitted && isCommandFailure(error)) throw error;
     if (!intentAttempted && !submitted) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "caller authority, contract or private output preparation did not complete; no standalone caller footprint was submitted", { target });
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", submitted ? "the original native caller provisioning or private publication did not confirm its outcome; the intent and any footprint/output were retained, without replay" : "the original local issuance intent publication was not confirmed; no caller provisioning was submitted and the possible intent was retained", { target, changed, remedy: "inspect the original intent, identity/lifecycle and private output; do not infer no effect from an absent credential file" });
   } finally {
-    if (provisioner) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try { closeConfirmed = await Promise.race([provisioner.stop().then(() => true, () => false), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 5000); })]); }
-      finally { if (timer) clearTimeout(timer); }
-    }
     held?.release();
   }
   if (!result) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original caller issuance has no complete result; its local intent was retained", { target, changed });

@@ -1,4 +1,6 @@
-import { CotalEndpoint, mintCreds, newIdentity, type SpaceAuth } from "@cotal-ai/core";
+import { CotalEndpoint, mintCreds, newIdentity, readPluginChannelSpaceState, rejectionText, type SpaceAuth } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 
 /** Where a short-lived provisioner connects. `tls` is set only by a caller that already required
  *  TLS on this connection: an omitted requirement is never filled in here. */
@@ -14,7 +16,8 @@ export interface ProvisionerTarget {
  *  or a stop of an endpoint that never started, is discarded: it never replaces `work`'s result
  *  or its error. The endpoint's own error and warning events are swallowed, because the awaited
  *  operation owns the verdict. */
-export async function withProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint) => Promise<T>): Promise<T> {
+async function runProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint, connection: NatsConnection) => Promise<T>, close?: { timeoutMs: number; observed(confirmed: boolean): void }): Promise<T> {
+  let connection: NatsConnection | undefined;
   const ep = new CotalEndpoint({
     space: target.space,
     servers: target.servers,
@@ -25,14 +28,35 @@ export async function withProvisioner<T>(target: ProvisionerTarget, name: string
     registerPresence: false,
     watchPresence: false,
     watchChannels: false,
+    onConnection: (nc) => { connection = nc; },
     card: { name, role: "provisioner", kind: "endpoint" },
   });
   ep.on("error", () => {});
   ep.on("warning", () => {});
   try {
     await ep.start();
-    return await work(ep);
+    if (!connection) throw new Error("plugin-channel-state-unavailable: the provisioner connection is not available");
+    return await work(ep, connection);
   } finally {
-    await ep.stop().catch(() => {});
+    const stopping = ep.stop().then(() => true, () => false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const confirmed = close === undefined ? await stopping : await Promise.race([
+      stopping,
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), close.timeoutMs); }),
+    ]).finally(() => { if (timer) clearTimeout(timer); });
+    close?.observed(confirmed);
   }
+}
+
+export function withProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint) => Promise<T>): Promise<T> {
+  return runProvisioner(target, name, work);
+}
+
+export function withPluginChannelProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint, pluginChannelsEnabled: boolean) => Promise<T>, close?: { timeoutMs: number; observed(confirmed: boolean): void }): Promise<T> {
+  return runProvisioner(target, name, async (ep, connection) => {
+    let pluginChannelsEnabled: boolean;
+    try { pluginChannelsEnabled = (await readPluginChannelSpaceState(await jetstreamManager(connection), target.space)).state.enabled; }
+    catch (error) { throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error }); }
+    return work(ep, pluginChannelsEnabled);
+  }, close);
 }
