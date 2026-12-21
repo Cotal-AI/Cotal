@@ -21,20 +21,27 @@
  * over a dialed connection, so a refused purger view that dials no broker submitted no purge, and
  * a control with the view granted shows the same observation sees that dial. A service refusal
  * under `watch --json` runs with telemetry on against this suite's HTTP intake, proving the
- * command event carries the code and the fixed diagnostic and never the service's own reason. No
- * broker, IdP or auth service is started; every refusal happens before any dial. The intake is
- * the suite's one server and it holds the event loop, so it and the temp home close in a finally
- * around the cells, on a green run, a red cell and a throw alike, and the process then ends by
- * itself.
+ * command event carries the code and the fixed diagnostic and never the service's own reason; the
+ * hidden console runs the same way and sends no command event, because hidden commands arm no
+ * telemetry, so the conversion inside a hidden command claims no recording.
+ *
+ * The stock provider's own remote exchange arm runs against two more stand-in HTTP services in
+ * this process, an IdP token endpoint and an exchange face: the base exchange answers a bearer,
+ * and the view exchange answers by scenario. A 5xx answer with a JSON body must report the
+ * dependency outage it is, and the control beside it pins a real 4xx denial with the service's
+ * reason. The suite's servers - the intake and the two stand-ins - hold the event loop, so they
+ * and the temp home close in a finally around the cells, on a green run, a red cell and a throw
+ * alike, and the process then ends by itself.
  *
  * Run: pnpm build && pnpm exec tsx implementations/cli/smoke/user-view-refusal.smoke.ts
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSuite, openTelemetryIntake, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
-import { recordMesh } from "@cotal-ai/workspace";
+import { createSuite, listenOn, onFreePort, openTelemetryIntake, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
+import { recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -52,6 +59,8 @@ process.env.COTAL_HOME = join(home, ".cotal");
 // The intake this suite's one telemetry-enabled child posts to. It must answer while that child
 // runs, so that child is spawned asynchronously and awaited.
 const { server: intake, received, waitForCommand, url: intakeUrl } = await openTelemetryIntake();
+// The stand-in services the stock-provider cells talk to, closed with the intake in the finally.
+const reproServers: Server[] = [];
 try {
   const space = "view-refusal";
   const idpUrl = "https://idp.example/api/auth";
@@ -156,6 +165,15 @@ try {
       && !JSON.stringify(telemetry.events).includes("smoke-owner") && !JSON.stringify(telemetry.events).includes("actor grant"),
     { status: telemetry.status, stdout: telemetry.stdout.slice(0, 400), event, exchanges: telemetry.exchanges });
 
+  // The hidden console with telemetry on: hidden commands arm no telemetry, so a refused view
+  // sends no command event. The cell pins that the hidden surface stays untracked, which is also
+  // why its conversion records nothing: a claim of recording there would be a no-op.
+  const consoleTelemetry = await runTelemetry(["console", "--plain", "--space", space]);
+  const consoleEvents = consoleTelemetry.events.filter((body) => body.event === "command");
+  check("the hidden console is not tracked: a refused view sends no command event",
+    consoleTelemetry.status === 2 && consoleEvents.length === 0,
+    { status: consoleTelemetry.status, events: consoleTelemetry.events });
+
   // The legacy commands with no structured output: the same refusal reaches the kernel as a
   // classified failure, so they end with its report and exit 2, not one red line and exit 1.
   const consoleRun = run(["console", "--plain", "--space", space]);
@@ -177,9 +195,88 @@ try {
     granted.exchanges.join() === "base ok,purger ok" && granted.dials.length >= 1 && granted.status !== null,
     shown(granted));
 
+  // The stock provider's own remote exchange arm, with no fixture preload: two remote user-auth
+  // registrations pin this suite's stand-in IdP and exchange face. The base exchange answers a
+  // bearer; the view exchange answers by scenario, and the cells pin both sides of the boundary -
+  // a 5xx answer with a JSON body is a dependency outage, a 4xx with the service's reason a denial.
+  const bearer = `smoke.${Buffer.from(JSON.stringify({ sub: "smokeowner", act: { actor: "cli", lifecycleUid: "smoke_lifecycle_1" } })).toString("base64url")}.sig`;
+  const standInIdp = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/auth/token") { res.end(JSON.stringify({ token: "idp proof" })); return; }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+  const idpPort = await onFreePort((port) => listenOn(standInIdp, port));
+  reproServers.push(standInIdp);
+  const standInExchange = createServer((req, res) => {
+    let text = "";
+    req.on("data", (chunk) => (text += chunk));
+    req.on("end", () => {
+      const view = (JSON.parse(text) as { view?: string }).view;
+      res.setHeader("content-type", "application/json");
+      if (view === undefined) { res.end(JSON.stringify({ token: bearer })); return; }
+      if (req.url === "/denial/exchange") {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ error: 'the actor "cli" holds no admin scope on this space' }));
+        return;
+      }
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: "the auth service failed while issuing the view" }));
+    });
+  });
+  const exchangePort = await onFreePort((port) => listenOn(standInExchange, port));
+  reproServers.push(standInExchange);
+  const standInIdpUrl = `http://127.0.0.1:${idpPort}/api/auth`;
+  writeFileSync(join(home, ".cotal", "idp-sessions.json"), JSON.stringify({
+    ver: 1,
+    sessions: { [standInIdpUrl]: { token: "smoke session", expiresAt: Date.now() + 3_600_000, sub: "smokeowner" } },
+  }), { mode: 0o600 });
+  for (const [remoteSpace, base] of [["viewoutage", "/outage"], ["viewdenial", "/denial"]] as const) {
+    const state = userAuthStateDir(project, remoteSpace);
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    writeFileSync(join(state, "sentinel.creds"), "smoke sentinel", { mode: 0o600 });
+    recordMesh({
+      space: remoteSpace,
+      server: "nats://127.0.0.1:1",
+      root: project,
+      mode: "user",
+      origin: "manual",
+      userAuth: {
+        provider: "cotal",
+        idp: { url: standInIdpUrl, issuer: standInIdpUrl, audience: standInIdpUrl },
+        remote: true,
+        endpoints: { url: `http://127.0.0.1:${exchangePort}${base}` },
+        sentinelCredsPath: join(state, "sentinel.creds"),
+      },
+      ts: new Date().toISOString(),
+    });
+  }
+  const runReal = (args: string[]) => {
+    const r = spawnSync(process.execPath, [BIN, ...args], { cwd: project, env, encoding: "utf8", timeout: 60_000 });
+    return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+  };
+  const streamRecords = (out: { stdout: string }) =>
+    out.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { type: string; data: { code?: string; message?: string } });
+  const outage = runReal(["watch", "--json", "--space", "viewoutage"]);
+  const [outageRecord] = streamRecords(outage);
+  check("a 5xx exchange answer is a dependency outage, not a denial of the caller",
+    outage.status === 2 && outageRecord?.type === "error" && outageRecord.data.code === "DEPENDENCY_UNAVAILABLE"
+      && (outageRecord.data.message ?? "").includes("HTTP 500"),
+    { status: outage.status, stdout: outage.stdout.slice(0, 600) });
+  const denial = runReal(["watch", "--json", "--space", "viewdenial"]);
+  const [denialRecord] = streamRecords(denial);
+  check("control: a 4xx denial with the service's reason stays PERMISSION_DENIED",
+    denial.status === 2 && denialRecord?.type === "error" && denialRecord.data.code === "PERMISSION_DENIED"
+      && (denialRecord.data.message ?? "").includes("holds no admin scope"),
+    { status: denial.status, stdout: denial.stdout.slice(0, 600) });
+
   finish();
 } finally {
   intake.closeAllConnections();
   intake.close();
+  for (const server of reproServers) {
+    server.closeAllConnections();
+    server.close();
+  }
   rmSync(home, { recursive: true, force: true });
 }
