@@ -2560,6 +2560,21 @@ The engine's answer, replay included, is returned as is. Host requestIds share o
 namespace, so a client MUST mint them unpredictably (16 random bytes); a guessable id can be bound
 first by another owner.
 
+On the loopback face only, `POST /service-management` requires the exchange capability and
+an IdP proof of the acting person. The service owner may appoint a distinct interactive delegate
+or withdraw an appointment. An appointment binds its random id to one space, account, owner and
+delegate and both current interactive lifecycles. For each person the host selects `cli` if present
+at appointment, otherwise `web`, and pins that actor and its lifecycle UID. If `cli` is present
+but inactive, the host MUST refuse the appointment even if `web` is active. Adding another actor
+does not change the binding. Loss or replacement of either pinned lifecycle ends authority and
+requires a new appointment id. Withdrawal MUST prevent reuse of the withdrawn id. The
+embedding MUST check current membership and appointment on every submission. The host MUST check
+the current appointment before admission, including replay. A delegated granter records the owner,
+delegate and appointment. It allows only the owner's instance and proposal reads, instance status
+and caller-policy operations for services that owner holds. A grant to the delegate's own principals
+requires explicit self-grant scope. Appointment gives no invocation or service lifecycle authority.
+Withdrawal does not revoke caller grants already issued.
+
 `name-bind` is create-only and needs an operator granter. Its `expectedRevision` MUST be 0; any other
 value answers `unsupported`, and a native control endpoint name is refused. It issues one
 zero-history create of `servicename.<endpointToken>` through its invocation's custody host, whose

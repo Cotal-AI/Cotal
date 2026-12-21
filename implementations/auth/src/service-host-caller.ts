@@ -357,7 +357,8 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
             // owner who is the witness's source owner or grantee owner.
             if (req.granter.kind === "owner" && op.row.kind === "service-host-operation" && op.row.plan.kind === "caller-revoke") {
               const w = op.row.plan;
-              if (!((w.grant.source.kind === "service-owner" && w.grant.source.owner === req.granter.owner) || w.grantee.owner === req.granter.owner))
+              if (!((w.grant.source.kind === "service-owner" && w.grant.source.owner === req.granter.owner) ||
+                  (req.granter.delegate === undefined && w.grantee.owner === req.granter.owner)))
                 return { state: "held", operationId, reason: "permission-denied", phase: "authorize" };
             }
             return await advanceCallerRevoke(inv, op.row, cutoff);
@@ -370,7 +371,8 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
           if (g === undefined) return denied("not-found");
           // A delegated source is never written here, and only a source or grantee owner may revoke as an owner.
           if (g.source.kind !== "service-owner") return denied("unsupported");
-          if (req.granter.kind === "owner" && req.granter.owner !== g.source.owner && req.granter.owner !== grantee.owner) return denied("not-found");
+          if (req.granter.kind === "owner" && req.granter.owner !== g.source.owner &&
+              (req.granter.delegate !== undefined || req.granter.owner !== grantee.owner)) return denied("not-found");
           if (g.status.state === "revoked") return denied("conflict");
           if (g.status.state === "active" && (pol as Live<NativeServiceCallerPolicy>).revision !== expectedPolicyRevision) return denied("conflict");
           const adm = await readAdmission(ctx), now = Date.now();
@@ -463,7 +465,7 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
     try {
       const ctx = discoveryCtx("caller-policy-read");
       const { grantee, service } = req.input, g = req.granter;
-      if (g.kind === "owner" && grantee.owner !== g.owner) {
+      if (g.kind === "owner" && (g.delegate !== undefined || grantee.owner !== g.owner)) {
         if (service === null) return { state: "absent" };
         const asg = await readAssignment(ctx, service.endpoint, service.instanceId);
         if (asg.state === "absent" || asg.row.owner !== g.owner) return { state: "absent" };

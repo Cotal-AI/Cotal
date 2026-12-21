@@ -5,6 +5,25 @@ kind: Reference
 audience: integrators
 ---
 
+## Appoint a caller manager
+
+Use the auth service's loopback `POST /service-management` with its local exchange capability.
+Every body includes `space`, `accountPublicKey`, `owner`, `delegate`, `appointment`, `operation` and
+the acting person's `idpToken`. Use a fresh random 16-byte lowercase hex appointment id.
+
+- The service owner sends `appoint` with `allowSelf` (boolean), or `withdraw` without it. A withdrawn
+  id cannot be reused. Withdrawal leaves earlier caller grants in place.
+- The delegate sends `manage` with a host `request` without `granter`, or `status` with an instance
+  status `request`. The appointment allows instance and proposal reads and caller-policy management
+  for the owner's services only. `allowSelf` must be true to grant to the delegate's own principals.
+  No invocation, service credentials, service approval or ownership follows from the appointment.
+
+Check current membership and appointment in the embedding before each request, including retries.
+Each person is bound to their `cli` actor if present at appointment, otherwise their `web` actor.
+An inactive `cli` row blocks appointment even if `web` is active. A later CLI sign-in does not
+replace a web binding. If a bound actor leaves or changes lifecycle,
+make a new appointment with a fresh id. Keep the appointment id server-side. Never reuse a host request id across appointments or actors.
+
 ## Caller policy [#caller-policy]
 
 `caller-grant` takes an owner granter with an interactive row who holds the approved instance, and a
