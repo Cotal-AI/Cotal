@@ -11,7 +11,7 @@ is an ended install run of 0.206.0 to 0.207.0. An installed run is proven only b
 | run | last-installed.json | exit | sentence | starts | installing lines |
 |---|---|---|---|---|---|
 | no pointer (control) | absent | 3 | the unconfirmed sentence, not the installed one | 0 | 0 |
-| with pointer | the worker's own pointer naming the run | 0 | "Cotal 0.207.0 is installed." | 0 | 0 |
+| with pointer | the worker's own pointer naming the run | 0 | "Cotal 0.207.0 is installed.", not the unconfirmed sentence | 0 | 0 |
 
 The cell passes only when both rows hold. Every other input is the same in both runs, so a pass depends on the pointer alone.
 
