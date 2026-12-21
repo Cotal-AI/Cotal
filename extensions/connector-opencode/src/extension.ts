@@ -174,6 +174,14 @@ export const opencodeConnector: Connector = {
       darwin: { script: "https://opencode.ai/v2/install", shell: "bash", binDir: "~/.opencode/bin" },
       linux: { script: "https://opencode.ai/v2/install", shell: "bash", binDir: "~/.opencode/bin" },
     },
+    update: {
+      darwin: { kind: "command", argv: ["opencode", "upgrade"] },
+      linux: { kind: "command", argv: ["opencode", "upgrade"] },
+    },
+    remove: {
+      darwin: { kind: "command", argv: ["opencode", "uninstall", "--force"] },
+      linux: { kind: "command", argv: ["opencode", "uninstall", "--force"] },
+    },
   },
   supportsModelVariant: true,
   supportsPrompt: true, // OpenCode serves a first turn from an initial message — see buildLaunch

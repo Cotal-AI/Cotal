@@ -83,11 +83,13 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])], ...(o.space !== undefined ? { space: o.space } : {}), ...parseHandover(o.handover) };
   }
-  if (o.op === "agent-app-install") {
-    if (Object.keys(o).some(key => !["op", "name", "replace"].includes(key))) throw new Error("unknown operation or field");
+  if (o.op === "agent-app-install" || o.op === "agent-app-update" || o.op === "agent-app-remove") {
+    const fields = o.op === "agent-app-install" ? ["op", "name", "replace"] : ["op", "name"];
+    if (Object.keys(o).some(key => !fields.includes(key))) throw new Error("unknown operation or field");
     if (typeof o.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.name)) throw new Error("invalid application name");
-    if (o.replace !== undefined && (o.replace !== true || o.name !== "codex")) throw new Error("invalid Codex replacement consent");
-    return { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) };
+    if (o.replace !== undefined && (o.op !== "agent-app-install" || o.replace !== true || o.name !== "codex")) throw new Error("invalid Codex replacement consent");
+    return o.op === "agent-app-install" ? { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) }
+      : { op: o.op, name: o.name };
   }
   const simple = ["command-line", "status", "status-watch", "log", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "manager-start"].includes(String(o.op));
@@ -848,7 +850,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     target = opts.resolveTarget();
     const { paths, home } = target;
     if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: readServiceLogTail(paths.state) }); return; }
-    if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
+    if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
       const result = await desktopAppRequest({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req,
         line => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line }));
       emit({ v: 1, event: "result", ok: true, result });

@@ -10,8 +10,10 @@ import { stripVTControlCharacters } from "node:util";
 import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
-import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { installedVersion, statusReading } from "./agent-app-status.js";
+import { maintainAgentApp, recordAgentAppInstall } from "./agent-app-maintenance.js";
+import type { DaemonPaths } from "./endpoint.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
@@ -569,6 +571,7 @@ async function setUpChats(name: string, space: string | undefined, emit: Emit): 
 export type AgentAppRequest =
   | { readonly op: "agent-apps"; readonly refresh?: boolean }
   | { readonly op: "agent-app-install"; readonly name: string; readonly replace?: true }
+  | { readonly op: "agent-app-update" | "agent-app-remove"; readonly name: string }
   | { readonly op: "agent-app-sign-in"; readonly name: string }
   | { readonly op: "agent-app-setup"; readonly name: string; readonly space?: string };
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
@@ -578,6 +581,11 @@ export type AgentAppResult = ({ readonly apps: readonly AgentApp[]; readonly man
 
 /** Only the authenticated service tells the bridge what its running PATH does not yet find. */
 export type ServiceAppResult = AgentAppResult & { readonly serviceAppPickup?: true; readonly serviceRefreshNeeded?: true; readonly serviceAppDirs?: readonly string[] };
+
+export interface AgentAppMutationContext {
+  readonly paths: DaemonPaths;
+  readonly runningAgents?: (app: string) => Promise<number | undefined>;
+}
 
 /** The new daemon hop must not relay arbitrary child output. Keep only the two existing local
  * browser flows' known authorization addresses. Never accept a callback URL as an approval link. */
@@ -621,7 +629,7 @@ function servicePickup(dirs: readonly string[]) {
 }
 
 /** One host operation core. The bridge may refresh the service after the terminal reply. */
-export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit): Promise<ServiceAppResult> {
+export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit, mutation?: AgentAppMutationContext): Promise<ServiceAppResult> {
   if (req.op === "agent-apps") {
     if (management === "local") return { apps: await agentApps(), management };
     if (!req.refresh) return { apps: await agentApps(), management, serviceAppPickup: true };
@@ -633,11 +641,36 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   }
   if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service") };
   if (req.op === "agent-app-setup") return { app: await setUpChats(req.name, req.space, progress) };
+  if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
+    if (!mutation) throw new CommandFailure("refused", "UNSUPPORTED", "This agent app operation requires the background service.");
+    const app = declared(req.name);
+    const path = await accountPath();
+    let started = false;
+    const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
+      paths: mutation.paths, path,
+      run: (argv, runPath) => { started = true; return runFound(desktopAppBinary(app, argv[0]!), argv.slice(1), runPath, installerTimeoutMs); },
+      rerunInstaller: async (target, runPath) => {
+        const installer = system ? target.install?.installers[system] : undefined;
+        if (!installer) throw new CommandFailure("refused", "UNSUPPORTED", `${target.install?.title ?? target.name} has no installer for this operating system`);
+        started = true;
+        return runInstaller(installer, runPath, management === "local" ? progress : undefined);
+      },
+      fresh: async (_target, runPath) => {
+        const current = await row(app, runPath);
+        if (current.state !== "missing" && !current.version) throw new Error(started ? "installed version unavailable after change" : "installed version unavailable");
+        return current;
+      },
+      runningAgents: mutation.runningAgents ?? (async () => undefined),
+    });
+    return { app: fresh as AgentApp };
+  }
   try {
-    return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
+    const installed = await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
+    if (!req.replace && mutation && installed.app.state !== "missing" && installed.app.version) recordAgentAppInstall(mutation.paths, req.name, installed.app.version);
+    return installed;
   } catch (error) {
-    if (management === "local" || error instanceof CommandFailure &&
-        (error.native?.code === "CODEX_REPLACE_REQUIRED" || error.native?.code === "CODEX_REPLACE_FAILED")) throw error;
+    if (isCommandFailure(error) && (management === "local" || mutation ||
+        error.native?.code === "CODEX_REPLACE_REQUIRED" || error.native?.code === "CODEX_REPLACE_FAILED")) throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
   }
 }
