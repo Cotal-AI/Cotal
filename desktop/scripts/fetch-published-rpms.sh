@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Copy the RPM packages an earlier publication already put in the bucket, for build-linux-repository.sh to keep:
 #   fetch-published-rpms.sh <new-output-directory> <package.rpm>...
-# For each package, the bucket is listed under rpm/<arch>/<file name> as JSON. Only two answers are read: null, which is an
-# empty listing, and a list of names, which jq compares with that key as whole strings. The package is absent when the
-# answer is null or a list without exactly that key, and fetched when the list names it. Any other answer, a failed listing
-# or a failed fetch stops the run with the bucket's message and leaves no partial file. Reads only; needs jq, list and
-# read access, and no signing material.
+# For each package, the bucket is listed under rpm/<arch>/<file name> as JSON. The package is absent when the answer is
+# null or a list of names without exactly that key, and fetched when the list names it. A failed listing or fetch stops
+# the run with the bucket's message. Any other answer stops it with "Could not read the bucket's listing of <key>.", after
+# jq's own message when the answer is not JSON. No partial file is left. Reads only; needs jq, list and read access, and
+# no signing material.
 set -euo pipefail
 export LC_ALL=C
 
