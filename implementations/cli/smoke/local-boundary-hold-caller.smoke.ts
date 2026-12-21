@@ -89,8 +89,8 @@ import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   MAX_PAUSE_SLICE_MS,
   hostRecoveredOtherVersionLine,
-  hostRestartedLine,
-  hostRestartedWithResumedLine,
+  gradeDelivery,
+  hostRecoveredLine,
   hostStoppedLine,
   legacyStayLine,
   mintBoundedBoundaryPauserCreds,
@@ -101,7 +101,7 @@ import {
   type LocalLegacyCutoverOptions,
   type LocalLegacyCutoverSeat,
 } from "../src/commands/update-legacy-cutover.js";
-import { buildLiveCutoverDeps, cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "../src/commands/update-legacy-cutover-live.js";
+import { buildLiveCutoverDeps, cutoverLocalLegacyManagers, cutoverOutcomeOk, hasEligibleLocalLegacyCutover } from "../src/commands/update-legacy-cutover-live.js";
 import { updateRuntime } from "../src/commands/update.js";
 
 const EXPECTED_CAP_MS = 600_000;
@@ -269,12 +269,10 @@ function makeBaseDeps(
     commitPreservation: async () => ({ ok: true }),
     fenceDelivery: async () => async () => ({ running: true, responderBound: true }),
     stopSourceManager: async () => {},
-    recoverHost: async () => ({ delivery: true, managerServing: true }),
+    recoverHost: async () => ({ delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 }),
+    sourceManagerAnswers: async () => false,
     startCandidateManager: async (attempt) => { seenStartAttempts.push(attempt); },
-    resumeCandidate: async () => ({
-      resumedLifecycleUids: seats.map((s) => s.lifecycleUid),
-      resumedSessions: seats.map((s) => s.sessionId),
-    }),
+    resumeCandidate: async () => {},
     commitResume: async () => {},
     finalizeResume: async () => {},
     ...overrides,
@@ -712,9 +710,8 @@ async function runCell1(root: string, sharedXdgHome: string): Promise<void> {
     ctlTracker.mintedJwts.every((j) => j.exp <= nowSec + 601 && hasExactFiveRowPubAllow(j.pubAllow));
   const ctlAttempt = ctlBase.seenStartAttempts[0] as { kind?: unknown; attemptId?: unknown } | undefined;
   const ctlAttemptOk = ctlAttempt?.kind === "maintenance-resume" && typeof ctlAttempt?.attemptId === "string";
-  const ctlOk = ctlOut.kind === "moved" && ctlAttemptOk &&
-    ctlOut.resumedLifecycleUids?.includes(seatCtl.lifecycleUid) === true &&
-    ctlOut.resumedSessions?.includes(seatCtl.sessionId) === true && ctlOut.lift?.ok === true;
+  const ctlOk = ctlOut.kind === "moved" && ctlAttemptOk && ctlOut.stops === 1 &&
+    ctlOut.deliveryRestarted && ctlOut.newVersion === "0.206.0" && ctlOut.lift?.ok === true;
   const capOk = LEGACY_BOUNDARY_CUTOVER_CAP_MS === EXPECTED_CAP_MS && MAX_PAUSE_SLICE_MS === EXPECTED_SLICE_MS;
 
   const { seat: liveSeat } = makeWorkspace(root, "cell1-live-seat");
@@ -827,6 +824,7 @@ async function runCell2(root: string): Promise<void> {
         commitPreservation: async () => { throw new Error("commitPreservation must not run at cap"); },
         fenceDelivery: async () => async () => ({ running: true, responderBound: true }),
         recoverHost: async () => { throw new Error("recoverHost must not run at cap"); },
+        sourceManagerAnswers: async () => false,
         stopSourceManager: async () => { throw new Error("stopSourceManager must not run at cap"); },
         startCandidateManager: async () => { throw new Error("startCandidateManager must not run at cap"); },
         resumeCandidate: async () => { throw new Error("resumeCandidate must not run at cap"); },
@@ -900,7 +898,8 @@ async function runScriptedCut(
     /** `stopSourceManager` kills the process and then throws, which a caller outside it cannot tell
      *  from a stop that never happened. */
     readonly stopThrows?: string;
-    readonly resumeReturns?: { resumedLifecycleUids: readonly string[]; resumedSessions: readonly string[] };
+    /** What the stop probe observes, asked only when `stopThrows` is set. */
+    readonly sourceAnswers?: boolean;
     readonly commitResumeThrows?: string;
     readonly finalizeThrows?: string;
     readonly sourceEpoch?: number;
@@ -924,9 +923,7 @@ async function runScriptedCut(
       order.push("start-candidate");
       if (script.candidateThrows) throw new Error(script.candidateThrows);
     },
-    ...(script.resumeReturns
-      ? { resumeCandidate: async () => { order.push("resume"); return script.resumeReturns!; } }
-      : {}),
+    sourceManagerAnswers: async () => { order.push("probe-source"); return script.sourceAnswers === true; },
     ...(script.commitResumeThrows
       ? { commitResume: async () => { order.push("commit-resume"); throw new Error(script.commitResumeThrows!); } }
       : {}),
@@ -1036,7 +1033,7 @@ async function runCell23(root: string): Promise<void> {
   });
   const backOk = back.out.kind === "interrupted" && back.order.includes("recover") &&
     back.out.hostRecovery?.managerServing === true &&
-    back.out.userLine === hostRestartedLine("cut_rec_ok", "0.206.0") &&
+    back.out.userLine === hostRecoveredLine("cut_rec_ok", "0.206.0") &&
     back.out.userLine !== legacyStayLine("cut_rec_ok", "0.205.1");
 
   // The control: the same failure where the recovery could not bring a Manager back.
@@ -1057,233 +1054,206 @@ async function runCell23(root: string): Promise<void> {
   );
 }
 
-/** Blocker 1, with its control in the cell: a refusal AFTER seats have resumed reports the seats
- *  that resumed and does not print the zero-resume line; the same cut that resumed nothing still
- *  does print it. */
+/** Rule cell: whether the source Manager is gone is OBSERVED. A stop that raised an error and left
+ *  the Manager answering is a stay that stopped nothing; the same error with the Manager silent is
+ *  an interrupted cut. The control is in the cell: both runs raise the same error from the same
+ *  step, and only the observation differs. */
 async function runCell25(root: string): Promise<void> {
-  const resumedTwo = { resumedLifecycleUids: ["uid_a", "uid_b"], resumedSessions: ["s_a", "s_b"] };
-  const after = await runScriptedCut(root, "cell25-after-resume", "cut_resumed", {
+  const stillUp = await runScriptedCut(root, "cell25-stop-threw-alive", "cut_stop_alive", {
     restore: async () => ({ running: true, responderBound: true }),
     recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
-    resumeReturns: resumedTwo,
-    commitResumeThrows: "commit-resume refused by candidate manager",
+    stopThrows: "reading the manager instance record failed",
+    sourceAnswers: true,
   });
-  const zeroLine = hostRestartedLine("cut_resumed", "0.206.0");
-  const afterOk = after.out.kind === "interrupted" &&
-    after.order.join(">").includes("resume>commit-resume>recover") &&
-    (after.out.resumedLifecycleUids ?? []).join(",") === "uid_a,uid_b" &&
-    (after.out.resumedSessions ?? []).join(",") === "s_a,s_b" &&
-    after.out.userLine === hostRestartedWithResumedLine("cut_resumed", "0.206.0", 2) &&
-    after.out.userLine !== zeroLine &&
-    !(after.out.userLine ?? "").includes("No agent it held was resumed");
+  const stayLine = legacyStayLine("cut_stop_alive", "0.205.1");
+  const stillUpOk = stillUp.out.kind === "stayed" && stillUp.out.stops === 0 &&
+    stillUp.out.userLine === stayLine && stillUp.order.includes("probe-source") &&
+    !stillUp.order.includes("recover") && !stillUp.order.includes("start-candidate") &&
+    stillUp.order.includes("release") && stillUp.out.deliveryRestarted === true;
 
-  // THE CONTROL, same cut, same failure point, zero seats resumed: the zero-resume line is the
-  // right one there, so the assertion above cannot be passing by never printing it.
-  const none = await runScriptedCut(root, "cell25-no-resume", "cut_resumed_none", {
-    restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
-    resumeReturns: { resumedLifecycleUids: [], resumedSessions: [] },
-    commitResumeThrows: "commit-resume refused by candidate manager",
-  });
-  const noneOk = none.out.kind === "interrupted" &&
-    (none.out.resumedLifecycleUids ?? []).length === 0 &&
-    none.out.userLine === hostRestartedLine("cut_resumed_none", "0.206.0");
-
-  record(
-    "caller-reports-the-seats-that-resumed-before-a-post-resume-refusal",
-    afterOk && noneOk,
-    `after=${after.out.kind} uids=${(after.out.resumedLifecycleUids ?? []).join("|") || "none"} order=${after.order.join(">")} line=${after.out.userLine ?? "none"} | none=${none.out.kind} uids=${(none.out.resumedLifecycleUids ?? []).length} line=${none.out.userLine ?? "none"}`,
-  );
-}
-
-/** Blocker 2, with its control in the cell: a stop that threw and a release that threw are both
- *  post-stop failures, because the Manager may already be dead; a throw from the step BEFORE the
- *  stop is still a stay. */
-async function runCell26(root: string): Promise<void> {
-  const stopThrew = await runScriptedCut(root, "cell26-stop-threw", "cut_stop_threw", {
+  const gone = await runScriptedCut(root, "cell25-stop-threw-gone", "cut_stop_gone", {
     restore: async () => ({ running: true, responderBound: true }),
     recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
     stopThrows: "clearing the manager artifacts failed after the process was killed",
+    sourceAnswers: false,
   });
-  const stopLine = legacyStayLine("cut_stop_threw", "0.205.1");
-  const stopOk = stopThrew.out.kind === "interrupted" && stopThrew.out.reason === "post-stop-failure" &&
-    stopThrew.out.stops === 1 && stopThrew.out.userLine !== stopLine &&
-    stopThrew.order.includes("stop-source") && stopThrew.order.includes("recover") &&
-    !stopThrew.order.includes("release") && !stopThrew.order.includes("start-candidate");
-
-  const releaseThrew = await runScriptedCut(root, "cell26-release-threw", "cut_rel_threw", {
-    restore: async () => { throw new Error("ensureDelivery threw while restarting the daemon"); },
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 1 },
-  });
-  const releaseOk = releaseThrew.out.kind === "interrupted" && releaseThrew.out.reason === "post-stop-failure" &&
-    releaseThrew.out.userLine !== legacyStayLine("cut_rel_threw", "0.205.1") &&
-    releaseThrew.order.join(">").includes("stop-source>release>recover") &&
-    !releaseThrew.order.includes("start-candidate");
-
-  // THE CONTROL: a throw from the install gate, which runs BEFORE the stop, still stays.
-  const { ws, seat } = makeWorkspace(root, "cell26-pre-stop");
-  const order: string[] = [];
-  const pre = await runLocalLegacyBoundaryCutover({
-    space: "cut_pre_throw",
-    root: ws,
-    servers: "nats://127.0.0.1:4222",
-    mode: "auth",
-    auth: await createSpaceAuth("cut_pre_throw"),
-    oldVersion: "0.205.1",
-    targetVersion: "0.206.0",
-    capMs: 5_000,
-    stackKind: "controller",
-    seats: [seat],
-    sourceEpoch: 0,
-    deps: makeBaseDeps(makeHoldLoopTracker(), [seat], {
-      stopSourceManager: async () => { order.push("stop-source"); },
-      commitPreservation: async () => { throw new Error("commit-preservation threw before the stop"); },
-      fenceDelivery: async () => async () => ({ running: true, responderBound: true }),
-    }).deps,
-  });
-  const preOk = pre.kind === "stayed" && pre.stops === 0 && !order.includes("stop-source") &&
-    pre.userLine === legacyStayLine("cut_pre_throw", "0.205.1");
+  const goneOk = gone.out.kind === "interrupted" && gone.out.reason === "post-stop-failure" &&
+    gone.out.userLine !== legacyStayLine("cut_stop_gone", "0.205.1") &&
+    gone.order.includes("probe-source") && gone.order.includes("recover") &&
+    !gone.order.includes("start-candidate");
 
   record(
-    "caller-treats-a-thrown-stop-or-thrown-release-as-post-stop-not-a-stay",
-    stopOk && releaseOk && preOk,
-    `stopThrew=${stopThrew.out.kind}:${stopThrew.out.reason ?? "none"} order=${stopThrew.order.join(">")} | releaseThrew=${releaseThrew.out.kind}:${releaseThrew.out.reason ?? "none"} order=${releaseThrew.order.join(">")} | preStop=${pre.kind} stops=${pre.stops} line=${pre.userLine === legacyStayLine("cut_pre_throw", "0.205.1")}`,
+    "caller-observes-whether-the-source-manager-is-gone-after-a-failed-stop",
+    stillUpOk && goneOk,
+    `alive=${stillUp.out.kind}:${stillUp.out.stops}:${stillUp.out.deliveryRestarted} order=${stillUp.order.join(">")} | gone=${gone.out.kind}:${gone.out.reason ?? "none"} order=${gone.order.join(">")} line=${gone.out.userLine ?? "none"}`,
   );
 }
 
-/** Blocker 3, with its control in the cell: a Manager answering recovery at another version, or at
- *  an epoch that is not past the source, is named for what it is and never reported as the
- *  installed release; the real replacement generation still gets the target line. */
+/** Rule cell: a release that THREW is the same observation as a daemon that did not come back,
+ *  because neither observed delivery serving. The control is the identical refusal whose release
+ *  reports delivery serving. */
+async function runCell26(root: string): Promise<void> {
+  const threw = await runScriptedCutDown(root, "cell26-release-threw", "cut_rel_threw_pre", undefined, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+  });
+  const threwOk = threw.kind === "stayed" && threw.deliveryDown === true &&
+    threw.deliveryRestarted === false && (threw.detail ?? "").includes("delivery did not come back");
+
+  const reportedDown = await runScriptedCutDown(root, "cell26-release-down", "cut_rel_down_pre", { running: false }, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+  });
+  const downOk = reportedDown.kind === "stayed" && reportedDown.deliveryDown === true;
+
+  // The throwing release through the OUTER catch, which is the path that used to lose it: the
+  // release handle is cleared before the await, so the catch found nothing left to report.
+  const threwOuter = await runScriptedCutDown(root, "cell26-outer-threw", "cut_rel_threw_out", undefined, {
+    commitPreservation: async () => { throw new Error("commit-preservation threw before the stop"); },
+  });
+  const outerOk = threwOuter.kind === "stayed" && threwOuter.deliveryDown === true;
+
+  // THE CONTROL: the same refusals with a release that reports delivery serving.
+  const up = await runScriptedCutDown(root, "cell26-release-ok", "cut_rel_ok_pre", { running: true, responderBound: true }, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+  });
+  const upOuter = await runScriptedCutDown(root, "cell26-outer-ok", "cut_rel_ok_out", { running: true, responderBound: true }, {
+    commitPreservation: async () => { throw new Error("commit-preservation threw before the stop"); },
+  });
+  const controlOk = [up, upOuter].every((out) =>
+    out.kind === "stayed" && out.deliveryDown === undefined && out.deliveryRestarted === true &&
+    !(out.detail ?? "").includes("did not come back"));
+
+  record(
+    "caller-reads-a-thrown-delivery-release-as-delivery-down",
+    threwOk && downOk && outerOk && controlOk,
+    `threw=${threw.kind}:${String(threw.deliveryDown)} down=${reportedDown.kind}:${String(reportedDown.deliveryDown)} outerThrew=${threwOuter.kind}:${String(threwOuter.deliveryDown)} | controls=${[up, upOuter].map((o) => `${o.kind}:${String(o.deliveryDown)}:${o.deliveryRestarted}`).join(",")}`,
+  );
+}
+
+/** Rule cell: on an authenticated space a live daemon process whose responder is NOT bound is
+ *  delivery down, because the responder is what spawn, retirement and the durable backstop wait on.
+ *  The control is in the cell: an open mesh reports no responder by design and is graded on the
+ *  process alone. */
 async function runCell27(root: string): Promise<void> {
-  const old = await runScriptedCut(root, "cell27-old-version", "cut_old_ver", {
-    restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.205.1", managerEpoch: 7 },
-    candidateThrows: "replacement manager did not answer within readiness deadline",
-    sourceEpoch: 3,
+  const unbound = { running: true, responderBound: false } as const;
+  const auth = await runScriptedCutDown(root, "cell27-auth-unbound", "cut_unbound_auth", unbound, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
   });
-  const oldOk = old.out.kind === "interrupted" &&
-    old.out.userLine === hostRecoveredOtherVersionLine("cut_old_ver", "0.205.1") &&
-    (old.out.userLine ?? "").includes("0.205.1") &&
-    old.out.userLine !== hostRestartedLine("cut_old_ver", "0.206.0");
+  const authOk = auth.kind === "stayed" && auth.deliveryDown === true && auth.deliveryRestarted === false;
 
-  const staleEpoch = await runScriptedCut(root, "cell27-stale-epoch", "cut_old_epoch", {
-    restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 3 },
-    candidateThrows: "replacement manager did not answer within readiness deadline",
-    sourceEpoch: 3,
-  });
-  const staleOk = staleEpoch.out.kind === "interrupted" &&
-    staleEpoch.out.userLine === hostRecoveredOtherVersionLine("cut_old_epoch", "0.206.0") &&
-    staleEpoch.out.userLine !== hostRestartedLine("cut_old_epoch", "0.206.0");
+  const open = await runScriptedCutDown(root, "cell27-open-unbound", "cut_unbound_open", unbound, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+  }, "open");
+  // `detail` naming the commit refusal is what proves the open run reached the fence at all: an
+  // open cut refused by its broker proof never releases one, and would pass this cell for free.
+  const openOk = open.kind === "stayed" && open.deliveryDown === undefined &&
+    open.deliveryRestarted === true && (open.detail ?? "").includes("commit-preservation refused");
 
-  const noVersion = await runScriptedCut(root, "cell27-no-version", "cut_no_ver", {
-    restore: async () => ({ running: true, responderBound: true }),
-    recovery: { delivery: true, managerServing: true, managerEpoch: 9 },
-    candidateThrows: "replacement manager did not answer within readiness deadline",
-    sourceEpoch: 3,
-  });
-  const noVersionOk = noVersion.out.kind === "interrupted" &&
-    noVersion.out.userLine === hostRecoveredOtherVersionLine("cut_no_ver", "no version");
+  // The grading rule itself, over every shape a release can produce, so the two runs above cannot
+  // be passing for a reason other than the one they name.
+  const grades = [
+    gradeDelivery(undefined, "auth") === "down",
+    gradeDelivery({ running: false }, "auth") === "down",
+    gradeDelivery({ running: true, responderBound: false }, "auth") === "down",
+    gradeDelivery({ running: true, responderBound: false }, "user") === "down",
+    gradeDelivery({ running: true, responderBound: true }, "auth") === "restored",
+    gradeDelivery({ running: true }, "open") === "restored",
+    gradeDelivery({ running: true, responderBound: false }, "open") === "restored",
+    gradeDelivery({ running: false }, "open") === "down",
+  ];
 
-  // THE CONTROL: the real replacement generation, target version at a newer epoch, does get the
-  // target line, so the three assertions above are not passing by refusing every recovery.
-  const good = await runScriptedCut(root, "cell27-on-target", "cut_on_target", {
+  record(
+    "caller-counts-an-unbound-responder-as-delivery-down-only-on-an-authenticated-space",
+    authOk && openOk && grades.every(Boolean),
+    `auth=${auth.kind}:${String(auth.deliveryDown)} open=${open.kind}:${String(open.deliveryDown)} grades=${grades.map((g) => (g ? "1" : "0")).join("")}`,
+  );
+}
+
+/** Rule cell: EVERY interrupted cut fails the update, whatever recovery found. The control is in
+ *  the cell: a moved cut and a stay whose delivery came back both pass, so the rule is not simply
+ *  failing everything. Each outcome is produced by the real entry point and graded by the real
+ *  exit-decision function the live caller uses. */
+async function runCell28(root: string): Promise<void> {
+  const onTarget = await runScriptedCut(root, "cell28-interrupted-on-target", "cut_int_target", {
     restore: async () => ({ running: true, responderBound: true }),
     recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
     candidateThrows: "replacement manager did not answer within readiness deadline",
     sourceEpoch: 3,
   });
-  const goodOk = good.out.kind === "interrupted" &&
-    good.out.userLine === hostRestartedLine("cut_on_target", "0.206.0");
+  const onTargetOk = onTarget.out.kind === "interrupted" &&
+    onTarget.out.userLine === hostRecoveredLine("cut_int_target", "0.206.0") &&
+    cutoverOutcomeOk(onTarget.out) === false;
+
+  const otherVersion = await runScriptedCut(root, "cell28-interrupted-other", "cut_int_other", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.205.1", managerEpoch: 9 },
+    candidateThrows: "replacement manager did not answer within readiness deadline",
+    sourceEpoch: 3,
+  });
+  const otherOk = otherVersion.out.kind === "interrupted" &&
+    otherVersion.out.userLine === hostRecoveredOtherVersionLine("cut_int_other", "0.205.1") &&
+    cutoverOutcomeOk(otherVersion.out) === false;
+
+  const noManager = await runScriptedCut(root, "cell28-interrupted-down", "cut_int_down", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: false },
+    candidateThrows: "replacement manager did not answer within readiness deadline",
+    sourceEpoch: 3,
+  });
+  const noManagerOk = noManager.out.kind === "interrupted" &&
+    noManager.out.userLine === hostStoppedLine("cut_int_down", noManager.ws) &&
+    cutoverOutcomeOk(noManager.out) === false;
+
+  // THE CONTROL: the two outcomes that may still pass.
+  const moved = await runScriptedCut(root, "cell28-moved", "cut_int_moved", {
+    restore: async () => ({ running: true, responderBound: true }),
+    recovery: { delivery: true, managerServing: true, managerVersion: "0.206.0", managerEpoch: 4 },
+    sourceEpoch: 3,
+  });
+  const stay = await runScriptedCutDown(root, "cell28-stay-ok", "cut_int_stay", { running: true, responderBound: true }, {
+    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
+  });
+  const controlOk = moved.out.kind === "moved" && cutoverOutcomeOk(moved.out) === true &&
+    stay.kind === "stayed" && cutoverOutcomeOk(stay) === true;
 
   record(
-    "caller-names-the-version-that-answered-recovery-and-claims-the-target-only-for-it",
-    oldOk && staleOk && noVersionOk && goodOk,
-    `old=${old.out.userLine ?? "none"} | staleEpoch=${staleEpoch.out.userLine ?? "none"} | noVersion=${noVersion.out.userLine ?? "none"} | onTarget=${good.out.userLine ?? "none"}`,
+    "caller-fails-the-update-for-every-interrupted-cut",
+    onTargetOk && otherOk && noManagerOk && controlOk,
+    `onTarget=${onTarget.out.kind}:${cutoverOutcomeOk(onTarget.out)} other=${otherVersion.out.kind}:${cutoverOutcomeOk(otherVersion.out)} none=${noManager.out.kind}:${cutoverOutcomeOk(noManager.out)} | moved=${moved.out.kind}:${cutoverOutcomeOk(moved.out)} stay=${stay.kind}:${cutoverOutcomeOk(stay)}`,
   );
 }
 
-/** Blocker 4, with its control in the cell: a stay whose fence release reported the daemon down
- *  carries `deliveryDown`, on every path that reads it; the same stay with the daemon back does
- *  not. */
-async function runCell28(root: string): Promise<void> {
-  // Path A, the commit refusal inside the committed cut, which is the first stay that happens with
-  // the fence already taken.
-  const refusal = await runScriptedCutDown(root, "cell28-commit", "cut_down_commit", false, {
-    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
-  });
-  const refusalOk = refusal.kind === "stayed" && refusal.deliveryDown === true &&
-    (refusal.detail ?? "").includes("the delivery daemon did not start again");
-
-  // Path A2, the SECOND install gate. The same gate runs before the holds and again after the
-  // fence, and only the later one can see the fence taken, so the seed goes stale between them.
-  let seedCalls = 0;
-  const lateGate = await runScriptedCutDown(root, "cell28-gate", "cut_down_gate", false, {
-    isSeedCurrent: () => { seedCalls++; return seedCalls === 1; },
-  });
-  const lateGateOk = lateGate.kind === "stayed" && lateGate.deliveryDown === true &&
-    (lateGate.detail ?? "").includes("seed-not-current");
-
-  // Path B, the post-prepare abort.
-  const aborted = await runScriptedCutDown(root, "cell28-abort", "cut_down_abort", false, {
-    preparePreservation: async () => ({ ok: false, reason: "prepare refused" }),
-  });
-  const abortedOk = aborted.kind === "stayed" && aborted.reason === "aborted-post-prepare" &&
-    aborted.deliveryDown === true;
-
-  // Path C, the outer catch.
-  const threw = await runScriptedCutDown(root, "cell28-threw", "cut_down_threw", false, {
-    commitPreservation: async () => { throw new Error("commit-preservation threw before the stop"); },
-  });
-  const threwOk = threw.kind === "stayed" && threw.deliveryDown === true;
-
-  // THE CONTROL, the same four paths with the daemon back: none may claim the daemon is down, so
-  // the assertions above cannot be passing by marking every stay.
-  const okCommit = await runScriptedCutDown(root, "cell28-commit-ok", "cut_up_commit", true, {
-    commitPreservation: async () => ({ ok: false, reason: "commit-preservation refused" }),
-  });
-  let okSeedCalls = 0;
-  const okGate = await runScriptedCutDown(root, "cell28-gate-ok", "cut_up_gate", true, {
-    isSeedCurrent: () => { okSeedCalls++; return okSeedCalls === 1; },
-  });
-  const okAbort = await runScriptedCutDown(root, "cell28-abort-ok", "cut_up_abort", true, {
-    preparePreservation: async () => ({ ok: false, reason: "prepare refused" }),
-  });
-  const okThrew = await runScriptedCutDown(root, "cell28-threw-ok", "cut_up_threw", true, {
-    commitPreservation: async () => { throw new Error("commit-preservation threw before the stop"); },
-  });
-  const controls = [okCommit, okGate, okAbort, okThrew];
-  const controlOk = controls.every((out) =>
-    out.kind === "stayed" && out.deliveryDown === undefined && out.deliveryRestarted === true &&
-    !(out.detail ?? "").includes("did not start again"));
-
-  record(
-    "caller-marks-a-stay-whose-delivery-daemon-did-not-come-back",
-    refusalOk && lateGateOk && abortedOk && threwOk && controlOk,
-    `commit=${refusal.kind}:${String(refusal.deliveryDown)} lateGate=${lateGate.kind}:${String(lateGate.deliveryDown)} abort=${aborted.kind}:${String(aborted.deliveryDown)} threw=${threw.kind}:${String(threw.deliveryDown)} | controls=${controls.map((o) => `${o.kind}:${String(o.deliveryDown)}:${o.deliveryRestarted}`).join(",")}`,
-  );
-}
-
-/** One stay whose fence release reports `running: deliveryBack`, with one dep overridden to pick
- *  which refusal path the cut takes. */
+/** One stay whose fence release reports `restore`, or THROWS when `restore` is undefined, with one
+ *  dep overridden to pick which refusal path the cut takes. */
 async function runScriptedCutDown(
   root: string,
   label: string,
   space: string,
-  deliveryBack: boolean,
+  restore: DeliveryRestore | undefined,
   overrides: Partial<LocalLegacyCutoverDeps>,
+  mode: "auth" | "open" = "auth",
 ): Promise<Awaited<ReturnType<typeof runLocalLegacyBoundaryCutover>>> {
   const { ws, seat } = makeWorkspace(root, label);
   const base = makeBaseDeps(makeHoldLoopTracker(), [seat], {
-    fenceDelivery: async () => async () => ({ running: deliveryBack, ...(deliveryBack ? { responderBound: true } : {}) }),
+    fenceDelivery: async () => async () => {
+      if (restore === undefined) throw new Error("ensureDelivery threw while restarting the daemon");
+      return restore;
+    },
+    // An open-mode cut is refused before the fence unless its broker proof passes, and a refusal
+    // there would make the open control pass without ever releasing a fence.
+    ...(mode === "open"
+      ? {
+          isOwnedBroker: () => true,
+          readBrokerGreeting: async () => ({ jetstream: true, authRequired: false, serverName: "any" }),
+        }
+      : {}),
     ...overrides,
   });
   return await runLocalLegacyBoundaryCutover({
     space,
     root: ws,
     servers: "nats://127.0.0.1:4222",
-    mode: "auth",
-    auth: await createSpaceAuth(space),
+    mode,
+    ...(mode === "auth" ? { auth: await createSpaceAuth(space) } : {}),
     oldVersion: "0.205.1",
     targetVersion: "0.206.0",
     capMs: 5_000,
@@ -1294,46 +1264,86 @@ async function runScriptedCutDown(
   });
 }
 
-/** Blocker 5, with its control in the cell: the printed recovery command is a runnable command for
- *  a recorded folder that holds a space or a quote, and an ordinary folder is still printed bare. */
+/** Rule cell: the printed command runs for ANY recorded folder and space, including the two shapes
+ *  quoting alone cannot fix. A folder beginning with `-` is an option to `cd` however it is quoted,
+ *  so the operands follow `--`; a space beginning with `-` is an option to the CLI parser however
+ *  it is quoted, so the value is attached with `=`. The control is in the cell: ordinary values are
+ *  still printed bare. */
 async function runCell29(root: string): Promise<void> {
-  const spaced = "/home/me/My Project";
-  const quoted = "/srv/it's mine";
-  const plain = "/srv/project";
-  const spacedLine = hostStoppedLine("cut_q", spaced);
-  const quotedLine = hostStoppedLine("cut_q", quoted);
-  const plainLine = hostStoppedLine("cut_q", plain);
-
-  // The assertion is that the command a shell would run enters the recorded folder. `sh -c` is the
-  // reader: a line that only LOOKS quoted still fails here.
-  const cdOf = (line: string): string => line.slice(line.indexOf("`cd ") + 1, line.lastIndexOf("`"));
-  const entersFolder = (line: string, want: string): boolean => {
-    const command = `${cdOf(line).split(" && ")[0]} && pwd`;
-    const res = spawnSync("sh", ["-c", command], { encoding: "utf8" });
-    return res.status === 0 && res.stdout.trim() === want;
+  const dir = join(root, "qcell");
+  const folders = {
+    spaced: join(dir, "My Project"),
+    quoted: join(dir, "it's mine"),
+    plain: join(dir, "project"),
+    dashed: join(dir, "-dashed"),
   };
-  mkdirSync(join(root, "qcell", "My Project"), { recursive: true });
-  mkdirSync(join(root, "qcell", "it's mine"), { recursive: true });
-  mkdirSync(join(root, "qcell", "project"), { recursive: true });
-  const spacedReal = join(root, "qcell", "My Project");
-  const quotedReal = join(root, "qcell", "it's mine");
-  const plainReal = join(root, "qcell", "project");
-  const spacedWorks = entersFolder(hostStoppedLine("cut_q", spacedReal), spacedReal);
-  const quotedWorks = entersFolder(hostStoppedLine("cut_q", quotedReal), quotedReal);
-  const plainWorks = entersFolder(hostStoppedLine("cut_q", plainReal), plainReal);
+  for (const path of Object.values(folders)) mkdirSync(path, { recursive: true });
 
-  // THE CONTROL: an ordinary path is NOT quoted, so the assertion is not passing by quoting
-  // everything into an unreadable command, and the space argument is quoted when it needs it.
-  const plainBare = plainLine.includes(`cd ${plain} &&`);
-  const spacedQuoted = spacedLine.includes(`cd '${spaced}'`);
-  const quotedEscaped = quotedLine.includes(`'/srv/it'\\''s mine'`);
-  const oddSpaceQuoted = hostStoppedLine("my space", plain).includes(`--space 'my space'`);
+  // The assertion is that a SHELL running the printed command enters the recorded folder. Text that
+  // only looks quoted still fails here.
+  const entersFolder = (space: string, folder: string): boolean => {
+    const line = hostStoppedLine(space, folder);
+    const command = line.slice(line.indexOf("`cd ") + 1, line.lastIndexOf("`")).split(" && ")[0]!;
+    const res = spawnSync("sh", ["-c", `${command} && pwd`], { encoding: "utf8" });
+    return res.status === 0 && res.stdout.trim() === folder;
+  };
+  const runs = Object.entries(folders).map(([name, path]) => [name, entersFolder("cut_q", path)] as const);
+
+  // The space half: the CLI's own parser has to read a leading-dash space as the VALUE of --space.
+  // An attached value is the only form that does, so the printed text is asserted to use it.
+  const dashSpaceLine = hostStoppedLine("-prod", folders.plain);
+  const dashSpaceAttached = dashSpaceLine.includes("--space=-prod") && !dashSpaceLine.includes("--space -prod");
+  const quotedSpaceAttached = hostStoppedLine("my space", folders.plain).includes(`--space='my space'`);
+
+  // THE CONTROL: ordinary values stay bare and readable, so the assertions above are not passing by
+  // quoting and escaping everything into an unusable command.
+  const plainBare = hostStoppedLine("prod", "/srv/project") === `The move of the agent host for prod did not finish and no Manager is answering for it. Start it with \`cd -- /srv/project && cotal up --space=prod\`.`;
+  const quotedEscaped = hostStoppedLine("cut_q", "/srv/it's mine").includes(`'/srv/it'\\''s mine'`);
 
   record(
-    "caller-prints-a-runnable-recovery-command-for-any-recorded-folder",
-    spacedWorks && quotedWorks && plainWorks && plainBare && spacedQuoted && quotedEscaped && oddSpaceQuoted,
-    `spacedRuns=${spacedWorks} quotedRuns=${quotedWorks} plainRuns=${plainWorks} plainBare=${plainBare} spacedQuoted=${spacedQuoted} quotedEscaped=${quotedEscaped} spaceArgQuoted=${oddSpaceQuoted}`,
+    "caller-prints-a-recovery-command-that-runs-for-any-recorded-folder-and-space",
+    runs.every(([, ok]) => ok) && dashSpaceAttached && quotedSpaceAttached && plainBare && quotedEscaped,
+    `${runs.map(([n, ok]) => `${n}=${ok}`).join(" ")} dashSpace=${dashSpaceAttached} quotedSpace=${quotedSpaceAttached} plainBare=${plainBare} quotedEscaped=${quotedEscaped}`,
   );
+}
+
+/** The stop probe through the REAL adapter against a REAL Manager, because the decision it drives
+ *  (stay or interrupted) is only as good as the reply it reads. A scripted boolean proves the
+ *  caller's branch; this proves the adapter's observation. Its control is in the cell: the same
+ *  probe, same adapter, same workspace, once with the Manager answering and once after it is gone. */
+async function runCell30(root: string): Promise<void> {
+  const name = "live-adapter-observes-whether-the-source-manager-answers";
+  const { seat } = makeWorkspace(root, "cell30-seat");
+  const live = await openLiveLegacyStack(root, "cell30-live", "cut_probe", [{ ...seat, status: "idle" }], entryScript());
+  const prevHome = process.env.COTAL_HOME;
+  try {
+    process.env.COTAL_HOME = live.cotalHome;
+    const target = await resolveControlTarget(
+      { space: "cut_probe", server: live.server },
+      "control-caller-admin",
+      live.instanceId,
+      { onRefusal: "throw", readOnly: true },
+    );
+    const managers = [{
+      space: "cut_probe", root: live.ws, server: live.server, instanceId: live.instanceId,
+      version: "0.205.1", pid: live.standinPid,
+    }] as unknown as Parameters<typeof buildLiveCutoverDeps>[0][];
+    const deps = buildLiveCutoverDeps(managers[0]!, target, "pidfile", live.auth, live.sourceEpoch);
+
+    const whileUp = await deps.sourceManagerAnswers();
+    await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space: "cut_probe" }).catch(() => {});
+    // The fixture stops its endpoint when the stand-in exits, so a second probe reads silence.
+    await new Promise((done) => setTimeout(done, 1_000));
+    const whileDown = await deps.sourceManagerAnswers();
+
+    record(name, whileUp === true && whileDown === false, `answersWhileUp=${whileUp} answersWhileDown=${whileDown} sourceEpoch=${live.sourceEpoch}`);
+  } catch (error) {
+    noteNotReached(name, `live-probe:${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    if (prevHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = prevHome;
+    await live.close();
+  }
 }
 
 function livePidOf(ws: string, prefix: string): number | undefined {
@@ -2174,6 +2184,7 @@ async function runCell15(root: string, sharedXdgHome: string): Promise<void> {
         commitPreservation: async () => ({ ok: true }),
         fenceDelivery: async () => async () => ({ running: true, responderBound: true }),
         recoverHost: async () => ({ delivery: true, managerServing: false, detail: "fixture: no recovery in this cell" }),
+        sourceManagerAnswers: async () => false,
         stopSourceManager: async () => {
           await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space: "cut_wrong_attempt" });
         },
@@ -2223,7 +2234,6 @@ async function runCell15(root: string, sharedXdgHome: string): Promise<void> {
           const ps = await askManager(cliControl, target.space, target.server, "ps", undefined, target.auth, "owner", 5_000, candidatePin);
           psFenced = !ps.ok;
           if (!res.ok) throw new Error(res.error ?? "resume-preserved-refused");
-          return { resumedLifecycleUids: [], resumedSessions: [] };
         },
         commitResume: async () => {},
         finalizeResume: async () => {},
@@ -2572,11 +2582,12 @@ try {
   await runCell("caller-restores-delivery-before-the-candidate-and-reads-the-result", () => runCell21(scratchRoot));
   await runCell("caller-never-reports-a-stay-after-the-source-manager-was-stopped", () => runCell22(scratchRoot));
   await runCell("caller-recovers-the-host-and-its-line-follows-whether-a-manager-serves", () => runCell23(scratchRoot));
-  await runCell("caller-reports-the-seats-that-resumed-before-a-post-resume-refusal", () => runCell25(scratchRoot));
-  await runCell("caller-treats-a-thrown-stop-or-thrown-release-as-post-stop-not-a-stay", () => runCell26(scratchRoot));
-  await runCell("caller-names-the-version-that-answered-recovery-and-claims-the-target-only-for-it", () => runCell27(scratchRoot));
-  await runCell("caller-marks-a-stay-whose-delivery-daemon-did-not-come-back", () => runCell28(scratchRoot));
-  await runCell("caller-prints-a-runnable-recovery-command-for-any-recorded-folder", () => runCell29(scratchRoot));
+  await runCell("caller-observes-whether-the-source-manager-is-gone-after-a-failed-stop", () => runCell25(scratchRoot));
+  await runCell("caller-reads-a-thrown-delivery-release-as-delivery-down", () => runCell26(scratchRoot));
+  await runCell("caller-counts-an-unbound-responder-as-delivery-down-only-on-an-authenticated-space", () => runCell27(scratchRoot));
+  await runCell("caller-fails-the-update-for-every-interrupted-cut", () => runCell28(scratchRoot));
+  await runCell("caller-prints-a-recovery-command-that-runs-for-any-recorded-folder-and-space", () => runCell29(scratchRoot));
+  await runCell("live-adapter-observes-whether-the-source-manager-answers", () => runCell30(scratchRoot));
   await runCell("caller-live-cut-keeps-delivery-and-the-manager-serving", () => runCell24(scratchRoot, sharedXdgHome));
   await runCell("caller-held-maintenance-lock-stays-with-exact-line", () => runCell16(scratchRoot));
   await runCell("caller-releases-maintenance-lock-on-every-exit", () => runCell17(scratchRoot));

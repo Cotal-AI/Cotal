@@ -38,7 +38,6 @@ import {
 import { askManager, type ManagerReply } from "@cotal-ai/workspace/control";
 import { cliControl } from "../lib/control.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
-import { shellWord } from "../lib/endpoint-errors.js";
 import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js";
 import { clearManagerArtifacts, MANAGER_PROCESS, startManagerDetached } from "../lib/manager-proc.js";
 import { serviceDefinitionStore } from "../lib/service-definitions.js";
@@ -48,12 +47,15 @@ import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { localUpdateManagers, type OwnUpdateManager, type UpdateManager } from "../lib/update-managers.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import {
+  deliveryDownLine,
+  gradeDelivery,
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   legacyStayLine,
   MAX_PAUSE_SLICE_MS,
   runLocalLegacyBoundaryCutover,
   type HostRecovery,
   type LocalLegacyCutoverDeps,
+  type LocalLegacyCutoverOutcome,
   type LocalLegacyCutoverSeat,
 } from "./update-legacy-cutover.js";
 import { verifyGlobalEntry } from "./update-process.js";
@@ -353,6 +355,18 @@ async function waitForCandidateManagerReady(
   }
 }
 
+/** Whether ONE cutover outcome leaves the update successful.
+ *
+ *  Two observations fail it, and neither is an inference. An interrupted cut did not finish its
+ *  move, and nothing seen afterwards turns that into a success: a Manager answering says the host
+ *  is reachable again, not that the seats it held were moved, so the exit code does not depend on
+ *  which version answered or on any parsed reply. Delivery observed down fails it wherever that was
+ *  observed, because the host may still run its old Manager while Plane 3 has lost the backstop
+ *  spawn, retirement and the boot joins wait on. */
+export function cutoverOutcomeOk(outcome: LocalLegacyCutoverOutcome): boolean {
+  return outcome.kind !== "interrupted" && outcome.deliveryDown !== true;
+}
+
 /** Bring a stopped agent host back in `cotal up`'s order, for the reason `cotal up` has it: the
  *  daemon binds Plane 3 and the `ctl.delivery-admin` rail first, and only then can a Manager's
  *  registration barrier reach its eviction oracle. A candidate still inside its own boot wait
@@ -365,12 +379,14 @@ async function recoverStoppedHost(
   spaceAuth: SpaceAuth | undefined,
   stoppedInstanceName: string | undefined,
 ): Promise<HostRecovery> {
+  // Graded by the SAME function every other delivery observation uses, so recovery cannot call a
+  // live process with an unbound responder "restored" while the cut's own paths call it down.
   let delivery = false;
   let detail: string | undefined;
   try {
     const state = await ensureDelivery({ space: manager.space, server: manager.server, open: !spaceAuth });
-    delivery = state.running;
-    if (!delivery) detail = "the delivery daemon did not start again";
+    delivery = gradeDelivery(state, spaceAuth ? "auth" : "open") === "restored";
+    if (!delivery) detail = "delivery did not come back";
   } catch (e) {
     detail = `starting the delivery daemon failed: ${e instanceof Error ? e.message : String(e)}`;
   }
@@ -472,6 +488,12 @@ export function buildLiveCutoverDeps(
         return { running: state.running, ...(state.responderBound === undefined ? {} : { responderBound: state.responderBound }) };
       };
     },
+    // Asked only after `stopSourceManager` raised an error, and pinned to the SOURCE epoch: a
+    // Manager answering at a later epoch is a successor, not the Manager the stop was aiming at.
+    sourceManagerAnswers: async () => {
+      const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 5_000, pin);
+      return res.ok && res.managerEpoch === sourceEpoch;
+    },
     recoverHost: async () => await recoverStoppedHost(manager, stackKind, spaceAuth, stoppedInstanceName),
     preparePreservation: async (attemptId) => {
       const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "preparePreservation", { attemptId }, controlTarget.auth, "owner", 10_000, pin);
@@ -519,17 +541,14 @@ export function buildLiveCutoverDeps(
         if (process.cwd() !== prevCwd) process.chdir(prevCwd);
       }
     },
+    // The reply's agent rows are NOT read. They were, to count the seats a failed cut had resumed,
+    // and the rows a partial failure returns are not the shape that read assumed, so the count was
+    // wrong exactly when it mattered. Nothing reports a seat count now, so there is nothing to
+    // parse: `cotal status` is where an operator reads which agents are running.
     resumeCandidate: async (attemptId) => {
       candidate = await waitForCandidateManagerReady(manager, sourceEpoch);
       const res = await askManager(cliControl, candidate.target.space, candidate.target.server, "resumePreserved", { attemptId, inventory: preparedInventory }, candidate.target.auth, "owner", 600_000, candidatePin);
       verifyAttemptReply(res, manager.instanceId, candidate.epoch, attemptId, "resume-preserved");
-      const agents = Array.isArray((res.data as { agents?: unknown } | undefined)?.agents)
-        ? ((res.data as { agents: Record<string, unknown>[] }).agents)
-        : [];
-      return {
-        resumedLifecycleUids: agents.map((a) => String(a.lifecycleUid ?? "")).filter(Boolean),
-        resumedSessions: agents.map((a) => String(a.sessionId ?? "")).filter(Boolean),
-      };
     },
     commitResume: async (attemptId) => {
       const active = candidate ?? await waitForCandidateManagerReady(manager, sourceEpoch);
@@ -607,27 +626,11 @@ export async function cutoverLocalLegacyManagers(
       deps: buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch),
     });
     if (outcome.userLine) userLines.push(outcome.userLine);
-    // A stay that released the fence and did not get the daemon back is not a successful update:
-    // the host still runs its old Manager but Plane 3 lost its durable backstop, so spawn,
-    // retirement and the boot joins wait. It is said out loud and it fails, on every path that read
-    // `running: false` - the two pre-stop refusals, the post-prepare abort, and the outer catch.
-    if (outcome.deliveryDown) {
-      userLines.push(`  The delivery daemon for ${manager.space} did not start again. Start it with \`cd ${shellWord(manager.root)} && cotal up --space ${shellWord(manager.space)}\`.`);
-      ok = false;
-    }
+    if (!cutoverOutcomeOk(outcome)) ok = false;
+    if (outcome.deliveryDown) userLines.push(`  ${deliveryDownLine(manager.space, manager.root)}`);
     if (outcome.kind === "interrupted") {
-      // A cut that stopped the agent host and could not bring it back is a failed update, and the
-      // exit code has to say so. So is one whose recovery was answered by something other than this
-      // cut's own replacement generation, and one whose seats had already resumed when a later step
-      // refused: that resume was never committed, so the move did not finish whatever is serving now.
-      const recovery = outcome.hostRecovery;
       if (outcome.detail) userLines.push(`  The move stopped at: ${outcome.detail}`);
-      if (recovery?.detail) userLines.push(`  Recovery: ${recovery.detail}`);
-      const onTarget = recovery?.managerServing === true &&
-        recovery.managerVersion === targetVersion &&
-        typeof recovery.managerEpoch === "number" &&
-        recovery.managerEpoch > sourceEpoch;
-      if (!onTarget || (outcome.resumedLifecycleUids?.length ?? 0) > 0) ok = false;
+      if (outcome.hostRecovery?.detail) userLines.push(`  Recovery: ${outcome.hostRecovery.detail}`);
     }
   }
   return { ok, userLines };

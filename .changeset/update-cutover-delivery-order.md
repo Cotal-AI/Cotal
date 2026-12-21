@@ -9,14 +9,18 @@ daemon the update had stopped, and the update then could not start that daemon b
 half-started Manager. On a space with static auth the update stopped the delivery daemon and the
 Manager, started neither again, and still reported that the Manager stayed on its earlier release.
 
-A move that stops the Manager can no longer report that it stayed, including when the stop itself
-or the daemon's restart raises the error. If the move cannot finish, the update starts the delivery
-daemon and a Manager again itself and reports what it then found: the seats that had already
-resumed and that their resume was not committed, or that no seat was resumed. It claims the
-installed release only for a Manager that answers at that version and at a generation past the one
-it stopped, and otherwise names the version that did answer. If no Manager answers, it names the
-stopped space, prints the `cotal up` command for the recorded folder, and exits non-zero.
+After anything goes wrong, the update now reports only what it observes afterwards, and a move that
+did not finish always fails the update. When the stop itself raises the error, the update asks the
+source Manager whether it still answers at the generation it tried to stop, and reports that it
+stayed only when it does. Otherwise it starts the delivery daemon and a Manager again itself and
+reports what answers: the installed release only for a Manager at that version and at a generation
+past the one it stopped, the version that did answer when another one does, or the stopped space
+with the command that starts the stack in the recorded folder. The update no longer reports which
+seats resumed.
 
-A stay whose delivery daemon did not come back is also reported and exits non-zero, on every path
-that stopped the daemon before refusing. The printed recovery command quotes the recorded folder
-and the space, so it runs for a folder whose name holds a space or a quote.
+Every path that stopped the delivery daemon now grades it the same way. A restore that raises, a
+daemon that is not running, and on a space with static auth a daemon that is not bound as the
+delivery responder are all down: the update says message delivery is down, prints the command that
+starts the stack, and exits non-zero. The printed command quotes the recorded folder and attaches
+the space to `--space`, so it runs for a folder or a space whose name holds a space, a quote or a
+leading dash.
