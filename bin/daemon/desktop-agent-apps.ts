@@ -130,8 +130,9 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
       } catch { /* already ended */ }
     };
     const timer = setTimeout(() => { timedOut = true; kill(); }, opts.timeoutMs);
-    // A cancel kills as the time limit does: the login's process group on Linux and macOS, and on Windows a `taskkill /T /F` it
-    // starts and does not wait for. The run still settles only once the child has exited and closed its output.
+    // A cancel kills as the time limit does: the login's process group on Linux and macOS; on Windows it starts `taskkill /T /F`
+    // on the login's process tree and does not wait for it, or, when SystemRoot is unset, kills only the login's own process.
+    // The run still settles only once the child has exited and closed its output.
     const cancel = () => { cancelled = true; kill(); };
     if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
     // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in
@@ -543,8 +544,9 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
 export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed in.";
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
- *  sign-in for `agent-app-sign-in-cancel`. On a cancel the login is killed, as run() kills it, and the sign-in refuses as
- *  cancelled once the login process has exited and closed its output, or at once if the login had not started. */
+ *  sign-in for `agent-app-sign-in-cancel`. On a cancel the login is killed, as run() kills it, and, unless the login had already
+ *  exited with code 0, the sign-in refuses as cancelled once the login process has exited and closed its output, or at once if
+ *  the login had not started. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;

@@ -17,7 +17,8 @@ type Outcome = "cancelled" | "completed";
 export interface SignInAttempt {
   readonly attempt: string;
   /** Aborted by a cancel naming this attempt. On it the run kills the provider's login: its whole process group on Linux and
-   *  macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not wait for it. */
+   *  macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not wait for it, or, when SystemRoot is
+   *  unset, kills only the login's own process. */
   readonly signal: AbortSignal;
   /** The sign-in calls this when the abort, not the provider, ended it: the abort came before the login started, or the login
    *  ended after it with anything but exit code 0, a kill included. */
