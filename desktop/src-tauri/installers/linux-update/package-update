@@ -297,7 +297,11 @@ install_deb() {
   # Check the package against the installed dependencies, without allowing the resolver to change them. A simulation changes
   # nothing, so its failure is the update's requirements, recorded before the install stage.
   failure=metadata
-  run timeout -k 15 120 apt-get "${apt_opts[@]}" --simulate --only-upgrade --no-remove --no-install-recommends install "./${files[0]}"
+  # The paused administrator install of the installed version is a reinstall, which APT simulates only when asked to.
+  local reinstall=()
+  [[ $from == "$target" ]] && reinstall=(--reinstall)
+  run timeout -k 15 120 apt-get "${apt_opts[@]}" --simulate --only-upgrade --no-remove --no-install-recommends "${reinstall[@]}" \
+    install "./${files[0]}"
   awk '/^(Inst|Conf|Remv) / { if ($2 != "cotal") exit 1; if ($1 == "Inst") n++ } END { if (n != 1) exit 1 }' "$work/output" || fail metadata
   deb_still_allowed
   before_install
@@ -347,10 +351,20 @@ case $kind in
   *) fail unsupported ;;
 esac
 if [[ $from == "$target" ]]; then
-  receipt installed
-  after=$from
-  record ended none '' no
-  exit 0
+  # An unresolved earlier install is never reported up to date: what that install left is not known. The plain install, and the
+  # timer's run that would install, refuse as they do for a newer version. The paused administrator install reinstalls the
+  # installed version on deb, so its own verified install ends the pause; rpm's install cannot reinstall it, so it refuses.
+  if [[ $paused_admin == yes && $kind == rpm ]] \
+    || { [[ $mode == install || ( $mode == scheduled && ! -e $state/automatic-off ) ]] && unresolved; }; then
+    record ended refused unresolved no
+    exit 0
+  fi
+  if [[ $paused_admin != yes ]]; then
+    receipt installed
+    after=$from
+    record ended none '' no
+    exit 0
+  fi
 fi
 # A newer deb is reported or installed only when APT's own candidate, under every pin, is that version; a pin that keeps it
 # back, to the installed or any other version, is held, in every mode, and fetches nothing.
