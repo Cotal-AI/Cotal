@@ -1,0 +1,123 @@
+# Predictions for bin/smoke/linux-package-worker.smoke.ts
+
+## The deb install through apt-get, its lock wait and its Pre-Invoke hook (W104-W113)
+
+Written before the change and before any run. The base is main 9177c76c76eddfe105503a3edfd41fb01359099f.
+
+### The change these cells test
+
+The worker's deb install stops calling `dpkg --install` and calls apt-get instead:
+
+`timeout -k 30 900 apt-get <apt_opts> -y -o DPkg::Lock::Timeout=300 -o "DPkg::Pre-Invoke::=/bin/sh /usr/lib/Cotal/package-update-pre-invoke <run id>" --only-upgrade --no-remove --no-install-recommends install ./<file>`
+
+- The worker no longer writes last-install.json itself before the install. It writes last-install.new. A new file shipped
+  beside the worker, /usr/lib/Cotal/package-update-pre-invoke, moves last-install.new into place. apt runs it as
+  DPkg::Pre-Invoke after it holds the dpkg locks and before it starts dpkg. The hook exits non-zero unless last-install.json
+  then names the run, and apt then starts no dpkg.
+- When apt exits 0 and last-install.json names the run, the worker goes on as before: it checks the version, then records
+  the run installed.
+- Otherwise:
+  - If last-install.json names the run, or can't be read, dpkg may have run. The run fails `install` with changed maybe, as
+    a failed install does on main.
+  - Otherwise dpkg never started for this run. The worker removes last-install.new. If apt exited 0 anyway, it fails
+    `install` with changed maybe. Otherwise it reads the installed version again, under its own lock.
+    - Unless that version is the one from before, with package status installed, it fails `install` with changed maybe.
+    - When it is, the last `E: ` line of apt's error output picks the code. Either of the two lines apt prints when it
+      couldn't get a dpkg lock gives `busy`. Any other line, or none, gives `install`. Both end at stage install with
+      changed no, and the receipt's reason is the same word.
+
+### The stand-in
+
+The stand-in apt-get gains an install arm for `install ./<file>` without `--simulate`. The `dpkg --install` arm goes, since
+the worker no longer calls it. The arm works in these steps:
+
+1. It logs the file path, as the dpkg arm did. It also logs one line to /run/standin.apt:
+   `apt-install timeout=<the DPkg::Lock::Timeout value> hook=<exact|other>`. The hook is `exact` when the Pre-Invoke value
+   is `/bin/sh /usr/lib/Cotal/package-update-pre-invoke <INVOCATION_ID>`.
+2. With STANDIN_LOCK set to `frontend` or `inner`, it sleeps 1 s. If STANDIN_LOCK_FOR is at most the timeout, the lock was
+   released in time and it goes on. Otherwise:
+   - with STANDIN_OTHER_INSTALL set, it records that version as installed, as another package manager would have;
+   - it prints the lines apt prints when it can't get the lock, and exits 100. For frontend, the lines are
+     `E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get)` and then
+     `E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?`. For inner,
+     they are `E: Could not get lock /var/lib/dpkg/lock. It is held by process 4242 (dpkg)` and then
+     `E: Unable to lock the administration directory (/var/lib/dpkg/), is another process using it?`.
+3. With STANDIN_SKIP_HOOK set, it exits 0 and does nothing else.
+4. Two faults can be set before the hook runs. STANDIN_HOOK=missing removes the hook file, and STANDIN_HOOK=no-new removes
+   last-install.new.
+5. It runs the Pre-Invoke value with `sh -c`, as apt does, so the real hook file runs. If the hook exits non-zero, the arm
+   prints `E: Problem executing scripts DPkg::Pre-Invoke '<value>'` and `E: Sub-process returned an error code`, and exits
+   100.
+6. It logs a `hook` event. After that it does what the dpkg arm did: an `install` event, STANDIN_INSTALL_WAIT,
+   STANDIN_INSTALL_EXIT (now `E: Sub-process /usr/bin/dpkg returned an error code (1)` and exit 100),
+   STANDIN_KILL_WORKER, and recording the candidate as installed.
+
+Every box gets the hook file at /usr/lib/Cotal/package-update-pre-invoke, mode 644, copied from the tree as the worker is.
+
+### How a run is shown
+
+Each cell prints one line per run:
+
+`exit=<n> outcome=<o> code=<c> stage=<s> changed=<ch> installs=<n> hooks=<n> last_install=<who> last_installed=<who> pending=<absent|present>`
+
+- `installs` and `hooks` count the stand-in's `install` and `hook` events during that run.
+- `who` is R for the run itself and P for the earlier verified install. U is the unresolved earlier install. F is a failed
+  install made earlier in the same cell. `absent` means there is no file.
+- `pending` says whether last-install.new exists after the run.
+
+Every run after P offers 0.208.0, and every run after U offers 0.209.0. Each cell's control runs in its own container. A
+lock "held N s" is the stand-in's STANDIN_LOCK_FOR=N: nothing sleeps for N s. A cell passes only when every line equals its
+literal below.
+
+The two shapes most rows use:
+- installed: `exit=0 outcome=installed code=null stage=install changed=yes installs=1 hooks=1 last_install=R last_installed=R pending=absent`
+- busy: `exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent`
+
+### Cells
+
+| cell | case | case line(s) | control | control line |
+| --- | --- | --- | --- | --- |
+| W104 | after P, no lock | installed, and /run/standin.apt is the one line `apt-install timeout=300 hook=exact` | (the cell is the control for the rows below) | - |
+| W105 | after P, the frontend lock held 400 s | busy, with the receipt's reason `busy` | the frontend lock held 5 s | installed |
+| W106 | after P, the inner lock held 400 s | busy, with the receipt's reason `busy` | the inner lock held 5 s | installed |
+| W107 | after P, a busy run (frontend, 400 s), then a plain install with no lock | busy, then installed | after U, a plain install | `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` |
+| W108 | after P, the hook file missing | `exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
+| W109 | after P, last-install.new missing when the hook runs | the same line as W108 | after P, no fault | installed |
+| W110 | after P, the hook publishes and dpkg fails (STANDIN_INSTALL_EXIT=1), then a plain install | `exit=1 outcome=failed code=install stage=install changed=maybe installs=1 hooks=1 last_install=R last_installed=P pending=absent`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=F last_installed=P pending=absent` | after P, no fault | installed |
+| W111 | after P, the frontend lock held 400 s while another package manager installs 0.207.5 | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | the same lock with no other install | busy |
+| W112 | after U, the administrator install with the frontend lock held 400 s, then a plain install | `exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` | after U, the administrator install with no lock | installed |
+| W113 | after P, apt exits 0 without running the hook | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
+
+What each row shows:
+- W105 and W106: a lock still held when the wait ends leaves the installed version and both records as they were, and the
+  run says `busy`.
+- W107: a busy run doesn't pause later installs. Its control shows that an unresolved install does pause them.
+- W108 and W109: a hook that can't publish the pointer stops apt before dpkg. The run says `install` with changed no.
+- W110: once the hook has published, a failure is today's failed install, with changed maybe. It pauses.
+- W111: a lock line alone isn't proof. When the installed version moved, the run says `install` with changed maybe. Its
+  pointer was never published, so it doesn't pause.
+- W112: a busy administrator install leaves an existing pause exactly as it was.
+- W113: apt's exit 0 without the hook is never read as an install.
+
+### The rest of the suite
+
+- W67's name changes from "reaches dpkg-deb and dpkg as ./<name>" to "reaches dpkg-deb and apt-get as ./<name>". Its check
+  is the same: at least 4 paths, each `path ./-cotal_0.207.0_amd64.deb`.
+- Every other cell keeps its name and its expectation. The deb installs now reach the stand-in through apt-get, which runs
+  the hook first and then writes the same `install` event and version. W9, W36 and W37's stop happens after the hook, so
+  last-install names the run, as on main. W76, W83 and W84's failed or stopped installs are the same.
+- EXPECTED_CELLS goes from 102 to 112.
+- Predicted: `linux-package-worker.smoke: 112 passed, 0 failed, 0 not reached`.
+
+### Not in this suite
+
+- desktop/scripts/check-linux-package-lifecycle.sh: its fixture packages gain the hook file, installed with mode 644. After
+  the first install it checks that `stat -c '%U:%G %a'` reads `root:root 644` for /usr/lib/Cotal/package-update and
+  /usr/lib/Cotal/package-update-pre-invoke.
+- scripts/linux-package-update-proof.mjs: the hook joins the updater files that must be present after the real package
+  installs. The proof prints `hook file: root:root 644` when its owner is uid 0, its group is gid 0 and its mode is 644, and
+  fails otherwise.
+- desktop/scripts/prepare-linux-repository.mjs: the hook joins `common`, so both the deb and the rpm ship it. The rpm
+  install never runs apt-get, so nothing there invokes it.
+
+No reader changes here. The readers that accept `busy` are a separate change, which this one follows.
