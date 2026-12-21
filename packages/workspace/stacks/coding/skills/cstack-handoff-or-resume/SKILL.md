@@ -12,7 +12,7 @@ description: "Transfer in-flight Cotal coding work or recover it from a checkpoi
 1. Find the source of truth for the task and verify the current owner. Check whether the prior turn or external side effect is still running or uncertain. A silent worker may still be writing; do not claim ownership twice.
 2. Capture task scope and latest decision, run/step, branch, commit/tree, outstanding uncommitted work, proof links, pending or completed side effects and next action. Keep private chat contents out; use bounded references and the minimum necessary evidence.
 3. Resume the exact native conversation if the user-facing work depends on it. For replaceable disposable coding workers, start a successor only after the previous lane has stopped writing and its results are secured. Never count a fresh conversation as continuation.
-4. Verify the old writer stopped and the receiver checked the checkpoint before acting. A timeout, lost lease, silent worker or missing receipt means the outcome is unknown, not that nothing happened. Reconcile the original run, step, placement and effect receipt. Retry only on definitive nonexecution or documented server-side idempotent replay of the same key and payload; otherwise fence a second writer and use Unblock Work. Clean only inactive authorized scratch that is known disposable, after preserving proof and unpushed work.
+4. Verify the old writer stopped and the receiver checked the checkpoint before acting. Reconcile the original durable request/run, step, placement and effect receipt. A missing row, timeout, lost lease or silent worker is not proof of no effect. Retry only on definitive nonexecution or documented server-side idempotent replay of the same key and payload; otherwise hold the outcome as unknown and fence a second writer. Clean only inactive authorized scratch that is known disposable, after preserving proof and unpushed work.
 
 ### Transfer checkpoint coverage
 
@@ -20,7 +20,7 @@ The outgoing owner links the durable record and identifies the existing run, lat
 
 ## After finishing, clean up
 
-Finished, failed or cancelled: save your results and unpushed work, remove your own temporary files, worktrees and processes, and check nothing is left behind. Make sure your direct reports did the same for themselves and their own reports; once one has stopped and saved its work, remove what it missed. Leave shared files and live work alone.
+Finished, failed or cancelled: save your results and any work that must survive, remove your own temporary files, worktrees and processes, and check nothing is left behind. Make sure your direct reports did the same for themselves and their own reports; once one has stopped and saved its work, remove any disposable leftovers it missed. Leave shared files and live work alone.
 
 ## Return
 

@@ -16,7 +16,7 @@ description: "Recover the rationale and binding decisions behind Cotal behavior 
 
 ## After finishing, clean up
 
-Finished, failed or cancelled: save your results and unpushed work, remove your own temporary files, worktrees and processes, and check nothing is left behind. Make sure your direct reports did the same for themselves and their own reports; once one has stopped and saved its work, remove what it missed. Leave shared files and live work alone.
+Finished, failed or cancelled: save your results and any work that must survive, remove your own temporary files, worktrees and processes, and check nothing is left behind. Make sure your direct reports did the same for themselves and their own reports; once one has stopped and saved its work, remove any disposable leftovers it missed. Leave shared files and live work alone.
 
 ## Return
 
