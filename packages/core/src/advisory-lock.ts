@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { linkSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { createPrivateRecord } from "./secret-fs.js";
@@ -323,7 +323,11 @@ function tryAcquireOnce({ path, nonce, content }: Attempt): AttemptResult {
   }
   // Held — inspect and either wait (live) or reclaim (dead).
   const inspection = inspectLockSnapshot(path);
-  if (inspection.state === "absent") return { kind: "retry" }; // raced with a release
+  if (inspection.state === "absent") {
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())
+      throw new Error(`advisory lock path ${path} is a symbolic link with an unreadable target - remove the stray link there and retry`);
+    return { kind: "retry" }; // raced with a release
+  }
   if (inspection.state === "stale") {
     const reclaimer = reclaimStale(path, inspection.ino);
     return reclaimer ? { kind: "reclaiming", owner: reclaimer } : { kind: "retry" };
