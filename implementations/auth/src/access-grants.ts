@@ -222,10 +222,11 @@ export function relevantClosure(records: Records, subject: AccessPrincipal, acti
   return { kind: "closure", patterns: closure.sort() };
 }
 
-/** The grants and rules that give `who` the action on this one object, read against the holders `evaluateAccess` finds for it. */
+/** The grants and rules that give `who` the action on this one object, read against the holders `evaluateAccess` finds for it. The read is empty for a principal outside those holders, so a caller that reads it for a refused decision never names a grant or a rule that the evaluator does not honour. */
 export function sourcesAt(records: Records, action: AccessAction, who: AccessPrincipal, object: AccessObject): { grants: AccessBaseGrant[]; rules: AccessRule[] } {
   const held = holders(records, action, object);
   const holds: Holds = principal => held.has(principalKey(principal));
+  if (!holds(who)) return { grants: [], rules: [] };
   return {
     grants: supplyingGrants(records, holds, who, action).filter(grant => selectorMatches(records, grant.which, object, noTags)),
     rules: supplyingRules(records, holds, who, action).filter(({ rule, eligible }) => ruleMatches(records, rule, who, object, eligible)).map(({ rule }) => rule),

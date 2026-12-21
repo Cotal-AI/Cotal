@@ -9,6 +9,7 @@ export { isLocalServer } from "./agent-channels.js";
 export { closeChannelNames, presenceReadCondition } from "./agent-messaging.js";
 export * from "./runtime.js";
 export * from "./launch.js";
+export * from "./stacks.js";
 export * from "./agui.js";
 export * from "./agui-compaction.js";
 export * from "./agui-emitter.js";

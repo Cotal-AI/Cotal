@@ -9,6 +9,7 @@ import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js
 import { encode, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
+import { runningAgentCount } from "./agent-app-maintenance.js";
 
 type Target = Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly home?: string; readonly version: string };
 type BlockedManagement = Exclude<AppManagement, "service" | "local">;
@@ -92,10 +93,16 @@ async function route(target: Target): Promise<Route> {
   }
 }
 
-function replyFailure(code: string): CommandFailure {
-  if (code === "CONFLICT") return new AppOwnerRefusal("version-conflict");
+function replyFailure(code: string, message?: string, outcome?: string, appMutation = false): CommandFailure {
+  if (code === "CONFLICT") return appMutation
+    ? new CommandFailure("refused", "CONFLICT", message ?? "This agent app changed before the operation. Nothing else was changed.")
+    : new AppOwnerRefusal("version-conflict");
   if (["UNKNOWN_FIELD", "BAD_FIELD", "UNKNOWN_OP", "BAD_VERSION"].includes(code)) return new AppOwnerRefusal("older-service");
   if (code === "LIFECYCLE_BLOCKED") return new AppOwnerRefusal("unrecorded-service");
+  if (code === "SEATS_ACTIVE") return new CommandFailure("refused", "LIFECYCLE_BLOCKED", message ?? "Running agents must stop before this app can be removed.", { native: { code } });
+  if (code === "UNSUPPORTED") return new CommandFailure("refused", "UNSUPPORTED", message ?? "This agent app operation is not supported on this computer.");
+  if (code === "DEPENDENCY_UNAVAILABLE") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message ?? "Cotal could not verify this agent app. Nothing was changed.");
+  if (code === "OPERATION_UNKNOWN" || outcome === "unknown") return new CommandFailure("unknown", "OPERATION_UNKNOWN", message ?? "The agent app changed, but Cotal could not confirm its current state. Check again before trying another change.");
   return new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
 }
 
@@ -125,7 +132,7 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
             return finish(new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } }));
           if (req.op === "agent-app-setup" && (frame.error.code === "OPERATION_FAILED" || frame.error.code === "TARGET_NOT_FOUND") && typeof frame.error.message === "string")
             return finish(new CommandFailure(frame.error.code === "OPERATION_FAILED" ? "failed" : "refused", frame.error.code, frame.error.message, typeof frame.error.remedy === "string" ? { remedy: frame.error.remedy } : {}));
-          return finish(replyFailure(frame.error.code));
+          return finish(replyFailure(frame.error.code, frame.error.message, frame.error.outcome, req.op === "agent-app-update" || req.op === "agent-app-remove"));
         }
         if (frame.ok !== true) return lost();
         if ("event" in frame) {
@@ -225,7 +232,7 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
       await exchange(selected.socket, { op: "agent-apps" }, selected.protocolVersion, () => {});
       assertGeneration(target, selected.generation);
     } else if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
-    const result = publicResult(await agentAppRequest(req, selected.management, progress));
+    const result = publicResult(await agentAppRequest(req, selected.management, progress, { paths: target.paths }));
     try {
       const current = selected.management === "service" ? selected.generation : await startedService(target);
       if (!current) return result;
@@ -255,6 +262,30 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
     }
   }
   if (req.op === "agent-app-install") return installApp(target, req, progress);
+  if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
+    const selected = await route(target);
+    if (selected.management === "service") {
+      assertGeneration(target, selected.generation);
+      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress));
+    }
+    if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
+    return withAppMutation(target.paths, async () => {
+      const admitted = await route(target);
+      if (admitted.management !== "local") {
+        if (admitted.management === "service") admitted.socket.destroy();
+        throw new AppOwnerRefusal("checking");
+      }
+      return publicResult(await agentAppRequest(req, "local", progress, {
+        paths: target.paths,
+        runningAgents: async () => {
+          const reply = await queryDaemon({ paths: target.paths, peerUid: target.peerUid, peerPid: target.peerPid, timeoutMs: 20_000 }).catch(() => undefined);
+          if (!reply?.ok) return undefined;
+          const inventory = reply.result.agents;
+          return inventory ? runningAgentCount(inventory, req.name) : undefined;
+        },
+      }));
+    });
+  }
   const selected = await route(target);
   // Service sign-in acquires admission inside the service. Never replay it after a lost reply.
   if (selected.management === "service") {

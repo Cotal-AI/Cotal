@@ -89,11 +89,13 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (typeof o.attempt !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(o.attempt)) throw new Error("invalid sign-in attempt");
     return { op: o.op, attempt: o.attempt };
   }
-  if (o.op === "agent-app-install") {
-    if (Object.keys(o).some(key => !["op", "name", "replace"].includes(key))) throw new Error("unknown operation or field");
+  if (o.op === "agent-app-install" || o.op === "agent-app-update" || o.op === "agent-app-remove") {
+    const fields = o.op === "agent-app-install" ? ["op", "name", "replace"] : ["op", "name"];
+    if (Object.keys(o).some(key => !fields.includes(key))) throw new Error("unknown operation or field");
     if (typeof o.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.name)) throw new Error("invalid application name");
-    if (o.replace !== undefined && (o.replace !== true || o.name !== "codex")) throw new Error("invalid Codex replacement consent");
-    return { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) };
+    if (o.replace !== undefined && (o.op !== "agent-app-install" || o.replace !== true || o.name !== "codex")) throw new Error("invalid Codex replacement consent");
+    return o.op === "agent-app-install" ? { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) }
+      : { op: o.op, name: o.name };
   }
   const simple = ["command-line", "status", "status-watch", "log", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "manager-start"].includes(String(o.op));
@@ -858,7 +860,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: await cancelServiceSignIn({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
       return;
     }
-    if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
+    if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
       const result = await desktopAppRequest({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req,
         (line, attempt) => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line, ...(attempt ? { attempt } : {}) }));
       emit({ v: 1, event: "result", ok: true, result });

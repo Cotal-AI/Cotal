@@ -151,6 +151,8 @@ export interface ActorRow {
 
 interface RowFile extends ActorRow {
   ver: number;
+  /** Private to the ledger. A revoke removes this pin together with the interactive row. */
+  serviceTenure?: string;
 }
 
 type ActorGrantInput = Omit<ActorRow, "grantedAt" | "agentUid" | "linkOperationId" | "originalDelegation" | "startChain">;
@@ -202,7 +204,7 @@ function managedRowAuthorityPin(dir: string, owner: string, actor: string): "lin
  *  unknown-version/wrong-shape throws a sentence naming the file — never a skip, never a
  *  reclassification (an interactive row carrying a token hash was written by the wrong path; a
  *  managed row without a valid one has a corrupted grant — both deny with the repair). */
-function readRow(path: string, kind: ActorKind): ActorRow {
+function readRow(path: string, kind: ActorKind) {
   let parsed: RowFile;
   let fd: number | undefined;
   try {
@@ -250,8 +252,8 @@ function readRow(path: string, kind: ActorKind): ActorRow {
     try { assertRecordedStartChain(parsed, kind); }
     catch (e) { throw new GrantUnreadable(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`); }
   }
-  const { ver: _ver, ...row } = parsed;
-  return row;
+  const { ver: _ver, serviceTenure, ...row } = parsed;
+  return { row, serviceTenure };
 }
 
 /** Every granted row in BOTH spaces, read fresh, tagged with its kind. Missing dirs = EMPTY ledger
@@ -266,7 +268,7 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
     let names: string[];
     try { names = readdirSync(d); } catch (e) { throw grantReadFailure(e); }
     for (const f of names.filter((f) => f.endsWith(".json")).sort()) {
-      const row = readRow(join(d, f), kind);
+      const { row } = readRow(join(d, f), kind);
       const expected = ledgerRowFilename(row.owner, row.actor);
       if (f !== expected)
         throw new Error(`${join(d, f)}: actor grant filename does not match its principal (expected ${expected}) - refusing a ledger state runtime lookup would ignore`);
@@ -282,18 +284,31 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
 
 /** Find one row in ONE space, reading only that row's file. Undefined = not granted there. A
  *  corrupt file for THIS principal throws — deny with the reason, not a miss. */
-function findIn(dir: string, kind: ActorKind, owner: string, actor: string): ActorRow | undefined {
+function findStored(dir: string, kind: ActorKind, owner: string, actor: string) {
   const p = rowPath(dir, kind, owner, actor);
   if (!assertRowSpaceDirectory(dir, kind)) return undefined;
   let present: Stats | undefined;
   try { present = lstatSync(p, { throwIfNoEntry: false }); } catch (e) { throw grantReadFailure(e); }
   if (!present) return undefined;
-  const row = readRow(p, kind);
+  const stored = readRow(p, kind);
+  const { row } = stored;
   if (row.owner !== owner || row.actor !== actor)
     throw new GrantUnreadable(
       `${p}: actor grant principal "${row.owner}.${row.actor}" does not match requested canonical principal "${owner}.${actor}" - refusing to authenticate one row as another`,
     );
-  return row;
+  return stored;
+}
+
+function findIn(dir: string, kind: ActorKind, owner: string, actor: string): ActorRow | undefined {
+  return findStored(dir, kind, owner, actor)?.row;
+}
+
+/** Read both coordinates from one file snapshot, never from the managed parent sidecar. */
+export function serviceAppointmentPin(dir: string, owner: string, actor: "cli" | "web") {
+  const stored = findStored(dir, "interactive", owner, actor);
+  if (!stored?.row.lifecycleUid || stored.row.parent || !isLinkOperationId(stored.serviceTenure))
+    throw new Error("inactive or unverified interactive grant");
+  return { actor, uid: assertLifecycleToken(stored.row.lifecycleUid), tenure: stored.serviceTenure };
 }
 
 export function findInteractiveActor(dir: string, owner: string, actor: string): ActorRow | undefined {
@@ -332,7 +347,17 @@ function writeRow(dir: string, kind: ActorKind, row: ActorRow, authorityNeutral 
   mkSecretDir(dir);
   mkSecretDir(spaceDir(dir, kind));
   const tmp = `${path}.${process.pid}.tmp`;
-  writeSecretFile(tmp, JSON.stringify({ ...row, ver: LEDGER_VER } satisfies RowFile, null, 2));
+  const stored: RowFile = { ...row, ver: LEDGER_VER };
+  if (kind === "interactive" && (row.actor === "cli" || row.actor === "web") && row.lifecycleUid && !row.parent) {
+    // All writers hold the grant lock. Publish the pin in the same rename as the row,
+    // including on relabel. A repaired, removed or replaced grant starts a new tenure.
+    let prior;
+    try { prior = findStored(dir, kind, row.owner, row.actor); }
+    catch (error) { if (!(error instanceof GrantUnreadable)) throw error; }
+    stored.serviceTenure = prior?.row.lifecycleUid === row.lifecycleUid && !prior.row.parent && isLinkOperationId(prior.serviceTenure)
+      ? prior.serviceTenure : randomBytes(16).toString("hex");
+  }
+  writeSecretFile(tmp, JSON.stringify(stored, null, 2));
   if (!authorityNeutral) clearGrantOccurrence(dir, row.owner, row.actor);
   renameSync(tmp, path);
   if (previous) recordGrantOccurrence(dir, previous, path);
@@ -355,6 +380,7 @@ function assertUnlinkedRow(row: ActorGrantInput): void {
 
 function assertRowInputs(row: ActorGrantInput): void {
   assertUnlinkedRow(row);
+  if (Object.hasOwn(row, "serviceTenure")) throw new Error("service tenure is authority-written");
   if (Object.hasOwn(row, "originalDelegation")) throw new Error("original delegation is authority-written");
   if (row.eventPayloads !== undefined && row.eventPayloads !== false)
     throw new Error("grantActor: eventPayloads restriction must be false");

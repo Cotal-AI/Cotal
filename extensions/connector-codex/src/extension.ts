@@ -23,6 +23,7 @@ import type { CodexSkill } from "./app-server.js";
 import { codexSkillEntries } from "./skills.js";
 import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
 import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
+import { materializeCodexStackSkills } from "./stack-skills.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -177,6 +178,9 @@ export const codexConnector: Connector = {
       win32: { script: "https://chatgpt.com/codex/install.ps1", env: { CODEX_NON_INTERACTIVE: "1" }, binDir: "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin" },
     },
     signIn: { status: ["codex", "login", "status"], login: ["codex", "login"] },
+    update: {
+      darwin: { kind: "installer" }, linux: { kind: "installer" }, win32: { kind: "installer" },
+    },
   },
   readinessTimeoutMs: 35_000, // leave room for the app-server's 30s listen timeout and teardown
   supportsModelVariant: true, // variant = Codex reasoning effort, as model/list names it for each model
@@ -335,10 +339,14 @@ export const codexConnector: Connector = {
     if (tier && "service_tier" in overrides) throw new Error(TIER_CONFLICT);
     if (hasOverrides) env.COTAL_CODEX_CONFIG = JSON.stringify(overrides);
 
+    if (opts.validateOnly) return { command: "", args: [] };
+    // The launcher resolved the stack names before this call. Where the stack goes, what would
+    // confirm or refute it, and why a launch with no stack still calls this, is the subject of
+    // stack-skills.ts.
+    materializeCodexStackSkills(opts);
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
     // signal-less runtime. Minted here, after every refusal, because minting makes its socket
     // directory; held in memory by the manager, served by the host. The key goes into the material.
-    if (opts.validateOnly) return { command: "", args: [] };
     const sessionStatePath = prepareCodexSessionState(env, opts);
     const control = controlEndpoint(opts.space, opts.name, artifacts);
     env.COTAL_CONTROL_SOCKET = control.path;

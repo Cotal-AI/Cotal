@@ -1,5 +1,16 @@
 # @cotal-ai/auth
 
+## 0.217.0
+
+### Patch Changes
+
+- 23c821e: The channel row compile gives a principal the rows that the access evaluator decides, for every recorded channel name and every name under the patterns the records name, and it says so when its rows cannot hold the whole decision. It returns `complete` with the rows, `partial` with the narrower rows and each pattern it left out, or `over-limit` when the patterns that can matter to the principal pass 256. A rule's subject gets every widest pattern that the evaluator allows it, including one the rule's author holds through another rule and one that is the intersection of two patterns. Under each pattern row, a deny row names every recorded name or pattern that the evaluator refuses the principal, whether or not the forbid that causes it reaches that principal. Where the evaluator allows part of a refused region, the rows cannot say it: the result is `partial`, the compile drops the wider pattern for that principal and keeps the narrower rows, and each dropped pattern is listed with its deny and the patterns the evaluator allows inside it, so a name in the dropped part that the records do not name has no row. A name that only a forbid mentions gets an exact or literal row for each principal the evaluator allows it and no pattern row covers. The compile intersects only the patterns of the grants and rules that can supply the principal, directly or through its authors, owners, spawners and the writers of the tags on it, and of the forbids that reach any of them, so a principal that nothing supplies gets no allow row whatever other principals store. That walk takes every author, owner, spawner and tag writer it reaches as holding its own access, so it can include the pattern of a rule that the evaluator does not supply, which gives no allow row but counts toward the limit. When those patterns and their intersections pass 256, that principal's compile is `over-limit` and no other principal's is. Nothing compiles credentials from rules yet, so no credential changes until a later release wires the compile in.
+- 6ff131c: The access evaluator's source reader names no grant and no rule for a principal that does not hold the access it is asked about. `sourcesAt` returns empty lists unless the principal is among the holders of that action on that object, a test it makes before its own collection of the grants and rules that supply the principal, so a standing grant or a rule is never named for a principal the evaluator refuses, whether a forbid reaches it or the call names an instance nobody registered. No decision, row or credential changes, because both of its callers, the `by` list of a decision and the channel row compile, read it only after the evaluator has allowed the access.
+- Updated dependencies [22d0396]
+  - @cotal-ai/core@0.217.0
+  - @cotal-ai/workspace@0.217.0
+  - @cotal-ai/lang@0.217.0
+
 ## 0.216.0
 
 ### Minor Changes

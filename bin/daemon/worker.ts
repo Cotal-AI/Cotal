@@ -27,6 +27,7 @@ import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { createSignInAttempts } from "./agent-app-sign-in-attempts.js";
+import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
 
 type SignInAttempts = ReturnType<typeof createSignInAttempts>;
@@ -81,8 +82,8 @@ function managerUnavailable(op: string, cause: string) {
   return { code: "MANAGER_UNAVAILABLE" as const, message: `the daemon could not complete ${op}: ${cause}`, remedy: "read \`cotal daemon status\`, restore the Manager connection if needed, then run the same command again" };
 }
 
-async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>,
-  signIns: SignInAttempts): Promise<void> {
+async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
+  write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   const attempt = req.op === "agent-app-sign-in" ? signIns.begin() : undefined;
   try {
@@ -107,11 +108,23 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
         named = true;
       };
       if (attempt) progress("Starting the sign-in");
-      return agentAppRequest(req, "service", progress, attempt);
+      return agentAppRequest(req, "service", progress, {
+        paths: opts.paths,
+        runningAgents: async app => {
+          const inventory = await managers.agents(false);
+          return runningAgentCount(inventory, app);
+        },
+      }, attempt);
     };
     const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
     await write({ ...base, ok: true, result });
   } catch (error) {
+    if ((req.op === "agent-app-update" || req.op === "agent-app-remove") && isCommandFailure(error)) {
+      await write({ ...base, ok: false, error: { code: error.native?.code === "SEATS_ACTIVE" ? "SEATS_ACTIVE" : error.code, message: error.message,
+        ...(error.remedy === undefined ? {} : { remedy: error.remedy }),
+        ...(error.outcome === "unknown" ? { outcome: "unknown" as const } : {}) } });
+      return;
+    }
     if (isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED") {
       await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
       return;
@@ -284,7 +297,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
     };
     if (req.op === "agent-app-versions") { replyTask(readAppVersions(req, deps, connection)); return; }
     if (req.op === "agent-app-sign-in-cancel") { replyTask(cancelAgentAppSignIn(req, opts, write, signIns)); return; }
-    if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write, signIns)); return; }
+    if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, write)); return; }
     const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {
         if (result === undefined) return;

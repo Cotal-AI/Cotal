@@ -27,7 +27,7 @@ import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readd
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
-import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, withoutCredentialEnv } from "./seat-own-env.js";
+import { SEAT_CONFIG_ENV, SEAT_CREDENTIAL_PROOF_ENV, SEAT_CREDENTIAL_REFUSAL_ENV, SEAT_DATA_ENV, SEAT_DB_ENV, SEAT_USERNAME_ENV, seatSkillsForLine, withoutCredentialEnv } from "./seat-own-env.js";
 import { mkSecretDir, openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import { seatStoreDir } from "@cotal-ai/core/seat-store";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
@@ -174,10 +174,15 @@ type TuiArgv = (server: { url: string; session: string; line: 1 | 2 }) => [comma
 type ServeEnv = (agentHome: string) => NodeJS.ProcessEnv;
 
 function seatServerEnv(env: NodeJS.ProcessEnv, line: 1 | 2): NodeJS.ProcessEnv {
-  if (line === 1) return env;
+  const written = JSON.parse(env[SEAT_CONFIG_ENV] ?? "{}") as Record<string, unknown>;
+  // The skill folders a launch wrote are in the 2.x shape; a 1.x binary reads another one.
+  if (line === 1) {
+    const config = seatSkillsForLine(written, 1);
+    return config === written ? env : { ...env, [SEAT_CONFIG_ENV]: JSON.stringify(config) };
+  }
   // The seat needs the location's plugin to accept a mesh message while OpenCode is idle.
   // Inline config overrides project/user files without changing them or sending keepalive turns.
-  const config = JSON.parse(env[SEAT_CONFIG_ENV] ?? "{}") as { experimental?: Record<string, unknown> };
+  const config = written as { experimental?: Record<string, unknown> };
   config.experimental = { ...config.experimental, location_idle_timeout: false };
   return { ...env, [SEAT_CONFIG_ENV]: JSON.stringify(config) };
 }

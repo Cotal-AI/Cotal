@@ -1,7 +1,7 @@
 // The Linux package update proof's receipt: three parts graded apart, from fixed words only.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { authorityWord, gradeReceipt, receiptFails } from './linux-package-update-grade.mjs';
+import { authorityWord, gradeReceipt, receiptFails, receiptReasonWord } from './linux-package-update-grade.mjs';
 
 // Exports a pending product adds are loaded inside each test, so a missing one fails that test alone.
 const grade = () => import('./linux-package-update-grade.mjs');
@@ -1213,4 +1213,11 @@ test('the versions part needs the last-installed pointer to name this run', () =
   for (const value of ['absent', 'other', 'unreadable']) {
     assert.match(line(gradeReceipt(timer({ install: { ...installed, lastInstalled: value } })), 'b'), failing(`last installed: ${value}`), value);
   }
+});
+
+// A busy run writes its reason into the receipt; a word the worker does not write reads none.
+test("the receipt's reason reads busy, and an unknown reason reads none", () => {
+  const rows = [['{"reason":"busy"}', 'busy'], ['{"reason":"bogus"}', 'none']];
+  for (const [text, word] of rows) assert.equal(receiptReasonWord(text), word, text);
+  assert.equal(rows.length, 2);
 });

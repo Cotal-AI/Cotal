@@ -17,6 +17,7 @@ import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider,
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, readResult, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
+import { announceIn } from "./announcer";
 import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, SURFACE_COPY, SURFACE_DOT, removeConfirmationCopy, surfaceOf, type SurfaceCause } from "./surface-copy";
@@ -94,7 +95,7 @@ const daemon = daemonRequests(() => appPlatform);
 const agentApps = new AgentApps({
   platform: () => appPlatform,
   request: daemon.send,
-  announce: message => announce(message),
+  announce: (message, options) => announce(message, options),
   openUrl: url => void openBrowser(url).catch(refusal),
   space: () => selectedSpace() || undefined,
   changed: () => {
@@ -1117,7 +1118,7 @@ let statusProblem = false;
 let progress: ProgressState[] = progressNames.map(() => "waiting");
 const progressDetails = ["Starting your background service.", "Checking your sign-in.", "Finding your account’s spaces.", "Checking installed agent applications.", "Verifying your connection."];
 let lastView = "";
-function announce(message: string): void { text("announcer", message); }
+function announce(message: string, options?: { again?: boolean }): void { announceIn(el("announcer"), message, options); }
 
 function notice(message: string, error = false): void {
   text("notice", message);
@@ -3108,7 +3109,8 @@ document.addEventListener("click", event => {
   if (previous !== undefined) clearTimeout(previous);
   control.setAttribute("data-click-feedback", "");
   controlFeedback.set(control, setTimeout(() => control.removeAttribute("data-click-feedback"), 180));
-  if (control.getAttribute("aria-disabled") === "true") announce("This action is unavailable right now.");
+  // A control that announces its own reason (a blocked Agent apps action) is not given the generic sentence as well.
+  if (control.getAttribute("aria-disabled") === "true" && !("reasonAnnounced" in control.dataset)) announce("This action is unavailable right now.");
 }, { capture: true });
 document.addEventListener("keydown", event => {
   if (event.key === "," && !event.altKey && !event.shiftKey && (appPlatform === "darwin" ? event.metaKey : event.ctrlKey)) {
