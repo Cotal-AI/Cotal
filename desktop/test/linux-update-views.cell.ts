@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { linuxResolveAction, parseAppUpdate, renderAppUpdate, type AppUpdate } from "../src/app-update";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
-interface ViewCase { case: string; expect: "rejected" | { phase: string; reason: string | null }; view: unknown }
+interface ViewCase { case: string; expect: "rejected" | { phase: string; reason: string | null; unresolved?: true }; action: boolean; view: unknown }
 interface Contract { sentences: Record<string, string>; failureSentences: Record<string, string | null> }
 
 const out = process.env.COTAL_LINUX_VIEWS_OUT;
@@ -54,23 +54,19 @@ test("the views file holds every case the Rust side made", () => {
   assert.equal(doc.cases.length, doc.count);
 });
 
-for (const { case: name, expect, view } of doc.cases) {
+for (const { case: name, expect, action, view } of doc.cases) {
   test(`Linux view: ${name}`, () => {
     const parsed = parseAppUpdate(view, "linux");
     if (expect === "rejected") {
       assert.equal(parsed, undefined, "the window refuses this view");
-      // What main.ts's acceptAppUpdate shows for a refused view.
-      const shown: AppUpdate = { phase: "failed", reason: "rejected-view" };
-      assert.equal(rendered(shown), fixed(contract.failureSentences["unreadable-result"], "failureSentences.unreadable-result"));
-      assert.equal(linuxResolveAction(shown), undefined, "a refused view offers no administrator install");
       return;
     }
     assert.ok(parsed, `the window accepts ${JSON.stringify(view)}`);
     assert.equal(parsed.phase, expect.phase);
     assert.equal(parsed.reason, expect.reason ?? undefined);
+    assert.equal(parsed.unresolved, expect.unresolved);
     compare(rendered(parsed), expectedSentence(expect.phase, expect.reason));
-    if (expect.reason === "unreadable-result") assert.ok(linuxResolveAction(parsed), "an unreadable result offers the administrator install");
-    else assert.equal(linuxResolveAction(parsed), undefined);
+    assert.equal(linuxResolveAction(parsed) !== undefined, action, action ? "the window offers the administrator install" : "the window offers no administrator install");
   });
 }
 

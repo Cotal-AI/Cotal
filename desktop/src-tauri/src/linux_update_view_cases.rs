@@ -1,7 +1,8 @@
 //! The Linux update views the window receives, made by the real readers and written for the window's own parser. Each case
 //! seeds one state folder and reads it with `read_view`, or asks `setup_view` as `snapshot` does. With
 //! COTAL_LINUX_VIEWS_OUT set, the views are written there for desktop/test/linux-update-views.cell.ts, which CI runs right
-//! after this test in the same job. `expect` is the view the window must accept, or `rejected` for a view it must refuse.
+//! after this test in the same job. `expect` is the view the window must accept, or `rejected` for a view it must refuse, and
+//! `action` is whether the window offers the administrator install for it.
 use crate::linux_update_decide::setup_view;
 use crate::linux_update_read::read_view;
 use crate::linux_update_record::UnitAnswer;
@@ -12,6 +13,7 @@ use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 const WINDOW: &str = "0.206.0";
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const C: &str = "cccccccccccccccccccccccccccccccc";
 
 /// A folder this test created, removed when the case ends.
 struct State(PathBuf);
@@ -36,11 +38,24 @@ fn read(files: &[(String, String)]) -> UpdateView {
 
 /// One ended run file, A, with the fields the record's rules tie to its outcome.
 fn ended(outcome: &str, code: Option<&str>, stage: &str, resolved_by: Option<&str>) -> (String, String) {
+    run(A, "scheduled", 1000, outcome, code, stage, resolved_by)
+}
+
+/// One ended run file. An install that ended installed went from 0.205.0 to the window's version; any other run starts from
+/// the window's version, and changed is maybe only at install.
+fn run(id: &str, mode: &str, started: u64, outcome: &str, code: Option<&str>, stage: &str, resolved_by: Option<&str>) -> (String, String) {
     let text = |value: Option<&str>| value.map_or("null".to_owned(), |v| format!("\"{v}\""));
-    let changed = if stage == "install" { "maybe" } else { "no" };
-    (format!("runs/{A}.json"), format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{A}\",\
-\"mode\":\"scheduled\",\"started\":1000,\"state\":\"ended\",\"stage\":\"{stage}\",\"outcome\":\"{outcome}\",\"code\":{},\"changed\":\"{changed}\",\
-\"installedBefore\":\"{WINDOW}\",\"candidate\":\"0.207.0\",\"installedAfter\":null,\"resolvedBy\":{},\"ended\":1001}}", text(code), text(resolved_by)))
+    let installed = outcome == "installed";
+    let changed = if installed { "yes" } else if stage == "install" { "maybe" } else { "no" };
+    let (before, candidate, after) = if installed { ("0.205.0", WINDOW, Some(WINDOW)) } else { (WINDOW, "0.207.0", None) };
+    (format!("runs/{id}.json"), format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{id}\",\
+\"mode\":\"{mode}\",\"started\":{started},\"state\":\"ended\",\"stage\":\"{stage}\",\"outcome\":\"{outcome}\",\"code\":{},\"changed\":\"{changed}\",\
+\"installedBefore\":\"{before}\",\"candidate\":\"{candidate}\",\"installedAfter\":{},\"resolvedBy\":{},\"ended\":{}}}",
+        text(code), text(after), text(resolved_by), started + 1))
+}
+
+fn pointer(name: &str, id: &str) -> (String, String) {
+    (name.into(), format!("{{\"kind\":\"cotal-linux-package-update-pointer\",\"schema\":1,\"run\":\"{id}\"}}"))
 }
 
 /// The legacy receipt, the only file whose failure reason the record's closed codes do not bound.
@@ -58,36 +73,49 @@ fn setup(format: Option<&str>, absent: &str, present: &[&str], state_dir: bool) 
 
 fn accepted(phase: &str, reason: Option<&str>) -> Value { json!({ "phase": phase, "reason": reason }) }
 
-fn cases() -> Vec<(String, Value, UpdateView)> {
-    let mut cases: Vec<(String, Value, UpdateView)> = Vec::new();
+/// The paused view, as the worker leaves it: last-install names C, an install that ended failed at install, last-installed names
+/// A, the install before it, and the newest run, B, is an administrator install the worker refused as unresolved. Automatic
+/// installs are off (the `automatic-off` marker).
+fn paused() -> UpdateView {
+    read(&[run(A, "scheduled", 1000, "installed", None, "install", None), run(C, "scheduled", 2000, "failed", Some("install"), "install", None),
+        run(B, "admin-install", 3000, "refused", Some("unresolved"), "check", None),
+        pointer("last-install.json", C), pointer("last-installed.json", A), ("automatic-off".into(), String::new())])
+}
+
+/// Each case: its name, the view the window must accept or `rejected`, whether the window offers the administrator install for
+/// it, and the view the readers made.
+fn cases() -> Vec<(String, Value, bool, UpdateView)> {
+    let mut cases: Vec<(String, Value, bool, UpdateView)> = Vec::new();
     for (code, stage) in [("signature", "verify"), ("network", "download"), ("metadata", "verify"), ("install", "install"), ("unsupported", "check")] {
-        cases.push((format!("failed run, code {code}"), accepted("failed", Some(code)), read(&[ended("failed", Some(code), stage, None)])));
+        cases.push((format!("failed run, code {code}"), accepted("failed", Some(code)), false, read(&[ended("failed", Some(code), stage, None)])));
     }
-    cases.push(("legacy failed receipt, reason locked".into(), accepted("failed", Some("locked")), read(&[legacy("failed", Some("locked"))])));
-    for code in ["opted-out", "held", "unresolved"] {
-        cases.push((format!("refused run, {code}, reads as the update didn't start"), accepted("failed", Some("unsupported")),
+    cases.push(("legacy failed receipt, reason locked".into(), accepted("failed", Some("locked")), false, read(&[legacy("failed", Some("locked"))])));
+    for code in ["opted-out", "held"] {
+        cases.push((format!("refused run, {code}, reads as the update didn't start"), accepted("failed", Some("unsupported")), false,
             read(&[ended("refused", Some(code), "check", None)])));
     }
-    cases.push(("interrupted run".into(), accepted("failed", Some("interrupted")), read(&[ended("interrupted", None, "install", Some(B))])));
-    cases.push(("legacy receipt left installing with no job".into(), accepted("failed", Some("interrupted")), read(&[legacy("installing", None)])));
+    cases.push(("refused run, unresolved, behind an unproven install, reads as paused".into(),
+        json!({ "phase": "unconfirmed", "reason": null, "unresolved": true }), true, paused()));
+    cases.push(("interrupted run".into(), accepted("failed", Some("interrupted")), false, read(&[ended("interrupted", None, "install", Some(B))])));
+    cases.push(("legacy receipt left installing with no job".into(), accepted("failed", Some("interrupted")), false, read(&[legacy("installing", None)])));
     for (word, format, absent, present) in [("image-based", Some("deb"), "", &["/run/ostree-booted"][..]), ("no-systemd", Some("deb"), "/run/systemd/system", &[][..]),
         ("no-polkit", Some("deb"), "/usr/libexec/polkitd", &[][..]), ("no-apt", Some("deb"), "/usr/bin/apt-get", &[][..]),
         ("no-dnf", Some("rpm"), "/usr/bin/dnf", &[][..]), ("unknown-format", None, "", &[][..])] {
-        cases.push((format!("snapshot, unsupported {word}"), accepted("unsupported", Some(word)), setup(format, absent, present, true)));
+        cases.push((format!("snapshot, unsupported {word}"), accepted("unsupported", Some(word)), false, setup(format, absent, present, true)));
     }
-    cases.push(("snapshot, state folder missing".into(), accepted("setup-incomplete", None), setup(Some("deb"), "", &[], false)));
-    cases.push(("snapshot, state folder missing and no systemd".into(), accepted("unsupported", Some("no-systemd")),
+    cases.push(("snapshot, state folder missing".into(), accepted("setup-incomplete", None), false, setup(Some("deb"), "", &[], false)));
+    cases.push(("snapshot, state folder missing and no systemd".into(), accepted("unsupported", Some("no-systemd")), false,
         setup(Some("deb"), "/run/systemd/system", &[], false)));
-    cases.push(("control: unreadable result".into(), accepted("failed", Some("unreadable-result")), read(&[("receipt.json".into(), "{".into())])));
-    cases.push(("control: legacy failed receipt with an unknown code".into(), json!("rejected"), read(&[legacy("failed", Some("not-a-code"))])));
-    cases.push(("control: legacy failed receipt with no code".into(), json!("rejected"), read(&[legacy("failed", None)])));
+    cases.push(("control: unreadable result".into(), accepted("failed", Some("unreadable-result")), true, read(&[("receipt.json".into(), "{".into())])));
+    cases.push(("control: legacy failed receipt with an unknown code".into(), json!("rejected"), false, read(&[legacy("failed", Some("not-a-code"))])));
+    cases.push(("control: legacy failed receipt with no code".into(), json!("rejected"), false, read(&[legacy("failed", None)])));
     cases
 }
 
 #[test]
 fn views_for_the_window() {
     let cases: Vec<Value> = cases().into_iter()
-        .map(|(case, expect, view)| json!({ "case": case, "expect": expect, "view": serde_json::to_value(view).expect("the view serialises") }))
+        .map(|(case, expect, action, view)| json!({ "case": case, "expect": expect, "action": action, "view": serde_json::to_value(view).expect("the view serialises") }))
         .collect();
     let fixture: Value = serde_json::from_str(include_str!("../installers/linux-update/test/result-cases.json")).unwrap();
     for (phase, words) in [("failed", "failureReasons"), ("unsupported", "unsupportedReasons")] {
