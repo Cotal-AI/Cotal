@@ -99,11 +99,20 @@ case $mode in enable|disable) ;; *) can_run || exit 0; install -d -m 755 "$state
 paused_admin=no
 [[ $mode == admin-install ]] && unresolved && paused_admin=yes
 # Only root may open the install lock: any user who could open it could hold it and stall every run. An existing lock, whatever
-# its owner or mode, is made root:root 0600 in place, on the same inode, before this worker opens it, so no other user can open
-# it after that point. The second chown and chmod cover a lock a worker from before this change creates 0644 between the first
-# pair and the open. Neither takes the lock, so neither waits on a holder. This holds against users without root because only
-# root can create or replace the lock: /var/lib is root's, the package creates the state folder root 0755, and only root can
-# change that folder's owner or mode.
+# its owner or mode, is made root:root 0600 in place before this worker opens it, so no other user can open it after that point.
+# The second chown and chmod cover a lock a worker from before this change creates 0644 between the first pair and the open.
+# Neither takes the lock, so neither waits on a holder. This holds against users without root, and rests on three things:
+# - /var/lib and the state folder are root's and not writable by others (the package creates the folder root 0755, and only
+#   root can change it), so only root can create, replace or relink the entry at the lock's path;
+# - that entry is a regular file or absent, which the check below makes sure of, so the chowns, the chmods and the open all act
+#   on that one file;
+# - the open creates a regular file when the entry is absent.
+# Anything else at the lock's path is refused before anything is changed, followed or written outside this run's own record.
+if [[ -L $state/lock ]] || { [[ -e $state/lock ]] && [[ ! -f $state/lock ]]; }; then
+  echo "Cotal: $state/lock is not a regular file, so the system updater changed nothing." >&2
+  case $mode in enable|disable) ;; *) stage=check; record ended failed unsupported no ;; esac
+  exit 1
+fi
 [[ -e $state/lock ]] && chown root:root -- "$state/lock" && chmod 600 -- "$state/lock"
 umask 077
 exec 9> "$state/lock"

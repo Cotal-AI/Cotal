@@ -254,7 +254,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 109;
+const EXPECTED_CELLS = 111;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -670,10 +670,12 @@ const names = {
   w96: "with an mv wrapper that kills nothing, a plain install ends installed and both pointers name its run",
   w97: "a worker killed right after its ended installed record is renamed leaves last-installed on the run before, and a plain install refuses unresolved",
   w98: "a new install lock is 0600 root:root, and the run folder, the run file and both pointers keep their modes",
-  w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 on the same inode",
+  w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 as the same file",
   w100: "a non-root user cannot open the narrowed install lock, and a check's wait then finds it free",
   w102: "a 0644 install lock is narrowed before the worker opens it, and again after",
-  w104: "an install lock owned by another user is made root-owned 0600 on the same inode, and that user's open is then refused",
+  w104: "an install lock owned by another user is made root-owned 0600 as the same file, and that user's open is then refused",
+  w105: "a symlink at the install lock's path is refused before anything is changed or followed, and the update doesn't start",
+  w106: "a FIFO at the install lock's path is refused before anything is changed, and the update doesn't start",
   w103: "with no install lock before the run, the one narrowing comes after the open",
   w101: "a descriptor a non-root user opened before the narrowing makes a check wait, and it takes the lock only after that holder ends",
 };
@@ -1536,7 +1538,11 @@ try {
   const LOCK = `${STATE}/lock`;
   const LOCK_0644 = `(umask 022; : > ${LOCK})`;
   const lockStat = (box: Box): string => shell(box, `stat -c '%a %U:%G' ${LOCK}`).stdout.trim();
-  const inode = (box: Box): string => shell(box, `stat -c %i ${LOCK}`).stdout.trim();
+  /** A hard link to the lock, made by root before the run in a root-only folder on the lock's own filesystem. sameFile then asks
+   *  the kernel whether the lock's path still names that file, so a reused inode number cannot pass for it. */
+  const WITNESS = "/var/lib/cotal-lock-witness";
+  const witness = (box: Box, path = LOCK): boolean => shell(box, `install -d -m 700 ${WITNESS} && ln -- ${path} ${WITNESS}/lock`).status === 0;
+  const sameFile = (box: Box, path = LOCK): boolean => shell(box, `[[ ${path} -ef ${WITNESS}/lock ]]`).status === 0;
   /** nobody's (uid 65534) open and shared lock of the install lock, without waiting: flock exits 66 when it cannot open the file. */
   const nobodyOpen = (box: Box): number | null => docker(["exec", "-u", "65534", box.id, "flock", "-n", "-s", LOCK, "true"]).status;
   inBoxWhy(names.w98, box => {
@@ -1553,13 +1559,17 @@ try {
   });
   inBoxWhy(names.w99, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
-    const before = lockStat(box), inodeBefore = inode(box);
+    if (!witness(box)) return "the witness link could not be made";
+    const before = lockStat(box);
     const id = runId();
     const r = work(box, "check", id);
     if (r.status === null) return "the worker run did not end";
-    const after = lockStat(box), sameInode = inodeBefore !== "" && inode(box) === inodeBefore;
-    console.log(`  COUNT lock_narrowed before=${before.replace(" ", "_")} exit=${r.status} after=${after.replace(" ", "_")} same_inode=${sameInode ? 1 : 0}`);
-    return before === "644 root:root" && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && after === "600 root:root" && sameInode;
+    const after = lockStat(box), same = sameFile(box);
+    // Control for the reading itself: a new file moved into the lock's place is not the same file.
+    if (shell(box, `: > ${STATE}/lock.replacement && mv -f -- ${STATE}/lock.replacement ${LOCK}`).status !== 0) return "the lock could not be replaced";
+    const replaced = sameFile(box);
+    console.log(`  COUNT lock_narrowed before=${before.replace(" ", "_")} exit=${r.status} after=${after.replace(" ", "_")} same_file=${same ? 1 : 0} replaced_same_file=${replaced ? 1 : 0}`);
+    return before === "644 root:root" && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && after === "600 root:root" && same && !replaced;
   });
   const withFlockStandIn = (box: Box): boolean =>
     docker(["cp", flockStandInFile, `${box.id}:/run/flock-stand-in`]).status === 0 &&
@@ -1568,14 +1578,42 @@ try {
   inBoxWhy(names.w104, box => {
     // Root makes this lock: only root can create a file in the root-owned 0755 state folder.
     if (shell(box, `${LOCK_0644} && chown 65534:65534 ${LOCK}`).status !== 0) return "the nobody-owned lock could not be made";
-    const before = lockStat(box), inodeBefore = inode(box), control = nobodyOpen(box);
+    if (!witness(box)) return "the witness link could not be made";
+    const before = lockStat(box), control = nobodyOpen(box);
     const id = runId();
     const r = work(box, "check", id);
     if (r.status === null) return "the worker run did not end";
-    const after = lockStat(box), sameInode = inodeBefore !== "" && inode(box) === inodeBefore, refused = nobodyOpen(box);
-    console.log(`  COUNT lock_owner_reset before=${before.replace(" ", "_")} nobody_before=${control ?? "none"} exit=${r.status} after=${after.replace(" ", "_")} same_inode=${sameInode ? 1 : 0} nobody_after=${refused ?? "none"}`);
+    const after = lockStat(box), same = sameFile(box), refused = nobodyOpen(box);
+    console.log(`  COUNT lock_owner_reset before=${before.replace(" ", "_")} nobody_before=${control ?? "none"} exit=${r.status} after=${after.replace(" ", "_")} same_file=${same ? 1 : 0} nobody_after=${refused ?? "none"}`);
     return before === "644 nobody:nogroup" && control === 0 && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") &&
-      after === "600 root:root" && sameInode && refused === 66;
+      after === "600 root:root" && same && refused === 66;
+  });
+  /** The refusal W105 and W106 expect: exit 1, the run ended failed unsupported at check with nothing changed, and no receipt. */
+  const refusedLock = (box: Box, id: string, r: Run): boolean =>
+    r.status === 1 && ended(runFile(box, id), "failed", "unsupported", "check", "no") && shell(box, `[ ! -e ${STATE}/receipt.json ]`).status === 0;
+  inBoxWhy(names.w105, box => {
+    // nobody's own folder outside the state folder, its 0644 file there, and root's symlink to it at the lock's path.
+    const made = shell(box, `install -d -o 65534 -g 65534 -m 755 /srv/nobody && install -o 65534 -g 65534 -m 644 /dev/null /srv/nobody/lock && ln -s /srv/nobody/lock ${LOCK}`);
+    if (made.status !== 0) return "the symlinked lock could not be made";
+    if (!witness(box, "/srv/nobody/lock")) return "the witness link could not be made";
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const target = shell(box, "stat -c '%a %U:%G' /srv/nobody/lock").stdout.trim(), same = sameFile(box, "/srv/nobody/lock");
+    const link = shell(box, `readlink ${LOCK}`).stdout.trim();
+    const refused = refusedLock(box, id, r);
+    console.log(`  COUNT lock_symlink_refused exit=${r.status} refused=${refused ? 1 : 0} target=${target.replace(" ", "_")} target_same_file=${same ? 1 : 0} link_kept=${link === "/srv/nobody/lock" ? 1 : 0}`);
+    return refused && target === "644 nobody:nogroup" && same && link === "/srv/nobody/lock";
+  });
+  inBoxWhy(names.w106, box => {
+    if (shell(box, `mkfifo -m 644 ${LOCK}`).status !== 0) return "the FIFO could not be made";
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const fifo = shell(box, `[ -p ${LOCK} ]`).status === 0;
+    const refused = refusedLock(box, id, r);
+    console.log(`  COUNT lock_fifo_refused exit=${r.status} refused=${refused ? 1 : 0} still_fifo=${fifo ? 1 : 0}`);
+    return refused && fifo;
   });
   inBoxWhy(names.w100, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
@@ -1624,14 +1662,14 @@ try {
   const chmodLog = (box: Box): string => (raw(box, "/run/chmod.log") ?? "").trim().split("\n").join(",");
   inBoxWhy(names.w102, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
-    const inodeBefore = inode(box);
+    if (!witness(box)) return "the witness link could not be made";
     if (!withChmodStandIn(box)) return "the chmod stand-in could not be installed";
     const id = runId();
     const r = work(box, "check", id);
     if (r.status === null) return "the worker run did not end";
-    const log = chmodLog(box), lock = lockStat(box), sameInode = inodeBefore !== "" && inode(box) === inodeBefore;
-    console.log(`  COUNT lock_narrowed_first exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")} same_inode=${sameInode ? 1 : 0}`);
-    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "no,yes" && lock === "600 root:root" && sameInode;
+    const log = chmodLog(box), lock = lockStat(box), same = sameFile(box);
+    console.log(`  COUNT lock_narrowed_first exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")} same_file=${same ? 1 : 0}`);
+    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "no,yes" && lock === "600 root:root" && same;
   });
   inBoxWhy(names.w103, box => {
     const absent = shell(box, `stat ${LOCK}`).status !== 0;
