@@ -382,8 +382,9 @@ export async function applyInstall(paths: DaemonPaths, daemonHome: string | unde
   recordEnvironmentOptOut(process.env);
   if (process.platform !== "darwin" && process.platform !== "linux" && process.platform !== "win32") return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries);
   // First-time Linux setup must confirm the service manager before creating daemon state.
-  // The lock lives in the home, so the home exists before the lock is taken. Whether this command created it is kept, so recovery
-  // tolerates the missing service Node copy only in a home it made itself, as the dry run does for a home that is absent.
+  // The lock lives in the home, so the home exists before the lock is taken. createdHome records whether the home was absent at the
+  // check just before it is made, and recovery tolerates the missing service Node copy only then, as the dry run does for a home
+  // that is still absent.
   const createdHome = !existsSync(paths.state);
   if (process.platform === "linux" && createdHome) planInstall(paths, daemonHome);
   mkSecretDir(paths.state);

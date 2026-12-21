@@ -11,8 +11,8 @@ export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   if (isLinuxServiceNode(state, node)) retainLinuxServiceNode(state, node);
 }
 
-/** `createdHome` is true only when this command created `state` itself, so the missing service Node copy is the one the removed
- *  home held. A home that existed before this command keeps its copy, or is refused. */
+/** `createdHome` is true when the home was absent at this command's check just before it made the home. A missing service Node
+ *  copy is tolerated only then, or while the home is still absent; a home present at that check keeps its copy, or is refused. */
 export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, createdHome = false): T {
   const recoveredSource = readLocalRecordSource(unitPath, 64 * 1024, true)?.toString("utf8");
   if (!recoveredSource) throw new Error("the surviving daemon source could not be read");
