@@ -184,9 +184,15 @@ export function linuxRequestMessage(word: unknown, action: "install" | "switch" 
   return LINUX_REQUEST_UNCONFIRMED[action];
 }
 
-/** The one way out of paused installs: an administrator's install, offered only while the result is unresolved. */
+/**
+ * The one way out of paused installs: an administrator's install, offered while the result is unresolved, and while the app
+ * cannot read the updater's record. From an unreadable record the app can say neither paused nor not paused; the updater reads the
+ * record itself, so its administrator install either ends the pause or is the same install Update sends while automatic installs
+ * are off. Update installs only from an available update, so without this nothing could install from that state.
+ */
 export function linuxResolveAction(state: AppUpdate): { label: string; mode: "admin-install" } | undefined {
-  return state.phase === "unconfirmed" && state.unresolved ? { label: "Install as administrator", mode: "admin-install" } : undefined;
+  const offered = (state.phase === "unconfirmed" && state.unresolved) || (state.phase === "failed" && state.reason === "unreadable-result");
+  return offered ? { label: "Install as administrator", mode: "admin-install" } : undefined;
 }
 
 export function linuxScheduleDescription(schedule: LinuxUpdateSchedule | undefined): string {

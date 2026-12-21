@@ -149,6 +149,17 @@ export const linuxUpdateScenarios = [
       assert.equal(await summary.textContent(), failureSentence("unreadable-result"));
       assert.equal(await summary.getAttribute("data-update-state"), "failed");
       assert.equal(await page.locator("#restart-update").isVisible(), false);
+      // The app cannot read the updater's record, so it can say neither paused nor not paused: Install as administrator is
+      // offered, and asks for the administrator install once, with no arguments, never through the Update button's apply.
+      const resolve = page.locator("#resolve-update");
+      assert.equal(await resolve.isVisible(), true, "Install as administrator is offered");
+      await resolve.click();
+      await page.waitForFunction(() => (window.__renderState.appResolves ?? 0) > 0);
+      await resolve.waitFor();
+      const resolved = await counters(page);
+      assert.equal(resolved.resolves, 1, "the button asks for the administrator install once");
+      assert.deepEqual(resolved.applies, [], "it never goes through the Update button's apply");
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appResolveArgs), [{}], "the administrator install takes no arguments");
       assert.equal(await page.locator("#check-updates").textContent(), "Check again");
       await page.click("#check-updates");
       await page.waitForFunction(() => !document.querySelector("#check-updates").disabled);
@@ -384,6 +395,7 @@ export const linuxUpdateScenarios = [
       await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "downloading", version: "0.161.0", downloaded: 1, total: 2 }));
       await page.waitForFunction(expected => document.querySelector("#settings-update-summary")?.textContent === expected, failureSentence("unreadable-result"));
       assert.equal(await page.locator("#restart-update").isVisible(), false, "no stale Update button after rejection");
+      assert.equal(await page.locator("#resolve-update").isVisible(), true, "an unreadable result offers Install as administrator");
       assert.equal(await page.locator("#check-updates").textContent(), "Check again");
 
       // Explicit click attempt + passive hide after rejection; counters checked outside any conditional.

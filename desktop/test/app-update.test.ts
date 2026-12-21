@@ -548,6 +548,22 @@ test("control: an unconfirmed result that is not unresolved offers no administra
     assert.equal(resolve({ phase, version: "0.207.0", reason: "network" } as AppUpdate), undefined, phase);
 });
 
+test("Linux offers Install as administrator when the app cannot read the updater's record", async () => {
+  const parse = await linuxBoundary();
+  const resolve = await resolveAction();
+  const unreadable = parse({ phase: "failed", reason: "unreadable-result", policy: "on" }, "linux");
+  assert.ok(unreadable, "the boundary accepts failed with unreadable-result");
+  assert.deepEqual(resolve(unreadable!), { label: "Install as administrator", mode: "admin-install" });
+  // Control: other failures offer none. The boundary refuses a Linux failure with no reason, so that one is given directly.
+  for (const reason of ["interrupted", "locked"]) {
+    const failed = parse({ phase: "failed", reason, policy: "on" }, "linux");
+    assert.ok(failed, `the boundary accepts failed ${reason}`);
+    assert.equal(resolve(failed!), undefined, `failed ${reason} offers none`);
+  }
+  assert.equal(parse({ phase: "failed", policy: "on" }, "linux"), undefined, "a Linux failure carries its reason");
+  assert.equal(resolve({ phase: "failed" } as AppUpdate), undefined, "failed with no reason offers none");
+});
+
 test("Linux offers another check when the package result is unconfirmed", async () => {
   const parse = await linuxBoundary();
   const view = { phase: "unconfirmed", policy: "on" };
