@@ -75,3 +75,8 @@ the cells, which ran against a version that also had its own `keydown` handler.
   it adds one fact they don't: a second press right after the first gives a second announcement and still no request.
 - **The total was corrected too:** the line above first read `rows=10`, a miscount made when B2k was added. The table has always
   had 9 rows (B1, B2a, B2b, B2c, B2k, B3, B4, B5, T1), and none is missing.
+
+## Corrected after the real-window check
+
+- The keyboard section said the real window would show that Enter and Space each give exactly one announcement. What it showed: on a fresh window, the first press of each kind (pointer, Enter after focus, Space after focus) puts the reason in the window's live region and starts nothing. A second or third press right after leaves the live region unchanged, because the window's `announce()` skips a sentence the region already holds (`main.ts:38-41`).
+- So B2k's "a second press gives a second announcement" holds for the calls these cells record, not for what the live region shows. The cells and their literals are unchanged.
