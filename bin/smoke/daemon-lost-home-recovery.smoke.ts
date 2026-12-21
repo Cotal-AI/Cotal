@@ -11,6 +11,18 @@
  *    true, and the real install answers recovered true and writes the receipt. Its control, in the same cell: the same empty
  *    home plus one unrelated file, `kept.txt`; the dry run and the real install each refuse with CONFLICT and that same
  *    message, and the receipt stays absent;
+ *  - an emptied home at mode 0755, owned by this user. `install --dry-run` answers recovered true, and the real install
+ *    answers recovered true and writes the receipt; after the real install the home is mode 0700, the mode the install's own
+ *    create sets before its plan (install.ts:387 mkSecretDir, which chmods an existing directory to 0700, secret-fs.ts:413-415
+ *    and :72-76). Printed: `ROW an empty home at 0755 | dry run: recovered | real install: recovered | receipt: written | mode
+ *    after: 700`. Its control, in the same cell: the same 0755 home plus `kept.txt`. The dry run refuses with CONFLICT and that
+ *    message: the home is not lost, so the missing copy's check refuses (install-service-node.ts:45), and recoveredLinuxUnit's
+ *    catch turns that into CONFLICT (install.ts:503), which the command reports as that CommandFailure (command.ts:1370). The
+ *    real install refuses the same way, with CONFLICT and that message, after its create has set the home to 0700; the
+ *    receipt stays absent. Printed: `ROW a 0755 home holding kept.txt | dry run: CONFLICT: the surviving daemon source does
+ *    not match this installation's protected unit; nothing was changed | real install: CONFLICT: the surviving daemon source
+ *    does not match this installation's protected unit; nothing was changed | receipt: absent`. This cell is its own, two
+ *    ROW lines, outside the lock-entry rows below, whose count stays 9;
  *  - the home's lock entry, each row with the dry run and the real install side by side and the same outcome from each:
  *    recovered in both, with the receipt written, or refused in both, with the receipt absent and the home's entries the
  *    same after both as before. The number of rows is asserted as 9:
@@ -44,8 +56,11 @@
  *    the shipped acquireLock while the shipped withNativeStartupRecoveryReconcile runs on the same home with its receipt in
  *    place. It throws the lock's own refusal, a message starting "the daemon service lock is held by a live process (pid
  *    <child>) and did not release within 5s" (its acquire at startup-recovery.ts:534, the label at :535 and the 5 s wait at
- *    :536); service-startup-recovery.json does not exist at any of the polls taken while the call runs, nor after it; and
- *    the receipt is byte for byte as before;
+ *    :536). An fs.watch on the home, open for the whole call, counts every event whose filename is
+ *    service-startup-recovery.json, and counts 0; no such file exists after the call either; and the receipt is byte for byte
+ *    as before. The watch's own control, in the same cell: before the call, a probe file is created and removed in the home,
+ *    and the watch reports it before the call starts. Printed: `STARTUP threw=1 parked_events=0 watch_probe_seen=1
+ *    parked_after=0 receipt_same=1`;
  *  - the suite ends exit 0 with its last line "lost-home recovery: stock client verifies the same daemon and refuses an
  *    unverified native owner".
  *
@@ -58,7 +73,11 @@
  *    not seen;
  *  - the dry run holds no lock and counts the home lost if it is absent, empty, or its single entry is service-repair.lock
  *    and inspectLock reads it stale. A lock it reads active is held by a live process, so the real install could not take
- *    it, and it is refused; so are an entry inspectLock reads absent and an inspectLock that throws;
+ *    it, and it is refused; so are an entry inspectLock reads absent and an inspectLock that throws. For a home it counts
+ *    lost, the dry run answers as the real install would after its create: a home whose only fault is its mode, which
+ *    checkDir refuses as DIR_WRONG_MODE after it has checked for a symlink, the type and the owner (endpoint.ts:273-277), is
+ *    tolerated as the missing copy is, since the real install's create sets that mode to 0700 before its plan. A symlink, a
+ *    home that is not a directory, or the wrong owner still refuses;
  *  - any other entry, in either, is state, and the plan refuses with CONFLICT. The other callers of the same recovery keep the
  *    older rule, tolerating the missing copy only while the home is absent: the receipt repair that Repair plans and
  *    restores, the lifetime repair's receipt read, and a recorded unit read with recovery.
