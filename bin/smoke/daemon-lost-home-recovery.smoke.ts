@@ -26,8 +26,13 @@
  *    message, after its create has set the home to 0700, and the receipt stays absent. Printed: `ROW a default home at 0755
  *    holding kept.txt | dry run: CONFLICT: the surviving daemon source does not match this installation's protected unit;
  *    nothing was changed | real install: CONFLICT: the surviving daemon source does not match this installation's protected
- *    unit; nothing was changed | receipt: absent | mode after the dry run: 755 | mode after the real install: 700`. This
- *    cell is its own, two ROW lines, outside the lock-entry rows below, whose count stays 9;
+ *    unit; nothing was changed | receipt: absent | mode after the dry run: 755 | mode after the real install: 700`. The
+ *    native calls the stand-in logs from just after the cell's fresh default install to the end of the kept.txt control's
+ *    real install match none of start, stop, restart, enable, disable or daemon-reload, as the earlier recoveries' calls do.
+ *    Their control, in the same cell: the fresh install's own calls, from the cell's start to just after it, include at least
+ *    one of those operations, so the absence is read from a log that records them. Printed: `CALLS default install:
+ *    start-class present | default recovery: none`. This cell is its own, two ROW lines and one CALLS line, outside the
+ *    lock-entry rows below, whose count stays 9;
  *  - the same 0755 shape with an explicit --daemon-home, observed at c66723f2 with the uncommitted change, before this
  *    commit, and not a prediction: an explicit home at 0755 is refused before any plan by unchanged code, target()'s
  *    checkDir at command.ts:101, mapped to PERMISSION_DENIED (guidance.ts:21). Printed then: `ROW an empty home at 0755 |
