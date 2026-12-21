@@ -11,20 +11,42 @@
  *    true, and the real install answers recovered true and writes the receipt. Its control, in the same cell: the same empty
  *    home plus one unrelated file, `kept.txt`; the dry run and the real install each refuse with CONFLICT and that same
  *    message, and the receipt stays absent;
+ *  - the home's lock entry, each row with the dry run and the real install side by side, each answering the same, the
+ *    receipt written only where both recover, and the number of rows asserted as 7:
+ *      a directory at service-repair.lock: both refuse with CONFLICT and that message;
+ *      a mode-000 regular file at service-repair.lock: both refuse with CONFLICT and that message;
+ *      a regular file at service-repair.lock holding `not json`: both answer recovered true, and after the real install
+ *        the entry the reclaim removed is gone (the home holds no file with that content);
+ *      a symlink at service-repair.lock to such a file outside the home: both answer recovered true, and after the real
+ *        install the home holds no symlink there;
+ *      a leftover `service-repair.lock.0123456789abcdef.tmp`: both refuse with CONFLICT and that message;
+ *      a leftover `service-repair.lock.reclaim`: both refuse with CONFLICT and that message;
+ *      a parked `service-startup-recovery.json` in an otherwise emptied home: both refuse with CONFLICT and that message;
+ *  - a child holds service-repair.lock through the shipped acquireLock while the shipped withNativeStartupRecoveryReconcile
+ *    runs on the same home with its receipt in place: it throws after its 5 s wait, the receipt is byte for byte as before,
+ *    and no service-startup-recovery.json exists afterwards;
  *  - the suite ends exit 0 with its last line "lost-home recovery: stock client verifies the same daemon and refuses an
  *    unverified native owner".
  *
- * The rule the install's plan follows, dry run and real alike: a missing retained service Node copy is tolerated when, as
- * the plan reads it, the daemon home is absent or holds nothing but the install lock's own files. Those are
- * `service-repair.lock` and the names the lock writes beside it (packages/core/src/advisory-lock.ts):
- *    :218 `const tmp = `${path}.${randomBytes(8).toString("hex")}.tmp`;` and
- *    :240 `const sentinel = `${path}.reclaim`;`,
- * so `service-repair.lock.<16 hex>.tmp` and `service-repair.lock.reclaim`. Any other entry is state, and the plan refuses
- * with CONFLICT. The real install reads the home under service-repair.lock, which it takes after creating the home; the dry
- * run reads it without the lock. The other callers of the same recovery keep the older rule, tolerating the missing copy
- * only while the home is absent: the receipt repair that Repair plans and restores, the lifetime repair's receipt read, and
- * a recorded unit read with recovery. A writer that adds to the home without that lock after the plan has read it is the
- * one window left: startup recovery puts a parked receipt back without it (startup-recovery.ts:473 and :570).
+ * The rule the install's plan follows. A missing retained service Node copy is tolerated when the daemon home is absent, or,
+ * for the install's own plan only, when it holds nothing but its lock:
+ *  - the real install reads the home at the plan under the lock it holds (install.ts:413), the last read before its own
+ *    writes, the Node copy (:414), the lifetime record daemon.lock in the home through restoreLinuxLifetime (:416) and the
+ *    receipt (:417). It counts the home lost only if its single entry is the service-repair.lock this command holds:
+ *    inspectLock reads it active with the held lock's nonce. Anything another process adds to the home after that read is
+ *    not seen;
+ *  - the dry run holds no lock and counts the home lost if it is absent, empty, or its single entry is service-repair.lock
+ *    and inspectLock reads it stale or active. An entry inspectLock reads absent, or an inspectLock that throws, is refused;
+ *  - any other entry, in either, is state, and the plan refuses with CONFLICT. The other callers of the same recovery keep the
+ *    older rule, tolerating the missing copy only while the home is absent: the receipt repair that Repair plans and
+ *    restores, the lifetime repair's receipt read, and a recorded unit read with recovery.
+ * A parked receipt and that read. Startup recovery creates service-startup-recovery.json at one place,
+ * startup-recovery.ts:546, `renameSync(receipt, parked)`, under service-repair.lock taken at :533. Its two put-backs,
+ * :473 and :570, only rename an existing parked file back to the receipt. The real install holds that lock from before
+ * :413 to after :417, so at :413 a parked receipt is either in the home, where it is an entry and is refused, or does not
+ * exist.
+ * Not run here: a FIFO at the lock path; and a symlink to nothing there, where the dry run refuses, but acquireLock
+ * (advisory-lock.ts:353-357) answers retry every time without charging its wait budget, so the real install would not return.
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
