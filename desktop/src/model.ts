@@ -167,6 +167,11 @@ export function serviceSilence(error: { code?: string; native?: string; detail?:
   if (code === "NOT_ANSWERING" || code === "DAEMON_LOST") return true;
   return code === "NOT_RUNNING" && error?.detail?.installed === true && error.detail.stopped !== "by-you";
 }
+/** Whether a refused read says that no background service is set up on this computer: the bridge marks a status read that
+ *  found no service receipt with installed false. A missing mark says nothing either way. */
+export function noServiceSetUp(error: unknown): boolean {
+  return error instanceof DaemonRefusal && error.code === "NOT_RUNNING" && error.detail?.installed === false;
+}
 /** The word for a silent service: Reconnecting with no button, and Needs you with Repair once it has been silent for 2 minutes. */
 export function serviceSilenceSurface(expired: boolean): SurfaceState & { fix?: typeof SILENCE_FIX } {
   return expired ? { ...surfaceOf("service-silent"), fix: SILENCE_FIX } : surfaceOf("service-unreachable");

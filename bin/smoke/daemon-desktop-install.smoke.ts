@@ -523,7 +523,7 @@ const control = isolated("control");
 const absent = await request(control, "status");
 assert.equal(absent.error?.code, "NOT_RUNNING");
 assert.equal(absent.error?.message, "The background service is not running on this computer. Choose Start service to set it up and start it.");
-assert.equal(absent.error?.detail, undefined, "a service not set up yet carries no installed mark");
+assert.deepEqual(absent.error?.detail, { installed: false }, "a service not set up yet is marked as not installed");
 assert.ok(!existsSync(control.receipt));
 const installing = request(control, "install");
 // Observe rejection immediately even if a later setup assertion throws before we await it.

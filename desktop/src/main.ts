@@ -17,7 +17,7 @@ import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider,
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, readResult, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
-import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
+import { cancelledWatchRecovery, noServiceSetUp, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, SURFACE_COPY, SURFACE_DOT, removeConfirmationCopy, surfaceOf, type SurfaceCause } from "./surface-copy";
 import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
@@ -1974,6 +1974,9 @@ function observeMissingService(error: unknown): void {
 function observeUpdateServiceGap(error: unknown): boolean {
   statusReadDone = true;
   if (appliedUpdate?.phase !== "installed" || appliedUpdate === verifiedUpdate || appVersion !== appliedUpdate.target || continuityLoss(appliedUpdate)) return false;
+  // With no service set up there is no service to restart, so the installed app is the whole update. A read made during the
+  // window's own setup or action proves nothing: setup can move the service and its receipt while it runs.
+  if (noServiceSetUp(error) && !setupActive && !busy) { verifiedUpdate = appliedUpdate; return false; }
   if (!(error instanceof DaemonRefusal) || !["NOT_RUNNING", "SERVICE_STOPPED", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.native ?? error.code)) return false;
   updateServiceWaitSince ??= Date.now();
   serviceAvailability = undefined;
@@ -2110,7 +2113,7 @@ async function refresh(reason?: "power" | "background" | "check-add"): Promise<b
     silenceMemory = observeSilence(silenceMemory, error instanceof DaemonRefusal && serviceSilence(error), Date.now()).memory;
     selectionPending = false;
     ready = false; serviceStatus = undefined; renderSettings();
-    if (appliedUpdate?.phase === "installed" && appliedUpdate !== verifiedUpdate && appVersion === appliedUpdate.target && serviceAvailability !== "stopped" && (notSetUpYet(error) || error instanceof DaemonRefusal && ["NOT_RUNNING", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.code))) {
+    if (appliedUpdate?.phase === "installed" && appliedUpdate !== verifiedUpdate && appVersion === appliedUpdate.target && serviceAvailability !== "stopped" && !noServiceSetUp(error) && error instanceof DaemonRefusal && ["NOT_RUNNING", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.code)) {
       updateServiceWaitSince ??= Date.now();
       showStage(stage);
       return;
