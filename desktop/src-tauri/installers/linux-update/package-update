@@ -107,7 +107,8 @@ paused_admin=no
 # - that entry is a regular file or absent, which the check below makes sure of, so the chowns, the chmods and the open all act
 #   on that one file;
 # - the open creates a regular file when the entry is absent.
-# Anything else at the lock's path is refused before anything is changed, followed or written outside this run's own record.
+# Anything else at the lock's path is refused before the worker changes, follows or opens it. By then the worker has written only
+# this run's own record, and the runs folder that holds it.
 if [[ -L $state/lock ]] || { [[ -e $state/lock ]] && [[ ! -f $state/lock ]]; }; then
   echo "Cotal: $state/lock is not a regular file, so the system updater changed nothing." >&2
   case $mode in enable|disable) ;; *) stage=check; record ended failed unsupported no ;; esac
