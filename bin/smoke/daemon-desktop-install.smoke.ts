@@ -16,6 +16,9 @@ import { serveDaemon } from "../daemon/server.js";
 import { refusalView, requireResult, SERVICE_START_SOCKET_IN_USE, type Frame as AppFrame } from "../../desktop/src/model.js";
 
 if (process.platform !== "linux") skipSuite("daemon-desktop-install: Linux recording systemd fixture only");
+// systemd sets INVOCATION_ID in every unit it runs, and the daemon reads it to tell whether it runs as the native service
+// (bin/daemon/command.ts, bin/daemon/manager-supervisor.ts). A run started inside a unit would hand it to every daemon here.
+delete process.env.INVOCATION_ID;
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const nativeEntry = fileURLToPath(new URL("../dist/daemon-native.js", import.meta.url));
 const fixture = readFileSync(new URL("fixtures/daemon-systemd-tool.mjs", import.meta.url), "utf8");
