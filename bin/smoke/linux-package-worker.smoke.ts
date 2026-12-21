@@ -181,14 +181,14 @@
  * The deb install through apt-get, its lock wait and its Pre-Invoke hook (bin/smoke/linux-package-worker.predictions.md, which
  * gives each cell's lines as literals). STANDIN_LOCK (frontend or inner) and STANDIN_LOCK_FOR make the stand-in apt-get print the
  * lines apt prints when the dpkg lock stays held past its wait, or go on when it is released in time; nothing sleeps that long.
- *  W104 control: after P, an install with no lock installs once through the hook, with the lock wait 300 and the hook exact;
- *  W105, W106: a frontend or an inner lock held past the wait ends failed busy at install, changed no, both pointers on P;
- *  W107: after a busy run, a plain install installs; its control, after U, refuses unresolved;
- *  W108, W109: a hook that is missing, or finds no pending pointer, stops apt before dpkg: failed install, changed no;
- *  W110: dpkg failing after the hook published ends failed install, changed maybe, and the next install refuses unresolved;
- *  W111: a lock line with the installed version moved by another package manager ends failed install, changed maybe;
- *  W112: after U, a busy administrator install leaves the pause as it was;
- *  W113: apt exiting 0 without running the hook ends failed install, changed maybe.
+ *  W107 control: after P, an install with no lock installs once through the hook, with the lock wait 300 and the hook exact;
+ *  W108, W109: a frontend or an inner lock held past the wait ends failed busy at install, changed no, both pointers on P;
+ *  W110: after a busy run, a plain install installs; its control, after U, refuses unresolved;
+ *  W111, W112: a hook that is missing, or finds no pending pointer, stops apt before dpkg: failed install, changed no;
+ *  W113: dpkg failing after the hook published ends failed install, changed maybe, and the next install refuses unresolved;
+ *  W114: a lock line with the installed version moved by another package manager ends failed install, changed maybe;
+ *  W115: after U, a busy administrator install leaves the pause as it was;
+ *  W116: apt exiting 0 without running the hook ends failed install, changed maybe.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -648,16 +648,16 @@ const names = {
   w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
   w96: "with an mv wrapper that kills nothing, a plain install ends installed and both pointers name its run",
   w97: "a worker killed right after its ended installed record is renamed leaves last-installed on the run before, and a plain install refuses unresolved",
-  w104: "a deb install with no dpkg lock goes through apt-get, its lock wait and its hook, and ends installed",
-  w105: "a dpkg frontend lock held past the wait ends failed busy, changed no, with both pointers as they were",
-  w106: "a dpkg administration lock held past the wait ends failed busy, changed no, with both pointers as they were",
-  w107: "a busy run does not pause the next install, as an unresolved one does",
-  w108: "a missing install hook stops apt before dpkg: failed install, changed no, both pointers as they were",
-  w109: "a hook that finds no pending pointer stops apt before dpkg: failed install, changed no, both pointers as they were",
-  w110: "dpkg failing after the hook published the pointer ends failed install, changed maybe, and pauses",
-  w111: "a lock line with the installed version moved by another install ends failed install, changed maybe",
-  w112: "a busy administrator install leaves an earlier unresolved install's pause as it was",
-  w113: "apt exiting 0 without running the hook ends failed install, changed maybe",
+  w107: "a deb install with no dpkg lock goes through apt-get, its lock wait and its hook, and ends installed",
+  w108: "a dpkg frontend lock held past the wait ends failed busy, changed no, with both pointers as they were",
+  w109: "a dpkg administration lock held past the wait ends failed busy, changed no, with both pointers as they were",
+  w110: "a busy run does not pause the next install, as an unresolved one does",
+  w111: "a missing install hook stops apt before dpkg: failed install, changed no, both pointers as they were",
+  w112: "a hook that finds no pending pointer stops apt before dpkg: failed install, changed no, both pointers as they were",
+  w113: "dpkg failing after the hook published the pointer ends failed install, changed maybe, and pauses",
+  w114: "a lock line with the installed version moved by another install ends failed install, changed maybe",
+  w115: "a busy administrator install leaves an earlier unresolved install's pause as it was",
+  w116: "apt exiting 0 without running the hook ends failed install, changed maybe",
 };
 
 const cellNames = names;
@@ -720,7 +720,7 @@ function runLine(box: Box, id: string, r: Run, before: readonly string[], who: R
 const INSTALLED_LINE = "exit=0 outcome=installed code=null stage=install changed=yes installs=1 hooks=1 last_install=R last_installed=R pending=absent";
 const BUSY_LINE = "exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent";
 
-/** W104-W113: the deb install through apt-get, its lock wait and its hook. */
+/** W107-W116: the deb install through apt-get, its lock wait and its hook. */
 function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: string; u: string } | undefined, NO_U: string): void {
   const AFTER_P = { STANDIN_CANDIDATE: "0.208.0" };
   // One run after P in its own container, with its line, or the reason it was not reached.
@@ -753,12 +753,12 @@ function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: 
   const withReason = (box: Box): string[] => [`receipt=${receiptReason(box)}`];
   const apt = (box: Box): string[] => [`apt=${(raw(box, "/run/standin.apt") ?? "").trim()}`];
 
-  judge(names.w104, "lock_none", [afterP({}, apt)], [[INSTALLED_LINE, "apt=apt-install timeout=300 hook=exact"]]);
-  for (const [name, label, lock] of [[names.w105, "lock_frontend", "frontend"], [names.w106, "lock_inner", "inner"]] as const) {
+  judge(names.w107, "lock_none", [afterP({}, apt)], [[INSTALLED_LINE, "apt=apt-install timeout=300 hook=exact"]]);
+  for (const [name, label, lock] of [[names.w108, "lock_frontend", "frontend"], [names.w109, "lock_inner", "inner"]] as const) {
     judge(name, label, [afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "400" }, withReason), afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "5" })],
       [[BUSY_LINE, "receipt=busy"], [INSTALLED_LINE]]);
   }
-  // W107's control: after U, a plain install refuses unresolved.
+  // W110's control: after U, a plain install refuses unresolved.
   const afterU = (): string[] | string => {
     const box = prepare();
     if (!box) return "the control's container could not be prepared";
@@ -770,18 +770,18 @@ function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: 
     if (r.status === null) return "the worker run did not end";
     return [runLine(box, id, r, before, { [prior.p]: "P", [prior.u]: "U" })];
   };
-  judge(names.w107, "busy_then_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, thenPlain), afterU()],
+  judge(names.w110, "busy_then_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, thenPlain), afterU()],
     [[BUSY_LINE, INSTALLED_LINE], ["exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent"]]);
   const HOOK_FAILED = "exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent";
-  judge(names.w108, "hook_missing", [afterP({ STANDIN_HOOK: "missing" }), afterP({})], [[HOOK_FAILED], [INSTALLED_LINE]]);
-  judge(names.w109, "hook_no_pending", [afterP({ STANDIN_HOOK: "no-new" }), afterP({})], [[HOOK_FAILED], [INSTALLED_LINE]]);
-  judge(names.w110, "dpkg_fails_after_hook", [afterP({ STANDIN_INSTALL_EXIT: "1" }, thenPlain), afterP({})],
+  judge(names.w111, "hook_missing", [afterP({ STANDIN_HOOK: "missing" }), afterP({})], [[HOOK_FAILED], [INSTALLED_LINE]]);
+  judge(names.w112, "hook_no_pending", [afterP({ STANDIN_HOOK: "no-new" }), afterP({})], [[HOOK_FAILED], [INSTALLED_LINE]]);
+  judge(names.w113, "dpkg_fails_after_hook", [afterP({ STANDIN_INSTALL_EXIT: "1" }, thenPlain), afterP({})],
     [["exit=1 outcome=failed code=install stage=install changed=maybe installs=1 hooks=1 last_install=R last_installed=P pending=absent",
       "exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=F last_installed=P pending=absent"], [INSTALLED_LINE]]);
-  judge(names.w111, "lock_with_other_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400", STANDIN_OTHER_INSTALL: "0.207.5" }),
+  judge(names.w114, "lock_with_other_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400", STANDIN_OTHER_INSTALL: "0.207.5" }),
     afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" })],
   [["exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent"], [BUSY_LINE]]);
-  // W112: after U, the administrator install with the lock held, then a plain install; its control has no lock.
+  // W115: after U, the administrator install with the lock held, then a plain install; its control has no lock.
   const adminAfterU = (env: Readonly<Record<string, string>>, plain: boolean): string[] | string => {
     const box = prepare();
     if (!box) return "the container could not be prepared";
@@ -800,10 +800,10 @@ function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: 
     }
     return lines;
   };
-  judge(names.w112, "busy_admin_after_u", [adminAfterU({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, true), adminAfterU({}, false)],
+  judge(names.w115, "busy_admin_after_u", [adminAfterU({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, true), adminAfterU({}, false)],
     [["exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent",
       "exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent"], [INSTALLED_LINE]]);
-  judge(names.w113, "apt_exit_0_without_hook", [afterP({ STANDIN_SKIP_HOOK: "1" }), afterP({})],
+  judge(names.w116, "apt_exit_0_without_hook", [afterP({ STANDIN_SKIP_HOOK: "1" }), afterP({})],
     [["exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent"], [INSTALLED_LINE]]);
 }
 
