@@ -22,7 +22,10 @@
  * a control with the view granted shows the same observation sees that dial. A service refusal
  * under `watch --json` runs with telemetry on against this suite's HTTP intake, proving the
  * command event carries the code and the fixed diagnostic and never the service's own reason. No
- * broker, IdP or auth service is started; every refusal happens before any dial.
+ * broker, IdP or auth service is started; every refusal happens before any dial. The intake is
+ * the suite's one server and it holds the event loop, so it and the temp home close in a finally
+ * around the cells, on a green run, a red cell and a throw alike, and the process then ends by
+ * itself.
  *
  * Run: pnpm build && pnpm exec tsx implementations/cli/smoke/user-view-refusal.smoke.ts
  */
@@ -49,132 +52,134 @@ process.env.COTAL_HOME = join(home, ".cotal");
 // The intake this suite's one telemetry-enabled child posts to. It must answer while that child
 // runs, so that child is spawned asynchronously and awaited.
 const { server: intake, received, waitForCommand, url: intakeUrl } = await openTelemetryIntake();
-process.on("exit", () => {
-  rmSync(home, { recursive: true, force: true });
-  intake.close();
-});
-
-const space = "view-refusal";
-const idpUrl = "https://idp.example/api/auth";
-const sentence = `not logged in to ${idpUrl} - this space requires a user identity and there is no anonymous fallback; run \`cotal login --idp ${idpUrl}\` to sign in again`;
-recordMesh({
-  space,
-  // Never answered: a user-mode connect mints its bearer off the login state, and every refusal
-  // the cells drive happens before any dial. The control child is the one run that dials it.
-  server: "nats://127.0.0.1:1",
-  root: project,
-  mode: "user",
-  origin: "manual",
-  userAuth: { provider: "cotal", idp: { url: idpUrl, issuer: "https://idp.example", audience: "https://idp.example" } },
-  ts: new Date().toISOString(),
-});
-
-const HOST_ENV = Object.fromEntries(
-  Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR" && k !== "DO_NOT_TRACK"),
-);
-const env = {
-  ...HOST_ENV, ...smokeTelemetryOff, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"),
-  COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1",
-};
-const telemetryEnv = {
-  ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"),
-  COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1",
-  COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intakeUrl,
-};
-const fixture = new URL("./fixtures/user-view-refusal.mjs", import.meta.url).href;
-const dialHook = new URL("./fixtures/observe-nats-dials.mjs", import.meta.url).href;
-
-/** One trace pair per child, so the provider's exchanges and the observer's dials are each run's own. */
-let child = 0;
-const tracePaths = () => {
-  const id = ++child;
-  return { exchanges: join(home, `exchanges-${id}.txt`), dials: join(home, `dials-${id}.txt`) };
-};
-const readLines = (path: string): string[] => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []);
-
-const run = (args: string[], extra: NodeJS.ProcessEnv = {}, observeDials = false) => {
-  const { exchanges, dials } = tracePaths();
-  const r = spawnSync(
-    process.execPath,
-    [...(observeDials ? ["--import", dialHook] : []), "--import", fixture, BIN, ...args],
-    { cwd: project, env: { ...env, SMOKE_USER_TRACE: exchanges, SMOKE_DIAL_TRACE: dials, ...extra }, encoding: "utf8", timeout: 60_000 },
-  );
-  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", exchanges: readLines(exchanges), dials: readLines(dials) };
-};
-const runTelemetry = async (args: string[], extra: NodeJS.ProcessEnv = {}) => {
-  const { exchanges } = tracePaths();
-  const before = received.length;
-  const proc = spawn(process.execPath, ["--import", fixture, BIN, ...args], {
-    cwd: project, env: { ...telemetryEnv, SMOKE_USER_TRACE: exchanges, ...extra }, timeout: 60_000,
+try {
+  const space = "view-refusal";
+  const idpUrl = "https://idp.example/api/auth";
+  const sentence = `not logged in to ${idpUrl} - this space requires a user identity and there is no anonymous fallback; run \`cotal login --idp ${idpUrl}\` to sign in again`;
+  recordMesh({
+    space,
+    // Never answered: a user-mode connect mints its bearer off the login state, and every refusal
+    // the cells drive happens before any dial. The control child is the one run that dials it.
+    server: "nats://127.0.0.1:1",
+    root: project,
+    mode: "user",
+    origin: "manual",
+    userAuth: { provider: "cotal", idp: { url: idpUrl, issuer: "https://idp.example", audience: "https://idp.example" } },
+    ts: new Date().toISOString(),
   });
-  let stdout = "", stderr = "";
-  proc.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
-  proc.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
-  const status = await new Promise<number | null>((resolve) => proc.on("close", (code) => resolve(code)));
-  await waitForCommand(before);
-  return { status, stdout, stderr, exchanges: readLines(exchanges), events: received.slice(before) };
-};
-/** Colour codes off and wrapping collapsed, so a wrapped report line still matches its sentence. */
-const flat = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, " ").replace(/\s+/g, " ").trim();
-const shown = (r: { status: number | null; stdout: string; stderr: string; exchanges: string[]; dials?: string[] }) => ({
-  status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 700), exchanges: r.exchanges,
-  ...(r.dials?.length ? { dials: r.dials } : {}),
-});
 
-// The bare form: one red line and exit 1 while the exiting helper holds the view mint; the
-// classified report and exit 2 once the refusal leaves through the kernel. The provider's trace
-// proves the base exchange was answered and the admin view exchange is the one refused.
-const plain = run(["watch", "--plain", "--space", space]);
-check("a refused view without --json exits 2 with the AUTH_REQUIRED report, not one red line and exit 1",
-  plain.status === 2 && !plain.stderr.startsWith("✗") && /Code:\s+AUTH_REQUIRED\n/.test(plain.stderr) && flat(plain.stderr).includes(flat(sentence))
-    && plain.exchanges.join() === "base ok,admin refused",
-  shown(plain));
-check("the plain refusal heads the report with the space and keeps the login remedy",
-  new RegExp(`^Mesh: ${space}$`, "m").test(plain.stderr) && plain.stderr.includes(`cotal login --idp ${idpUrl}`), shown(plain));
+  const HOST_ENV = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR" && k !== "DO_NOT_TRACK"),
+  );
+  const env = {
+    ...HOST_ENV, ...smokeTelemetryOff, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"),
+    COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1",
+  };
+  const telemetryEnv = {
+    ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"),
+    COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1",
+    COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intakeUrl,
+  };
+  const fixture = new URL("./fixtures/user-view-refusal.mjs", import.meta.url).href;
+  const dialHook = new URL("./fixtures/observe-nats-dials.mjs", import.meta.url).href;
 
-// The stream form: the error record carries the refusal under its own code, ahead of end.
-const json = run(["watch", "--json", "--space", space]);
-const records = json.stdout.split("\n").filter(Boolean).map((line) =>
-  JSON.parse(line) as { type: string; target: { space?: string }; data: { code?: string; message?: string } });
-check("a refused view under --json is one AUTH_REQUIRED error record ahead of end, exit 2",
-  json.status === 2 && records.length === 2 && records[0]?.type === "error" && records[0].data.code === "AUTH_REQUIRED"
-    && records[0].data.message === sentence && records[1]?.type === "end" && json.exchanges.join() === "base ok,admin refused",
-  shown(json));
-check("the error record's target names the space the refusal names",
-  records[0]?.target?.space === space, records[0]?.target);
+  /** One trace pair per child, so the provider's exchanges and the observer's dials are each run's own. */
+  let child = 0;
+  const tracePaths = () => {
+    const id = ++child;
+    return { exchanges: join(home, `exchanges-${id}.txt`), dials: join(home, `dials-${id}.txt`) };
+  };
+  const readLines = (path: string): string[] => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []);
 
-// A service refusal under --json, with telemetry on and pointed at this suite's intake: the
-// command event carries the code and the fixed diagnostic, and the service's own reason, which
-// names the owner and the grant row, reaches only the stream record the operator reads.
-const telemetry = await runTelemetry(["watch", "--json", "--space", space], { SMOKE_USER_VIEW_MODE: "refused" });
-const [event] = telemetry.events.filter((body) => body.event === "command");
-check("a service-refused view under --json reports PERMISSION_DENIED and sends the fixed diagnostic, never the service's reason",
-  telemetry.status === 2 && /"code":"PERMISSION_DENIED"/.test(telemetry.stdout) && telemetry.stdout.includes("holds no admin scope")
-    && telemetry.exchanges.join() === "base ok,admin refused"
-    && event !== undefined && event.command === "watch" && event.outcome === "refused" && event.exitCode === 2
-    && event.errorCode === "PERMISSION_DENIED" && event.errorMessage === "the user-auth service refused the credential exchange"
-    && event.errorStack === null && !JSON.stringify(telemetry.events).includes("smoke-owner") && !JSON.stringify(telemetry.events).includes("actor grant"),
-  { status: telemetry.status, stdout: telemetry.stdout.slice(0, 400), event, exchanges: telemetry.exchanges });
+  const run = (args: string[], extra: NodeJS.ProcessEnv = {}, observeDials = false) => {
+    const { exchanges, dials } = tracePaths();
+    const r = spawnSync(
+      process.execPath,
+      [...(observeDials ? ["--import", dialHook] : []), "--import", fixture, BIN, ...args],
+      { cwd: project, env: { ...env, SMOKE_USER_TRACE: exchanges, SMOKE_DIAL_TRACE: dials, ...extra }, encoding: "utf8", timeout: 60_000 },
+    );
+    return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", exchanges: readLines(exchanges), dials: readLines(dials) };
+  };
+  const runTelemetry = async (args: string[], extra: NodeJS.ProcessEnv = {}) => {
+    const { exchanges } = tracePaths();
+    const before = received.length;
+    const proc = spawn(process.execPath, ["--import", fixture, BIN, ...args], {
+      cwd: project, env: { ...telemetryEnv, SMOKE_USER_TRACE: exchanges, ...extra }, timeout: 60_000,
+    });
+    let stdout = "", stderr = "";
+    proc.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    proc.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+    const status = await new Promise<number | null>((resolve) => proc.on("close", (code) => resolve(code)));
+    await waitForCommand(before);
+    return { status, stdout, stderr, exchanges: readLines(exchanges), events: received.slice(before) };
+  };
+  /** Colour codes off and wrapping collapsed, so a wrapped report line still matches its sentence. */
+  const flat = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, " ").replace(/\s+/g, " ").trim();
+  const shown = (r: { status: number | null; stdout: string; stderr: string; exchanges: string[]; dials?: string[] }) => ({
+    status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 700), exchanges: r.exchanges,
+    ...(r.dials?.length ? { dials: r.dials } : {}),
+  });
 
-// The legacy commands with no structured output: the same refusal reaches the kernel as a
-// classified failure, so they end with its report and exit 2, not one red line and exit 1.
-const consoleRun = run(["console", "--plain", "--space", space]);
-check("a refused admin view ends console with the AUTH_REQUIRED report, exit 2",
-  consoleRun.status === 2 && !consoleRun.stderr.startsWith("✗") && /Code:\s+AUTH_REQUIRED\n/.test(consoleRun.stderr)
-    && flat(consoleRun.stderr).includes(flat(sentence)) && consoleRun.exchanges.join() === "base ok,admin refused",
-  shown(consoleRun));
+  // The bare form: one red line and exit 1 while the exiting helper holds the view mint; the
+  // classified report and exit 2 once the refusal leaves through the kernel. The provider's trace
+  // proves the base exchange was answered and the admin view exchange is the one refused.
+  const plain = run(["watch", "--plain", "--space", space]);
+  check("a refused view without --json exits 2 with the AUTH_REQUIRED report, not one red line and exit 1",
+    plain.status === 2 && !plain.stderr.startsWith("✗") && /Code:\s+AUTH_REQUIRED\n/.test(plain.stderr) && flat(plain.stderr).includes(flat(sentence))
+      && plain.exchanges.join() === "base ok,admin refused",
+    shown(plain));
+  check("the plain refusal heads the report with the space and keeps the login remedy",
+    new RegExp(`^Mesh: ${space}$`, "m").test(plain.stderr) && plain.stderr.includes(`cotal login --idp ${idpUrl}`), shown(plain));
 
-// `clean history` submits its purge over a dialed broker connection, so the dial observer is the
-// purge boundary: a refused purger view that dials no broker submitted no purge request. The
-// control grants the view and shows the same observation sees the purge dial that follows.
-const cleanRun = run(["clean", "history", "--force", "--space", space], {}, true);
-check("a refused purger view ends clean history with the AUTH_REQUIRED report, exit 2, and dials no broker",
-  cleanRun.status === 2 && cleanRun.stdout === "" && !cleanRun.stderr.startsWith("✗") && /Code:\s+AUTH_REQUIRED\n/.test(cleanRun.stderr)
-    && flat(cleanRun.stderr).includes(flat(sentence)) && cleanRun.exchanges.join() === "base ok,purger refused" && cleanRun.dials.length === 0,
-  shown(cleanRun));
-const granted = run(["clean", "history", "--force", "--space", space], { SMOKE_USER_VIEW_MODE: "grant" }, true);
-check("control: with the purger view granted, the same observation sees the purge dial",
-  granted.exchanges.join() === "base ok,purger ok" && granted.dials.length >= 1 && granted.status !== null,
-  shown(granted));
+  // The stream form: the error record carries the refusal under its own code, ahead of end.
+  const json = run(["watch", "--json", "--space", space]);
+  const records = json.stdout.split("\n").filter(Boolean).map((line) =>
+    JSON.parse(line) as { type: string; target: { space?: string }; data: { code?: string; message?: string } });
+  check("a refused view under --json is one AUTH_REQUIRED error record ahead of end, exit 2",
+    json.status === 2 && records.length === 2 && records[0]?.type === "error" && records[0].data.code === "AUTH_REQUIRED"
+      && records[0].data.message === sentence && records[1]?.type === "end" && json.exchanges.join() === "base ok,admin refused",
+    shown(json));
+  check("the error record's target names the space the refusal names",
+    records[0]?.target?.space === space, records[0]?.target);
 
-finish();
+  // A service refusal under --json, with telemetry on and pointed at this suite's intake: the
+  // command event carries the code and the fixed diagnostic, and the service's own reason, which
+  // names the owner and the grant row, reaches only the stream record the operator reads.
+  const telemetry = await runTelemetry(["watch", "--json", "--space", space], { SMOKE_USER_VIEW_MODE: "refused" });
+  const [event] = telemetry.events.filter((body) => body.event === "command");
+  check("a service-refused view under --json reports PERMISSION_DENIED and sends the fixed diagnostic, never the service's reason",
+    telemetry.status === 2 && /"code":"PERMISSION_DENIED"/.test(telemetry.stdout) && telemetry.stdout.includes("holds no admin scope")
+      && telemetry.exchanges.join() === "base ok,admin refused"
+      && event !== undefined && event.command === "watch" && event.outcome === "refused" && event.exitCode === 2
+      && event.errorCode === "PERMISSION_DENIED" && event.errorMessage === "the user-auth service refused the credential exchange"
+      && event.errorStack === null && !JSON.stringify(telemetry.events).includes("smokeowner")
+      && !JSON.stringify(telemetry.events).includes("smoke-owner") && !JSON.stringify(telemetry.events).includes("actor grant"),
+    { status: telemetry.status, stdout: telemetry.stdout.slice(0, 400), event, exchanges: telemetry.exchanges });
+
+  // The legacy commands with no structured output: the same refusal reaches the kernel as a
+  // classified failure, so they end with its report and exit 2, not one red line and exit 1.
+  const consoleRun = run(["console", "--plain", "--space", space]);
+  check("a refused admin view ends console with the AUTH_REQUIRED report, exit 2",
+    consoleRun.status === 2 && !consoleRun.stderr.startsWith("✗") && /Code:\s+AUTH_REQUIRED\n/.test(consoleRun.stderr)
+      && flat(consoleRun.stderr).includes(flat(sentence)) && consoleRun.exchanges.join() === "base ok,admin refused",
+    shown(consoleRun));
+
+  // `clean history` submits its purge over a dialed broker connection, so the dial observer is the
+  // purge boundary: a refused purger view that dials no broker submitted no purge request. The
+  // control grants the view and shows the same observation sees the purge dial that follows.
+  const cleanRun = run(["clean", "history", "--force", "--space", space], {}, true);
+  check("a refused purger view ends clean history with the AUTH_REQUIRED report, exit 2, and dials no broker",
+    cleanRun.status === 2 && cleanRun.stdout === "" && !cleanRun.stderr.startsWith("✗") && /Code:\s+AUTH_REQUIRED\n/.test(cleanRun.stderr)
+      && flat(cleanRun.stderr).includes(flat(sentence)) && cleanRun.exchanges.join() === "base ok,purger refused" && cleanRun.dials.length === 0,
+    shown(cleanRun));
+  const granted = run(["clean", "history", "--force", "--space", space], { SMOKE_USER_VIEW_MODE: "grant" }, true);
+  check("control: with the purger view granted, the same observation sees the purge dial",
+    granted.exchanges.join() === "base ok,purger ok" && granted.dials.length >= 1 && granted.status !== null,
+    shown(granted));
+
+  finish();
+} finally {
+  intake.closeAllConnections();
+  intake.close();
+  rmSync(home, { recursive: true, force: true });
+}

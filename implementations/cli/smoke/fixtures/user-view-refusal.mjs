@@ -15,8 +15,10 @@ import { cotalAuthProvider } from "@cotal-ai/auth";
 const idpUrl = "https://idp.example/api/auth";
 const mode = process.env.SMOKE_USER_VIEW_MODE ?? "signed-out";
 const trace = process.env.SMOKE_USER_TRACE;
+// The bearer's ids are NATS-safe tokens: the product validates owner and actor as one
+// [A-Za-z0-9_] segment before it dials, so a hyphen in them fails before any connection opens.
 const claims = Buffer.from(
-  JSON.stringify({ sub: "smoke-owner", act: { actor: "cli", lifecycleUid: "smoke-lifecycle-1" } }),
+  JSON.stringify({ sub: "smokeowner", act: { actor: "cli", lifecycleUid: "smoke_lifecycle_1" } }),
 ).toString("base64url");
 const note = (exchange, outcome) => {
   if (trace) appendFileSync(trace, `${exchange} ${outcome}\n`);
