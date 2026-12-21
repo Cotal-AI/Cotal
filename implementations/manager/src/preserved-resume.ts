@@ -1014,6 +1014,9 @@ export class PreservedResume {
         return { ok: false, error: `${connector.name} connector does not support exact-session continuation` };
 
       let launchOptions: Record<string, unknown> | undefined;
+      // Re-read from the persona, as launchOptions is: the retained record carries no stacks and a
+      // manifest launch has no slot for them, so a manifest seat relaunches without any.
+      let stacks: string[] | undefined;
       let exact = false;
       if (entry.launch.source.kind === "manifest") {
         const launchSource = entry.launch.source;
@@ -1039,6 +1042,7 @@ export class PreservedResume {
           const checked = loadTrustCheckedPersona(entry.launch.source.configPath, "agent");
           if (checked.refusal) return { ok: false, error: checked.refusal };
           launchOptions = checked.def.launchOptions;
+          stacks = checked.def.stacks;
         } catch (e) {
           return { ok: false, error: rejectionText(e) };
         }
@@ -1079,6 +1083,7 @@ export class PreservedResume {
           model: entry.launch.model,
           variant: entry.launch.variant,
           modes: entry.launch.modes,
+          stacks,
           launchOptions,
           resume: retainedSession ? undefined : entry.launch.forkSource,
           continueSession: exact ? undefined : retainedSession,

@@ -168,7 +168,7 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
       try {
         const shareTools = parseShareSelection(values["share-tools"]);
         connector.buildLaunch({
-          validateOnly: true, space, name: requestedName, role, model, variant, launchOptions,
+          validateOnly: true, space, name: requestedName, role, model, variant, stacks: definition.stacks, launchOptions,
           configPath: personaWrite === "none" && !blockedDefault ? path : undefined, modes,
           prompt: values.prompt, resume: values.resume, events: values.events || (!values["no-events"] && !!connector.eventChannel),
           mcpServers: connectorServers(config, harness, shareTools), mcpServersExclusive: shareTools !== undefined,

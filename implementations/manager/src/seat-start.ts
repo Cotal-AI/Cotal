@@ -400,6 +400,8 @@ export class SeatStart {
     let endpoints: EpCapability[] = [];
     let model = opts.model;
     let variant = opts.variant;
+    // The persona's skill stacks. A manifest launch has no slot for them, so its seats carry none.
+    let stacks: string[] | undefined;
     let launchOptions = opts.launchOptions;
     let prompt = opts.prompt;
     // The read set the persona and the overrides name, before `join` adds to it: what a saved copy keeps.
@@ -473,6 +475,7 @@ export class SeatStart {
       // reports the model ABSENT - a false "no model pinned" for a seat that has one.
       model = opts.model ?? def.model;
       variant = opts.variant ?? def.variant;
+      stacks = def.stacks;
       launchOptions = mergeLaunchOptions(def.launchOptions, opts.launchOptions);
     }
     // Resolved once for both branches, because this one list is granted, minted, recorded on the
@@ -607,7 +610,7 @@ export class SeatStart {
     if (onceRefused) return { ok: false, error: onceRefused };
     let reopenSession: string | undefined;
     try {
-      reopenSession = await this.prepareResume(connector, agent, { name: identityName, role, configPath, model, variant,
+      reopenSession = await this.prepareResume(connector, agent, { name: identityName, role, configPath, model, variant, stacks,
         modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
         eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
         ...hostFields,
@@ -982,6 +985,9 @@ export class SeatStart {
         configPath,
         model,
         variant, modes: opts.modes,
+        // Read from the persona the launch resolved, never from the file again: a relaunch path
+        // re-reads the file and carries its own list, so one launch has one answer.
+        stacks,
         launchOptions,
         // Fork an existing session into the mesh. Taken straight from `opts.resume` (the imperative
         // control arg), never from `opts.resolved` — so the manifest launch path carries no resume by

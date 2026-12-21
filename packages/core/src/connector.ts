@@ -96,6 +96,14 @@ export interface LaunchOpts {
    *  supports variants renders it in its host form; unsupported connectors fail loud rather than
    *  silently ignoring it. */
   variant?: string;
+  /** The skill stacks the launcher resolved from the persona's `stacks:` list. A connector points
+   *  its harness at the matching bundle FOR THIS LAUNCH, through the harness's own on-demand skill
+   *  loading, so the harness lists each skill's name and description and reads a body only when it
+   *  uses one. Nothing is copied into a person's own skill folders and nothing machine-global is
+   *  written. Absent or empty means none, which is what a persona that does not ask gets on every
+   *  harness. A connector that cannot load a stack per launch THROWS at {@link Connector.buildLaunch}
+   *  rather than starting a seat without it. */
+  stacks?: string[];
   /** The modes the launcher resolved, by {@link ModeInfo.id}: a boolean for a toggle, an option id
    *  for a choice. A manager launches only modes the connector's catalog lists for the model, so a
    *  connector renders them as given. A mode the launch does not name runs at the harness default.
