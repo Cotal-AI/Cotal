@@ -8,7 +8,7 @@
 import { patternsOverlap } from "@cotal-ai/core";
 import { holders, sourcesAt } from "./access-grants.js";
 import type { AccessCall, AccessInstance } from "./access-call.js";
-import { allowedChannelNames, channelNames, forbids, hittingForbidRules, ownerOf, principalKey, type FixpointObserver, type Records } from "./access-match.js";
+import { channelNames, forbids, hittingForbidRules, ownerOf, principalKey, type FixpointObserver, type Records } from "./access-match.js";
 import { readInput, readQueries, readRecords } from "./access-records.js";
 import { rowsFor } from "./access-rows.js";
 
@@ -179,14 +179,14 @@ export function compileChannelRows(input: ChannelRowsInput, subject: AccessPrinc
   const snapshot = readInput({ ...stored, queries: [] });
   const records: Records = { ...readRecords(snapshot), ...(observe === undefined ? {} : { observe }) };
   readQueries(records, [{ subject, action: "read", object: { kind: "channel", id: "any" } }]);
-  const names = channelNames(records), allowNames = allowedChannelNames(records);
+  const names = channelNames(records);
   const decideOne = (query: AccessQuery): AccessDecision => decide(records, query);
   const owner = ownerOf(records, subject);
   const open = (actor: string): boolean => !forbids(records, subject, "read", { kind: "channel", id: `events.${owner}.${actor}` });
-  const read = rowsFor(records, decideOne, subject, "read", allowNames, names);
+  const read = rowsFor(records, decideOne, subject, "read", names);
   return {
     read,
-    post: rowsFor(records, decideOne, subject, "post", allowNames, names),
+    post: rowsFor(records, decideOne, subject, "post", names),
     trustedReaderNames: sortedUnique([...read.exact, ...read.literals, ...read.patterns].filter(name => read.deny.some(deny => patternsOverlap(name, deny, records.pluginChannelsEnabled)))),
     eventActors: ownerActors.filter(open),
   };

@@ -1,8 +1,7 @@
-import { patternCovers } from "@cotal-ai/core";
 import { actionCovers, actionKey, isCall, isRegistered } from "./access-call.js";
 import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule, AccessSelector } from "./access-evaluator.js";
 import {
-  forbids, forbidsOver, isLive, objectKey, ownerOf, principalKey, principalObject, reachedBy, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
+  forbids, isLive, meetPattern, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
   type Eligible, type Records,
 } from "./access-match.js";
 
@@ -13,6 +12,9 @@ export type Holds = (who: AccessPrincipal) => boolean;
 export type Supplier = { readonly rule: AccessRule; readonly eligible: Eligible };
 
 const noTags: Eligible = () => false;
+
+/** The most channel patterns one compile builds rows from. */
+const CLOSURE_LIMIT = 256;
 
 function everyone(records: Records): AccessPrincipal[] {
   return [
@@ -154,36 +156,32 @@ export function payloadHolders(records: Records, object: AccessObject, owner: st
 }
 
 /** The pattern a selector names, or none. */
-export const selectorPattern = (which: AccessSelector): string | undefined => ("pattern" in which ? which.pattern : undefined);
+const selectorPattern = (which: AccessSelector): string | undefined => ("pattern" in which ? which.pattern : undefined);
 
 /** The pattern a rule supplies as a whole, or none for a rule with a channel-side condition or `same`. */
 export const uniformPattern = (rule: AccessRule): string | undefined => (rule.same === undefined ? selectorPattern(rule.which) : undefined);
 
-function coversPattern(records: Records, action: AccessAction, pattern: string): Supplied {
+/** The channel patterns the records name for the action, and every pattern that two of them share, so that each region where the records decide differently is a pattern of the list. Refuses a list longer than `CLOSURE_LIMIT`. */
+export function patternClosure(records: Records, action: AccessAction): string[] {
   const plugin = records.pluginChannelsEnabled;
-  const covers = (supplied: string | undefined): boolean => supplied !== undefined && patternCovers(supplied, pattern, plugin);
-  return (who, holds) =>
-    supplyingGrants(records, holds, who, action).some(grant => covers(selectorPattern(grant.which)))
-    || supplyingRules(records, holds, who, action).some(({ rule }) => covers(uniformPattern(rule)));
+  const named = new Set<string>();
+  for (const grant of records.grants) if (actionCovers(grant.action, action)) addPattern(named, selectorPattern(grant.which));
+  for (const rule of records.rules) if (actionCovers(rule.action, action)) addPattern(named, uniformPattern(rule));
+  const closure = [...named].sort();
+  for (let i = 0; i < closure.length; i++) {
+    for (let j = 0; j < i; j++) {
+      const meet = meetPattern(closure[i], closure[j], plugin);
+      if (meet !== undefined && !closure.includes(meet)) closure.push(meet);
+      if (closure.length > CLOSURE_LIMIT) throw new Error(`channel row compile: more than ${CLOSURE_LIMIT} channel patterns`);
+    }
+  }
+  return closure.sort();
 }
 
-/**
- * The principals that hold `action` on every channel under `pattern`. A principal a forbid reaches
- * anywhere under it holds none of it, except `except` and the entities of its start chain, whose
- * forbids lower to deny rows of `except` and do not narrow its pattern rows.
- */
-export function patternHolders(records: Records, action: AccessAction, pattern: string, except: AccessPrincipal): ReadonlySet<string> {
-  const keep = new Set(reachedBy(records, except).map(principalKey));
-  const candidates = everyone(records).filter(who => keep.has(principalKey(who)) || !forbidsOver(records, who, action, pattern));
-  return fixpoint(candidates, coversPattern(records, action, pattern));
-}
-
-/** What gives a principal `action` somewhere: its supplying grants and rules, read against everyone who holds any of it. */
-export function sourcesOf(records: Records, action: AccessAction, who: AccessPrincipal): { grants: AccessBaseGrant[]; rules: Supplier[] } {
-  const some = fixpoint(everyone(records), (principal, holds) =>
-    supplyingGrants(records, holds, principal, action).length > 0 || supplyingRules(records, holds, principal, action).length > 0);
-  const holds: Holds = principal => some.has(principalKey(principal));
-  return { grants: supplyingGrants(records, holds, who, action), rules: supplyingRules(records, holds, who, action) };
+function addPattern(into: Set<string>, pattern: string | undefined): void {
+  if (pattern === undefined) return;
+  into.add(pattern);
+  if (into.size > CLOSURE_LIMIT) throw new Error(`channel row compile: more than ${CLOSURE_LIMIT} channel patterns`);
 }
 
 /** The grants and rules that give `who` the action on this one object, read against the holders `evaluateAccess` finds for it. */

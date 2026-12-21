@@ -131,7 +131,7 @@ export function spawnerOf(records: Records, principal: AccessPrincipal): AccessP
 }
 
 /** The principal and, for an agent, every entity in its recorded start chain, however they have since changed. */
-export function reachedBy(records: Records, subject: AccessPrincipal): AccessPrincipal[] {
+function reachedBy(records: Records, subject: AccessPrincipal): AccessPrincipal[] {
   if (subject.kind === "person") return [subject];
   if (subject.kind === "agent") {
     const chain = chainOf(records, subject.agentUid);
@@ -173,37 +173,28 @@ export function hittingForbidRules(records: Records, subject: AccessPrincipal, a
   return forbidRules(records, subject, action).filter(forbid => forbidHits(records, forbid, object)).map(({ rule }) => rule);
 }
 
-function namesIn(records: Records, rules: readonly AccessRule[]): string[] {
+/** Every concrete channel name the records mention: tagged, or named by an ID, a forbid's included. These are the names a tag condition or `same` can match, whether or not a channel exists. */
+export function channelNames(records: Records): string[] {
   const names = new Set<string>();
   for (const list of records.assignments.values())
     for (const assignment of list) if (assignment.object.kind === "channel") names.add(assignment.object.id);
   const named = (which: AccessSelector): void => {
     if (which.kind === "channel" && "id" in which && typeof which.id === "string") names.add(which.id);
   };
-  for (const rule of rules) named(rule.which);
+  for (const rule of records.rules) named(rule.which);
   for (const grant of records.grants) named(grant.which);
   return [...names].sort();
 }
 
-/** Every concrete channel name the records mention: tagged, or named by an ID, a forbid's included. These are the names a tag condition or `same` can match, whether or not a channel exists. */
-export function channelNames(records: Records): string[] {
-  return namesIn(records, records.rules);
-}
-
-/** The names of `channelNames` without those only a forbid names, so a forbid never adds a name that an allow row can come from. */
-export function allowedChannelNames(records: Records): string[] {
-  return namesIn(records, records.rules.filter(rule => rule.effect === "may"));
-}
-
-/** Does the forbid reach some channel under `pattern`? A pattern with no channel-side condition decides it alone; any other form is read through the names the records mention. */
-function forbidOverlaps(records: Records, forbid: ForbidRule, pattern: string): boolean {
-  const { which, same } = forbid.rule;
-  if ("pattern" in which && same === undefined) return patternsOverlap(which.pattern, pattern, records.pluginChannelsEnabled);
-  return channelNames(records).some(name =>
-    channelInAllow([pattern], name, records.pluginChannelsEnabled) && forbidHits(records, forbid, { kind: "channel", id: name }));
-}
-
-/** Does a stored forbid applicable to `who` reach some channel under `pattern`? */
-export function forbidsOver(records: Records, who: AccessPrincipal, action: AccessAction, pattern: string): boolean {
-  return forbidRules(records, who, action).some(forbid => forbidReaches(records, forbid) && forbidOverlaps(records, forbid, pattern));
+/** The one pattern that matches the channels both patterns match, or undefined when they share none. */
+export function meetPattern(a: string, b: string, pluginChannelsEnabled: boolean): string | undefined {
+  if (!patternsOverlap(a, b, pluginChannelsEnabled)) return undefined;
+  const x = a.split("."), y = b.split("."), out: string[] = [];
+  for (let i = 0; ; i++) {
+    const left = x[i], right = y[i];
+    if (left === undefined || right === undefined) return out.join(".");
+    if (left === ">") return [...out, ...y.slice(i)].join(".");
+    if (right === ">") return [...out, ...x.slice(i)].join(".");
+    out.push(left === "*" ? right : left);
+  }
 }
