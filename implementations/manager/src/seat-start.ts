@@ -988,8 +988,9 @@ export class SeatStart {
         configPath,
         model,
         variant, modes: opts.modes,
-        // Read from the persona the launch resolved, never from the file again: a relaunch path
-        // re-reads the file and carries its own list, so one launch has one answer.
+        // Read from the persona the launch resolved, never from the file again, so one launch has
+        // one answer. A resume and a wake read the names from the file again, an in-place restart
+        // takes them from this launch's record, and each resolves them to bundle roots again.
         stacks,
         launchOptions,
         // Fork an existing session into the mesh. Taken straight from `opts.resume` (the imperative

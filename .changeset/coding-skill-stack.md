@@ -16,9 +16,9 @@ A persona can ask its harness to load a bundled stack of agent skills for its ow
 
 An agent file takes a new `stacks:` list, and the one stack shipped today is `coding`: 17 skills for
 tracing, designing, building, fixing, reviewing, migrating, releasing and handing over a change. The
-launcher carries the list from the persona to the connector, and every relaunch path rebuilds it, so
-a seat keeps its stacks across restart, resume, wake and upgrade. An agent whose persona names no
-stack gets none, whichever harness it runs on.
+launcher carries the list from the persona to the connector, and every relaunch path resolves it
+again, so a seat keeps its stacks across restart, resume, wake and upgrade. An agent whose persona
+names no stack gets none, whichever harness it runs on.
 
 Each harness loads the stack through its own on-demand skill loading, which lists a skill's name and
 description and reads its body only when the agent uses it: Claude Code takes a second plugin
@@ -35,5 +35,7 @@ launch resolve each name to that bundle before calling a connector, so built-in 
 connectors receive the same absolute bundle root without looking for data beside their own bundle.
 
 A manifest launch and an inline persona record carry no stacks: both are closed records with no
-field for them. A `stacks` list in a `cotal_persona` prompt's frontmatter is saved to the catalog and
-reaches a later spawn of that persona by name.
+field for them. A `stacks` list in the prompt frontmatter of a new `cotal_persona` definition is saved
+to the catalog and reaches a later spawn of that persona by name. A redefinition keeps the stored
+list whatever its prompt says, as it keeps the stored grants, so a saved persona's stacks change
+only in its file on the Manager's host.

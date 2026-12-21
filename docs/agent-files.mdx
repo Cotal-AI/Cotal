@@ -171,7 +171,7 @@ A definer can grant only channels, capabilities and endpoint commands it holds. 
 On a redefine, pass lists within your grant to replace saved lists. To clear all reads, pass both `subscribe: []` and `allowSubscribe: []`. To clear all posts, pass `allowPublish: []`.
 An open mesh does not check grants. A static operator's control credential and a local user-auth definer with `admin` are exempt from the bound. A manager whose user authority is hosted refuses any channel or capability grant in the definition.
 A wire save drops `launchOptions` from both the prompt and the saved definition. Set options on the spawn, or have an operator set them in a local persona file on the manager host.
-A `stacks` list in the prompt's frontmatter is kept in the saved definition, and a redefinition that says nothing about it keeps the stored list. A later spawn of that persona by name loads the stack. The define-persona reply and `cotal_personas` do not report the saved list yet.
+A `stacks` list in the prompt's frontmatter of a new definition is kept in the saved definition, and a later spawn of that persona by name loads the stack. A redefinition keeps the stored list whatever its prompt says, as it keeps the stored grants. To change a saved persona's stacks, an operator edits its file on the manager host. The define-persona reply and `cotal_personas` do not report the saved list yet.
 A per-user auth mesh refuses a definition that names `endpoints`, `[]` included.
 `owner` has no tool argument, and prompt frontmatter cannot grant capabilities or endpoint commands or claim ownership.
 A new definition records a signed-in creator or one of the manager's own seats as owner. Other static-space definitions remain operator-owned.

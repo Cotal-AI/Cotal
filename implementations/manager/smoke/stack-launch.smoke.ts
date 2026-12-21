@@ -53,7 +53,7 @@ registry.register({
   name: "smoke-stacks",
   requires: ["node"],
   // A seat whose connector can continue its session keeps a restart record, which is what an
-  // in-place relaunch re-uses.
+  // in-place relaunch starts from. `smoke:manager-supervise-restart` drives that relaunch.
   supportsSessionContinuation: true,
   buildLaunch: (o) => { lastOpts = o; return { command: "true", args: [], env: {} }; },
 } as Connector);
@@ -82,11 +82,11 @@ registry.register({
     reply.ok === true && j(lastOpts?.stacks) === j(resolveSkillStacks("smoke-stacks", ["coding"])), { reply, stacks: lastOpts?.stacks });
 }
 
-// 4 — an in-place relaunch re-uses the launch the spawn recorded, so the seat keeps its stacks.
+// 4 — the spawn records its launch, and an in-place relaunch resolves the recorded stack names again.
 {
   const recorded = (mgr as unknown as { agents: Map<string, { restart?: { opts: LaunchOpts } }> }).agents;
   const coder = [...recorded.values()].find((a) => a.restart?.opts.stacks !== undefined);
-  check("the seat's restart record carries the stacks its relaunch rebuilds the launch from",
+  check("the seat's restart record carries the stacks whose names an in-place relaunch resolves again",
     j(coder?.restart?.opts.stacks) === j(resolveSkillStacks("smoke-stacks", ["coding"])), coder?.restart?.opts.stacks);
   const greeter = [...recorded.entries()].find(([name]) => name.startsWith("greeter"))?.[1];
   check("and the seat that asked for none records a launch with none", greeter?.restart !== undefined && greeter.restart.opts.stacks === undefined, greeter?.restart?.opts);
