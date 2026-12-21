@@ -1,8 +1,9 @@
 /**
  * Put a split folder's delivery record back on the process that serves it.
  *
- * The reconcile pass of `cotal update` carries this step over its local roots. It does not run on
- * Windows or on the `--self` returns that find nothing newer.
+ * The reconcile pass of `cotal update` carries this step over its local roots, on every run that
+ * reaches the pass with its extensions current, the background updater's included. It does not run
+ * on Windows or on a `--self` run that returns before the pass.
  *
  * It acts only after reading a gone stack delivery member, a matching live plain-process pin and
  * this machine's stack registration for the same broker, then reading all three again under the

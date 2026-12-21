@@ -21,10 +21,12 @@ that folder reports what is wrong there. The repair never changes the update's o
 
 Two paths return before that pass and therefore run no repair. Windows returns before it, and the
 cut that made this state has always sat below that return, so no version ran the cut on Windows and
-no folder there holds the state. A `cotal update --self` that finds no newer version returns before
-it as well, which is the path a background auto-update takes when there is nothing to install, and
-the repair is kept off it so a background timer never stops or starts a delivery daemon. A run that
-says `No connector reconciliation was run.` ran no repair either.
+no folder there holds the state. A `cotal update --self` that finds no newer version and has
+nothing to reconcile returns before it as well, and a run that says `No connector reconciliation
+was run.` ran no repair either. An update that reaches the pass and brings its extensions current
+runs the repair. That includes a `cotal update --self` with something to reconcile and the
+background auto-update, which can therefore stop a plain delivery daemon and start the stack's
+delivery member in a split folder.
 
 The repair holds the root's whole-stack lock while it stops the daemon and starts the member, so it
 never interleaves with `cotal up`, `cotal down` or a restore on the same folder. It repairs a folder

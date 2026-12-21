@@ -89,11 +89,12 @@ update stops the plain daemon and starts the stack's delivery member through the
 
 Two paths through `cotal update` return before the reconcile pass, so they run no repair. Windows
 returns before it, and the release that made this state never ran on Windows, so no folder there
-holds it. A `cotal update --self` that finds no newer version returns before it as well, which is
-the path a background auto-update takes when there is nothing to install, and the repair is kept
-off that path so a background timer never stops or starts a delivery daemon. A run that says
-`No connector reconciliation was run.` ran no repair either. Running `cotal update` in the folder
-reaches the reconcile pass.
+holds it. A `cotal update --self` that finds no newer version and has nothing to reconcile returns
+before it as well, and a run that says `No connector reconciliation was run.` ran no repair either.
+An update that reaches the pass and brings its extensions current runs the repair. That includes a
+`cotal update --self` with something to reconcile and the background auto-update, which can
+therefore stop a plain delivery daemon and start the stack's delivery member in a split folder.
+Running `cotal update` in the folder reaches the reconcile pass.
 
 The step can print three lines:
 

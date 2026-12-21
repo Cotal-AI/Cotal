@@ -913,9 +913,9 @@ async function reconcileCurrent(
   // same local roots, because the state it repairs outlives the cut that made it and the cut does
   // not run again. It never decides the update's outcome.
   //
-  // Not on the `--self` returns above that find nothing newer. Those ran no reconciliation and say
-  // so, and they are the path the background auto-update timer takes when there is nothing to
-  // install; a timer must not stop and start a delivery daemon.
+  // Not on the `--self` returns above that find nothing newer and reconcile nothing. Those say so.
+  // A `--self` run that does reach this pass runs the repair like any other, and that includes the
+  // background updater when it has something to install or reconcile.
   //
   // Not on Windows, which returns above this. The state is made by the legacy Manager cutover, and
   // that call has sat below the Windows return since the cutover was added in 468a21cd, which is
