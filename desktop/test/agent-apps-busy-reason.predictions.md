@@ -253,3 +253,53 @@ skips. The earlier revision was +11, and B2r adds one test.
 | B2a, B2f, B3: "asks the window to say the reason" | test (unchanged) | they assert the host's recorded calls |
 | R1: "the press path makes the live region say the same reason again, and the plain path does not" | test (unchanged) | 3 pressed, 0 plain |
 | the header: "B2k and R1 drive the real announcer module" | test | B2k, B2r and R1 import `announceIn`; the header names all three |
+
+## Revision: the promise says what the mechanism does (written before the change, not run)
+
+### The rule, as `announceIn` keeps it
+
+A press either writes the reason at once (when the region holds another sentence) or empties the region and writes the reason
+at the next animation frame (when it already holds it). Either way it leaves an entry until that frame. Every further press for
+the same reason before the next animation frame finds the entry and adds nothing, so those presses are said once. A press after
+that frame says the reason again.
+
+That is a rule about animation frames, not about time. Two presses less than one refresh interval apart that fall on either
+side of a frame are two announcements. The earlier wording ("presses closer together than one animation frame", "closer
+together than one screen refresh", "less than a frame apart") promised a duration the mechanism does not keep. It is
+withdrawn here, and the earlier revisions that use it are superseded by this one.
+
+### What changes
+
+No code line changes. Only these words do:
+
+- The changeset loses "Presses closer together than one screen refresh are said once." and keeps "That action can still be
+  pressed: a click, Enter or Space says why it waits and starts nothing."
+- `announcer.ts`, the `pending` doc and the `announceIn` doc, and `agent-apps.ts`'s `AgentAppsHost.announce` doc say: "Presses
+  before the next animation frame are said once, and a press after it says the reason again."
+- The test file header says B2k, B2r and R1 drive the real announcer, where presses before the next animation frame are said
+  once.
+- B2k: `B2k: from another sentence, two presses in separate tasks before the next frame are said once, and a press after it again`.
+- B2r: `B2r: from the reason already shown, two presses before the next frame are said once, with a frame between them twice,
+  and neither sends anything`.
+
+The assertion messages, the cells and their literals do not change.
+
+### Totals
+
+`COUNT busy_reason rows=11 wrong=0`, `COUNT busy_reason_kinds rows=5 wrong=0`, as before. The desktop suite keeps its counts at
+the same base: main's own plus 12 tests and plus 12 passes, the same skips.
+
+### Sentence map
+
+| Sentence | Where | The line that makes it true |
+| --- | --- | --- |
+| "the sentence a press last asked for, until the next animation frame: a write still waiting for that frame, or a mark left by a write made at once" | `announcer.ts` `pending` doc | `pending.set(…, requestAnimationFrame(() => { pending.delete(region); … }))`, in both branches |
+| "Presses before the next animation frame are said once, and a press after it says the reason again." | `announcer.ts` `pending` and `announceIn` docs; `agent-apps.ts` host doc | `if (waiting?.message === message) return;` while the entry stands; the frame's `pending.delete(region)` ends it, so the next press takes the write or the empty-and-rewrite path |
+| "a different message cancels the frame and is written at once" | `announceIn` doc | `cancelAnimationFrame(waiting.frame)`, then `region.textContent = message` |
+| "That action can still be pressed: a click, Enter or Space says why it waits and starts nothing." | changeset | a click: B2a, B2f, B2k, B2r, B3; Enter and Space: native activation on the enabled button, and the real-window check |
+| B2k's name | test | two presses with a macrotask between, before `fire()`: once; one more press after `fire()`: twice |
+| B2r's name | test | no frame between the presses: once; `await live.frame()` between them: twice; requests `[]` |
+| the header | test | B2k, B2r and R1 import `announceIn` |
+
+The word "refresh" stays where it names a status refresh, not a time ("a notice that a refresh repeats is not spoken again",
+`announcer.ts`), and in the host and panel code it names the list read. Neither is a time claim.
