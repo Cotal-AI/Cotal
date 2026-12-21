@@ -600,3 +600,44 @@ The mechanism does not change, and no cell is added.
 ### Totals
 
 `COUNT bridge_no_service rows=23 wrong=0`, and every other count as before. No code line changes.
+
+## Revision 10: `during_action` proves it read the mark while busy (written before the change, not run)
+
+### What the row did not prove
+
+B5 `during_action` returned true when the sign-in sent `install`, the page still showed the restart wait, and it did not show
+the update as done. It never checked that a status read carrying the mark happened during the action. A sign-in that sent
+`install` and then made no status read would still have passed.
+
+### The reads, by the code path
+
+`marked` is set true just before `a.click("login")`. The click submits the login form (`main.ts:2231`), which runs the sign-in
+inside `action()`, where `busy` is set at `main.ts:2206`. The window is not ready (every status read is refused), so the sign-in
+takes `if (!ready) { await startService(); await refresh(); … }` (`main.ts:2238`):
+
+1. `startService()` sends `install` (`main.ts:2357`). The harness answers it; nothing reads the mark.
+2. `request` on `install` starts `refreshOwnership()` without waiting for it (`main.ts:1636`), which sends `about`. It reads no
+   status.
+3. `refresh()` sends `status` (`main.ts:2130`). The harness refuses it with `NOT_RUNNING` and calls `statusErrorDetail`, which
+   returns the mark. **This is the one marked read**, made while `busy` is true.
+4. `ready` is still false, so the sign-in throws "The background service is not ready." before any `login` request.
+
+So the requests after `marked` is set are exactly `install`, `about`, `status`, and `statusErrorDetail` returns the mark exactly
+once. Both happen before `await a.click("login")` resolves, and nothing ticks between that and the row's return.
+
+### The row now
+
+It counts the calls to `statusErrorDetail` that return the mark, and finds the first `status` request after the first
+`install` request among the requests sent after `marked` is set. It returns true only when:
+
+- the marked reads are exactly 1;
+- a `status` request comes after the `install` request;
+- and its three earlier terms hold (the wait was shown before, it is still shown, and "Updated to Cotal 0.214.1." is not).
+
+It prints `  COUNT during_action marked_reads=1 status_after_install=true`.
+
+### Controls and totals
+
+The row's companions in the same cell are its controls: `no_service`, where a mark read outside an action shows the update as
+done; and `installed` and `absent`, where a read with no mark keeps the wait. The cell stays `rows: 8, wrong: []`. No product
+code changes, and the desktop totals are unchanged.
