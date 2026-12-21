@@ -265,6 +265,11 @@ lookup leaves the notice pending for broker redelivery. Ordinary text messages s
 The connector acknowledges a durable message at its integration's handoff boundary.
 For Claude hooks, a clean stdout-write receipt commits the batch. That receipt proves OS acceptance, not that the model read or applied it.
 See [Hook acknowledgement](claude-connector-reference.mdx#hook-acknowledgement).
+After each read disposition commits, `MeshAgent` emits `read-committed`. Its payload carries the
+wire ids whose acknowledgements committed and, in a separate list, ids confirmed as handed over
+after they left the bounded inbox. It carries no body, sender or minted receive key. A failed
+acknowledgement and an overflow eviction emit nothing. The event is passive: listener failures do
+not alter the drain or stop another listener.
 An overflowing local inbox leaves evicted directed messages unacknowledged for broker redelivery after the acknowledgement wait.
 The [inbox bounds reference](claude-connector-reference.mdx#inbox-bounds) defines eviction order and protected in-flight items.
 

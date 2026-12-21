@@ -45,6 +45,7 @@ import type { TurnImageStore } from "./turn-image-store.js";
 import type { PromptDesk } from "./prompt-desk.js";
 import { pluginMentionPointer } from "./agent-inbox-model.js";
 import { AgentInbox, deliveryNoticeOf, type InboxItem, type InboxSnapshot, type InboxScope, type ExactDrainResult, type RecallMark } from "./agent-inbox.js";
+import { emitReadCommitted } from "./read-committed-event.js";
 import { applyAgentHandoff, exportAgentHandoff } from "./agent-handoff.js";
 import { AgentSupervision } from "./agent-supervision.js";
 import { AgentChannels } from "./agent-channels.js";
@@ -76,8 +77,7 @@ import {
 export { AUTOMATIC_QUEUE_STALL_MS, CONNECT_GRACE_MS, EVENTS_META_KEY, personalAgentOptions } from "./agent-support.js";
 export type { ConnectionState, Correlation, MeshAgentOptions, NativeTurnParticipationLease, RosterRead } from "./agent-support.js";
 export { afterRecallMark, MAX_INBOX } from "./agent-inbox.js";
-export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice } from "./agent-inbox.js";
-
+export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice, ReadCommittedEvent } from "./agent-inbox.js";
 // Attention modes + per-channel overrides are defined in core (they're published in presence now);
 // re-exported so connector consumers keep importing them from `@cotal-ai/connector-core`.
 export type { AttentionMode, ChannelMode };
@@ -112,6 +112,7 @@ export class MeshAgent extends EventEmitter {
     transportConnected: () => this._transportConnected,
     connected: () => this._connected,
     emit: (event, item) => this.emit(event, item),
+    readCommitted: (event) => emitReadCommitted(this, event),
     warning: (error) => this.handleEndpointWarning(error),
     noteDirected: (item) => this.noteDirected(item),
     replyExcerpt: (message, kind) => this.messaging.replyExcerpt(message, kind),
@@ -568,7 +569,6 @@ export class MeshAgent extends EventEmitter {
   private agentEndpointOpened = false;
   private eventStartupChecked = false;
   private eventPlaneBlocked?: string;
-
   private async connectLoop(retryMs: number): Promise<void> {
     while (!this._stopping && !this._connected) {
       try {

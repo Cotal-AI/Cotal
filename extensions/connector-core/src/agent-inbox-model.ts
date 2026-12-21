@@ -19,6 +19,7 @@ export interface AgentInboxDeps {
    *  itself, and is false from a rebuild's start until its bind completes. */
   connected: () => boolean;
   emit: (event: "incoming" | "mention-wake", item: InboxItem) => void;
+  readCommitted: (event: ReadCommittedEvent) => void;
   warning: (error: Error) => void;
   noteDirected: (item: InboxItem) => void;
   replyExcerpt: (message: CotalMessage, kind: InboxItem["kind"]) => InboxItem["replyExcerpt"];
@@ -84,6 +85,14 @@ export interface InboxSnapshot {
   unread: number;
   /** Oldest buffered rows, copied without receive/ack handles. */
   items: InboxItem[];
+}
+
+/** Wire message ids whose inbox read disposition committed. Acked ids and confirmed handoffs that
+ *  were no longer buffered are separate; neither list contains message bodies, senders or minted
+ *  receive keys. One event reports one disposition at the time it commits. */
+export interface ReadCommittedEvent {
+  readonly committedIds: readonly string[];
+  readonly handedOverIds: readonly string[];
 }
 
 /** An inbox entry: the normalized message plus its JetStream ack handle. */

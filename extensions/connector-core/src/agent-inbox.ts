@@ -4,12 +4,12 @@ import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
+import { readCommittedEvent } from "./read-committed-event.js";
 import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, RecallMark, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
 import type { AgentInboxHandoffState } from "./agent-handoff.js";
 import { hasPluginRoot as reserved, ROUTING_UNKNOWN } from "./agent-channels.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
-export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice } from "./agent-inbox-model.js";
-
+export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice, ReadCommittedEvent } from "./agent-inbox-model.js";
 /** Session-local inbox, delivery ownership, attention policy and focus recall. */
 export class AgentInbox {
   constructor(private readonly deps: AgentInboxDeps) {}
@@ -77,7 +77,6 @@ export class AgentInbox {
   clearOmittedChannelPosts(seen: number): void {
     this.omittedChannelCount -= seen;
   }
-
   /** Role requests delivered on an auth mesh whose take is not recorded for the copy held (SPEC §8.1).
    *  They count toward a wake and are never shown: {@link takeChosen} asks the delivery daemon to
    *  record the take of each one a host chose to show, and a recorded one moves to {@link inbox}. */
@@ -103,6 +102,7 @@ export class AgentInbox {
     committed: (p) => {
       this.markHandled(p.item.id, p.pullOnly);
       this.evictedClassifications.delete(p.item.id);
+      if (p.item.id !== "") this.deps.readCommitted(readCommittedEvent("committed", p.item.id));
     },
   });
   /** Receive-time classes for the most recently evicted ambient channel IDs. */
@@ -187,7 +187,6 @@ export class AgentInbox {
   /** Channels whose incomplete recall has already been SHOWN TO A READER in this focus episode.
    *  Cleared wherever `focusRecallUnsafeChannels` is, so a fresh focus says it again. */
   private droppedShown = new Set<string>();
-
   /** The channels of `droppedChannels` a reader has not been told about yet this focus episode,
    *  marking them told. The warning rendered from this list says the same sentence whatever caused
    *  the gap, so naming a channel twice adds nothing a reader can act on, and a plugin channel now
@@ -1057,6 +1056,7 @@ export class AgentInbox {
       } else if (!id.startsWith(`${this.recvKeySecret}.`)) {
         this.markHandled(id, pullOnly.get(id) ?? false);
         this.evictedClassifications.delete(id);
+        this.deps.readCommitted(readCommittedEvent("handed-over", id));
       }
     }
     return {
