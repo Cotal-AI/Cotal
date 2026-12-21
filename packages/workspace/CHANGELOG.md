@@ -1,5 +1,17 @@
 # @cotal-ai/workspace
 
+## 0.218.0
+
+### Patch Changes
+
+- 8097574: Cotal can update and remove declared agent apps through the enrolled account's background service.
+  
+  Updates and removals use only maker procedures cached with the connector. Cotal records its own verified installs before allowing removal and checks the resulting state and version after every change.
+- Updated dependencies [d71a2aa]
+- Updated dependencies [8097574]
+  - @cotal-ai/core@0.218.0
+  - @cotal-ai/owner-session@0.218.0
+
 ## 0.217.0
 
 ### Minor Changes

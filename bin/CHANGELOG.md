@@ -1,5 +1,32 @@
 # cotal-ai
 
+## 0.218.0
+
+### Patch Changes
+
+- 9b38286: In the desktop app's Agent apps, while another app installs, updates, signs in or sets up chats, each other app's action now says on its row what it is waiting for. That action can still be pressed: a click, Enter or Space says why it waits and starts nothing.
+- 2ec602e: Builds the desktop app again. The Windows desktop build of 0.217.0 stopped at a check of the bundled skill files.
+- 5eab8a7: On Linux, only root can open the app's system updater install lock now, so other users on the computer can no longer hold it to stall updates. An existing lock file, whoever owned it, is made root's and narrowed the next time the updater runs, and so is one that an updater from before this change creates while the new one starts. Someone who opened it before the updater narrowed it, even while that run was starting, can keep holding it until they close it or the computer restarts. After that, no other user can open it. This holds while the updater's folder is root's and closed to other users, as the app creates it. If something other than a regular file is at the lock's path, or the lock can't be made root's own, the updater stops there: no update starts and no setting changes.
+- 4c258b9: On Linux with the `.deb` package, an update now waits up to five minutes when another software update is running. If that update is still running, this update stops without installing, says so, and doesn't pause later updates.
+- 8097574: Cotal can update and remove declared agent apps through the enrolled account's background service.
+  
+  Updates and removals use only maker procedures cached with the connector. Cotal records its own verified installs before allowing removal and checks the resulting state and version after every change.
+- Updated dependencies [66c2638]
+- Updated dependencies [d71a2aa]
+- Updated dependencies [8097574]
+- Updated dependencies [290141e]
+  - @cotal-ai/auth@0.218.0
+  - @cotal-ai/connector-core@0.218.0
+  - @cotal-ai/core@0.218.0
+  - @cotal-ai/workspace@0.218.0
+  - @cotal-ai/cli@0.218.0
+  - @cotal-ai/manager@0.218.0
+  - @cotal-ai/delivery@0.218.0
+  - @cotal-ai/registry@0.218.0
+  - @cotal-ai/runtime@0.218.0
+  - @cotal-ai/owner-session@0.218.0
+  - @cotal-ai/seat@0.218.0
+
 ## 0.217.0
 
 ### Patch Changes

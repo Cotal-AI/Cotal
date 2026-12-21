@@ -1,5 +1,14 @@
 # @cotal-ai/core
 
+## 0.218.0
+
+### Patch Changes
+
+- d71a2aa: Connector event emitters now refuse startup when a principal subject record is behind its thread log, before another frame can freeze or publish. The refusal names both positions and the supported recovery choices.
+- 8097574: Cotal can update and remove declared agent apps through the enrolled account's background service.
+  
+  Updates and removals use only maker procedures cached with the connector. Cotal records its own verified installs before allowing removal and checks the resulting state and version after every change.
+
 ## 0.217.0
 
 ### Minor Changes

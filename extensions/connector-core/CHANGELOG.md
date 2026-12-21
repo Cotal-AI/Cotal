@@ -1,5 +1,11 @@
 # @cotal-ai/connector-core
 
+## 0.218.0
+
+### Patch Changes
+
+- d71a2aa: Connector event emitters now refuse startup when a principal subject record is behind its thread log, before another frame can freeze or publish. The refusal names both positions and the supported recovery choices.
+
 ## 0.217.0
 
 ### Minor Changes

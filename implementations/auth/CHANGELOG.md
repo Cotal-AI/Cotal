@@ -1,5 +1,20 @@
 # @cotal-ai/auth
 
+## 0.218.0
+
+### Minor Changes
+
+- 290141e: Revoking a service owner’s or delegate’s interactive grant now ends the appointment even if the person rejoins with the same lifecycle UID. Refreshing an uninterrupted grant keeps the appointment. Upgrade grant writers and the host together. Refresh older active grants without changing their UIDs or permissions, then have owners withdraw and replace earlier appointments. Those appointments lack proof of continuity and return 403 on use.
+
+### Patch Changes
+
+- 66c2638: The auth package has pure reads that decide whether a person's membership admits a principal, whether an open policy change fences a principal's credential release, and whether a bound agent link is still pending. Each read takes values and returns an answer that names the failure a refusal prevents. The link authority exports firstIdentity so the pending-link read applies the same record test as the first-link fence. Nothing calls these reads yet, so no grant, credential or reply changes.
+- Updated dependencies [d71a2aa]
+- Updated dependencies [8097574]
+  - @cotal-ai/core@0.218.0
+  - @cotal-ai/workspace@0.218.0
+  - @cotal-ai/lang@0.218.0
+
 ## 0.217.0
 
 ### Patch Changes
