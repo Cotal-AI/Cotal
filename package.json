@@ -1172,6 +1172,7 @@
     "smoke:tag-store": "tsx implementations/auth/smoke/tag-store.smoke.ts",
     "smoke:tag-store-proposal": "tsx implementations/auth/smoke/tag-store-proposal.smoke.ts",
     "smoke:tag-store-records": "tsx implementations/auth/smoke/tag-store-records.smoke.ts",
+    "smoke:tag-store-policy-head": "tsx implementations/auth/smoke/tag-store-policy-head.smoke.ts",
     "smoke:tag-store-admission": "tsx implementations/auth/smoke/tag-store-admission.smoke.ts",
     "smoke:channel-tag-join": "tsx implementations/auth/smoke/channel-tag-join.smoke.ts",
     "smoke:channel-tag-broker-restart": "tsx implementations/auth/smoke/channel-tag-broker-restart.smoke.ts",
