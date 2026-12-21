@@ -2687,16 +2687,14 @@ async function settingsAction(body: Request): Promise<void> {
     if (body.op === "update-policy") {
       if (linuxManagedUpdater()) {
         const parsed = parseLinuxUpdatePolicy(result);
-        if (!parsed) throw "request-unconfirmed";
+        if (!parsed || (parsed.policy !== "on" && parsed.policy !== "off")) throw "request-unconfirmed";
         linuxPolicy = parsed.policy;
         linuxSchedule = parsed.schedule;
         autoUpdates = parsed.policy === "on" ? true : parsed.policy === "off" ? false : "unreadable";
         notifyUpdates = parsed.notify;
         linuxRequestUnconfirmed = false;
-        // The summary reads the policy from the update view's own copy. The native side fills that copy with the same policy
-        // read this answer comes from, and nothing else in the view depends on it, so a known policy is what a new view would
-        // carry. An unknown answer leaves the view's last confirmed copy as it was.
-        if (appUpdate && (parsed.policy === "on" || parsed.policy === "off")) appUpdate = { ...appUpdate, policy: parsed.policy };
+        // The summary reads the update view's own copy of the policy, so it is given the policy the updater has just confirmed.
+        if (appUpdate) appUpdate = { ...appUpdate, policy: parsed.policy };
       } else if (body.notify !== undefined) {
         if (typeof result.notify !== "boolean") throw new Error("The update notification preference is unavailable.");
         notifyUpdates = result.notify;
