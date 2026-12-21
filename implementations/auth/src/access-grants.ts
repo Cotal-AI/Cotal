@@ -2,7 +2,7 @@ import { patternCovers } from "@cotal-ai/core";
 import { actionCovers, actionKey, isCall, isRegistered } from "./access-call.js";
 import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule, AccessSelector } from "./access-evaluator.js";
 import {
-  forbids, forbidsOver, isLive, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
+  forbids, forbidsOver, isLive, objectKey, ownerOf, principalKey, principalObject, reachedBy, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
   type Eligible, type Records,
 } from "./access-match.js";
 
@@ -169,12 +169,12 @@ function coversPattern(records: Records, action: AccessAction, pattern: string):
 
 /**
  * The principals that hold `action` on every channel under `pattern`. A principal a forbid reaches
- * anywhere under it holds none of it, except `except`, whose own forbids lower to deny rows and do not
- * narrow its pattern rows.
+ * anywhere under it holds none of it, except `except` and the entities of its start chain, whose
+ * forbids lower to deny rows of `except` and do not narrow its pattern rows.
  */
 export function patternHolders(records: Records, action: AccessAction, pattern: string, except: AccessPrincipal): ReadonlySet<string> {
-  const keep = principalKey(except);
-  const candidates = everyone(records).filter(who => principalKey(who) === keep || !forbidsOver(records, who, action, pattern));
+  const keep = new Set(reachedBy(records, except).map(principalKey));
+  const candidates = everyone(records).filter(who => keep.has(principalKey(who)) || !forbidsOver(records, who, action, pattern));
   return fixpoint(candidates, coversPattern(records, action, pattern));
 }
 

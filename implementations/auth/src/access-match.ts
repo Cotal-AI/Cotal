@@ -131,7 +131,7 @@ export function spawnerOf(records: Records, principal: AccessPrincipal): AccessP
 }
 
 /** The principal and, for an agent, every entity in its recorded start chain, however they have since changed. */
-function reachedBy(records: Records, subject: AccessPrincipal): AccessPrincipal[] {
+export function reachedBy(records: Records, subject: AccessPrincipal): AccessPrincipal[] {
   if (subject.kind === "person") return [subject];
   if (subject.kind === "agent") {
     const chain = chainOf(records, subject.agentUid);
