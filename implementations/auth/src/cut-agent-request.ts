@@ -14,7 +14,7 @@ export type CutAgentChecked = { readonly ok: true; readonly request: CutAgentReq
 
 const NOT_ENABLED = "cut writes are not enabled in this space, so no issuer or authorizer has been checked for enforcing a stored forbid";
 const MARKER_UNSET = "the forbid-write marker is unset, so a forbid stored now could be ignored by an issuer or authorizer that has not been confirmed to enforce it";
-const SEE_NOT_IMPLEMENTED = "the evaluator does not decide see cuts yet, so a stored one would narrow no credential";
+const SEE_NOT_IMPLEMENTED = "the evaluator does not decide see cuts yet, and the access readers cannot parse a see rule, so a stored one would make every reader fail closed";
 const CALL_NOT_IMPLEMENTED = "the issuer does not yet omit every class grant of the endpoint that can reach instanceId, so a stored call cut would leave the caller's request rows in its credential";
 const MANAGE_NOT_IMPLEMENTED = "the access readers do not parse or decide manage rules yet, so a stored one would make every reader fail closed";
 
