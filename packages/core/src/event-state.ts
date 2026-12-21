@@ -169,11 +169,12 @@ export async function recoverEventSubjectTip(principalDir: string, principal: st
     const pending = doc.pending;
     let acked: number | undefined;
     if (pending && pending.state === "acked") {
-      acked = pending.ackSeq;
-      if (!isSafeNonNegInt(acked))
-        throw new SubjectFrontierCorruptError(walPath, "an acked pending carries a safe non-negative ackSeq", String(acked));
-      if (!(acked > seq))
-        throw new SubjectFrontierCorruptError(walPath, "an acked pending is ahead of the frontier it will fold into", `ackSeq=${acked} frontier.lastSubjectSeq=${seq}`);
+      const ackSeq = pending.ackSeq;
+      if (!isSafeNonNegInt(ackSeq))
+        throw new SubjectFrontierCorruptError(walPath, "an acked pending carries a safe non-negative ackSeq", String(ackSeq));
+      if (!(ackSeq > seq))
+        throw new SubjectFrontierCorruptError(walPath, "an acked pending is ahead of the frontier it will fold into", `ackSeq=${ackSeq} frontier.lastSubjectSeq=${seq}`);
+      acked = ackSeq;
     }
     const observed = eventThreadLastAcknowledgement(seq, acked);
     if (observed > best) best = observed;
