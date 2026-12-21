@@ -79,7 +79,9 @@ function skipReasons(pkg, config) {
 }
 
 /**
- * The changesets `changeset version` would not consume, sorted by file name.
+ * How many changesets were read, and the ones `changeset version` would not consume, sorted by
+ * file name. The count is returned so a pass can say how many files it covers: "nothing survives"
+ * over zero files read and over thirty are different statements.
  *
  * Reading is all it does: no git ref is passed to `readChangesets`, so nothing here runs git or
  * writes a byte, and the check is safe inside `pnpm check` and on a pull request.
@@ -112,7 +114,7 @@ export async function survivingChangesets(cwd, modules) {
     }
     if (skipped.length > 0) surviving.push({ file, skipped, released });
   }
-  return surviving;
+  return { read: changesets.length, surviving };
 }
 
 /** What to print for one surviving changeset: the file, every package it declares, what the version
@@ -133,11 +135,11 @@ export function refusalLines({ file, skipped, released }) {
 if (isMainEntry(import.meta.url)) {
   try {
     const cwd = process.argv[2] ? resolve(process.argv[2]) : ROOT;
-    const surviving = await survivingChangesets(cwd, await versionStepModules());
+    const { read, surviving } = await survivingChangesets(cwd, await versionStepModules());
     if (surviving.length === 0) {
-      console.log("check:changeset-consumed: every changeset is consumed by the version step");
+      console.log(`check:changeset-consumed: read ${read} changeset(s), every one is consumed by the version step`);
     } else {
-      console.error(`check:changeset-consumed: ${surviving.length} changeset(s) would survive \`changeset version\`:`);
+      console.error(`check:changeset-consumed: ${surviving.length} of ${read} changeset(s) would survive \`changeset version\`:`);
       for (const entry of surviving) for (const line of refusalLines(entry)) console.error(line);
       // `exitCode` rather than `exit`, because stderr is a pipe under a test runner and under CI,
       // writes to a pipe are asynchronous, and `process.exit` can cut the refusal the reader needs.

@@ -44,7 +44,7 @@ const run = (dir) => spawnSync(process.execPath, [gate, dir], { encoding: "utf8"
 test("a changeset naming only the private package is refused, and the refusal names the file and the package", () => {
   const result = run(workspace({ "desktop-only.md": frontMatter([[PRIVATE, "patch"]]) }));
   assert.equal(result.status, 1, result.stdout + result.stderr);
-  assert.match(result.stderr, /1 changeset\(s\) would survive/);
+  assert.match(result.stderr, /1 of 1 changeset\(s\) would survive/);
   assert.match(result.stderr, /\.changeset\/desktop-only\.md declares synthetic-private \(private\)/);
   assert.match(result.stderr, /Name a released package in the front matter, cotal-ai/);
 });
@@ -52,7 +52,7 @@ test("a changeset naming only the private package is refused, and the refusal na
 test("a changeset naming the released package passes", () => {
   const result = run(workspace({ "released.md": frontMatter([[RELEASED, "patch"]]) }));
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /every changeset is consumed by the version step/);
+  assert.match(result.stdout, /read 1 changeset\(s\), every one is consumed by the version step/);
 });
 
 // Empty front matter names no package, so nothing in it is skipped and the version step deletes the
@@ -60,7 +60,7 @@ test("a changeset naming the released package passes", () => {
 test("a changeset with empty front matter passes", () => {
   const result = run(workspace({ "empty.md": "---\n---\n" }));
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /every changeset is consumed by the version step/);
+  assert.match(result.stdout, /read 1 changeset\(s\), every one is consumed by the version step/);
 });
 
 // Changesets refuses a mixed changeset outright: assemble-release-plan throws before any file is
@@ -80,14 +80,18 @@ test("README.md in .changeset is not treated as a changeset", () => {
     "released.md": frontMatter([[RELEASED, "patch"]]),
   }));
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /every changeset is consumed by the version step/);
+  // One, not two: the count is what shows README.md was left out rather than read and accepted.
+  assert.match(result.stdout, /read 1 changeset\(s\), every one is consumed by the version step/);
 });
 
 test("malformed front matter is an error, not a pass", () => {
   const result = run(workspace({ "broken.md": `---\n"${RELEASED}": [\n---\n\nsummary\n` }));
   assert.equal(result.status, 2, result.stdout + result.stderr);
-  assert.match(result.stderr, /could not run/);
-  assert.doesNotMatch(result.stdout, /every changeset is consumed/);
+  // The parser's own refusal, with the front matter it could not read echoed back. A bare
+  // "could not run" would also be printed for a workspace that failed to load for another reason.
+  assert.match(result.stderr, /could not run: could not parse changeset - invalid YAML in frontmatter/);
+  assert.ok(result.stderr.includes(`"${RELEASED}": [`), result.stderr);
+  assert.doesNotMatch(result.stdout, /consumed by the version step/);
 });
 
 test("a changeset naming a package outside the workspace is an error", () => {
@@ -102,7 +106,7 @@ test("a changeset naming a package outside the workspace is an error", () => {
 test("this repository's own .changeset is fully consumed", () => {
   const result = run(root);
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /every changeset is consumed by the version step/);
+  assert.match(result.stdout, /read \d+ changeset\(s\), every one is consumed by the version step/);
 });
 
 after(() => {
