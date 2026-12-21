@@ -80,3 +80,53 @@ the cells, which ran against a version that also had its own `keydown` handler.
 
 - The keyboard section said the real window would show that Enter and Space each give exactly one announcement. What it showed: on a fresh window, the first press of each kind (pointer, Enter after focus, Space after focus) puts the reason in the window's live region and starts nothing. A second or third press right after leaves the live region unchanged, because the window's `announce()` skips a sentence the region already holds (`main.ts:38-41`).
 - So B2k's "a second press gives a second announcement" holds for the calls these cells record, not for what the live region shows. The cells and their literals are unchanged.
+
+## Revision: a repeated press is heard, and the pressed mark follows its reason (written before the change, not run)
+
+### A repeated press re-announces, through a press-only path
+
+The window's `announce()` set the live region through `text()`, which returns when the region already holds the sentence, so
+a second press on the same blocked action was silent. It moves into its own module, `desktop/src/announcer.ts`, which
+`main.ts` imports: `announceIn(region, message, options?)`.
+
+- Without options it is as before: the region is set only when the text differs, so the polled notices that call it on every
+  refresh are not repeated.
+- With `{ again: true }`, the path only a person's press uses, a region that already holds the message is emptied, and the
+  message is set again one animation frame later. A live region speaks on a change of its content. Emptying it and setting it
+  in the same task can merge into no change at all, so the frame between them makes two separate changes.
+- Any announcement made before that frame cancels it, so a later sentence is never overwritten by the repeat.
+- Presses at least one frame apart each give one announcement. Two presses within one frame give one, since the second finds
+  the region empty and sets it at once.
+
+The blocked press in `agent-apps.ts` calls `host.announce(reason, { again: true })`; every other call is unchanged.
+
+The Linux real window can't show repeats: the real-window check found that WebKitGTK sends no AT-SPI event for `#announcer`.
+The proof for repeats is row R1, which drives the real module on a DOM node.
+
+### The pressed mark is bound to the reason that was pressed
+
+The window keeps the app and the reason a press found. A row's line is marked `data-pressed` only while that row's current
+reason equals the pressed one, and the mark is dropped as soon as the reason changes or goes.
+
+### The keyboard rows are named for what they do
+
+The test DOM has no native key activation, so no cell can honestly press Enter or Space. B2b and B2c become one row, B2f: a
+focused control activated by `click()`. B3's three presses are three such clicks. The Enter and Space claim rests on the
+real-window check above, where the first press of each kind put the reason in the live region and started nothing.
+
+### Rows
+
+B1, B2a, B2k, B5 and T1 keep their expectations. B2k also checks that both of its presses reach the host with `{ again: true }`.
+
+| Row | State | Press | Expected | Control |
+| --- | --- | --- | --- | --- |
+| B2f | as B1 | `focus()` on Codex's Install (`document.activeElement`, not `disabled`), then `click()` | requests `[]`; announcements exactly `[the reason]`, in the same frame | the same press with nothing running: requests `["agent-app-install:codex"]` and `Installing Codex.` announced |
+| B3 | as B1, Codex's detail open | three focused `click()`s on the detail's action | 3 announcements of the reason, requests `[]` | as before |
+| B4 | as before | as before | as before; the opening-recovery case now also renders after the folder opens, and Claude Code's row has no `Waiting for` line then, as the other four kinds check | `COUNT busy_reason_kinds rows=5 wrong=0` |
+| P1 | Claude Code's install held; Codex's Install pressed; then the install answers signed out, and the window goes on to Claude Code's sign-in, held | none after the handover | Codex's line reads exactly `Waiting for Claude Code's sign-in to finish.` and has no `data-pressed` | before the handover, Codex's line reads `Waiting for Claude Code to finish installing.` and has `data-pressed` |
+| R1 | a `role="status"` region holding `Installing Claude Code.`, in a jsdom window with animation frames | `announceIn(region, reason, { again: true })` 3 times, one frame apart | a MutationObserver counts the region's text becoming the reason exactly 3 times | the same region, then `announceIn(region, reason)` without the press path and one frame: 0 more |
+
+`COUNT busy_reason rows=10 wrong=0`: B1, B2a, B2f, B2k, B3, B4, B5, T1, P1, R1. `COUNT busy_reason_kinds rows=5 wrong=0`.
+
+This replaces the earlier `rows=9` total, and the earlier "Corrected after the real-window check" note on B2k. A repeated press
+now changes the live region; R1 shows it.
