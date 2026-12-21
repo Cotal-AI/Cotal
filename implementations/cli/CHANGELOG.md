@@ -1,5 +1,87 @@
 # @cotal-ai/cli
 
+## 0.217.0
+
+### Minor Changes
+
+- 22d0396: A persona can ask its harness to load a bundled stack of agent skills for its own launch.
+  
+  An agent file takes a new `stacks:` list, and the one stack shipped today is `coding`: 17 skills for
+  tracing, designing, building, fixing, reviewing, migrating, releasing and handing over a change. The
+  launcher carries the list from the persona to the connector, and every relaunch path resolves it
+  again, so a seat keeps its stacks across restart, resume, wake and upgrade. An agent whose persona
+  names no stack gets none, whichever harness it runs on.
+  
+  Each harness loads the stack through its own on-demand skill loading, which lists a skill's name and
+  description and reads its body only when the agent uses it: Claude Code takes a second plugin
+  directory, pi a skill directory, OpenCode the inline configuration's skill folders in the shape its
+  resolved line reads, Hermes the managed profile's external skill directories, and Jcode and Codex
+  links in the private home Cotal owns for the seat. Nothing is copied into a person's own skill
+  folders, no configuration of theirs is edited, nothing is installed machine-wide, no skill text
+  enters a prompt, a relaunch leaves no duplicate, and live sessions are not restarted. A harness that
+  cannot load the stack for a launch refuses the launch and names the harness and the stack, as Hermes
+  does for a launch pointed at a person's own profile. A Jcode or Codex seat's private home outlives
+  one launch, so a launch of that seat whose persona has dropped the stack removes the links the
+  earlier launch made.
+  
+  The published binary ships the stack once through its workspace package. The Manager and direct CLI
+  launch resolve each name to that bundle before calling a connector, so built-in and later-installed
+  connectors receive the same absolute bundle root without looking for data beside their own bundle.
+  
+  A manifest launch and an inline persona record carry no stacks: both are closed records with no
+  field for them. A `stacks` list in the prompt frontmatter of a new `cotal_persona` definition is saved
+  to the catalog and reaches a later spawn of that persona by name. A redefinition keeps the stored
+  list whatever its prompt says, as it keeps the stored grants, so a saved persona's stacks change
+  only in its file on the Manager's host.
+
+### Patch Changes
+
+- 45fd344: On Linux, `cotal update` can now report that an update didn't run because another software update was running. It reads the system updater's new run result, busy, as a failure that changed nothing and says "Another software update was running, so Cotal didn’t update.". The updater does not write it yet; a later change makes it wait for the package lock and write it when the lock stays held.
+- 4bc06aa: On Linux and macOS, a `cotal update` that runs its reconcile pass repairs a folder an earlier release
+  left with a gone stack delivery member and a live plain delivery daemon. In that state bare `cotal
+  status` read the responder as gone while `cotal status --components` read it serving, and both
+  `cotal up` and `cotal down` refused. The update stops the plain daemon and starts the stack's own
+  delivery member again through the service controller.
+  
+  The step prints `✓ repaired the delivery record of <space> (pid <pid>)` when the repair succeeds,
+  with the PID omitted when the start recorded none. A failed attempt prints ``! the delivery record
+  of <space> was not repaired: <reason>. <delivery-state> To repair it yourself, stop the delivery
+  daemon and run `cotal up`.`` The delivery state is `A delivery daemon runs.` or `No delivery daemon
+  runs.`, and it does not say whether the running daemon is the plain one or the stack's member. If
+  another whole-stack operation holds the root's lock, it prints ``! the delivery record of <space>
+  was not repaired: <reason>. No delivery daemon was stopped. To repair it yourself, stop the delivery
+  daemon and run `cotal up`.``
+  
+  Any other state is left as it was and this step says nothing about it. `cotal up` or `cotal down` in
+  that folder reports what is wrong there. The repair never changes the update's outcome or exit code.
+  
+  Two paths return before that pass and therefore run no repair. Windows returns before it, and the
+  cut that made this state has always sat below that return, so no version ran the cut on Windows and
+  no folder there holds the state. A `cotal update --self` that finds no newer version and has
+  nothing to reconcile returns before it as well, and a run that says `No connector reconciliation
+  was run.` ran no repair either. An update that reaches the pass and brings its extensions current
+  runs the repair. That includes a `cotal update --self` with something to reconcile and the
+  background auto-update, which can therefore stop a plain delivery daemon and start the stack's
+  delivery member in a split folder.
+  
+  The repair holds the root's whole-stack lock while it stops the daemon and starts the member, so it
+  never interleaves with `cotal up`, `cotal down` or a restore on the same folder. It repairs a folder
+  only where this machine's registration for it is the one the stack made and names the broker the
+  folder's stack journal saved, so a hand-registered or discovered registration never authorizes a
+  stop, and a broker address it cannot take apart matches nothing. The member must resolve to a
+  process that is gone, and the plain record's creation pin must match its live process. A mismatched,
+  torn or unreadable pin is left alone. Both records and the registration are read again under the
+  lock, and only a second split and authorized reading is acted on. A registration withdrawn while
+  the update waited leaves the folder alone. It also repairs a folder whose Manager is no longer
+  running. A `cotal update` given `--creds`
+  repairs no registered local folder, and `--on` takes a manager's name or host the way the continuity
+  read takes it.
+- Updated dependencies [22d0396]
+  - @cotal-ai/core@0.217.0
+  - @cotal-ai/workspace@0.217.0
+  - @cotal-ai/owner-session@0.217.0
+  - @cotal-ai/seat@0.217.0
+
 ## 0.216.0
 
 ### Patch Changes

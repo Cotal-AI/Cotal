@@ -439,5 +439,48 @@ ok("the refusal reads as the rule the file broke",
   ok("prompt frontmatter on a redefine does not replace the stored list", JSON.stringify(promptOnRedefine.endpoints) === JSON.stringify(ep));
 }
 
+// 16) `stacks`: the persona's launch profile. Core validates the shape and never the names, because
+//     which stacks a build ships is the connector's business, not the wire contract's.
+{
+  const path = join(dir, "stacked.md");
+  saveAgentFile(path, { name: "stacked", subscribe: [], stacks: ["coding"], persona: "body" });
+  const back = loadAgentFile(path);
+  ok("stacks round-trips through the writer and the parser", JSON.stringify(back.stacks) === JSON.stringify(["coding"]), back.stacks);
+  const written = readFileSync(path, "utf8");
+  ok("the writer emits it in the frontmatter block", /^stacks:/m.test(written) && written.split("\n---")[0].includes("coding"), written);
+
+  const none = join(dir, "unstacked.md");
+  saveAgentFile(none, { name: "unstacked", subscribe: [], persona: "body" });
+  ok("a persona that does not ask has none", loadAgentFile(none).stacks === undefined, loadAgentFile(none).stacks);
+  ok("and the writer emits no key for it", !readFileSync(none, "utf8").includes("stacks"), readFileSync(none, "utf8"));
+
+  const notList = join(dir, "stacks-scalar.md");
+  writeFileSync(notList, "---\nname: s\nsubscribe: []\nstacks: coding\n---\nbody\n");
+  let scalarError = "";
+  try { loadAgentFile(notList); } catch (e) { scalarError = (e as Error).message; }
+  ok("a scalar stacks is refused as a list", /"stacks" must be an array of strings/.test(scalarError), scalarError);
+
+  const blank = join(dir, "stacks-blank.md");
+  writeFileSync(blank, '---\nname: s\nsubscribe: []\nstacks: ["coding", "  "]\n---\nbody\n');
+  let blankError = "";
+  try { loadAgentFile(blank); } catch (e) { blankError = (e as Error).message; }
+  ok("a blank entry is refused, naming its position", /"stacks" item 1 must not be empty/.test(blankError), blankError);
+
+  ok("core keeps no list of known stack names: an unknown one parses and the connector refuses it",
+    JSON.stringify(composeWirePersona({ name: "s", prompt: "---\nsubscribe: []\nstacks: [later]\n---\nbody" }).stacks) === JSON.stringify(["later"]));
+
+  // define-persona: the prompt's frontmatter is the only wire slot `stacks` has, so a fresh
+  // definition keeps it and a redefine keeps what the stored file holds.
+  const fresh = composeWirePersona({ name: "w", prompt: "---\nsubscribe: []\nstacks: [coding]\n---\nbody" });
+  ok("a define-persona prompt's stacks reaches the written definition", JSON.stringify(fresh.stacks) === JSON.stringify(["coding"]), fresh.stacks);
+  ok("a prompt without it defines none", composeWirePersona({ name: "w", prompt: "body" }).stacks === undefined);
+  const redefined = composeWirePersona({ name: "w", prompt: "new body" }, { ...fresh });
+  ok("a redefine that says nothing keeps the stored stacks", JSON.stringify(redefined.stacks) === JSON.stringify(["coding"]), redefined.stacks);
+  const savedPath = join(dir, "defined.md");
+  saveAgentFile(savedPath, fresh);
+  ok("and the file definePersona writes loads with it, which is what a later spawn by name reads",
+    JSON.stringify(loadAgentFile(savedPath).stacks) === JSON.stringify(["coding"]));
+}
+
 console.log(`\nagent-file yaml smoke: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

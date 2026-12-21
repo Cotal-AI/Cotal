@@ -34,6 +34,7 @@ fixture() {
   if [[ $layout == overlay ]]; then
     install -d "$root/usr/lib/systemd/system" "$root/usr/share/keyrings"
     install -m 644 "$unit_dir"/package-update "$root/usr/lib/Cotal/"
+    if [[ $mode == fixed ]]; then install -m 644 "$unit_dir"/package-update-pre-invoke "$root/usr/lib/Cotal/"; fi
     install -m 644 "$unit_dir"/cotal-package-update* "$root/usr/lib/systemd/system/"
     install -m 644 "$work/key.asc" "$root/usr/share/keyrings/cotal-archive.asc"
     if [[ $kind == deb ]]; then
@@ -143,6 +144,10 @@ for _ in $(seq 1 30); do
 done
 
 fresh_install 1.0.0
+if [[ $mode == fixed ]]; then
+  [[ $(stat -c '%U:%G %a' /usr/lib/Cotal/package-update /usr/lib/Cotal/package-update-pre-invoke) == $'root:root 644\nroot:root 644' ]]
+  echo "PASS $kind: the worker and its install hook are root:root 644"
+fi
 systemctl is-enabled --quiet "$timer"
 systemctl start cotal-package-update@disable.service
 systemctl disable --now "$timer"

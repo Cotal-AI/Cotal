@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LAUNCH_MATERIAL_ENV, discardLaunchArtifacts, discardLaunchMaterial, loadAgentFile, peerLabel, readLaunchMaterial, writeLaunchMaterial, hardenPrivate } from "@cotal-ai/core";
-import { hasIdentity, configFromEnv, controlEndpoint, controlFromEnv, eventPlaneArmed, SUN_PATH_MAX_BYTES, briefing, type AgentConfig } from "@cotal-ai/connector-core";
+import { hasIdentity, configFromEnv, controlEndpoint, controlFromEnv, eventPlaneArmed, SUN_PATH_MAX_BYTES, briefing, stackSkillsFromEnv, type AgentConfig } from "@cotal-ai/connector-core";
 import { hermesUvCommand, spawnHermesGateway } from "./binary.js";
 import { hermesEfforts } from "./models.js";
 import { startSidecar } from "./sidecar.js";
@@ -116,7 +116,7 @@ const yamlStr = (s: string): string => `"${s.replace(/\\/g, "\\\\").replace(/"/g
  */
 export function setupProfile(
   home: string,
-  opts: { model: string | undefined; persona?: string; config: AgentConfig; effort?: string },
+  opts: { model: string | undefined; persona?: string; config: AgentConfig; effort?: string; skills?: readonly string[] },
 ): void {
   // A managed profile is a temporary directory and reads nothing from ~/.hermes, so the model the
   // operator configured there is not a model this gateway has. With none resolved here, hermes
@@ -150,6 +150,11 @@ export function setupProfile(
     `  cwd: ${yamlStr(process.cwd())}`,
   ];
   if (opts.effort) lines.push("agent:", `  reasoning_effort: ${yamlStr(opts.effort)}`);
+  // The skill folders the launch's stacks name. Hermes lists each skill's name and description from
+  // these folders and reads a body only when a turn uses it, so the stack costs the prompt nothing
+  // and nothing is copied into the person's own ~/.hermes, which this profile never reads.
+  if (opts.skills?.length)
+    lines.push("skills:", "  external_dirs:", ...opts.skills.map((dir) => `    - ${yamlStr(dir)}`));
   if (eventPlaneArmed(opts.config))
     lines.push("streaming:", "  enabled: true", "  transport: draft", '  cursor: ""', "  edit_interval: 0.25");
   // Hermes resolves keyed custom providers from the managed profile's model block.
@@ -432,7 +437,7 @@ async function main(): Promise<void> {
   if (moved) log(`moved this seat's --resume fork from ${moved} to ${home}`);
   const effort = launchEffort(adopt);
   if (adopt) setupAdoptedProfile(home, { persona });
-  else setupProfile(home, { model: process.env.HERMES_MODEL, persona, config, effort });
+  else setupProfile(home, { model: process.env.HERMES_MODEL, persona, config, effort, skills: stackSkillsFromEnv() });
 
   // `cotal spawn --resume`: fork before the seat joins the mesh, so a session that cannot be read is
   // refused while nothing has joined. A relaunch reuses the fork and does not read the source again.

@@ -240,6 +240,16 @@ Only the thread driven by the host can use its Cotal tools. Codex native request
 `/new` opens another thread without migrating the managed conversation. Tool calls there are refused with the managed thread ID.
 Return to that thread or launch another Cotal seat. Native filesystem tools are not serialized across threads by Cotal.
 
+## Skill stacks [#skill-stacks]
+
+A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The connector links the
+stack's 17 skills into the private Codex home it owns for that agent, so Codex lists them and reads
+a body only when the agent uses that skill. Codex lists each one behind the bundle's name, for
+example `cstack:cstack-fix-bug`. Your own `~/.codex` is untouched, an agent whose persona names no
+stack gets none, and a relaunch after an upgrade re-points what it wrote before. If the persona
+later drops the stack, the agent's next launch removes the links. See
+[Skill stacks](agent-files.mdx#skill-stacks).
+
 ## Good to know
 
 - On running Codex 0.172.0 and 0.173.0 agents, the owner can search the visible models and reasoning efforts with the agent's `model-choices` command. It reads the Codex catalog for the loaded thread's provider and doesn't change model settings or start a turn. Launch policies that lock model switching also lock this search. The catalog shows what Codex lists; it doesn't check each model with the provider.

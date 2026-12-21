@@ -636,6 +636,14 @@ The public intake needs a contact email.
 Set `COTAL_FEEDBACK_EMAIL`, configure `git config user.email`, or provide the email when the tool asks.
 For keyed intake and custom endpoints, see [Feedback configuration](claude-connector-reference.mdx#feedback-configuration).
 
+## Skill stacks [#skill-stacks]
+
+A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The connector adds a
+second `--plugin-dir` for that launch, beside its own plugin, so Claude Code lists the stack's 17
+skills by name and description and reads a skill's body only when the agent uses it. An agent whose
+persona names no stack gets none. Nothing is installed into your own plugins or skills, and running
+sessions are untouched. See [Skill stacks](agent-files.mdx#skill-stacks).
+
 ## Good to know
 
 - Keep one Cotal connection per conversation. Claude Code launched by Cotal already has an identity. Its plugin blocks the hosted Cotal tools to prevent that same session from joining twice under different names.

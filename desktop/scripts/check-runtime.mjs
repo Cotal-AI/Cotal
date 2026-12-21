@@ -162,6 +162,33 @@ try {
   try { checkNpmManualPagesAbsent(); } catch (error) { manualPagesFailure = error; console.log(`FAIL ${error.message}`); }
   checkExtensionInstall();
 
+  // Each skill file of the coding stack must survive the prune unchanged: a missing or altered one fails here.
+  const codingStackSkills = {
+    'cstack-build-feature': '55524b9318dc2ee3efe8d552fdba8ace1c722f9ace1b1219a2abfbfef39bbe66',
+    'cstack-check-blast-radius': '46952e913ba34b159732f0b91be8c6470e07805612919cbadfdd02ecede91759',
+    'cstack-design-change': 'fff40175586d3ede367c898e856303daeac57750a16e56d5438efcdbc39708a8',
+    'cstack-fix-bug': '69676d8bee96cc1cb0b0eb8271d923f39fb78df6d620f82b439246023fafeca3',
+    'cstack-handoff-or-resume': '01dfb39c9eb65d51c09f323d891ccd51e24661420d503e7b24d54514a132ff4c',
+    'cstack-improve-performance': 'da1d47d662665e1ac25c704e44c3f98177e0dc2dc0ab30a627e7bf1139313e58',
+    'cstack-orchestrate-coding': '2135b6ec15ae9f186b324988e8921e4212fba4757dd271afe292bfec0bf55f44',
+    'cstack-plan-migration': 'd46709e890c91f7bb83d8ac817502b00fa18d46357578e2d08c3acf6159d9ee8',
+    'cstack-prevent-repeat': '49916966a2b0662d2dd1aecb1938430eeb545a8049faa93c1e8493bfe68e07f6',
+    'cstack-refactor': 'd5e0f9523d12d42163e55c188ff5aa11901582dc7a82b1816fe972a62ab65fc4',
+    'cstack-review-access': 'c7d00272860956cb95b2db897761ff180cfca22a6ec2a997a2046ef920ecf7f1',
+    'cstack-review-change': '5740d61fb554f73046005890310e77577f4cb84475e6933331aefcafe23bdd82',
+    'cstack-trace-system': '9b8e1411cc9a2eca3ece17ae3a938b3e15a6183c563f18f4c5c520e8dad44548',
+    'cstack-unblock-work': 'cf045b06a7607109997d5d22a6aa156911742c6d5d6f64b78087bb388e30736a',
+    'cstack-verify-release': '7c4cf124d20e4799f684b3d88c98ac3ff086c63c4765b93477974f079beee128',
+    'cstack-verify-user-flow': '7714c6200b3134238728825808e5023a36ebabbecf5a1150d5675276355f45e4',
+    'cstack-why-this-design': 'ffceccdb73890c937fa8e16d1d14c51fd8b472f33d7cfef6562c01cd8a0b4293',
+  };
+  for (const [name, sha256] of Object.entries(codingStackSkills)) {
+    const rel = `node_modules/@cotal-ai/workspace/stacks/coding/skills/${name}/SKILL.md`;
+    assert.equal(existsSync(join(relocated, rel)), true, `missing coding stack skill: ${rel}`);
+    assert.equal(createHash('sha256').update(readFileSync(join(relocated, rel))).digest('hex'), sha256, `changed coding stack skill: ${rel}`);
+  }
+  console.log('PASS the relocated runtime carries the 17 coding stack skill files unchanged');
+
   const lazyRuntimeFiles = [
     'package.json',
     'desktop-runtime.json',
