@@ -82,10 +82,14 @@ eligible for redelivery under the broker's policy. After the endpoint stopped, a
 replaced after the rebind read its creation time, or restored with the same creation time, is not
 detected.
 A copy the host leaves unanswered costs the endpoint one record of that copy's acknowledgement
-subject, held until the copy is answered or the endpoint stops. A redelivery of the same message
-takes that record over, so the endpoint holds one record per unanswered message however often the
-broker redelivers it. The delivered message stays reachable for as long as the host holds its own
-delivery handle.
+subject. A redelivery of the same message takes that record over, so the endpoint holds one record
+per message waiting on it however often the broker redelivers it. Acknowledging the message through
+any of its delivery handles drops that record, because an acknowledgement addresses the stream
+sequence rather than one delivery of it. Declining it drops the record only when the handle that
+declines is the one holding it, because a declined message is still waiting and a later delivery's
+record is what a handoff stop answers. The remaining records go when the endpoint stops or rebuilds
+its connection. The delivered message stays reachable for as long as the host holds its own delivery
+handle.
 `cotal_reconnect` requests this recovery manually.
 
 `CotalEndpoint.reconnect()` stops admitting work on the old connection immediately. It disables

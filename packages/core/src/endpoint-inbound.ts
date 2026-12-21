@@ -107,17 +107,22 @@ export function durableDelivery(m: JsMsg, ackWaitMs: number, conn: Readonly<Conn
 
 /** The {@link Delivery} over one read copy, and the endpoint's own entry for it. A later delivery of
  *  the same message takes that entry over: the broker keeps one outstanding delivery per message, so
- *  the newest copy is the one a NAK reaches, and the entries are bounded by the unsettled messages
- *  rather than by how often the broker redelivered them. Settling removes the entry only while it is
- *  still this delivery's, so the copy that took it over survives an earlier handle being answered. An
- *  earlier handle stays usable either way: it answers on its own subject, which the broker resolves
- *  by stream sequence.
+ *  the newest copy is the one a NAK reaches, and the entries are bounded by the messages still
+ *  waiting on this endpoint rather than by how often the broker redelivered them. An earlier handle
+ *  stays usable: it answers on its own subject, which the broker resolves by stream sequence.
  *
- *  A host that answers a handle a later delivery already took the entry over from therefore leaves
- *  that entry behind until the endpoint stops or rebuilds. That is the conservative side of the
- *  guard: the entry a stop would lose is worth more than the one it answers for nothing, and the
- *  broker drops a NAK for any message outside its own outstanding set. The count stays bounded either
- *  way, because there is never more than one entry per message. */
+ *  Which entry a successful final answer removes follows what that answer does to the message, and
+ *  the two answers differ. An ack settles the stream sequence whichever delivery carried it
+ *  (SPEC §8), so nothing is waiting afterwards and the entry for this message goes even when a later
+ *  delivery owns it. A nak leaves the message waiting and asks for it again, so it removes only an
+ *  entry that is still this delivery's: a later delivery's entry is the copy a handoff stop has to
+ *  answer, and dropping it would cost that message a prompt redelivery. An answer that could not be
+ *  sent at all reached no broker, so it releases on the same terms as a nak.
+ *
+ *  An ack is published without waiting for the broker's confirmation, so a connection that dies
+ *  between the publish and the broker leaves the message unacknowledged while this endpoint has
+ *  dropped its entry. That copy is redelivered under the broker's policy after its ack wait, which is
+ *  the same at-least-once posture every answer here has. */
 function copyDelivery(copy: DurableCopy, ackWaitMs: number, conn: Readonly<ConnectionState>, from: BoundConsumer, deliveredOn: NatsConnection | undefined, stopped: () => boolean): Delivery {
   let settled = false;
   const send = (payload: Uint8Array, final: boolean): void => {
@@ -127,15 +132,18 @@ function copyDelivery(copy: DurableCopy, ackWaitMs: number, conn: Readonly<Conne
     } catch (e) {
       if (!stopped()) throw e;
       settled = true;
-      release();
+      releaseDelivery();
       return;
     }
     settled = final;
-    if (final) release();
+    if (final) (payload === ACK ? releaseMessage : releaseDelivery)();
   };
   const nak = (): void => send(NAK, true);
   const key = copyKey(from, copy.seq);
-  const release = (): void => { if (conn.pendingDurableNaks.get(key) === nak) conn.pendingDurableNaks.delete(key); };
+  /** Drop the entry only while this delivery still owns it. */
+  const releaseDelivery = (): void => { if (conn.pendingDurableNaks.get(key) === nak) conn.pendingDurableNaks.delete(key); };
+  /** Drop this message's entry whichever of its deliveries owns it. */
+  const releaseMessage = (): void => { conn.pendingDurableNaks.delete(key); };
   conn.pendingDurableNaks.set(key, nak);
   return {
     ack: () => send(ACK, true),

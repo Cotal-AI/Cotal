@@ -798,6 +798,58 @@ async function checkUnsettledStopNak(space: string, servers: string, sender: Cot
   }
 }
 
+/** Cell: the host answers the handle of a delivery that a later delivery already took the endpoint's
+ *  record over from. An ack addresses the stream sequence rather than one delivery of it, so the
+ *  broker settles that message and the endpoint keeps no record for it. A nak leaves the message
+ *  waiting, so the later delivery's record stays.
+ *
+ *  Three messages on one receiver, every count read at the same checkpoint:
+ *    `stale-ack`   the first handle is acked after the second delivery arrived.
+ *    `stale-nak`   the first handle is nakked after the second delivery arrived.
+ *    `stale-hold`  nothing is answered. This is the control: it holds the record count above zero,
+ *                  so a reading of one cannot come from a record set that was emptied wholesale.
+ *  The acked message leaves no record and stops coming back; the nakked and the held message each
+ *  keep one, so the expected count after both answers is two. */
+async function checkUnsettledStaleHandleAnswer(space: string, servers: string, sender: CotalEndpoint): Promise<void> {
+  const ackWaitMs = 2_000;
+  const first = new Map<string, Delivery>();
+  const r = unsettledReceiver(space, servers, "unsettled_stale", mintLifecycleUid(), ackWaitMs,
+    (text, d) => { if (!first.has(text)) first.set(text, d); });
+  const texts = ["stale-ack", "stale-nak", "stale-hold"];
+  try {
+    await r.ep.start();
+    for (const text of texts) await sender.unicast(r.ep.card.id, text);
+    const twice = () => texts.every((t) => (r.seen.byText.get(t) ?? 0) >= 2);
+    await until(() => twice(), 300);
+    check("every message in the stale-handle cell was redelivered before its handle is answered",
+      twice() && first.size === 3, { rounds: [...r.seen.byText], handles: first.size });
+    check("the three redelivered messages are three records, one each",
+      unsettledEntries(r.ep) === 3, { entries: unsettledEntries(r.ep), rounds: [...r.seen.byText] });
+    const roundsAt = new Map(texts.map((t) => [t, r.seen.byText.get(t) ?? 0]));
+    let threw: unknown;
+    try { first.get("stale-ack")!.ack(); first.get("stale-nak")!.nak(); } catch (e) { threw = e; }
+    await wait(500);
+    const afterAnswers = unsettledEntries(r.ep);
+    check("answering a handle a later delivery took the record over from does not throw", threw === undefined,
+      { threw: (threw as Error | undefined)?.message });
+    check("acking through the older handle drops that message's record and naking through it keeps the later delivery's",
+      afterAnswers === 2, { afterAnswers, expected: 2, rounds: [...r.seen.byText] });
+    // Two more ack waits: the acked message must stay away and the other two must come back, or the
+    // count above was read from a broker that had stopped redelivering rather than from a settlement.
+    await until(() => (r.seen.byText.get("stale-hold") ?? 0) >= roundsAt.get("stale-hold")! + 1, 300);
+    const cameBack = (t: string) => (r.seen.byText.get(t) ?? 0) > roundsAt.get(t)!;
+    check("the message acked through the older handle stops coming back", !cameBack("stale-ack"),
+      { rounds: [...r.seen.byText], roundsAtAnswer: [...roundsAt] });
+    check("the nakked and the never-answered message both keep coming back", cameBack("stale-nak") && cameBack("stale-hold"),
+      { rounds: [...r.seen.byText], roundsAtAnswer: [...roundsAt] });
+    check("the record count stays at the two messages still waiting", unsettledEntries(r.ep) === 2,
+      { entries: unsettledEntries(r.ep), rounds: [...r.seen.byText] });
+  } finally {
+    first.clear();
+    await r.ep.stop().catch(() => {});
+  }
+}
+
 /** Cell: `ack` on a Delivery the host held across an in-place reconnect of the resident connection
  *  still settles its copy, which is what a bearer renewal's `nc.reconnect()` does to a held copy. The
  *  control is a copy held across the same reconnect and never acked: the broker brings that one back,
@@ -882,6 +934,7 @@ async function checkUnsettledDurableBookkeeping(dir: string, space: string): Pro
     await checkUnsettledBound(space, servers, sender);
     await checkUnsettledStopNak(space, servers, sender);
     await checkUnsettledAckAcrossReconnect(space, servers, sender);
+    await checkUnsettledStaleHandleAnswer(space, servers, sender);
   } finally {
     await sender?.stop().catch(() => {});
     await killAndAwaitExit(broker);
