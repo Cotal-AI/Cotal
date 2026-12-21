@@ -562,3 +562,8 @@ So the sentence holds against the full list and stays as it is.
 
 The rows A21 and A22 are named for the one file each holds. No other row's name changes; each still says only what its cell
 reads.
+
+### Corrected after the code was written
+
+The service-node row above cites install.ts:419-420 for "a failed install may leave an unreferenced copy"; that comment is at
+install.ts:422. It was checked and corrected after the code commit. Nothing else changed.
