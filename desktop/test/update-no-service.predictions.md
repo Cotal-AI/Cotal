@@ -187,3 +187,39 @@ Every one keeps its results:
   its calls log. The checks there assert only that the read was refused. Its operations checks (`:220`, `:375`, `:541`) count
   from just before an `install` request, so those two lines are outside them.
 - daemon-desktop-install changes as in revision 2.
+
+## Revision 4: check before and after the unit read, and take no lock (written before the change, not run)
+
+A status read must not hold a lock: holding service-repair.lock would refuse other callers through `assertNoServiceRepair`,
+skip the two callers that take it with no wait, and risk startup recovery's five-second takes. So
+`nativeDaemonPresence(paths, home, true)` takes no lock. It runs its checks twice: once before the unit's LoadState read and
+once after it.
+
+Each round of checks:
+
+- refuses through `assertNoServiceRepair`'s observe mode: service-repair.lock held by another live process, an unfinished
+  repair, policy repair or source edit, or a parked receipt;
+- refuses while another live process holds the startup-recovery lock;
+- answers present when the receipt or the unit file at install's path exists.
+
+The read answers `"absent"` only when both rounds pass and the LoadState read says `not-found`. A refusal or a present answer in
+the second round is returned as it is, so anything that appears while the LoadState read runs leaves the mark out. Recovery's
+restore of the receipt, which can run without the repair lock but always under the recovery lock, is caught the same way:
+by the held recovery lock, or by the receipt the second round finds.
+
+New rows in cell A. In each, the fixture's LoadState read waits for the test before it answers `not-found`.
+
+| Row | While the read waits | Expected |
+| --- | --- | --- |
+| A13 `concurrent_install_holding` | a second process takes service-repair.lock with the shipped `acquireLock`, writes the unit file and the receipt, and still holds the lock when the read answers | no `detail` |
+| A14 `concurrent_install_released` | the same, but the second process releases the lock before the read answers | no `detail` |
+| A15 `recovery_lock_during_read` | a second process takes the startup-recovery lock with the shipped `acquireLock` and holds it when the read answers | no `detail` |
+| A16 `paused_read_nothing_changes` (control) | nothing | `{ installed: false }` |
+| A17 `no_lock_file_touched` | the A16 read | both lock paths absent before and after the read |
+
+Each paused row makes one LoadState read, answered `not-found`, so none of them can pass on a failed read.
+
+`COUNT bridge_no_service rows=17 wrong=0`. Rows A1-A12 keep their expectations.
+
+The fixture gains a `pauseLoadState` context field naming a file. With it, a LoadState read writes `<file>.waiting`, waits until
+`<file>.go` exists, then answers. Only the paused rows set it, so every other smoke's fixture behaviour is unchanged.
