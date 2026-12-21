@@ -163,11 +163,12 @@ export function directGenerationKey(): string {
 /** Every pending marker, of every digest. */
 export const DIRECT_PENDING_ALL = "=p.*.*";
 
-const ATTEMPT = /^[0-9a-f]{16}$/;
+const ATTEMPT = /^[0-9a-f]{32}$/;
 
 /** One row of the part list a commit attempt prepared for an upload in parts:
- *  `=l.<uploadId>_<attempt>.<row>`, in the possession bucket. Three tokens, so no principal-row filter
- *  matches it, and the attempt scopes the rows so that a later attempt never reads an earlier one's. */
+ *  `=l.<uploadId>_<attempt>.<row>`, in the possession bucket. The upload id names the upload's own
+ *  object. Three tokens, so no principal-row filter matches it, and the attempt scopes the rows so that
+ *  a later attempt never reads an earlier one's. */
 export function directPartListKey(uploadId: string, attempt: string, row: number): string {
   if (!UPLOAD.test(uploadId)) throw new Error(`"${uploadId}" is not an upload id`);
   if (!ATTEMPT.test(attempt)) throw new Error(`"${attempt}" is not a commit attempt id`);
@@ -191,4 +192,13 @@ export const DIGEST_INDEX_ALL = "=d.>";
 /** Every channel attachment row: any key of the attachment bucket that is not a digest-index row. */
 export function isAttachmentRowKey(key: string): boolean {
   return !isIndexKey(key) && !key.startsWith("=");
+}
+
+/** Every part list row, of every upload and attempt. */
+export const DIRECT_PART_LIST_ALL = "=l.*.*";
+
+/** The upload id, the attempt and the row number a part list row key names. */
+export function parsePartListKey(key: string): { uploadId: string; attempt: string; row: number } | undefined {
+  const m = /^=l\.([0-9a-f]{32})_([0-9a-f]{32})\.(0|[1-9][0-9]{0,8})$/.exec(key);
+  return m ? { uploadId: m[1]!, attempt: m[2]!, row: Number(m[3]) } : undefined;
 }

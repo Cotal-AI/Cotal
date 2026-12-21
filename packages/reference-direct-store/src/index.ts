@@ -13,7 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   ARTIFACT_RANGE_MAX, ARTIFACT_STORE_KIND, artifactPartsDigest, registry, type ArtifactStore, type ArtifactStoreDated, type ArtifactStoreDirect,
   type ArtifactStoreDirectAt, type ArtifactStoreDirectLimits, type ArtifactStoreGuard, type ArtifactStoreHandles, type ArtifactStoreLink,
-  type ArtifactStorePartProbe, type ArtifactStorePartsAt, type ArtifactStoreSpace, type ArtifactStoredObject,
+  type ArtifactStorePartProbe, type ArtifactStorePartsAt, type ArtifactStorePartsStart, type ArtifactStoreSpace, type ArtifactStoredObject,
 } from "@cotal-ai/core";
 import { ReferenceObjectServer, type ObjectMeta } from "./server.js";
 
@@ -29,6 +29,7 @@ const BLOCK_BYTES = 1024 * 1024;
 const LINK_TTL_SECONDS = 300;
 const PROOF = "=proof";
 const PARTS = "=parts";
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface ReferenceSettings { root: string; port: number }
 
@@ -96,6 +97,8 @@ export class ReferenceDirect implements ArtifactStoreDirect {
   /** What the store declares it holds. None by default, as a store from before revision 4; a test sets
    *  it to declare larger uploads and uploads in parts. */
   limits: ArtifactStoreDirectLimits | undefined = undefined;
+  /** The store's clock, for the end it sets on each upload in parts. A test sets its own. */
+  now: () => number = Date.now;
   readonly spaceToken: string;
 
   constructor(readonly server: ReferenceObjectServer, settings: ReferenceSettings, space: string) {
@@ -111,7 +114,7 @@ export class ReferenceDirect implements ArtifactStoreDirect {
     const durable = (digest: string, id: string) => `${this.durablePrefix(generation)}${hex(digest)}/${token(id, "the upload id")}`;
     const inParts = (id: string) => `${this.durablePrefix(generation)}${PARTS}/${token(id, "the upload id")}`;
     return {
-      parts: this.partsAt(inParts),
+      parts: this.partsAt(inParts, `${this.durablePrefix(generation)}${PARTS}/`),
       uploadLink: async (uploadId, digest, size) => this.uploadLink(stage(uploadId), digest, size),
       staged: async (uploadId) => { await this.server.faults.gate?.(); return this.head(stage(uploadId)); },
       durable: async (digest, uploadId) => { await this.server.faults.gate?.(); return this.head(durable(digest, uploadId)); },
@@ -135,10 +138,18 @@ export class ReferenceDirect implements ArtifactStoreDirect {
     };
   }
 
-  /** The operations on uploads in parts, at the key `key` builds for an upload id. */
-  private partsAt(key: (uploadId: string) => string): ArtifactStorePartsAt {
+  /** Start an upload in parts at `key`, with the end the store's abandon rule sets for that key. */
+  startParts(key: string): ArtifactStorePartsStart {
+    const handle = this.server.startParts(key);
+    const rule = this.server.faults.abandonPrefix ?? "objects/";
+    const days = this.server.faults.abandonDays ?? this.limits?.parts?.abandonAgeDays;
+    return days !== undefined && key.startsWith(rule) ? { handle, endsAtMs: this.now() + days * DAY_MS, rule } : { handle };
+  }
+
+  /** The operations on uploads in parts, at the key `key` builds for an upload id, under `prefix`. */
+  private partsAt(key: (uploadId: string) => string, prefix: string): ArtifactStorePartsAt {
     return {
-      start: async (uploadId, guard) => { this.answer(); guard("the start of an upload in parts"); return this.server.startParts(key(uploadId)); },
+      start: async (uploadId, guard) => { this.answer(); guard("the start of an upload in parts"); return this.startParts(key(uploadId)); },
       partLink: async (uploadId, handle, part, sha256, length) => this.partLink(key(uploadId), handle, part, sha256, length),
       listParts: async (uploadId, handle) => {
         await this.server.faults.gate?.();
@@ -163,10 +174,14 @@ export class ReferenceDirect implements ArtifactStoreDirect {
         const m = this.server.head(key(uploadId));
         if (m === undefined) return "absent";
         if (m.parts === undefined) return { size: m.size, parts: 0, checksumType: "FULL_OBJECT" };
-        return { size: m.size, parts: m.parts.length, checksumType: "COMPOSITE", partsDigest: artifactPartsDigest(m.parts.map((h) => `sha256:${h}`)) };
+        return { size: m.size, parts: m.parts.length, checksumType: "COMPOSITE", partChecks: m.parts.map((q) => ({ size: q.size, sha256: `sha256:${q.sha256}` })) };
       },
       rangeLink: async (uploadId, offset, length) => this.rangeLink(key(uploadId), offset, length),
       remove: async (uploadId, guard) => this.remove(key(uploadId), guard),
+      inventory: async () => {
+        this.answer();
+        return this.server.list(prefix).map((o) => ({ key: o.key.slice(prefix.length), lastModifiedMs: o.lastModifiedMs }));
+      },
     };
   }
 
@@ -305,9 +320,10 @@ async function proveReference(d: ReferenceDirect, level: "bind" | "daily", guard
   }
 }
 
-/** The reference store's part probe: a two-part upload under the proof keys whose second part is first
- *  sent with other bytes and must be refused, then the listing, the completion and the read of the
- *  completed object; a part link for a key outside the keys of uploads in parts, which must be refused;
+/** The reference store's part probe: a two-part upload of different lengths under the proof keys whose
+ *  second part is first sent with other bytes and must be refused, then the listing, the completion and
+ *  the read of the completed object with each part's length and SHA-256; a part link for a key outside
+ *  the keys of uploads in parts, which must be refused; a second upload aborted and then listed as gone;
  *  and an abandon rule that covers every key uploads in parts are written to, not only the probe's key.
  *  Each failed check answers `parts: false` with its reason. */
 async function probeReferenceParts(d: ReferenceDirect, guard: ArtifactStoreGuard): Promise<ArtifactStorePartProbe> {
@@ -330,7 +346,12 @@ async function probeReferenceParts(d: ReferenceDirect, guard: ArtifactStoreGuard
   const other = Buffer.from(two); other[0] = other[0]! ^ 1;
   guard("the start of a proof upload in parts");
   const handle = d.server.startParts(key);
+  const spare = `${family}${PROOF}/${PARTS}/proof-${randomBytes(8).toString("hex")}`;
+  guard("the start of a proof upload in parts");
+  const aborted = d.server.startParts(spare);
   try {
+    guard("the abort of a proof upload in parts");
+    if (d.server.abortParts(spare, aborted) !== "aborted" || d.server.listParts(spare, aborted) !== undefined) return no("an aborted upload is still listed");
     if ((await put(d.partLink(key, handle, 1, sha(one), one.length), one)) !== 200) return no("a part with the signed bytes was refused");
     if ((await put(d.partLink(key, handle, 2, sha(two), two.length), other)) < 400) return no("a part whose bytes do not match its signed SHA-256 was taken");
     const listed = d.server.listParts(key, handle);
@@ -342,11 +363,14 @@ async function probeReferenceParts(d: ReferenceDirect, guard: ArtifactStoreGuard
     guard("the completion of a proof upload in parts");
     if (d.server.completeParts(key, handle, all.map((p) => ({ number: p.number, etag: p.etag, sha256: `sha256:${p.sha256}` }))) !== "completed") return no("the completion was refused");
     const m = d.server.head(key);
-    if (m?.parts === undefined || m.size !== one.length + two.length || artifactPartsDigest(m.parts.map((h) => `sha256:${h}`)) !== artifactPartsDigest([sha(one), sha(two)]))
-      return no("the completed object does not hold the parts' SHA-256 values");
+    const recorded = m?.parts?.map((q) => ({ size: q.size, sha256: `sha256:${q.sha256}` }));
+    if (recorded === undefined || m!.size !== one.length + two.length
+      || artifactPartsDigest(recorded) !== artifactPartsDigest([{ size: one.length, sha256: sha(one) }, { size: two.length, sha256: sha(two) }]))
+      return no("the completed object does not hold the parts' lengths and SHA-256 values");
     return { parts: true };
   } finally {
     d.server.abortParts(key, handle);
+    d.server.abortParts(spare, aborted);
     try { d.remove(key, guard); } catch { /* the proof sweep removes it */ }
   }
 }

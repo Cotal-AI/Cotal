@@ -25,8 +25,8 @@ export interface ObjectMeta {
   sha256: string;
   size: number;
   etag: string;
-  /** The SHA-256 (hex) of each part, in part order, on an object an upload in parts completed. */
-  parts?: string[];
+  /** The SHA-256 (hex) and length of each part, in part order, on an object an upload in parts completed. */
+  parts?: { sha256: string; size: number }[];
   contentType?: string;
   contentDisposition?: string;
   cacheControl?: string;
@@ -53,6 +53,8 @@ export interface Faults {
   completeAnswer?: "part-changed" | "no-answer";
   /** The prefix of keys the store's abandon rule ends incomplete uploads under. Default `objects/`. */
   abandonPrefix?: string;
+  /** The abandon rule's age in days, in place of the age the store declares. */
+  abandonDays?: number;
 }
 
 /** One upload in parts, held in memory until it completes or is aborted. */
@@ -183,12 +185,12 @@ export class ReferenceObjectServer {
     const u = this.uploads.get(handle);
     if (u === undefined || u.key !== key) return "absent";
     const chunks: Buffer[] = [];
-    const shas: string[] = [];
+    const shas: { sha256: string; size: number }[] = [];
     for (const named of parts) {
       const p = u.parts.get(named.number);
       if (p === undefined || p.etag !== named.etag || `sha256:${p.sha256}` !== named.sha256) return "part-changed";
       chunks.push(p.bytes);
-      shas.push(p.sha256);
+      shas.push({ sha256: p.sha256, size: p.bytes.length });
     }
     if (this.create(key, Buffer.concat(chunks), { contentType: "application/octet-stream", contentDisposition: "attachment", cacheControl: "private, no-store", parts: shas }) === "exists")
       throw new Error("reference-direct-store: the completed object's key exists");

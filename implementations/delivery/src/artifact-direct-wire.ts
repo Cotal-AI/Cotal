@@ -81,6 +81,8 @@ export async function probeParts(objects: DirectObjects, state: DirectState, lev
   if (lim === undefined || d.probeParts === undefined) next = { offered: false, reason: "the store declares no uploads in parts" };
   else if (lim.abandonAgeDays < ABANDON_AGE_DAYS.min || lim.abandonAgeDays > ABANDON_AGE_DAYS.max)
     next = { offered: false, reason: `the store's abandon age of ${lim.abandonAgeDays} days is not ${ABANDON_AGE_DAYS.min} to ${ABANDON_AGE_DAYS.max} days` };
+  else if (lim.absentAfterCompletion !== true)
+    next = { offered: false, reason: "the store does not declare that it answers no such upload only once a completion it accepted is readable" };
   else {
     let fenced = false;
     const g: ArtifactStoreGuard = (w) => { try { guard(w); } catch (e) { fenced = true; throw e; } };
@@ -114,6 +116,8 @@ export function directDepsOf(set: SetLike | undefined, state: DirectState): Dire
     charges: state.charges,
     proofFailed: () => state.proofFailedFor === objects.direct.configId,
     partsOffered: () => state.partsFor?.get(objects.direct.configId) ?? { offered: false, reason: "the store's part probe has not run" },
+    // A start whose end the store set wrongly withholds parts until the next probe passes.
+    withholdParts: (reason) => { (state.partsFor ??= new Map()).set(objects.direct.configId, { offered: false, reason }); },
     now: () => Date.now(),
   };
 }

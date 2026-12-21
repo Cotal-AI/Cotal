@@ -12,7 +12,7 @@
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_MAX_BYTES, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK,
+  ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_MAX_BYTES, ARTIFACT_RANGE_MAX, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_STAGE_TTL_MS, ARTIFACTS_ACCEPT_LINK, ARTIFACTS_ACCEPT_PARTS,
   EpEnvelopeError, type ArtifactsPutBeginOutput, type ArtifactsPutBeginOutputR4, type ArtifactsPutCommitOutput, type ArtifactStoreDirect, type ArtifactStoreDirectAt,
   type ArtifactStoreRecord, type ArtifactStoreSpace, type ArtifactStoredObject,
 } from "@cotal-ai/core";
@@ -20,7 +20,7 @@ import type { Caller, WriteGuard } from "./artifact-index.js";
 import { DirectIndex, outranks, type DirectPossession, type DirectReservation, type PointerParts, type PointerRow, type Read, type UploadRow } from "./artifact-direct-index.js";
 import { DirectCharges } from "./artifact-direct-charges.js";
 import { directLimits } from "./artifact-direct-objects.js";
-import { directCommitParts, directPutBeginParts, withOrigin, type PartsCapability, type PartsReceipt } from "./artifact-direct-parts.js";
+import { directCommitParts, directPutBeginParts, PARTS, withOrigin, type PartsCapability, type PartsReceipt } from "./artifact-direct-parts.js";
 
 type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted";
 const notExecuted = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "not-executed");
@@ -73,6 +73,8 @@ export interface DirectDeps {
   proofFailed: () => boolean;
   /** Whether the last part probe of the bound store passed; absent means uploads in parts are not offered. */
   partsOffered?: () => PartsCapability;
+  /** Withhold uploads in parts from new `put-begin` calls until the store's next part probe passes. */
+  withholdParts?: (reason: string) => void;
   now: () => number;
   /** Ordered test barriers inside the real direct path. Absent in a running daemon. */
   hold?: (point: DirectHoldPoint) => Promise<void>;
@@ -80,7 +82,7 @@ export interface DirectDeps {
 
 /** Where a test may hold the direct path. */
 export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy" | "after-pointer" | "after-stamp" | "after-reservation" | "after-rows" | "before-receipt"
-  | "parts-finalizing" | "parts-listed" | "parts-completed" | "parts-restoring";
+  | "part-checked" | "parts-finalizing" | "parts-listed" | "parts-completed" | "parts-restoring";
 
 /** The generation the space's keys live under, allocating one on the first write that needs it. */
 export async function currentGeneration(deps: Pick<DirectDeps, "index" | "objects">, guard: WriteGuard, allocate: boolean): Promise<string | undefined> {
@@ -112,28 +114,35 @@ const safeCopy = (o: ArtifactStoredObject, digest: string, size: number): boolea
 
 /** `put-begin` on a direct store, after the caller fence. The store's declared limits bound the size; no
  *  per-artifact limit of the daemon's and no staged-bytes bound applies, since nothing is staged in the
- *  daemon. An upload that declares `size` and `digest` and fits one store request gets one upload link;
- *  any other goes in parts. `revision` 4 adds `origin` to the link. */
+ *  daemon. At revision 4 the first row of SPEC 13.23.5 **Begin and commit, every case** that matches
+ *  answers; revision 3 offers no upload in parts. `revision` 4 adds `origin` to a link. */
 export async function directPutBegin(deps: DirectDeps, caller: Caller,
   args: { name: string; mediaType: string; size?: number; maxSize?: number; digest?: string; accept?: string[] },
   guard: WriteGuard, reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined, revision: 3 | 4 = 3): Promise<ArtifactsPutBeginOutput | ArtifactsPutBeginOutputR4> {
   if (args.size !== undefined && args.maxSize !== undefined) throw notExecuted("bad-request", "put-begin: declare size or maxSize, not both; nothing was staged");
-  const declared = args.size ?? args.maxSize;
-  if (declared === undefined) throw notExecuted("bad-request", "put-begin: declare the size, or maxSize when the size is not known; nothing was staged");
-  if (declared === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
+  if (args.size === 0 || args.maxSize === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
   const lim = directLimits(deps.objects.direct);
-  if (declared > lim.maxObjectBytes)
+  const declared = args.size ?? args.maxSize;
+  if (declared !== undefined && declared > lim.maxObjectBytes)
     throw notExecuted("resource-exhausted", lim.declared
       ? `put-begin: ${declared} bytes is past the store's largest object of ${lim.maxObjectBytes} bytes; nothing was staged`
       : `put-begin: ${declared} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
-  if (args.size === undefined || args.digest === undefined || args.size > lim.maxSingleBytes) {
-    // Revision 3 offers no upload in parts: its callers send one request or nothing.
-    if (revision === 3)
-      throw notExecuted("resource-exhausted", `put-begin: ${declared} bytes is past the store's largest single upload of ${lim.maxSingleBytes} bytes; nothing was staged`);
-    return directPutBeginParts(deps, caller, args, declared, lim, guard, reply, fits);
+  // A store that takes no uploads in parts cannot hold more than one request carries.
+  if (declared !== undefined && declared > lim.maxSingleBytes && (lim.parts === undefined || revision === 3))
+    throw notExecuted("resource-exhausted", `put-begin: ${declared} bytes is past the store's largest single upload of ${lim.maxSingleBytes} bytes${lim.parts === undefined ? ", and the store takes no uploads in parts" : ""}; nothing was staged`);
+  const accept = args.accept ?? [];
+  const fitsOne = args.size !== undefined && args.digest !== undefined && args.size <= lim.maxSingleBytes;
+  if (revision === 4 && !(fitsOne && accept.includes(ARTIFACTS_ACCEPT_LINK))) {
+    const offered = lim.parts !== undefined && (deps.partsOffered?.().offered ?? false);
+    if (accept.includes(ARTIFACTS_ACCEPT_PARTS) && offered) return directPutBeginParts(deps, caller, args, { ...lim, parts: lim.parts! }, guard, reply, fits);
+    if (fitsOne) throw notExecuted("failed-precondition", DIRECT.needsLinkPut);
+    if (accept.includes(ARTIFACTS_ACCEPT_PARTS))
+      throw notExecuted("unavailable", declared !== undefined && declared <= lim.maxSingleBytes ? PARTS.declareForOne : PARTS.pastSingle);
+    throw notExecuted("failed-precondition", PARTS.mustParts);
   }
-  // One store request: the caller must take a link, whatever else it accepts.
-  if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkPut);
+  if (args.size === undefined || args.digest === undefined) throw notExecuted("bad-request", "put-begin: declare the size and the digest; nothing was staged");
+  // One store request: the caller must take a link.
+  if (!accept.includes(ARTIFACTS_ACCEPT_LINK)) throw notExecuted("failed-precondition", DIRECT.needsLinkPut);
   if (deps.proofFailed()) throw notExecuted("unavailable", `put-begin: ${DIRECT.proofFailed}`);
   if (fits === undefined) throw notExecuted("unavailable", "put-begin: this serving connection cannot measure a reply, so no link is sent");
   const uploadId = randomBytes(16).toString("hex");
@@ -442,7 +451,7 @@ async function abortHeld(deps: Pick<DirectDeps, "index" | "charges" | "now">, ca
 /** What a pointer to an object stored in parts records, from its row at publication. */
 function pointerParts(row: UploadRow): PointerParts {
   const p = row.parts!;
-  return { partSize: p.partSize, count: p.final!.count, partsDigest: p.final!.partsDigest, attempt: p.attempt! };
+  return { ...(p.partSize !== undefined ? { partSize: p.partSize } : {}), count: p.final!.count, partsDigest: p.final!.partsDigest, attempt: p.attempt! };
 }
 
 /** `fetch-chunk` on a direct store, after the fetch gate. */

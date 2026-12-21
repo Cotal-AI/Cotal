@@ -12,14 +12,17 @@
  *     the store, and a `finalizing` one is resumed once its hold is released or lapsed, never aborted.
  *  2. Reclaim: a kept digest with no live attachment, no reservation at its epoch and no pending upload
  *     is claimed, then removed.
- *  3. Stale rows: possession and reservation rows of an epoch that is not the pointer's.
- *  4. Strays: stage objects and durable copies no live row and no pointer holds, and old proof objects.
+ *  3. Stale rows: possession and reservation rows of an epoch that is not the pointer's, and part list
+ *     rows of a commit attempt that no upload row and no pointer names.
+ *  4. Strays: stage objects, durable copies and objects stored in parts that no live row and no pointer
+ *     holds, and old proof objects.
  *  5. Release charges whose rows ended.
  */
 import type { KV, KvEntry } from "@nats-io/kv";
 import { isCasLoss, scanKvEntries, type ArtifactStoreGuard } from "@cotal-ai/core";
 import {
-  attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, DIRECT_PENDING_ALL, directPendingFilter, directPendingUpload, directPointerDigest, parsePendingKey,
+  attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, DIRECT_PART_LIST_ALL, DIRECT_PENDING_ALL, directPendingFilter, directPendingUpload, directPointerDigest,
+  parsePartListKey, parsePendingKey,
   PRINCIPAL_ROW_FILTER,
   directPointerKey, directUploadId, directUploadKey, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, indexKeyChannel,
 } from "./artifact-keys.js";
@@ -165,6 +168,7 @@ export async function directSweep(deps: DirectSweepDeps): Promise<DirectSweepRep
 
   // 3. Stale-epoch rows, and pending markers whose upload ended (a best-effort unmark that failed).
   report.staleRows += await staleRows(deps);
+  report.staleRows += await orphanPartLists(deps);
   report.markersDeleted += await orphanMarkers(deps);
 
   // 4. Strays.
@@ -326,6 +330,42 @@ async function orphanMarkers(deps: DirectSweepDeps): Promise<number> {
   return n;
 }
 
+/** The upload ids and commit attempts that pointers to objects stored in parts name. Read after the
+ *  upload rows a pass judged, since a pointer is written before its row commits. */
+async function partsPointers(deps: DirectSweepDeps): Promise<Map<string, string>> {
+  const named = new Map<string, string>();
+  for (const p of await liveRows<PointerRow>(deps.kv.possess, DIRECT_POINTER_FILTER))
+    if (p.value.parts !== undefined) named.set(p.value.uploadId, p.value.parts.attempt);
+  return named;
+}
+
+/** Part list rows of an attempt that neither its upload row nor a pointer names, deleted at their observed
+ *  revision. A commit records its attempt in the row before it writes any of the attempt's rows, and a
+ *  pointer names the attempt before the row commits, so a row named by neither describes no object. */
+async function orphanPartLists(deps: DirectSweepDeps): Promise<number> {
+  const rows = await liveRows<unknown>(deps.kv.possess, DIRECT_PART_LIST_ALL);
+  if (rows.length === 0) return 0;
+  const kept = new Map<string, boolean>();
+  const judged: { key: string; revision: number; uploadId: string; attempt: string }[] = [];
+  for (const r of rows) {
+    const k = parsePartListKey(r.key);
+    if (k !== undefined) judged.push({ key: r.key, revision: r.revision, uploadId: k.uploadId, attempt: k.attempt });
+  }
+  for (const j of judged) {
+    const id = `${j.uploadId}_${j.attempt}`;
+    if (kept.has(id)) continue;
+    const u = (await liveRow<UploadRow>(deps.kv.reserve, directUploadKey(j.uploadId)))?.value;
+    kept.set(id, u?.parts?.attempt === j.attempt && (u.state === "finalizing" || u.state === "publishing" || u.state === "committed"));
+  }
+  const named = await partsPointers(deps);
+  let n = 0;
+  for (const j of judged) {
+    if (kept.get(`${j.uploadId}_${j.attempt}`) === true || named.get(j.uploadId) === j.attempt) continue;
+    if (await deleteAt(deps.kv.possess, j.key, j.revision, deps.fence, "a part list row no commit names")) n++;
+  }
+  return n;
+}
+
 /** Pass 4: stage objects and durable copies with no live claim, at most {@link STRAY_BATCH} a pass. */
 async function strays(deps: DirectSweepDeps, generation: string): Promise<number> {
   const at = deps.objects.direct.at(generation);
@@ -354,6 +394,23 @@ async function strays(deps: DirectSweepDeps, generation: string): Promise<number
       await at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w)).catch(() => {});
       n++;
     });
+  }
+  // Objects stored in parts: one whose upload ended, or whose row is gone, and that no pointer names. A
+  // completion lands only while its row is live, and a pointer is written before its row commits.
+  if (at.parts !== undefined && n < STRAY_BATCH) {
+    const ended: string[] = [];
+    for (const o of await at.parts.inventory()) {
+      if (directUploadId(`=u.${o.key}`) === undefined) continue;
+      const row = await rowOf(o.key);
+      if (row === undefined || row.state === "committed" || row.state === "failed") ended.push(o.key);
+    }
+    const named = ended.length > 0 ? await partsPointers(deps) : new Map<string, string>();
+    for (const id of ended) {
+      if (n >= STRAY_BATCH) break;
+      if (named.has(id)) continue;
+      await at.parts.remove(id, (w) => deps.fence(w)).catch(() => {});
+      n++;
+    }
   }
   return n;
 }

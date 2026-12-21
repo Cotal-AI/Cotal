@@ -3,25 +3,32 @@
  * at the store and records the store's handle in the upload row; `put-part` signs one link per part;
  * `put-commit` completes the upload from the store's own record of the parts it holds.
  *
+ * With a declared size every part but the last holds the one `partSize` the server picks. With `maxSize`,
+ * or neither, the uploader picks each part's length within the store's part range, and `put-part` keeps
+ * the sum of the lengths it issued links for under the ceiling.
+ *
  * The commit runs in two phases. The first writes nothing: it settles the digest and the size, reads the
  * store's part list and refuses by name, leaving the upload open. The second moves the row to
  * `finalizing` in the same write that takes the row's hold, writes the part list rows of this commit
  * attempt, reads the parts again, completes, reads the completed object and publishes possession as the
  * single-request path does, bound to this object and shared with no other.
  *
- * Who works a `finalizing` row holds it: the first commit from its move to `finalizing`, a retry or the
- * sweep from a write that takes the row at its revision. Every later write a holder makes is conditioned
- * on the row still carrying its own hold, at the revision it read, so a holder that lost the row writes
- * nothing more and answers `unknown`. A restore first marks the row `restoring` by such a write; only then
- * does it remove the part list rows, and a row marked `restoring` is never completed or committed, so no
- * committed object loses its part list. A `finalizing` row is never aborted.
+ * Who works a `finalizing` row holds it (SPEC 13.23.5 **Holding the row**): the first commit from its
+ * move to `finalizing`, a retry or the sweep from a write that takes the row at its revision. Every later
+ * write a holder makes to the row is conditioned on the revision it read with its own hold still on the
+ * row; only a holder writes a held row, so that is the revision its own last write produced. A holder
+ * whose conditioned write fails writes nothing more and answers `unknown`. Only the first commit's holder
+ * undoes a commit, and only when no completion it sent can still complete the upload; the undo marks the
+ * row `restoring` by such a write before it removes anything, and a `restoring` row is never completed or
+ * committed, so no committed object loses its part list. A resume never undoes; it only finishes an undo
+ * it finds. A `finalizing` row is never aborted.
  */
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  ARTIFACT_MAX_PART_LINKS, ARTIFACT_PART_FLOOR_BYTES, ARTIFACT_PARTS_END_MS, ARTIFACTS_ACCEPT_PARTS, artifactPartsDigest, EpEnvelopeError,
+  ARTIFACT_MAX_PART_LINKS, ARTIFACT_PART_FLOOR_BYTES, ARTIFACT_PARTS_END_MS, artifactPartsDigest, EpEnvelopeError,
   type ArtifactsCheck, type ArtifactsLinkR4, type ArtifactsPutBeginOutputR4, type ArtifactsPutPartInput, type ArtifactsPutPartOutput,
   type ArtifactStoreDirectLimits, type ArtifactStoreGuard, type ArtifactStoreLink, type ArtifactStorePart, type ArtifactStorePartLimits,
-  type ArtifactStorePartsAt, type ArtifactStorePartsObject,
+  type ArtifactStorePartCheck, type ArtifactStorePartsAt, type ArtifactStorePartsObject, type ArtifactStorePartsStart, type ArtifactsPartsPlan,
 } from "@cotal-ai/core";
 import type { Caller, WriteGuard } from "./artifact-index.js";
 import type { UploadRow } from "./artifact-direct-index.js";
@@ -57,13 +64,16 @@ export const PARTS = Object.freeze({
   refusedLink: "put-part: the store refused the part link",
   digestHeld: "put-commit: an artifact of this digest is already stored; an upload in parts keeps an object of its own and cannot share it; nothing was committed",
   partChanged: "put-commit: a part changed during the commit; nothing was committed",
+  partChangedResume: "put-commit: a part changed during the commit; retry later",
+  storeEnd: "put-begin: the store would not end this upload at its declared abandon age; nothing was kept",
   undoFailed: "put-commit: the commit could not be undone; retry",
   beingResumed: "put-commit: the commit is being resumed; retry",
   objectMismatch: "put-commit: the stored object does not match the commit",
   endedAtStore: "put-commit: the upload was ended at the store",
   lostHold: "put-commit: another holder took the commit; retry",
   noDigest: "put-commit: no digest was declared",
-  noSize: "put-commit: no size was declared; an upload begun with maxSize declares its size at commit",
+  noSize: "put-commit: the final size was not declared",
+  zero: "put-commit: an artifact holds at least one byte",
 });
 
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -76,37 +86,40 @@ type Lock = <T>(digest: string, work: () => Promise<T>) => Promise<T>;
 /** A store link with its origin, as revision 4 carries every link. */
 export const withOrigin = (link: ArtifactStoreLink): ArtifactsLinkR4 => ({ ...link, origin: new URL(link.url).origin });
 
-/** The part size and part count for `declared` bytes: the smallest whole number of MiB that is at least
- *  the 16 MiB floor and the store's smallest part, and puts the whole artifact in at most the store's
- *  part count. The floor, and then the rounding, give way rather than refuse a store whose part range
- *  lies below them. Undefined when no part size is at most the store's largest part. */
+/** The part size and part count for a size or ceiling of `declared` bytes (SPEC 13.23.5 **Size and part
+ *  size**): the smallest whole number of MiB that is at least the store's smallest part, at least 16 MiB
+ *  or the store's largest part when that is smaller, and puts the whole artifact in at most the store's
+ *  part count. Undefined when no such part size is at most the store's largest part. */
 export function partPlan(declared: number, lim: ArtifactStorePartLimits): { partSize: number; maxParts: number } | undefined {
-  const need = Math.max(lim.minPartBytes, Math.ceil(declared / lim.maxParts));
-  const mib = (n: number): number => Math.ceil(n / MIB) * MIB;
-  for (const partSize of [mib(Math.max(ARTIFACT_PART_FLOOR_BYTES, need)), mib(need), need])
-    if (partSize <= lim.maxPartBytes) return { partSize, maxParts: Math.ceil(declared / partSize) };
-  return undefined;
+  const least = Math.max(lim.minPartBytes, Math.min(ARTIFACT_PART_FLOOR_BYTES, lim.maxPartBytes), Math.ceil(declared / lim.maxParts));
+  const partSize = Math.ceil(least / MIB) * MIB;
+  return partSize <= lim.maxPartBytes ? { partSize, maxParts: Math.ceil(declared / partSize) } : undefined;
 }
 
 /** What `put-begin` gets past the single-request path: an upload that does not fit one store request,
  *  or declares no digest or no size. */
 export interface PartsBeginArgs { name: string; mediaType: string; size?: number; maxSize?: number; digest?: string; accept?: string[] }
 
-/** `put-begin` for an upload that needs parts (SPEC 13.23.5 **When an upload goes in parts**). */
-export async function directPutBeginParts(deps: DirectDeps, caller: Caller, args: PartsBeginArgs, declared: number, lim: ArtifactStoreDirectLimits,
+/** `put-begin` answered with `parts`: the store offers parts now and the caller accepts them. With a
+ *  declared size the server picks one `partSize`; otherwise part lengths vary under a ceiling: `maxSize`,
+ *  or else the smaller of the store's largest object and its part count times its largest part. */
+export async function directPutBeginParts(deps: DirectDeps, caller: Caller, args: PartsBeginArgs, lim: ArtifactStoreDirectLimits & { parts: ArtifactStorePartLimits },
   guard: WriteGuard, reply: (what: string) => void, fits: ((v: unknown) => boolean) | undefined): Promise<ArtifactsPutBeginOutputR4> {
-  const fitsOne = declared <= lim.maxSingleBytes;
-  if (lim.parts === undefined) {
-    if (!fitsOne) throw notExecuted("resource-exhausted", `put-begin: ${declared} bytes is past the store's largest single upload of ${lim.maxSingleBytes} bytes, and the store takes no uploads in parts; nothing was staged`);
-    throw notExecuted("unavailable", PARTS.declareForOne);
-  }
-  if (!(deps.partsOffered?.() ?? { offered: false }).offered) throw notExecuted("unavailable", fitsOne ? PARTS.declareForOne : PARTS.pastSingle);
-  if (!(args.accept ?? []).includes(ARTIFACTS_ACCEPT_PARTS)) throw notExecuted("failed-precondition", PARTS.mustParts);
   if (deps.proofFailed()) throw notExecuted("unavailable", `put-begin: ${DIRECT.proofFailed}`);
   if (fits === undefined) throw notExecuted("unavailable", "put-begin: this serving connection cannot measure a reply, so no upload is started");
-  const plan = partPlan(declared, lim.parts);
-  if (plan === undefined)
-    throw notExecuted("resource-exhausted", `put-begin: ${declared} bytes does not fit the store's ${lim.parts.maxParts} parts of at most ${lim.parts.maxPartBytes} bytes; nothing was staged`);
+  const lp = lim.parts;
+  const most = lp.maxParts * lp.maxPartBytes;
+  let shape: { partSize: number; maxParts: number } | { minPartSize: number; maxPartSize: number; maxParts: number; maxSize: number };
+  if (args.size !== undefined) {
+    const plan = partPlan(args.size, lp);
+    if (plan === undefined)
+      throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes does not fit the store's ${lp.maxParts} parts of at most ${lp.maxPartBytes} bytes; nothing was staged`);
+    shape = plan;
+  } else {
+    if (args.maxSize !== undefined && args.maxSize > most)
+      throw notExecuted("resource-exhausted", `put-begin: ${args.maxSize} bytes does not fit the store's ${lp.maxParts} parts of at most ${lp.maxPartBytes} bytes; nothing was staged`);
+    shape = { minPartSize: lp.minPartBytes, maxPartSize: lp.maxPartBytes, maxParts: lp.maxParts, maxSize: args.maxSize ?? Math.min(lim.maxObjectBytes, most) };
+  }
 
   const uploadId = randomBytes(16).toString("hex");
   const over = deps.charges.charge(uploadId, caller, 0, deps.now());
@@ -122,30 +135,46 @@ export async function directPutBeginParts(deps: DirectDeps, caller: Caller, args
       state: "open", digest: args.digest ?? "", owner: caller.owner, actor: caller.actor, uid: caller.uid, size: args.size ?? 0,
       name: args.name, mediaType: args.mediaType, linkExpiresAt: now, deadline: now + PART_STAGE_MS,
       configId: deps.objects.direct.configId, generation,
-      parts: { partSize: plan.partSize, maxParts: plan.maxParts, ...(args.size === undefined ? { maxSize: args.maxSize } : {}), endsAt, links: [] },
+      parts: { ...shape, ...("maxSize" in shape ? { issued: 0 } : {}), endsAt, links: [] },
     };
     // The row comes first, so the sweep can end an upload whose start was cut short.
     const created = await deps.index.writeUpload(uploadId, { value: undefined, expect: 0 }, row, (w) => { guard(w); rowSent = true; }, "the upload row");
     if (created === undefined) throw notExecuted("unavailable", "put-begin: the upload id was taken; retry");
     deps.charges.settle(uploadId);
-    let handle: string;
-    try { handle = await parts.start(uploadId, guard); }
+    let started: ArtifactStorePartsStart;
+    const startedAt = deps.now();
+    try { started = await parts.start(uploadId, guard); }
     catch (e) {
       if (e instanceof EpEnvelopeError) throw e;
       await failUpload(deps, uploadId, guard);
       throw unknown("unavailable", "put-begin: the store could not start the upload in parts; retry");
     }
+    const handle = started.handle;
     if (handle.length === 0 || handle.length > PART_HANDLE_MAX) {
       await parts.abort(uploadId, handle, guard).catch(() => undefined);
       await failUpload(deps, uploadId, guard);
       throw unknown("unavailable", "put-begin: the store answered an upload handle the upload row cannot hold, so the upload was aborted; retry");
     }
-    const recorded = await deps.index.writeUpload(uploadId, { value: row, revision: created }, { ...row, parts: { ...row.parts!, handle } }, guard, "the upload handle");
+    // The store's own answer, for this key, that it ends the upload no sooner than its declared age and
+    // no more than a day after (SPEC 13.23.5 **The end the store sets for each upload**).
+    const age = lim.parts.abandonAgeDays * DAY_MS;
+    const ends = started.endsAtMs;
+    if (ends === undefined || !Number.isFinite(ends) || ends < startedAt + age || ends > startedAt + age + DAY_MS) {
+      await parts.abort(uploadId, handle, guard).catch(() => undefined);
+      await failUpload(deps, uploadId, guard);
+      deps.withholdParts?.(`the store would end an upload at ${ends === undefined ? "no time" : iso(ends)}, not at its declared abandon age of ${lim.parts.abandonAgeDays} days`);
+      throw unknown("unavailable", PARTS.storeEnd);
+    }
+    const recorded = await deps.index.writeUpload(uploadId, { value: row, revision: created }, { ...row, parts: { ...row.parts!, handle, storeEndsAt: ends } }, guard, "the upload handle");
     if (recorded === undefined) {
       await parts.abort(uploadId, handle, guard).catch(() => undefined);
       throw unknown("unavailable", "put-begin: the upload row changed before its handle was recorded; begin again");
     }
-    const out: ArtifactsPutBeginOutputR4 = { uploadId, parts: { partSize: plan.partSize, maxParts: plan.maxParts, expiresAt: iso(row.deadline), endsAt: iso(endsAt) } };
+    const times = { expiresAt: iso(row.deadline), endsAt: iso(endsAt) };
+    const plan: ArtifactsPartsPlan = "partSize" in shape
+      ? { partSize: shape.partSize, maxParts: shape.maxParts, ...times }
+      : { minPartSize: shape.minPartSize, maxPartSize: shape.maxPartSize, maxParts: shape.maxParts, ...times };
+    const out: ArtifactsPutBeginOutputR4 = { uploadId, parts: plan };
     if (!fits(out)) throw unknown("failed-precondition", `put-begin: ${DIRECT.linkTooBig}`);
     reply("the put-begin reply");
     return out;
@@ -155,17 +184,25 @@ export async function directPutBeginParts(deps: DirectDeps, caller: Caller, args
   }
 }
 
-/** Why `part` of `length` bytes is not a part this upload takes, or undefined. With a declared size every
- *  part's length is known; with only a ceiling, any part may be the short last one. */
+/** Why `part` of `length` bytes is not a part this upload takes, or undefined (SPEC 13.23.5 **The length
+ *  of a part**). With a declared size every part has the one length that size gives it. With a ceiling a
+ *  part holds at most the store's largest part, and the lengths of every link issued, this one included,
+ *  stay within the ceiling, so the store holds at most the size or the ceiling for the upload. The
+ *  smallest part is checked at the commit, since a part may be the last. */
 function partRefusal(row: UploadRow, part: number, length: number): string | undefined {
   const p = row.parts!;
-  if (!Number.isSafeInteger(part) || part < 1 || part > p.maxParts) return `put-part: part ${part} is not a part number from 1 to ${p.maxParts}`;
-  if (!Number.isSafeInteger(length) || length < 1 || length > p.partSize) return `put-part: a part holds 1 to ${p.partSize} bytes, not ${length}`;
-  if (p.maxSize === undefined) {
+  if (!Number.isSafeInteger(part) || part < 1) return `put-part: part ${part} is not a part number from 1 to ${p.maxParts}`;
+  if (!Number.isSafeInteger(length) || length < 1) return `put-part: a part holds at least one byte, not ${length}`;
+  if (p.partSize !== undefined) {
+    if (part > p.maxParts) return `put-part: part ${part} is not a part number from 1 to ${p.maxParts}`;
     const n = Math.ceil(row.size / p.partSize);
     const want = part < n ? p.partSize : row.size - (n - 1) * p.partSize;
     if (length !== want) return `put-part: part ${part} of the declared ${row.size} bytes holds ${want} bytes, not ${length}`;
+    return undefined;
   }
+  if (length > p.maxPartSize!) return `put-part: a part holds at most ${p.maxPartSize} bytes`;
+  if (part > p.maxParts) return `put-part: part ${part} is past the store's part count of ${p.maxParts}`;
+  if ((p.issued ?? 0) + length > p.maxSize!) return `put-part: this part would take the upload past ${p.maxSize} bytes`;
   return undefined;
 }
 
@@ -201,10 +238,14 @@ export async function directPutPart(deps: DirectDeps, caller: Caller, args: Arti
     const exp = Date.parse(link.expiresAt);
     if (!Number.isFinite(exp)) throw notExecuted("unavailable", PARTS.refusedLink);
     // The deadline moves before the link leaves, so the sweep never aborts an upload a live link serves.
+    // The same write adds the link's length to the issued total, conditioned on the revision read above:
+    // a write that loses to another reads the row again and checks again, so no two links pass the
+    // ceiling together.
     const next: UploadRow = {
       ...row, linkExpiresAt: Math.max(row.linkExpiresAt, exp), deadline: Math.min(p.endsAt, Math.max(row.deadline, exp + PART_STAGE_MS)),
-      parts: { ...p, links: [...live, exp] },
+      parts: { ...p, links: [...live, exp], ...(p.issued !== undefined ? { issued: p.issued + args.length } : {}) },
     };
+    await deps.hold?.("part-checked");
     if ((await deps.index.writeUpload(args.uploadId, r, next, guard, "the part link's deadline")) === undefined) continue;
     const out: ArtifactsPutPartOutput = { upload: withOrigin(link) };
     if (!fits(out)) throw unknown("failed-precondition", `put-part: ${DIRECT.linkTooBig}`);
@@ -214,38 +255,57 @@ export async function directPutPart(deps: DirectDeps, caller: Caller, args: Arti
   throw notExecuted("unavailable", "put-part: the upload kept changing underneath this request; retry");
 }
 
-/** The store's list checked against `size` and `partSize`: parts 1 to n, every part but the last full,
- *  the last 1 to `partSize` bytes, every part with a SHA-256 the store checked, and the total `size`.
- *  Missing parts are checked before the total. */
-function checkListed(listed: readonly ArtifactStorePart[], size: number, partSize: number): string | { parts: ArtifactStorePart[]; shas: string[] } {
-  const n = Math.ceil(size / partSize);
+/** The store's list checked as step 2 of **Completion** requires: parts 1 to n with no gap, every part
+ *  with a SHA-256 the store checked, the lengths of **Size and part size**, and the total `size`. With a
+ *  declared size, n is the count that size and `partSize` give, every part but the last holds `partSize`
+ *  and a missing part is named before the total. Without one, n is the highest part number listed, every
+ *  part below n holds the store's smallest to largest part, and part n 1 byte to the largest. The lengths
+ *  are read from the store's record; the store is never relied on to refuse a short part. */
+function checkListed(listed: readonly ArtifactStorePart[], size: number, p: NonNullable<UploadRow["parts"]>): string | { parts: ArtifactStorePart[]; checks: ArtifactStorePartCheck[] } {
   const byNumber = new Map<number, ArtifactStorePart>();
   for (const q of listed) {
     if (byNumber.has(q.number)) return `put-commit: the store listed part ${q.number} twice`;
     byNumber.set(q.number, q);
   }
-  for (let i = 1; i <= n; i++) if (!byNumber.has(i)) return `put-commit: part ${i} is missing`;
+  const fixed = p.partSize;
+  const n = fixed !== undefined ? Math.ceil(size / fixed) : Math.max(0, ...byNumber.keys());
+  for (let i = 1; i <= Math.max(n, 1); i++) if (!byNumber.has(i)) return `put-commit: part ${i} is missing`;
   for (const q of listed) if (q.number < 1 || q.number > n) return `put-commit: part ${q.number} is past the last part of the declared ${size} bytes`;
+  if (n > p.maxParts) return `put-commit: part ${n} is past the store's part count of ${p.maxParts}`;
   const parts: ArtifactStorePart[] = [];
-  const shas: string[] = [];
+  const checks: ArtifactStorePartCheck[] = [];
   let total = 0;
   for (let i = 1; i <= n; i++) {
     const q = byNumber.get(i)!;
-    if (i < n ? q.size !== partSize : q.size < 1 || q.size > partSize) return `put-commit: part ${i} holds ${q.size} bytes, not ${partSize}`;
+    if (fixed !== undefined) {
+      if (i < n ? q.size !== fixed : q.size < 1 || q.size > fixed) return `put-commit: part ${i} holds ${q.size} bytes, not ${fixed}`;
+    } else {
+      if (q.size > p.maxPartSize!) return `put-commit: part ${i} holds ${q.size} bytes, past the store's largest part of ${p.maxPartSize}`;
+      if (i < n && q.size < p.minPartSize!) return `put-commit: part ${i} holds ${q.size} bytes, below the store's smallest part of ${p.minPartSize}`;
+      if (q.size < 1) return `put-commit: part ${i} holds no bytes`;
+    }
     if (q.sha256 === undefined) return `put-commit: the store recorded no SHA-256 for part ${i}`;
     parts.push(q);
-    shas.push(q.sha256);
+    checks.push({ size: q.size, sha256: q.sha256 });
     total += q.size;
   }
   if (total !== size) return `put-commit: the parts hold ${total} bytes, not the declared ${size}`;
-  return { parts, shas };
+  return { parts, checks };
 }
 
-/** The object at the upload's key names the size, the part count and a per-part check of the commit,
- *  and the part SHA-256 values the store checked for it are the ones the commit prepared. The object's
- *  own checksum is never taken as a check of the digest. */
-const objectMatches = (o: ArtifactStorePartsObject, fin: NonNullable<NonNullable<UploadRow["parts"]>["final"]>): boolean =>
-  o.size === fin.size && o.parts === fin.count && o.checksumType === "COMPOSITE" && o.partsDigest === fin.partsDigest;
+/** `partsDigest` of what the store listed, or undefined when a value does not parse. */
+const digestOf = (checks: readonly ArtifactStorePartCheck[]): string | undefined => {
+  try { return artifactPartsDigest(checks); } catch { return undefined; }
+};
+
+/** The object at the upload's key names the size and the part count of the commit, carries a per-part
+ *  check, and the lengths and SHA-256 values the store recorded for its parts give the commit's
+ *  `partsDigest`, which the attempt's part list rows give too. No checksum of the object is ever taken as
+ *  a check of the artifact's digest. */
+function objectMatches(o: ArtifactStorePartsObject, fin: NonNullable<NonNullable<UploadRow["parts"]>["final"]>): o is ArtifactStorePartsObject & { partChecks: readonly ArtifactStorePartCheck[] } {
+  if (o.size !== fin.size || o.parts !== fin.count || o.checksumType !== "COMPOSITE" || o.partChecks?.length !== fin.count) return false;
+  return digestOf(o.partChecks) === fin.partsDigest;
+}
 
 /** What a commit in parts answers: the receipt and how the store checked the bytes. */
 export interface PartsReceipt { digest: string; size: number; check: ArtifactsCheck }
@@ -253,7 +313,7 @@ export interface PartsReceipt { digest: string; size: number; check: ArtifactsCh
 /** The receipt of a committed row of an upload in parts. */
 export function partsReceipt(row: UploadRow): PartsReceipt {
   const p = row.parts!, fin = p.final!;
-  return { ...row.receipt!, check: { kind: "parts", partSize: p.partSize, parts: fin.count, partsDigest: fin.partsDigest } };
+  return { ...row.receipt!, check: { kind: "parts", ...(p.partSize !== undefined ? { partSize: p.partSize } : {}), parts: fin.count, partsDigest: fin.partsDigest } };
 }
 
 const partsOf = (deps: Pick<DirectDeps, "objects">, row: UploadRow): ArtifactStorePartsAt => {
@@ -288,9 +348,9 @@ export async function directCommitParts(deps: PartsDeps, caller: Caller, uploadI
     throw notExecuted("failed-precondition", `put-commit: the size ${args.size} is not the ${begun} declared at put-begin; nothing was committed`);
   const size = begun ?? args.size;
   if (size === undefined) throw notExecuted("failed-precondition", PARTS.noSize);
-  if (size < 1) throw notExecuted("bad-request", "put-commit: an artifact holds at least one byte; nothing was committed");
+  if (size < 1) throw notExecuted("bad-request", PARTS.zero);
   if (p.maxSize !== undefined && size > p.maxSize)
-    throw notExecuted("failed-precondition", `put-commit: the size ${size} is past the ${p.maxSize}-byte ceiling declared at put-begin; nothing was committed`);
+    throw notExecuted("failed-precondition", `put-commit: the size ${size} is past the upload's ${p.maxSize}-byte ceiling; nothing was committed`);
   // An object stored in parts is its uploader's own: it never shares the object a digest already names.
   if ((await deps.index.pointer(digest)).value !== undefined) throw notExecuted("failed-precondition", PARTS.digestHeld);
   // Step 2: the store's record of the parts it holds.
@@ -299,22 +359,24 @@ export async function directCommitParts(deps: PartsDeps, caller: Caller, uploadI
   try { listed = await parts.listParts(uploadId, p.handle); }
   catch { throw notExecuted("unavailable", DIRECT.noAnswer); }
   if (listed === "absent") throw notExecuted("failed-precondition", "put-commit: the store holds no such upload; begin again");
-  const checked = checkListed(listed, size, p.partSize);
+  const checked = checkListed(listed, size, p);
   if (typeof checked === "string") throw notExecuted("failed-precondition", `${checked}; nothing was committed`);
+  const partsDigest = digestOf(checked.checks);
+  if (partsDigest === undefined) throw notExecuted("failed-precondition", "put-commit: the store recorded a part SHA-256 that does not parse; nothing was committed");
 
   // Phase 2. Step 3: `finalizing`, what the first phase read, and the row's hold, in one write.
   const holdId = randomUUID();
   const fin: UploadRow = {
     ...row, state: "finalizing",
     parts: {
-      ...p, final: { digest, size, count: checked.shas.length, partsDigest: artifactPartsDigest(checked.shas) },
-      attempt: randomBytes(8).toString("hex"), hold: { id: holdId, until: now + PART_HOLD_MS },
+      ...p, final: { digest, size, count: checked.checks.length, partsDigest },
+      attempt: randomBytes(16).toString("hex"), hold: { id: holdId, until: now + PART_HOLD_MS },
     },
   };
   const revision = await deps.index.writeUpload(uploadId, r, fin, guard, "the finalizing claim");
   if (revision === undefined) throw notExecuted("unavailable", "put-commit: the upload changed during the commit's first phase; retry");
   await deps.hold?.("parts-finalizing");
-  return completeHeld(deps, uploadId, { value: fin, revision }, holdId, guard, lock, undefined);
+  return completeHeld(deps, uploadId, { value: fin, revision }, holdId, guard, lock, undefined, false);
 }
 
 /** Answer `err` after releasing the hold, by a write conditioned on the row still carrying it. A release
@@ -333,9 +395,11 @@ async function releaseThen(deps: PartsDeps, uploadId: string, holdId: string, gu
 }
 
 /** Steps 4 and 5 for a held `finalizing` row: the part list rows, the second read, the completion and
- *  the publication. `listed` is a read the caller already made after taking the hold. */
+ *  the publication. `listed` is a read the caller already made after taking the hold. `resumed` is a
+ *  holder that took the row by resuming: it cannot know what completions earlier holders sent, so it
+ *  never undoes, and refuses `unknown` where the first commit would undo. */
 async function completeHeld(deps: PartsDeps, uploadId: string, held: Held, holdId: string, guard: WriteGuard, lock: Lock,
-  listed: ArtifactStorePart[] | undefined): Promise<PartsReceipt> {
+  listed: ArtifactStorePart[] | undefined, resumed: boolean): Promise<PartsReceipt> {
   const row = held.value, p = row.parts!, fin = p.final!;
   const parts = partsOf(deps, row);
   let again: ArtifactStorePart[] | "absent";
@@ -346,13 +410,17 @@ async function completeHeld(deps: PartsDeps, uploadId: string, held: Held, holdI
   }
   if (again === "absent") return endedOrLanded(deps, uploadId, held, holdId, guard, lock);
   // Step 4: the store must still hold exactly the parts the first phase read. A stop before or partway
-  // through the part list is repaired here: the list is rebuilt from this read only when its digest is
-  // the one step 3 recorded.
-  const checked = checkListed(again, fin.size, p.partSize);
-  if (typeof checked === "string" || artifactPartsDigest(checked.shas) !== fin.partsDigest) return restore(deps, uploadId, held, holdId, guard);
+  // through the part list is repaired here: a missing row is written from this read only when the read's
+  // digest is the one step 3 recorded.
+  const checked = checkListed(again, fin.size, p);
+  if (typeof checked === "string" || digestOf(checked.checks) !== fin.partsDigest) {
+    if (resumed) return releaseThen(deps, uploadId, holdId, guard, unknown("failed-precondition", PARTS.partChangedResume));
+    return restore(deps, uploadId, held, holdId, guard);
+  }
   if (!heldBy((await deps.index.upload(uploadId)).value, holdId)) throw unknown("unavailable", PARTS.lostHold);
-  if (!(await deps.index.writePartList(uploadId, p.attempt!, checked.shas, guard)))
-    return releaseThen(deps, uploadId, holdId, guard, unknown("failed-precondition", "put-commit: the part list of this commit holds other values; an operator must check it"));
+  // A row of this attempt that holds other values is a fault, kept for an operator.
+  if (!(await deps.index.writePartList(uploadId, p.attempt!, checked.checks, guard)))
+    return releaseThen(deps, uploadId, holdId, guard, unknown("failed-precondition", PARTS.objectMismatch));
   await deps.hold?.("parts-listed");
   // The hold bound is longer than any store request, so a holder that still holds the row here completes
   // before another can take it.
@@ -366,7 +434,12 @@ async function completeHeld(deps: PartsDeps, uploadId: string, held: Held, holdI
     return releaseThen(deps, uploadId, holdId, guard, unknown("unavailable", DIRECT.noAnswer));
   }
   await deps.hold?.("parts-completed");
-  if (answer === "part-changed") return restore(deps, uploadId, held, holdId, guard);
+  // The store refused the completion: none this holder sent can complete the upload, so the first commit
+  // undoes. A resume cannot know what its predecessors sent, and does not.
+  if (answer === "part-changed") {
+    if (resumed) return releaseThen(deps, uploadId, holdId, guard, unknown("failed-precondition", PARTS.partChangedResume));
+    return restore(deps, uploadId, held, holdId, guard);
+  }
   return publishHeld(deps, uploadId, holdId, guard, lock);
 }
 
@@ -377,10 +450,9 @@ async function endedOrLanded(deps: PartsDeps, uploadId: string, held: Held, hold
   let obj: ArtifactStorePartsObject | "absent";
   try { obj = await partsOf(deps, row).object(uploadId); }
   catch { return releaseThen(deps, uploadId, holdId, guard, unknown("unavailable", DIRECT.noAnswer)); }
-  if (obj !== "absent") {
-    if (!objectMatches(obj, p.final!)) return releaseThen(deps, uploadId, holdId, guard, unknown("failed-precondition", PARTS.objectMismatch));
-    return publishHeld(deps, uploadId, holdId, guard, lock);
-  }
+  if (obj !== "absent") return publishHeld(deps, uploadId, holdId, guard, lock);
+  // The store answers that it holds no such upload only once a completion it accepted is readable at the
+  // key, so an object still absent means the upload ended without one.
   const ended: UploadRow = { ...row, state: "failed", endedAt: deps.now(), parts: { ...p, hold: undefined } };
   if ((await deps.index.writeUpload(uploadId, held, ended, guard, "the upload ended at the store")) === undefined) throw unknown("unavailable", PARTS.lostHold);
   deps.charges.release(uploadId);
@@ -412,8 +484,10 @@ async function finishRestore(deps: PartsDeps, uploadId: string, held: Held, guar
   throw notExecuted("failed-precondition", PARTS.partChanged);
 }
 
-/** Step 5 for a held row: the completed object must match the commit; then the row moves to
- *  `publishing`, conditioned on the hold, and publication writes possession bound to this object. */
+/** Step 5 for a held row: the completed object must match the commit, and each part list row of the
+ *  commit attempt that is missing is written from the store's record of the object's parts; then the row
+ *  moves to `publishing`, conditioned on the hold, and only then does publication write possession, bound
+ *  to this object. */
 async function publishHeld(deps: PartsDeps, uploadId: string, holdId: string, guard: WriteGuard, lock: Lock): Promise<PartsReceipt> {
   const r = await deps.index.upload(uploadId);
   const row = r.value;
@@ -425,6 +499,9 @@ async function publishHeld(deps: PartsDeps, uploadId: string, holdId: string, gu
     catch { return releaseThen(deps, uploadId, holdId, guard, unknown("unavailable", DIRECT.noAnswer)); }
     if (obj === "absent") return releaseThen(deps, uploadId, holdId, guard, unknown("unavailable", DIRECT.noAnswer));
     if (!objectMatches(obj, fin)) return releaseThen(deps, uploadId, holdId, guard, unknown("failed-precondition", PARTS.objectMismatch));
+    if (!heldBy((await deps.index.upload(uploadId)).value, holdId)) throw unknown("unavailable", PARTS.lostHold);
+    if (!(await deps.index.writePartList(uploadId, row.parts!.attempt!, obj.partChecks, guard)))
+      return releaseThen(deps, uploadId, holdId, guard, unknown("failed-precondition", PARTS.objectMismatch));
   }
   return lock(fin.digest, async () => {
     // The digest's pending marker first, so the sweep never reclaims the pointer before its rows exist.
@@ -474,15 +551,12 @@ export async function resumeParts(deps: PartsDeps, uploadId: string, guard: Writ
   let obj: ArtifactStorePartsObject | "absent";
   try { obj = await parts.object(uploadId); }
   catch { return releaseThen(deps, uploadId, holdId, guard, unknown("unavailable", DIRECT.noAnswer)); }
-  if (obj !== "absent") {
-    if (!objectMatches(obj, p.final!)) return releaseThen(deps, uploadId, holdId, guard, unknown("failed-precondition", PARTS.objectMismatch));
-    return publishHeld(deps, uploadId, holdId, guard, lock);
-  }
+  if (obj !== "absent") return publishHeld(deps, uploadId, holdId, guard, lock);
   let listed: ArtifactStorePart[] | "absent";
   try { listed = await parts.listParts(uploadId, p.handle!); }
   catch { return releaseThen(deps, uploadId, holdId, guard, unknown("unavailable", DIRECT.noAnswer)); }
   if (listed === "absent") return endedOrLanded(deps, uploadId, held, holdId, guard, lock);
-  return completeHeld(deps, uploadId, held, holdId, guard, lock, listed);
+  return completeHeld(deps, uploadId, held, holdId, guard, lock, listed, true);
 }
 
 /** Abort, by the handle the row records, a row ended while the store may still hold its upload, until
