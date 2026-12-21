@@ -161,7 +161,7 @@ const selectorPattern = (which: AccessSelector): string | undefined => ("pattern
 /** The pattern a rule supplies as a whole, or none for a rule with a channel-side condition or `same`. */
 export const uniformPattern = (rule: AccessRule): string | undefined => (rule.same === undefined ? selectorPattern(rule.which) : undefined);
 
-/** The channel patterns the records name for the action, and every pattern that two of them share, so that each region where the records decide differently is a pattern of the list. Refuses a list longer than `CLOSURE_LIMIT`. */
+/** The channel patterns the records name for the action, and every pattern that two of them share, so that a region the patterns tell apart is itself a pattern of the list. A region that an exact ID or a tag condition makes is not in the list: the row pass judges those by name. Refuses a list longer than `CLOSURE_LIMIT`. */
 export function patternClosure(records: Records, action: AccessAction): string[] {
   const plugin = records.pluginChannelsEnabled;
   const named = new Set<string>();
