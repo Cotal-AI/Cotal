@@ -227,6 +227,7 @@ mod tests {
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const C: &str = "cccccccccccccccccccccccccccccccc";
     const R: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const D: &str = "dddddddddddddddddddddddddddddddd";
 
     /// A folder this test created. Only that folder is ever removed; an existing path is never touched.
     struct State(PathBuf);
@@ -639,7 +640,8 @@ mod tests {
     /// The newest run B has not ended and no pointer names it, except in the paused row. A is the proven install before it. Each
     /// row gives B's unit answer, and may replace B's file from inside that answer, so the replacement lands after the unit read
     /// and before the second file read. Only a file still where the first read found it, read through the validated read, is
-    /// shown by how far it got; a check says it couldn't check for updates.
+    /// shown by how far it got; a check says it couldn't check for updates. Row 16 reads B while a newer run D of the same unit
+    /// is running with no file yet: B is still the newest published run, and the next read, once D's file is there, shows D.
     #[test]
     fn an_unended_run_whose_unit_is_not_running_it_reads_by_how_far_it_got() {
         let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
@@ -663,6 +665,7 @@ mod tests {
             ("13 replaced by B past the lock", "install", "waiting", "lock", inactive(), Some(unended(B, "install", 2000, "running", "download")), false, ("unconfirmed", None, None, false)),
             ("14 replaced by B ended busy", "install", "waiting", "lock", inactive(), Some(ended_busy), false, ("unconfirmed", None, None, false)),
             ("15 control: paused, last-install names B", "install", "running", "verify", inactive(), None, true, ("unconfirmed", None, Some(true), true)),
+            ("16 install waiting, a newer run D running with no file yet", "install", "waiting", "lock", answer("activating", D), None, false, ("failed", Some("refused"), None, false)),
         ];
         for (name, mode, file_state, stage, given, replace, paused, expected) in &rows {
             let state = state();
@@ -679,9 +682,18 @@ mod tests {
             let starts = crate::linux_update_decide::resolve_starts(&view);
             assert_eq!((view.phase, view.reason.as_deref(), view.unresolved, starts), *expected, "{name}");
             assert_eq!(asked.into_inner(), [format!("cotal-package-update@{mode}.service")], "{name}: B's own unit, asked once");
+            // The view is about the newest published run, not whether an update is starting now: once D publishes its file, the
+            // next read shows D, installing while its unit runs it.
+            if name.starts_with("16 ") {
+                put(&state, &format!("runs/{D}.json"), &unended(D, "install", 3000, "waiting", "lock"));
+                let asked = std::cell::RefCell::new(Vec::new());
+                let next = read_view(&state.0, WINDOW, || true, || false, |unit| { asked.borrow_mut().push(unit.to_owned()); answer("activating", D) });
+                assert_eq!((next.phase, next.version.as_deref(), next.reason.as_deref(), next.unresolved), ("installing", None, None, None), "{name}: the next read");
+                assert_eq!(asked.into_inner(), ["cotal-package-update@install.service"], "{name}: the next read asks D's unit once");
+            }
         }
         println!("{} rows read", rows.len());
-        assert_eq!(rows.len(), 15);
+        assert_eq!(rows.len(), 16);
     }
 
     /// A legacy receipt has no changed field, so naming busy proves nothing: it reads with no reason, as an unknown legacy reason
