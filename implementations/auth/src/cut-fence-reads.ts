@@ -1,4 +1,4 @@
-import { canonicalJson, type AgentChainEntry, type AgentChainRecord, type AgentIdentityRecord } from "@cotal-ai/core";
+import { canonicalJson, parseAgentStartChain, type AgentChainEntry, type AgentChainRecord, type AgentIdentityRecord } from "@cotal-ai/core";
 import { firstIdentity } from "./agent-link-authority.js";
 import type { LinkJournal, LinkPlan, LinkTarget } from "./agent-link-rows.js";
 import { ownerKey, type Enforcement, type PolicyHeadState } from "./channel-tag-policy-head.js";
@@ -66,22 +66,31 @@ export function membershipBeforeBranch(head: RegistrationHead, profile: Membersh
  * The principal a release is judged for, with the chain its authority recorded. An agent's principal
  * comes from its record or its link journal and a chat session's from its row, where its owner is its
  * parent's person key; a person subject carries its own key. A person and a chat session carry no chain.
+ * An agent and a pending later link carry the agent's chain record, or undefined when none is recorded;
+ * a pending first link carries the journal's `startChain`, absent when none was recorded. An absent
+ * chain is not the empty chain: an explicit `[]` is a chain that records no starter.
  */
 type FenceSubject =
   | { kind: "person"; person: string }
   | { kind: "chat-session"; row: Pick<ChatSessionRow, "owner"> }
-  | { kind: "agent"; record: Pick<AgentIdentityRecord, "agentUid">; chain: AgentChainRecord }
+  | { kind: "agent"; record: Pick<AgentIdentityRecord, "agentUid">; chain: AgentChainRecord | undefined }
   | { kind: "pending-first-link"; journal: Pick<LinkPlan, "agentUid" | "startChain"> }
-  | { kind: "pending-later-link"; journal: Pick<LinkTarget, "agentUid">; chain: AgentChainRecord };
+  | { kind: "pending-later-link"; journal: Pick<LinkTarget, "agentUid">; chain: AgentChainRecord | undefined };
+
+type ChainFailure = "absent-chain" | "chain-mismatch" | "unreadable-chain";
+type FailClosedWhy = ChainFailure | "unreadable-subject" | "no-revision";
 
 type FenceRead =
-  | { answer: "fenced"; why: "reached" | "unreadable-subject" | "chain-mismatch" | "no-revision"; intents: string[]; enforcements: string[]; reason: string }
+  | { answer: "fenced"; why: "reached" | FailClosedWhy; intents: string[]; enforcements: string[]; reason: string }
   | { answer: "unfenced-by-reach"; revision: string; open: { key: string; intent: Intent }[]; reason: string }
   | { answer: "clear" };
 
 const REACHED = "An open intent reaches the principal or an entity in its chain, or an enforcement record of the principal is open, so a release now would hand out access the change is about to remove.";
 const UNREADABLE = "The principal's identifier is outside its grammar, so the read cannot tell which intents and records name it and answers fenced rather than clear.";
 const MISMATCH = "The chain record names another agent than the subject, so a chain that is not the subject's would hide an intent that reaches only a starter: the read answers fenced rather than clear.";
+const ABSENT_CHAIN = "In a policy-enabled space a subject with no recorded start chain is an unreadable record (SPEC 10651-10653), and reading it as the empty chain would let an intent that reaches only a starter pass, so the read answers fenced.";
+const UNREADABLE_CHAIN = "The recorded start chain repeats an entity, names the agent itself, puts a person before its last entry or holds a malformed entry, so the read fails closed (SPEC 10653-10655) instead of matching an intent against it.";
+const CHAIN_REASONS: Record<ChainFailure, string> = { "absent-chain": ABSENT_CHAIN, "chain-mismatch": MISMATCH, "unreadable-chain": UNREADABLE_CHAIN };
 const NO_REVISION = "The head carries no policy revision, so an open intent's base revision cannot be compared with it and the read answers fenced rather than let a release pass.";
 const BY_REACH = "No open intent reaches the principal or its chain and none of its records is open, but an intent's result at its new revision can still differ from the current one: a release made without that check could outrun the change.";
 
@@ -99,15 +108,35 @@ function principalOf(subject: FenceSubject): Principal {
 
 const readablePrincipal = (who: Principal): boolean => who.kind === "person" ? isPersonId(who.id) : isAgentId(who.id);
 
-/** The chain a subject's authority recorded, or undefined when the chain record names another agent. */
-function chainOf(subject: FenceSubject): readonly AgentChainEntry[] | undefined {
+type ChainRead = { chain: readonly AgentChainEntry[] } | { failure: ChainFailure };
+
+/** The chain through the shipped reader, so a value that breaks the chain grammar is unreadable. */
+function readChain(value: unknown, agentUid: string): ChainRead {
+  try { return { chain: parseAgentStartChain(value, agentUid) }; }
+  catch { return { failure: "unreadable-chain" }; }
+}
+
+function recordedChain(record: AgentChainRecord | undefined, agentUid: string): ChainRead {
+  if (record === undefined) return { failure: "absent-chain" };
+  return record.agentUid === agentUid ? readChain(record.startChain, agentUid) : { failure: "chain-mismatch" };
+}
+
+/** The chain a subject's authority recorded, or the way it failed: absent, a record that names another agent, or a chain that breaks the chain grammar. A person and a chat session record none and read as the empty chain. */
+function chainOf(subject: FenceSubject): ChainRead {
   switch (subject.kind) {
     case "person":
-    case "chat-session": return [];
-    case "pending-first-link": return subject.journal.startChain ?? [];
-    case "agent": return subject.chain.agentUid === subject.record.agentUid ? subject.chain.startChain : undefined;
-    case "pending-later-link": return subject.chain.agentUid === subject.journal.agentUid ? subject.chain.startChain : undefined;
+    case "chat-session": return { chain: [] };
+    case "pending-first-link": return subject.journal.startChain === undefined ? { failure: "absent-chain" } : readChain(subject.journal.startChain, subject.journal.agentUid);
+    case "agent": return recordedChain(subject.chain, subject.record.agentUid);
+    case "pending-later-link": return recordedChain(subject.chain, subject.journal.agentUid);
   }
+}
+
+/** An absent chain is a failure only where the SPEC requires a recorded chain: once enablement has started or an intent is open. Elsewhere it reads as no chain. */
+function chainFor(head: RegistrationHead, subject: FenceSubject, intentOpen: boolean): ChainRead {
+  const read = chainOf(subject);
+  const required = enablementStarted(head) || intentOpen;
+  return "failure" in read && read.failure === "absent-chain" && !required ? { chain: [] } : read;
 }
 
 const reaches = (intent: Intent, who: Principal, chain: readonly AgentChainEntry[]): boolean =>
@@ -115,8 +144,8 @@ const reaches = (intent: Intent, who: Principal, chain: readonly AgentChainEntry
 
 const opens = (record: Enforcement, who: Principal): boolean => sameEntity(record.principal, who);
 
-function failClosed(why: "unreadable-subject" | "chain-mismatch" | "no-revision", reason: string, intents: string[]): FenceRead {
-  return { answer: "fenced", why, intents, enforcements: [], reason };
+function failClosed(why: FailClosedWhy, reason: string, intents: string[], enforcements: string[]): FenceRead {
+  return { answer: "fenced", why, intents, enforcements, reason };
 }
 
 /**
@@ -128,21 +157,27 @@ function failClosed(why: "unreadable-subject" | "chain-mismatch" | "no-revision"
  * reaches the subject: the caller still owes the result check at each intent's new revision before it
  * releases, and the answer carries each open intent with its key as the head stores it and the head's
  * revision. `clear` says the head holds no intent and no open record of the principal. A subject whose
- * principal is outside its grammar, a subject whose chain record names another agent, and an open
- * intent under a head with no policy revision, answer `fenced`.
+ * principal is outside its grammar, a subject whose chain record names another agent, a subject whose
+ * chain breaks the chain grammar, and an open intent under a head with no policy revision, answer
+ * `fenced`. A subject with no recorded chain answers `fenced` once the head has started enablement or
+ * holds an open intent, for a policy-enabled space refuses a subject with no chain as unreadable; on
+ * any other head it reads as no chain. An explicit empty chain is a readable chain that records no
+ * starter.
  */
 export function issuanceFenceRead(head: RegistrationHead, subject: FenceSubject): FenceRead {
-  const who = principalOf(subject), chain = chainOf(subject);
+  const who = principalOf(subject);
   const open = Object.entries(head.cut?.intents ?? {});
   const stored = open.map(([key]) => key);
-  if (!readablePrincipal(who)) return failClosed("unreadable-subject", UNREADABLE, stored);
-  if (chain === undefined) return failClosed("chain-mismatch", MISMATCH, stored);
+  if (!readablePrincipal(who)) return failClosed("unreadable-subject", UNREADABLE, stored, []);
+  const read = chainFor(head, subject, open.length > 0);
+  if ("failure" in read) return failClosed(read.failure, CHAIN_REASONS[read.failure], stored, []);
+  const { chain } = read;
   const intents = open.filter(([, intent]) => reaches(intent, who, chain)).map(([key]) => key);
   const enforcements = Object.entries(head.cut?.enforce ?? {}).filter(([, record]) => opens(record, who)).map(([key]) => key);
   if (intents.length > 0 || enforcements.length > 0) return { answer: "fenced", why: "reached", intents, enforcements, reason: REACHED };
   if (open.length === 0) return { answer: "clear" };
   const { revision } = readChannelTagPolicy(head);
-  if (revision === null) return failClosed("no-revision", NO_REVISION, stored);
+  if (revision === null) return failClosed("no-revision", NO_REVISION, stored, []);
   return { answer: "unfenced-by-reach", revision, open: open.map(([key, intent]) => ({ key, intent })), reason: BY_REACH };
 }
 

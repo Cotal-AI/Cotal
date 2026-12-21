@@ -269,7 +269,7 @@ function cell46run2(ck: Ck) {
   ck.eq("cell 46 run 2: T in the open intent's reach fences T's descendant D on its first link", fence(open, subject), "fenced:reached");
   ck.eq("cell 46 run 2: the fence names the cut's intent", fencedRead(open, subject).intents, [intentKey(ruleFor(46).id)]);
   ck.eq("cell 46 run 2: D has no identity record, so it is arm (a)", pending({ journal: d }), "pending:a");
-  ck.eq("cell 46 run 2 control: a member's agent with no cut and no seam is clear", fence(headOf(activeMembers), { kind: "pending-first-link", journal: planOf({ agent: U, owner: M, lifecycle: 47 }) }), "clear");
+  ck.eq("cell 46 run 2 control: a member's agent that records an empty chain, with no cut and no seam, is clear", fence(headOf(activeMembers), { kind: "pending-first-link", journal: planOf({ agent: U, owner: M, lifecycle: 47, startChain: [] }) }), "clear");
 }
 
 function chainCell(ck: Ck) {
@@ -282,9 +282,39 @@ function chainCell(ck: Ck) {
   ck.eq("control: a chain record that records no starter leaves the intent unreached, so only the result check is owed", fence(open, asRecorded(chainRecord(D, []))), "unfenced-by-reach");
   ck.eq("a pending later link fences through its chain record", fence(open, asLater(chainRecord(D, chainOfD))), "fenced:reached");
   ck.eq("a pending later link with another agent's chain record is fenced for the mismatch", fence(open, asLater(chainRecord(U, chainOfD))), "fenced:chain-mismatch");
-  ck.eq("control: a pending first link that records no chain is not reached by T", fence(open, { kind: "pending-first-link", journal: planOf({ agent: D, owner: M, lifecycle: 49 }) }), "unfenced-by-reach");
+  ck.eq("control: a pending first link that records an empty chain is not reached by T", fence(open, { kind: "pending-first-link", journal: planOf({ agent: D, owner: M, lifecycle: 49, startChain: [] }) }), "unfenced-by-reach");
   ck.eq("a mismatched chain record is fenced even where the head holds no intent", fence(headOf(activeMembers), asRecorded(chainRecord(U, chainOfD))), "fenced:chain-mismatch");
   ck.eq("control: the matching chain record on that head is clear", fence(headOf(activeMembers), asRecorded(chainRecord(D, chainOfD))), "clear");
+}
+
+function chainFailureCell(ck: Ck) {
+  const open = headOf(activeMembers, cutOf({ ...started, intents: tableOf(openCut(46, [agentRef(T)])) }));
+  const enabled = headOf(activeMembers, cutOf(started)), noCut = headOf(activeMembers);
+  const first = (startChain?: AgentChainEntry[]): FenceSubject => ({ kind: "pending-first-link", journal: planOf({ agent: D, owner: M, lifecycle: 49, ...(startChain === undefined ? {} : { startChain }) }) });
+  const agent = (chain: AgentChainRecord | undefined): FenceSubject => ({ kind: "agent", record: { agentUid: D }, chain });
+  const later = (chain: AgentChainRecord | undefined): FenceSubject => ({ kind: "pending-later-link", journal: planOf({ agent: D, owner: M, lifecycle: 48, linkSeq: 2 }), chain });
+  ck.eq("a first link with no recorded chain is fenced under an open intent, never read as empty", fence(open, first()), "fenced:absent-chain");
+  ck.eq("control: the same first link with an explicit empty chain is not reached by T", fence(open, first([])), "unfenced-by-reach");
+  ck.eq("control: the same first link with a chain that holds T is reached", fence(open, first(chainOfD)), "fenced:reached");
+  ck.eq("a first link with no recorded chain is fenced once enablement started, with no intent open", fence(enabled, first()), "fenced:absent-chain");
+  ck.eq("control: the same head with an explicit empty chain is clear", fence(enabled, first([])), "clear");
+  ck.eq("control: a first link with no recorded chain on a head with no cut is clear", fence(noCut, first()), "clear");
+  ck.eq("control: an agent with no chain record on a head with no cut is clear", fence(noCut, agent(undefined)), "clear");
+  ck.eq("an agent with no chain record is fenced under an open intent", fence(open, agent(undefined)), "fenced:absent-chain");
+  ck.eq("control: an agent with its chain record is reached through it", fence(open, agent(chainRecord(D, chainOfD))), "fenced:reached");
+  ck.eq("control: an agent whose chain record is empty is not reached by T", fence(open, agent(chainRecord(D, []))), "unfenced-by-reach");
+  ck.eq("a pending later link with no chain record is fenced under an open intent", fence(open, later(undefined)), "fenced:absent-chain");
+  ck.eq("control: a pending later link with its chain record is reached through it", fence(open, later(chainRecord(D, chainOfD))), "fenced:reached");
+  ck.eq("a first-link chain that repeats an entity is unreadable and fenced", fence(open, first([agentEntry(T), agentEntry(T)])), "fenced:unreadable-chain");
+  ck.eq("a chain record that names the agent itself is unreadable and fenced", fence(open, agent(chainRecord(D, [agentEntry(D)]))), "fenced:unreadable-chain");
+  ck.eq("a chain that puts a person before its last entry is unreadable and fenced", fence(open, later(chainRecord(D, [personEntry(M), agentEntry(T)]))), "fenced:unreadable-chain");
+  ck.eq("a chain with a malformed entry is unreadable and fenced", fence(open, first([agentEntry("nope")])), "fenced:unreadable-chain");
+  ck.eq("an unreadable chain is fenced on a head with no cut as well", fence(noCut, agent(chainRecord(D, [agentEntry(T), agentEntry(T)]))), "fenced:unreadable-chain");
+  const absent = fencedRead(open, first()).reason;
+  const mismatched = fencedRead(open, agent(chainRecord(U, chainOfD))).reason;
+  const unreadable = fencedRead(open, first([agentEntry(T), agentEntry(T)])).reason;
+  ck.eq("the absent, mismatched and unreadable chains carry three different reasons", new Set([absent, mismatched, unreadable]).size, 3);
+  ck.ok("the absent-chain reason cites the SPEC refusal and names the policy-enabled condition", absent.includes("10651-10653") && absent.includes("policy-enabled"));
 }
 
 function cell46run3(ck: Ck) {
@@ -423,6 +453,7 @@ for (const [name, run] of [
   ["cell 82 run 24: a first link whose record names it is arm (b), refused while its owner is ended", cell82run24],
   ["cell 46 run 2: a descendant on its first link is fenced through its chain", cell46run2],
   ["a subject's chain comes from its chain record, and a mismatched record is fenced", chainCell],
+  ["an absent or unreadable start chain is fenced, beside the empty and readable chains and a head with no cut", chainFailureCell],
   ["cell 46 run 3: a later link over its earlier record, and a first link with no record", cell46run3],
   ["a committed answer counts only for the journal it describes", committedCell],
   ["cell 46 runs 4 and 5: a link that prepared its release is not pending", cell46runs4and5],
@@ -434,5 +465,5 @@ for (const [name, run] of [
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 20) suite.check(`cell count: ran ${total}, expected 20`, false);
+if (total !== 21) suite.check(`cell count: ran ${total}, expected 21`, false);
 suite.finish();
