@@ -9,6 +9,7 @@
  *  cell 88b  a pattern an author holds through a chain of rules reaches the subject
  *  cell 88c  a pattern that two rules share reaches the subject
  *  cell 88d  the limit: an allowed region inside a refused one inside a held pattern drops the wider pattern
+ *  cell 88g  a recorded name in the dropped part keeps its literal row, and a name no record names has none
  *  cell 88e  a pattern is judged at a name of its own region, not at a name of a narrower pattern
  *  cell 88f  the compile refuses more than 256 channel patterns
  *  cell 89   a launch grant keeps its pattern while its spawner is forbidden, and a forbid outside its chain is a deny
@@ -220,14 +221,14 @@ function cell88c(ck: Ck): void {
 const LIMIT_NAMES = ["work.zzz", "work.pay.zzz", "work.pay.ok.zzz"];
 
 /** T holds work.> by U's rule, and O forbids U work.pay.>. When `inside`, a standing grant also gives T work.pay.ok.>. */
-function limit(inside: boolean): { f: Fixture; t: string } {
+function limit(inside: boolean): { f: Fixture; o: string; t: string } {
   const { f, o, m } = world();
   const t = addAgent(f, m), u = addAgent(f, m);
   byO(f, o, agentId(u), channelPattern("work.>"), "may");
   addRule(f, { who: agentId(t), action: "read", which: channelPattern("work.>"), effect: "may", author: agent(u), authorOwner: m, reach: "owner" });
   byO(f, o, agentId(u), channelPattern("work.pay.>"), "may-not");
   if (inside) standing(f, agent(t), "read", { kind: "channel", pattern: "work.pay.ok.>" });
-  return { f, t };
+  return { f, o, t };
 }
 
 function cell88d(ck: Ck): void {
@@ -239,6 +240,17 @@ function cell88d(ck: Ck): void {
   ck.eq("control: without the inner grant the refusal is expressible, as work.> with the deny work.pay.>", shape(rowsOf(without.f, without.t)), want({ patterns: ["work.>"], deny: ["work.pay.>"] }));
   agree(ck, "control: T without the inner grant", without.f, without.t, LIMIT_NAMES);
   ck.eq("control: evaluateAccess allows work.zzz and refuses the other two", decided(without.f, without.t, LIMIT_NAMES), [true, false, false]);
+}
+
+function cell88g(ck: Ck): void {
+  const l = limit(true);
+  addTag(l.f, channelObject("work.foo"), "kind:x", l.o);
+  const rows = rowsOf(l.f, l.t);
+  ck.eq("evaluateAccess allows T the recorded name work.foo in the dropped part", decided(l.f, l.t, ["work.foo"]), [true]);
+  ck.eq("T holds the literal work.foo beside work.pay.ok.>", shape(rows), want({ patterns: ["work.pay.ok.>"], literals: ["work.foo"] }));
+  ck.ok("and no work.> row", ![...rows.exact, ...rows.literals, ...rows.patterns].includes("work.>"));
+  agree(ck, "T, on the recorded name", l.f, l.t, ["work.foo"]);
+  ck.eq("control: work.zzz, which no record names, has no row while evaluateAccess allows it", [splits(l.f, l.t, ["work.zzz"]), decided(l.f, l.t, ["work.zzz"])], [["work.zzz: rows deny, evaluateAccess allows"], [true]]);
 }
 
 const ATOM_NAMES = ["work.x", "work.a.b", "work.x.y.z"];
@@ -437,6 +449,7 @@ export async function compileCells(cell: Cell): Promise<void> {
   await cell("cell 88b a pattern that an author holds through a chain of rules reaches the subject", cell88b);
   await cell("cell 88c a pattern that two rules share reaches the subject", cell88c);
   await cell("cell 88d the named limit: an allowed region inside a refused one inside a held pattern drops the wider pattern", cell88d);
+  await cell("cell 88g a recorded name in the dropped part keeps its literal row and an unrecorded one has none", cell88g);
   await cell("cell 88e a pattern is judged at a name of its own region and not at a name of a narrower pattern", cell88e);
   await cell("cell 88f the compile refuses more than 256 channel patterns", cell88f);
   await cell("cell 89 a launch grant keeps its pattern while its spawner is forbidden and a forbid outside its chain is a deny", cell89);
