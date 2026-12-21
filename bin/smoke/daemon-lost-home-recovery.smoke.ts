@@ -38,7 +38,7 @@
  * The rule the install's plan follows. A missing retained service Node copy is tolerated when the daemon home is absent, or,
  * for the install's own plan only, when it holds nothing but its lock:
  *  - the real install reads the home at the plan under the lock it holds (install.ts:413), the last read before its own
- *    writes, the Node copy (:414), the lifetime record daemon.lock in the home through restoreLinuxLifetime (:416) and the
+ *    writes, the Node copy (:415), the lifetime record daemon.lock in the home through restoreLinuxLifetime (:416) and the
  *    receipt (:417). It counts the home lost only if its single entry is the service-repair.lock this command holds:
  *    inspectLock reads it active with the held lock's nonce. Anything another process adds to the home after that read is
  *    not seen;
