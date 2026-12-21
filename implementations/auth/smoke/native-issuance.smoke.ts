@@ -147,7 +147,8 @@ try {
   let serviceGate = await createPendingServiceGate(reg, binding);
   serviceGate = await approveNativeServiceGate(reg, binding, { expectedRevision: serviceGate.revision, rootCredentialId,
     approvalDigest: contractDigest({ approval: binding.assignmentDigest }), nameAuthorityRevision: serviceName.revision, approvalExpiresAt: null, callerCeiling: [] });
-  const schema = { type: "object" }, document = { urn: serviceEndpoint, revision: 1, attributes: [], events: [], commands: [] };
+  const schema = { type: "object" }, document = { urn: serviceEndpoint, revision: 1, attributes: [], events: [], commands: [{ name: "read",
+    class: "ephemeral", targeted: false, capability: "mint-check.read", inputDigest: contractDigest(schema), outputDigest: contractDigest(schema) }] };
   const manifest = { v: 1, root: contractDigest(document), members: [] };
   const artifacts = new Map([schema, document, manifest].map((artifact) => [contractDigest(artifact), artifact]));
   const readClusterArtifact = (digest: string) => artifacts.get(digest);
