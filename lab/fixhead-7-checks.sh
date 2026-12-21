@@ -6,7 +6,7 @@
 #
 #   fixhead-7-checks.sh <tree> <out>
 #
-# <tree> is a read-only export of lane/linux-refresh-rpm-digest e9a09b894b; desktop/scripts is mounted read-only. <out>
+# <tree> is a read-only export of lane/linux-refresh-rpm-digest 6cbca74fc9; desktop/scripts is mounted read-only. <out>
 # must be an existing empty directory; nothing is written anywhere else. The host needs only docker. Three containers are
 # created under one unique name prefix and removed on exit. Each installs its packages over docker's default network, as
 # desktop.yml's do; no lab network is created.
@@ -17,9 +17,9 @@ set -euo pipefail
 DEBIAN_IMAGE=debian:bookworm-20251229
 FEDORA_IMAGE=fedora:44
 UBUNTU_IMAGE=ubuntu:noble-20261214
-# The scripts of the fix head e9a09b894bf0bdb72c178d3ab88a36ad3206f588.
+# The scripts of the fold head 6cbca74fc9506cfd3b12f2f7db98bc7efc8f95de.
 EXPECTED_SHA256="eb433d63d05d0583741c23d153ade3ac5206f463e328674f54702a2b359e598c  build-linux-repository.sh
-3e42c5e708c2ac8eacd7ec53aa353be614c5114efad3b4fc554fa82873cc695d  check-linux-repository.sh
+c85f9473278441c06963c87f682a0aa751a1a742751ab6e0c5d99f6c7b9c7938  check-linux-repository.sh
 f9aaff57f69901736d0e4b309da5ad4c8f3308b7bbc804843fc138981325c630  refresh-linux-repository.sh
 7d7c5a55114060cd95f7d2840cd1f03402471ce56690bd7eec6a1a7382eaf05c  rpm-digests.sh"
 
@@ -30,7 +30,7 @@ setup_failed() { printf 'SETUP FAILED: %s. No case is reported.\n' "$*" >&2; exi
 [[ -d $2 && -z $(ls -A -- "$2") ]] || setup_failed "$2 is not an existing empty directory"
 tree=$(cd -- "$1" && pwd -P) out=$(cd -- "$2" && pwd -P)
 [[ $(cd "$tree/desktop/scripts" && sha256sum build-linux-repository.sh check-linux-repository.sh refresh-linux-repository.sh rpm-digests.sh 2> /dev/null) \
-  == "$EXPECTED_SHA256" ]] || setup_failed 'the tree does not hold the scripts of e9a09b894b'
+  == "$EXPECTED_SHA256" ]] || setup_failed 'the tree does not hold the scripts of 6cbca74fc9'
 
 prefix=fixhead7checks-$(date -u +%Y%m%d%H%M%S)-$$
 cleanup() { docker rm -f "$prefix-apt" "$prefix-rpm" "$prefix-ubuntu" > /dev/null 2>&1 || :; }
@@ -150,7 +150,7 @@ CELLS
 docker run --name "$prefix-ubuntu" -v "$tree/desktop/scripts:/scripts:ro" "$UBUNTU_IMAGE" bash -c "$kept_cells" \
   > "$out/kept-ubuntu.log" 2>&1 < /dev/null || ubuntu_code=$?
 
-shared=$(grep -c '^PASS: build and refresh tell packages apart with one rpm_digests' "$out/check-rpm.log" || :)
+shared=$(grep -Fxc "PASS: rpm_digests reads this rpm's header and payload digests, and build and refresh both source it and read none of their own" "$out/check-rpm.log" || :)
 {
   printf 'check apt: exit=%s PASS lines=%s\n' "$apt_code" "$(grep -c '^PASS' "$out/check-apt.log" || :)"
   printf 'check rpm: exit=%s PASS lines=%s shared_rpm_digests=%s\n' "$rpm_code" "$(grep -c '^PASS' "$out/check-rpm.log" || :)" "$shared"
