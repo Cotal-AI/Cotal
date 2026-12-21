@@ -14,6 +14,7 @@ import {
   type MaintenanceLock,
   type ServiceAdapterAttempt,
 } from "@cotal-ai/workspace";
+import { shellWord } from "../lib/endpoint-errors.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { verifyGlobalEntry } from "./update-process.js";
 
@@ -40,6 +41,54 @@ export interface LocalLegacyCutoverSeat {
   readonly unresolvedLaunchOptions?: boolean;
 }
 
+/** What releasing the delivery fence actually achieved. `running` is the daemon PROCESS;
+ *  `responderBound` is the `ctl.delivery` responder. They are separate questions, and the candidate
+ *  Manager's registration barrier needs the daemon reachable on `ctl.delivery-admin`, so a release
+ *  that reports `running: false` is a failure the cut must see rather than a step it may assume. */
+export interface DeliveryRestore {
+  readonly running: boolean;
+  readonly responderBound?: boolean;
+}
+
+/** What message delivery is for this space after a path that may have stopped its daemon.
+ *
+ *  `none` is a space that runs no delivery daemon at all, which is not a health state and is never
+ *  reported as one. `restored` is an observation that it serves; `down` is every outcome that did
+ *  not observe that, including a restore that threw. */
+export type DeliveryState = "restored" | "down" | "none";
+
+/** Grade one restore attempt. `undefined` is a space with no delivery daemon to restore, which is
+ *  the only input that is not about a daemon's health.
+ *
+ *  On an authenticated space the responder is part of the question, and it has to be OBSERVED. The
+ *  daemon PROCESS and the `ctl.delivery` responder are separate facts, spawn, retirement and the
+ *  durable backstop wait on the second, and an absent `responderBound` is an unreadable reply rather
+ *  than a bound responder (SPEC.md Plane 3 liveness: a caller must not report `unknown` as a health
+ *  state). An open mesh runs no delivery daemon and reports no responder, so it is graded on the
+ *  process alone. */
+export function gradeDelivery(restore: DeliveryRestore | undefined, mode: "auth" | "open" | "user"): DeliveryState {
+  if (restore === undefined) return "none";
+  if (!restore.running) return "down";
+  if (mode === "open") return "restored";
+  return restore.responderBound === true ? "restored" : "down";
+}
+
+/** What the updater's own recovery achieved after a cut that had already stopped the agent host.
+ *  `detail` carries the reason when a step did not succeed, so a recovery that ran is reported
+ *  rather than folded into a bare false.
+ *
+ *  `managerServing` says only that SOME Manager answered for this instance. The version and epoch
+ *  it answered at are separate facts and are reported separately, because a retained older CLI
+ *  started by an operator or a supervisor for the same root answers that probe too. A recovery that
+ *  cannot read both may not be described as the installed release. */
+export interface HostRecovery {
+  readonly delivery: DeliveryState;
+  readonly managerServing: boolean;
+  readonly managerVersion?: string;
+  readonly managerEpoch?: number;
+  readonly detail?: string;
+}
+
 /** Collaborators driving broker holds, Manager preservation, stop/start, and resume. */
 export interface LocalLegacyCutoverDeps {
   readonly openHoldLoop?: (opts: {
@@ -59,10 +108,27 @@ export interface LocalLegacyCutoverDeps {
   readonly preparePreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
   readonly abortPreservation: (attemptId: string) => Promise<void>;
   readonly commitPreservation: (attemptId: string) => Promise<{ ok: boolean; reason?: string }>;
-  readonly fenceDelivery: () => Promise<() => Promise<void>>;
+  /** Stops the delivery daemon and returns the call that brings it back. That call returns
+   *  `undefined` for a space that runs no delivery daemon, so a cut that stopped nothing says
+   *  nothing about delivery rather than inventing a healthy-looking restore for it. */
+  readonly fenceDelivery: () => Promise<() => Promise<DeliveryRestore | undefined>>;
   readonly stopSourceManager: (attemptId: string) => Promise<void>;
+  /** Whether the SOURCE Manager still answers at the epoch this cut recorded for it.
+   *
+   *  Asked only when {@link stopSourceManager} raised an error, because that error alone does not
+   *  say whether the process died. The concrete controller stop can fail while reading an instance
+   *  record or preparing the native stop plan, before anything is killed, and it can also fail
+   *  after the kill while clearing artifacts. Nothing outside it can tell those apart, so the cut
+   *  observes the Manager instead of inferring from the throw. */
+  readonly sourceManagerAnswers: () => Promise<boolean>;
+  /** Bring the agent host back after a cut that stopped it, in the order `cotal up` uses: the
+   *  delivery daemon first, then a Manager at the installed version, then confirm one is serving. */
+  readonly recoverHost: () => Promise<HostRecovery>;
   readonly startCandidateManager: (attempt: ServiceAdapterAttempt | { resumeAttempt: string }) => Promise<void>;
-  readonly resumeCandidate: (attemptId: string) => Promise<{ resumedLifecycleUids: readonly string[]; resumedSessions: readonly string[] }>;
+  /** Resumes the preserved seats. It returns NOTHING: no caller reports which seats resumed. The
+   *  Manager's reply for a partial failure does not carry a row per resumed seat, so any sentence
+   *  built from parsing that reply is a guess. `cotal status` is where the seats are read. */
+  readonly resumeCandidate: (attemptId: string) => Promise<void>;
   readonly commitResume: (attemptId: string) => Promise<void>;
   readonly finalizeResume: (attemptId: string) => Promise<void>;
   readonly now?: () => number;
@@ -91,16 +157,27 @@ export interface LocalLegacyCutoverOptions {
   readonly deps: LocalLegacyCutoverDeps;
 }
 
-/** Closed outcome of a local CLI legacy-Manager boundary-hold cutover attempt. */
+/** Closed outcome of a local CLI legacy-Manager boundary-hold cutover attempt.
+ *
+ *  `interrupted` is the kind for a failure AFTER {@link LocalLegacyCutoverDeps.stopSourceManager}
+ *  succeeded. The source Manager is gone by then, so the attempt neither moved nor stayed, and
+ *  reporting it as a stay is the thing this kind exists to make impossible: {@link legacyStayLine}
+ *  is unreachable from there. {@link LocalLegacyCutoverOutcome.hostRecovery} says what the
+ *  updater's own recovery achieved, and `hostRecovery.managerServing` is the fact a caller turns
+ *  into an exit code. */
 export interface LocalLegacyCutoverOutcome {
-  readonly kind: "moved" | "stayed" | "skipped";
-  readonly reason?: "cap-reached" | "aborted-post-prepare" | "refused" | "custodied" | "outside-custody";
+  readonly kind: "moved" | "stayed" | "skipped" | "interrupted";
+  readonly reason?: "cap-reached" | "aborted-post-prepare" | "refused" | "custodied" | "outside-custody" | "post-stop-failure";
   readonly detail?: string;
+  /** The fence was released and the daemon did not come back. A stay that leaves Plane 3 without
+   *  its daemon is a half-restored host, so this travels as its own fact rather than inside
+   *  `detail`: a caller turns it into a user line and a non-zero exit. It is absent, not false,
+   *  on an outcome that never took the fence. */
+  readonly deliveryDown?: boolean;
+  readonly hostRecovery?: HostRecovery;
   readonly userLine?: string;
   readonly attemptId?: string;
   readonly newVersion?: string;
-  readonly resumedLifecycleUids?: readonly string[];
-  readonly resumedSessions?: readonly string[];
   readonly seededViaReconcile?: boolean;
   readonly holdsPlaced: number;
   readonly stops: number;
@@ -111,9 +188,58 @@ export interface LocalLegacyCutoverOutcome {
   readonly logs: readonly string[];
 }
 
-/** Exact user-facing CLI line emitted when a legacy Manager stays on its earlier version. */
+/** Exact user-facing CLI line emitted when a legacy Manager stays on its earlier version. Only a
+ *  cut that stopped nothing may print it. */
 export function legacyStayLine(space: string, oldVersion: string): string {
   return `The agent host for ${space} stays on ${oldVersion}.`;
+}
+
+/** The command that starts a stopped stack again, rendered so a shell runs it for ANY recorded
+ *  folder and space.
+ *
+ *  Three separate hazards, and quoting alone answers only the first. A folder or space may hold a
+ *  space or a quote, so each is a shell WORD. A folder may begin with `-`, which `cd` reads as an
+ *  option however it is quoted, so the operands come after `--`. A space may begin with `-`, which
+ *  the CLI's own parser reads as an option however it is quoted, so the value is ATTACHED with
+ *  `=` rather than passed as the next token. */
+export function startStackCommand(space: string, root: string): string {
+  return `cd -- ${shellWord(root)} && cotal up --space=${shellWord(space)}`;
+}
+
+/** Exact user-facing CLI line for a cut that did not finish and whose recovery found a Manager
+ *  answering at the installed release of this cut's own generation.
+ *
+ *  It says what was OBSERVED and nothing else. A seat count and a "resume was not committed" clause
+ *  would both be inferences: the count would come from parsing a reply the adapter does not always
+ *  receive, and the committed state would be read off which step threw, which is wrong whenever the
+ *  commit succeeded and finalization is what failed. Neither fact is knowable from here, so neither
+ *  is claimed, and the operator is pointed at the command that observes them. */
+export function hostRecoveredLine(space: string, targetVersion: string): string {
+  return `The move of the agent host for ${space} did not finish. A Manager is answering for it on ${targetVersion}. Run \`cotal status --space=${shellWord(space)}\` to see which agents are running.`;
+}
+
+/** Exact user-facing CLI line for a cut that did not finish and whose recovery found a Manager it
+ *  cannot confirm is the replacement it started.
+ *
+ *  Two observations end here and the line fits both, because it states only what was read: a
+ *  version that is not the installed release, and the installed release at a generation no later
+ *  than the one the cut stopped. Naming a version difference would be false in the second case, so
+ *  the line names the version that answered and says what it could not confirm. */
+export function hostRecoveredUnconfirmedLine(space: string, observedVersion: string): string {
+  return `The move of the agent host for ${space} did not finish. A Manager answering for it reports ${observedVersion}, and this update did not confirm it as the replacement it started. Run \`cotal status --space=${shellWord(space)}\` to see which agents are running.`;
+}
+
+/** Exact user-facing CLI line for a cut that did not finish and whose recovery found no Manager
+ *  answering. It names the one command that works from that state: `cotal down --with-agents`
+ *  refuses here, because that option needs a live Manager. */
+export function hostStoppedLine(space: string, root: string): string {
+  return `The move of the agent host for ${space} did not finish and no Manager is answering for it. Start it with \`${startStackCommand(space, root)}\`.`;
+}
+
+/** Exact user-facing CLI line for a cut whose delivery daemon did not come back. Message delivery
+ *  is named rather than the daemon, because that is the part an operator loses. */
+export function deliveryDownLine(space: string, root: string): string {
+  return `Message delivery for ${space} is down: the update stopped its delivery daemon and did not observe it serving again. Start it with \`${startStackCommand(space, root)}\`.`;
 }
 
 /** Mint one ephemeral in-memory `boundary-pauser` creds block capped at `min(600 s, remainingMs)`. */
@@ -265,73 +391,174 @@ async function holdAllSeatsWithinCap(
   return { converged: true, holdsPlaced: held.size };
 }
 
+/** Whether the Manager that answered recovery is this cut's own replacement generation: the
+ *  installed release, at an epoch past the source Manager's. Both facts are required and neither is
+ *  assumed. An unreadable version or a cut with no recorded source epoch is NOT the target, because
+ *  the question this answers is whether the installed release is what is serving, and an unknown
+ *  answer to that is not a yes. */
+function recoveredOnTarget(opts: LocalLegacyCutoverOptions, recovery: HostRecovery): boolean {
+  return recovery.managerServing &&
+    recovery.managerVersion === opts.targetVersion &&
+    typeof recovery.managerEpoch === "number" &&
+    typeof opts.sourceEpoch === "number" &&
+    recovery.managerEpoch > opts.sourceEpoch;
+}
+
+/** The cut's move did not finish and the source Manager is gone. Bring the host back the way
+ *  `cotal up` does and report WHAT THE RECOVERY OBSERVED, nothing else.
+ *
+ *  The line is chosen from the recovery observation alone: a Manager answering at the installed
+ *  release of this generation, a Manager it could not confirm as that replacement, or none
+ *  answering. It never describes the seats, because this scope observes nothing about them. An
+ *  interrupted cut is always a failed update, so no line here has to carry that distinction either.
+ *
+ *  Delivery is reported from the SAME final observation. An earlier release that failed is in
+ *  `detail` and nowhere else: recovery starts the daemon again, so a failure before it says what
+ *  happened on the way, not what message delivery is now. */
+async function interruptedCut(
+  opts: LocalLegacyCutoverOptions,
+  attemptId: string,
+  holdsPlaced: number,
+  prepareCalls: number,
+  detail: string,
+  finishLift: () => Promise<BoundaryHoldReleaseResult>,
+  logs: readonly string[],
+): Promise<LocalLegacyCutoverOutcome> {
+  const hostRecovery = await opts.deps.recoverHost();
+  const onTarget = recoveredOnTarget(opts, hostRecovery);
+  const userLine = !hostRecovery.managerServing
+    ? hostStoppedLine(opts.space, opts.root)
+    : !onTarget
+      ? hostRecoveredUnconfirmedLine(opts.space, hostRecovery.managerVersion ?? "no version")
+      : hostRecoveredLine(opts.space, opts.targetVersion);
+  return {
+    kind: "interrupted",
+    reason: "post-stop-failure",
+    detail,
+    hostRecovery,
+    userLine,
+    attemptId,
+    holdsPlaced,
+    stops: 1,
+    prepareCalls,
+    abortCalls: 0,
+    ...(hostRecovery.delivery === "down" ? { deliveryDown: true } : {}),
+    deliveryRestarted: hostRecovery.delivery === "restored",
+    lift: await finishLift(),
+    logs,
+  };
+}
+
 async function executeCommittedCut(
   opts: LocalLegacyCutoverOptions,
   attemptId: string,
   holdsPlaced: number,
   prepareCalls: number,
   finishLift: () => Promise<BoundaryHoldReleaseResult>,
-  releaseDelivery: () => Promise<void>,
+  releaseDelivery: () => Promise<DeliveryState>,
   logs: readonly string[],
 ): Promise<LocalLegacyCutoverOutcome> {
+  // Every refusal below leaves the source Manager running, so each is a real stay. They still
+  // release the fence: the cut stopped the delivery daemon before preparing, and a stay that leaves
+  // Plane 3 without delivery is the half-moved host this path must not produce.
+  const stayed = async (detail: string): Promise<LocalLegacyCutoverOutcome> => {
+    const state = await releaseDelivery();
+    return {
+      kind: "stayed",
+      reason: "refused",
+      detail: state === "down" ? `${detail}; delivery did not come back` : detail,
+      ...(state === "down" ? { deliveryDown: true } : {}),
+      userLine: legacyStayLine(opts.space, opts.oldVersion),
+      attemptId,
+      holdsPlaced,
+      stops: 0,
+      prepareCalls,
+      abortCalls: 0,
+      deliveryRestarted: state === "restored",
+      lift: await finishLift(),
+      logs,
+    };
+  };
   const committed = await opts.deps.commitPreservation(attemptId);
   if (!committed.ok) {
     const rawReason = committed.reason ?? "commit-preservation-failed";
-    return {
-      kind: "stayed",
-      reason: "refused",
-      detail: rawReason.includes(attemptId) ? "commit-preservation-refused" : rawReason,
-      userLine: legacyStayLine(opts.space, opts.oldVersion),
-      attemptId,
-      holdsPlaced,
-      stops: 0,
-      prepareCalls,
-      abortCalls: 0,
-      deliveryRestarted: false,
-      lift: await finishLift(),
-      logs,
-    };
+    return await stayed(rawReason.includes(attemptId) ? "commit-preservation-refused" : rawReason);
   }
   const preLaunchErr = checkCandidateInstallGate(opts);
-  if (preLaunchErr) {
-    return {
-      kind: "stayed",
-      reason: "refused",
-      detail: preLaunchErr,
-      userLine: legacyStayLine(opts.space, opts.oldVersion),
-      attemptId,
-      holdsPlaced,
-      stops: 0,
-      prepareCalls,
-      abortCalls: 0,
-      deliveryRestarted: false,
-      lift: await finishLift(),
-      logs,
-    };
-  }
-  await opts.deps.stopSourceManager(attemptId);
+  if (preLaunchErr) return await stayed(preLaunchErr);
   const startAttempt: ServiceAdapterAttempt | { resumeAttempt: string } = opts.stackKind === "controller"
     ? { kind: "maintenance-resume", attemptId }
     : { resumeAttempt: attemptId };
-  await opts.deps.startCandidateManager(startAttempt);
-  const resumed = await opts.deps.resumeCandidate(attemptId);
-  await opts.deps.commitResume(attemptId);
-  await opts.deps.finalizeResume(attemptId);
-  await releaseDelivery();
-  const finalLift = await finishLift();
+
+  // WHETHER THE SOURCE MANAGER IS GONE IS OBSERVED, NOT READ OFF THE THROW. The concrete controller
+  // stop can fail while reading an instance record or preparing the native stop plan, with nothing
+  // killed, and it can fail after the kill while clearing artifacts. Both raise the same kind of
+  // error here. So on an error the cut asks the Manager: still answering at the recorded epoch is a
+  // stay that stopped nothing, and silence is a cut that has to recover.
+  let stopError: string | undefined;
+  try {
+    await opts.deps.stopSourceManager(attemptId);
+  } catch (error) {
+    stopError = error instanceof Error ? error.message : String(error);
+  }
+  if (stopError !== undefined) {
+    // A probe that itself fails answers nothing, and an unknown answer is not "still running": it
+    // takes the recovery path, which always fails the update, rather than the stay path, which can
+    // succeed.
+    const stillAnswers = await opts.deps.sourceManagerAnswers().catch(() => false);
+    if (stillAnswers) return await stayed(`stopping the Manager failed and it is still answering: ${stopError}`);
+    // The release still runs, because the recovery below starts the daemon over whatever it leaves.
+    // Its failure is carried as detail; what message delivery IS comes from the recovery.
+    const afterStop = await releaseDelivery();
+    return await interruptedCut(
+      opts, attemptId, holdsPlaced, prepareCalls,
+      afterStop === "down" ? `${stopError}; delivery did not come back` : stopError,
+      finishLift, logs,
+    );
+  }
+
+  // THE AGENT HOST IS GONE FROM HERE, and the delivery daemon comes back BEFORE the candidate
+  // Manager. That is the order `cotal up` uses and the order the daemon's own bootstrap requires:
+  // the registration barrier the candidate runs verify-evicts the superseded serve family over
+  // `ctl.delivery-admin`, and only the daemon answers that rail. Starting the Manager first left it
+  // waiting out that rail while this waited out the Manager, and the daemon could not start beside
+  // the half-booted Manager it was waiting for. The source Manager is already gone here, so the
+  // daemon's old-Manager preflight has no live record to refuse.
+  const delivery = await releaseDelivery();
+  if (delivery === "down") {
+    return await interruptedCut(
+      opts, attemptId, holdsPlaced, prepareCalls,
+      "delivery did not come back, so the replacement Manager would have no eviction oracle to register against",
+      finishLift, logs,
+    );
+  }
+  try {
+    await opts.deps.startCandidateManager(startAttempt);
+    await opts.deps.resumeCandidate(attemptId);
+    await opts.deps.commitResume(attemptId);
+    await opts.deps.finalizeResume(attemptId);
+  } catch (error) {
+    // Caught HERE, not by the caller's catch, because only this scope knows the source Manager is
+    // already gone. The caller's catch reports a stay, and from here that would be the false
+    // statement this kind exists to prevent.
+    const raw = error instanceof Error ? error.message : String(error);
+    return await interruptedCut(
+      opts, attemptId, holdsPlaced, prepareCalls,
+      raw.includes(attemptId) ? "cutover-step-refused" : raw,
+      finishLift, logs,
+    );
+  }
   return {
     kind: "moved",
     attemptId,
     newVersion: opts.targetVersion,
-    resumedLifecycleUids: resumed.resumedLifecycleUids,
-    resumedSessions: resumed.resumedSessions,
     seededViaReconcile: opts.seededViaReconcile ?? true,
     holdsPlaced,
     stops: 1,
     prepareCalls,
     abortCalls: 0,
-    deliveryRestarted: true,
-    lift: finalLift,
+    deliveryRestarted: delivery === "restored",
+    lift: await finishLift(),
     logs,
   };
 }
@@ -391,10 +618,32 @@ export async function runLocalLegacyBoundaryCutover(
   let prepareCalls = 0;
   let abortCalls = 0;
   let deliveryRestarted = false;
-  let releaseDelivery: (() => Promise<void>) | undefined;
+  let releaseDelivery: (() => Promise<DeliveryRestore | undefined>) | undefined;
+  let lastState: DeliveryState = "none";
   let cutLock: MaintenanceLock | undefined;
   let lift: BoundaryHoldReleaseResult | undefined;
   let currentAttemptId: string | undefined;
+
+  /** THE ONE PLACE A RELEASE IS GRADED, and the only one any path uses.
+   *
+   *  It is idempotent, it never throws, and it REMEMBERS. It clears its own handle before it awaits,
+   *  so a restore that throws leaves the outer catch no handle to retry; remembering the graded state
+   *  is what keeps that throw in the report instead of letting a silent stay carry it away. A throw
+   *  grades the same as a daemon that did not come back, because neither observed delivery serving.
+   *  Before any fence, and for a space that runs no delivery daemon, the state is `none`, which says
+   *  nothing about delivery's health. */
+  const releaseOnce = async (): Promise<DeliveryState> => {
+    if (!releaseDelivery) return lastState;
+    const fn = releaseDelivery;
+    releaseDelivery = undefined;
+    try {
+      lastState = gradeDelivery(await fn(), opts.mode);
+    } catch {
+      lastState = "down";
+    }
+    deliveryRestarted = lastState === "restored";
+    return lastState;
+  };
 
   const finishLift = async (): Promise<BoundaryHoldReleaseResult> => {
     if (!lift) lift = await holdLoop.liftAll();
@@ -404,11 +653,12 @@ export async function runLocalLegacyBoundaryCutover(
   const stayed = (
     reason: "cap-reached" | "aborted-post-prepare" | "refused",
     resolvedLift: BoundaryHoldReleaseResult,
-    extra: { detail?: string; attemptId?: string } = {},
+    extra: { detail?: string; attemptId?: string; deliveryDown?: boolean } = {},
   ): LocalLegacyCutoverOutcome => ({
     kind: "stayed",
     reason,
     ...(extra.detail ? { detail: extra.detail } : {}),
+    ...(extra.deliveryDown ? { deliveryDown: true } : {}),
     userLine: legacyStayLine(opts.space, opts.oldVersion),
     ...(extra.attemptId ? { attemptId: extra.attemptId } : {}),
     holdsPlaced,
@@ -441,32 +691,25 @@ export async function runLocalLegacyBoundaryCutover(
     if (!prepared.ok || !(await allSeatsStillIdle(opts))) {
       abortCalls = 1;
       await opts.deps.abortPreservation(attemptId);
-      await releaseDelivery();
-      releaseDelivery = undefined;
-      deliveryRestarted = true;
+      const state = await releaseOnce();
       const abandonLift = await holdLoop.abandon();
       await holdLoop.close();
       const rawReason = prepared.reason ?? "post-prepare-turn-opened";
-      const detail = rawReason.includes(attemptId) ? "prepare-preservation-refused" : rawReason;
-      return stayed("aborted-post-prepare", abandonLift, { detail, attemptId });
+      const base = rawReason.includes(attemptId) ? "prepare-preservation-refused" : rawReason;
+      const detail = state === "down" ? `${base}; delivery did not come back` : base;
+      return stayed("aborted-post-prepare", abandonLift, { detail, attemptId, ...(state === "down" ? { deliveryDown: true } : {}) });
     }
 
-    const releaseOnce = async (): Promise<void> => {
-      if (!releaseDelivery) return;
-      const fn = releaseDelivery;
-      releaseDelivery = undefined;
-      deliveryRestarted = true;
-      await fn();
-    };
     return await executeCommittedCut(opts, attemptId, holdsPlaced, prepareCalls, finishLift, releaseOnce, logs);
   } catch (error) {
-    if (releaseDelivery) {
-      await releaseDelivery().catch(() => {});
-      deliveryRestarted = true;
-    }
+    // Only a failure BEFORE the source Manager was stopped reaches here: `executeCommittedCut`
+    // observes the stop itself and owns everything from there. So this is a real stay, and the
+    // fence still has to come back, through the one graded release.
     const rawDetail = error instanceof Error ? error.message : String(error);
-    const detail = currentAttemptId && rawDetail.includes(currentAttemptId) ? "cutover-step-refused" : rawDetail;
-    return stayed("refused", await finishLift(), { detail });
+    let detail = currentAttemptId && rawDetail.includes(currentAttemptId) ? "cutover-step-refused" : rawDetail;
+    const state = await releaseOnce();
+    if (state === "down") detail = `${detail}; delivery did not come back`;
+    return stayed("refused", await finishLift(), { detail, ...(state === "down" ? { deliveryDown: true } : {}) });
   } finally {
     if (cutLock) {
       try { releaseMaintenanceLock(cutLock); } catch { /* ignore */ }

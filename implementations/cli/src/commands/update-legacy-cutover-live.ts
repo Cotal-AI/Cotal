@@ -47,14 +47,27 @@ import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { localUpdateManagers, type OwnUpdateManager, type UpdateManager } from "../lib/update-managers.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import {
+  deliveryDownLine,
+  gradeDelivery,
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   legacyStayLine,
   MAX_PAUSE_SLICE_MS,
   runLocalLegacyBoundaryCutover,
+  type DeliveryState,
+  type HostRecovery,
   type LocalLegacyCutoverDeps,
+  type LocalLegacyCutoverOutcome,
   type LocalLegacyCutoverSeat,
 } from "./update-legacy-cutover.js";
 import { verifyGlobalEntry } from "./update-process.js";
+
+/** How long the recovery waits for a Manager that is already starting to answer once the delivery
+ *  daemon is back, before it starts one itself. A candidate inside its own delivery-admin boot wait
+ *  retries at one-second intervals, so it finishes within a few seconds of the rail answering. */
+const RECOVERY_SETTLE_MS = 10_000;
+
+/** How long the recovery waits for the Manager IT started to answer. */
+const RECOVERY_MANAGER_READY_MS = 60_000;
 
 function isOwnManager(manager: UpdateManager): manager is OwnUpdateManager {
   return manager.ownership !== "foreign";
@@ -269,6 +282,43 @@ function verifyAttemptReply(
   }
 }
 
+/** Poll `managerStatus` until SOME Manager answers for this instance, with no epoch floor, and
+ *  report WHAT answered: its reported version and the epoch it answered at.
+ *
+ *  The poll deliberately has no floor, because the recovery asks whether a Manager is serving again
+ *  and a predecessor that survived its own stop answers that honestly. The version and epoch are
+ *  returned rather than graded here so one rule decides what they mean: an operator or a supervisor
+ *  can start a retained OLDER CLI for this root and instance while recovery is running, and that
+ *  Manager answers this probe too. Reporting it as the installed release would be a claim this
+ *  function has no evidence for. */
+async function waitForAnyManagerServing(
+  manager: OwnUpdateManager,
+  timeoutMs: number,
+): Promise<{ serving: boolean; version?: string; epoch?: number }> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const target = await resolveControlTarget(
+        { space: manager.space, server: manager.server },
+        "control-caller-admin",
+        manager.instanceId,
+        { onRefusal: "throw", readOnly: true },
+      );
+      const ready = await askManager(cliControl, target.space, target.server, "managerStatus", undefined, target.auth, "owner", 2_000, { instanceId: manager.instanceId });
+      if (ready.ok) {
+        const version = (ready.data as { version?: unknown } | undefined)?.version;
+        return {
+          serving: true,
+          ...(typeof version === "string" && version.length > 0 ? { version } : {}),
+          ...(typeof ready.managerEpoch === "number" ? { epoch: ready.managerEpoch } : {}),
+        };
+      }
+    } catch { /* keep polling until the deadline; the caller reports the verdict, not each miss */ }
+    if (Date.now() >= deadline) return { serving: false };
+    await new Promise((done) => setTimeout(done, 250));
+  }
+}
+
 async function waitForCandidateManagerReady(
   manager: OwnUpdateManager,
   sourceEpoch: number,
@@ -304,6 +354,84 @@ async function waitForCandidateManagerReady(
     if (Date.now() >= deadline) throw new Error(lastError);
     await new Promise((done) => setTimeout(done, 150));
   }
+}
+
+/** Whether ONE cutover outcome leaves the update successful.
+ *
+ *  Two observations fail it, and neither is an inference. An interrupted cut did not finish its
+ *  move, and nothing seen afterwards turns that into a success: a Manager answering says the host
+ *  is reachable again, not that the seats it held were moved, so the exit code does not depend on
+ *  which version answered or on any parsed reply. Delivery observed down fails it wherever that was
+ *  observed, because the host may still run its old Manager while Plane 3 has lost the backstop
+ *  spawn, retirement and the boot joins wait on. */
+export function cutoverOutcomeOk(outcome: LocalLegacyCutoverOutcome): boolean {
+  return outcome.kind !== "interrupted" && outcome.deliveryDown !== true;
+}
+
+/** Bring a stopped agent host back in `cotal up`'s order, for the reason `cotal up` has it: the
+ *  daemon binds Plane 3 and the `ctl.delivery-admin` rail first, and only then can a Manager's
+ *  registration barrier reach its eviction oracle. A candidate still inside its own boot wait
+ *  finishes on its own once the daemon answers, so ask before starting anything over it. Every
+ *  failure is carried in `detail` rather than thrown, so the cut reports both the move's failure
+ *  and the recovery's. */
+async function recoverStoppedHost(
+  manager: OwnUpdateManager,
+  stackKind: "controller" | "pidfile",
+  spaceAuth: SpaceAuth | undefined,
+  stoppedInstanceName: string | undefined,
+): Promise<HostRecovery> {
+  // Graded by the SAME function every other delivery observation uses, so recovery cannot call a
+  // live process with an unbound responder "restored" while the cut's own paths call it down. An
+  // open mesh runs no delivery daemon, so it is graded `none` and never reported as down.
+  let delivery: DeliveryState = "none";
+  let detail: string | undefined;
+  try {
+    const state = spaceAuth
+      ? await ensureDelivery({ space: manager.space, server: manager.server })
+      : undefined;
+    delivery = gradeDelivery(state, spaceAuth ? "auth" : "open");
+    if (delivery === "down") detail = "delivery did not come back";
+  } catch (e) {
+    delivery = "down";
+    detail = `starting the delivery daemon failed: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  const settled = await waitForAnyManagerServing(manager, RECOVERY_SETTLE_MS);
+  if (settled.serving) {
+    return {
+      delivery,
+      managerServing: true,
+      ...(settled.version === undefined ? {} : { managerVersion: settled.version }),
+      ...(settled.epoch === undefined ? {} : { managerEpoch: settled.epoch }),
+      ...(detail ? { detail } : {}),
+    };
+  }
+  try {
+    if (stackKind === "controller") {
+      const def = serviceDefinitionStore(manager.space).read(STACK_DEFINITION.manager);
+      if (!def) throw new Error("controller manager definition missing");
+      await startProcessService(def, { ...(stoppedInstanceName ? { instance: stoppedInstanceName } : {}) });
+    } else {
+      const prevCwd = process.cwd();
+      try {
+        if (prevCwd !== manager.root) process.chdir(manager.root);
+        startManagerDetached({ space: manager.space, server: manager.server, runtime: "pty" });
+      } finally {
+        if (process.cwd() !== prevCwd) process.chdir(prevCwd);
+      }
+    }
+  } catch (e) {
+    const why = `restarting the Manager failed: ${e instanceof Error ? e.message : String(e)}`;
+    return { delivery, managerServing: false, detail: detail ? `${detail}; ${why}` : why };
+  }
+  const answered = await waitForAnyManagerServing(manager, RECOVERY_MANAGER_READY_MS);
+  const why = answered.serving ? detail : detail ? `${detail}; the restarted Manager did not answer` : "the restarted Manager did not answer";
+  return {
+    delivery,
+    managerServing: answered.serving,
+    ...(answered.version === undefined ? {} : { managerVersion: answered.version }),
+    ...(answered.epoch === undefined ? {} : { managerEpoch: answered.epoch }),
+    ...(why ? { detail: why } : {}),
+  };
 }
 
 /** Build live cutover collaborators for one local legacy Manager instance. */
@@ -352,12 +480,27 @@ export function buildLiveCutoverDeps(
     },
     fenceDelivery: async () => {
       const ctx = { root: manager.root, space: manager.space };
-      if (!processRecorded(DELIVERY_PROCESS, ctx)) return async () => {};
+      // A space with no recorded delivery daemon has nothing to fence and nothing to restore, so the
+      // restore reports no daemon rather than a healthy-looking one. A `running: true` here would be
+      // read as an observation of a daemon serving, and on an authenticated space it would carry no
+      // responder reading at all.
+      if (!processRecorded(DELIVERY_PROCESS, ctx)) return async () => undefined;
       await stopLocalProcess(DELIVERY_PROCESS, ctx);
       return async () => {
-        await ensureDelivery({ space: manager.space, server: manager.server, open: !spaceAuth });
+        // `ensureDelivery` prints its own refusal and returns `running: false` rather than
+        // throwing, so the result has to be read. It is the caller's only signal that the daemon
+        // the candidate Manager is about to need is not there.
+        const state = await ensureDelivery({ space: manager.space, server: manager.server, open: !spaceAuth });
+        return { running: state.running, ...(state.responderBound === undefined ? {} : { responderBound: state.responderBound }) };
       };
     },
+    // Asked only after `stopSourceManager` raised an error, and pinned to the SOURCE epoch: a
+    // Manager answering at a later epoch is a successor, not the Manager the stop was aiming at.
+    sourceManagerAnswers: async () => {
+      const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "managerStatus", undefined, controlTarget.auth, "owner", 5_000, pin);
+      return res.ok && res.managerEpoch === sourceEpoch;
+    },
+    recoverHost: async () => await recoverStoppedHost(manager, stackKind, spaceAuth, stoppedInstanceName),
     preparePreservation: async (attemptId) => {
       const res = await askManager(cliControl, controlTarget.space, controlTarget.server, "preparePreservation", { attemptId }, controlTarget.auth, "owner", 10_000, pin);
       if (!res.ok) return { ok: false, reason: "prepare-preservation-refused" };
@@ -404,17 +547,14 @@ export function buildLiveCutoverDeps(
         if (process.cwd() !== prevCwd) process.chdir(prevCwd);
       }
     },
+    // The reply's agent rows are NOT read. They were, to count the seats a failed cut had resumed,
+    // and the rows a partial failure returns are not the shape that read assumed, so the count was
+    // wrong exactly when it mattered. Nothing reports a seat count now, so there is nothing to
+    // parse: `cotal status` is where an operator reads which agents are running.
     resumeCandidate: async (attemptId) => {
       candidate = await waitForCandidateManagerReady(manager, sourceEpoch);
       const res = await askManager(cliControl, candidate.target.space, candidate.target.server, "resumePreserved", { attemptId, inventory: preparedInventory }, candidate.target.auth, "owner", 600_000, candidatePin);
       verifyAttemptReply(res, manager.instanceId, candidate.epoch, attemptId, "resume-preserved");
-      const agents = Array.isArray((res.data as { agents?: unknown } | undefined)?.agents)
-        ? ((res.data as { agents: Record<string, unknown>[] }).agents)
-        : [];
-      return {
-        resumedLifecycleUids: agents.map((a) => String(a.lifecycleUid ?? "")).filter(Boolean),
-        resumedSessions: agents.map((a) => String(a.sessionId ?? "")).filter(Boolean),
-      };
     },
     commitResume: async (attemptId) => {
       const active = candidate ?? await waitForCandidateManagerReady(manager, sourceEpoch);
@@ -439,6 +579,7 @@ export async function cutoverLocalLegacyManagers(
   targetVersion: string,
 ): Promise<{ ok: boolean; userLines: string[] }> {
   const userLines: string[] = [];
+  let ok = true;
   const own = selectOwnManagers(target);
   for (const manager of own) {
     const controlTarget = await resolveControlTarget(
@@ -491,6 +632,12 @@ export async function cutoverLocalLegacyManagers(
       deps: buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch),
     });
     if (outcome.userLine) userLines.push(outcome.userLine);
+    if (!cutoverOutcomeOk(outcome)) ok = false;
+    if (outcome.deliveryDown) userLines.push(`  ${deliveryDownLine(manager.space, manager.root)}`);
+    if (outcome.kind === "interrupted") {
+      if (outcome.detail) userLines.push(`  The move stopped at: ${outcome.detail}`);
+      if (outcome.hostRecovery?.detail) userLines.push(`  Recovery: ${outcome.hostRecovery.detail}`);
+    }
   }
-  return { ok: true, userLines };
+  return { ok, userLines };
 }
