@@ -4,7 +4,8 @@ import { dirname, join } from "node:path";
 import { CommandFailure, writeResult, type Presentation } from "@cotal-ai/workspace";
 import { cliPackageRoot } from "../seed/paths.js";
 import type { CommandResult } from "./update-process.js";
-import { attributeStart, resultOf, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
+import { readPointer } from "./update-linux-pointer.js";
+import { attributeStart, resultOf, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
 import { parseRunFile, type RunFile } from "./update-linux-runs.js";
 import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from "./update-linux-unit.js";
 
@@ -127,11 +128,10 @@ function runText(name: string): string | undefined {
   return boundedText(join(RUNS, name));
 }
 
-const POINTER = /^\{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"([0-9a-f]{32})"\}\n?$/;
-/** The run last-installed.json names, read as the worker writes it; nothing when it is absent or does not read as one pointer. */
-function lastInstalled(): string | undefined {
-  const text = boundedText(join(STATE, "last-installed.json"));
-  return text === undefined ? undefined : POINTER.exec(text)?.[1];
+/** The last-installed pointer as readPointer read it, with the automatic-install setting, which picks the words for a broken pointer
+ *  and the administrator remedy. */
+function pointers(): LinuxUpdatePointers {
+  return { lastInstalled: readPointer(join(STATE, "last-installed.json")), policy: installPolicy(STATE) };
 }
 
 function boundedText(path: string): string | undefined {
@@ -199,8 +199,9 @@ function report(presentation: Presentation, mode: PackageUpdateMode, reading: Li
  * Update through the system updater the desktop's Update button uses, and report the run it produced. A check starts the check unit;
  * an update starts the unit the machine's automatic-install setting picks, and none while the setting is unread. The selected unit's
  * own definition is read before any start, and a unit already running is joined rather than started. Only the administrator unit
- * may ask for approval. The start's exit status is not the result: the run record is, attributed by name. Every systemctl read is
- * bounded; one that fails or times out starts nothing. Nothing is written, and none of the CLI's locks is taken.
+ * may ask for approval. The start's exit status is not the result: the run record is, attributed by name, read with the
+ * last-installed pointer (update-linux-pointer.ts) and the automatic-install setting. Every systemctl read is bounded; one that
+ * fails or times out starts nothing. Nothing is written, and none of the CLI's locks is taken.
  */
 export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" | "check", worker: string, presentation: Presentation): void {
   const mode = request === "check" ? "check" : installMode(installPolicy(STATE));
@@ -221,8 +222,7 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
     : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
   const { reading, file } = attributed(mode, { names, unit }, startExit);
   if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
-  const proven = lastInstalled();
-  report(presentation, mode, reading, resultOf(reading, file, proven === undefined ? {} : { lastInstalled: proven }));
+  report(presentation, mode, reading, resultOf(reading, file, pointers()));
 }
 
 /**

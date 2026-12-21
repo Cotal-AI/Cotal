@@ -31,21 +31,37 @@
  *      where no folder is closed to the account.
  *  R12 RED: only a pointer proves an install (the window's rule, linux_update_read.rs): a run that ended installed is reported
  *      installed only when last-installed.json names it. With last-installed still naming the run before it, the reading is
- *      unconfirmed (exit 3), never installed. resultOf gets the pointer it read as a third argument, { lastInstalled: <run id> },
- *      and the same file with a pointer naming it stays installed as a control;
+ *      unconfirmed (exit 3), never installed. resultOf gets the pointer as readPointer read it, { lastInstalled: { reading: "names",
+ *      run } }, and the same file with a pointer naming it stays installed as a control;
+ *  R13 the last-installed pointer read four ways, the window's split (linux_update_record.rs), through `update-linux-pointer.ts`
+ *      readPointer(path, io?): real files for a valid pointer (names its run), no file (absent), a symbolic link to a valid
+ *      pointer, a valid pointer padded past 4096 bytes, bytes that are not one pointer, and a listening socket, which cannot be
+ *      opened (each broken), and an open or a read that fails on a regular file, given through the read's file operations, never a
+ *      file mode (unreadable, also as root). Through the same operations: a valid pointer given in two parts names its run, and a
+ *      read that never ends is broken, both when one read fills the buffer and when every read gives at most 100 bytes, which a
+ *      reader must add up in more than one read, stopping at the first part that takes the total past 4096. Controls in the cell:
+ *      the same failure given at open with ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
+ *      two parts whose second makes it other bytes are broken;
+ *  R14 the result of an installed run whose pointer is broken or unreadable, and of a run refused unresolved: each stays as it
+ *      was (unknown exit 3, or refused exit 2) and names how an administrator installs, by the setting: `cotal update --self` with
+ *      automatic installs off, the administrator unit with systemctl otherwise. A broken pointer with automatic installs on says
+ *      the window's paused sentence; otherwise, and an unreadable pointer always, the unconfirmed sentence. Controls in the
+ *      cell: a pointer naming the run is installed with no remedy, an absent one is unconfirmed with no remedy, and a check that
+ *      found a newer version is unchanged by a broken pointer;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
  * Run: tsx bin/smoke/update-linux-package-result.smoke.ts
  */
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { exitCode, type ErrorCode, type Outcome } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
-const EXPECTED_CELLS = 9;
+const EXPECTED_CELLS = 11;
 const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 68, reconcile: 9, attribution: 15 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
@@ -68,14 +84,21 @@ interface UnitModule {
 }
 type Reading = { readonly reading: string; readonly run?: string; readonly newest?: string };
 interface RunsModule { parseRunFile(name: string, text: string): Reading }
+type PointerRead = { readonly reading: "names"; readonly run: string } | { readonly reading: "absent" | "broken" | "unreadable" };
+type Pointers = { readonly lastInstalled: PointerRead; readonly policy?: "on" | "off" | "unknown" };
+const namesRun = (run: string): PointerRead => ({ reading: "names", run });
+const readAs = (reading: "absent" | "broken" | "unreadable"): PointerRead => ({ reading });
+interface PointerIo { open(path: string): number; isOther(path: string): boolean; isFile(fd: number): boolean; read(fd: number, buffer: Buffer): number; close(fd: number): void }
+interface PointerModule { readPointer(path: string, io?: PointerIo): { readonly reading: string; readonly run?: string } }
 interface ReadingModule {
   reconcileRun(file: unknown, unit: unknown): Reading;
   attributeStart(input: unknown): Reading;
-  resultOf(reading: Reading, file?: unknown, pointers?: { readonly lastInstalled?: string }): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string };
+  resultOf(reading: Reading, file?: unknown, pointers?: Pointers): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string };
   readonly LINUX_UPDATE_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>>;
   readonly LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>>;
+  readonly LINUX_UPDATE_PAUSED?: string;
 }
 
 const names = {
@@ -88,6 +111,8 @@ const names = {
   r10: "the entry's unit pick equals the shared installMode rows, and only the administrator units may prompt",
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
+  r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
+  r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs, in the window's words",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -111,12 +136,12 @@ const fileOf = (fixture: Fixture, caseName: string): Record<string, unknown> =>
   fixture.cases.find(c => c.name === caseName)!.input.file as Record<string, unknown>;
 
 /** R4's rows: a reading, the file it names (from the shared cases), and the outcome, code and exit it must give. */
-function resultRows(fixture: Fixture): readonly { readonly label: string; readonly reading: Reading; readonly file?: Record<string, unknown>; readonly pointers?: { readonly lastInstalled: string }; readonly outcome: Outcome; readonly code?: ErrorCode; readonly exit: number }[] {
+function resultRows(fixture: Fixture): readonly { readonly label: string; readonly reading: Reading; readonly file?: Record<string, unknown>; readonly pointers?: Pointers; readonly outcome: Outcome; readonly code?: ErrorCode; readonly exit: number }[] {
   const run = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const own = (caseName: string) => ({ reading: { reading: "latest-run-of-mode", run }, file: fileOf(fixture, caseName) });
   return [
     // Only a pointer proves an install: the installed row carries the last-installed pointer that names its run (R12).
-    { label: "installed", ...own("parse: installed"), pointers: { lastInstalled: run }, outcome: "ok", exit: 0 },
+    { label: "installed", ...own("parse: installed"), pointers: { lastInstalled: namesRun(run) }, outcome: "ok", exit: 0 },
     { label: "up_to_date", ...own("parse: up to date"), outcome: "no-op", exit: 0 },
     { label: "newer_available_on_check", ...own("parse: newer available"), outcome: "ok", exit: 0 },
     { label: "refused_opted_out", ...own("parse: refused opted-out"), outcome: "refused", code: "LIFECYCLE_BLOCKED", exit: 2 },
@@ -195,13 +220,132 @@ try {
     const installed = fileOf(fixture, "parse: installed");
     const run = String(installed.run), other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const read = (lastInstalled: string | undefined) => {
-      try { return reading?.resultOf({ reading: "latest-run-of-mode", run }, installed, lastInstalled === undefined ? {} : { lastInstalled }); } catch { return undefined; }
+      try { return reading?.resultOf({ reading: "latest-run-of-mode", run }, installed, { lastInstalled: lastInstalled === undefined ? readAs("absent") : namesRun(lastInstalled) }); } catch { return undefined; }
     };
     const proven = read(run), lagging = read(other), absent = read(undefined);
     const unconfirmed = (got: ReturnType<typeof read>) => got?.outcome === "unknown" && got.code === "OPERATION_UNKNOWN" && exitCode(got.outcome, got.code) === 3
       && got.message === fixture.sentences.unconfirmed;
     console.log(`  COUNT pointer_proof proven_ok=${proven?.outcome === "ok" ? 1 : 0} lagging_unconfirmed=${unconfirmed(lagging) ? 1 : 0} absent_unconfirmed=${unconfirmed(absent) ? 1 : 0}`);
     cell(names.r12, proven?.outcome === "ok" && unconfirmed(lagging) && unconfirmed(absent));
+  }
+
+  {
+    // R13: real files, except the failed read, which is given through the read's file operations.
+    const pointerModule = await load<PointerModule>("update-linux-pointer.js");
+    const dir = mkdtempSync(join(tmpdir(), "update-linux-pointer-"));
+    try {
+      const run = "a".repeat(32);
+      const valid = `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${run}"}\n`;
+      writeFileSync(join(dir, "valid.json"), valid);
+      symlinkSync(join(dir, "valid.json"), join(dir, "link.json"));
+      writeFileSync(join(dir, "oversize.json"), valid + " ".repeat(4097));
+      writeFileSync(join(dir, "bytes.json"), '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"not a run id"}\n');
+      // A socket at the path: open fails with ENXIO, so only what the path itself is tells it apart from a file that cannot be read.
+      const socket = createServer();
+      await new Promise<void>((done, fail) => { socket.once("error", fail); socket.listen(join(dir, "socket.json"), done); });
+      const failing = (failAt: "open" | "read", code: string, other = false): PointerIo => ({
+        open: path => { if (failAt === "open") throw Object.assign(new Error(code), { code }); return Number(path.length > 0); },
+        isOther: () => other,
+        isFile: () => true,
+        read: () => { throw Object.assign(new Error(code), { code }); },
+        close: () => undefined,
+      });
+      // A file given through the read's operations in parts, as a read that returns fewer bytes than asked for would give it. A part
+      // larger than the buffer offered is given over as many reads as it takes, so no part is lost whatever the reader asks for.
+      const inParts = (chunks: readonly Buffer[]): PointerIo => {
+        const left = chunks.map(chunk => Buffer.from(chunk));
+        return {
+          open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined,
+          read: (_fd, buffer) => {
+            while (left.length > 0 && left[0]!.length === 0) left.shift();
+            const chunk = left[0];
+            if (chunk === undefined || buffer.length === 0) return 0;
+            const got = Math.min(chunk.length, buffer.length);
+            chunk.copy(buffer, 0, 0, got);
+            left[0] = chunk.subarray(got);
+            return got;
+          },
+        };
+      };
+      // A read that never ends: every call fills the buffer it is given.
+      const endless: PointerIo = { open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined, read: (_fd, buffer) => buffer.fill(0x20).length };
+      // A read that never ends and gives at most 100 bytes a call. Whatever buffers the reader offers, it must add the parts up and stop
+      // at the first part that takes the total past 4096: more than one read (one read fails this), more than 4096 bytes (a reader that
+      // stops at 4096 fails this), and no more than 4096 bytes before the last part it took (a reader that reads on past the bound fails
+      // this). A reader with no bound never returns.
+      const trickle = { calls: 0, bytes: 0, last: 0 };
+      const trickling: PointerIo = {
+        open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined,
+        read: (_fd, buffer) => {
+          trickle.calls++;
+          const got = Math.min(100, buffer.length);
+          buffer.fill(0x20, 0, got);
+          trickle.bytes += got;
+          trickle.last = got;
+          return got;
+        },
+      };
+      const half = Math.floor(valid.length / 2);
+      const read = (name: string, io?: PointerIo) => {
+        try { return pointerModule?.readPointer(join(dir, name), io); } catch { return undefined; }
+      };
+      const rows: readonly [string, ReturnType<typeof read>, string][] = [
+        ["names", read("valid.json"), "names"],
+        ["absent", read("missing.json"), "absent"],
+        ["link", read("link.json"), "broken"],
+        ["oversize", read("oversize.json"), "broken"],
+        ["bytes", read("bytes.json"), "broken"],
+        ["open_fails", read("valid.json", failing("open", "EACCES")), "unreadable"],
+        ["read_fails", read("valid.json", failing("read", "EIO")), "unreadable"],
+        ["socket", read("socket.json"), "broken"],
+        ["two_parts", read("valid.json", inParts([Buffer.from(valid.slice(0, half)), Buffer.from(valid.slice(half))])), "names"],
+        ["control_two_parts_invalid", read("valid.json", inParts([Buffer.from(valid.slice(0, half)), Buffer.from("x")])), "broken"],
+        ["endless", read("valid.json", endless), "broken"],
+        ["trickle", read("valid.json", trickling), "broken"],
+        ["control_open_enoent", read("valid.json", failing("open", "ENOENT")), "absent"],
+        ["control_open_eloop", read("valid.json", failing("open", "ELOOP")), "broken"],
+        ["control_open_fails_not_a_file", read("valid.json", failing("open", "ENXIO", true)), "broken"],
+      ];
+      await new Promise<void>(done => socket.close(() => done()));
+      const wrong = rows.filter(([, got, want]) => got?.reading !== want || (want === "names" && got.run !== run));
+      console.log(`  COUNT pointer_reading rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
+      console.log(`  COUNT pointer_trickle reads=${trickle.calls} bytes=${trickle.bytes} last=${trickle.last}`);
+      if (!pointerModule) notReached(names.r13, "update-linux-pointer.ts does not load");
+      else cell(names.r13, rows.length === 15 && wrong.length === 0 && trickle.calls > 1 && trickle.bytes > 4096 && trickle.bytes - trickle.last <= 4096);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  {
+    // R14: the result half, with the pointers update-linux-package.ts passes.
+    const installed = fileOf(fixture, "parse: installed"), refused = fileOf(fixture, "parse: refused unresolved"), newer = fileOf(fixture, "parse: newer available");
+    const run = String(installed.run);
+    const of = (file: Record<string, unknown>, pointers: Pointers) => {
+      try { return reading?.resultOf({ reading: "latest-run-of-mode", run: String(file.run) }, file, pointers); } catch { return undefined; }
+    };
+    const off = "an administrator can install the update with `cotal update --self`";
+    const unit = "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`";
+    const paused = "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
+    type Want = { readonly exit: number; readonly message: string; readonly remedy?: string };
+    const rows: readonly [string, Record<string, unknown>, Pointers, Want][] = [
+      ["broken_on", installed, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 3, message: paused, remedy: unit }],
+      ["broken_off", installed, { lastInstalled: readAs("broken"), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
+      ["broken_unknown", installed, { lastInstalled: readAs("broken"), policy: "unknown" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
+      ["unreadable_on", installed, { lastInstalled: readAs("unreadable"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
+      ["unreadable_off", installed, { lastInstalled: readAs("unreadable"), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
+      ["refused_unresolved_on", refused, { lastInstalled: namesRun("b".repeat(32)), policy: "on" }, { exit: 2, message: fixture.refusalSentences.unresolved!, remedy: unit }],
+      ["refused_unresolved_off", refused, { lastInstalled: namesRun("b".repeat(32)), policy: "off" }, { exit: 2, message: fixture.refusalSentences.unresolved!, remedy: off }],
+      ["control_proven", installed, { lastInstalled: namesRun(run), policy: "on" }, { exit: 0, message: fixture.sentences.ready!.replace("{version}", String(installed.installedAfter)) }],
+      ["control_absent", installed, { lastInstalled: readAs("absent"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed! }],
+      ["control_check_broken", newer, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)) }],
+    ];
+    const wrong = rows.filter(([, file, pointers, want]) => {
+      const got = of(file, pointers);
+      return got === undefined || exitCode(got.outcome, got.code) !== want.exit || got.message !== want.message || got.remedy !== want.remedy;
+    });
+    console.log(`  COUNT pointer_results rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
+    cell(names.r14, reading !== undefined && rows.length === 10 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused);
   }
 
   const unit = await load<UnitModule>("update-linux-unit.js");

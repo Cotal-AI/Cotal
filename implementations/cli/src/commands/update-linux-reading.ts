@@ -4,6 +4,7 @@
  * over plain data, graded against the shared fixture the desktop window answers to.
  */
 import type { ErrorCode, Outcome } from "@cotal-ai/workspace";
+import type { PointerReading } from "./update-linux-pointer.js";
 import { readingOf, type RunFile } from "./update-linux-runs.js";
 
 /** A reading: a fixed word, the run it is about when there is one, and the newest run when several are new. */
@@ -59,6 +60,22 @@ export const LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>> = 
 /** The remedy a refusal carries, as the shared cases give it. */
 export const LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>> = {
   "administrator-refused": "no update was started; an administrator can run `cotal update --self`",
+};
+
+/** What the window says while installs are paused and automatic installs are on (desktop/src/app-update.ts, LINUX_PAUSED). */
+export const LINUX_UPDATE_PAUSED =
+  "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
+
+/**
+ * How an administrator installs while installs are paused, by the automatic-install setting. With it off, `cotal update --self`
+ * already starts the administrator unit. With it on, the update starts the plain unit, which the worker refuses while paused, so
+ * the remedy names the unit the window's Install as administrator starts, which the package's polkit rule lets only an
+ * administrator start. Unread, the update starts nothing, and the same unit is named.
+ */
+export const LINUX_UPDATE_ADMINISTRATOR_REMEDIES: Readonly<Record<"on" | "off" | "unknown", string>> = {
+  off: "an administrator can install the update with `cotal update --self`",
+  on: "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`",
+  unknown: "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`",
 };
 
 const fileName = (run: string) => `${run}.json`;
@@ -139,10 +156,35 @@ export interface LinuxUpdateResult {
 }
 
 const unconfirmed = (): LinuxUpdateResult => ({ outcome: "unknown", code: "OPERATION_UNKNOWN", message: LINUX_UPDATE_SENTENCES.unconfirmed! });
+const administratorRemedy = (pointers: LinuxUpdatePointers): string => LINUX_UPDATE_ADMINISTRATOR_REMEDIES[pointers.policy ?? "unknown"];
+/**
+ * An installed run no last-installed pointer proves (absent, naming another run, broken or unreadable): it may have changed Cotal,
+ * so it stays unknown. A broken pointer is a reason the worker pauses on, said as the window says it (paused with automatic
+ * installs on, unconfirmed otherwise); an unreadable one claims neither. Both, and only they, name how an administrator installs,
+ * which ends the pause if there is one.
+ */
+const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
+  const read = pointers.lastInstalled.reading;
+  return {
+    ...unconfirmed(),
+    ...(read === "broken" && pointers.policy === "on" ? { message: LINUX_UPDATE_PAUSED } : {}),
+    ...(read === "broken" || read === "unreadable" ? { remedy: administratorRemedy(pointers) } : {}),
+  };
+};
 const withVersion = (sentence: string, version: string | null): string => sentence.replace("{version}", version ?? "");
 
-/** The pointers read with a run: the run last-installed.json names, when one is read. */
-export interface LinuxUpdatePointers { readonly lastInstalled?: string }
+/**
+ * The pointers read with a run: last-installed.json as readPointer read it, exactly one of naming a run, absent, broken (present
+ * but not one exact pointer, a reason the worker pauses on) or unreadable; and the automatic-install setting, which picks the words
+ * for a broken pointer and the administrator remedy.
+ */
+export interface LinuxUpdatePointers {
+  readonly lastInstalled: PointerReading;
+  readonly policy?: "on" | "off" | "unknown";
+}
+
+/** No pointer read: as if last-installed.json were absent. */
+const NO_POINTERS: LinuxUpdatePointers = { lastInstalled: { reading: "absent" } };
 
 /** The result of an ended run file: what it says, unless anything in it could have changed and is not confirmed. */
 function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdateResult {
@@ -152,14 +194,15 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
   switch (file.outcome) {
     // Only a pointer proves an install, as the window reads it: a run that ended installed with last-installed naming another
     // run, or none, is not proven.
-    case "installed": return pointers.lastInstalled === file.run
-      ? { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) } : unconfirmed();
+    case "installed": return pointers.lastInstalled.reading === "names" && pointers.lastInstalled.run === file.run
+      ? { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) } : unproven(pointers);
     case "none": return { outcome: "no-op", message: LINUX_UPDATE_SENTENCES.current! };
     case "newer-available": return { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.available!, file.candidate) };
     case "refused": {
       // A worker policy's refusal before anything changed: automatic updates off, or the package held or pinned.
       const sentence = LINUX_UPDATE_REFUSAL_SENTENCES[file.code ?? ""];
-      return sentence && (file.code === "opted-out" || file.code === "held" || file.code === "unresolved")
+      if (sentence && file.code === "unresolved") return { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence, remedy: administratorRemedy(pointers) };
+      return sentence && (file.code === "opted-out" || file.code === "held")
         ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed();
     }
     case "failed": {
@@ -172,7 +215,7 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
 
 /** A reading's outcome, error code and sentence. Every reading that proves nothing is unknown, observe only (v8 §9); only a
  *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. */
-export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = {}): LinuxUpdateResult {
+export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = NO_POINTERS): LinuxUpdateResult {
   switch (reading.reading) {
     case "latest-run-of-mode":
     case "joined":
