@@ -69,6 +69,13 @@ export interface AgentDef {
   /** Per-channel attention DEFAULT: channels dropped on receive (incl. `@`-mentions) — "don't receive
    *  this channel". Same one-way default semantics as {@link quiet}. */
   muted?: string[];
+  /** Skill stacks this persona asks its harness to load at launch, by name (`stacks: [coding]`).
+   *  A launch profile, not content: the launcher hands the list to the connector, which points its
+   *  harness at the matching bundle for that one session. Omitted means none, so a persona that
+   *  does not ask gets nothing, whichever harness it runs on. Core validates the SHAPE only — a
+   *  list of non-empty names — and never the names themselves: which stacks exist is a property of
+   *  the build that ships them, and a connector refuses a name it cannot load. */
+  stacks?: string[];
   /** Model override handed to the agent CLI (e.g. `claude --model`). */
   model?: string;
   /** Connector-defined model variant handed to the launcher (e.g. OpenCode reasoning effort). */
@@ -132,7 +139,7 @@ export const PROMPT_FRONTMATTER = "prompt-frontmatter";
 
 /** Frontmatter keys {@link AgentDef} models. The parser keeps them out of `meta`, and the writer
  *  refuses a `meta` entry that names one, so a hint can never overwrite a field the file models. */
-const MODELED_KEYS = new Set(["name", "role", "kind", "description", "tags", "subscribe", "allowSubscribe", "allowPublish", "quiet", "muted", "agent", "model", "variant", "launchOptions", "eventPayloads", "capabilities", "endpoints", "owner"]);
+const MODELED_KEYS = new Set(["name", "role", "kind", "description", "tags", "subscribe", "allowSubscribe", "allowPublish", "quiet", "muted", "agent", "model", "variant", "stacks", "launchOptions", "eventPayloads", "capabilities", "endpoints", "owner"]);
 
 /** Pre-ACL field names the parser refuses outright, so the writer must never emit them from `meta`. */
 const RENAMED_KEYS = ["channels", "publish"];
@@ -283,6 +290,11 @@ export function parseAgentFileSource(src: string, path: string, options?: AgentF
       throw new Error(`agent file ${path}: "launchOptions" must be a mapping of key: value pairs`);
     launchOptions = launchOptionsRaw as Record<string, unknown>;
   }
+  // Skill stacks: a list of names, each of which must say something. A blank entry would reach a
+  // connector as a stack it cannot resolve, so it is refused here where the file is read.
+  const stacks = list("stacks");
+  for (const [index, stack] of (stacks ?? []).entries())
+    if (!stack.trim()) throw new Error(`agent file ${path}: "stacks" item ${index} must not be empty`);
   const role = str("role");
   if (role !== undefined && !options?.deferRoleValidation) {
     try { assertValidRole(role); }
@@ -310,6 +322,7 @@ export function parseAgentFileSource(src: string, path: string, options?: AgentF
     muted,
     model,
     variant,
+    stacks,
     launchOptions,
     eventPayloads: fm.eventPayloads as boolean | undefined,
     capabilities: list("capabilities"),
@@ -372,6 +385,7 @@ export function saveAgentFile(path: string, def: AgentDef, opts: { createOnly?: 
   if (def.agent) fm.agent = def.agent;
   if (def.model) fm.model = def.model;
   if (def.variant) fm.variant = def.variant;
+  if (def.stacks?.length) fm.stacks = def.stacks;
   if (def.launchOptions && Object.keys(def.launchOptions).length) fm.launchOptions = def.launchOptions;
   if (def.capabilities?.length) fm.capabilities = def.capabilities;
   if (def.endpoints?.length)
@@ -470,7 +484,9 @@ function dropWireDefaultIfScoped(def: AgentDef): void {
  * `capabilities` or `endpoints` argument sets that field. `launchOptions` has no wire slot: a
  * persona saved over the wire carries none, from the prompt or from the file it redefines, so
  * only the operator's own files and the spawner's own call name a connector's launch surface.
- * A fresh definition keeps the prompt's `eventPayloads` setting.
+ * A fresh definition keeps the prompt's `eventPayloads` setting, and its `stacks`, which name
+ * shipped skill bundles by a closed name rather than a path or a flag, the way `variant` does.
+ * A redefine keeps the stored file's `stacks`, because the copy starts from the stored definition.
  * The result is always one frontmatter block once {@link saveAgentFile} writes it. On redefine,
  * prompt grants are not applied (the stored file's policy is preserved) except where an explicit
  * tool argument names a field.
@@ -510,6 +526,7 @@ export function composeWirePersona(args: WirePersonaArgs, existing?: AgentDef): 
     description: fromPrompt?.description,
     tags: fromPrompt?.tags,
     variant: fromPrompt?.variant,
+    stacks: fromPrompt?.stacks,
     eventPayloads: fromPrompt?.eventPayloads,
     quiet: fromPrompt?.quiet,
     muted: fromPrompt?.muted,
