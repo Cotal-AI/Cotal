@@ -15,7 +15,11 @@ A stack an earlier release's update left with a dead member record and an unreco
 beside it is repaired by the next update: the cut clears both and starts the member's own instance,
 so one recorded daemon serves again.
 
-When the named member's instance record or its definition cannot be read, the update stops nothing
-and the agent host stays on its current release, because the controller stop and restart cannot be
-established. `cotal update` prints why under the line that says the host stayed, with the way to
-record the member again.
+Whether a daemon was serving is read from the member's process and from the plain delivery record
+beside it, the way the delivery adapter's own launch reads that record. A record left behind by a
+daemon that is gone no longer counts, so a cut no longer starts delivery in a folder that was not
+running it.
+
+When the named member's instance record or its definition cannot be read, or the plain record
+beside it is one the member could not be started over, the update stops nothing and the agent host
+stays on its current release. `cotal update` prints why under the line that says the host stayed.

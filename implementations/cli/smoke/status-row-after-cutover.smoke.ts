@@ -25,14 +25,23 @@
  * nothing and the agent host stays on its release. The second cell's member is running and the
  * third cell's is not, because who owns delivery is read from the journal alone: a crashed member
  * is still the controller's. Both read the refusal sentence and the member id out of the update's
- * own output, so a stay for any other reason cannot pass them.
+ * own output, and both require that no remedy follows it, so a stay for any other reason cannot
+ * pass them.
+ *
+ * THE FOURTH CELL leaves a dead member's plain pid record behind instead of clearing it, because
+ * the existence of a record is not evidence that a daemon was serving. The fence clears the husk
+ * and starts nothing. THE FIFTH empties that record, which is the one shape the delivery adapter's
+ * own launch singles out, and the cut refuses before it stops anything.
  *
  * EVERY CELL STOPS THE STACK IT STARTED AND PROVES IT. The teardown reads `cotal down`'s exit
- * status and then the recorded broker pid. A `down` that refuses says "no member was stopped" and
- * exits non-zero, so a teardown that drops that status reports a green cell beside a running
- * broker. The broker is ended by the pid `up` recorded, never by a program name or an argument
- * pattern, and the teardown is a cell of its own so the failure is named rather than left to the
- * shard's leftover sweep.
+ * status, then every pid the stack recorded for a member. A `down` that refuses says "no member
+ * was stopped" and exits non-zero, so a teardown that drops that status reports a green cell beside
+ * a running stack. Those pids come from the journal member row and the instance record, never from
+ * a program name or an argument pattern, and never from `.cotal/nats.pid`, which a controller stack
+ * does not write. A cell that removed a definition record runs the stack's own `up` first, because
+ * this process cannot write that record back, and `up`'s exit status is printed rather than
+ * required. Each teardown is a cell of its own, so a stack left running is named here rather than
+ * left to the shard's leftover sweep.
  *
  * Usage: pnpm exec tsx implementations/cli/smoke/status-row-after-cutover.smoke.ts
  */
@@ -91,12 +100,14 @@ import { legacyStayLine, type LocalLegacyCutoverSeat } from "../src/commands/upd
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../src/lib/service-definitions.js";
-import { instanceProjection, serviceInstances } from "../src/lib/service-instances.js";
+import { instanceProjection, serviceInstances, serviceInstanceStore } from "../src/lib/service-instances.js";
 import { readStackJournal, STACK_DEFINITION } from "../src/lib/stack-journal.js";
 
 const SPACE = "cut_row_obs";
 const DEF_SPACE = "cut_row_nodef";
 const DEAD_SPACE = "cut_row_dead";
+const HUSK_SPACE = "cut_row_husk";
+const EMPTY_SPACE = "cut_row_empty";
 const SOURCE_VERSION = "0.205.1";
 /** The replacement daemon takes shard 0 over from the one the fence stopped, and that handover can
  *  wait out the stopped holder's lease. Three lease lifetimes, polled at five seconds. */
@@ -303,19 +314,36 @@ interface TeardownVerdict {
   readonly detail: string;
 }
 
-/** The broker this fixture's `up` recorded, ended by that recorded pid when `down` left it running.
- *  Nothing here matches a process by program name or by a pattern over its arguments: the pid record
- *  `up` wrote is what the fixture started, and it is the only process this ends. The outcome is
- *  reported rather than hidden, so a `down` that could not stop the stack fails the cell. */
-async function endRecordedBroker(pid: number | undefined): Promise<string> {
-  if (pid === undefined) return "pid-was-not-recorded";
-  if (!livePidAlive(pid)) return "down-stopped-it";
-  try { process.kill(pid, "SIGTERM"); } catch { return "down-stopped-it"; }
+/** Every pid this stack recorded for a member, from the journal row the stack writes at launch and,
+ *  when that row carries none, from the member's own instance record. A controller stack writes no
+ *  `.cotal/nats.pid`: the broker is launched through the service controller, and the plain delivery
+ *  pidfile exists only because the delivery daemon writes its own pid at startup. */
+function recordedMemberPids(ws: string, cotalHome: string, space: string): { role: string; pid: number }[] {
+  return withCotalHome(cotalHome, () => {
+    const journal = readStackJournal(ws)?.journal;
+    if (journal?.space !== space) return [];
+    const found: { role: string; pid: number }[] = [];
+    for (const row of journal.members) {
+      if (row.instanceId === null) continue;
+      const pid = row.process?.pid ?? serviceInstanceStore(space).read(row.instanceId)?.record.value.process?.pid;
+      if (pid !== undefined) found.push({ role: row.role, pid });
+    }
+    return found;
+  });
+}
+
+/** One process this fixture recorded, ended by that recorded pid when `down` left it running.
+ *  Nothing here matches a process by program name or by a pattern over its arguments: a pid this
+ *  stack wrote down is what the fixture started, and those are the only processes this ends. The
+ *  outcome is reported rather than hidden, so a `down` that could not stop the stack fails the cell. */
+async function endRecordedProcess(pid: number): Promise<string> {
+  if (!livePidAlive(pid)) return "stopped";
+  try { process.kill(pid, "SIGTERM"); } catch { return "stopped"; }
   for (let i = 0; i < 40 && livePidAlive(pid); i++) await sleep(250);
-  if (!livePidAlive(pid)) return "down-left-it-running-sigterm-ended-it";
+  if (!livePidAlive(pid)) return "left-running-sigterm-ended-it";
   try { process.kill(pid, "SIGKILL"); } catch { /* it exited between the check and the signal */ }
   for (let i = 0; i < 20 && livePidAlive(pid); i++) await sleep(250);
-  return livePidAlive(pid) ? "down-left-it-running-and-it-survived-sigkill" : "down-left-it-running-sigkill-ended-it";
+  return livePidAlive(pid) ? "left-running-and-survived-sigkill" : "left-running-sigkill-ended-it";
 }
 
 interface ControllerStackFixture {
@@ -325,7 +353,8 @@ interface ControllerStackFixture {
   readonly brokerPid: number | undefined;
   readonly prepareCalls: () => number;
   readonly commitCalls: () => number;
-  readonly close: () => Promise<TeardownVerdict>;
+  /** `recover` runs the stack's own `up` before the stop, for a cell that left a record missing. */
+  readonly close: (recover?: boolean) => Promise<TeardownVerdict>;
 }
 
 /**
@@ -358,21 +387,44 @@ async function openControllerStack(
   let brokerPid: number | undefined;
   // The stop the stack's own command performs, then the proof it worked. `down` refuses as a whole
   // when any recorded member reads wrong, and every one of those refusals ends "no member was
-  // stopped", so a swallowed exit status is a broker left running under a green cell.
-  const cleanup = async (): Promise<TeardownVerdict> => {
+  // stopped", so a swallowed exit status is a stack left running under a green cell.
+  //
+  // `recover` first runs the stack's own `up`, which is the sequence a cell that removed a record
+  // has to follow: `up` saves a missing stack definition again before it starts anything. Its exit
+  // status is printed, never asserted on, because what `up` does in that state is the thing this
+  // suite is reporting rather than requiring.
+  const cleanup = async (recover = false): Promise<TeardownVerdict> => {
     try { await serveHandle?.stop(); } catch { /* ignore */ }
     try { await nc?.close(); } catch { /* ignore */ }
     if (standin) await killAndAwaitExit(standin, "SIGTERM", 3_000).catch(() => {});
+
+    let up: { status: number | null; stdout: string; stderr: string } | undefined;
+    if (recover) up = await cli(["up", "-d", "--no-manager", "--server", server, "--space", space], 240_000).catch(() => undefined);
+
+    // Read every recorded pid BEFORE the stop: a `down` that works removes the records with them.
+    const recorded = new Map<number, string>();
+    for (const row of recordedMemberPids(ws, cotalHome, space)) recorded.set(row.pid, row.role);
+    for (const prefix of ["manager", "delivery"] as const) {
+      const pid = livePidOf(ws, prefix);
+      if (pid !== undefined && !recorded.has(pid)) recorded.set(pid, `${prefix}-record`);
+    }
+    if (brokerPid !== undefined && !recorded.has(brokerPid)) recorded.set(brokerPid, "broker-at-open");
+
     let down: { status: number | null; stdout: string; stderr: string } | undefined;
     let threw: string | undefined;
     try { down = await cli(["down", "--yes", "--space", space], 120_000); }
     catch (error) { threw = error instanceof Error ? error.message : String(error); }
-    const broker = await endRecordedBroker(brokerPid);
-    const ok = down?.status === 0 && broker === "down-stopped-it";
-    const downOut = down ? oneLine(`${down.stdout}\n${down.stderr}`, 260) : `threw:${oneLine(threw ?? "", 120)}`;
+
+    const left: string[] = [];
+    for (const [pid, role] of recorded) {
+      const ended = await endRecordedProcess(pid);
+      if (ended !== "stopped") left.push(`${role}:${pid}:${ended}`);
+    }
+    const ok = down?.status === 0 && left.length === 0;
+    const tails = ok ? "" : ` · downOut=${down ? oneLine(`${down.stdout}\n${down.stderr}`, 240) : `threw:${oneLine(threw ?? "", 120)}`}${up ? ` · upOut=${oneLine(`${up.stdout}\n${up.stderr}`, 240)}` : ""}`;
     return {
       ok,
-      detail: `space=${space} down=${down ? String(down.status) : "threw"} brokerPid=${brokerPid ?? "not-recorded"} broker=${broker}${ok ? "" : ` · downOut=${downOut}`}`,
+      detail: `space=${space}${recover ? ` up=${up ? String(up.status) : "threw"}` : ""} down=${down ? String(down.status) : "threw"} recordedPids=${recorded.size} left=${left.length ? left.join(",") : "none"}${tails}`,
     };
   };
 
@@ -383,8 +435,9 @@ async function openControllerStack(
     if (up.status !== 0) throw new Error(`no-manager-up-refused:${tail(up)}`);
     const deliveryPid = livePidOf(ws, "delivery");
     if (deliveryPid === undefined || !livePidAlive(deliveryPid)) throw new Error(`no-manager-up-recorded-no-delivery:${tail(up)}`);
-    // Read before anything else can change it: the teardown proves this exact process is gone.
-    brokerPid = livePidOf(ws, "nats");
+    // Read before anything else can change it: the teardown proves this exact process is gone. A
+    // controller stack records the broker in its journal member row, not in a plain pidfile.
+    brokerPid = recordedMemberPids(ws, cotalHome, space).find((row) => row.role === "broker")?.pid;
 
     const prevHome = process.env.COTAL_HOME;
     process.env.COTAL_HOME = cotalHome;
@@ -638,38 +691,33 @@ function missingDefinitionRefusal(instanceId: string): string {
   return `the stack's delivery member ${instanceId} has no readable definition, so its controller stop and restart could not be established and nothing was stopped`;
 }
 
-/** The teardown both missing-definition cells share. The definition goes back FIRST and is read
- *  back: `cotal down` refuses as a whole when a recorded member's definition is missing
- *  (`implementations/cli/src/commands/stack-down.ts:144`, "no member was stopped"), which leaves
- *  every member running, the broker included. The restore, `down` and the recorded broker's state
- *  all land in one teardown verdict the cell fails on. */
-async function closeDefinitionCell(
-  name: string,
-  live: ControllerStackFixture,
-  space: string,
-  saved: ServiceDefinitionSnapshot | undefined,
-): Promise<void> {
-  let restored = "none-was-removed";
-  if (saved) {
-    const value = saved.record.value;
-    try {
-      withCotalHome(live.cotalHome, () => serviceDefinitionStore(space).commit(STACK_DEFINITION.delivery, undefined, value));
-      restored = withCotalHome(live.cotalHome, () => serviceDefinitionStore(space).read(STACK_DEFINITION.delivery)) ? "restored" : "restore-wrote-nothing";
-    } catch (error) {
-      restored = `restore-refused:${oneLine(error instanceof Error ? error.message : String(error), 110)}`;
-    }
-  }
+/** The teardown the two missing-definition cells share. The definition is NOT written back from
+ *  this process. Removing a record needs no validation, but writing one does
+ *  (`packages/workspace/src/protected-records.ts` commit validates only a value it is given), and
+ *  the smoke process registers no local-process provider, so the definition store's own validator
+ *  refuses the write. The restore that looked green before never happened, `cotal down` then
+ *  refused at `implementations/cli/src/commands/stack-down.ts:144` ("no member was stopped"), and
+ *  the whole stack, broker included, stayed up.
+ *
+ *  The stack's own `up` saves it instead, which is the sequence the product's own recovery would
+ *  take, and the first executed evidence of what `up` does in this state. The dead stand-in
+ *  Manager's record is cleared first, through the product's local stop. */
+async function closeDefinitionCell(name: string, live: ControllerStackFixture, space: string): Promise<void> {
   const prevHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = live.cotalHome;
-  try {
-    await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space }).catch(() => {});
-    await stopLocalProcess(DELIVERY_PROCESS, { root: live.ws, space }).catch(() => {});
-  } finally {
+  try { await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space }).catch(() => {}); }
+  finally {
     if (prevHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = prevHome;
   }
-  const teardown = await live.close();
-  record(`${name}-teardown`, teardown.ok && restored !== "restore-wrote-nothing" && !restored.startsWith("restore-refused"), `definition=${restored} · ${teardown.detail}`);
+  const teardown = await live.close(true);
+  record(`${name}-teardown`, teardown.ok, teardown.detail);
+}
+
+/** Whether the update printed the refusal, and printed no remedy after it. The control is the
+ *  refusal sentence itself: an output with neither proves nothing. */
+function refusalWithoutRemedy(output: string, sentence: string): { said: boolean; noRemedy: boolean } {
+  return { said: output.includes(sentence), noRemedy: !output.includes("records the stack's delivery member again") };
 }
 
 /** A delivery member the journal names, whose definition record is gone, refuses the cut before
@@ -692,7 +740,6 @@ async function runMissingDefinitionCell(scratchRoot: string, sharedXdgHome: stri
   const env = sandboxedCliEnv(live.cotalHome, sharedXdgHome);
   const readDefinition = (): ServiceDefinitionSnapshot | undefined =>
     withCotalHome(live.cotalHome, () => serviceDefinitionStore(DEF_SPACE).read(STACK_DEFINITION.delivery));
-  let saved: ServiceDefinitionSnapshot | undefined;
 
   try {
     // THE CONTROLS: the journal names a delivery member, its definition is there and its daemon
@@ -704,7 +751,6 @@ async function runMissingDefinitionCell(scratchRoot: string, sharedXdgHome: stri
       record(name, false, `control-did-not-hold · member=${memberId ?? "none"} definition=${present !== undefined} daemonRunning=${runningBefore} deliveryPid=${live.deliveryPid}`);
       return;
     }
-    saved = present;
     withCotalHome(live.cotalHome, () => serviceDefinitionStore(DEF_SPACE).commit(STACK_DEFINITION.delivery, present, undefined));
     const removed = readDefinition() === undefined;
     const stillRunning = livePidAlive(live.deliveryPid);
@@ -720,18 +766,17 @@ async function runMissingDefinitionCell(scratchRoot: string, sharedXdgHome: stri
     });
     const output = `${cliRun.stdout}\n${cliRun.stderr}`;
     const stayed = output.includes(legacyStayLine(DEF_SPACE, SOURCE_VERSION));
-    const saidWhy = output.includes(missingDefinitionRefusal(memberId));
-    const saidRemedy = output.includes("run `cotal up` in this folder");
+    const { said, noRemedy } = refusalWithoutRemedy(output, missingDefinitionRefusal(memberId));
     const samePid = livePidOf(live.ws, "delivery") === live.deliveryPid && livePidAlive(live.deliveryPid);
     const components = componentsDeliveryBlock(await cliStatusText(distCli, live.ws, env, DEF_SPACE, ["--components"]));
     const stillServing = servingRow(components) && (components ?? []).join(" ").includes(`pid ${live.deliveryPid}`);
     record(
       name,
-      cliRun.status === 0 && stayed && saidWhy && saidRemedy && live.prepareCalls() === 0 && samePid && stillServing,
-      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${saidWhy} saidRemedy=${saidRemedy} prepare=${live.prepareCalls()} samePid=${samePid} stillServing=${stillServing} member=${memberId} · componentRow=${oneLine(components?.join(" ") ?? null, 150)} · out=${oneLine(output, 240)}`,
+      cliRun.status === 0 && stayed && said && noRemedy && live.prepareCalls() === 0 && samePid && stillServing,
+      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} samePid=${samePid} stillServing=${stillServing} member=${memberId} · componentRow=${oneLine(components?.join(" ") ?? null, 150)} · out=${oneLine(output, 240)}`,
     );
   } finally {
-    await closeDefinitionCell(name, live, DEF_SPACE, saved);
+    await closeDefinitionCell(name, live, DEF_SPACE);
   }
 }
 
@@ -757,7 +802,6 @@ async function runStoppedMemberCell(scratchRoot: string, sharedXdgHome: string):
 
   const readDefinition = (): ServiceDefinitionSnapshot | undefined =>
     withCotalHome(live.cotalHome, () => serviceDefinitionStore(DEAD_SPACE).read(STACK_DEFINITION.delivery));
-  let saved: ServiceDefinitionSnapshot | undefined;
 
   try {
     const memberId = deliveryMemberId(live.ws, live.cotalHome, DEAD_SPACE);
@@ -766,7 +810,6 @@ async function runStoppedMemberCell(scratchRoot: string, sharedXdgHome: string):
       record(name, false, `control-did-not-hold · member=${memberId ?? "none"} definition=${present !== undefined} daemonRunning=${livePidAlive(live.deliveryPid)} deliveryPid=${live.deliveryPid}`);
       return;
     }
-    saved = present;
 
     try { process.kill(live.deliveryPid, "SIGKILL"); } catch { /* it is already gone */ }
     for (let i = 0; i < 40 && livePidAlive(live.deliveryPid); i++) await sleep(250);
@@ -798,15 +841,129 @@ async function runStoppedMemberCell(scratchRoot: string, sharedXdgHome: string):
     });
     const output = `${cliRun.stdout}\n${cliRun.stderr}`;
     const stayed = output.includes(legacyStayLine(DEAD_SPACE, SOURCE_VERSION));
-    const saidWhy = output.includes(missingDefinitionRefusal(memberId));
+    const { said, noRemedy } = refusalWithoutRemedy(output, missingDefinitionRefusal(memberId));
     const startedNothing = livePidOf(live.ws, "delivery") === undefined && !livePidAlive(live.deliveryPid);
     record(
       name,
-      cliRun.status === 0 && stayed && saidWhy && live.prepareCalls() === 0 && startedNothing,
-      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${saidWhy} prepare=${live.prepareCalls()} startedNothing=${startedNothing} member=${memberId} · ${factsDetail("rec", facts)} · out=${oneLine(output, 240)}`,
+      cliRun.status === 0 && stayed && said && noRemedy && live.prepareCalls() === 0 && startedNothing,
+      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} startedNothing=${startedNothing} member=${memberId} · ${factsDetail("rec", facts)} · out=${oneLine(output, 240)}`,
     );
   } finally {
-    await closeDefinitionCell(name, live, DEAD_SPACE, saved);
+    await closeDefinitionCell(name, live, DEAD_SPACE);
+  }
+}
+
+/** A dead member beside a DEAD plain record starts no daemon. The husk is the state an earlier
+ *  release's cut, or a crash, leaves: a pidfile whose process is gone. Record existence is not
+ *  evidence that anything was serving, so the fence clears the husk and hands back a no-op release,
+ *  and the cut starts no delivery daemon in a folder that was not running one.
+ *
+ *  The cell does not grade whether the cut moves. It grades that the fence RETURNED a release,
+ *  which the prepare call proves, and that nothing was started. Whether a cut with no delivery
+ *  responder at all goes on to commit is a different question this fixture has never answered. */
+async function runDeadRecordCell(scratchRoot: string, sharedXdgHome: string): Promise<void> {
+  const name = "cut-starts-no-delivery-when-only-a-dead-record-was-left";
+  const distCli = distCliPath();
+  const seat = makeSeat("husk-seat");
+
+  let live: ControllerStackFixture;
+  try {
+    live = await openControllerStack(scratchRoot, "husk-stack", HUSK_SPACE, [{ ...seat, status: "idle" }], distCli, sharedXdgHome);
+  } catch (error) {
+    record(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error), 240)}`);
+    return;
+  }
+
+  try {
+    if (!deliveryMemberId(live.ws, live.cotalHome, HUSK_SPACE) || !livePidAlive(live.deliveryPid)) {
+      record(name, false, `control-did-not-hold · member=${deliveryMemberId(live.ws, live.cotalHome, HUSK_SPACE) ?? "none"} daemonRunning=${livePidAlive(live.deliveryPid)}`);
+      return;
+    }
+    // The daemon is ended by its own recorded pid and its record is LEFT behind, one step short of
+    // the stopped-member cell: that leftover record is the husk under test.
+    try { process.kill(live.deliveryPid, "SIGKILL"); } catch { /* it is already gone */ }
+    for (let i = 0; i < 40 && livePidAlive(live.deliveryPid); i++) await sleep(250);
+    const huskLeft = livePidOf(live.ws, "delivery") === live.deliveryPid;
+    const daemonGone = !livePidAlive(live.deliveryPid);
+    if (!huskLeft || !daemonGone) {
+      record(name, false, `control-did-not-hold · huskLeft=${huskLeft} daemonGone=${daemonGone} deliveryPid=${live.deliveryPid}`);
+      return;
+    }
+
+    const cliRun = await runCliAsync([distCli, "update", "--space", HUSK_SPACE], {
+      cwd: live.ws,
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" }),
+      timeoutMs: 300_000,
+    });
+    const output = `${cliRun.stdout}\n${cliRun.stderr}`;
+    const after = livePidOf(live.ws, "delivery");
+    const facts = deliveryRecordFacts(live.ws, live.cotalHome, HUSK_SPACE);
+    const fenceReturned = live.prepareCalls() === 1;
+    const startedNothing = after === undefined && !livePidAlive(live.deliveryPid) && facts.observedProcess !== "running";
+    record(
+      name,
+      cliRun.status === 0 && fenceReturned && startedNothing,
+      `rc=${String(cliRun.status)} fenceReturned=${fenceReturned} startedNothing=${startedNothing} afterRecord=${after ?? "none"} · ${factsDetail("rec", facts)} · out=${oneLine(output, 240)}`,
+    );
+  } finally {
+    const teardown = await live.close();
+    record(`${name}-teardown`, teardown.ok, teardown.detail);
+  }
+}
+
+/** A plain delivery record the member could not be launched over refuses before anything is
+ *  stopped. The state is built by emptying the record file, which is the one case the adapter's own
+ *  launch singles out: `readProcessRecord` reports an empty file as `absent`, and the launch
+ *  refuses it anyway. Only the record file is touched, and its bytes go back before the teardown. */
+async function runBlockedRecordCell(scratchRoot: string, sharedXdgHome: string): Promise<void> {
+  const name = "cut-refuses-a-plain-delivery-record-it-could-not-launch-over";
+  const distCli = distCliPath();
+  const seat = makeSeat("empty-seat");
+
+  let live: ControllerStackFixture;
+  try {
+    live = await openControllerStack(scratchRoot, "empty-stack", EMPTY_SPACE, [{ ...seat, status: "idle" }], distCli, sharedXdgHome);
+  } catch (error) {
+    record(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error), 240)}`);
+    return;
+  }
+
+  const recordPath = localProcessPath(DELIVERY_PROCESS.pidFile, { root: live.ws, space: EMPTY_SPACE });
+  let original: string | undefined;
+
+  try {
+    const memberId = deliveryMemberId(live.ws, live.cotalHome, EMPTY_SPACE);
+    if (!memberId || !livePidAlive(live.deliveryPid) || !existsSync(recordPath)) {
+      record(name, false, `control-did-not-hold · member=${memberId ?? "none"} daemonRunning=${livePidAlive(live.deliveryPid)} record=${existsSync(recordPath)}`);
+      return;
+    }
+    original = readFileSync(recordPath, "utf8");
+    writeFileSync(recordPath, "", { mode: 0o600 });
+    const emptied = readFileSync(recordPath, "utf8") === "" && livePidAlive(live.deliveryPid);
+    if (!emptied) {
+      record(name, false, `control-did-not-hold · emptied=${readFileSync(recordPath, "utf8") === ""} daemonRunning=${livePidAlive(live.deliveryPid)}`);
+      return;
+    }
+
+    const cliRun = await runCliAsync([distCli, "update", "--space", EMPTY_SPACE], {
+      cwd: live.ws,
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" }),
+      timeoutMs: 300_000,
+    });
+    const output = `${cliRun.stdout}\n${cliRun.stderr}`;
+    const stayed = output.includes(legacyStayLine(EMPTY_SPACE, SOURCE_VERSION));
+    const { said, noRemedy } = refusalWithoutRemedy(output, `the plain delivery record at ${recordPath} is empty, so it is neither absent, a dead record nor this folder's own delivery daemon, and the stack's delivery member ${memberId} could not be started again over it; nothing was stopped`);
+    const stillRunning = livePidAlive(live.deliveryPid);
+    record(
+      name,
+      cliRun.status === 0 && stayed && said && noRemedy && live.prepareCalls() === 0 && stillRunning,
+      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} daemonRunning=${stillRunning} member=${memberId} · out=${oneLine(output, 240)}`,
+    );
+  } finally {
+    // The bytes this cell took away go back verbatim; nothing invents a record.
+    if (original !== undefined) { try { writeFileSync(recordPath, original, { mode: 0o600 }); } catch { /* the pid stop below still ends the daemon */ } }
+    const teardown = await live.close();
+    record(`${name}-teardown`, teardown.ok, teardown.detail);
   }
 }
 
@@ -818,6 +975,8 @@ try {
     ["cut-keeps-the-delivery-record-on-the-serving-daemon", runRecordCell],
     ["cut-refuses-a-running-delivery-member-whose-definition-is-missing", runMissingDefinitionCell],
     ["cut-refuses-a-stopped-delivery-member-whose-definition-is-missing", runStoppedMemberCell],
+    ["cut-starts-no-delivery-when-only-a-dead-record-was-left", runDeadRecordCell],
+    ["cut-refuses-a-plain-delivery-record-it-could-not-launch-over", runBlockedRecordCell],
   ] as const) {
     const before = passed + failed;
     try {

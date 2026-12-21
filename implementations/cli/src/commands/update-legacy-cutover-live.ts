@@ -26,6 +26,8 @@ import {
   NATS_PIDFILE,
   readMaintenanceJournal,
   readNatsInfoGreeting,
+  readPidfile,
+  readProcessRecord,
   resolveControlTarget,
   verifyIdentityPin,
   localProcessPath,
@@ -307,8 +309,6 @@ async function waitForCandidateManagerReady(
   }
 }
 
-const DELIVERY_RECORD_REMEDY = "run `cotal up` in this folder, which records the stack's delivery member again, then run `cotal update`";
-
 /** The delivery member of this folder's stack, when its journal names one for `space`.
  *
  *  WHO OWNS DELIVERY IS READ FROM THE JOURNAL ALONE, never from whether the member happens to be
@@ -321,7 +321,9 @@ const DELIVERY_RECORD_REMEDY = "run `cotal up` in this folder, which records the
  *  Undefined means the journal names no delivery member, so the controller owns no daemon here and
  *  the plain local-process path is the right one. A named member whose instance record or definition
  *  is missing refuses instead: its controller stop and restart cannot be established, and nothing
- *  has been stopped at that point. */
+ *  has been stopped at that point. Neither refusal names a command, because no single command
+ *  recovers a stack member from a missing record today, and a stack member's record refusal names
+ *  no command (`service-process.ts` staleRevisionInstance). */
 function stackDeliveryMember(
   root: string,
   space: string,
@@ -333,40 +335,83 @@ function stackDeliveryMember(
   if (!instance)
     throw new CommandFailure("refused", "CONFLICT", `the stack's delivery member ${instanceId} has no instance record, so its controller stop and restart could not be established and nothing was stopped`, {
       target: { space, definition: STACK_DEFINITION.delivery, instance: instanceId },
-      remedy: DELIVERY_RECORD_REMEDY,
     });
   const definition = serviceDefinitionStore(space).read(instance.record.value.definition);
   if (!definition)
     throw new CommandFailure("refused", "CONFLICT", `the stack's delivery member ${instance.name} has no readable definition, so its controller stop and restart could not be established and nothing was stopped`, {
       target: { space, definition: instance.record.value.definition, instance: instance.name },
-      remedy: DELIVERY_RECORD_REMEDY,
     });
   return { definition, instance };
+}
+
+/** What the plain delivery pid record beside a journal member shows, read the way the delivery
+ *  adapter's own launch reads it: the same `readPidfile` plus `readProcessRecord` pair, and the same
+ *  treatment of an empty record, which `readProcessRecord` calls `absent` while the launch refuses
+ *  it. One read, taken before anything is stopped, decides both whether a daemon was serving and
+ *  whether the fence may touch this stack at all.
+ *
+ *  `ours` is `alive`: a live pid whose command line read as this component's, or one whose command
+ *  line could not be read at all, which `pid.ts` keeps trusted rather than demoting on a failed
+ *  read. Here that means a live pid we cannot identify counts as a serving daemon, so the fence
+ *  starts delivery again afterwards rather than leaving the stack without one.
+ *
+ *  `dead` keeps its record: there is a file to clear once the member is stopped. `absent` has
+ *  nothing behind it and nothing to clear. Anything else is a record the member could not be
+ *  launched over either, because the adapter's own launch refuses exactly these. */
+function readPlainDelivery(ctx: { root: string; space: string }): { kind: "absent" | "dead" | "ours" | "blocked"; path: string; state: string } {
+  const path = localProcessPath(DELIVERY_PROCESS.pidFile, ctx);
+  const raw = readPidfile(path);
+  const state = readProcessRecord(path, DELIVERY_PROCESS.isOwnCommand!).state;
+  if (raw === "") return { kind: "blocked", path, state: "empty" };
+  if (state === "absent" || state === "dead") return { kind: state, path, state };
+  return { kind: state === "alive" ? "ours" : "blocked", path, state };
 }
 
 /** The Plane-3 fence for a stack whose journal names a delivery member. `ensureDelivery` is never
  *  called here: the controller owns this daemon, so the controller stops and starts it.
  *
- *  The stop runs whatever the member's process shows. For a process observed gone it returns and
+ *  The plain record beside the member is read FIRST, before anything stops. A record that is
+ *  neither absent, nor a dead record, nor this folder's own running daemon refuses here: the member
+ *  could not be launched over it afterwards either, so stopping the member first would leave
+ *  delivery down with no way to bring it back.
+ *
+ *  Only two things count as a daemon that was serving: the member's process observed running, or
+ *  that plain record read as our own live daemon. The existence of a record counts for nothing; a
+ *  dead pidfile beside a dead member is a husk, and treating it as evidence would have a cut start
+ *  a daemon the folder was not running.
+ *
+ *  The member's stop runs whatever its process shows. For a process observed gone it returns and
  *  settles the record to `stopped`; for a foreign or unreadable one, or an exit it cannot establish,
- *  it throws, and those throws escape. A plain delivery pid record left beside the member is then
- *  cleared through the local stop, which signals nothing for a record whose process is gone and
- *  removes it: that record is the daemon an earlier release's cut started outside the controller,
- *  or a husk its crash left.
+ *  it throws, and those throws escape before the second stop. The plain record is then cleared
+ *  through the local stop: that record is the daemon an earlier release's cut started outside the
+ *  controller, or a husk its crash left. After the preflight, a throw from that second stop means
+ *  the record changed underneath the fence, and by then the member IS stopped, so the error says so
+ *  instead of reading as a cut where nothing happened. No restart is attempted there: it would be
+ *  refused over the same record.
  *
  *  The release starts the member's own instance again, so the record names the process that serves
  *  and the daemon keeps the credential its recorded definition names. A fence that found nothing
- *  serving, neither a running member nor a plain record, hands back the no-op release the plain path
- *  gives an unrecorded daemon: a cut does not start a daemon this folder was not running. */
+ *  serving hands back a no-op release: a cut does not start a daemon this folder was not running. */
 async function fenceControllerDelivery(
   root: string,
   space: string,
   member: { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot },
 ): Promise<() => Promise<void>> {
   const ctx = { root, space };
-  const wasServing = observeServiceProcess(member.instance.record.value) === "running" || processRecorded(DELIVERY_PROCESS, ctx);
+  const plain = readPlainDelivery(ctx);
+  if (plain.kind === "blocked")
+    throw new CommandFailure("refused", "CONFLICT", `the plain delivery record at ${plain.path} is ${plain.state}, so it is neither absent, a dead record nor this folder's own delivery daemon, and the stack's delivery member ${member.instance.name} could not be started again over it; nothing was stopped`, {
+      target: { space, definition: STACK_DEFINITION.delivery, instance: member.instance.name, path: plain.path, state: plain.state },
+    });
+  const wasServing = observeServiceProcess(member.instance.record.value) === "running" || plain.kind === "ours";
   await stopProcessService(member.definition, member.instance);
-  if (processRecorded(DELIVERY_PROCESS, ctx)) await stopLocalProcess(DELIVERY_PROCESS, ctx);
+  try {
+    if (processRecorded(DELIVERY_PROCESS, ctx)) await stopLocalProcess(DELIVERY_PROCESS, ctx);
+  } catch (error) {
+    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the stack's delivery member ${member.instance.name} was stopped and is not running, and the plain delivery record at ${plain.path} beside it could not be cleared: ${error instanceof Error ? error.message : String(error)}`, {
+      target: { space, definition: STACK_DEFINITION.delivery, instance: member.instance.name, path: plain.path },
+    });
+  }
   if (!wasServing) return async () => {};
   return async () => { await startProcessService(member.definition, { instance: member.instance.name }); };
 }
