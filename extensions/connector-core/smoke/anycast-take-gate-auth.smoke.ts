@@ -922,6 +922,32 @@ try {
   await order.agent.takeChosen("all", (preview) => preview.filter((i) => i.recvKey === sent22.msg.id));
   const shown22 = place22(order.agent.peekInbox());
   check("22b once taken it is shown in that place", ahead22(shown22), shown22);
+
+  // ── 23. a request a read showed is not counted as waiting ─────────────────────────────────
+  // The broker handles an ack and a CONSUMER.INFO request apart, so a count right after the ack was
+  // sent can still include the copy. The ack is held back here to make that window long.
+  console.log("[23] a request a read showed is not counted as waiting on the queue while its ack is on the way");
+  const acked = await holderOf("acked_holder", "ackedrole", [], servers, true);
+  const ackedSignals: number[] = [];
+  const ackedCall = await gatewayFor(acked, ackedSignals);
+  const ackedNc = (acked.agent.ep as unknown as { consumers: { taskPull: { nc: { publish(...a: unknown[]): void } } } }).consumers.taskPull.nc;
+  const realAckedPublish = ackedNc.publish.bind(ackedNc);
+  const ACK_DELAY_MS = 600;
+  ackedNc.publish = (...a: unknown[]) => {
+    if (!String(a[0]).startsWith("$JS.ACK.")) return realAckedPublish(...a);
+    setTimeout(() => realAckedPublish(...a), ACK_DELAY_MS);
+  };
+  await sender.agent.ep.anycastAttributed("ackedrole", "shown while its ack is on the way");
+  await until(() => ackedSignals.length === 1 || undefined, 8000);
+  const read23 = await ackedCall("cotal_inbox");
+  const counted23 = await acked.agent.ep.roleQueue.taskPending();
+  await sleep(ACK_DELAY_MS + 1500);
+  check(
+    "23a a read that showed a request leaves none counted as waiting, though its ack has not reached the broker",
+    read23.text.includes("shown while its ack is on the way") && counted23 === 0 && ackedSignals.length === 1,
+    { counted23, signals: ackedSignals.length, text: read23.text.slice(0, 120) },
+  );
+  check("23b once the ack lands nothing waits either", await acked.agent.ep.roleQueue.taskPending() === 0, { pending: await acked.agent.ep.roleQueue.taskPending() });
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {

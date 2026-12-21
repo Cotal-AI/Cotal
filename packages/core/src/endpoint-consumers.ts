@@ -10,7 +10,7 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { withDeadline } from "./deadline.js";
 import { endpointChannelRoute, isRoutedPluginChannel } from "./endpoint-channel-route.js";
-import { ackWaitOf, durableDelivery, isRecord, recordBound, type BoundConsumer } from "./endpoint-inbound.js";
+import { ackWaitOf, durableDelivery, isRecord, type DurableDelivery, recordBound, type BoundConsumer } from "./endpoint-inbound.js";
 import { authenticatedMessage, kindFromParsed, isUsableMessageId, isFromSubjectSender, dmOnlyDelivery } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { DmDurableMissingError, type DmOnlyOptions, DmBindRefusedError } from "./endpoint-options.js";
@@ -320,10 +320,9 @@ export class EndpointConsumers {
    *  take asked for the request: with two asked, in flight together or one after the other, the answer of one
    *  leaves it kept whatever it says. A copy this holder keeps is answered `kept` to a return. Returns the take
    *  to hand the host. */
-  private guardRoleCopy(m: JsMsg, ackWaitMs: number, delivery: Delivery, ask: (nak: () => void) => Promise<AnycastTakeOutcome>): () => Promise<AnycastTakeOutcome> {
+  private guardRoleCopy(m: JsMsg, ackWaitMs: number, delivery: DurableDelivery, ask: (nak: () => void) => Promise<AnycastTakeOutcome>): () => Promise<AnycastTakeOutcome> {
     const key = roleCopyKey(m);
     const nak = delivery.nak;
-    const ack = delivery.ack;
     const working = delivery.redelivery?.working;
     let lapse: ReturnType<typeof setTimeout> | undefined;
     const settle = (): void => {
@@ -340,7 +339,7 @@ export class EndpointConsumers {
     hold();
     this.conn.pendingDurableNaks.delete(nak);
     delivery.nak = () => this.returnRoleCopy(copy) ? undefined : "kept";
-    delivery.ack = () => { settle(); ack(); };
+    delivery.onAckConfirmed = settle;
     if (delivery.redelivery && working) delivery.redelivery = { ...delivery.redelivery, working: () => { working(); hold(); } };
     const forgetIfOnly = (): void => { if (this.takesAsked.get(key) === 1) this.takesAsked.delete(key); };
     return async () => {

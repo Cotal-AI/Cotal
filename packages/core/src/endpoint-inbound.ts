@@ -52,7 +52,7 @@ const WORKING = new TextEncoder().encode("+WPI");
  *  construction. For a role queue the durable is shared by the role's holders, so the tie is that same
  *  endpoint, bound again on a connection admitted for the same owner and lifecycle: its own DM bind
  *  precedes the role bind and fails the rebuild when it is refused. */
-function answer(conn: Readonly<ConnectionState>, m: JsMsg, from: BoundConsumer, deliveredOn: NatsConnection | undefined, payload: Uint8Array): void {
+function answer(conn: Readonly<ConnectionState>, m: JsMsg, from: BoundConsumer, deliveredOn: NatsConnection | undefined, payload: Uint8Array, confirmed?: () => void): void {
   const nc = conn.nc;
   if (m.info.stream !== from.stream || m.info.consumer !== from.durable)
     throw new Error(`cannot answer a copy of ${m.info.stream}/${m.info.consumer}: it was not delivered by ${from.stream}/${from.durable}`);
@@ -66,8 +66,16 @@ function answer(conn: Readonly<ConnectionState>, m: JsMsg, from: BoundConsumer, 
   const reply = (m as JsMsg & { reply?: unknown }).reply;
   if (typeof reply !== "string" || !reply.startsWith("$JS.ACK."))
     throw new Error(`cannot answer a copy of ${from.stream}/${from.durable}: it carries no acknowledgement subject`);
-  nc.publish(reply, payload);
+  if (!confirmed) return nc.publish(reply, payload);
+  nc.request(reply, payload, { timeout: ACK_CONFIRM_MS }).then(confirmed, confirmed);
 }
+
+/** A copy that sets {@link DurableDelivery.onAckConfirmed} has its ack sent as a request, which the broker
+ *  answers once it has counted the ack. A bare ack and a `CONSUMER.INFO` request are handled apart by the
+ *  broker, so an info read straight after a bare ack can still count the copy as unacked. */
+export type DurableDelivery = Delivery & { onAckConfirmed?: () => void };
+
+const ACK_CONFIRM_MS = 5_000;
 
 /** A JetStream copy's {@link Delivery}, carrying the broker's own redelivery state for it. Its answers
  *  go out through {@link answer}. Every answer but an in-progress signal is final, and a later one is
@@ -79,13 +87,13 @@ function answer(conn: Readonly<ConnectionState>, m: JsMsg, from: BoundConsumer, 
  *  eligible for redelivery under the broker's policy, and the lost answer is not reported. While the
  *  endpoint is alive and cannot send, the answer throws, so the host learns the copy was not
  *  acknowledged. */
-export function durableDelivery(m: JsMsg, ackWaitMs: number, conn: Readonly<ConnectionState>, from: BoundConsumer, deliveredOn: NatsConnection | undefined, stopped: () => boolean): Delivery {
+export function durableDelivery(m: JsMsg, ackWaitMs: number, conn: Readonly<ConnectionState>, from: BoundConsumer, deliveredOn: NatsConnection | undefined, stopped: () => boolean): DurableDelivery {
   let settled = false;
   let onSettle: (() => void) | undefined;
   const send = (payload: Uint8Array, final: boolean): void => {
     if (settled) return;
     try {
-      answer(conn, m, from, deliveredOn, payload);
+      answer(conn, m, from, deliveredOn, payload, payload === ACK ? delivery.onAckConfirmed : undefined);
     } catch (e) {
       if (!stopped()) throw e;
       settled = true;
@@ -98,12 +106,13 @@ export function durableDelivery(m: JsMsg, ackWaitMs: number, conn: Readonly<Conn
   const nak = () => send(NAK, true);
   conn.pendingDurableNaks.add(nak);
   onSettle = () => { conn.pendingDurableNaks.delete(nak); };
-  return {
+  const delivery: DurableDelivery = {
     ack: () => send(ACK, true),
     nak,
     durable: true,
     redelivery: { deliveryCount: m.info.deliveryCount, ackWaitMs, working: () => send(WORKING, false) },
   };
+  return delivery;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
