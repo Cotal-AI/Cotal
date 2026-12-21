@@ -721,3 +721,56 @@ Every other A-row keeps its reply and its reads. `COUNT bridge_no_service rows=2
 ### Totals
 
 The desktop suite gains no test (B9-B11 are rows in the existing cell) and keeps its counts.
+
+## Revision 11b: B9's control and B10's setup (corrected after one run of the new rows, before any code commit)
+
+The new rows were run once after Revision 11 was written, against uncommitted code, and two of their setups were wrong. The
+mechanism of Revision 11 does not change. One row's expected text and one row's setup do, here, before the code commit.
+
+### B9's control
+
+Once a read without the mark ends it, the receipt's own record shows. With a `started-unconfirmed` record, Home's connection
+description reads exactly "Cotal 0.214.1 is installed, but its background service has not answered. Repair starts it."
+(`restartWaitProgress`, `desktop/src/app-update.ts:411-412`), never "Updated to Cotal 0.214.1.". Revision 11 said
+"Restarting the background service…", which was wrong for that record.
+
+### B10: an answering frame while busy
+
+A watch opens only after a status read that answers ready (`main.ts:2142`, `:3122`), and that read clears the mark
+(`showStatus`, `:1841`). The mark is set only by a refused, marked read made while the window is neither busy nor in setup
+(`observeUpdateServiceGap`, `:2012`). The poll makes no status read while the watch is open (`:3011`). So the real order is:
+
+1. The window opens: `status` answers ready with `compatibleServiceVersion: true` at version 0.214.0. That opens the watch
+   (no `upgradeNeeded`), and since the version is not the target, it does not verify the update.
+2. `status` alone is now refused `NOT_RUNNING` with `{ installed: false }`; `status-watch` is not.
+3. A space is chosen. That read runs through `showActionProgress`, not `action()` (`main.ts:2472`), so the window is not busy.
+   It is refused and marked, and the mark is set: the applied line reads "Updated to Cotal 0.214.1.".
+4. The window goes busy: a sign-in held at `login`.
+5. A watch frame that answers (version 0.214.0) arrives.
+
+| Row | Step 4 | Step 5 | Expected |
+| --- | --- | --- | --- |
+| B10 `answer_while_busy_clears` | busy | the frame | right after it, while still busy, the applied line no longer reads "Updated to Cotal 0.214.1." |
+| B10 control `answer_while_idle_clears` | not busy | the frame | the same: the line no longer reads "Updated to Cotal 0.214.1." |
+| B10 control `no_frame_mark_holds` | busy | no frame | the line still reads "Updated to Cotal 0.214.1." |
+
+Each starts with step 3 checked: the line reads "Updated to Cotal 0.214.1." before step 4.
+
+### The harness option
+
+`app()` in `desktop/test/onboarding.test.ts` gains `statusOnlyError?: string`. When set, `status` is refused with that code and
+`statusErrorDetail`, as `statusError` refuses it, and `status-watch` still answers. It is off unless a row sets it, so no other
+input changes. It is used only by B10.
+
+`app()` is defined in `onboarding.test.ts` alone. The other files that open a window (`agent-apps-fix-in-connection`,
+`agent-apps-progress-kept`, `first-read-checking`, `older-service-setup-loop`, `seats-cooldown-checking`,
+`select-withdrawing-space`) each define their own harness and do not use this one, so their inputs are unchanged. Every other
+`app()` call in `onboarding.test.ts` leaves `statusOnlyError` unset, so its inputs are unchanged.
+
+### The cell
+
+Cell B is 13 rows: B1-B8 unchanged; B9 `enriched_receipt_stays_done` (with the control above); `enriched_other_target`; and
+B10's three. `rows: 13, wrong: []`. Cell A is unchanged from
+Revision 11: `COUNT bridge_no_service rows=23 wrong=0`.
+
+The desktop suite gains no test and keeps its counts.
