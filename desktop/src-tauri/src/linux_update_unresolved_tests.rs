@@ -85,6 +85,33 @@ fn an_install_that_ended_installed_with_a_lagging_last_installed_pointer_is_unre
     assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", Some(true)), "only a pointer proves an install");
 }
 
+/// Between the worker's two writes after a verified install: last-install names U, U's run ended installed, and last-installed
+/// still names P. Only a unit answer that U is still running (activating, with U's invocation id) reads as installing; every
+/// other answer keeps the pause. The unit is asked once, about U's own mode.
+#[test]
+fn an_installed_run_whose_unit_is_still_running_reads_installing_until_its_pointer_is_written() {
+    let state = state();
+    put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+    put(&state, &format!("runs/{U}.json"), &proven(U, 2000));
+    put(&state, "last-install.json", &pointer(U));
+    put(&state, "last-installed.json", &pointer(P));
+    let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
+    let rows = [
+        ("activating with U", answer("activating", U), ("installing", Some(WINDOW), None)),
+        ("inactive", answer("inactive", ""), ("unconfirmed", None, Some(true))),
+        ("activating with another run", answer("activating", P), ("unconfirmed", None, Some(true))),
+        ("a failed read", UnitAnswer::Failed, ("unconfirmed", None, Some(true))),
+    ];
+    for (name, given, expected) in &rows {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let view = read_view(&state.0, WINDOW, || true, || false, |unit| { asked.borrow_mut().push(unit.to_owned()); given.clone() });
+        assert_eq!((view.phase, view.version.as_deref(), unresolved(&view)), *expected, "{name}");
+        assert_eq!(asked.into_inner(), ["cotal-package-update@scheduled.service"], "{name}: the unit is asked once, about U's mode");
+    }
+    println!("{} rows read", rows.len());
+    assert_eq!(rows.len(), 4);
+}
+
 #[test]
 fn control_a_proven_install_is_not_unresolved() {
     let state = state();

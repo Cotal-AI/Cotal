@@ -130,9 +130,11 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl FnOnce(&s
     let Ok(runs) = read_runs(state) else { return unreadable() };
     let Ok(latest) = latest(&runs) else { return unreadable() };
     if let Some(run) = pending {
-        let mut view = match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
-            Some(latest) => unended_view(latest, unit),
-            None => phase_view("unconfirmed", None, None),
+        let ended_installed = runs.iter().find(|file| file.run == run && file.ended.is_some() && file.installed());
+        let mut view = match (latest.filter(|latest| latest.run == run && latest.ended.is_none()), ended_installed) {
+            (Some(latest), _) => unended_view(latest, unit),
+            (None, Some(installed)) => installed_unpointed_view(installed, unit),
+            (None, None) => phase_view("unconfirmed", None, None),
         };
         // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one,
         // even when its run ended installed), so installs pause until an administrator's verified install.
@@ -148,6 +150,17 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl FnOnce(&s
 /// A run that has not ended, reconciled against its own mode's unit. The display keeps its two words: in progress is installing,
 /// and every other reading, unknown included, is unconfirmed.
 fn unended_view(run: &Run, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
+    match run.reconcile(unit) {
+        Reconciled::InProgress => phase_view("installing", run.candidate.clone(), None),
+        _ => phase_view("unconfirmed", None, None),
+    }
+}
+
+/// A run last-install names that ended installed while last-installed does not name it yet. The worker records the run ended
+/// installed and then writes last-installed, so while its unit is still running this run (reconcile's in-progress rule:
+/// activating, with this run's invocation id) it is between those two writes: installing. Every other answer, a failed read
+/// included, is unconfirmed, which the caller marks unresolved, as the worker's gate reads it.
+fn installed_unpointed_view(run: &Run, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
     match run.reconcile(unit) {
         Reconciled::InProgress => phase_view("installing", run.candidate.clone(), None),
         _ => phase_view("unconfirmed", None, None),
