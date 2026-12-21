@@ -82,6 +82,16 @@ If the wait expires, `cotal update --check` reports a waiting restore. The next 
 attempt or daemon start continues the restore. A damaged installation that cannot be restored still
 reports that repair is needed.
 
+`cotal update` also repairs a folder whose two delivery records disagree. An earlier release could
+leave the stack's delivery member naming a process that is gone while a plain delivery daemon under
+the same folder served, and in that state `cotal up` and `cotal down` both refuse. The update stops
+that plain daemon, starts the stack's own delivery member again through the service controller, and
+prints `repaired the delivery record of <space>` with the new PID. A folder whose records agree is
+left alone and the update says nothing about it. The repair never changes the update's outcome or
+its exit code. When the member cannot be started, the update starts the plain daemon again, says
+what happened, and leaves you the same repair by hand: stop the delivery daemon, then run
+`cotal up`.
+
 ## Updating the installation
 
 On Linux, when `cotal update --self` finds no newer CLI version and proves the installed package closure

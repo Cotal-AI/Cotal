@@ -15,7 +15,6 @@ import {
   assertRecordIdentity,
   authDir,
   BOUNDARY_HOLD_LOG,
-  brokerAddressKey,
   createBoundaryHoldLoop,
   DELIVERY_PROCESS,
   findMesh,
@@ -42,11 +41,12 @@ import { ensureDelivery } from "../lib/delivery-proc.js";
 import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js";
 import { clearManagerArtifacts, MANAGER_PROCESS, startManagerDetached } from "../lib/manager-proc.js";
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
-import { observeServiceProcess, serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
+import { serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { prepareNativeServiceStop, startProcessService, stopProcessService } from "../lib/service-process.js";
-import { isStackMember, readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
-import { localUpdateManagers, type OwnUpdateManager, type UpdateManager } from "../lib/update-managers.js";
+import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
+import { selectOwnManagers, type OwnUpdateManager } from "../lib/update-managers.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
+import { stackDeliveryMember } from "./update-delivery-repair.js";
 import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   legacyStayLine,
@@ -56,26 +56,6 @@ import {
   type LocalLegacyCutoverSeat,
 } from "./update-legacy-cutover.js";
 import { verifyGlobalEntry } from "./update-process.js";
-
-function isOwnManager(manager: UpdateManager): manager is OwnUpdateManager {
-  return manager.ownership !== "foreign";
-}
-
-function selectOwnManagers(target: Record<string, unknown>): OwnUpdateManager[] {
-  let observed: UpdateManager[];
-  try {
-    observed = localUpdateManagers(target);
-  } catch {
-    return [];
-  }
-  return observed.filter((m): m is OwnUpdateManager => {
-    if (!isOwnManager(m)) return false;
-    if (typeof target.space === "string" && m.space !== target.space) return false;
-    if (typeof target.server === "string" && brokerAddressKey(m.server) !== brokerAddressKey(target.server)) return false;
-    if (typeof target.on === "string" && m.instanceId !== target.on) return false;
-    return true;
-  });
-}
 
 /** Whether at least one same-home local legacy Manager is registered and eligible for CLI cutover. */
 export async function hasEligibleLocalLegacyCutover(target: Record<string, unknown>): Promise<boolean> {
@@ -308,18 +288,12 @@ async function waitForCandidateManagerReady(
 }
 
 /** The stack's delivery member, when this folder is in the one state the controller stop and start
- *  handle: the journal names a delivery member, its instance record is readable, its definition is
- *  readable and is this stack's delivery adapter launching at this root, its process is observed
- *  running, and the plain delivery record is absent or names that same process. Undefined in every
- *  other state, which keeps the local-process path unchanged. It throws nothing of its own.
+ *  handle: {@link stackDeliveryMember} accepts it with its process observed running, and the plain
+ *  delivery record is absent or names that same process. Undefined in every other state, which
+ *  keeps the local-process path unchanged. It throws nothing of its own.
  *
- *  The definition check is what keeps a definition that merely sits under the stack-delivery name
- *  from being stopped and started as this stack's daemon. The root comparison comes FIRST, so a
- *  definition launching at another folder is rejected here without that folder being read at all:
- *  `isStackMember` reads the journal at the launch's own root, and another root's journal is one
- *  this folder's cut has no business failing on. Once the roots match, `isStackMember` reads this
- *  folder's journal, the same one read above, and requires an adapter launch of the role's own
- *  adapter that the journal names.
+ *  The definition check inside `stackDeliveryMember` is what keeps a definition that merely sits
+ *  under the stack-delivery name from being stopped and started as this stack's daemon.
  *
  *  This builds no refusal of its own. It does read records, and a read that cannot be decoded
  *  throws: the cut's caller already reads this folder's journal before the cut starts, so an
@@ -328,19 +302,11 @@ function healthyDeliveryMember(
   root: string,
   space: string,
 ): { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot } | undefined {
-  const journal = readStackJournal(root)?.journal;
-  const instanceId = journal?.space === space ? journal.members.find((row) => row.role === "delivery")?.instanceId : undefined;
-  if (!instanceId) return undefined;
-  const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
-  if (!instance || observeServiceProcess(instance.record.value) !== "running") return undefined;
-  const definition = serviceDefinitionStore(space).read(instance.record.value.definition);
-  if (!definition) return undefined;
-  const launch = definition.record.value.launch;
-  if (launch.type !== "adapter" || launch.options.root !== root) return undefined;
-  if (!isStackMember(space, definition.name)) return undefined;
+  const member = stackDeliveryMember(root, space, (state) => state === "running");
+  if (!member) return undefined;
   const recorded = readPidfile(localProcessPath(DELIVERY_PROCESS.pidFile, { root, space }));
-  if (recorded !== undefined && recorded !== String(instance.record.value.process?.pid)) return undefined;
-  return { definition, instance };
+  if (recorded !== undefined && recorded !== String(member.instance.record.value.process?.pid)) return undefined;
+  return member;
 }
 
 /** Build live cutover collaborators for one local legacy Manager instance. */

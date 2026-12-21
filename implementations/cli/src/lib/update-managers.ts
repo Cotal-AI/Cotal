@@ -55,6 +55,29 @@ export interface ForeignUpdateManager {
 
 export type UpdateManager = OwnUpdateManager | ForeignUpdateManager;
 
+function isOwnManager(manager: UpdateManager): manager is OwnUpdateManager {
+  return manager.ownership !== "foreign";
+}
+
+/** The local Managers of this installation that `target` names, by space, broker address and
+ *  instance. A census this update cannot complete selects none: the update's own steps over local
+ *  roots are additions to it, and neither starts by failing the command. */
+export function selectOwnManagers(target: Record<string, unknown>): OwnUpdateManager[] {
+  let observed: UpdateManager[];
+  try {
+    observed = localUpdateManagers(target);
+  } catch {
+    return [];
+  }
+  return observed.filter((m): m is OwnUpdateManager => {
+    if (!isOwnManager(m)) return false;
+    if (typeof target.space === "string" && m.space !== target.space) return false;
+    if (typeof target.server === "string" && brokerAddressKey(m.server) !== brokerAddressKey(target.server)) return false;
+    if (typeof target.on === "string" && m.instanceId !== target.on) return false;
+    return true;
+  });
+}
+
 const mappedInstallManagers = new WeakSet<UpdateManager>();
 
 /** Whether the install census proved custody through the native mapping alone. */
