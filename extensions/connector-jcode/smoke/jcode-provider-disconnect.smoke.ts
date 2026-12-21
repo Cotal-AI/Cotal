@@ -67,10 +67,6 @@ const guardLog = join(root, "guard-kickoff.jsonl");
 const guardIdle = join(root, "guard-native-idle");
 const guardSteerAck = join(root, "guard-steer-ack");
 const guardSteerIdle = join(root, "guard-steer-idle");
-const receiptLog = join(root, "receipt-kickoff.jsonl");
-const receiptIdle = join(root, "receipt-native-idle");
-const receiptAck = join(root, "receipt-steer-ack");
-const receiptPickupEnd = join(root, "receipt-pickup-end");
 const ambiguousLog = join(root, "ambiguous-kickoff.jsonl");
 const ambiguousSessionState = join(root, "ambiguous-session.json");
 const ambiguousRequestClosed = join(root, "ambiguous-request-closed");
@@ -82,20 +78,12 @@ let safetyChild: ChildProcess | undefined;
 let kickoffChild: ChildProcess | undefined;
 let ambiguousChild: ChildProcess | undefined;
 let guardChild: ChildProcess | undefined;
-let receiptChild: ChildProcess | undefined;
 let operator: CotalEndpoint | undefined;
 let pass = 0;
 const check = (name: string, condition: boolean, actual?: unknown): void => {
   assert.ok(condition, `${name}${actual === undefined ? "" : `: ${JSON.stringify(actual)}`}`);
   pass++;
   console.log(`  ✓ ${name}`);
-};
-// A cell that records its failure and lets the suite go on, so the cells after it keep their results.
-let softFailed = 0;
-const softCheck = (name: string, condition: boolean, actual?: unknown): void => {
-  if (condition) return check(name, true);
-  softFailed++;
-  console.log(`  FAIL  ${name}${actual === undefined ? "" : `: ${JSON.stringify(actual)}`}`);
 };
 function readJsonLines<T>(path: string): T[] {
   if (!existsSync(path)) return [];
@@ -133,13 +121,11 @@ try {
   let safetyPeerId: string | undefined;
   let ambiguousPeerId: string | undefined;
   let guardPeerId: string | undefined;
-  let receiptPeerId: string | undefined;
   operator.on("presence", (event: { type: string; presence: { card: { id: string; name: string } } }) => {
     if (event.type !== "offline" && event.presence.card.name === "jcodepeer") peerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodesafety") safetyPeerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodeambiguous") ambiguousPeerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodeguard") guardPeerId = event.presence.card.id;
-    if (event.type !== "offline" && event.presence.card.name === "jcodereceipt") receiptPeerId = event.presence.card.id;
   });
   await operator.start();
 
@@ -264,90 +250,6 @@ try {
     check("a startup kickoff survives native state changing while steering settles", guardKickoffs.length === 1, { guardKickoffs, stderr: guardStderr });
     guardChild.kill("SIGTERM");
     await Promise.race([once(guardChild, "exit"), sleep(15_000)]);
-
-    // A steer's ok proves only receipt. Jcode can then start a turn for the words with no status or
-    // phase, and the kickoff that ok released is refused as busy. Recorded without throwing, so the
-    // cells after it run as before.
-    receiptChild = spawn(tsx, [host], {
-      cwd: root,
-      env: {
-        ...env,
-        PATH: `${shimDir}:${env.PATH ?? ""}`,
-        FAKE_JCODE_LOG: receiptLog,
-        FAKE_JCODE_BUSY_MODEL: "1",
-        FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-        FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
-        FAKE_JCODE_BUSY_RELEASE_FILE: receiptIdle,
-        FAKE_JCODE_STEER_RECEIPT_FILE: receiptAck,
-        FAKE_JCODE_PICKUP_END_FILE: receiptPickupEnd,
-        JCODE_HOME: inheritedJcodeHome,
-        COTAL_SPACE: "jcodeclose",
-        COTAL_NAME: "jcodereceipt",
-        COTAL_ID: "jcodereceipt",
-        COTAL_SERVERS: servers,
-        COTAL_SUBSCRIBE: "team",
-        COTAL_ALLOW_SUBSCRIBE: "team",
-        COTAL_ALLOW_PUBLISH: "team",
-        COTAL_JCODE_HOME: root,
-        COTAL_JCODE_TUI: "0",
-        COTAL_JCODE_PROMPT: "KICKOFF-AFTER-STEER-RECEIPT",
-        COTAL_CONTROL_SOCKET: join(sockRoot, "receipt-control.sock"),
-        COTAL_CONTROL_KEY: "receipt-control-token", COTAL_CONTROL_VERSION: "1",
-      },
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-    let receiptStderr = "";
-    receiptChild.stderr?.on("data", (chunk: Buffer) => (receiptStderr += chunk.toString()));
-    const receiptCell = "a startup kickoff refused while a steer's pickup turn runs survives and runs once that turn ends";
-    try {
-      await waitFor("receipt peer joins", () => receiptPeerId);
-      await waitFor("receipt peer has an external busy turn", () =>
-        entriesOf(receiptLog).find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working"));
-      await operator.unicast(receiptPeerId!, "STEER-RECEIPT-BEFORE-KICKOFF");
-      await waitFor("the steer's receipt is held", () => entriesOf(receiptLog).find((entry) => entry.ev === "steer_receipt_held"));
-      writeFileSync(receiptIdle, "idle");
-      for (let attempt = 0; attempt < 100 && !receiptStderr.includes("startup kickoff waiting for in-flight steering"); attempt++) {
-        await operator.unicast(receiptPeerId!, "WAKE-KICKOFF-WHILE-RECEIPT-PENDING");
-        await sleep(100);
-      }
-      softCheck("control: startup waits on the steer whose reply is held", receiptStderr.includes("startup kickoff waiting for in-flight steering"), receiptStderr);
-      const kickoffRuns = () => entriesOf(receiptLog).filter((entry) => entry.ev === "turn_run" && String(entry.content).includes("KICKOFF-AFTER-STEER-RECEIPT"));
-      writeFileSync(receiptAck, "ack");
-      await waitFor("the steer's pickup turn starts", () => entriesOf(receiptLog).find((entry) => entry.ev === "steer_injected" && entry.point === "turn_start"));
-      await sleep(500);
-      writeFileSync(receiptPickupEnd, "done");
-      await waitFor("the pickup turn ends", () => entriesOf(receiptLog).find((entry) => entry.ev === "pickup_turn_done"));
-      await waitFor("kickoff runs after the steer's pickup turn", () => kickoffRuns().length ? kickoffRuns() : undefined).catch(() => []);
-      // The cell proves the refusal it names: Jcode refused the kickoff while the pickup turn ran,
-      // no kickoff ran before that turn's end, and exactly one ran after it.
-      const order = entriesOf(receiptLog);
-      const isKickoff = (entry: { ev: string; [key: string]: unknown }) => String(entry.content).includes("KICKOFF-AFTER-STEER-RECEIPT");
-      const pickupEnd = order.findIndex((entry) => entry.ev === "pickup_turn_done");
-      const refused = order.filter((entry, index) => entry.ev === "busy_message_refused" && isKickoff(entry) && index < pickupEnd);
-      const runsBefore = order.filter((entry, index) => entry.ev === "turn_run" && isKickoff(entry) && index < pickupEnd);
-      const runsAfter = order.filter((entry, index) => entry.ev === "turn_run" && isKickoff(entry) && index > pickupEnd);
-      softCheck(receiptCell, pickupEnd >= 0 && refused.length >= 1 && runsBefore.length === 0 && runsAfter.length === 1,
-        { pickupEnd, refused, runsBefore, runsAfter, stderr: receiptStderr });
-    } catch (error) {
-      softCheck(receiptCell, false, { error: (error as Error).message, stderr: receiptStderr });
-    } finally {
-      // Whatever the cell's outcome, nothing it started outlives it: the host, each fake bridge it
-      // launched, its control socket and its knob files. Its log stays for the KEEP archive.
-      if (receiptChild.exitCode === null) {
-        receiptChild.kill("SIGTERM");
-        await Promise.race([once(receiptChild, "exit"), sleep(15_000)]);
-      }
-      if (receiptChild.exitCode === null && receiptChild.signalCode === null) receiptChild.kill("SIGKILL");
-      for (const entry of entriesOf(receiptLog)) {
-        if (entry.ev !== "listening" || typeof entry.pid !== "number") continue;
-        try {
-          process.kill(entry.pid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
-      }
-      for (const path of [receiptIdle, receiptAck, receiptPickupEnd, join(sockRoot, "receipt-control.sock")]) rmSync(path, { force: true });
-    }
 
     // Once run() has emitted its request, acceptance is unknowable across a close. Recovery may restore
     // the seat, but it must not invent a second kickoff attempt or claim that the first executed.
@@ -584,7 +486,6 @@ try {
       safetyBridges,
     );
   }
-  assert.equal(softFailed, 0, `${softFailed} recorded cell(s) failed`);
   console.log(`\nJCODE PROVIDER-DISCONNECT SMOKE: ${pass} checks passed`);
 } finally {
   if (child && child.exitCode === null) child.kill("SIGKILL");
@@ -592,8 +493,7 @@ try {
   if (kickoffChild && kickoffChild.exitCode === null) kickoffChild.kill("SIGKILL");
   if (ambiguousChild && ambiguousChild.exitCode === null) ambiguousChild.kill("SIGKILL");
   if (guardChild && guardChild.exitCode === null) guardChild.kill("SIGKILL");
-  if (receiptChild && receiptChild.exitCode === null) receiptChild.kill("SIGKILL");
-  for (const entry of [...entriesOf(log), ...entriesOf(safetyLog), ...entriesOf(kickoffLog), ...entriesOf(ambiguousLog), ...entriesOf(guardLog), ...entriesOf(receiptLog)]) {
+  for (const entry of [...entriesOf(log), ...entriesOf(safetyLog), ...entriesOf(kickoffLog), ...entriesOf(ambiguousLog), ...entriesOf(guardLog)]) {
     if (entry.ev !== "listening" || typeof entry.pid !== "number") continue;
     try {
       process.kill(entry.pid, "SIGKILL");

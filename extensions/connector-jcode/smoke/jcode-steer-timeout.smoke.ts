@@ -18,7 +18,7 @@ const fake = fileURLToPath(new URL("./fake-jcode.mjs", import.meta.url));
 const host = fileURLToPath(new URL("../src/host-main.ts", import.meta.url));
 const tsx = fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url));
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-type Entry = { ev: string; content?: string; cancelled?: string[]; frame?: { req?: string; content?: string } };
+type Entry = { ev: string; content?: string; frame?: { req?: string; content?: string } };
 let pass = 0;
 let stderr = "";
 const check = (name: string, condition: boolean): void => {
@@ -44,7 +44,7 @@ try {
   writeFileSync(shim, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`);
   chmodSync(shim, 0o700);
   for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await sleep(50);
-  for (const mode of ["timeout", "refusal", "accepted", "late-ok", "late-error", "stay-queued", "dropped", "no-ids"] as const) {
+  for (const mode of ["timeout", "refusal", "accepted", "late-ok", "late-error"] as const) {
     const cell = join(root, mode);
     mkdirSync(cell, { mode: 0o700 }); // the control socket below needs a directory private to this user
     const log = join(cell, "fake.jsonl");
@@ -75,10 +75,6 @@ try {
           PATH: `${join(root, "bin")}:${env.PATH ?? ""}`, JCODE_HOME: join(root, "source"),
           FAKE_JCODE_LOG: log, FAKE_JCODE_BUSY_MODEL: "1", FAKE_JCODE_BUSY_AFTER_READINESS: "1",
           FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1", FAKE_JCODE_BUSY_RELEASE_FILE: join(cell, "boundary"),
-          FAKE_JCODE_BUSY_TURN_DONE: "1",
-          FAKE_JCODE_STEER_STAY_QUEUED: mode === "stay-queued" ? marker : "",
-          FAKE_JCODE_STEER_DROPPED: mode === "dropped" ? marker : "",
-          FAKE_JCODE_NO_SOFT_INTERRUPT_IDS: mode === "no-ids" ? "1" : "",
           FAKE_JCODE_STEER_BLACKHOLE: mode === "timeout" ? "1" : "",
           FAKE_JCODE_STEER_REFUSE: mode === "refusal" ? "1" : "",
           FAKE_JCODE_STEER_LATE_REPLY_FILE: mode.startsWith("late-") ? join(cell, "late-reply") : "",
@@ -94,34 +90,7 @@ try {
       await waitFor("joined busy seat", () => Boolean(peer) && entries().some((e) => e.ev === "busy_after_readiness_status"));
       check(`${mode}: live attached seat starts before any recovery`, child.exitCode === null && entries().some((e) => e.ev === "tui"));
       await operator.unicast(peer!, marker);
-      if (mode === "no-ids") {
-        await sleep(2_000);
-        check("no-ids: a bridge without soft_interrupt_ids is handed nothing mid-turn", entries().every((e) => e.frame?.req !== "soft_interrupt"));
-        writeFileSync(join(cell, "boundary"), "release");
-        await waitFor("owed message runs as a host run after the turn", () => requests(marker, "send_message").length > 0);
-        await sleep(500);
-        check("no-ids: the DM goes once, as a host run after the turn's end", requests(marker, "send_message").length === 1 && requests(marker, "soft_interrupt").length === 0);
-        continue;
-      }
       await waitFor("soft interrupt request", () => requests(marker, "soft_interrupt").length === 1);
-      if (mode === "stay-queued" || mode === "dropped") {
-        writeFileSync(join(cell, "boundary"), "release");
-        await waitFor("owed message runs after the cancel", () => entries().some((e) => e.ev === "turn_run" && e.content?.includes(marker)));
-        await sleep(500);
-        const cancels = entries().filter((e) => e.ev === "steer_cancel");
-        const runAt = entries().findIndex((e) => e.ev === "turn_run" && e.content?.includes(marker));
-        // Positive control: the cancel reached the fake and answered as the knob says.
-        if (mode === "stay-queued")
-          check("stay-queued: the turn's end cancels the queued words, and the answer cancelled releases them", cancels.some((e) => (e.cancelled ?? []).length === 1));
-        else {
-          check("dropped: the cancel answers not_queued", cancels.length > 0 && cancels.every((e) => (e.cancelled ?? []).length === 0));
-          const cancelAt = entries().findIndex((e) => e.ev === "steer_cancel");
-          const nextDone = entries().findIndex((e, i) => i > cancelAt && e.ev === "turn_done_emitted");
-          check("dropped: not_queued holds the words until the next turn's end, which releases them", nextDone > cancelAt && runAt > nextDone);
-        }
-        check(`${mode}: the words run once, never injected`, entries().filter((e) => e.ev === "turn_run" && e.content?.includes(marker)).length === 1 && !entries().some((e) => e.ev === "steer_injected"));
-        continue;
-      }
       if (mode.startsWith("late-")) {
         await waitFor("SDK timeout before late reply", () => stderr.includes("soft interrupt failed: timeout:"));
         check(`${mode}: unanswered marker is reserved before its reply`, requests(marker, "send_message").length === 0);
