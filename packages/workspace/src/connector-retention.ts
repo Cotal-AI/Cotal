@@ -10,7 +10,7 @@ import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWr
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
 import { comparePeerVersions } from "./import-diagnosis.js";
 import { connectorProcessHolds } from "./connector-process-holds.js";
-import { connectorSetKey, retentionEntryKey, retentionKey, windowsRetentionKey } from "./connector-set-key.js";
+import { connectorSetKey, legacyRetentionEntryKey, retentionEntryKey, retentionKey, windowsRetentionKey } from "./connector-set-key.js";
 import { formatBytes, olderSetsSummary, recordSetSizes, setBytes } from "./connector-set-sizes.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
 import { CommandFailure } from "./output.js";
@@ -548,11 +548,41 @@ function previousConfig(id: { entry: string; path: string }, prepare?: (path: st
     sets = legacyWindowsSets(id.entry);
     record = readLineage(sets);
   }
-  if (!record) return;
+  if (!record) return previousInstallationConfig(id, prepare);
   const versionDir = join(sets, record.version);
   const mismatch = "invalid previous connector retention selection";
   if (record.entry !== id.entry || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version)) throw new Error(mismatch);
   return selectedRoot(record.root, versionDir, mismatch, prepare);
+}
+
+/** Find state written before known installer version/cache segments became part of the stable install identity. */
+function previousInstallationConfig(id: { entry: string; path: string }, prepare?: (path: string) => void): string | undefined {
+  const installs = dirname(dirname(dirname(id.path)));
+  if (!lstatSync(installs, { throwIfNoEntry: false })) return;
+  ownedAncestors(installs);
+  const candidates: { sets: string; record: Selection }[] = [];
+  for (const key of readdirSync(installs)) {
+    if (key === basename(dirname(dirname(id.path))) || !/^(?:[a-f0-9]{24}|[a-f0-9]{64})$/.test(key)) continue;
+    const sets = join(installs, key, "sets");
+    let candidate: Selection | undefined;
+    try { candidate = readLineage(sets); }
+    catch (error) { throw new Error(`cannot establish connector retention lineage from ${sets}`, { cause: error }); }
+    if (!candidate) continue;
+    if (retentionEntryKey(candidate.entry) !== id.entry) continue;
+    if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(candidate.version))
+      throw new Error("invalid previous connector installation lineage");
+    const digest = createHash("sha256").update(legacyRetentionEntryKey(candidate.entry)).digest("hex");
+    if (key !== (key.length === 24 ? digest.slice(0, 24) : digest))
+      throw new Error("invalid previous connector installation lineage");
+    selectedRoot(candidate.root, join(sets, candidate.version), "invalid previous connector installation lineage");
+    candidates.push({ sets, record: candidate });
+  }
+  if (!candidates.length) return;
+  candidates.sort((left, right) => comparePeerVersions(right.record.version, left.record.version));
+  const newest = candidates[0]!;
+  if (candidates[1] && comparePeerVersions(candidates[1].record.version, newest.record.version) === 0)
+    throw new Error(`ambiguous connector retention lineage for ${id.entry}`);
+  return selectedRoot(newest.record.root, join(newest.sets, newest.record.version), "invalid previous connector installation lineage", prepare);
 }
 
 function legacyWindowsSets(entry: string): string {

@@ -160,8 +160,9 @@ assert.equal(existsSync(before),true);
     const versionedConfig = join(root, "version-bearing-path");
     const versioned = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
 import assert from 'node:assert/strict';
-import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {createHash} from 'node:crypto';
+import {existsSync,mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
 const prefix=${JSON.stringify(join(root, "version-bearing-prefix"))};
 const install=version=>join(prefix,'node_modules/.pnpm/cotal-ai@'+version+'/node_modules/cotal-ai');
 const stage=version=>{const root=install(version),entry=join(root,'dist/cotal.js');mkdirSync(join(root,'dist'),{recursive:true,mode:0o700});writeFileSync(join(root,'package.json'),JSON.stringify({name:'cotal-ai',version,bin:{cotal:'./dist/cotal.js'}}));writeFileSync(entry,'// installed fixture\\n');return entry;};
@@ -177,6 +178,9 @@ writeFileSync(join(selectedA,'seed/authority.bak.json'),JSON.stringify({everSeed
 workspace.saveExtensionsManifest({extensions:[{pkg:'cotal-ext-added',version:'1.0.0',commands:[],provides:[{kind:'connector',name:'added'}]}]});
 mkdirSync(join(workspace.extensionPackageDir('cotal-ext-added')), {recursive:true,mode:0o700});
 writeFileSync(join(workspace.extensionPackageDir('cotal-ext-added'),'package.json'),JSON.stringify({name:'cotal-ext-added',version:'1.0.0'}));
+const rawKey=createHash('sha256').update(entryA).digest('hex');
+const installA=dirname(dirname(dirname(selectedA))),legacyInstall=join(dirname(installA),rawKey);
+if(installA!==legacyInstall){renameSync(installA,legacyInstall);const legacyRoot=join(legacyInstall,'sets/0.165.4/cotal'),record={v:1,entry:entryA,version:'0.165.4',root:legacyRoot};writeFileSync(join(legacyInstall,'sets/current.json'),JSON.stringify(record));writeFileSync(join(legacyInstall,'sets/0.165.4/selection.json'),JSON.stringify(record));}
 entry=entryB;
 const selectedB=retention.retainConnectorConfig();
 try {
@@ -189,6 +193,16 @@ try {
   console.error('version-bearing lineage: operator state lost');
   throw error;
 }
+const ambiguousConfig=join(process.env.XDG_CONFIG_HOME,'ambiguous');
+process.env.XDG_CONFIG_HOME=ambiguousConfig;
+const ambiguousPrefix=join(prefix,'ambiguous/node_modules/.pnpm');
+const stageNamed=(name,version)=>{const root=join(ambiguousPrefix,name,'node_modules/cotal-ai'),candidate=join(root,'dist/cotal.js');mkdirSync(join(root,'dist'),{recursive:true,mode:0o700});writeFileSync(join(root,'package.json'),JSON.stringify({name:'cotal-ai',version,bin:{cotal:'./dist/cotal.js'}}));writeFileSync(candidate,'// installed fixture\\n');return candidate;};
+const sourceEntries=[stageNamed('cotal-ai@source-a','0.165.4'),stageNamed('cotal-ai@source-b','0.165.4')];
+for(const sourceEntry of sourceEntries){const key=createHash('sha256').update(sourceEntry).digest('hex'),sets=join(ambiguousConfig,'cotal/installs',key,'sets'),root=join(sets,'0.165.4/cotal');mkdirSync(join(root,'seed'),{recursive:true,mode:0o700});mkdirSync(join(root,'extensions'),{mode:0o700});writeFileSync(join(root,'extensions/extensions.json'),'{"extensions":[]}');const record={v:1,entry:sourceEntry,version:'0.165.4',root};writeFileSync(join(sets,'current.json'),JSON.stringify(record),{mode:0o600});writeFileSync(join(sets,'0.165.4/selection.json'),JSON.stringify(record),{mode:0o600});}
+entry=stageNamed('cotal-ai@0.165.5','0.165.5');
+const targetSet=join(ambiguousConfig,'cotal/installs',workspace.connectorSetKey(entry),'sets/0.165.5');
+assert.throws(()=>retention.retainConnectorConfig(),/ambiguous connector retention lineage/,'ambiguous version-bearing lineage refuses by name');
+assert.equal(existsSync(targetSet),false,'ambiguous lineage writes no target set');
 `], { env: { ...childEnv, XDG_CONFIG_HOME: versionedConfig, COTAL_HOME: join(versionedConfig, "home") }, encoding: "utf8", timeout: 30_000 });
     assert.equal(versioned.status, 0, `${versioned.stdout}${versioned.stderr}`);
     passed++;
