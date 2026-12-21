@@ -986,6 +986,14 @@ jobs:
         run: pnpm --filter @cotal-ai/seat build:native
       - run: pnpm --dir desktop test
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
+      - name: The Linux update views the Rust readers make, read by the window
+        env:
+          COTAL_LINUX_VIEWS_OUT: ${{ runner.temp }}/linux-update-views.json
+        run: |
+          set -euo pipefail
+          rm -f "$COTAL_LINUX_VIEWS_OUT"
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib linux_update_view_cases::views_for_the_window -- --exact --nocapture
+          cd desktop && pnpm exec tsx --test test/linux-update-views.cell.ts
   linux-rpm-files:
     needs: [linux-package]
     if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'

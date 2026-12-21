@@ -1,0 +1,70 @@
+# Predictions for linux-update-views.cell.ts
+
+Written before any run. Rust's `linux_update_view_cases::views_for_the_window` writes 24 views. The cell runs one test
+per view, plus the count test first and the comparison count last, so 26 tests.
+
+## The sentence each case expects
+
+Each sentence is read from `desktop/src-tauri/installers/linux-update/test/result-cases.json`, under the key named in the
+table.
+
+| Case | View | Sentence (key) | Administrator install |
+| --- | --- | --- | --- |
+| failed run, code signature | failed, signature | Cotal couldn’t verify the update. (`failureSentences.signature`) | no |
+| failed run, code network | failed, network | Cotal couldn’t reach the update service. (`failureSentences.network`) | no |
+| failed run, code metadata | failed, metadata | Cotal couldn’t read the update information. (`failureSentences.metadata`) | no |
+| failed run, code install | failed, install | Cotal couldn’t install the update. (`failureSentences.install`) | no |
+| failed run, code unsupported | failed, unsupported | The update didn’t start. (`failureSentences.unsupported`) | no |
+| legacy failed receipt, reason locked | failed, locked | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
+| refused run, opted-out, reads as the update didn't start | failed, refused | The update didn’t start. (`failureSentences.refused`) | no |
+| refused run, held, reads as the update didn't start | failed, refused | The update didn’t start. (`failureSentences.refused`) | no |
+| refused run, unresolved, behind an unproven install, reads as paused | unconfirmed, unresolved | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | yes |
+| interrupted run | failed, interrupted | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
+| legacy receipt left installing with no job | failed, interrupted | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
+| snapshot, unsupported image-based | unsupported, image-based | Automatic updates aren’t available on this Linux system. (`sentences.unsupported`) | no |
+| snapshot, unsupported no-systemd | unsupported, no-systemd | Automatic updates aren’t available on this Linux system. (`sentences.unsupported`) | no |
+| snapshot, unsupported no-polkit | unsupported, no-polkit | Automatic updates aren’t available on this Linux system. (`sentences.unsupported`) | no |
+| snapshot, unsupported no-apt | unsupported, no-apt | Automatic updates aren’t available on this Linux system. (`sentences.unsupported`) | no |
+| snapshot, unsupported no-dnf | unsupported, no-dnf | Automatic updates aren’t available on this Linux system. (`sentences.unsupported`) | no |
+| snapshot, unsupported unknown-format | unsupported, unknown-format | Automatic updates aren’t available on this Linux system. (`sentences.unsupported`) | no |
+| snapshot, state folder missing | setup-incomplete | Cotal’s updater isn’t set up. (`sentences["setup-incomplete"]`) | no |
+| snapshot, state folder missing and no systemd | unsupported, no-systemd | Automatic updates aren’t available on this Linux system. (`sentences.unsupported`) | no |
+| control: unreadable result | failed, unreadable-result | Cotal couldn’t check the updater. (`failureSentences["unreadable-result"]`) | yes |
+| control: legacy failed receipt with an unknown code | rejected | none: the parser refuses it | no |
+| control: legacy failed receipt with no code | rejected | none: the parser refuses it | no |
+| control: legacy failed receipt with reason unreadable-result | rejected | none: the parser refuses it | no |
+| control: legacy failed receipt with reason interrupted | rejected | none: the parser refuses it | no |
+
+The paused case seeds the state an unresolved refusal leaves:
+
+- last-install names an install that ended failed at install;
+- last-installed names the install before it;
+- the newest run is an administrator install the worker refused as unresolved;
+- automatic installs are off.
+
+The reader returns the pause before it reads the newest run. The view carries the policy `off`, and the window words a
+pause with that policy as `sentences.unconfirmed`. It shows its paused sentence only when the policy is `on`, and that
+sentence is not in result-cases.json.
+
+Each case records in the views file whether the window offers the administrator install, and the cell asserts that from
+the case. Two accepted views offer it: the paused case and the unreadable-result control. For the four rejected views the
+cell asserts only that the parser refuses them. The last test prints and asserts `20 of 20 accepted views compared, 0
+unequal`.
+
+The two new controls are legacy receipts that decode and name a word only the reader makes. The reader copies a legacy
+receipt's reason only when it is one the worker writes, so both views carry no reason, and the window refuses them with
+no administrator install. A held or opted-out refusal now sends the reader's own word `refused`. Its sentence is the same
+as before, because every refusal reads the same for now.
+
+## Before the fix
+
+This section records what the cell guards. It was predicted and never run, because no run is made before a fix.
+
+The cell's own commit had 19 views. Of those, the 16 that are not controls fail there: the window refuses each one, because
+its reason is an English sentence, or because a missing state folder arrives as unsupported. The count test and the three
+controls pass. Two views added with the fix would fail in the same way: the held refusal, and the snapshot with the state
+folder missing and no systemd. The paused view is the reader's pause, which main already sent, so it would pass there.
+
+## At the fix
+
+All 26 tests pass.
