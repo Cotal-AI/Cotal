@@ -1,7 +1,7 @@
 //! The Linux package updater's reads of its state folder, given the folder. linux_update.rs admits the app and passes
 //! its fixed folder; nothing here chooses a path.
-use crate::linux_update_decide::{decide, policy_word, Policy, StatRead};
-use crate::linux_update_record::{read_pointer, read_run, read_runs, Pointer, Reconciled, Run, UnitAnswer};
+use crate::linux_update_decide::{decide, policy_word, Policy, StatRead, LEGACY_FAILURE_REASONS};
+use crate::linux_update_record::{read_pointer, read_run, read_runs, Pointer, Reconciled, Run, UnitAnswer, FAILED_RUN_CODES};
 use crate::update_receipt::{self, Receipt};
 use crate::update_view::UpdateView;
 use std::{fs, io::ErrorKind, path::Path};
@@ -50,7 +50,7 @@ pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> 
     };
     let checked_at = fs::metadata(state.join("receipt.json")).and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
-    let mut view = decide(current, receipt, job_running);
+    let mut view = decide(current, receipt, &LEGACY_FAILURE_REASONS, job_running);
     view.checked_at = checked_at;
     view
 }
@@ -188,7 +188,7 @@ fn latest_view(run: &Run, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) 
         (Some("interrupted"), _) => return phase_view("failed", None, Some("interrupted")),
         (_, code) => Some(Receipt { phase: "failed".into(), reason: code.map(Into::into), ..proven(run) }),
     };
-    match receipt { Some(receipt) => decide(current, receipt, || false), None => unreadable() }
+    match receipt { Some(receipt) => decide(current, receipt, &FAILED_RUN_CODES, || false), None => unreadable() }
 }
 
 #[cfg(test)]

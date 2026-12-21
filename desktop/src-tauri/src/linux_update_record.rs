@@ -42,6 +42,9 @@ pub(crate) struct Run {
 pub(crate) enum Refusal { Unreadable, Unrecognized }
 
 const CODES: [&str; 9] = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install", "busy"];
+/// The codes a failed run may carry: every code but the refusals opted-out, held and unresolved (rules 4 and 5). The worker's
+/// fail() records locked as install, so locked is never one.
+pub(crate) const FAILED_RUN_CODES: [&str; 6] = ["unsupported", "network", "metadata", "signature", "install", "busy"];
 
 impl Run {
     /// The file's own fields, each in its closed set (v8 §3).
@@ -247,7 +250,7 @@ pub(crate) fn read_runs(state: &Path) -> Result<Vec<Run>, Refusal> {
 mod tests {
     //! The shared contract, run through the reader the window uses. Every `parse` case of the fixture the CLI also grades is
     //! written as a run file and read by `read_run`, and its reading is compared with the case's expected one.
-    use super::{read_run, Refusal, UnitAnswer};
+    use super::{read_run, Refusal, UnitAnswer, CODES, FAILED_RUN_CODES};
     use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
     const RESULT_CASES: &str = include_str!("../installers/linux-update/test/result-cases.json");
@@ -272,6 +275,16 @@ mod tests {
         fs::write(state.0.join("runs").join(name), bytes).unwrap();
         let run = name.strip_suffix(".json").unwrap_or(name);
         match read_run(&state.0, run) { Ok(_) => "valid", Err(Refusal::Unreadable) => "unreadable", Err(Refusal::Unrecognized) => "unrecognized" }
+    }
+
+    /// The codes a failed run may carry are the record's codes less the refusal-only ones, compared as sets.
+    #[test]
+    fn failed_run_codes_are_the_codes_less_the_refusal_only_ones() {
+        let want: std::collections::BTreeSet<&str> = CODES.iter().copied().filter(|code| !["opted-out", "held", "unresolved"].contains(code)).collect();
+        let got: std::collections::BTreeSet<&str> = FAILED_RUN_CODES.iter().copied().collect();
+        println!("{} failed-run codes of {}", got.len(), CODES.len());
+        assert_eq!(got, want);
+        assert_eq!(got.len(), FAILED_RUN_CODES.len(), "no code is listed twice");
     }
 
     #[test]

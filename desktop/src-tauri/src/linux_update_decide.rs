@@ -37,10 +37,11 @@ pub(crate) fn support_word(format: Option<&str>, exists: impl Fn(&str) -> bool) 
 /// these are the words its callers pass. interrupted, unreadable-result and refused are never written there: only the reader
 /// makes them. busy is left out even if the worker writes it there: it claims nothing changed, which only a run file's
 /// changed field can prove.
-const LEGACY_FAILURE_REASONS: [&str; 6] = ["signature", "locked", "metadata", "unsupported", "network", "install"];
+pub(crate) const LEGACY_FAILURE_REASONS: [&str; 6] = ["signature", "locked", "metadata", "unsupported", "network", "install"];
 
-/// What the worker's receipt means for a window running `current`. `job_running` is asked only for a receipt left at installing.
-pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce() -> bool) -> UpdateView {
+/// What the worker's receipt means for a window running `current`. `words` are the failure words this receipt may send.
+/// `job_running` is asked only for a receipt left at installing.
+pub(crate) fn decide(current: &str, receipt: Receipt, words: &[&str], job_running: impl FnOnce() -> bool) -> UpdateView {
     let mut view = UpdateView::disabled();
     view.reason = None;
     view.phase = "idle";
@@ -64,9 +65,10 @@ pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce()
         _ => {
             // A reason the worker writes into a receipt is sent as it is, and the window holds the only list of words it shows.
             // Any other stored reason is sent as none, which the window refuses, so a file cannot assert a reader's own word.
-            // A failed run's code arrives here too, and every code a failed run may carry is one of these words.
+            // The caller names the words it may send: a legacy receipt's are LEGACY_FAILURE_REASONS, and a run file's are the codes
+            // a failed run may carry.
             view.phase = "failed";
-            view.reason = receipt.reason.as_deref().filter(|reason| LEGACY_FAILURE_REASONS.contains(reason)).map(Into::into);
+            view.reason = receipt.reason.as_deref().filter(|reason| words.contains(reason)).map(Into::into);
         }
     }
     view
@@ -185,7 +187,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, policy_word, prompts, request_word, schedule_word, support_word, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, LEGACY_FAILURE_REASONS, policy_word, prompts, request_word, schedule_word, support_word, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
@@ -280,7 +282,7 @@ mod tests {
         for reason in ["signature", "network"] { cases.push((a, z, z, "failed", Some(reason), "failed", None)); }
         assert_eq!(cases.len(), 20);
         let wrong: Vec<String> = cases.iter().filter_map(|&(window, from, target, phase, reason, want, version)| {
-            let view = decide(window, receipt(from, target, phase, reason), || true);
+            let view = decide(window, receipt(from, target, phase, reason), &LEGACY_FAILURE_REASONS, || true);
             (view.phase != want || view.version.as_deref() != version).then(|| format!(
                 "window {window}, {from}->{target} {phase} {reason:?}: {} {:?}, expected {want} {version:?}", view.phase, view.version))
         }).collect();
