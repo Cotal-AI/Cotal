@@ -28,3 +28,28 @@ unresolved, which the window shows as paused. That is predicted here and not run
 
 The existing tests in that file keep their readings. One of them, `an_install_that_ended_installed_with_a_lagging_last_installed_pointer_is_unresolved`,
 is the same state with the unit inactive, and it still reads unconfirmed and unresolved.
+
+## A run started in the same millisecond
+
+The worker stamps a run's start before it takes its lock, so a second run can share the newest start. The test
+`an_installed_run_is_found_by_its_pointer_when_another_run_shares_its_start` in the same file seeds that tie. It is
+written before the code and before any run.
+
+The seed has these runs:
+
+- P, which ended installed at 1000;
+- U, which ended installed at 2000;
+- C, a check that ended `none` at 2000, the same start as U.
+
+| Row | last-install | Unit answer | Phase | Version | unresolved | reason | Unit asked |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | U | activating, invocation U | installing | 0.206.0 (U's candidate) | absent | absent | once, `cotal-package-update@scheduled.service` |
+| T2 | U | inactive | unconfirmed | absent | true | absent | once, `cotal-package-update@scheduled.service` |
+| T3 | V, a run still at running/install with start 2000, beside C at 2000 | activating, invocation V | failed | absent | absent | unreadable-result | never |
+
+last-installed names P in every row.
+
+T1 and T2 are the change: before it, the tie made every row read failed `unreadable-result`, and the unit was never asked.
+T3 is the control. A pending run that has not ended still goes through the newest run, so the tie still reads unreadable.
+
+The test prints and asserts `3 rows read`.
