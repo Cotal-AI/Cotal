@@ -1686,9 +1686,11 @@ released. That revocation is deny-new: it refuses new
 connects under the superseded id and drops no connection. The §13.1 barrier step that revokes every
 root under the lifecycle does not run for this transition, and this transition is the one named
 exception to the rule that the head's current-root stamp moves only from absent to a value
-(Appendix D, 2026-07-16). A crash re-export exports the head's current id. Wake or reconnect rotates the same
-way once the §15.5 boundary is confirmed, so a head that names a revoked row never blocks
-`/exchange`.
+(Appendix D, 2026-07-16). A crash re-export exports the head's current id. Wake or reconnect of an admitted principal rotates the same way once the §15.5 boundary is
+confirmed, so a head that names a revoked row does not by itself block `/exchange`. In a
+policy-enabled space the exchange first completes the §15.5 read steps for that lifecycle at
+current policy, and only a lifecycle §15.5 lets take a replacement rotates there. When those
+read steps cannot complete, nothing is rotated and the exchange answers as fenced (below).
 
 **Connection records.** Before it answers, the callout records every connection it admits in user
 mode, whether or not the space is policy-enabled, as one create-only **connection record**, the key
@@ -1792,12 +1794,27 @@ ran out, and a `Retry-After` header carrying the same number. It MUST NOT count 
 a refused-exchange budget. A client that receives it SHOULD NOT exchange or connect as that actor
 again until those seconds have passed.
 
+**Fenced issuance.** In a policy-enabled space an issuance is fenced while a policy change is in
+progress for its principal or an enforcement record of its principal is open (§15.5). A chat
+session's principal there is its parent. A fenced
+`/exchange`, `POST /chat-session/open` or `POST /chat-session/bearer` MUST answer HTTP 503 with a
+`Retry-After` header carrying a positive whole number of seconds. A fenced callout MUST answer
+with a signed denial whose reason names the fence. Neither answer counts against a
+refused-exchange budget or a connect limit. A chat session route's 503 body still carries its
+effect outcome.
+
 **User-mode chat sessions.** The auth service is a minting authority for chat sessions only
 (§13.1). A signed-in human opens one with a fresh IdP proof and the SHA-256 of a holder secret the
 client keeps in memory. The service derives the owner, draws the actor `chat_<26 base32>` and a
 fresh lifecycle UID, and pins the human's own `cli` grant: its lifecycle UID, head revision and the
-RFC 8785 digest of its row. The session's read and post lists MUST be contained in that grant, and
-its lifetime is at most 8 hours and never extended. A request that names an owner, actor, UID,
+RFC 8785 digest of its row. The session's read and post lists MUST be contained in that grant. In a policy-enabled space
+every entry MUST also be covered by a current allow of the parent's lowered lists (§15.4) and
+overlap no current deny. The open checks this, and so do the pin checks of every later bearer
+exchange and callout of the session, at current policy whatever the head names. An entry that
+fails refuses the open, the bearer or the connect. When the parent's `cli` head names a revoked
+root row, the open first runs the rotation `/exchange` runs for that lifecycle (§15.5) and checks
+the lists after it, at the policy its last read sees. It never pins a revoked root. The session's
+lifetime is at most 8 hours and never extended. A request that names an owner, actor, UID,
 scope, view or profile refuses. The holder index `chatholder.<owner>.<holderHash>` is created
 before any lifecycle write and only advanced by revision-pinned CAS (`reserved`, `provisioning`,
 `active`, `retired`), so a retry with the same holder hash converges on the same session and a
@@ -1806,9 +1823,13 @@ presents the holder secret. Its TTL is at most the least of 900 s, the IdP proof
 and the session's remaining life. The bearer is released only after the session row, the holder
 index, the parent pin and the session's own lifecycle head and root credential are read current
 both before and after signing. The callout mints a chat principal as the `agent` profile with the
-session's lists and no role, capability, endpoint capability or view. It refuses a chat bearer
+session's lists and no role, capability, endpoint capability or view. In a policy-enabled space
+the mint confers a foreign payload read (§15.4) only for a read entry the parent's current
+compile holds as an exact row, places every other kept read entry as a literal subscribe row, and
+carries the parent's current read and post denies and event actors (§15.5). It refuses a chat bearer
 that carries a view or a scope, or whose row is not `active`, names another lifecycle, holds a
-moved parent pin or has a holder index that is not `active`. Retirement settles the session's
+moved parent pin, holds a pinned root row that is not active whether or not the head moved, or
+has a holder index that is not `active`. Retirement settles the session's
 lifecycle through the §13.1 barrier before the per-owner quota row `chatowner.<owner>` releases its
 slot. The auth service's sweep retires expired sessions the same way. It acts on an unfinished
 admission only after a 60 s quiet period, which is never the evidence: it fences the holder index
@@ -6628,6 +6649,11 @@ row, `label-purge`, and the `channel-purger` view holds that one row and no othe
 grant and root credential. Reuse requires matching sources as well as an identical ceiling.
 Static credentials and elevated user-auth views other than `channel-purger` do not receive the label request rows.
 
+For cuts (§15.8), in a policy-enabled space every credential the user-auth callout mints from a
+ledger row of either kind also holds the `cut-agent` request row on the `ep` rail, with no
+listing generation, whatever its scope and whether or not the forbid-write marker is set. Views,
+chat sessions and static credentials do not receive it.
+
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
 registration material for one ordinary derived owner without that owner's IdP proof. This is an
 in-process administrative door, not a user-token exchange. Its recorded assignment MUST name one
@@ -9431,6 +9457,8 @@ Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label com
 | `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
 | `label-purge` | `{channel}` | `{channel, result}` |
 
+Revision 6 of `ai.cotal.auth` adds `cut-agent` (§15.8) and changes none of these commands.
+
 The shapes are closed. A display label, the `tag` field, is `name` or `name:value`. It is not an
 access tag (§15). Each component matches `[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the
 valued form and replaces all valued labels with the same name. A bare label of that name remains independent. `label-list` returns distinct
@@ -10186,8 +10214,10 @@ The participant manager refuses a program that places a spawn on any other insta
 ## 15. Tags and access rules
 
 The space authority owns the shared tag and access rule store, the evaluator, and credential reissue.
-A client copy is not an authority source. A later revision defines the read and write interface for
-these records. No client or server writer may store or edit them until that interface is specified.
+A client copy is not an authority source. §15.8 defines the interface that writes a cut. A later revision defines the rest of the read and
+write interface for these records, and no client or server writer may store or edit any other of
+these records until that interface is specified. The membership change a membership end commits
+(§15.5) is not written through §15.8, and this revision does not define who may request one.
 The audit trail is part of the same store (§15.6).
 A space can enable policy writes only in user mode (§2, §10) with enforced revocation and verified
 eviction (§13.1, §13.9). The authority MUST refuse to enable or accept tag, grant, and forbid
@@ -10306,9 +10336,20 @@ An entity is **live** while its registry live condition holds, and **retired** o
 holding, for example a person whose membership ends or an agent whose identity record is revoked. A writer is live or retired as its entity is. The end of one lifecycle does not retire an agent. An agent-authored rule survives
 restarts and later lifecycles linked to the same permanent ID. A person readmitted under the same
 person key is live again: their stored rules and assignments that nobody removed apply again under
-the caps of §15.3, and nothing removed in the meantime returns. While a member is retired, the
-agents whose identity record `owner` is that member's key hold no launch grant, and the authority
-refuses admission to their lifecycles. A **parent** is a person, and the
+the caps of §15.3, and nothing removed in the meantime returns. Ending a membership runs
+the §15.5 boundary. The authority revokes every root credential of the person, of the agents filed
+under the person's key and of the person's chat sessions, whether or not an agent's identity
+record exists yet. It evicts their connections, deletes their `chathist_` consumers and removes
+the `dlv_` copies committed policy forbids. It reissues every other principal whose access the end
+narrows, and a principal the end only widens is issued at its next exchange (§15.5). The one root
+an end can miss is one an issuance staged after the end's last read of the root rows and then
+stopped without revoking. No bearer of it exists, and it is never released while the membership
+is not active. While a member is retired, the agents filed under that member's key hold no launch
+grant, and the authority refuses admission to their lifecycles. In a space bound by the
+membership rule of §15.5, no credential is issued to the person, to those agents or to the
+person's chat sessions while the membership is not active, and an owner key with no recorded
+membership is treated the same. A readmitted person and its agents sign in again and get what
+current policy gives them. A **parent** is a person, and the
 parent's **children** are the agents whose identity record `owner` is that person's key.
 
 A retired writer's rules and assignments stay stored. At each evaluation a grant is capped by its
@@ -10409,9 +10450,9 @@ general forbid rules of §15.2: any caller allowed to write a forbid on the subj
 
 Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
 Appendix B). This section does not govern them until a later revision specifies their actions
-and access paths. This section does not extend the message envelope or define a management
-endpoint, request subject, error code, or CLI exit status. It specifies the refusal shape that
-the later write interface MUST return (§15.2).
+and access paths. Apart from `cut-agent` (§15.8), this section does not extend the message envelope or define a
+management endpoint, request subject, error code, or CLI exit status. It specifies the refusal
+shape that every write interface MUST return (§15.2).
 
 ### 15.2 Who may write
 
@@ -10503,8 +10544,10 @@ The authority MUST refuse that removal or edit whatever other authority the call
 rule does not bind a space owner acting as a person, who may remove any rule under the checks of
 this section.
 
-A **cut** is a forbid whose `who` names one agent T by exact ID. Any caller this section already
-allows to write that forbid may write it under the ordinary checks. Two more callers may write a
+A **cut** is a forbid whose `who` names one agent T by exact ID. Under the ordinary checks of
+this section, a cut's ordinary writers are a space owner acting as a person and 
+T's owner acting as a person. An agent of T's owner that is outside T's `startChain` and holds no
+`manage` over T does not write a cut, even while it holds `access` over T. Two more callers may write a
 cut on T without holding `access` and without T in their reach: an entity in T's recorded
 `startChain` (§15.3), and a holder of `manage` over T. A space owner acting as a person holds
 `manage` over every agent in the space, and grants it to others only by a `may` rule (§15.3). For
@@ -10514,7 +10557,8 @@ active, as its controller can. In every case the authority MUST refuse a cut who
 entity whose own `startChain` contains T, or a retired entity. It MUST give a caller without
 authority to cut T the same reply whether T is live, revoked, hidden or never existed.
 
-A caller may remove or read a cut on T only when both hold. First, it is the cut's author, an
+A caller may remove or read a cut on T only when both hold, except that T's owner may read one
+as the end of this paragraph states. First, it is the cut's author, an
 entity in an agent author's recorded `startChain`, an agent author's owner acting as a person, or a
 space owner acting as a person. Second, it could write a cut on T now by one of the routes above,
 with that route's refusals applied, except that T need not be live or visible. Neither test requires
@@ -10523,8 +10567,13 @@ as a person always passes the second test. For a cut, this paragraph replaces th
 rules for removing and reading a rule, including the forbidden-`access` refusal above, for callers on
 the start chain or `manage` routes. The rule above that no entity may remove a forbid that applies
 to it also binds cut removal. The owner-wide rule below does not apply to a cut. A `manage` forbid
-does not remove the cuts its subject already wrote. This revision defines no interface that writes
-a cut.
+does not remove the cuts its subject already wrote. T's owner, acting as a person while a member, may also read every cut on T, with its
+`author` and `createdAt`, whoever wrote it. For an agent author the reader also sees the
+person that agent acts for, the stored `authorOwner`. This read gives no right to remove the cut
+and no access to the audit trail (§15.6). §15.8 defines the interface that writes a cut. This revision defines no interface that reads or
+removes one. Every evaluation reads a stored cut whatever its recorded reach, including a cut whose
+author's reach does not cover T (§15.3). A store fault is answered `unavailable` before authority
+is decided (§15.8); the same-reply rule above covers every state of T the authority can read.
 
 An **owner-wide rule** is one whose `reach` is `space` and whose `who` selector can match an entity
 whose registry Owner is not `authorOwner`, which includes every person. Only a space owner acting as a person may remove an
@@ -10654,7 +10703,16 @@ recorded `startChain`, as an unreadable record. Every entry is of a kind that ac
 repeats an entity. A reader MUST treat a chain that breaks this as unreadable and fail closed, and the authority MUST
 refuse a launch or link that would record one, recording nothing.
 An agent has one recorded `startChain`: the chain recorded at the first committed launch of its
-permanent ID. A later lifecycle linked to the same permanent ID records that same chain, copied by
+permanent ID. The authority keeps that chain in a create-only **chain record** `{ v: 1, agentUid, startChain }`
+at `agentchain.<agentUid>`, written beside the identity record (§13.1) in the same store when the
+first link of the permanent ID commits, from the `startChain` on the linked lifecycle's managed
+row. The chain record is never rewritten, and it is kept after the identity record is revoked. An
+agent's chain is read from its chain record, with the identity record in one snapshot. A managed
+row whose `startChain` differs from the chain record is an unreadable record, and the read
+answers `unavailable`. A permanent ID whose first link committed before chain records existed
+gets one copied from its live managed row only while that first link is still its current
+committed link. Any other such ID gets none, and a permanent ID with no chain record records no
+chain. A later lifecycle linked to the same permanent ID records that same chain, copied by
 permanent ID and never recomputed from whoever links it, and records none when the permanent ID
 has none. The authority finds an agent's chain by its permanent ID, never by alias, and a later
 lifecycle or another agent granted the same alias never supplies or replaces it. Linking a later
@@ -10764,10 +10822,18 @@ while any such process is live. It MUST also refuse this step while any user-mod
 released before the callout wrote connection records (§10) is unexpired, because no record names
 that JWT's connections for eviction. It MUST refuse this step while a live managed row lacks a
 recorded `startChain` (a row written before the authority recorded one, or the child of a spawner
-that had none), and while either
+that had none), while an active identity record has no readable chain record, and while either
 deployment setting of §15.5, the response deadline or the broker clock tolerance, is unset. Only
 then may it enable tag
-and grant writes. Second, as a later step, the authority sets the durable per-space forbid-write
+and grant writes. Once every refusal of step 1 has passed, the authority writes a durable mark that step 1
+has started, before it reads anything step 1 selects. A refused step 1 writes no mark. From the
+mark the membership rule of §15.5 binds the space; a space that is already policy-enabled is
+bound from deploy. Step 1 then reads every active root
+credential row other than a service custody row, and runs the membership-end boundary of §15.5
+for every owner key among their holders that has no active membership, whether that membership
+ended or was never recorded, and for every agent filed under such a key. These ends write no
+membership change and leave policy unchanged, so each one changes the owner and its agents alone.
+Cut writes (§15.8) stay refused until each of these boundaries is in force. Second, as a later step, the authority sets the durable per-space forbid-write
 enable marker. Only the authority can set it, and without it no writer may store a forbid. The
 authority MUST set it only after a complete census confirms support in every issuer and authorizer
 and verifies that no incompatible process or issuer session still holds authority.
@@ -10780,7 +10846,8 @@ entry `{ kind: "ai.cotal.access.enable-refused", step, incompatible }`, where `s
 or `3` for the `see` activation of §15.7, and `incompatible` is the count of incompatible processes
 found, or `null` when the census was
 incomplete. A step 1 refusal for an unexpired JWT with no connection records, a managed row with no
-recorded `startChain`, or an unset deployment setting takes the same shape
+recorded `startChain`, an active identity record with no readable chain record, or an unset
+deployment setting takes the same shape
 with `incompatible: null`, and its `error.message` says which cause applies.
 The authority MUST serialize enablement with issuer and authorizer admission and enforce the same
 compatibility check on later starts, reconnects, and session renewal, before allowing issuance or
@@ -10959,12 +11026,57 @@ child and reissue each affected child separately. Replacing a parent's credentia
 a child's credential. The authority MUST NOT reissue or reconnect a principal whose effective
 access is unchanged as a result of the change.
 
+**Changed principals.** A cut written by `cut-agent` (§15.8) is a narrowing. The **policy
+revision** rises only with a committed change of rules, tags, memberships, space ownership, the
+forbid-write marker or the plugin route, and with every membership end. The started mark of
+§15.3 and the sweep of a membership end raise nothing. Every revision this
+section stores or compares is a policy revision, never a store sequence. For a change from
+policy revision R to R', a governed principal is **changed** when one of its decisions differs
+between R and R', or when an allow in its lowered lists at R is not covered by an allow at R' or
+overlaps a deny at R'. The lowered lists are the rows §15.4 compiles before placement: chat
+subscribe and publish allows and denies, payload rows, own event rows, the event actors (the
+per-actor rows §15.4 issues in place of a wide payload or event row) and request rows. The
+decisions compared are those over every recorded agent, person and bound endpoint, and over every
+concrete channel name that the records name, that the principal's previous credential compiled,
+or that the change names. The changed set is not limited to the agents a forbid names. Removing
+access from an author also removes its grants of that access and the matches of tags it wrote
+that those grants read (§15.3). A changed principal whose lowered lists narrow takes an
+enforcement record (below). A principal whose only change is a decision takes no record and no
+fence after commit; its change is confirmed once every trusted reader and handler serves R'. A
+principal is **read-narrowed** when it loses a `read` decision or a read-side row, whatever action
+the change names. Only a read-narrowed lifecycle runs the two read steps below.
+
 Before committing the change, the authority MUST fence issuance and renewal under the previous
 policy for affected principals, including any issuance already in progress. The authority MUST
 order concurrent policy mutations and credential releases against the same committed policy so
 that a credential checked before a change cannot escape its fence. A fence with no commit after
 it, such as one left by a crash before commit, is lifted on recovery, and issuance resumes under
-the stored policy. The committed change remains stored even if later enforcement cannot be
+the stored policy. The fence is a durable **issuance intent** in the policy store. It names the change, the
+principals the change would alter, the base revision R, a deadline, and a reach. For a `read`,
+`post` or `call` cut the reach is T and every agent whose `startChain` contains T. For a
+membership end it is the person, the person's chat session lifecycles and every agent lifecycle
+filed under the person's key. Otherwise it is empty. One attempt keeps one change id and one
+intent across its restarts. The change commits in one atomic write with its audit record
+(§15.6), its receipt or end record, every enforcement record it opens or extends, and the removal
+of its intent. That write commits only on a policy head that holds the attempt's intent, is at
+revision R, and holds no receipt for the same request. When R has moved, the attempt evaluates
+again. A cut is refused `conflict` after three moves. An attempt that ends without committing
+first removes its own intent. Recovery removes an intent past its deadline that has no receipt
+or end record, and an attempt whose intent is gone commits nothing. A write whose result is
+unknown is settled by reading the head again and never by a second commit.
+
+Every issuance path checks the fence. Managed admission and link commit read open intents before
+they commit, and refuse, writing nothing, when fenced. `/exchange`, the callout and every reissue
+write their issuance record first (§10, §13.1), then read open intents and enforcement records in
+one consistent read before they release. A release is fenced while the principal or an entity in
+its `startChain` is in an open intent's reach, while its result at that intent's R' differs from
+its result at R, or while an enforcement record of the same principal is open on any of its
+lifecycles. A chat session's release and connect take its parent as the principal and the
+parent's admission as the result, so a session the person opens while an intent reaches the
+person is fenced by the person's place in that reach. §10 states the fenced answers. The
+attempt reads the store again under its intent
+before commit, so it finds an issuance recorded before the intent existed.
+The committed change remains stored even if later enforcement cannot be
 confirmed. Trusted readers and operation handlers MUST enforce its denials from commit. A trusted
 reader decides channel coverage by committed policy (§9 item 6), so a widening also reaches it at
 commit; the broker credential changes only as below. Except for a pure widening, before releasing
@@ -10998,11 +11110,58 @@ success while old access may still be usable. Recovery MUST finish enforcement a
 policy, not restore the old grants. A later issuance MUST read the committed policy and MUST NOT
 bypass an incomplete enforcement boundary.
 
+**Enforcement records.** From commit the fence is durable as one **enforcement record** per
+affected lifecycle, and recovery resumes each record. A record names its principal, the cuts and
+membership ends it serves, the superseded root credential ids, whether the lifecycle takes a
+replacement, whether it is read-narrowed, and two policy revisions: `targetRevision`, the
+revision its run works toward, and `enforcedRevision`, the revision its lifecycle is confirmed at.
+A record leaves the store only when its run has revoked every superseded id, verified eviction of
+their connections and, when read-narrowed, completed both read steps above. A later change of the
+same lifecycle extends the open record: it raises `targetRevision`, adds its superseded ids, keeps
+the read steps once any change set them, and keeps the replacement only while every change allows
+one. A run that resumes an eviction window starts it from a fresh read-back of the revoked rows. A
+revocation's own eviction never counts as a record's evidence. The record runs its own scan.
+
+The **affected lifecycles** of a changed agent are every lifecycle of its permanent ID with an
+unrevoked root row, a recorded connection, or an active head that names a revoked root row, under
+whatever alias each runs. The current link takes a replacement. A **pending link** is a
+lifecycle bound to the ID whose link has not committed and has not prepared its release. A link
+that has prepared its release names the root it prepared, so it is not a pending link, and when
+a narrowing revokes that root the link cannot complete. An earlier link, a pending link and a
+link that has prepared its release are revoked and evicted with no replacement. An agent on its first link with no identity record is in no cut's changed set. Its
+release is fenced while an open intent reaches an entity of the `startChain` on its managed row,
+and its next release is compiled at current policy. The affected lifecycles of a changed person
+are every lifecycle of the kinds listed below with an unrevoked root row, a recorded connection,
+or an active head that names a revoked root row, connected or not. A chat session lifecycle takes
+no replacement, since its parent pin cannot follow a rotation. When its run revokes it, a
+lifecycle takes no replacement, whatever its record stores, if it or its permanent identity is
+revoked, if it is not the current link, or if its principal, or its agent's owner,
+lacks an active membership.
+
+A lifecycle whose active head names a revoked root row is affected and read-narrowed, whatever the
+change narrows. The authority stores that it is read-narrowed when it opens the record, or before
+it rotates the root, so a crash cannot lose it. Such a lifecycle completes both read steps before
+any replacement is released. It rotates in its record's run when it is admitted. Otherwise it
+rotates later through `/exchange` (§10), which completes both read steps for that lifecycle at
+current policy before it rotates and releases at the policy its consistent read sees. A pending
+link rotates only through that exchange, which commits its link. An earlier link, a link that
+has prepared its release, and a chat session lifecycle take no replacement there and are never
+rotated.
+
+A cut is **in force** when every enforcement record that was open when it committed, its own
+included, has been removed or carries `enforcedRevision` at or above the cut's revision, and every
+decision-only principal is served at R'. A record opened after the commit never holds a cut back,
+and no record waits on any cut's answer, so no wait is circular. One stalled record keeps every
+later cut in its space pending. A cut whose commit is confirmed and whose boundary is not
+confirmed by its deadline answers `executed` with its pending conditions. A cut whose commit is
+not confirmed answers `unknown` (§15.8).
+
 Revocation of a credential is deny-new: it refuses new connects and drops no connection. Only a
 verified eviction ends a live connection.
 
 A pure widening releases the replacement credential at once, without evicting the superseded
-connection. Every other change cuts at once, like a revocation: a narrowing, and a mixed change
+connection. A membership end releases no replacement at once: a principal it only widens is issued
+at its next exchange (below). Every other change cuts at once, like a revocation: a narrowing, and a mixed change
 such as a `set` that swaps one value for another. The authority releases the replacement
 credential only after the change is committed, the superseded `cred.` rows read revoked (§10),
 eviction of their connections is verified and both read steps above are verified. A revocation is
@@ -11077,6 +11236,56 @@ connection bound to that owner. It never governs a managed agent under that owne
 `operator` scoped host profile, which carries no person identity, is not a person connection. A
 change to a person's access reissues and, when it narrows, evicts each of those connections under
 this section.
+
+**Ending a membership.** Ending a person's membership is a narrowing that runs this
+section's boundary. Its commit writes the membership change and an end record in place of a rule,
+an audit record and a receipt, and raises the policy revision, so membership ends run one at a
+time. Its changed set is the person, every agent filed under the person's key, and every other
+principal that changes between R and R'. An agent is filed under the owner key its managed row
+names, whether or not its identity record exists yet. The person and those agents are a narrowing
+whatever R and R' say; this is the one exception to the rule above that an unchanged principal is
+not reissued or reconnected. Each lifecycle of the person, of those agents and of the person's
+chat sessions takes an enforcement record with no replacement and read-narrowed, so its root rows
+are revoked, its connections are evicted, and its `chathist_` consumers and the `dlv_` copies
+committed policy forbids are removed. For the person every copy is forbidden. Another principal
+whose lists narrow takes an ordinary record. One whose access only widens takes none and is issued
+at its next exchange. One whose only change is a decision is decision-only. Nothing about what an
+end narrows or widens refuses it, and the literal row budget never refuses it: a lifecycle whose
+replacement would not fit takes no replacement, and its next mint is refused as §15.4 states.
+
+In a space that is policy-enabled or has written the started mark of step 1 (§15.3), while a
+person's membership is not active, every issuance and connect path refuses the person,
+the agents filed under its key and its chat sessions before any other step. The paths are the
+exchange on the human and agent arms, a view bearer included; chat session open; the chat
+session's own root mint; the chat bearer route; and the callout, view profiles included. An owner
+key with no recorded membership is refused the same way. Each refusal is the path's ordinary one,
+and nothing is minted, rotated or stamped. Managed admission and link commit refuse the same
+agents. A root held in native service custody (§13.1) is outside this rule. A space that has
+never started step 1 is not bound by this rule and exchanges as before. The consistent read
+before release repeats the test. A path refused there, or at a link commit after its stamp,
+revokes every root row it staged in that request, whether or not its stamp landed.
+
+After its commit the end sweeps the root credential rows themselves, because an issuance can stage
+a root after the end's last read. Each pass reads every active root row whose holder's owner is
+the person's key, other than a service custody row. For each such row whose lifecycle has no open
+record it opens one, by a write that commits only while the person has no active membership and
+this end is the person's latest. A pass runs after the commit, each time one of the end's records
+or a record a pass skipped has its revocation acknowledged or is removed, and on every resume.
+When a pass runs after every record of the end has had its revocation acknowledged, and its read
+finds no such row and it opens nothing, it marks the end swept by one more write. That write
+reads the policy head it commits on. When that head shows the person with an active membership
+or a later end of the person, the write marks the end swept with no further read. Otherwise it
+reads the root rows again after that head, and again after the head a retry commits on, and marks
+the end swept only when that read finds no active root row filed under the person's key. A row
+that read finds whose lifecycle has no open record opens a record in place of the mark. A row
+whose lifecycle has an open record is skipped, and when the read finds only such rows no write
+is made. Either way the mark waits for the next pass. A pass that reads the person with an active
+membership, a first admission at step 1 included, or reads a later end of the person, opens
+nothing and marks the end swept, and the end's open records still run to completion. The sweep
+stops at readmission and at a later end of the same person, so no root staged after readmission
+is swept, and no end opens a record below a later readmission's revision. The end is in force
+only once its records are confirmed and it is marked swept. Nothing removed returns on
+readmission (§15.1).
 
 ### 15.6 Audit trail
 
@@ -11449,7 +11658,7 @@ or platform owner never reaches the evaluator. Every profile that carries their 
 forms keeps them: in an activated space the swap of §13.7 replaces the baseline wildcard with
 `resolve` plus one class `describe` row for each of `registry`, `auth`, `delivery`, `manager` and
 `artifacts`, and `tool-results` stays reachable only through the pinned forms its consent-redeemed
-callers hold (§13.19.1). No profile gains an `ep` row it does not already carry. The observer,
+callers hold (§13.19.1). The swap gives no profile an `ep` row it does not already carry. The observer,
 admin, `dm-reader`, `transfer-writer` and other profiles with no `ep` rows stay without them, and
 the `manager-caller` view keeps only its one pinned `describe` row. The registry lists a reserved
 endpoint with its ceiling-covered instance projection (§13.20), where an instance counts as covered
@@ -11575,6 +11784,158 @@ deployment MUST:
     evicted and reads over a full presence bucket TTL (§8) find no card for E; with a positively
     verified empty set, start that window at the fence.
 
+### 15.8 Cutting an agent
+
+`cut-agent` writes a cut (§15.2) and runs its boundary (§15.5). It is an untargeted, ephemeral
+command with a reply expected on the reserved `auth` endpoint, added by Revision 6 of
+`ai.cotal.auth`. No other interface writes a cut. Every client that offers one, a person's
+terminal or browser and an agent's tools included, sends this command over the caller's own
+credential, and every path stores the same rule and audit record apart from `id`, `author`, `at`
+and `createdAt`. A client MUST read the auth contract first. When the contract lacks
+`cut-agent`, the client stops and says that the space's auth service does not offer it. It MUST
+NOT write the cut another way.
+
+**Request row.** In a policy-enabled space every credential the user-auth callout mints from a
+ledger row of either kind carries `P.ep.one.auth.cut-agent.<owner>.<actor>.<uid>.*` on the `ep`
+rail, with no listing generation (§13.15, Appendix B). Observer, admin, `dm-reader`,
+`transfer-writer` and every other view, a chat session, a static credential, an open dev space
+and a space without policy carry no such row, and the broker refuses their publish.
+
+**Request.** `args` has this closed shape, and `same` is optional:
+
+```json
+{ "requestId": "<1 to 64 of [A-Za-z0-9_-]>", "agent": "ag_<26 base32>",
+  "action": "read" | "post" | "tags" | "access" | "manage" | "see" |
+            { "call": [...], "endpoint": [name, owner], "instanceId": "..." },
+  "which": <§15.1 selector>, "same"?: [<1 to 4 tag names>] }
+```
+
+`which` MUST select the kind the action targets (§15.1). A body that names `effect`, `who`,
+`author`, `authorOwner`, `reach`, `spaceOwnerTags` or `id` is `bad-request`. The authority builds
+the rule `{ v: 1, id, who: { kind: "agent", id: agent }, action, which, same?, effect: "may-not",
+author, authorOwner, reach, spaceOwnerTags, createdAt }`, with `author` the caller entity and
+`reach` and `spaceOwnerTags` as §15.1 sets them. This revision accepts `read`, `post`, `tags`,
+`access` and `manage`. It answers `unimplemented` for `see` and `call`, which a later revision
+accepts. The deadline is the envelope's `deadlineMs` (§13.3).
+
+**Caller.** The authority derives the caller entity from the credential the broker
+authenticated. No body field names it. A person is the owner of the interactive ledger row whose
+lifecycle is the caller's. An agent is the permanent ID whose identity record's current committed
+link is the caller's lifecycle (§13.1). Any other caller has no acting entity.
+
+**Order of checks.** The authority checks in this order, and the first check that fails answers:
+
+1. The body, the space state and the action. These answers do not depend on T.
+2. One snapshot at policy revision R of rules, tags, memberships, every recorded agent's identity
+   and chain records, the forbid-write marker, open intents and enforcement records (§15.5), and
+   the caller's receipt. A read that fails answers `unavailable` to every caller. A read that finds
+   no record is not a failure.
+3. The caller entity. A caller with none, and a retired caller, are refused.
+4. The cut routes of §15.2: a space owner acting as a person, an entity of T's recorded
+   `startChain`, a holder of `manage` over T, and T's owner acting as a person. When
+   T has no identity record, the start chain and owner routes fail, and `manage` is tested against
+   an agent with no tags and no owner. A caller with no route, a caller that is T and a caller whose
+   `startChain` contains T get one byte-identical refusal, whatever state T is in.
+5. The receipt (**Replay**, below).
+6. T: `not-found` when T was never recorded, and `failed-precondition` when T is revoked.
+7. Each exact non-channel reference in `which`: `not-found` for an agent or person never recorded
+   or an endpoint whose name is not bound, and `failed-precondition` for a revoked agent. A
+   channel name needs no channel.
+8. The checks of §15.5 and the check below, on R and on R', the policy that R plus the cut would
+   commit, then the boundary of §15.5.
+
+**A cut only removes access.** Before it commits, the authority MUST compare every governed
+principal X's decisions and lowered lists (§15.5) at R and at R', and refuse with `internal`,
+storing nothing, unless both checks hold for every X:
+
+1. **Narrowing.** Every decision allowed at R' is allowed at R. Every allow in the lowered lists
+   at R' is covered by one at R. Every deny at R stays at R'. The event actors and request rows at
+   R' are subsets of those at R.
+2. **Exactness.** Each decision removed at R' is a forbid loss, which a forbid applying to X
+   through X's `startChain` matches at R' (§15.3), or a cap loss: every grant that supplies it at
+   R supplies nothing at R', and at least one of them because its author, a contributing tag
+   writer, its represented owner or its spawner no longer holds the access, or because its author
+   is now forbidden `access` over X. Each allow at R that R' no longer covers is overlapped by a
+   deny of X at R', or is lowered only from grants that are cap losses, or is a pattern cap loss:
+   a pattern row whose supplying grant no longer holds the whole pattern at R', because its
+   author, tag writer, represented owner or spawner does not, or its author is forbidden `access`
+   over X. A narrower pattern compiled at R' in place of a wider row is covered by that row at R.
+   The loss may also be a payload cap loss: a foreign payload row (§15.4) lost because its name
+   left X's exact read rows while X keeps the chat read. Either every exact supplier of the name is
+   a cap loss as above, or X lost payload authority over the name because an exact source's
+   author, represented owner or spawner lost it at R', a tag writer on the subject side of that
+   source no longer holds the chat read, or its author is forbidden `access` over X. Any other
+   loss fails the check.
+
+The check compares sets, never counts, sizes or digests. A replacement minted at R' MUST equal
+the lowered lists the check computed for X at R'.
+
+**Answers.**
+
+| Case | Reply |
+| --- | --- |
+| Boundary confirmed | `ok: true`, `data: { requestId, ruleId, revision, state: "in-force", changed, affected, reissued, targetMissed }` |
+| Commit confirmed, boundary not confirmed by the deadline | `ok: false`, code `deadline-exceeded`, `outcome: "executed"`, detail `{ kind: "ai.cotal.access.cut-pending", ruleId, revision, waiting, targetMissed }` |
+| Commit not confirmed by the deadline | `ok: false`, code `deadline-exceeded`, `outcome: "unknown"`, no `cut-pending` detail |
+
+`revision` is R', the policy revision the commit set. `changed` says whether any principal's
+access changed. A cut that overlaps nothing any principal holds stores `changed: false` and waits
+as any other cut does. `affected` counts the changed principals, and `reissued` counts the
+lifecycles that got a replacement credential. `targetMissed` is `true` once a kick was
+acknowledged after the 3-second target (§15.5). `waiting` names each unmet condition and no
+other: `eviction`, `consumer`, `purge`, or `earlier-narrowing` while an enforcement record open
+at the commit is not confirmed. It never names another principal or lifecycle. A client MAY
+repeat a `deadline-exceeded` request with the same `requestId` and body.
+
+**Refusals.** A refusal stores nothing, carries `outcome: "not-executed"`, and carries the
+`ai.cotal.access.refused` entries of §15.2 with these clauses:
+
+| Cause | `code` | `clause` |
+| --- | --- | --- |
+| Malformed body, or a body naming a field the authority sets | `bad-request` | `15.1` |
+| A `see` or `call` cut | `unimplemented` | `15.1` |
+| The space is not policy-enabled, or step 1 of enablement has not completed its membership ends (§15.3) | `failed-precondition` | `15` |
+| The forbid-write marker is unset | `failed-precondition` | `15.3` |
+| A read of the snapshot fails | `unavailable` | `15.3` |
+| The caller has no acting entity | `permission-denied` | `15.1` |
+| The caller is retired: no active membership, a revoked identity record, or a lifecycle that is no longer its current link | `permission-denied` | `15.2` |
+| No route; the caller is T; T is in the caller's `startChain` | `permission-denied` | `15.2` |
+| T, or an exact `which` reference, was never recorded or is not bound | `not-found` | `15.1` |
+| T, or an exact `which` agent, is revoked | `failed-precondition` | `15.1` |
+| An affected principal's credential cannot fit (§15.4). For a forbid that does not fit, the message suggests a pattern cut | `resource-exhausted` | `15.4`, `15.5` |
+| The credential modes of an affected principal cannot be verified | `failed-precondition` | `15.5` |
+| The policy revision moved three times | `conflict` | `15.5` |
+| The same caller and `requestId` with a different input | `conflict` | `15.2`, plus `{ kind: "ai.cotal.access.request-conflict" }` |
+| The check that a cut only removes access fails | `internal` | `15.5` |
+
+**Receipts.** A committed cut stores one receipt, atomically with its rule and audit record
+(§15.6), in the closed shape `{ v: 1, caller, requestId, inputDigest, target, ruleId, revision,
+changed, affected, reissued, lifecycles, decisionOnly, waitsFor, at }`. `caller` is the caller
+entity and `target` is T. `inputDigest` is the SHA-256 of the RFC 8785 form of the body without
+`requestId`. `revision` is R'. `lifecycles` lists the lifecycles whose enforcement records the
+cut opened or extended, `decisionOnly` the principals whose only change is a decision, and
+`waitsFor` the lifecycle of every other enforcement record open at R. A receipt is keyed within
+the space by the caller entity and `requestId`, and is kept in the same store as the records of
+§15.1. Only the space authority writes or reads receipts, and no agent, endpoint, observer, admin
+or host profile holds a grant on them. The authority keeps a receipt for at least the deployment's
+receipt retention period after the cut is in force. After that, a request with the same
+`requestId` runs as new and can store a second rule.
+
+**Replay.** After step 4, a request with the same caller entity, `requestId` and `inputDigest`
+gets the stored outcome with the current enforcement state, `in-force` or `executed` with
+`cut-pending`, and writes nothing. A caller that no longer passes a route gets the step 4
+refusal. A different `inputDigest` is `conflict`. While an admission with that `requestId` is in
+progress, the authority waits until the deadline, reads again, and answers from the receipt if it
+has landed, else `deadline-exceeded` with `unknown`. With no receipt and no admission in progress,
+the request runs as new. The receipt is this command's only replay key: the authority MUST NOT
+answer a `cut-agent` request from a result kept by the envelope `id` alone (§13.8).
+
+**Duplicates.** Each new `requestId` stores its own rule and audit record, even for an identical
+cut by the same caller. No caller learns another caller's rule id. Reissue for several cuts on the
+same lifecycle coalesces through its enforcement record (§15.5).
+
+A later revision defines the commands that read and remove a cut (§15.2).
+
 ---
 
 ## Appendix A: Reference implementation map
@@ -11655,6 +12016,9 @@ narrows the Observer and Admin rows for a governed person.
   the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the five
   `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
   rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24)
+- in a policy-enabled space, minted by the user-auth callout from a ledger row of either kind
+  (§13.15): `P.ep.one.auth.cut-agent.<owner>.<actor>.<uid>.*`, the `cut-agent` request (§15.8). A
+  chat session, a view and a static mint hold none
 - endpoint request forms per minted capability (§13.9): every agent gets the baseline set
   (`describe` on all endpoints, which in a space where `see` is activated is the fixed set of §13.7;
   the delivery endpoint's durable join/leave/list commands;
@@ -12083,6 +12447,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| `<date>` | **Cutting an agent (§10, §13.15, §13.24, §15, §15.1, §15.2, §15.3, §15.5, §15.7, §15.8, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `cut-agent`, which writes a cut on one agent and runs the §15.5 boundary, with a receipt, replay and a fixed refusal table; it answers `unimplemented` for `see` and `call`. A cut's ordinary writers are a space owner and T's owner, each acting as a person. T's owner reads every cut on T. An agent's chain is kept in a create-only chain record. The policy boundary gains a durable issuance intent, enforcement records that recovery resumes, and an in-force rule over every record open at the commit. Fenced exchanges and chat session routes answer 503 with `Retry-After`. Ending a membership runs the boundary, revokes the person's, its agents' and its chat sessions' credentials, and admits none of them until readmission; step 1 of enablement does the same for owners without an active membership. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |
