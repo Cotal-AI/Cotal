@@ -251,6 +251,39 @@ cell("S9", "an accessor is not a starter field and is never called", 4, (ok) => 
   ok(() => assert.equal(calls, 0));
 });
 
+cell("S10", "a Proxy is not a starter and no trap runs", 10, (ok) => {
+  let trapCalls = 0;
+  const counted = <A extends unknown[], R>(trap: (...args: A) => R) => (...args: A): R => { trapCalls++; return trap(...args); };
+  const datum = (value: string): PropertyDescriptor => ({ value, enumerable: true, configurable: true, writable: true });
+  const reported = (key: string | symbol): string | undefined => (key === "kind" ? "agent" : key === "id" ? goodAgent : undefined);
+  const target: object = {};
+  const masquerade = new Proxy(target, {
+    getPrototypeOf: counted(() => Object.prototype),
+    setPrototypeOf: counted(() => false),
+    isExtensible: counted(() => true),
+    preventExtensions: counted(() => false),
+    getOwnPropertyDescriptor: counted((_target: object, key: string | symbol) => { const value = reported(key); return value === undefined ? undefined : datum(value); }),
+    defineProperty: counted(() => false),
+    has: counted((_target: object, key: string | symbol) => reported(key) !== undefined),
+    get: counted((_target: object, key: string | symbol) => reported(key)),
+    set: counted(() => false),
+    deleteProperty: counted(() => false),
+    ownKeys: counted(() => ["kind", "id"]),
+  });
+  ok(() => readsStarter(ownRecord()));
+  ok(() => refuses(masquerade, notRecord));
+  ok(() => assert.equal(trapCalls, 0));
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  ok(() => refuses(revoked.proxy, notRecord));
+  ok(() => assert.throws(() => Object.getPrototypeOf(revoked.proxy), TypeError));
+  ok(() => assert.equal(Object.getPrototypeOf(masquerade), Object.prototype));
+  ok(() => assert.deepEqual(Reflect.ownKeys(masquerade), Reflect.ownKeys(ownRecord())));
+  ok(() => assert.deepEqual(Object.getOwnPropertyDescriptors(masquerade), Object.getOwnPropertyDescriptors(ownRecord())));
+  ok(() => assert.deepEqual(Reflect.ownKeys(target), []));
+  ok(() => assert.ok(trapCalls > 0));
+});
+
 console.log(`ISSUED SPACE SMOKE (${passed} passed, ${failed} failed)`);
 emitSentinel({ passed, failed });
 if (failed) process.exitCode = 1;

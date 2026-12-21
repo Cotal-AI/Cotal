@@ -17,6 +17,7 @@
  * run/program/journal records and the registration-policy records are the wrong place for a
  * record whose whole point is that the driver cannot influence it.
  */
+import { types } from "node:util";
 import type { JetStreamManager, StreamConfig } from "@nats-io/jetstream";
 import type { KV, Kvm } from "@nats-io/kv";
 import { parseAgentUid } from "./agent-identity.js";
@@ -161,6 +162,7 @@ function isStarterId(kind: "agent" | "person", id: unknown): id is string {
 
 function isPlainRecord(value: unknown): value is object {
   if (value === null || typeof value !== "object") return false;
+  if (types.isProxy(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
 }
@@ -172,8 +174,13 @@ function starterField(raw: object, key: "kind" | "id"): unknown {
   return descriptor.value;
 }
 
-/** Reads the starter from its own property descriptors only, so nothing inherited, hidden or
- *  computed can stand in for `kind` or `id`, and no getter runs. */
+/** Reads the starter with no caller code running, and from its own data only. It refuses a
+ *  non-object; then a Proxy, detected with `types.isProxy`, which runs no trap; then a prototype
+ *  other than `Object.prototype` or null; then any own key, string or symbol, other than `kind`
+ *  and `id`; then a `kind` or `id` that is not an own enumerable data property. It returns a new
+ *  frozen record of those two values. A built-in object that is not a Proxy, whose prototype was
+ *  reset to `Object.prototype` or null and which carries only own data `kind` and `id`, reads like
+ *  the plain record it presents: no caller code runs, and the result equals its own data. */
 function starterSnapshot(value: unknown): RunStarter {
   if (!isPlainRecord(value)) throw new Error("admission starter must be a plain record");
   for (const key of Reflect.ownKeys(value)) if (key !== "kind" && key !== "id") throw new Error(`admission starter carries an unsupported field ${String(key)}`);
