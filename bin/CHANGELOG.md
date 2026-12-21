@@ -1,5 +1,24 @@
 # cotal-ai
 
+## 0.216.0
+
+### Patch Changes
+
+- 0814377: On a Linux app package, `cotal update` now reads the updater's run files whole, so a run file the system hands over in parts reads as the whole file. Each run file and the last-installed record go through one read bounded at 4096 bytes. The command says installs are paused only when the reported run was refused for that reason or the last-installed record is damaged.
+- Updated dependencies [0814377]
+- Updated dependencies [e870dff]
+  - @cotal-ai/cli@0.216.0
+  - @cotal-ai/auth@0.216.0
+  - @cotal-ai/connector-core@0.216.0
+  - @cotal-ai/manager@0.216.0
+  - @cotal-ai/delivery@0.216.0
+  - @cotal-ai/registry@0.216.0
+  - @cotal-ai/runtime@0.216.0
+  - @cotal-ai/core@0.216.0
+  - @cotal-ai/owner-session@0.216.0
+  - @cotal-ai/seat@0.216.0
+  - @cotal-ai/workspace@0.216.0
+
 ## 0.215.0
 
 ### Minor Changes
