@@ -1,15 +1,8 @@
 /**
  * Put a split folder's delivery record back on the process that serves it.
  *
- * A release before the controller fence stopped a controller-owned delivery daemon as a plain
- * local process and started a plain one in its place, so the stack's delivery instance record kept
- * naming the process the fence had stopped while the plain record named the daemon that serves.
- * The cut that made that state does not run again, and nothing else repairs it, so the reconcile
- * pass of `cotal update` carries this step over the local roots it already works over.
- *
- * WHERE IT RUNS is decided at its one call site in update.ts, in a comment beside the call: the
- * reconcile pass, not the `--self` returns that find nothing newer, and not Windows. Nothing in
- * this file widens that, and the docs and the changeset say the same reach.
+ * The reconcile pass of `cotal update` carries this step over its local roots. It does not run on
+ * Windows or on the `--self` returns that find nothing newer.
  *
  * It acts only after reading a gone stack delivery member, a matching live plain-process pin and
  * this machine's stack registration for the same broker, then reading all three again under the

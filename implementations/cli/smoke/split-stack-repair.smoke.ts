@@ -1,33 +1,12 @@
 /**
  * `cotal update` puts a split folder's delivery record back on the process that serves it.
  *
- * THE DEFECT THIS SUITE EXISTS TO CATCH. A release before the controller fence stopped a
- * controller-owned delivery daemon as a plain local process and started a plain one in its place,
- * so the stack's delivery instance record kept naming the process the fence had stopped while the
- * plain record named the daemon that serves. In that state bare `status` reads the responder as
- * gone while `status --components` reads it serving, `cotal up` refuses, and `cotal down` refuses.
- * The cut that made the state does not run again, so nothing repaired a folder already split.
+ * The fixture starts the product's stack and makes the split with
+ * `stopLocalProcess(DELIVERY_PROCESS, ctx)`, then
+ * `ensureDelivery({ space, server, open: !spaceAuth })`. Every update runs with `--space` and a
+ * product Manager.
  *
- * THE FIXTURE MAKES THE STATE THE WAY THAT RELEASE MADE IT, with the two library calls its fence
- * made, in its order: `stopLocalProcess(DELIVERY_PROCESS, ctx)` on a stack `cotal up` started, then
- * `ensureDelivery({ space, server, open: !spaceAuth })`.
- *
- * WHICH PATH THE CELLS DRIVE. Every `cotal update` here is run with `--space`, so it takes the
- * command's reconcile pass, which is the one path the repair step runs on. The suite grades no
- * other path: `cotal update --self` returning with no newer version never reaches the step, and
- * the Windows return sits above it on a platform the cut that makes this state never ran on.
- *
- * THE MANAGER IS THE PRODUCT'S OWN. `space create` plus `up -d` starts the broker, the delivery
- * member and a real Manager under the service controller, the route
- * implementations/cli/smoke/spawn-folder-live.smoke.ts uses for the stack it then asks over the
- * mesh. An earlier revision of this suite stood a sleeping process in for the Manager and the
- * update never reached the repair: the continuity check asks the Manager for its status over the
- * mesh at update-continuity.ts:467 and throws at :476 when nothing answers a pinned instance, which
- * fails the whole update at :149 before the extension pass and the repair step. A stand-in that
- * answered those calls would be a second implementation of the Manager, and the suite would be
- * grading the stand-in, so the product's own Manager runs instead.
- *
- * THE CONTROLS ARE IN THE CELLS. The repair cell requires the split state before it grades the
+ * The repair cell requires the split state before it grades the
  * update, so a green cell cannot come from a folder that was never split. The lock cell holds the
  * root's whole-stack lock through the product's own `acquireStackOperationLock`, which is what a
  * concurrent `cotal down` holds. It requires the repair to decline without changing the plain
@@ -35,7 +14,7 @@
  * same folder. The extension-pass checks prove the update reached the gate behind which the repair
  * runs. A line from the step itself proves the step ran.
  *
- * EACH CELL STOPS THE STACK IT STARTED AND PROVES IT. The teardown reads every pid the stack
+ * Each cell stops the stack it started and proves it. The teardown reads every pid the stack
  * recorded, from the journal member row and the member's instance record, never from a program
  * name or an argument pattern, and ends every one that outlived `cotal down` by that exact recorded
  * pid. It reports what it had to signal either way. It fails its own cell when a process survives
@@ -43,7 +22,7 @@
  * `cotal down` that did not exit 0. Every cell therefore has to leave its folder in a state `down`
  * can stop, which a split folder is not.
  *
- * NOT COVERED HERE: the path where the plain daemon stops and the member start then fails. No
+ * The path where the plain daemon stops and the member start then fails is not covered. No
  * entry point reaches it without changing product code or planting a record the product never
  * writes, so the restore it runs is unproven by this suite.
  *
