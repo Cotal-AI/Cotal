@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       linux_package_update:
-        description: 'Update an installed Linux .deb from N to N+1 through its system worker, with a running service, Manager and seat (dispatch only)'
+        description: 'Update an installed Linux .deb and .rpm from N to N+1 through their system worker, with a running service, Manager and seat (dispatch only)'
         type: boolean
         default: false
       updater_fixture_head:
@@ -1449,7 +1449,7 @@ jobs:
           cache: pnpm
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install Linux webview, tray and repository build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev apt-utils gnupg
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev apt-utils gnupg rpm createrepo-c
       - run: pnpm install --frozen-lockfile
       - name: Choose N and N+1
         id: versions
@@ -1486,8 +1486,9 @@ jobs:
             pnpm --filter @cotal-ai/seat build:native
             pnpm --filter cotal-ai seeded-connectors
             pnpm --dir desktop prepare:runtime
-            pnpm --dir desktop exec tauri build --bundles deb --config "$config"
-            cp "desktop/src-tauri/target/release/bundle/deb/Cotal_${version}_amd64.deb" "$RUNNER_TEMP/proof/packages/"
+            pnpm --dir desktop exec tauri build --bundles deb,rpm --config "$config"
+            cp "desktop/src-tauri/target/release/bundle/deb/Cotal_${version}_amd64.deb" \
+              "desktop/src-tauri/target/release/bundle/rpm/Cotal-${version}-1.x86_64.rpm" "$RUNNER_TEMP/proof/packages/"
           done
       - name: Sign the loopback repository holding N+1, then drop the key
         env:
@@ -1495,7 +1496,8 @@ jobs:
         run: |
           set -euo pipefail
           trap 'rm -rf -- "$GNUPGHOME"' EXIT
-          bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/proof/repository" "$RUNNER_TEMP/proof/packages/Cotal_${TARGET}_amd64.deb"
+          bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/proof/repository" \
+            "$RUNNER_TEMP/proof/packages/Cotal_${TARGET}_amd64.deb" "$RUNNER_TEMP/proof/packages/Cotal-${TARGET}-1.x86_64.rpm"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-update-inputs
@@ -1510,9 +1512,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        format: [deb, rpm]
         route: [timer, cli, app]
     env:
       COTAL_TELEMETRY: 'off'
+      PROOF_FORMAT: ${{ matrix.format }}
       PROOF_ROUTE: ${{ matrix.route }}
       PROOF_SOURCE: ${{ needs.package-update-build.outputs.source }}
       PROOF_TARGET: ${{ needs.package-update-build.outputs.target }}
@@ -1529,16 +1533,10 @@ jobs:
         with:
           name: package-update-inputs
           path: ${{ runner.temp }}/proof
-      - name: Prepare the disposable user manager, package dependencies and loopback participant
+      - name: Fetch the broker and build the loopback participant
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          sudo loginctl enable-linger "$USER"
-          sudo systemctl start "user@$(id -u).service"
-          printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$(id -u)" "$(id -u)" >> "$GITHUB_ENV"
-          sudo apt-get -qq update
-          dependencies=$(dpkg-deb -f "$RUNNER_TEMP/proof/packages/Cotal_${PROOF_SOURCE}_amd64.deb" Depends)
-          if [[ -n "$dependencies" ]]; then sudo env DO_NOT_TRACK=1 COTAL_TELEMETRY=off apt-get -qy satisfy "$dependencies"; fi
           mkdir -p "$RUNNER_TEMP/nats" && cd "$RUNNER_TEMP/nats"
           archive=nats-server-v2.14.0-linux-amd64
           curl -fsSLO --retry 3 "https://github.com/nats-io/nats-server/releases/download/v2.14.0/$archive.tar.gz"
@@ -1551,19 +1549,62 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           pnpm install --frozen-lockfile --child-concurrency=2
           pnpm --filter @cotal-ai/auth... --workspace-concurrency 3 build
+      - name: Prepare the disposable user manager and package dependencies
+        if: matrix.format == 'deb'
+        run: |
+          set -euo pipefail
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$(id -u)" "$(id -u)" >> "$GITHUB_ENV"
+          sudo apt-get -qq update
+          dependencies=$(dpkg-deb -f "$RUNNER_TEMP/proof/packages/Cotal_${PROOF_SOURCE}_amd64.deb" Depends)
+          if [[ -n "$dependencies" ]]; then sudo env DO_NOT_TRACK=1 COTAL_TELEMETRY=off apt-get -qy satisfy "$dependencies"; fi
+      # The .rpm is installed and moved on Fedora, in a container whose PID 1 is systemd, with the runner's own user (same uid)
+      # and its user manager. The checkout, the inputs, Node and the broker are the runner's, mounted at the same paths.
+      - name: Start a Fedora container with systemd as PID 1, its user manager and package dependencies
+        if: matrix.format == 'rpm'
+        run: |
+          set -euo pipefail
+          uid=$(id -u)
+          node_bin=$(dirname "$(readlink -f "$(command -v node)")")
+          nats_bin=$(dirname "$(command -v nats-server)")
+          cat > "$RUNNER_TEMP/Containerfile" <<EOF
+          FROM docker.io/library/fedora:44
+          RUN dnf install -y systemd dbus-broker polkit sudo python3 procps-ng util-linux && dnf clean all
+          RUN useradd --uid $uid --create-home --groups systemd-journal $USER \
+            && printf '%s ALL=(ALL) NOPASSWD: ALL\n' $USER > /etc/sudoers.d/proof && chmod 440 /etc/sudoers.d/proof
+          CMD ["/sbin/init"]
+          EOF
+          sudo podman build -q -t cotal-proof-fedora -f "$RUNNER_TEMP/Containerfile" "$RUNNER_TEMP"
+          sudo podman run -d --name proof --systemd=always \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -v "$(dirname "$node_bin"):$(dirname "$node_bin"):ro" \
+            cotal-proof-fedora
+          state=$(sudo timeout 180 podman exec proof systemctl is-system-running --wait || true)
+          [[ $state == running || $state == degraded ]] || { echo "the container's systemd did not start" >&2; exit 1; }
+          sudo podman exec proof loginctl enable-linger "$USER"
+          sudo podman exec proof systemctl start "user@$uid.service" || { echo "the user manager did not start" >&2; exit 1; }
+          # N's requirements are resolved by the proof's own dnf install of N.
+          {
+            for name in GITHUB_ACTIONS GITHUB_EVENT_NAME RUNNER_ENVIRONMENT RUNNER_TEMP GITHUB_WORKSPACE HOME USER DO_NOT_TRACK \
+              COTAL_TELEMETRY PROOF_FORMAT PROOF_ROUTE PROOF_SOURCE PROOF_TARGET; do printf '%s=%s\n' "$name" "${!name}"; done
+            printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$uid" "$uid"
+            printf 'PATH=%s:%s:/usr/sbin:/usr/bin:/sbin:/bin\n' "$node_bin" "$nats_bin"
+          } > "$RUNNER_TEMP/proof.env"
       - name: Move N to N+1 through the system worker and read the uptake
         run: |
           set -uo pipefail
           umask 077
           # The fixture's broker, auth and claim lines carry ids; they stay in a private file, and only the receipt prints.
           status=0
-          node --import tsx scripts/linux-package-update-proof.mjs > "$RUNNER_TEMP/private-proof.log" 2>&1 || status=$?
+          run=(node --import tsx scripts/linux-package-update-proof.mjs)
+          if [[ $PROOF_FORMAT == rpm ]]; then run=(sudo podman exec --user "$USER" --workdir "$GITHUB_WORKSPACE" --env-file "$RUNNER_TEMP/proof.env" proof "${run[@]}"); fi
+          "${run[@]}" > "$RUNNER_TEMP/private-proof.log" 2>&1 || status=$?
           cat "$RUNNER_TEMP/package-update-evidence/receipt.md"
           exit "$status"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: package-update-proof-${{ matrix.route }}
+          name: package-update-proof-${{ matrix.route }}${{ matrix.format == 'rpm' && '-rpm' || '' }}
           path: ${{ runner.temp }}/package-update-evidence/
           if-no-files-found: warn
           retention-days: 7
