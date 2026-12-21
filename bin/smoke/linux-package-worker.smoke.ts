@@ -299,7 +299,9 @@
  *  W127: SIGTERM during the install writes nothing new: the record stays running at install, changed maybe; control: an install
  *      that fails there ends failed install, changed maybe, as before;
  *  W128: a run that ended on its own is not overwritten: exactly one ended write of its file; control: a check that succeeds;
- *  W129: `enable` stopped while it waits writes no run file; W2 is its control.
+ *  W129: `enable` stopped while it waits writes no run file; W2 is its control;
+ *  W130: a check stopped by SIGTERM at stage check, held in its `apt-get update`, ends failed stopped at check, exit 143, with no
+ *      download; control: the same check with no hold ends newer-available.
  * The deb install through apt-get, its lock wait and its Pre-Invoke hook (bin/smoke/linux-package-worker.predictions.md, which
  * gives each cell's lines as literals). STANDIN_LOCK (frontend or inner) and STANDIN_LOCK_FOR make the stand-in apt-get print the
  * lines apt prints when the dpkg lock stays held past its wait, or go on when it is released in time; nothing sleeps that long.
@@ -352,7 +354,7 @@ const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const HOOK = join(repo, "desktop/src-tauri/installers/linux-update/package-update-pre-invoke");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 134;
+const EXPECTED_CELLS = 135;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -439,7 +441,10 @@ case $name in
     printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0 ;;
   apt-get)
     case " $* " in
-      *" update "*) exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
+      *" update "*)
+        # W130: hold at stage check while /run/hold-update exists, after saying so.
+        if [[ -e /run/hold-update ]]; then : > /run/standin-updating; while [[ -e /run/hold-update ]]; do sleep 0.1; done; fi
+        exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
       *" download cotal="*)
         if [[ -n ${"$"}{STANDIN_DASH_NAME:-} ]]; then : > "-cotal_${"$"}{candidate}_amd64.deb"; else : > "cotal_${"$"}{candidate}_amd64.deb"; fi
         printf 'download\n' >> /run/standin.events
@@ -868,6 +873,7 @@ const names = {
   w127: "SIGTERM during the install writes nothing new: the record stays running at install, changed maybe",
   w128: "a run that recorded its own end is written ended exactly once",
   w129: "enable stopped while it waits writes no run file",
+  w130: "a check stopped by SIGTERM at stage check records failed stopped at check",
   w103: "with no install lock before the run, the one narrowing comes after the open",
   w101: "a descriptor a non-root user opened before the narrowing makes a check wait, and it takes the lock only after that holder ends",
   w107: "a deb install with no dpkg lock goes through apt-get, its lock wait and its hook, and ends installed",
@@ -2208,6 +2214,20 @@ try {
     ownEnd("own_end_never_overwritten", r.status, read, ` ended_writes=${writes} control_ended_writes=${controlWrites}`);
     return r.status === 1 && ended(read, "failed", "network", "check", "no") && writes === 1 && c.status === 0 && controlWrites === 1 &&
       ended(runFile(box, control), "newer-available", null, "check", "no");
+  });
+  inBoxWhy(names.w130, box => {
+    if (shell(box, ": > /run/hold-update").status !== 0) return "the check could not be held";
+    const id = runId(), e0 = eventsNow(box);
+    if (!startWorker(box, "check", id) || !waitFor(box, "[ -e /run/standin-updating ]", 600)) return "the run did not reach stage check";
+    if (!signalGroup(box, "TERM")) return "the signal could not be sent";
+    const exit = bgExit(box), file = runFile(box, id);
+    shell(box, "rm -f /run/hold-update");
+    const downloads = count(eventsNow(box), "download") - count(e0, "download");
+    const control = runId();
+    const c = work(box, "check", control);
+    const controlNewer = c.status === 0 && ended(runFile(box, control), "newer-available", null, "check", "no");
+    ownEnd("own_end_term_at_check", exit, file, ` downloads=${downloads} control_newer=${controlNewer ? 1 : 0}`);
+    return exit === 143 && ended(file, "failed", "stopped", "check", "no") && downloads === 0 && controlNewer;
   });
   inBoxWhy(names.w129, box => {
     if (!holdLock(box)) return "the lock could not be held";
