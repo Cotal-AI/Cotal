@@ -1282,6 +1282,21 @@ jobs:
           cd desktop/src-tauri/target/release/bundle
           digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
           [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      # An interrupted publication may already hold these packages. They are fetched here, with the storage credentials
+      # and no signing material, so the build can keep the same bytes rather than meet them as a conflict.
+      - name: Fetch the published Linux packages
+        if: steps.latest.outputs.latest == 'true'
+        env:
+          COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
+          COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm
+          bash desktop/scripts/fetch-published-rpms.sh "$RUNNER_TEMP/published-rpm" desktop/src-tauri/target/release/bundle/rpm/*.rpm
       - name: Sign the Linux repository with the signing subkey only
         if: steps.latest.outputs.latest == 'true'
         env:
@@ -1297,6 +1312,8 @@ jobs:
           mkdir -m 700 "$GNUPGHOME"
           printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/linux-repository-public.asc"
           bash desktop/scripts/check-linux-signing-subkey.sh "$RUNNER_TEMP/linux-repository-public.asc" "$COTAL_LINUX_REPO_SIGNING_FINGERPRINT" <<< "$SIGNING_SUBKEY"
+          COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS="$RUNNER_TEMP/published-rpm" \
+          COTAL_LINUX_REPOSITORY_PINNED_KEY="$RUNNER_TEMP/linux-repository-public.asc" \
           bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/linux-repository" \
             desktop/src-tauri/target/release/bundle/deb/*.deb desktop/src-tauri/target/release/bundle/rpm/*.rpm
       - name: Publish the Linux repository

@@ -5,7 +5,8 @@
 #     Verifies the bucket against the last released packages, those of the GitHub Latest tag in COTAL_LINUX_RELEASE_TAG: the
 #     signed index serves that version, the signed APT and RPM metadata verify with the pinned key,
 #     list exactly these packages by digest, and the pool holds those bytes. Then prints refresh=true when less than the
-#     margin of validity is left, refresh=false otherwise. Any mismatch, or metadata already expired, stops the run.
+#     margin of validity is left, refresh=false otherwise. Any mismatch, or metadata already expired, stops the run, except
+#     that COTAL_LINUX_REPOSITORY_ALLOW_EXPIRED=true lets expired metadata through to every other check and then refresh=true.
 #   extend <work-dir> <pinned-public-key.asc>
 #     Re-signs the Release that check verified with a new Date and Valid-Until and nothing else changed, using the signing
 #     subkey in GNUPGHOME, and writes Release, Release.gpg and InRelease last, each read back. RPM metadata has no expiry and
@@ -30,6 +31,9 @@ mode=$1 work=$2 pinned=$3
 bucket=${COTAL_LINUX_REPOSITORY_BUCKET:-}
 endpoint=${COTAL_LINUX_REPOSITORY_ENDPOINT:-}
 [[ -n $bucket && $endpoint == http*://* && -d $work ]] || usage
+# Set to true only by an operator's dispatch; a scheduled run never sets it.
+allow_expired=${COTAL_LINUX_REPOSITORY_ALLOW_EXPIRED:-false}
+[[ $allow_expired == true || $allow_expired == false ]] || fail 'COTAL_LINUX_REPOSITORY_ALLOW_EXPIRED must be true or false.'
 gpg --batch --yes --dearmor --output "$work/pinned.gpg" "$pinned"
 
 s3() { aws --endpoint-url "$endpoint" s3api "$@"; }
@@ -49,7 +53,11 @@ verify_release() {
   (( date <= now + 300 )) || fail 'The published Release is dated in the future. Nothing was re-signed.'
   (( until - date >= VALIDITY_SECONDS - 60 && until - date <= VALIDITY_SECONDS + 60 )) \
     || fail 'The published Release is not valid for 14 days from its date. Nothing was re-signed.'
-  (( until > now )) || fail 'The published Release has expired. Nothing was re-signed; an operator must check the repository.'
+  if (( until <= now )); then
+    [[ $allow_expired == true ]] \
+      || fail 'The published Release has expired. Nothing was re-signed; an operator must check the repository.'
+    echo 'The published Release has expired; an operator allowed this run to re-sign it once every other check passes.'
+  fi
   printf '%s\n' "$(( until - now ))" > "$work/remaining"
 }
 
@@ -134,7 +142,11 @@ check() {
   verify_apt "$1"
   verify_rpm "$2"
   local remaining; remaining=$(cat "$work/remaining")
-  printf 'The published repository is the released one; its APT metadata is valid for %s more hours.\n' "$(( remaining / 3600 ))"
+  if (( remaining > 0 )); then
+    printf 'The published repository is the released one; its APT metadata is valid for %s more hours.\n' "$(( remaining / 3600 ))"
+  else
+    printf 'The published repository is the released one; its APT metadata expired %s hours ago.\n' "$(( -remaining / 3600 ))"
+  fi
   if (( remaining < MARGIN_SECONDS )); then echo 'refresh=true'; else echo 'refresh=false'; fi
 }
 

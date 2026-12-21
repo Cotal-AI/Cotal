@@ -135,7 +135,138 @@ SPEC
   rpm_source good "$arch"
   dnf -y "${dnf_opts[@]}" --setopt="system_cachedir=$root/good-cache" upgrade cotal
   test "$(rpm --root "$installroot" -q --queryformat '%{VERSION}' cotal)" = 1.0.1
+  mismatched_pair_refused "$package" "$arch" "${dnf_opts[@]}"
   rpm --root "$installroot" -e cotal
+  published_rpm_kept "$package" "$arch" "${dnf_opts[@]}"
+}
+
+# A rebuild keeps the package an interrupted publication left in the bucket when it is the same package signed by the
+# pinned key, and lists those bytes in its metadata; any other published package stops the build.
+published_rpm_kept() {
+  local package=$1 arch=$2 name=${1##*/} first=$root/good/rpm/$2/${1##*/} kept
+  shift 2
+  mkdir "$root/none" "$root/published" "$root/other" "$root/unsigned"
+  kept_build() { COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$1 COTAL_LINUX_REPOSITORY_PINNED_KEY=$root/cotal.asc bash "$builder" "$2" "$package"; }
+  # RPM 6 answers an unknown tag with empty output, so two empty answers would compare equal. Each pair must hold two digests.
+  digest_pair() {
+    local payload=PAYLOADDIGEST answer
+    rpm --querytags | grep -qx PAYLOADSHA256 && payload=PAYLOADSHA256
+    answer=$(rpm -qp --nosignature --queryformat "%{SHA256HEADER} %{$payload}" "$1")
+    [[ $answer =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] \
+      || { printf 'FAIL: control: no header and payload digests for %s: "%s"\n' "${1##*/}" "$answer" >&2; exit 1; }
+    printf '%s\n' "$answer"
+  }
+  digest_pair "$package" > /dev/null
+  sleep 1
+  kept_build "$root/none" "$root/fresh" > /dev/null
+  cmp -s "$first" "$root/fresh/rpm/$arch/$name" \
+    && { printf '%s\n' 'FAIL: control: a rebuild with no published package reproduced the first build byte for byte' >&2; exit 1; }
+  cp "$first" "$root/published/$name"
+  kept_build "$root/published" "$root/kept" | grep -Fx "Kept the published $name."
+  kept=$root/kept/rpm/$arch/$name
+  cmp "$first" "$kept"
+  # DNF checks each package against the digest the signed metadata lists, so this install fails unless it lists these bytes.
+  rpm --root "$installroot" -i "$root/rpmbuild/RPMS/$arch/cotal-1.0.0-1.$arch.rpm"
+  rpm_source kept "$arch"
+  dnf -y "$@" --setopt="system_cachedir=$root/kept-cache" upgrade cotal
+  test "$(rpm --root "$installroot" -q --queryformat '%{VERSION}' cotal)" = 1.0.1
+  rpm --root "$installroot" -e cotal
+  printf '%s\n' 'PASS: a rebuild keeps the published package signed by the pinned key, and DNF installs it from the new metadata'
+  cp "$root/rpmbuild/RPMS/$arch/cotal-1.0.0-1.$arch.rpm" "$root/other/$name"
+  rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name ${COTAL_LINUX_REPO_SIGNING_FINGERPRINT}!" --resign "$root/other/$name" > /dev/null
+  rpmkeys --dbpath "$root/rpmdb" --define '_pkgverify_level signature' --checksig "$root/other/$name" > /dev/null \
+    || { printf '%s\n' 'FAIL: control: the other package is not signed by the pinned key' >&2; exit 1; }
+  if kept_build "$root/other" "$root/other-build" > "$root/other.log" 2>&1; then
+    printf '%s\n' 'FAIL: a rebuild kept a published package with other contents' >&2; exit 1
+  fi
+  grep -Fx "The published $name is another package than this one. Nothing was built." "$root/other.log"
+  [[ ! -e $root/other-build ]]
+  cp "$root/bad/rpm/$arch/$name" "$root/unsigned/$name"
+  local signed_elsewhere fresh
+  signed_elsewhere=$(digest_pair "$root/unsigned/$name")
+  fresh=$(digest_pair "$package")
+  [[ $signed_elsewhere == "$fresh" ]] \
+    || { printf '%s\n' 'FAIL: control: the package signed by another key has other contents' >&2; exit 1; }
+  if kept_build "$root/unsigned" "$root/unsigned-build" > "$root/unsigned.log" 2>&1; then
+    printf '%s\n' 'FAIL: a rebuild kept a published package signed by another key' >&2; exit 1
+  fi
+  grep -Fx "The published $name is not signed by the pinned key. Nothing was built." "$root/unsigned.log"
+  [[ ! -e $root/unsigned-build ]]
+  printf '%s\n' 'PASS: a rebuild refuses a published package with other contents or another signer, and builds nothing'
+  two_key_pin_refused "$package" "$arch" "$name"
+  published_path_refused "$package"
+}
+
+# rpmkeys trusts every key in the pinned file, so a second key there would let its signer's package be kept. The build
+# refuses such a file before it reads any package.
+two_key_pin_refused() {
+  local package=$1 arch=$2 name=$3 two=$root/two-pinned.asc
+  { cat "$root/cotal.asc"; GNUPGHOME="$root/wrong" gpg --batch --armor --export "$wrong"; } > "$two"
+  [[ $(gpg --batch --with-colons --show-keys "$two" | awk -F: '$1 == "pub"' | wc -l) == 2 ]] \
+    || { printf '%s\n' 'FAIL: control: the two-key pin does not hold two public keys' >&2; exit 1; }
+  mkdir "$root/two-rpmdb" "$root/two-candidate" "$root/two-empty"
+  rpmkeys --dbpath "$root/two-rpmdb" --import "$two"
+  cp "$root/bad/rpm/$arch/$name" "$root/two-candidate/$name"
+  rpmkeys --dbpath "$root/two-rpmdb" --define '_pkgverify_level signature' --checksig "$root/two-candidate/$name" > /dev/null \
+    || { printf '%s\n' 'FAIL: control: an rpmdb holding the two-key pin refuses the second signer' >&2; exit 1; }
+  local candidate fresh
+  candidate=$(digest_pair "$root/two-candidate/$name")
+  fresh=$(digest_pair "$package")
+  [[ $candidate == "$fresh" ]] || { printf '%s\n' 'FAIL: control: the second signer signed other contents' >&2; exit 1; }
+  local dir
+  for dir in two-candidate two-empty; do
+    if COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$root/$dir COTAL_LINUX_REPOSITORY_PINNED_KEY=$two \
+      bash "$builder" "$root/$dir-build" "$package" > "$root/$dir.log" 2>&1; then
+      printf 'FAIL: a two-key pin built a repository from %s\n' "$dir" >&2; exit 1
+    fi
+    grep -Fx 'The pinned key file must hold exactly one public key.' "$root/$dir.log"
+    [[ ! -e $root/$dir-build ]] || { printf 'FAIL: a refused build left %s-build\n' "$dir" >&2; exit 1; }
+  done
+  printf '%s\n' 'PASS: a pinned key file with a second key is refused before any package, which that key would otherwise let in'
+}
+
+# Reconciling with the bucket needs the fetched packages; a path that is not a directory is refused, not read as empty.
+# Unreadable directories are refused too, but have no case here: these checks run as root, which reads a mode-000 directory.
+published_path_refused() {
+  local package=$1 path
+  mkdir "$root/published-empty"
+  COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$root/published-empty COTAL_LINUX_REPOSITORY_PINNED_KEY=$root/cotal.asc \
+    bash "$builder" "$root/published-empty-build" "$package" > /dev/null \
+    || { printf '%s\n' 'FAIL: control: an empty published directory does not build' >&2; exit 1; }
+  printf 'not a directory\n' > "$root/published-file"
+  for path in "$root/published-missing" "$root/published-file"; do
+    if COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$path COTAL_LINUX_REPOSITORY_PINNED_KEY=$root/cotal.asc \
+      bash "$builder" "$path-build" "$package" > "$path.log" 2>&1; then
+      printf 'FAIL: a published path that is not a directory built: %s\n' "$path" >&2; exit 1
+    fi
+    grep -Fx "The published packages directory is not a readable directory: $path" "$path.log"
+    [[ ! -e $path-build ]] || { printf 'FAIL: a refused build left %s-build\n' "$path" >&2; exit 1; }
+  done
+  printf '%s\n' 'PASS: a published path that is missing or a file is refused, and an empty directory builds'
+}
+
+# Upload order cannot close one window: a reader that fetches the next repomd.xml before its signature lands sees the
+# previous signature beside it. DNF must refuse that pair, and read the repository again once the signature lands.
+mismatched_pair_refused() {
+  local package=$1 arch=$2 window=$root/window/rpm/$2/repodata
+  shift 2
+  sleep 1
+  bash "$builder" "$root/next" "$package"
+  cp -a "$root/next" "$root/window"
+  cmp -s "$root/good/rpm/$arch/repodata/repomd.xml" "$window/repomd.xml" \
+    && { printf '%s\n' 'FAIL: control: the next build has the same repomd.xml, so there is no mismatched pair' >&2; exit 1; }
+  rpm_source next "$arch"
+  dnf -y "$@" --setopt="system_cachedir=$root/next-cache" makecache --repo cotal-test < /dev/null > /dev/null 2>&1 \
+    || { printf '%s\n' 'FAIL: control: DNF refused the next repository with its own signature' >&2; exit 1; }
+  cp "$root/good/rpm/$arch/repodata/repomd.xml.asc" "$window/repomd.xml.asc"
+  rpm_source window "$arch"
+  if dnf -y "$@" --setopt="system_cachedir=$root/window-cache" makecache --repo cotal-test > "$root/window.log" 2>&1; then
+    printf '%s\n' 'FAIL: DNF accepted a repomd.xml beside the previous signature' >&2; exit 1
+  fi
+  grep -Fi 'repomd.xml GPG signature verification error' "$root/window.log"
+  cp "$root/next/rpm/$arch/repodata/repomd.xml.asc" "$window/repomd.xml.asc"
+  dnf -y "$@" --setopt="system_cachedir=$root/window-cache" makecache --repo cotal-test
+  printf '%s\n' 'PASS: DNF refuses a repomd.xml beside the previous signature, and reads it once its own signature lands'
 }
 
 # rpmkeys --checksig checks only digests unless asked for the signature level, so an unsigned package passes it. Every check
