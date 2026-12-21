@@ -350,11 +350,54 @@ try {
     const namedRepair =
       restarted.err !== undefined &&
       /subject record tip 0 is behind this thread log's last acknowledgement 31/.test(restarted.err.message) &&
-      /restore the subject record to 31 or abandon this thread log/.test(restarted.err.message);
+      /restore the principal's complete event state from one consistent backup/.test(restarted.err.message) &&
+      /purge the agent's event channel and remove the principal's complete event-state directory/.test(restarted.err.message) &&
+      /Do not edit or remove either record alone/.test(restarted.err.message) &&
+      /there is no connector command that repairs this disagreement/.test(restarted.err.message) &&
+      wal2.pending === null &&
+      wal2.frontier.lastSubjectSeq === 31 &&
+      ep2.publishes.length === 0;
     const observed = restarted.err
       ? `start refused: ${restarted.err.message}`
       : `start accepted; close ${close?.err && /behind this thread's last acknowledgement/.test(close.err.message) ? "refused behind the acknowledgement" : "was not refused as expected"}; terminal published: ${ep2.publishes.length}`;
     c("recover:a-subject-record-BEHIND-its-thread-log-is-refused-at-start-with-a-REPAIR-path", namedRepair, observed);
+  });
+
+  await block("A SUBJECT RECORD AHEAD OF ITS THREAD LOG IS HEALTHY", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-ahead");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 31, duplicate: false }];
+    await em.pump();
+    await frontier.advance(32);
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const aheadFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: aheadFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    ep2.answers = [{ seq: 33, duplicate: false }];
+    const close = restarted.value ? await attempt(() => restarted.value!.closeRun({ timestamp: 99 })) : undefined;
+    c(
+      "recover:a-subject-record-AHEAD-of-its-thread-log-still-starts-and-closes-from-the-subject-tip",
+      restarted.err === undefined &&
+        close?.value === "run-a" &&
+        close.err === undefined &&
+        ep2.publishes.length === 1 &&
+        ep2.publishes[0]?.expectedLastSubjectSeq === 32,
+      { start: restarted.err?.message, close: close?.err?.message, returned: close?.value, publishes: ep2.publishes },
+    );
   });
 
   // ── A HALTED EMITTER REFUSES TO CLOSE ────────────────────────────────────────────────────────

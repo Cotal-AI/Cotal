@@ -429,6 +429,17 @@ export class AguiEmitter<T> {
     // recovery can republish a frozen frame, and a WAL whose expectation still came from its own
     // thread would republish against the wrong tip.
     await wal.bindSubjectFrontier(opts.subjectFrontier);
+    const subjectTip = wal.expectedTip;
+    const threadTip = wal.frontier.lastSubjectSeq;
+    if (subjectTip < threadTip)
+      throw new Error(
+        `event emitter for ${channel}: the principal subject record tip ${subjectTip} is behind this ` +
+          `thread log's last acknowledgement ${threadTip}. Refusing to start because the next frame ` +
+          `would be refused before publish. Stop the connector and either restore the principal's ` +
+          `complete event state from one consistent backup, or purge the agent's event channel and ` +
+          `remove the principal's complete event-state directory before restarting. Do not edit or ` +
+          `remove either record alone; there is no connector command that repairs this disagreement.`,
+      );
 
     const em = new AguiEmitter<T>(endpoint, wal, opts.source, opts.map, channel, wal.threadId, opts.onUnreadable);
     em.withholdPayloads = opts.withholdPayloads === true;
