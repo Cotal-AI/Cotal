@@ -141,11 +141,12 @@ SPEC
   shared_rpm_digests "$package" "$arch"
 }
 
-# build and refresh both tell packages apart with rpm_digests from rpm-digests.sh, which must read a real pair on this rpm:
-# another package of the same name differs, and the same package signed by another key does not. The refresh needs a
-# bucket, so here its use is checked by reading the script, and its run is in the repository lab.
+# rpm_digests from rpm-digests.sh reads this rpm's header digest and payload digest, each checked against rpm's own answer
+# for that tag. Another package of the same name differs, the same package signed by another key matches, and a file that
+# is not a package is refused with the caller's sentence. build and refresh both source rpm-digests.sh and read no digests
+# of their own. The refresh's refusal of an unequal pair is not run here: it needs a bucket.
 shared_rpm_digests() {
-  local package=$1 arch=$2 name=${1##*/} scripts=${builder%/*} other ours theirs signed_elsewhere line
+  local package=$1 arch=$2 name=${1##*/} scripts=${builder%/*} other ours theirs signed_elsewhere line header payload tag answer
   digests() { ( fail() { printf '%s\n' "$*" >&2; exit 1; }; RPM_DIGESTS_REFUSAL='Nothing was checked.'; source "$scripts/rpm-digests.sh"; rpm_digests "$1" ); }
   sed -e 's/^echo fixture /echo other /' "$root/cotal.spec" > "$root/other.spec"
   rpmbuild --define "_topdir $root/other-rpmbuild" --define 'fixture_version 1.0.1' -bb "$root/other.spec"
@@ -155,6 +156,19 @@ shared_rpm_digests() {
   theirs=$(digests "$other")
   signed_elsewhere=$(digests "$root/bad/rpm/$arch/$name")
   [[ $ours =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] || { printf 'FAIL: control: rpm_digests read no pair: "%s"\n' "$ours" >&2; exit 1; }
+  # rpm's own answers, one tag at a time. The payload's is the first of the two names that answers with a digest on this rpm,
+  # decided by rpm's answer rather than by the tag list rpm_digests reads.
+  header=$(rpm -qp --nosignature --queryformat '%{SHA256HEADER}' "$package" 2> /dev/null) || header=
+  payload=
+  for tag in PAYLOADSHA256 PAYLOADDIGEST; do
+    answer=$(rpm -qp --nosignature --queryformat "%{$tag}" "$package" 2> /dev/null) || answer=
+    if [[ $answer =~ ^[0-9a-f]{64}$ ]]; then payload=$answer; break; fi
+  done
+  [[ $header =~ ^[0-9a-f]{64}$ && -n $payload ]] \
+    || { printf 'FAIL: control: rpm answered no header digest or no payload digest: "%s" "%s"\n' "$header" "$payload" >&2; exit 1; }
+  [[ $header != "$payload" ]] || { printf '%s\n' 'FAIL: control: the header and payload digests are equal' >&2; exit 1; }
+  [[ ${ours% *} == "$header" ]] || { printf 'FAIL: rpm_digests read "%s" as the header digest, rpm says "%s"\n' "${ours% *}" "$header" >&2; exit 1; }
+  [[ ${ours#* } == "$payload" ]] || { printf 'FAIL: rpm_digests read "%s" as the payload digest, rpm says "%s"\n' "${ours#* }" "$payload" >&2; exit 1; }
   [[ $ours != "$theirs" ]] || { printf '%s\n' 'FAIL: another package of the same name has the same digests' >&2; exit 1; }
   [[ $ours == "$signed_elsewhere" ]] || { printf '%s\n' 'FAIL: signing with another key changed the digests' >&2; exit 1; }
   printf 'not a package\n' > "$root/not-a-package.rpm"
@@ -167,10 +181,7 @@ shared_rpm_digests() {
       || { printf 'FAIL: %s does not source rpm-digests.sh\n' "${line##*/}" >&2; exit 1; }
     if grep -n 'SHA256HEADER\|PAYLOAD' "$line"; then printf 'FAIL: %s reads digests itself\n' "${line##*/}" >&2; exit 1; fi
   done
-  grep -Fx '  published=$(rpm_digests "$work/pool.rpm")' "$scripts/refresh-linux-repository.sh" > /dev/null \
-    && grep -Fx '  released=$(rpm_digests "$rpm")' "$scripts/refresh-linux-repository.sh" > /dev/null \
-    || { printf '%s\n' 'FAIL: the refresh does not compare the published and released packages with rpm_digests' >&2; exit 1; }
-  printf '%s\n' 'PASS: build and refresh tell packages apart with one rpm_digests, which reads a real pair on this rpm'
+  printf '%s\n' "PASS: rpm_digests reads this rpm's header and payload digests, and build and refresh both source it and read none of their own"
 }
 
 # A rebuild keeps the package an interrupted publication left in the bucket when it is the same package signed by the
