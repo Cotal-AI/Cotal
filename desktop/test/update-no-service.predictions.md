@@ -83,3 +83,56 @@ In `bin/smoke/daemon-desktop-install.smoke.ts`:
 - The stopped-service status read (`:571-577`) has a receipt and still asks the service manager nothing.
 
 Cells B and C are unchanged.
+
+## Revision 2: one rule, install's own presence check (written before the change, not run)
+
+The bridge's own lstat list is gone. On Linux, a status read refused `NOT_RUNNING` now marks `installed: false` only when two
+things hold: it found no service receipt, and `nativeDaemonPresence(paths, home, observe)` answers `"absent"`. That function is
+install's own check:
+
+- its observe mode refuses while a service repair or source edit is unfinished, or while service-repair.lock is held by another
+  live process;
+- it refuses on a parked receipt, and while another live process holds the startup-recovery lock;
+- it answers present for a unit file at install's path;
+- otherwise it asks the user manager for the unit's LoadState: `not-found` is absent, any other answer is present, and a failed
+  read is unavailable.
+
+Anything but `"absent"`, a throw included, leaves the mark out. macOS and Windows still leave it out.
+
+Cell A (`bin/smoke/daemon-desktop-no-service.smoke.ts`) has 12 rows. The shared systemd fixture serves every row. A row with
+nothing set up names its unit for the fixture and sets `observeMissingUnit`, so LoadState reads `not-found` when no unit file
+exists.
+
+| Row | State | Expected |
+| --- | --- | --- |
+| A1 `status_no_receipt` | nothing set up, LoadState `not-found` | `NOT_RUNNING`, `detail` exactly `{ installed: false }` |
+| A2 `status_receipt` | a receipt; then the receipt plus the person's stop record | `{ installed: true }`; then `{ installed: true, stopped: "by-you" }` |
+| A3 `target_unresolved` | `resolveTarget` throws | no `detail` |
+| A4 `name_no_receipt` | `name`, no receipt | no `detail` |
+| A5 `unit_present` | no receipt, the unit file present | no `detail` |
+| A6 `parked_receipt` | no receipt, a parked receipt | no `detail` |
+| A7 `unit_folder_unreadable` | no receipt, the unit folder mode 000 | no `detail` |
+| A8 `unit_loaded` | no receipt, no unit file, LoadState `loaded` | no `detail` |
+| A9 `repair_lock_held` | nothing set up, LoadState `not-found`, service-repair.lock held by a live child | no `detail` |
+| A10 `load_state_read_fails` | nothing set up, the fixture refuses the unit read | no `detail` |
+| A11 `recovery_lock_held` | nothing set up, LoadState `not-found`, the startup-recovery lock held by a live child through the shipped `acquireLock` | no `detail` |
+| A12 `recovery_lock_stale` | A11 after that child has exited, its lock file left behind | `{ installed: false }` |
+
+The two locks are held by the shipped `acquireLock`, run in a child process that holds the lock until it is told to exit. A12's
+lock file names a dead owner, which `inspectLock` reads as stale, so it does not refuse. A stale lock is one nobody holds, and
+the other three absences say nothing is set up.
+
+`COUNT bridge_no_service rows=12 wrong=0`.
+
+In `bin/smoke/daemon-desktop-install.smoke.ts`:
+
+- The fixture there answers LoadState `loaded` for `cotal-daemon.service` unless `observeMissingUnit` is set. So the first
+  no-receipt status read (`:523-526`) would read the unit as present and leave the mark out. The cell sets `observeMissingUnit`
+  for that read, and the read still expects `{ installed: false }`.
+- That read now asks the user manager twice: once for the unit folder, once for LoadState (`unit-read`). So the operations
+  recorded before the second status read become `directory-read`, `unit-read`, `directory-read`, `directory-read`,
+  `linger-read`, `daemon-reload`, `enable`, `start`.
+- The stopped-service read (`:571-577`) has a receipt, so it still asks nothing.
+
+The ownership observation (`observeDesktopOwnership`) keeps its own path through `assertNoServiceRepair`'s observe mode, which
+does not change.
