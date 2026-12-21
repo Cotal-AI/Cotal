@@ -937,7 +937,7 @@ try {
   let acksHeld = 0;
   let acksLanded = 0;
   ackedNc.publish = (...a: unknown[]) => {
-    if (!String(a[0]).startsWith("$JS.ACK.")) return realAckedPublish(...a);
+    if (!String(a[0]).startsWith("$JS.ACK.") || !String(a[0]).includes(`.${taskDurable("ackedrole")}.`)) return realAckedPublish(...a);
     acksHeld++;
     setTimeout(() => { acksLanded++; realAckedPublish(...a); }, ACK_DELAY_MS);
   };
