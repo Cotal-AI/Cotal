@@ -12,11 +12,13 @@ async function naming(reg: LifecycleRegistry, run: Run) {
   try { return await readIdentityNaming(reg, run); } catch { throw unavailable(); }
 }
 
+type LedgerReader = (dir: string) => Promise<ReturnType<typeof loadActorLedger>>;
+
 /** The person keys that own a live interactive ledger row of this lifecycle UID. A row is live while
  *  it exists, since a revocation deletes it. A missing ledger directory is an empty ledger and a row
  *  that cannot be read throws. Rows are matched by lifecycle UID only, never by owner and actor. */
-function interactiveOwners(dir: string, lifecycleUid: string): ReadonlySet<string> {
-  const rows = loadActorLedger(dir).filter(row => row.kind === "interactive" && row.lifecycleUid === lifecycleUid);
+async function interactiveOwners(dir: string, lifecycleUid: string, read: LedgerReader): Promise<ReadonlySet<string>> {
+  const rows = (await read(dir)).filter(row => row.kind === "interactive" && row.lifecycleUid === lifecycleUid);
   return new Set(rows.map(row => row.owner));
 }
 
@@ -40,12 +42,14 @@ function interactiveOwners(dir: string, lifecycleUid: string): ReadonlySet<strin
  * one record can name a lifecycle UID, and the binding finds it. A second writer of `agentid.*`
  * must keep that true or bring the scan.
  */
-export async function resolveRunStarter(reg: LifecycleRegistry, dir: string, caller: EpCaller): Promise<RunStarter | undefined> {
+export async function resolveRunStarter(
+  reg: LifecycleRegistry, dir: string, caller: EpCaller, readLedger: LedgerReader = async (d) => loadActorLedger(d),
+): Promise<RunStarter | undefined> {
   const run = { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid };
   const agent = await naming(reg, run);
   if (agent) return agent.state === "active" ? { kind: "agent", id: agent.agentUid } : undefined;
   let owners: ReadonlySet<string>;
-  try { owners = interactiveOwners(dir, run.lifecycleUid); } catch { throw unavailable(); }
+  try { owners = await interactiveOwners(dir, run.lifecycleUid, readLedger); } catch { throw unavailable(); }
   if (await naming(reg, run) || owners.size > 1) throw unavailable();
   const [person] = owners;
   return person === undefined ? undefined : { kind: "person", id: person };

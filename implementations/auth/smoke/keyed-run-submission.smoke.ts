@@ -8,12 +8,14 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { ensureIssuedStores, openIssuedStore, issuedBucket, ensureAdmissionStore, admissionBucket,
+import { createEndpointStreams, ensureIssuedStores, openIssuedStore, issuedBucket, ensureAdmissionStore, admissionBucket,
   epRequestSubject, mintLifecycleUid, mintGeneration, newIdentity, remoteManagerActors, contractDigest,
   type EndpointRequest, type IssuedSourceRef } from "@cotal-ai/core";
 import { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, awaitBrokerReady, countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { handleRemoteRunSubmission, observedRunRequest, type ObservedRunRequest } from "../src/manager-authority.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
+import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
+import { runStarterOf } from "../src/run-starter.js";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const port = process.env.KEYED_BROKER_PORT ? Number(process.env.KEYED_BROKER_PORT) : await freePort();
@@ -48,7 +50,8 @@ try {
     const o = observedRunRequest(m.subject, m.data); if (o) observations.set(m.subject, o);
   } }); await nc.flush();
   const id = mintLifecycleUid();
-  async function forward(command: "run-start-keyed" | "run-submission-status", over: Partial<EndpointRequest> = {}, requestOver = {}) {
+  async function forward(command: "run-start-keyed" | "run-submission-status", over: Partial<EndpointRequest> = {}, requestOver = {},
+    starterOf: Parameters<typeof handleRemoteRunSubmission>[0]["starterOf"] = async () => undefined) {
     const subject = epRequestSubject(space, { route: { mode: "inst", instanceId }, endpoint: "manager", command, caller, nonce: mintLifecycleUid() });
     const env: EndpointRequest = { v: 1, id: command === "run-start-keyed" ? id : mintLifecycleUid(), class: "ephemeral",
       op: { endpoint: "manager", command, inputDigest: contract.inputDigest, outputDigest: contract.outputDigest },
@@ -59,7 +62,7 @@ try {
       owner, space, accountPublicKey, proofSecret, endpoint: "manager", observeManagerGate: async () => gate,
       issued, sourceIsLive: async () => live, registeredCommand: async () => contract,
       takeObserved: async s => { await nc!.flush(); const o = observations.get(s); observations.delete(s); return o; },
-      delegationOf: () => undefined, withStore: async (_run, _submission, fn) => fn(kv, jsm) });
+      delegationOf: () => undefined, starterOf, withStore: async (_run, _submission, fn) => fn(kv, jsm) });
   }
   const first = await forward("run-start-keyed"), duplicate = await forward("run-start-keyed"), status = await forward("run-submission-status");
   assert.equal(first.winner, true); assert.equal(duplicate.winner, false); assert.equal(status.winner, false);
@@ -70,6 +73,34 @@ try {
   await assert.rejects(forward("run-start-keyed", { op: { endpoint: "manager", command: "run-start-keyed", inputDigest: contractDigest({ old: true }), outputDigest: contract.outputDigest } }));
   await assert.rejects(forward("run-start-keyed", {}, { accountPublicKey: `A${"B".repeat(55)}` }));
   console.log("PASS semantic conflict, wrong epoch/contract/account reject at actual issuer boundary");
+  // The link switch gates the starter writer: absent writes today's bytes, anything else refuses before any record.
+  const cellsBefore = counted.cells();
+  const ledgerDir = mkdtempSync(join(tmpdir(), "cotal-keyed-starter-"));
+  const registryAt = async (name: string, row?: unknown) => {
+    await createEndpointStreams(jsm, kvm, name);
+    const reg = await openLifecycleRegistry(nc!, name);
+    if (row !== undefined) await registryStores(reg).authKv.put("agentlink.enable", new TextEncoder().encode(JSON.stringify(row)));
+    return reg;
+  };
+  const absentSwitch = await registryAt("keyed-switch-absent"), enabledSwitch = await registryAt("keyed-switch-on", { v: 1, enabled: true });
+  const unknownSwitch = await registryAt("keyed-switch-odd", { v: 2, enabled: false });
+  const keysOf = async () => { const out: string[] = []; for await (const key of await kv.keys()) out.push(key); return out.sort(); };
+  const todaysKeys = ["admittedAt", "caller", "ceiling", "endpoint", "instanceId", "provenance", "runId", "space", "version"];
+  const written = async (runId: string) => JSON.parse(new TextDecoder().decode((await kv.get(`admission.v1.manager.${runId}`))?.value)) as Record<string, unknown>;
+  const control = await forward("run-start-keyed", { id: mintLifecycleUid() });
+  const gated = await forward("run-start-keyed", { id: mintLifecycleUid() }, {}, runStarterOf(absentSwitch, ledgerDir));
+  assert.equal(control.winner, true); assert.equal(gated.winner, true);
+  assert.deepEqual(Object.keys(await written(control.view.runId)).sort(), todaysKeys);
+  assert.deepEqual(Object.keys(await written(gated.view.runId)).sort(), todaysKeys);
+  console.log("PASS the absent switch writes no starter on the keyed path, as an admission with no resolver does");
+  for (const [name, reg] of Object.entries({ enabled: enabledSwitch, unknown: unknownSwitch })) {
+    const before = await keysOf();
+    await assert.rejects(forward("run-start-keyed", { id: mintLifecycleUid() }, {}, runStarterOf(reg, ledgerDir)), e => (e as { code?: string }).code === "unavailable");
+    assert.deepEqual(await keysOf(), before);
+    console.log(`PASS a ${name} switch refuses the keyed admission as unavailable and records nothing`);
+  }
+  rmSync(ledgerDir, { recursive: true, force: true });
+  console.log(`keyed starter cells checked ${counted.cells() - cellsBefore} assertions`);
   live = false; await assert.rejects(forward("run-submission-status")); live = true;
   await issued.retire({ space, ...caller }); await assert.rejects(forward("run-start-keyed"));
   console.log("PASS stale source and revoked caller refuse even existing keyed binding");

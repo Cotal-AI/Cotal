@@ -1,27 +1,32 @@
 /** Signerless first-run admission on a real broker: a registered manager forwards the served v1
  *  run-start subject; the host resolves the REAL issued store and writes the admission itself. */
 import { createServer } from "node:http";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { SignJWT } from "jose";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  admissionBucket, createEndpointStreams, createSpaceAuth, epAuthBucket, epgateKey, epRequestSubject, ensureAdmissionStore, ensureAuthorityStores, ensureIssuedStores, issuanceGateKey, issuedBucket, mintGeneration,
-  mintLifecycleUid, newIdentity, openIssuedStore, readRunAdmission, remoteManagerActors, type IssuedSourceRef,
+  agentIdentityKey, admissionBucket, canonicalJson, contractDigest, createEndpointStreams, createSpaceAuth, epAuthBucket, epgateKey, epRequestSubject, EpEnvelopeError, ensureAdmissionStore, ensureAuthorityStores, ensureIssuedStores, issuanceGateKey, issuedBucket, mintAgentUid, mintGeneration,
+  mintLifecycleUid, newIdentity, openIssuedStore, readRunAdmission, remoteManagerActors, type EpCaller, type IssuedSourceRef, type RunStarter,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { deriveOwnerForIdpSubject, grantActor, openAuthAuthorityPlane, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx } from "../src/index.js";
+import { deriveOwnerForIdpSubject, grantActor, revokeActor, openAuthAuthorityPlane, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx } from "../src/index.js";
 import { admitRemoteRun } from "../src/manager-authority.js";
+import { bindAgentLinkIncarnation, commitAgentLinkAtRootMint, readAgentLinkJournal, reserveAgentLinkJournal } from "../src/agent-link-authority.js";
+import { finalizeAgentMint, stageAgentMint } from "../src/credential-ledger.js";
+import { activateLifecycle, openLifecycleRegistry, registryStores, setCurrentRootCredential } from "../src/lifecycle-registry.js";
+import { loadActorLedger } from "../src/ledger.js";
+import { resolveRunStarter, runStarterOf } from "../src/run-starter.js";
 import { remoteManagerCurrentRegistrationProof } from "../src/retained-manager-validation.js";
 import { pickFreePort } from "./_free-port.js";
 
-let fail = 0;
-const c = (name: string, ok: boolean, detail?: unknown) => { if (ok) console.log(`  ✓ ${name}`); else { fail++; console.log(`  ✗ FAIL: ${name}`, detail ?? ""); } };
+let fail = 0, checks = 0;
+const c = (name: string, ok: boolean, detail?: unknown) => { checks++; if (ok) console.log(`  ✓ ${name}`); else { fail++; console.log(`  ✗ FAIL: ${name}`, detail ?? ""); } };
 const outcome = (p: Promise<unknown>) => p.then(() => "admitted", (e: Error) => `refused: ${e.message}`);
 
 const SPACE = "u_admission-test";
@@ -73,11 +78,13 @@ try {
   // These cells call the host function directly, as if every forwarded subject was published;
   // the HTTP section below publishes each one the host observes.
   const takeObserved = async () => ({ operation: { command: "run-start" as const }, envelope: { class: "ephemeral" as const, op: { endpoint: "manager", command: "run-start" } } });
-  const admit = (run: { runId: string; subject: string }, over: Record<string, unknown> = {}, gateOver: Partial<typeof gate> | null = {}) => admitRemoteRun({
+  const noStarter = async () => undefined;
+  const admit = (run: { runId: string; subject: string }, over: Record<string, unknown> = {}, gateOver: Partial<typeof gate> | null = {},
+    starterOf: Parameters<typeof admitRemoteRun>[0]["starterOf"] = noStarter) => admitRemoteRun({
     request: { ...base, requestId: `req-${run.runId}`, registrationProof: proof, run, ...over },
     owner: OWNER, space: SPACE, accountPublicKey: ACCOUNT, proofSecret: SECRET, endpoint: "manager",
     observeManagerGate: async () => gateOver === null ? null : { ...gate, ...gateOver },
-    issued, sourceIsLive: async (s) => liveKeys.has(s.key), takeObserved, admissions, delegationOf: () => undefined,
+    issued, sourceIsLive: async (s) => liveKeys.has(s.key), takeObserved, admissions, delegationOf: () => undefined, starterOf,
   });
   const absent = async (id: string) => (await admissions.get(`admission.v1.manager.${id}`)) === null;
 
@@ -88,7 +95,7 @@ try {
   const result = await admitRemoteRun({
     request: { ...base, requestId: `req-${okRun}`, registrationProof: proof, run: { runId: okRun, subject: okSubject } },
     owner: OWNER, space: SPACE, accountPublicKey: ACCOUNT, proofSecret: SECRET, endpoint: "manager",
-    observeManagerGate: async () => gate, issued, sourceIsLive: async (s) => liveKeys.has(s.key), takeObserved, admissions, delegationOf: () => undefined,
+    observeManagerGate: async () => gate, issued, sourceIsLive: async (s) => liveKeys.has(s.key), takeObserved, admissions, delegationOf: () => undefined, starterOf: noStarter,
   }).catch((e: Error) => e);
   const view = await readRunAdmission(jsm, SPACE, "manager", okRun).catch((e: Error) => e);
   c("a registered manager's forwarded v1 run-start admits under the caller's real issued generation",
@@ -155,6 +162,210 @@ try {
     acct.includes("space and account") && epoch.includes("stale") && noGate.includes("no current open manager gate") &&
     foreignOwner.includes("not serve principal") && badProof.includes("proof does not match") && ceilingField.includes("unknown field ceiling") && await absent(reg),
     { acct, epoch, noGate, foreignOwner, badProof, ceilingField });
+
+  // ---------- Section 1b: the run starter writer, dormant behind the link switch ----------
+  const starterChecksBefore = checks;
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const person = (sub: string) => deriveOwnerForIdpSubject("run-starter-secret-32-bytes-long!!", "https://idp.example/starter", sub);
+  const [personA, personB] = [person("a"), person("b")] as [string, string];
+  const ledgerDir = mkdtempSync(join(tmpdir(), "cotal-starter-ledger-"));
+  const registryAt = async (space: string, switchRow?: unknown) => {
+    await createEndpointStreams(jsm, kvm, space);
+    const opened = await openLifecycleRegistry(nc, space);
+    if (switchRow !== undefined) await registryStores(opened).authKv.put("agentlink.enable", enc.encode(JSON.stringify(switchRow)));
+    return opened;
+  };
+  const lreg = await registryAt("run-starter");
+  const { authKv } = registryStores(lreg);
+  const managerInstance = "fixture-manager";
+  let named = 0;
+  const lifecycle = async (): Promise<EpCaller> => {
+    const actor = `starter${named++}`;
+    const { mapping: { lifecycleUid } } = await activateLifecycle(lreg, { owner: personA, actor, managerInstance });
+    return { owner: personA, actor, uid: lifecycleUid };
+  };
+  const interactiveRow = (caller: EpCaller, owner = caller.owner, uid = caller.uid) =>
+    grantActor(ledgerDir, { owner, actor: caller.actor, scope: ["supervise"], allowSubscribe: [">"], allowPublish: [">"], lifecycleUid: uid });
+  const plan = (caller: EpCaller, agentUid: string) => {
+    const operationId = randomBytes(16).toString("hex");
+    const target = { space: lreg.space, agentUid, operationId, owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid };
+    const authorization = { kind: "owner" as const, principalRef: "fixture-installation", requestDigest: contractDigest(target), proofDigest: contractDigest(["fixture-proof", operationId]) };
+    const custody = { incarnation: mintLifecycleUid(), custodianId: "fixture-custodian", managerInstance, originalDelegation: { kind: "independent" as const } };
+    return { target, authorization, custody, journal: { ...target, authorization, custody, expectedIdentityRevision: 0, linkSeq: 1 } };
+  };
+  // A binding the authority wrote, with its journal bound.
+  const bound = async (caller: EpCaller, agentUid: string) => {
+    const p = plan(caller, agentUid);
+    await reserveAgentLinkJournal(lreg, p.journal);
+    await bindAgentLinkIncarnation(lreg, p.target, p.authorization.proofDigest, p.custody);
+    return p;
+  };
+  // A binding row written by hand, over a journal that is still reserved or none at all.
+  const bindingRow = (caller: EpCaller, agentUid: string, over: Record<string, unknown> = {}) => {
+    const p = plan(caller, agentUid);
+    return authKv.create(`agentlinkbinding.${caller.uid}`, enc.encode(canonicalJson({ v: 1, ...p.target, ...over, custody: p.custody, reservationRevision: 1 })));
+  };
+  const record = (caller: EpCaller, agentUid: string, over: Record<string, unknown> = {}) => ({
+    v: 1, agentUid, owner: caller.owner, state: "active", linkSeq: 1,
+    current: { lifecycleUid: caller.uid, actor: caller.actor, linkedAt: Date.now(), via: "owner" }, createdAt: Date.now(), ...over,
+  });
+  const putRecord = (agentUid: string, value: unknown) => authKv.put(agentIdentityKey(agentUid), enc.encode(canonicalJson(value)));
+  const outcome1 = (p: Promise<RunStarter | undefined>) => p.then(
+    (s) => s === undefined ? "none" : `${s.kind}:${s.id}`,
+    (e: unknown) => e instanceof EpEnvelopeError ? `refused ${e.code}` : `error ${String(e)}`);
+  const resolve = (caller: EpCaller, dir = ledgerDir, reader?: Parameters<typeof resolveRunStarter>[3]) => outcome1(resolveRunStarter(lreg, dir, caller, reader));
+
+  // An identity record names the lifecycle: active gives the agent whatever the caller's ledger row, revoked omits.
+  const activeCaller = await lifecycle(), activeAgent = mintAgentUid();
+  await bound(activeCaller, activeAgent); interactiveRow(activeCaller);
+  await putRecord(activeAgent, record(activeCaller, activeAgent));
+  c("an active record that names the lifecycle gives the agent, beside a live interactive row", await resolve(activeCaller) === `agent:${activeAgent}`);
+  await putRecord(activeAgent, record(activeCaller, activeAgent, { state: "revoked", revokedAt: Date.now() }));
+  c("the same record revoked omits starter and does not fall to the person", await resolve(activeCaller) === "none");
+
+  // The shipped link commit's record gives the agent. A record whose winner row is absent gives it too, not the person.
+  const committedCaller = await lifecycle(), committedAgent = mintAgentUid();
+  const committed = await bound(committedCaller, committedAgent); interactiveRow(committedCaller);
+  const rootId = mintLifecycleUid();
+  await finalizeAgentMint(lreg, await stageAgentMint(lreg, { lifecycleUid: committedCaller.uid, credentialId: rootId, holderPrincipal: `${committedCaller.owner}.${committedCaller.actor}`, sourceChain: ["root"], exp: Date.now() + 60_000 }));
+  await setCurrentRootCredential(lreg, { owner: committedCaller.owner, actor: committedCaller.actor, lifecycleUid: committedCaller.uid, credentialId: rootId });
+  await commitAgentLinkAtRootMint(lreg, { owner: committedCaller.owner, actor: committedCaller.actor, lifecycleUid: committedCaller.uid }, Date.now());
+  c("a record committed by the link commit, winner present, gives the agent",
+    (await authKv.get(`agentlinkwinner.${committedAgent}`)) !== null && (await readAgentLinkJournal(lreg, committed.target))?.row.stage === "release-prepared" &&
+    await resolve(committedCaller) === `agent:${committedAgent}`);
+  const crashCaller = await lifecycle(), crashAgent = mintAgentUid();
+  await bound(crashCaller, crashAgent); interactiveRow(crashCaller);
+  await putRecord(crashAgent, record(crashCaller, crashAgent));
+  c("a record that names the lifecycle while its winner row is absent gives the agent, not the person",
+    (await authKv.get(`agentlinkwinner.${crashAgent}`)) === null && await resolve(crashCaller) === `agent:${crashAgent}`);
+
+  // A binding whose journal is still reserved names no lifecycle until a record does.
+  const reservedCaller = await lifecycle(), reservedAgent = mintAgentUid();
+  const reserved = plan(reservedCaller, reservedAgent);
+  await reserveAgentLinkJournal(lreg, reserved.journal);
+  await authKv.create(`agentlinkbinding.${reservedCaller.uid}`, enc.encode(canonicalJson({ v: 1, ...reserved.target, custody: reserved.custody, reservationRevision: 1 })));
+  interactiveRow(reservedCaller);
+  c("a binding over a still reserved journal, with no record and a live interactive row, gives the person",
+    (await readAgentLinkJournal(lreg, reserved.target))?.row.stage === "reserved" && await resolve(reservedCaller) === `person:${personA}`);
+  await putRecord(reservedAgent, record(reservedCaller, reservedAgent));
+  c("the same binding with an active record that names the lifecycle gives the agent", await resolve(reservedCaller) === `agent:${reservedAgent}`);
+
+  // No binding: the ledger rows of this lifecycle UID decide, never an alias or another lifecycle's row.
+  const personCaller = await lifecycle();
+  interactiveRow(personCaller);
+  c("none names the lifecycle and a live interactive row of it gives its owner as the person", await resolve(personCaller) === `person:${personA}`);
+  revokeActor(ledgerDir, personCaller.owner, personCaller.actor);
+  c("the same lifecycle with that row revoked omits starter", await resolve(personCaller) === "none");
+  const aliasCaller = await lifecycle();
+  interactiveRow(aliasCaller, aliasCaller.owner, mintLifecycleUid());
+  c("a row of the same alias under another lifecycle UID is never read", await resolve(aliasCaller) === "none");
+  interactiveRow(aliasCaller);
+  c("the same alias row under the caller's lifecycle UID gives the person", await resolve(aliasCaller) === `person:${personA}`);
+  const twoCaller = await lifecycle();
+  interactiveRow(twoCaller); interactiveRow({ ...twoCaller, actor: `${twoCaller.actor}b` }, personB, twoCaller.uid);
+  c("two person keys that own live rows of one lifecycle UID refuse as unavailable, one owner being the control above", await resolve(twoCaller) === "refused unavailable");
+
+  // A record that appears after the ledger read refuses the admission; the same read without it gives the person.
+  const lateCaller = await lifecycle(), lateAgent = mintAgentUid(), steadyCaller = await lifecycle();
+  await bound(lateCaller, lateAgent); interactiveRow(lateCaller);
+  await bound(steadyCaller, mintAgentUid()); interactiveRow(steadyCaller);
+  const readThen = (after?: () => Promise<unknown>) => async (dir: string) => { const rows = loadActorLedger(dir); await after?.(); return rows; };
+  c("a record that appears on the identity re-read refuses as unavailable",
+    await resolve(lateCaller, ledgerDir, readThen(() => putRecord(lateAgent, record(lateCaller, lateAgent)))) === "refused unavailable");
+  c("the same read with no record appearing gives the person", await resolve(steadyCaller, ledgerDir, readThen()) === `person:${personA}`);
+
+  // A record that names another lifecycle, or none, falls to the ledger; one that names this lifecycle for another owner or actor is damaged.
+  const otherCaller = await lifecycle(), otherAgent = mintAgentUid();
+  await bound(otherCaller, otherAgent); interactiveRow(otherCaller);
+  await putRecord(otherAgent, record(otherCaller, otherAgent, { current: { lifecycleUid: mintLifecycleUid(), actor: otherCaller.actor, linkedAt: Date.now(), via: "owner" } }));
+  c("a record that names another lifecycle names none here, so the live interactive row gives the person", await resolve(otherCaller) === `person:${personA}`);
+  await putRecord(otherAgent, record(otherCaller, otherAgent, { owner: personB }));
+  const wrongOwner = await resolve(otherCaller);
+  await putRecord(otherAgent, record(otherCaller, otherAgent, { current: { lifecycleUid: otherCaller.uid, actor: "someoneelse", linkedAt: Date.now(), via: "owner" } }));
+  const wrongActor = await resolve(otherCaller);
+  await putRecord(otherAgent, record(otherCaller, otherAgent));
+  c("a record that names the lifecycle for another owner or another actor refuses as unavailable, the matching record giving the agent",
+    wrongOwner === "refused unavailable" && wrongActor === "refused unavailable" && await resolve(otherCaller) === `agent:${otherAgent}`, { wrongOwner, wrongActor });
+
+  // A binding that names another owner, actor or lifecycle, or a damaged row, refuses; the matching binding is the control.
+  const matchCaller = await lifecycle(), matchAgent = mintAgentUid();
+  await bindingRow(matchCaller, matchAgent); await putRecord(matchAgent, record(matchCaller, matchAgent));
+  const mismatches: Record<string, Record<string, unknown>> = { owner: { owner: personB }, actor: { actor: "someoneelse" }, lifecycle: { lifecycleUid: mintLifecycleUid() } };
+  const refused: Record<string, string> = {};
+  for (const [name, over] of Object.entries(mismatches)) {
+    const caller = await lifecycle();
+    await bindingRow(caller, mintAgentUid(), over); interactiveRow(caller);
+    refused[name] = await resolve(caller);
+  }
+  c("a binding that names another owner, actor or lifecycle refuses as unavailable, the matching binding giving the agent",
+    Object.values(refused).every((r) => r === "refused unavailable") && await resolve(matchCaller) === `agent:${matchAgent}`, refused);
+  const damagedCaller = await lifecycle();
+  await authKv.create(`agentlinkbinding.${damagedCaller.uid}`, enc.encode("{"));
+  const damagedBinding = await resolve(damagedCaller);
+  const damagedRecordCaller = await lifecycle(), damagedRecordAgent = mintAgentUid();
+  await bound(damagedRecordCaller, damagedRecordAgent); await putRecord(damagedRecordAgent, { v: 1 });
+  const damagedRecord = await resolve(damagedRecordCaller);
+  await putRecord(damagedRecordAgent, record(damagedRecordCaller, damagedRecordAgent));
+  c("a damaged binding or a damaged record refuses as unavailable, the record repaired giving the agent",
+    damagedBinding === "refused unavailable" && damagedRecord === "refused unavailable" && await resolve(damagedRecordCaller) === `agent:${damagedRecordAgent}`, { damagedBinding, damagedRecord });
+
+  // A ledger read that throws is unavailable; an absent ledger directory is an empty ledger.
+  const brokenDir = mkdtempSync(join(tmpdir(), "cotal-starter-broken-"));
+  mkdirSync(join(brokenDir, "actors"));
+  writeFileSync(join(brokenDir, "actors", `${personA}.broken.json`), "{");
+  const unreadableCaller = await lifecycle();
+  c("a ledger row that cannot be read refuses as unavailable, an absent ledger directory being an empty ledger",
+    await resolve(unreadableCaller, brokenDir) === "refused unavailable" && await resolve(unreadableCaller, join(brokenDir, "absent")) === "none");
+
+  // A registry read that fails is unavailable, where a healthy registry gives an answer.
+  const lost = await registryAt("run-starter-lost");
+  await jsm.streams.delete(`KV_${epAuthBucket("run-starter-lost")}`);
+  c("a failed identity read refuses as unavailable, a healthy registry answering for the same caller",
+    await outcome1(resolveRunStarter(lost, ledgerDir, aliasCaller)) === "refused unavailable" && await resolve(aliasCaller) === `person:${personA}`);
+
+  // The gate reads the switch first. Absent or off, it reads nothing else, so a damaged binding and an unreadable ledger do not matter.
+  const off = await registryAt("run-starter-off", { v: 1, enabled: false });
+  await registryStores(off).authKv.create(`agentlinkbinding.${damagedCaller.uid}`, enc.encode("{"));
+  const gated = (registry: typeof lreg, caller: EpCaller, dir = brokenDir) => outcome1(runStarterOf(registry, dir)(caller));
+  c("the switch absent returns no starter and reads nothing else, where resolving the same caller would refuse",
+    await gated(lreg, damagedCaller) === "none" && await resolve(damagedCaller, brokenDir) === "refused unavailable");
+  c("the switch stored off returns no starter and reads nothing else, a damaged binding in its registry being the control",
+    await gated(off, damagedCaller) === "none" && await outcome1(resolveRunStarter(off, brokenDir, damagedCaller)) === "refused unavailable");
+  const on = await registryAt("run-starter-on", { v: 1, enabled: true });
+  const odd = await registryAt("run-starter-odd", { v: 2, enabled: false });
+  const gateRefusals = { enabled: await gated(on, aliasCaller, ledgerDir), unknown: await gated(odd, aliasCaller, ledgerDir), failed: await gated(lost, aliasCaller, ledgerDir) };
+  c("a switch that is enabled, of an unknown shape or unreadable refuses as unavailable, the absent switch being the control above",
+    Object.values(gateRefusals).every((r) => r === "refused unavailable"), gateRefusals);
+
+  // Both admission literals: the absent switch writes today's bytes, a refusing gate records nothing, a present starter is written.
+  const rawAdmission = async (id: string) => {
+    const found = await admissions.get(`admission.v1.manager.${id}`);
+    return found ? JSON.parse(dec.decode(found.value)) as Record<string, unknown> : undefined;
+  };
+  const todaysKeys = ["admittedAt", "caller", "ceiling", "endpoint", "instanceId", "provenance", "runId", "space", "version"];
+  const control = runId(), gatedRun = runId();
+  await admit({ runId: control, subject: subjectFor(alice) }, {}, {}, noStarter);
+  await admit({ runId: gatedRun, subject: subjectFor(alice) }, {}, {}, runStarterOf(lreg, ledgerDir));
+  const shape = async (id: string) => { const { runId: _id, admittedAt: _at, ...rest } = await rawAdmission(id) ?? {}; return rest; };
+  const controlKeys = Object.keys(await rawAdmission(control) ?? {}).sort(), gatedKeys = Object.keys(await rawAdmission(gatedRun) ?? {}).sort();
+  c("the absent switch admits with today's canonical field set and bytes, as an admission with no resolver does",
+    controlKeys.join() === todaysKeys.join() && gatedKeys.join() === todaysKeys.join() &&
+    canonicalJson(await shape(control)) === canonicalJson(await shape(gatedRun)), { controlKeys, gatedKeys });
+  for (const [name, registry] of Object.entries({ enabled: on, unknown: odd, failed: lost })) {
+    const refusedRun = runId();
+    const result = await outcome(admit({ runId: refusedRun, subject: subjectFor(alice) }, {}, {}, runStarterOf(registry, ledgerDir)));
+    c(`a ${name} switch refuses the admission as unavailable and records nothing`, result.includes("The run's starter could not be resolved") && await absent(refusedRun), result);
+  }
+  const agentRun = runId(), personRun = runId();
+  const writtenAgent = mintAgentUid();
+  await admit({ runId: agentRun, subject: subjectFor(alice) }, {}, {}, async () => ({ kind: "agent", id: writtenAgent }));
+  await admit({ runId: personRun, subject: subjectFor(alice) }, {}, {}, async () => ({ kind: "person", id: personA }));
+  const [agentView, personView] = [await readRunAdmission(jsm, SPACE, "manager", agentRun), await readRunAdmission(jsm, SPACE, "manager", personRun)];
+  c("a starter the resolver returns is written into the admission, and read back as an agent or a person",
+    agentView.admission.starter?.kind === "agent" && agentView.admission.starter.id === writtenAgent &&
+    personView.admission.starter?.kind === "person" && personView.admission.starter.id === personA);
+  rmSync(ledgerDir, { recursive: true, force: true }); rmSync(brokenDir, { recursive: true, force: true });
+  console.log(`  run starter cells checked ${checks - starterChecksBefore}`);
 
   // ---------- Section 2: Real HTTP / service route integration ----------
   const auth = await createSpaceAuth(SPACE);
@@ -286,6 +497,8 @@ try {
   c("HTTP route: a registered manager's forwarded v1 run-start admits and writes the admission record",
     httpOkRes.status === 200 && (httpOkRes.body as { v?: number }).v === 1 && !(httpOkView instanceof Error) &&
     httpOkView.admission.caller.actor === "alice" && httpOkView.admission.instanceId === httpInstanceId, { httpOkRes, httpOkView });
+  c("HTTP route: with the link switch absent the written admission carries today's field set and no starter",
+    !(httpOkView instanceof Error) && Object.keys(await rawAdmission(httpOkRun) ?? {}).sort().join() === todaysKeys.join(), httpOkView);
 
   // Negative HTTP: missing supervise scope
   const nosupProof = remoteManagerCurrentRegistrationProof(auth.account.signingSeed, httpOwner, { ...httpBaseReq, actor: "nosupervise" }, httpGate);
@@ -343,5 +556,5 @@ try {
   rmSync(sd, { recursive: true, force: true });
   release();
 }
-console.log(fail === 0 ? "remote-run-admission: all cells pass" : `remote-run-admission: ${fail} FAILED`);
+console.log(fail === 0 ? `remote-run-admission: all cells pass (${checks} checks)` : `remote-run-admission: ${fail} of ${checks} checks FAILED`);
 process.exit(fail === 0 ? 0 : 1);
