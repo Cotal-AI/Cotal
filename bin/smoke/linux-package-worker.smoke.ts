@@ -220,8 +220,8 @@
  *      same file, and nobody's open exits 66; a second check exits 0 and ends newer-available, and the stand-in logged `free`
  *      for it: its wait found the lock free. COUNT `lock_refused nobody_at_644=0 after_first=600_root:root same_file=1
  *      nobody_after=66 exit=0 wait=free`;
- *  W101 control, a stated limit: nobody opens the 0644 lock and holds it before a check narrows it. The check then narrows the
- *      file (after it, a new nobody open exits 66: the control) but still waits behind that descriptor. The holder's last steps
+ *  W101 control, a stated limit: nobody opens the 0644 lock and holds it before a check starts. The check narrows the file
+ *      (afterwards a new nobody open exits 66: the control) but still waits behind that descriptor. The holder's last steps
  *      before it exits copy the check's run file and append `holder-exit` to the stand-in's log. The copy reads waiting, stage
  *      lock, and the log reads `held`, `holder-exit`, `acquired` in that order, by line: the check waited (W100's `free` is the
  *      other answer) and took the lock only after the holder's last step. The check exits 0 and ends newer-available. The
