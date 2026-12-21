@@ -290,8 +290,7 @@ export function parseAgentFileSource(src: string, path: string, options?: AgentF
       throw new Error(`agent file ${path}: "launchOptions" must be a mapping of key: value pairs`);
     launchOptions = launchOptionsRaw as Record<string, unknown>;
   }
-  // Skill stacks: a list of names, each of which must say something. A blank entry would reach a
-  // connector as a stack it cannot resolve, so it is refused here where the file is read.
+  // Skill stacks: a list of names. A blank entry would reach a connector as a stack it cannot name.
   const stacks = list("stacks");
   for (const [index, stack] of (stacks ?? []).entries())
     if (!stack.trim()) throw new Error(`agent file ${path}: "stacks" item ${index} must not be empty`);

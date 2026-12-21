@@ -1014,8 +1014,7 @@ export class PreservedResume {
         return { ok: false, error: `${connector.name} connector does not support exact-session continuation` };
 
       let launchOptions: Record<string, unknown> | undefined;
-      // Re-read from the persona, as launchOptions is: the retained record carries no stacks and a
-      // manifest launch has no slot for them, so a manifest seat relaunches without any.
+      // Re-read from the persona, as launchOptions is. A manifest launch has no slot for them.
       let stacks: string[] | undefined;
       let exact = false;
       if (entry.launch.source.kind === "manifest") {

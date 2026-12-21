@@ -30,13 +30,13 @@ const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 /** Every stack this package ships, by the name a persona writes in `stacks:`, to its directory
  *  under `stacks/`. One entry today; a later stack is one more row and nothing else. */
-const STACK_BUNDLES: Readonly<Record<string, string>> = { coding: "coding" };
+const STACK_BUNDLES: Readonly<Record<string, string | undefined>> = { coding: "coding" };
 
 /** The stack names a persona may name, in table order. */
 export const STACK_NAMES: readonly string[] = Object.keys(STACK_BUNDLES);
 
 function bundleDir(name: string): string {
-  const dir = STACK_BUNDLES[name];
+  const dir = Object.hasOwn(STACK_BUNDLES, name) ? STACK_BUNDLES[name] : undefined;
   if (dir === undefined)
     throw new Error(`unknown skill stack ${JSON.stringify(name)}; this build ships ${STACK_NAMES.map((n) => JSON.stringify(n)).join(", ")}`);
   const path = resolve(PACKAGE_ROOT, "stacks", dir);
@@ -91,7 +91,7 @@ export function refuseStacks(harness: string, stacks: readonly string[], reason:
  *  bad name points the harness at nothing. */
 export function stackDirs(harness: string, stacks: readonly string[], kind: "skills" | "plugin"): string[] {
   for (const stack of stacks)
-    if (!(stack in STACK_BUNDLES))
+    if (!Object.hasOwn(STACK_BUNDLES, stack))
       throw new Error(stackRefusal(harness, stack, `this build ships ${STACK_NAMES.map((n) => JSON.stringify(n)).join(", ")}`));
   return stacks.map((s) => (kind === "skills" ? stackSkillsDir(s) : stackPluginDir(s)));
 }
@@ -114,8 +114,8 @@ function ourLink(dir: string, entry: string): boolean {
  * Point a harness home that reads one fixed skills folder at the shipped stacks, as symbolic links.
  *
  * Only for a home Cotal owns and disposes of per seat. It replaces links this code made, so an
- * upgrade and relaunch re-point them and leave no second entry, sweeps links it made for skills a
- * stack no longer ships, and refuses rather than following or overwriting anything else that is
+ * upgrade and relaunch re-point them and leave no second entry, sweeps a link it made for a skill
+ * outside the current set, and refuses rather than following or overwriting anything else that is
  * already there. Returns the link paths it left behind.
  */
 export function materializeStackSkills(harness: string, skillsRoot: string, stacks: readonly string[]): string[] {

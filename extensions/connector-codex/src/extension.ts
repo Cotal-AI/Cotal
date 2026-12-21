@@ -336,15 +336,14 @@ export const codexConnector: Connector = {
     if (tier && "service_tier" in overrides) throw new Error(TIER_CONFLICT);
     if (hasOverrides) env.COTAL_CODEX_CONFIG = JSON.stringify(overrides);
 
-    // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
-    // signal-less runtime. Minted here, after every refusal, because minting makes its socket
-    // directory; held in memory by the manager, served by the host. The key goes into the material.
-    // A name this build does not ship refuses before anything is written, like every other launch
-    // input here. Where the stack then goes, and what would confirm or refute that, is the whole
-    // subject of stack-skills.ts.
+    // A stack name this build does not ship refuses before anything is written. Where the stack
+    // then goes, and what would confirm or refute it, is the whole subject of stack-skills.ts.
     stackDirs("codex", opts.stacks ?? [], "skills");
     if (opts.validateOnly) return { command: "", args: [] };
     materializeCodexStackSkills(opts);
+    // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
+    // signal-less runtime. Minted here, after every refusal, because minting makes its socket
+    // directory; held in memory by the manager, served by the host. The key goes into the material.
     const sessionStatePath = prepareCodexSessionState(env, opts);
     const control = controlEndpoint(opts.space, opts.name, artifacts);
     env.COTAL_CONTROL_SOCKET = control.path;

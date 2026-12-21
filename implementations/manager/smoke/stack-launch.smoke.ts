@@ -88,7 +88,7 @@ registry.register({
   check("the seat's restart record carries the stacks its relaunch rebuilds the launch from",
     j(coder?.restart?.opts.stacks) === j(["coding"]), coder?.restart?.opts.stacks);
   const greeter = [...recorded.entries()].find(([name]) => name.startsWith("greeter"))?.[1];
-  check("and the seat that asked for none records none", greeter?.restart?.opts.stacks === undefined, greeter?.restart?.opts.stacks);
+  check("and the seat that asked for none records a launch with none", greeter?.restart !== undefined && greeter.restart.opts.stacks === undefined, greeter?.restart?.opts);
 }
 
 // 5 — the two paths with no stack support, recorded so the gap is visible rather than assumed.
