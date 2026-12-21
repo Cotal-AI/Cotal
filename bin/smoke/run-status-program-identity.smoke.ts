@@ -15,14 +15,17 @@
  * reported as `outlineUnreadable` beside its hash.
  *
  * Both reads also carry `startedBy`, the run admission's caller (SPEC 14.8). The reader that started
- * a run is told its four members and no other admitted member; a second owner holding the same read
- * grant is told nothing, with no key in either answer; and a run with no admission record, or one
- * whose record carries no caller, has none while the same answer still carries it for a started run.
- * A diagnostic inventory page carries the field the same way, inside what the page measures, and so
- * does a journal page: the rows a reader of the run's owner is answered are the rows that fit with
- * the field present. A record that also names a `starter`, in either entity form, is readable and
- * answers its caller; one whose starter is malformed is unreadable and answers nothing, while the
- * listing itself still answers.
+ * a run is told its four members and no other admitted member; a second owner, in the derived owner
+ * form and holding the same read grant, is told nothing, with no key in any answer; and a run with
+ * no admission record, or one whose record carries no caller, has none while the same answer still
+ * carries it for a started run.
+ *
+ * A diagnostic inventory page carries the field inside what the page measures, and so does a journal
+ * page: the rows a reader of the run's owner is answered are the rows that fit with the field
+ * present, and a single row that fits without it and not with it is refused `resource-exhausted`, as
+ * a row that fits neither already is. A record that also names a `starter`, in either entity form,
+ * is readable and answers its caller; one whose starter is malformed is unreadable and answers
+ * nothing, while the listing itself still answers.
  *
  * Lives under bin/smoke because it composes the manager AND the runtime.
  * Needs nats-server on PATH. Run: pnpm smoke:run-status-program-identity
@@ -197,7 +200,7 @@ try {
   // Two runs the started ones cannot show: one whose records exist with no admission beside them,
   // and one whose admission carries every other member and no caller. Each is written through the
   // narrowest credential that may write it, the run's own driver row and its one-shot admitter row.
-  const seedRun = async (runId: string, holderPad = ""): Promise<void> => {
+  const seedRun = async (runId: string, holderPad = ""): Promise<number> => {
     const creds = await core.mintCreds(auth, core.newIdentity(), "run-driver", {
       runDriver: { endpoint: "manager", runId, takeoverId: core.newTakeoverId(), instanceId: service.responder.instanceId, epoch: 1 },
     });
@@ -209,6 +212,8 @@ try {
         pins: { seed: runId, startedAt: at, yieldEvery: 1, stepBudget: 1, effectCeiling: 1, languageVersion: "1" }, createdAt: at,
       });
       await core.writeRunStatus(kv, "manager", runId, { observedSpecRevision, state: "completed", holder: `fixture.${runId}${holderPad}`, epoch: 1, fencingToken: 1, journalHigh: 1, at });
+      // The spec record's own revision, which is its sequence in the store the inventory walks.
+      return observedSpecRevision;
     } finally { await writer.close(); }
   };
   // Published as raw bytes on purpose: createRunAdmission validates the record it is handed, and a
@@ -249,42 +254,33 @@ try {
       && keysAt(myRows.get(runs.a)?.startedBy).every((k) => ["owner", "actor", "uid", "generation"].includes(k)),
     { statusKeys: Object.keys(mine), rowKeys: Object.keys(myRows.get(runs.a) ?? {}), startedBy: keysAt(mine.startedBy) });
 
-  // A second owner on this same mesh, holding the `run` capability and nothing more, so it reaches
-  // both reads under its own broker-attested triple.
-  const otherOwner = "u_otherownerfixture";
+  // A second owner on this same mesh, in the derived owner form the wire contract fixes (SPEC 2),
+  // holding the `run` capability and nothing more, so it reaches every read under its own
+  // broker-attested triple. Nothing below is conditional on it: a fixture that cannot mint this
+  // reader has not shown the audience rule, so it fails the suite instead of skipping its cells.
+  const otherOwner = `u_${"c".repeat(26)}`;
   const otherIdentity = core.newIdentity();
   const otherUid = core.mintLifecycleUid();
   const otherIssued = { generation: core.mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: core.mintAcceptedToken() };
   const otherCaller = { owner: otherOwner, actor: otherIdentity.id, uid: otherUid, generation: otherIssued.generation } as EpCaller;
-  let otherCreds: string | undefined;
-  let mintRefusal: string | undefined;
-  let otherCall: ((command: string, args: Record<string, unknown>) => Promise<EndpointReply>) | undefined;
-  try {
-    otherCreds = await core.withIssuerSession({ servers, space, auth, tls: false }, (session) => core.mintCreds(auth, otherIdentity, "agent", {
-      principal: { owner: otherOwner, actor: otherIdentity.id },
-      lifecycleUid: otherUid, capabilities: ["run"], expiresInSeconds: 600, issued: otherIssued,
-      issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: [] },
-    }));
-  } catch (error) { mintRefusal = (error as Error).message; }
-  if (otherCreds === undefined) {
-    c("c: a reader of another owner cannot be minted here, and the refusal names the grant it was refused",
-      typeof mintRefusal === "string" && mintRefusal.length > 0, mintRefusal);
-    console.log(`  cell c shows the mint refusal, not an absent field: ${mintRefusal}`);
-  } else {
-    otherNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: otherCreds, tls: false }), maxReconnectAttempts: 0 });
-    const reader = otherNc;
-    const otherService = await core.resolveService(reader, space, "manager", otherCaller, { deadlineMs: 10_000 });
-    otherCall = async (command: string, args: Record<string, unknown>): Promise<EndpointReply> =>
-      (await core.invokeCommand(reader, space, otherService, command, args, { deadlineMs: 30_000, currentEpoch: async () => 0 })).reply;
-    const otherStatus = await otherCall("run-status", { runId: runs.a });
-    const otherPs = await otherCall("run-ps", {});
-    const otherRow = otherPs.ok ? (otherPs.data as RunListRow[]).find((row) => row.runId === runs.a) : undefined;
-    c("c: a reader of another owner holding the same read grant gets both answers with no startedBy key at all",
-      otherStatus.ok && otherPs.ok && otherRow !== undefined
-        && !("startedBy" in (otherStatus.data as object)) && !("startedBy" in otherRow),
-      { status: otherStatus.ok ? Object.keys(otherStatus.data as object) : otherStatus.error, row: otherRow });
-    console.log("  cell c shows the absent field, not a mint refusal");
-  }
+  const otherCreds = await core.withIssuerSession({ servers, space, auth, tls: false }, (session) => core.mintCreds(auth, otherIdentity, "agent", {
+    principal: { owner: otherOwner, actor: otherIdentity.id },
+    lifecycleUid: otherUid, capabilities: ["run"], expiresInSeconds: 600, issued: otherIssued,
+    issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: [] },
+  }));
+  otherNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: otherCreds, tls: false }), maxReconnectAttempts: 0 });
+  const reader = otherNc;
+  const otherService = await core.resolveService(reader, space, "manager", otherCaller, { deadlineMs: 10_000 });
+  const otherCall = async (command: string, args: Record<string, unknown>): Promise<EndpointReply> =>
+    (await core.invokeCommand(reader, space, otherService, command, args, { deadlineMs: 30_000, currentEpoch: async () => 0 })).reply;
+  const otherStatus = await otherCall("run-status", { runId: runs.a });
+  const otherPs = await otherCall("run-ps", {});
+  const otherRow = otherPs.ok ? (otherPs.data as RunListRow[]).find((row) => row.runId === runs.a) : undefined;
+  c("c: a reader of another owner holding the same read grant gets both answers with no startedBy key at all",
+    core.isDerivedOwner(otherOwner) && otherOwner !== caller.owner
+      && otherStatus.ok && otherPs.ok && otherRow !== undefined
+      && !("startedBy" in (otherStatus.data as object)) && !("startedBy" in otherRow),
+    { reader: otherOwner, status: otherStatus.ok ? Object.keys(otherStatus.data as object) : otherStatus.error, row: otherRow });
 
   const seeded = await list();
   c("d: a run with no admission record and a run whose record has no caller both have no startedBy, while the same answer still carries it for the run this reader started",
@@ -336,21 +332,19 @@ try {
     ? undefined
     : bytesOf({ ...myPageReply, data: { ...myPage, items: [...myPage.items, nextItem] } });
   const fatItems = myPage === undefined ? [] : myPage.items.filter((row) => fatRuns.includes(row.runId));
-  c("g: the page holds the rows from its offset that fit WITH the field, keeps at least one while rows remain, and is never refused for carrying it",
+  c("g: the page holds the rows from its offset that fit WITH the field, and keeps at least one while rows remain",
     myPageReply.ok && myPage !== undefined && myPage.stopReason === "bytes" && myPage.endObserved === false
       && myPage.nextCursor !== undefined && myPage.items.length >= 1
       && bytesOf(myPageReply) <= PAGE_CEILING && withOneMore !== undefined && withOneMore > PAGE_CEILING
       && fatItems.length >= 1 && fatItems.every((row) => same(row.startedBy)),
     { stopReason: myPage?.stopReason, items: myPage?.items.length, fat: fatItems.length, bytes: bytesOf(myPageReply), withOneMore });
 
-  const otherPageReply = otherCall === undefined ? undefined : await pageOf(otherCall);
-  const otherPage = otherPageReply?.ok === true ? (otherPageReply.data as RunListPage) : undefined;
-  if (otherPageReply === undefined) console.log("  cell h is not reached: no reader of another owner could be minted here");
-  else
-    c("h: the same page asked by a reader of another owner carries no startedBy on any item, and holds at least as many rows",
-      otherPage !== undefined && otherPage.items.length >= 1 && otherPage.items.every((row) => !("startedBy" in row))
-        && otherPage.items.length >= (myPage?.items.length ?? 0) && bytesOf(otherPageReply) <= PAGE_CEILING,
-      { mine: myPage?.items.length, other: otherPage?.items.length, bytes: bytesOf(otherPageReply) });
+  const otherPageReply = await pageOf(otherCall);
+  const otherPage = otherPageReply.ok ? (otherPageReply.data as RunListPage) : undefined;
+  c("h: the same page asked by a reader of another owner carries no startedBy on any item, and holds at least as many rows",
+    otherPage !== undefined && otherPage.items.length >= 1 && otherPage.items.every((row) => !("startedBy" in row))
+      && otherPage.items.length >= (myPage?.items.length ?? 0) && bytesOf(otherPageReply) <= PAGE_CEILING,
+    { mine: myPage?.items.length, other: otherPage?.items.length, bytes: bytesOf(otherPageReply) });
 
   console.log("6. an admission that also names a starter still answers its caller, and a malformed one answers nothing");
   // The two entity forms the admission reader accepts, in the shapes its own cells use, and an
@@ -399,20 +393,47 @@ try {
     carried(personRead) && none(malformedRead) && !personAnswers.includes(`"starter"`) && !personAnswers.includes(goodPerson),
     { person: personRead, malformed: malformedRead });
 
-  if (otherCall === undefined) console.log("  cell k is not reached: no reader of another owner could be minted here");
-  else {
-    const otherReader = otherCall;
-    const otherRowsReply = await otherReader("run-ps", {});
-    const otherStatusReply = await otherReader("run-status", { runId: starterRuns.agent });
-    const otherItems = await pageItems(otherReader);
-    const otherRows = otherRowsReply.ok ? (otherRowsReply.data as RunListRow[]) : [];
-    const hidden = [starterRuns.agent, starterRuns.person].map((runId) => ({ runId, row: otherRows.find((r) => r.runId === runId), item: otherItems.get(runId) }));
-    c("k: a reader of another owner gets those same two records with no startedBy in any of the three answers, while this reader's own answers carried it",
-      otherRowsReply.ok && otherStatusReply.ok
-        && hidden.every(({ row, item }) => row !== undefined && !("startedBy" in row) && item !== undefined && !("startedBy" in item))
-        && !("startedBy" in (otherStatusReply.data as object)) && carried(agentRead) && carried(personRead),
-      { status: otherStatusReply.ok ? Object.keys(otherStatusReply.data as object) : otherStatusReply.error, hidden });
-  }
+  const otherRowsReply = await otherCall("run-ps", {});
+  const otherStatusReply = await otherCall("run-status", { runId: starterRuns.agent });
+  const otherItems = await pageItems(otherCall);
+  const otherRows = otherRowsReply.ok ? (otherRowsReply.data as RunListRow[]) : [];
+  const hidden = [starterRuns.agent, starterRuns.person].map((runId) => ({ runId, row: otherRows.find((r) => r.runId === runId), item: otherItems.get(runId) }));
+  c("k: a reader of another owner gets those same two records with no startedBy in any of the three answers, while this reader's own answers carried it",
+    otherRowsReply.ok && otherStatusReply.ok
+      && hidden.every(({ row, item }) => row !== undefined && !("startedBy" in row) && item !== undefined && !("startedBy" in item))
+      && !("startedBy" in (otherStatusReply.data as object)) && carried(agentRead) && carried(personRead),
+    { status: otherStatusReply.ok ? Object.keys(otherStatusReply.data as object) : otherStatusReply.error, hidden });
+
+  console.log("7. one row that fits without the field and not with it is refused, as one that fits neither already is");
+  // Selected by a cursor pinned to that row alone. Cursors are unsigned continuation coordinates, so
+  // this names the row to read and claims nothing about the rows before it. Last of the page cells,
+  // because a walk that reaches this row refuses rather than passing it.
+  const walkCursor = myPage?.nextCursor;
+  if (walkCursor === undefined) throw new Error("the first inventory page returned no cursor to pin one row with");
+  const pinnedCursor = (revision: number): string => {
+    const fields = JSON.parse(Buffer.from(walkCursor, "base64url").toString("utf8")) as Record<string, unknown>;
+    return Buffer.from(JSON.stringify({ ...fields, cutSeq: revision, nextSeq: revision })).toString("base64url");
+  };
+  const onlyRow = async (invoke: typeof call, revision: number): Promise<EndpointReply> =>
+    await invoke("run-ps", { page: { limit: 1, cursor: pinnedCursor(revision) } });
+  // The field's own bytes and the page's own bytes around one row, measured on a row already there.
+  const wideRevision = starterItems.get(fatRuns[0]!)?.specRevision ?? 0;
+  const wideMine = await onlyRow(call, wideRevision);
+  const wideOther = await onlyRow(otherCall, wideRevision);
+  const fieldBytes = bytesOf(wideMine) - bytesOf(wideOther);
+  const pageOverhead = bytesOf(wideMine) - 15_000;
+  // Half a field over the ceiling with it, so half a field under without it.
+  const boundaryRevision = await seedRun("runboundaryrow", "p".repeat(PAGE_CEILING - pageOverhead + Math.floor(fieldBytes / 2)));
+  await admitRaw("runboundaryrow", { caller: admitted });
+  const refusedRow = await onlyRow(call, boundaryRevision);
+  const servedRow = await onlyRow(otherCall, boundaryRevision);
+  const servedPage = servedRow.ok ? (servedRow.data as RunListPage) : undefined;
+  c("l: the reader it is answered to is refused resource-exhausted for that single row, while the reader it is withheld from is answered the same row",
+    fieldBytes > 0 && wideMine.ok && wideOther.ok
+      && refusedRow.ok === false && refusedRow.error?.code === "resource-exhausted"
+      && servedPage !== undefined && servedPage.items.length === 1 && servedPage.items[0]?.runId === "runboundaryrow"
+      && !("startedBy" in (servedPage.items[0] ?? {})) && bytesOf(servedRow) <= PAGE_CEILING,
+    { refused: refusedRow.ok ? "ok" : refusedRow.error, servedBytes: bytesOf(servedRow), items: servedPage?.items.length, fieldBytes, pageOverhead });
 
   // Each record is rewritten through that run's own driver row, the narrowest credential that can
   // write it; the manager's instance id pins it as it pins a real drive.
@@ -427,7 +448,7 @@ try {
     } finally { await dnc.close(); }
   };
 
-  console.log("7. a run whose program record is gone has no programHash, in the list or the status");
+  console.log("8. a run whose program record is gone has no programHash, in the list or the status");
   await asDriver(runs.c, before.c, (kv, key) => kv.delete(key));
   const missing = await status(runs.c);
   const rowsAfterDelete = await list();
@@ -436,7 +457,7 @@ try {
     { status: missing.programHash, unreadable: missing.programUnreadable, row: rowsAfterDelete.get(runs.c) });
   c("run c: the rest of its view is unchanged", JSON.stringify({ ...missing }) === JSON.stringify((({ programHash: _h, ...rest }) => rest)(before.c)), { missing, before: before.c });
 
-  console.log("8. a garbled program record breaks the full list, but no other run's status reads it");
+  console.log("9. a garbled program record breaks the full list, but no other run's status reads it");
   await asDriver(runs.b, before.b, (kv, key) => kv.put(key, new TextEncoder().encode(JSON.stringify({ v: 1, run: runs.b, source: SOURCES.b, at: 1, extra: true }))));
   const ps = await call("run-ps", {});
   c("run-ps, which parses every run's program, now refuses internal on run b's record",
@@ -451,7 +472,7 @@ try {
     garbled.endpoint === "manager" && JSON.stringify(garbled.spec) === JSON.stringify(before.b.spec) && JSON.stringify(garbled.status) === JSON.stringify(before.b.status)
       && garbled.revoked === undefined && garbled.revocationUnreadable === undefined && JSON.stringify(garbled.journal) === JSON.stringify(before.b.journal));
 
-  console.log("9. no readable program, no outline; a program this Manager refuses is reported as such");
+  console.log("10. no readable program, no outline; a program this Manager refuses is reported as such");
   const missingAsked = await status(runs.c, { outline: true });
   c("run c, whose program record is gone: neither outline nor outlineUnreadable", !("outline" in missingAsked) && !("outlineUnreadable" in missingAsked), Object.keys(missingAsked));
   const garbledAsked = await status(runs.b, { outline: true });
@@ -465,7 +486,7 @@ try {
 
   // Last, because the padded record below is larger than one reply: every unpaged read of this run,
   // and the full listing that carries its holder, is over the broker's limit from here on.
-  console.log("10. a journal page measures the field too, so its owner's reader is answered a smaller page and never refused");
+  console.log("11. a journal page measures the field too, so its owner's reader is answered a smaller page, not a refusal");
   const SLEEPS = `${program("e")}${Array.from({ length: 6 }, (_, i) => `await sleep("1ms", { name: "s${i}" });\n`).join("")}`;
   const startedSleeps = await call("run-start", { source: SLEEPS, file: "e.cotal.js" });
   if (!startedSleeps.ok) throw new Error(`run-start e: ${JSON.stringify(startedSleeps.error)}`);
@@ -473,19 +494,19 @@ try {
   await done(sleepRun);
   const journalPageOf = async (invoke: typeof call): Promise<EndpointReply> => await invoke("run-status", { runId: sleepRun, journal: { offset: 0 } });
   const minePre = await journalPageOf(call);
-  const otherPre = otherCall === undefined ? undefined : await journalPageOf(otherCall);
+  const otherPre = await journalPageOf(otherCall);
   const basis = minePre.ok ? (minePre.data as RunStatusView) : undefined;
   // The field's own byte cost, as the two readers' replies differ by it and by nothing else. The
   // record is then padded to sit that much more than half a field under the ceiling, so the rows
   // that fit without it are one more than the rows that fit with it.
-  const field = otherPre?.ok !== true || !minePre.ok ? undefined : bytesOf(minePre) - bytesOf(otherPre);
+  const field = !otherPre.ok || !minePre.ok ? undefined : bytesOf(minePre) - bytesOf(otherPre);
   const ceiling = Math.min(1_048_576, nc?.info?.max_payload ?? 0);
   const smallestRow = basis === undefined ? 0 : Math.min(...basis.journal.map((row) => bytesOf(row)));
   const recorded = basis?.status;
-  if (otherPre === undefined || field === undefined || basis === undefined || recorded === undefined)
-    console.log("  cell l is not reached: no reader of another owner could be minted here, or this run records no status");
+  if (field === undefined || basis === undefined || recorded === undefined)
+    console.log("  cell m is not reached: one of the two paged reads was refused, or this run records no status");
   else if (basis.journal.length < 2 || field <= 0 || smallestRow < field - Math.floor(field / 2) || ceiling <= bytesOf(otherPre))
-    console.log(`  cell l is not reached: ${JSON.stringify({ rows: basis.journal.length, field, smallestRow, ceiling, replyBytes: bytesOf(otherPre) })}`);
+    console.log(`  cell m is not reached: ${JSON.stringify({ rows: basis.journal.length, field, smallestRow, ceiling, replyBytes: bytesOf(otherPre) })}`);
   else {
     const pad = ceiling - Math.floor(field / 2) - bytesOf(otherPre);
     // Written through this run's own driver row, as the program records above are, and written
@@ -500,13 +521,13 @@ try {
       await kv.put(key, new TextEncoder().encode(JSON.stringify({ ...recorded, holder: `${recorded.holder}${"p".repeat(pad)}` })));
     } finally { await dnc.close(); }
     const minePage = await journalPageOf(call);
-    const otherPage = await journalPageOf(otherCall!);
+    const otherPage = await journalPageOf(otherCall);
     const mineView = minePage.ok ? (minePage.data as RunStatusView) : undefined;
     const otherView = otherPage.ok ? (otherPage.data as RunStatusView) : undefined;
     const oneRowMore = mineView === undefined
       ? undefined
       : bytesOf({ ...minePage, data: { ...mineView, journal: basis.journal.slice(0, mineView.journal.length + 1) } });
-    c("l: the owner's reader is answered the rows that fit WITH the field, never resource-exhausted, while the other owner's reply has no field and holds one row more",
+    c("m: the owner's reader is answered the rows that fit WITH the field, not a refusal, while the other owner's reply has no field and holds one row more",
       minePage.ok && otherPage.ok && mineView !== undefined && otherView !== undefined
         && same(mineView.startedBy) && !("startedBy" in otherView)
         && mineView.journal.length >= 1 && otherView.journal.length === mineView.journal.length + 1

@@ -138,6 +138,10 @@ export async function listRunPage(
     const revoked = await readRunRevocation(planes.jsm, planes.space, endpoint, runId);
     let started: RunStartedBy | undefined;
     if (context.starter !== undefined) {
+      // Checked again here, immediately before the call it gates: the revocation read above was
+      // awaited, so a reservation taken before it says nothing about where the clock stands now, and
+      // the deadline is the instant after which no new call is issued, not a count.
+      if (!canIssue(1)) return finish("read-budget");
       storageReads++;
       started = await context.starter(endpoint, runId);
     }
