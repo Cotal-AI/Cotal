@@ -45,6 +45,7 @@ Run the test suite before reporting a task done.
 | `agent` | `string` | no | resolved by preference | Connector pin (`claude`, `opencode`, `codex`, `hermes`, `jcode`, `pi`, or a custom extension). |
 | `model` | `string` | no | connector default | Model override. Must not be empty or whitespace. |
 | `variant` | `string` | no | connector default | Connector-defined model variant. Must not be empty or whitespace. |
+| `stacks` | `string[]` | no | `[]` | Skill stacks the agent's harness loads for this agent. Today the one stack is `coding`. See [Skill stacks](#skill-stacks). |
 | `launchOptions` | `object` | no | none | Key-value mapping passed directly to the connector launcher. |
 | `capabilities` | `string[]` | no | `[]` | Permissions such as `spawn` and `tags`. The shipped user-auth default includes `spawn` and `run`. |
 | `endpoints` | list | no | none | Endpoint commands handed to the agent, as `{ endpoint, commands }` entries such as `{ endpoint: com.example.orders, commands: [list, create] }`. Add `instanceId` to hand on the commands on that one instance only; the agent then passes it as `instance` to `cotal_describe` and `cotal_invoke`. Entries for the same endpoint and instance merge and each command is listed once. On a static mesh a spawn refuses any command the spawner's own credential does not carry; the operator's own spawn is not checked. An open mesh grants every endpoint, so there the list only tells the agent what it was handed. A per-user auth mesh refuses the field, an empty list included: the operator grants endpoint access there with `cotal service-endpoint grant`. A single-label endpoint such as `manager`, the `describe` and `cancel` commands, and any other key are refused. A manifest launch refuses a persona that names the field. See [Spawn authority](security-boundaries.mdx#spawn-authority). |
@@ -63,6 +64,45 @@ The parser fails loud rather than silently ignoring invalid fields.
 - **Concrete attention lists**: `quiet` and `muted` accept concrete channel names only (no wildcards), must be inside `allowSubscribe`, and must not share a channel name.
 
 See [Channel permissions](channels-and-permissions.mdx) for channel naming and wildcard matching rules.
+
+## Skill stacks
+
+Cotal ships one stack of agent skills for coding work, named `coding`. It holds 17 skills covering
+the steps of a change: tracing a system, designing it, building it, fixing a defect, reviewing a
+diff, checking blast radius, planning a migration, verifying a release and handing work over.
+
+A persona asks for a stack by name:
+
+```yaml
+stacks: [coding]
+```
+
+An agent whose persona does not name a stack gets none, whichever harness it runs on. The list is a
+launch profile, so the choice is per agent and never per harness.
+
+Each harness loads the stack through its own on-demand skill loading, which lists every skill's name
+and description and reads a body only when the agent uses that skill. Nothing is copied into your
+own skill folders, no machine-wide install happens, your own skills and configuration are not
+edited, and no skill text is added to a prompt. A relaunch after an upgrade re-points what it wrote
+before and leaves no duplicate. Running sessions are not restarted.
+
+| Harness | How the stack reaches the session |
+| --- | --- |
+| `claude` | A second `--plugin-dir` for this launch, beside the connector's own plugin. |
+| `pi` | A `--skill` folder for this launch. |
+| `opencode` | The inline configuration's skill folders, written for the line of the binary the launcher resolves. |
+| `hermes` | The managed profile's external skill directories. The profile is regenerated at each launch. |
+| `jcode` | Links in the private Jcode home Cotal owns for the seat. |
+| `codex` | Links in the private Codex home Cotal owns for the agent. |
+
+A harness that cannot load the stack for a launch refuses the launch and names the harness and the
+stack. Hermes does that when `COTAL_HERMES_ADOPT_HOME` points the seat at your own Hermes profile,
+because that profile's configuration is yours and the launch does not edit it. A stack name this
+build does not ship is refused the same way, before anything is provisioned.
+
+A manifest launch and an inline persona carry no stacks. Both describe the agent through a closed
+record that has no field for them, so name the stack in a persona file, or in the frontmatter of a
+`cotal_persona` prompt, and spawn that persona by name.
 
 ## Persona lookup
 
@@ -127,6 +167,7 @@ A definer can grant only channels, capabilities and endpoint commands it holds. 
 On a redefine, pass lists within your grant to replace saved lists. To clear all reads, pass both `subscribe: []` and `allowSubscribe: []`. To clear all posts, pass `allowPublish: []`.
 An open mesh does not check grants. A static operator's control credential and a local user-auth definer with `admin` are exempt from the bound. A manager whose user authority is hosted refuses any channel or capability grant in the definition.
 A wire save drops `launchOptions` from both the prompt and the saved definition. Set options on the spawn, or have an operator set them in a local persona file on the manager host.
+A `stacks` list in the prompt's frontmatter is kept in the saved definition, and a redefinition that says nothing about it keeps the stored list. A later spawn of that persona by name loads the stack. The define-persona reply and `cotal_personas` do not report the saved list yet.
 A per-user auth mesh refuses a definition that names `endpoints`, `[]` included.
 `owner` has no tool argument, and prompt frontmatter cannot grant capabilities or endpoint commands or claim ownership.
 A new definition records a signed-in creator or one of the manager's own seats as owner. Other static-space definitions remain operator-owned.
@@ -160,6 +201,7 @@ Unowned operator files remain launchable.
 A spawn can carry its helper's persona itself.
 An agent passes it as the `persona` argument of `cotal_spawn`, which forwards it as a `persona` record on the manager's `spawn` command.
 The record holds `prompt` (the persona body), `role`, `model`, `variant`, `description`, `subscribe`, `allowSubscribe`, `allowPublish`, `capabilities`, `endpoints` and `save`.
+The record has no field for `stacks`, and its `prompt` is literal text, so an inline persona loads no skill stack.
 The spawn's own `prompt` is still the first turn the helper receives.
 `name` is the helper's name, and a live name gets a number as a persona identity does.
 A spawn with `persona` takes no `config` or `identity`.
