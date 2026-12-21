@@ -251,6 +251,7 @@ function reclaimStale(path: string, inspectedIno: number | undefined): LockOwner
       );
     if (reclaimer.state === "active") return reclaimer.owner;
     refuseDanglingLink(sentinel);
+    // Without a link, absent is a transient race: the winning reclaimer just released the sentinel.
     return; // absent: the sentinel was released, retry now
   }
   try {
