@@ -1,5 +1,57 @@
 # @cotal-ai/cli
 
+## 0.215.0
+
+### Minor Changes
+
+- 5b65223: The owner can add and remove MCP servers on a structured Claude Code agent, and add, enable, disable
+  and remove them on a managed OpenCode agent, from Cotal Cloud, for the running session, on a computer
+  whose user allowed it with `cotal host mcp allow`. The `agent` endpoint is revision 17 with three new
+  commands: `mcp-templates` says what the runtime offers, `mcp-change` makes one change, and
+  `mcp-change-state` reads it. Claude Code takes stdio, HTTP and SSE servers; OpenCode takes stdio and
+  streamable HTTP. The consent is off by default, the Manager pins it into each agent at launch, and
+  `mcp-templates` reports it as `consent`. Each hop to the broker must be protected on the live
+  connection, where the transport's own TLS or `wss` socket counts, an `http` server must be on the same
+  computer, and every `mcp-change` refusal carries one fixed detail. On OpenCode the existing MCP actions
+  now wait for OpenCode to answer instead of timing out. OpenCode MCP rows no longer show
+  the server's own title, the Codex connector no longer logs the app-server's raw output, and the
+  OpenCode launcher keeps the server's startup output in its private boot log.
+- 844b05d: The Linux app's system updater no longer installs again while it cannot confirm whether its last install finished: it pauses until an administrator installs the update. The plain install, and the scheduled run while automatic installs are on, refuse `unresolved` and change nothing. A check, and the scheduled run while automatic installs are off, still report what is available: a newer version, or that the installed one is the newest. The administrator install continues only while no earlier run is active and the install lock is free, and a hold or a pin still stops it; its verified install ends the pause. On RPM, when the installed version is already the newest, the administrator install can't reinstall it, so the update stays paused until a newer version is published. A version that changed, or cannot be read, just before the install now ends the run as failed instead of leaving it running. `cotal update` reads an install as proven only through the updater's last-installed record, as the app does, and its unconfirmed sentence says the install may have changed the installed Cotal. The app says the updates are paused and offers Install as administrator, and offers it too when it can't read the updater's record.
+
+### Patch Changes
+
+- 34d947c: After `cotal update` moves a local agent host to the installed release, `cotal status` reports the
+  delivery responder as bound, which is what `cotal status --components` reports at the same moment.
+  When the stack's delivery member is running and the delivery record is that member's own process,
+  the update's Plane-3 fence stops and starts it through the service controller, so the stack's
+  delivery record keeps naming the process that serves. A stack whose delivery member is not running,
+  or whose delivery record names another process, is handled as it was before this change.
+- e43f92c: On a Linux app package, `cotal update` now tells a damaged last-installed record apart from one it could not read. When the run it reports ended installed and the record is damaged with automatic installs on, it says the updates are paused, as the app does; otherwise, and when it cannot read the record at all, it still says it couldn't confirm whether the update finished (exit 3). Either way, and when the updater refuses because installs are paused, it names how an administrator installs: `cotal update --self` while automatic installs are off, otherwise `systemctl start cotal-package-update@admin-install.service`.
+- 615c787: On a Linux desktop package with its system updater, `cotal update --self` and `cotal update --check` now run that updater and report its result.
+  
+  The update starts the install unit the machine's automatic-install setting picks, or none when the setting cannot be read, and joins an update already running. The result comes from the worker's run record, and a run that cannot be confirmed exits 3. A Linux app runtime without the system updater still refuses `--self`.
+- 1166461: When `cotal update` moves a running local Manager to the installed release, it now starts the
+  delivery daemon again before it starts the replacement Manager. The update does not read the
+  daemon's reply and does not confirm its delivery responder; the replacement's own registration is
+  what needs that responder, and what fails when it is not there.
+  
+  A failure from the call that stops the source Manager onward is no longer reported as the Manager
+  staying on its earlier release. The update says the move began and did not finish, points at
+  `cotal status` and `cotal up`, and exits non-zero.
+- Updated dependencies [d751603]
+- Updated dependencies [9c0b435]
+- Updated dependencies [5b65223]
+- Updated dependencies [90bf2de]
+- Updated dependencies [2aa2b3f]
+- Updated dependencies [de45726]
+- Updated dependencies [0455e35]
+- Updated dependencies [b03dc27]
+- Updated dependencies [41c1410]
+  - @cotal-ai/core@0.215.0
+  - @cotal-ai/workspace@0.215.0
+  - @cotal-ai/owner-session@0.215.0
+  - @cotal-ai/seat@0.215.0
+
 ## 0.214.0
 
 ### Minor Changes

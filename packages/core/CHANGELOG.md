@@ -1,5 +1,60 @@
 # @cotal-ai/core
 
+## 0.215.0
+
+### Minor Changes
+
+- d751603: The authority can keep an agent's start chain in its own create-only record. A first link writes `agentchain.<agentUid>` as `{ v: 1, agentUid, startChain }` before it writes the identity record, and the link commits when its winner row is recorded after both. A first link is checked against its ID's reservation, the identity row and the chain row at commit, before its chain, identity and winner rows are written. A first link that is refused there leaves the proof pin, reservation, journal and binding it wrote when it was reserved and bound. A later link never rewrites the chain record. Core exports the record's key and strict parsers, and auth gains a reader that returns the recorded chain once the first link's winner row is recorded, whichever link is current later, and a check that a managed row's chain equals the record. Nothing writes one yet in a running space: a bound link still waits for the link switch, which this release refuses.
+- 9c0b435: Claude Code seats that Cotal launches can now keep MCP servers added from Cotal Cloud for their next
+  start. A saved server goes into a file in the seat's private folder, and Claude Code never reads it:
+  each launch checks the file, its folders and every entry again, consent included, and passes Claude
+  Code a private copy of the servers that still pass, before the operator's own configs. Each saved
+  server shows as its own row with whether it was passed and why not. Both seat modes offer saved changes
+  when the computer's user ran `cotal host mcp allow`; a structured seat also offers session changes. A
+  saved server may refer only to variables from the seat's approved `spawn.env` that Claude Code
+  receives, a write past 256 KiB or 256 entries is refused `full`, and a seat launched with exclusive MCP
+  gets no seat file. Saved servers are not offered on Windows.
+  
+  Across connectors, a connector's native-controls lookups now change only when the lane admits the
+  page they came from, and a connector whose page commit is not synchronous loses that kind of native
+  control until the agent restarts.
+- 5b65223: The owner can add and remove MCP servers on a structured Claude Code agent, and add, enable, disable
+  and remove them on a managed OpenCode agent, from Cotal Cloud, for the running session, on a computer
+  whose user allowed it with `cotal host mcp allow`. The `agent` endpoint is revision 17 with three new
+  commands: `mcp-templates` says what the runtime offers, `mcp-change` makes one change, and
+  `mcp-change-state` reads it. Claude Code takes stdio, HTTP and SSE servers; OpenCode takes stdio and
+  streamable HTTP. The consent is off by default, the Manager pins it into each agent at launch, and
+  `mcp-templates` reports it as `consent`. Each hop to the broker must be protected on the live
+  connection, where the transport's own TLS or `wss` socket counts, an `http` server must be on the same
+  computer, and every `mcp-change` refusal carries one fixed detail. On OpenCode the existing MCP actions
+  now wait for OpenCode to answer instead of timing out. OpenCode MCP rows no longer show
+  the server's own title, the Codex connector no longer logs the app-server's raw output, and the
+  OpenCode launcher keeps the server's startup output in its private boot log.
+- 90bf2de: An owner can send words to an OpenCode agent's session while it works. OpenCode decides whether the running turn or the next one takes them. Agent endpoint revision 18 adds the owner-only `session-steer` command, which hands the words to the harness once and answers at the first native signal (`queued`, `inserted`, `turn-started` or `handed-over`), or says the outcome is not known. A key replays its answer for at least 15 minutes, and its words go to the agent at most once; a repeat sets `lookup: true`, which never sends them and answers `not-found` when the agent has no record. Presence gains `sessionSteer`. OpenCode serves it on published releases 2.1.2 to 2.6.5 of the binary the seat launched, and a send keeps the seat busy until OpenCode answers it. OwnerSession gains `sessionSteer` and the labels a page shows, and repeats a key only as a lookup, only for a send whose outcome is not known, on the process it first went to. A connector can close its command lane while it stays connected: queued and later owner commands and turns are refused `unavailable` with its reason, and presence stops offering them. OpenCode does so once the seat's own session is deleted or its status could not be verified, each with its own reason.
+- b03dc27: A run admission can now carry an optional `starter`, and the core reader accepts it; nothing writes it yet. When present it must be an object that is not a Proxy, with prototype `Object.prototype` or null, whose only own members are its enumerable `kind` and `id` data properties, with no hidden, symbol or accessor own member: kind `agent` with a permanent agent ID, or kind `person` with a person key. The reader reads only those two own properties and runs no caller code, so nothing inherited can stand in for them. Anything else makes the whole admission unreadable, and an admission without `starter` reads and serializes as before.
+
+### Patch Changes
+
+- 2aa2b3f: The access evaluator now decides a `call` action, and the credential builder can lower a `call` forbid to broker rows. A forbid on one endpoint instance and its commands becomes a publish deny on every request form that can reach it: the class, scatter and instance rails on both rail versions, and the journal subject. The allow rows those denies cover are dropped, because a deny on a class form cannot name one instance and the queue group routes it to any. The `callForbids` option of `permissionsFor` carries the forbids, only the profiles whose credential holds endpoint request rows accept it, a value that is no array or forbids that leave no publish allow row are refused, and a mint without it is byte for byte what it was. Nothing passes the option yet, so no credential changes until a later release wires it in.
+- 0455e35: `CONVERSATION_BASELINE` and `CONVERSATION_SUGGESTED` are deep-frozen at their export site, like every
+  other exported collection in `@cotal-ai/core`. Both were shared singletons any consumer could mutate
+  for every other consumer in the same process, and `CONVERSATION_BASELINE` holds three arrays, so a
+  single `Object.freeze` on the object would have left them open. No shipped code mutates either one,
+  so nothing changes for a caller that was using them as the constants they are meant to be.
+- 41c1410: An agent that receives a durable message and neither accepts nor declines it no longer grows in
+  memory while the broker keeps redelivering it. The endpoint kept one record per delivery, and each
+  record held the message's own bytes, so a copy left unanswered for a few redelivery rounds was held
+  several times over: measured on a receiver holding 400 unanswered 64 KiB messages, the process held
+  about 200 MiB and released none of it until the endpoint stopped, and renewing the connection in
+  place released none either. The endpoint now keeps one record per message waiting on it, holding
+  where to answer it and not the message, and a redelivery takes that record over. Accepting a message
+  through any of its delivery handles drops its record, including a handle the agent held while the
+  broker redelivered the message, because an acceptance addresses the message rather than one delivery
+  of it. Declining through such a held handle keeps the later delivery's record, because a declined
+  message is still waiting and that record is what a handoff stop answers. Accepting, declining and
+  reporting progress behave as before for the agent, including across a connection renewal, and a
+  handoff stop still declines whatever is still waiting so the next reader gets it at once.
+
 ## 0.214.0
 
 ### Minor Changes
