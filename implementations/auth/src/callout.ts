@@ -37,7 +37,7 @@ import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, MANAGER_START_PA
 import type { JWTVerifyGetKey, CryptoKey } from "jose";
 import { expiredBearerPrincipal, validateUserToken, type ValidatedUserToken } from "./token.js";
 import { ConnectLimiter, ConnectRateLimited } from "./connect-limit.js";
-import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK } from "./permissions.js";
+import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
 import type { NativeIssuanceRecorder } from "./native-issuance.js";
 import { assertNativeServiceCalloutAuthority, issueNativeServiceCallout, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import type { ServiceKeys } from "./store.js";
@@ -548,7 +548,8 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       // may be granted the deletes of the other's readers. A request without a client id throws →
       // signed deny.
       const readerId = calloutReaderId(req.server_id.id, req.client_info?.id as number);
-      const { [SESSION_EXP]: sessionExp, [ENDPOINT_CALLER_EXP]: endpointExp, [ENDPOINT_CALLER_RECHECK]: endpointRecheck, ...perms } =
+      const { [SESSION_EXP]: sessionExp, [ENDPOINT_CALLER_EXP]: endpointExp, [ENDPOINT_CALLER_RECHECK]: endpointRecheck,
+        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, ...perms } =
         await step(c, "policy", () => opts.permissionsFor(validated, connId, readerId));
       // #2312: a session-caller connection carries EXACTLY the static arm's expiry, the grant's,
       // and only when the permission builder vouched for it from the live session row.
@@ -577,6 +578,10 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       await step(c, "ledger", () => opts.recordIssuance({ userNkey: req.user_nkey, token: validated, connId, iat, exp,
         connection: { serverId: req.server_id.id, cid: req.client_info!.id! },
       }));
+      if (pluginChannelRecheck !== undefined) {
+        if (typeof pluginChannelRecheck !== "function") throw new Error("callout: invalid plugin channel final check");
+        await step(c, "policy", () => pluginChannelRecheck());
+      }
       if (endpointRecheck !== undefined) {
         if (typeof endpointRecheck !== "function") throw new Error("callout: invalid endpoint caller final check");
         await step(c, "policy", () => endpointRecheck());

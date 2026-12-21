@@ -5,7 +5,7 @@
  * enforces the token-specific invariants (derived owner, `act.scope` as the single capability authority)
  * and resolves the agent's channel ACL server-side, then hands core a `MintPrincipal`.
  */
-import { capabilityRole, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type SeeActivation } from "@cotal-ai/core";
+import { capabilityRole, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type PluginChannelSpaceSnapshot, type SeeActivation } from "@cotal-ai/core";
 import { VIEW_REQUIRED_SCOPE } from "./token.js";
 import type { UserTokenSession, ValidatedUserToken } from "./token.js";
 import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
@@ -22,7 +22,9 @@ export const SESSION_EXP = "__cotalSessionExp";
 /** Internal expiry bound for ordinary endpoint callers, stripped before JWT encoding. */
 export const ENDPOINT_CALLER_EXP = "__cotalEndpointCallerExp";
 export const ENDPOINT_CALLER_RECHECK = "__cotalEndpointCallerRecheck";
+export const PLUGIN_CHANNEL_RECHECK = "__cotalPluginChannelRecheck";
 export type EndpointCallerResolver = (t: ValidatedUserToken) => Promise<{ capabilities: NonNullable<MintOpts["endpointCapabilities"]>; expiresAt?: number; recheck?: () => Promise<void> }>;
+type PluginChannelState = PluginChannelSpaceSnapshot["state"];
 
 /** The callout's issuing seam for an eligible user's `manager-caller` view (SPEC 13.15). `mint`
  *  builds the view's permission set for the given `issued` pair, so the evidence is the set that is signed.
@@ -112,7 +114,7 @@ export function calloutPermissions(
   issueUserCaller: UserCallerIssuer | undefined,
   resolveEndpointCaller: EndpointCallerResolver | undefined,
   issueListing: ListingIssuer | undefined,
-  resolvePluginChannelState?: (space: string) => Promise<{ enabled: boolean }>,
+  resolvePluginChannelState?: (space: string) => Promise<PluginChannelState>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>>;
 export function calloutPermissions(
   resolveAcl: AclResolver,
@@ -121,7 +123,7 @@ export function calloutPermissions(
   issueUserCaller?: UserCallerIssuer,
   resolveEndpointCaller?: EndpointCallerResolver,
   issueListing?: ListingIssuer,
-  resolvePluginChannelState?: (space: string) => Promise<{ enabled: boolean }>,
+  resolvePluginChannelState?: (space: string) => Promise<PluginChannelState>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>> {
   const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false, resolved?: ResolvedAcl): Record<string, unknown> | Promise<Record<string, unknown>> => {
     const seeActivation: SeeActivation = "not-activated";
@@ -253,6 +255,18 @@ export function calloutPermissions(
     }));
   };
   return resolvePluginChannelState
-    ? async (t, connId, readerId) => project(t, connId, readerId, (await resolvePluginChannelState(t.space)).enabled)
+    ? async (t, connId, readerId) => {
+      const observed = await resolvePluginChannelState(t.space);
+      return {
+        ...(await project(t, connId, readerId, observed.enabled)),
+        [PLUGIN_CHANNEL_RECHECK]: async () => {
+          let current: PluginChannelState;
+          try { current = await resolvePluginChannelState(t.space); }
+          catch (cause) { throw new Error("could not re-read the space's plugin channel state before release; connect again", { cause }); }
+          if (current.enabled !== observed.enabled || current.epoch !== observed.epoch)
+            throw new Error("the space's plugin channel state changed while this connection was being admitted; connect again");
+        },
+      };
+    }
     : (t, connId, readerId) => project(t, connId, readerId);
 }

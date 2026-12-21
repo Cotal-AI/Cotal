@@ -11,7 +11,7 @@ import {
   acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY,
   importNativeSubjectPermissions, mintGeneration, parseServiceSpec, prepareListing, parseServiceStatus, readPluginChannelSpaceState, readSvcRecordLeader, recordSpecKey, recordStatusKey,
   RECORD_KINDS, remoteManagerServePrincipal, serveIssuanceGateKv, SERVICE_ACCESS_TTL_SECONDS, SERVICE_SESSION_ANCHORS_FIELD, writeAcceptedRow,
-  type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef, type SignerAnchor,
+  type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef, type PluginChannelSpaceSnapshot, type SignerAnchor,
 } from "@cotal-ai/core";
 import type { ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { startAuthCallout, type AuthCalloutLimits, type CalloutAuth, type CalloutConnection } from "./callout.js";
@@ -106,7 +106,7 @@ export interface CalloutAuthority {
   /** The permanent agent link reader the callout, the connect arm and the mint read on every
    *  linked bearer and linked grant. */
   links: LinkReader;
-  resolvePluginChannelState: (space: string) => Promise<{ enabled: boolean }>;
+  resolvePluginChannelState: (space: string) => Promise<PluginChannelSpaceSnapshot["state"]>;
   /** The callout's required native-key issuance recorder (SPEC 13.1 `natkey.`): create-only, then
    *  the same connect authority re-read before the minted JWT may leave. */
   recordIssuance: NativeIssuanceRecorder;
