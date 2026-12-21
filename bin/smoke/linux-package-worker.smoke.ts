@@ -232,22 +232,32 @@ case $name in
     printf 'installed %s\n' "$installed"; exit 0 ;;
   apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
   apt-cache)
-    [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && exit "${"$"}STANDIN_POLICY_EXIT"
-    if [[ ${"$"}{STANDIN_LATE:-} == pin || ${"$"}{STANDIN_LATE:-} == policy-fails ]] && [[ " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && late policy; then
+    # The worker sends two reads (package-update): one under the pins, with neither preferences option, and one with the pins
+    # left out, with both Dir::Etc::Preferences=/dev/null and Dir::Etc::PreferencesParts=/dev/null. The stand-in answers only
+    # those two forms. A call with one of the two options and not the other is refused with an E: line and exit 100, so a
+    # worker that drops one option fails its cell.
+    read=pins
+    if [[ " $* " == *" Dir::Etc::Preferences=/dev/null "* && " $* " == *" Dir::Etc::PreferencesParts=/dev/null "* ]]; then read=off
+    elif [[ " $* " == *" Dir::Etc::Preferences=/dev/null "* || " $* " == *" Dir::Etc::PreferencesParts=/dev/null "* ]]; then
+      echo "E: The stand-in answers only both preferences options or neither" >&2; exit 100
+    fi
+    [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && " $* " == *" policy cotal "* && $read == pins ]] && exit "${"$"}STANDIN_POLICY_EXIT"
+    if [[ ${"$"}{STANDIN_LATE:-} == pin || ${"$"}{STANDIN_LATE:-} == policy-fails ]] && [[ " $* " == *" policy cotal "* && $read == pins ]] && late policy; then
       [[ $STANDIN_LATE == policy-fails ]] && exit 100
       printf 'cotal:
   Installed: %s
   Candidate: %s
 ' "$installed" "$installed"; exit 0
     fi
-    # An inert fixture pin, read here and never by the worker (W19, W20), and only on the read under the pins. The read with
-    # preference pins left out never reads it: the worker's off read passes both Preferences options, so real APT does not open
-    # preferences.d there, and that read falls through to the branch below. Only the two files real APT was measured under
-    # are known, compared byte for byte: "Package: cotal / Pin: version <installed> / Pin-Priority: 1001" answers the
-    # installed version as the candidate at 1001, and "Package: libother / Pin: version 0.206.0 / Pin-Priority: 1001" answers
-    # the newest. Real APT was measured accepting a malformed record without an error, so the stand-in does not guess an
-    # answer for any other content: by its own rule it refuses it, with an E: line on stderr and exit 100.
-    if [[ " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* && -e /etc/apt/preferences.d/cotal-fixture ]]; then
+    # An inert fixture pin, read here and never by the worker (W19, W20), and only on the read under the pins; the read with the
+    # pins left out never opens it and answers in the branch below. Real APT was measured with both preferences options and
+    # with neither, under three fixtures: the cotal pin, the pin on another package, and a malformed record. On the read under
+    # the pins, only the two files compared here byte for byte are known: "Package: cotal / Pin: version <installed> /
+    # Pin-Priority: 1001" answers the installed version as the candidate at 1001, and "Package: libother / Pin: version
+    # 0.206.0 / Pin-Priority: 1001" answers the newest. Real APT accepted the malformed record without an error, so the
+    # stand-in does not guess an answer for any other content: by its own rule it refuses it, with an E: line on stderr and
+    # exit 100.
+    if [[ " $* " == *" policy cotal "* && $read == pins && -e /etc/apt/preferences.d/cotal-fixture ]]; then
       fixture=/etc/apt/preferences.d/cotal-fixture
       if cmp -s "$fixture" <(printf 'Package: cotal\nPin: version %s\nPin-Priority: 1001\n' "$installed"); then
         pin_policy "$installed" 1001 "$candidate"
@@ -260,7 +270,7 @@ case $name in
     fi
     # With preference pins left out, the candidate is the newest signed version: STANDIN_NEWEST, or the pinned candidate when
     # none is set, so a cell that sets no pin reads both alike.
-    if [[ " $* " == *" policy cotal "* && " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then
+    if [[ " $* " == *" policy cotal "* && $read == off ]]; then
       printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "${"$"}{STANDIN_NEWEST:-$candidate}"; exit 0
     fi
     [[ " $* " == *" policy cotal "* ]] && { printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0; } ;;
