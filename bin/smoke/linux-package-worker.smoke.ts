@@ -227,7 +227,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 102;
+const EXPECTED_CELLS = 106;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -615,6 +615,10 @@ const names = {
   w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
   w96: "with an mv wrapper that kills nothing, a plain install ends installed and both pointers name its run",
   w97: "a worker killed right after its ended installed record is renamed leaves last-installed on the run before, and a plain install refuses unresolved",
+  w98: "a new install lock is 0600 root:root, and the run folder, the run file and both pointers keep their modes",
+  w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 on the same inode",
+  w100: "a non-root user cannot open the narrowed install lock, and a check then runs without waiting",
+  w101: "a descriptor a non-root user opened before the narrowing still makes a check wait until it is closed",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
@@ -1470,6 +1474,67 @@ try {
     if (!control) return "the control's container could not be prepared";
     const controlled = wrapperControl(control);
     return typeof controlled === "string" ? `the control: ${controlled}` : controlled;
+  });
+  // W98-W101: the install lock. LOCK_0644 makes the lock file as an earlier worker made it, a truncating open under umask 022.
+  const LOCK = `${STATE}/lock`;
+  const LOCK_0644 = `(umask 022; : > ${LOCK})`;
+  const lockStat = (box: Box): string => shell(box, `stat -c '%a %U:%G' ${LOCK}`).stdout.trim();
+  const inode = (box: Box): string => shell(box, `stat -c %i ${LOCK}`).stdout.trim();
+  /** nobody's (uid 65534) open and shared lock of the install lock, without waiting: flock exits 66 when it cannot open the file. */
+  const nobodyOpen = (box: Box): number | null => docker(["exec", "-u", "65534", box.id, "flock", "-n", "-s", LOCK, "true"]).status;
+  inBoxWhy(names.w98, box => {
+    const absent = shell(box, `stat ${LOCK}`).status !== 0;
+    const e0 = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id);
+    if (r.status === null) return "the worker run did not end";
+    const installs = count(eventsNow(box), "install") - count(e0, "install");
+    const lock = lockStat(box);
+    const modes = shell(box, `stat -c %a ${STATE}/runs ${STATE}/runs/${id}.json ${STATE}/last-install.json ${STATE}/last-installed.json`).stdout.trim().split("\n").join(",");
+    console.log(`  COUNT lock_new absent_before=${absent ? 1 : 0} exit=${r.status} installs=${installs} lock=${lock.replace(" ", "_")} modes=${modes}`);
+    return absent && r.status === 0 && installs === 1 && lock === "600 root:root" && modes === "755,644,644,644";
+  });
+  inBoxWhy(names.w99, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    const before = lockStat(box), inodeBefore = inode(box);
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const after = lockStat(box), sameInode = inodeBefore !== "" && inode(box) === inodeBefore;
+    console.log(`  COUNT lock_narrowed before=${before.replace(" ", "_")} exit=${r.status} after=${after.replace(" ", "_")} same_inode=${sameInode ? 1 : 0}`);
+    return before === "644 root:root" && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && after === "600 root:root" && sameInode;
+  });
+  inBoxWhy(names.w100, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    const control = nobodyOpen(box);
+    const first = work(box, "check", runId());
+    if (first.status === null) return "the first check did not end";
+    const refused = nobodyOpen(box);
+    const id = runId();
+    const started = Date.now();
+    const r = work(box, "check", id);
+    const ms = Date.now() - started;
+    if (r.status === null) return "the worker run did not end";
+    console.log(`  COUNT lock_refused nobody_at_644=${control ?? "none"} nobody_after=${refused ?? "none"} exit=${r.status} under_10s=${ms < 10_000 ? 1 : 0}`);
+    return control === 0 && first.status === 0 && refused === 66 && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && ms < 10_000;
+  });
+  inBoxWhy(names.w101, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (docker(["exec", "-d", "-u", "65534", box.id, "flock", "-s", LOCK, "sleep", "20"]).status !== 0) return "the non-root holder could not be started";
+    if (shell(box, `for i in $(seq 1 50); do flock -n ${LOCK} true || exit 0; sleep 0.1; done; exit 1`).status !== 0) return "the non-root holder did not take the lock";
+    const id = runId();
+    // The check's exit and its own run time land in /run/w101.done when it ends.
+    const script = 's=$(date +%s%3N); bash /usr/lib/Cotal/package-update check; r=$?; printf "%s %s\\n" "$r" "$(( $(date +%s%3N) - s ))" > /run/w101.new; mv /run/w101.new /run/w101.done';
+    if (docker(["exec", "-d", "-e", `INVOCATION_ID=${id}`, box.id, "bash", "-c", script]).status !== 0) return "the check could not be started";
+    shell(box, "sleep 5");
+    const waiting = runFile(box, id);
+    const stillRunning = shell(box, "[ ! -e /run/w101.done ]").status === 0;
+    const refused = nobodyOpen(box);
+    if (shell(box, "for i in $(seq 1 600); do [ -e /run/w101.done ] && exit 0; sleep 0.1; done; exit 1").status !== 0) return "the check did not end within a minute";
+    const [exit, ms] = (raw(box, "/run/w101.done") ?? "").trim().split(" ").map(Number);
+    const held = waiting?.state === "waiting" && waiting.stage === "lock";
+    console.log(`  COUNT lock_stale_descriptor waiting_at_5s=${held ? 1 : 0} running_at_5s=${stillRunning ? 1 : 0} nobody_new_open=${refused ?? "none"} exit=${exit} at_least_14s=${(ms ?? 0) >= 14_000 ? 1 : 0}`);
+    return held && stillRunning && refused === 66 && exit === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && (ms ?? 0) >= 14_000;
   });
   for (const [name, late, label] of [[names.w74, "drift", "drift_before_install"], [names.w75, "drift-fails", "drift_read_fails"]] as const) {
     inBoxWhy(name, box => {
