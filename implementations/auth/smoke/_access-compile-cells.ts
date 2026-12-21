@@ -1,12 +1,20 @@
 /**
- * Cells for the row compile under a forbid (SPEC 15.4): what a forbid on one principal does to the rows
- * of the principals its rules and launch grants reach. Each cell compiles the records before a forbid
- * and after it, and compares the two lists and the evaluator's decisions. Every cell carries its control
- * in the same run.
+ * Cells for the row compile (SPEC 15.4): the compiled rows are the evaluator's decision, so every cell
+ * compiles the records of each state it builds and asserts, inside the cell, that the rows and
+ * evaluateAccess agree on every recorded and unrecorded name it touches. Every cell carries its
+ * control in the same run, and the one cell that shows a limit of the rows names it and never asserts
+ * agreement.
  *
- *  cell 88  a forbid on an author's sub-pattern keeps every widest sub-pattern both still hold, and a forbid never widens a list
- *  cell 89  a launch grant keeps its pattern while its spawner is forbidden, and loses it when its spawner loses the pattern
- *  cell 90  a forbid names no exact or literal allow row, and a forbid on an author still removes the pattern it supplies
+ *  cell 88   a forbid keeps every widest sub-pattern that the author and the subject hold, and never widens a list
+ *  cell 88b  a pattern an author holds through a chain of rules reaches the subject
+ *  cell 88c  a pattern that two rules share reaches the subject
+ *  cell 88d  the limit: an allowed region inside a refused one inside a held pattern drops the wider pattern
+ *  cell 88e  a pattern is judged at a name of its own region, not at a name of a narrower pattern
+ *  cell 88f  the compile refuses more than 256 channel patterns
+ *  cell 89   a launch grant keeps its pattern while its spawner is forbidden, and a forbid outside its chain is a deny
+ *  cell 90   a forbid names a row for the principals it does not reach, and a forbid on an author removes the pattern it supplies
+ *  cell 90b  a forbid on an unrelated principal changes no row of T and C, and a forbid that reaches T removes the name
+ *  cell 90c  with the plugin route on, a chat pattern covers no plugin channel
  */
 import { channelInAllow, patternCovers, subjectMatches } from "@cotal-ai/core";
 import {
@@ -34,15 +42,30 @@ function covered(before: ChannelRowSet, after: ChannelRowSet): boolean {
     && before.deny.every(denied => after.deny.includes(denied));
 }
 
-function rowAllows(rows: ChannelRowSet, name: string): boolean {
-  const inRows = [...rows.exact, ...rows.literals].includes(name) || rows.patterns.some(pattern => subjectMatches(pattern, name));
-  return inRows && !rows.deny.some(denied => subjectMatches(denied, name));
+/** Does the row set allow the name? Patterns and denies are read by the rail rule the evaluator uses. */
+function rowAllows(rows: ChannelRowSet, name: string, plugin: boolean): boolean {
+  const inRows = [...rows.exact, ...rows.literals].includes(name) || channelInAllow(rows.patterns, name, plugin);
+  return inRows && !channelInAllow(rows.deny, name, plugin);
 }
 
 function decided(f: Fixture, uid: string, names: readonly string[]): boolean[] {
   const queries: AccessQuery[] = names.map(name => ({ subject: agent(uid), action: "read", object: channelObject(name) }));
   return evaluateAccess(accessInput(f, queries)).map(decision => decision.allowed);
 }
+
+/** The names on which the rows and evaluateAccess disagree for the agent's read access, each with both answers. */
+function splits(f: Fixture, uid: string, names: readonly string[]): string[] {
+  const rows = rowsOf(f, uid);
+  const answers = decided(f, uid, names);
+  return names.flatMap((name, i) => {
+    const evaluator = answers[i];
+    if (evaluator === undefined) throw new Error(`no decision for ${name}`);
+    const compiled = rowAllows(rows, name, f.plugin);
+    return compiled === evaluator ? [] : [`${name}: rows ${compiled ? "allow" : "deny"}, evaluateAccess ${evaluator ? "allows" : "denies"}`];
+  });
+}
+
+const agree = (ck: Ck, label: string, f: Fixture, uid: string, names: readonly string[]): void => ck.eq(`${label}: the rows agree with evaluateAccess on ${names.length} names`, splits(f, uid, names), []);
 
 /** O is a space owner who holds every channel. M is a member whom O gave every channel by a rule. */
 function world(): { f: Fixture; o: string; m: string } {
@@ -84,6 +107,7 @@ function team(kind: "pair" | "wide" | "tagged", wholeW = false): Team {
 }
 
 const LEADS = ["team.a.lead", "team.b.lead"];
+const TEAM_NAMES = [...LEADS, "team.a.ghost", "team.a.ghost.deep", "team.b.ghost", "team.b.ghost.deep", "team.c.x"];
 
 function cell88(ck: Ck): void {
   const pair = team("pair");
@@ -91,32 +115,164 @@ function cell88(ck: Ck): void {
   const afterCut = cut(pair.f, pair.o, pair.t, "team.b.lead");
   const after = rowsOf(afterCut, pair.u);
   ck.eq("two widest sub-patterns: U carries both before the cut", shape(before), want({ patterns: ["team.a.>", "team.b.>"] }));
-  ck.eq("after the cut on one of them U carries the other", shape(after), want({ patterns: ["team.a.>"] }));
+  ck.eq("after the cut on one name of them U carries both, with the deny of that name", shape(after), want({ patterns: ["team.a.>", "team.b.>"], deny: ["team.b.lead"] }));
   ck.ok("the lists after the cut are covered by those before", covered(before, after));
   ck.eq("U reads both leads before the cut", decided(pair.f, pair.u, LEADS), [true, true]);
-  ck.eq("U reads one lead after the cut and the rows say the same", [decided(afterCut, pair.u, LEADS), LEADS.map(name => rowAllows(after, name))], [[true, false], [true, false]]);
+  ck.eq("U reads one lead after the cut and the rows say the same", [decided(afterCut, pair.u, LEADS), LEADS.map(name => rowAllows(after, name, false))], [[true, false], [true, false]]);
   const outside = cut(pair.f, pair.o, pair.t, "team.c.x");
   ck.eq("control: a cut outside both leaves U's lists unchanged", shape(rowsOf(outside, pair.u)), shape(before));
   ck.eq("control: and U's decisions", decided(outside, pair.u, LEADS), [true, true]);
+  agree(ck, "pair before the cut", pair.f, pair.u, TEAM_NAMES);
+  agree(ck, "pair after the cut", afterCut, pair.u, TEAM_NAMES);
+  agree(ck, "control: pair after a cut outside both", outside, pair.u, TEAM_NAMES);
 
   const wide = team("wide");
-  const wideBefore = rowsOf(wide.f, wide.u), wideAfter = rowsOf(cut(wide.f, wide.o, wide.t, "team.b.lead"), wide.u);
+  const wideCut = cut(wide.f, wide.o, wide.t, "team.b.lead");
+  const wideBefore = rowsOf(wide.f, wide.u), wideAfter = rowsOf(wideCut, wide.u);
   ck.eq("T also holds team.>: U's list is team.> before the cut", shape(wideBefore), want({ patterns: ["team.>"] }));
-  ck.eq("and team.a.> after it, in place of the wider row", shape(wideAfter), want({ patterns: ["team.a.>"] }));
-  ck.ok("the narrower list is covered by the wider one", covered(wideBefore, wideAfter));
-  ck.eq("U still reads team.a.lead and not team.b.lead", decided(cut(wide.f, wide.o, wide.t, "team.b.lead"), wide.u, LEADS), [true, false]);
+  ck.eq("and team.> with the deny of the name after it", shape(wideAfter), want({ patterns: ["team.>"], deny: ["team.b.lead"] }));
+  ck.ok("the list after the cut is covered by the one before", covered(wideBefore, wideAfter));
+  ck.eq("U still reads team.a.lead and not team.b.lead", decided(wideCut, wide.u, LEADS), [true, false]);
+  agree(ck, "wide before the cut", wide.f, wide.u, TEAM_NAMES);
+  agree(ck, "wide after the cut", wideCut, wide.u, TEAM_NAMES);
 
   const tagged = team("tagged");
+  const taggedCut = cut(tagged.f, tagged.o, tagged.t, "team.b.lead");
   const taggedBefore = rowsOf(tagged.f, tagged.u);
   ck.eq("W holds only team.a.>: U holds only team.a.> although T holds team.>", shape(taggedBefore), want({ patterns: ["team.a.>"] }));
-  ck.eq("the cut leaves U's lists unchanged", shape(rowsOf(cut(tagged.f, tagged.o, tagged.t, "team.b.lead"), tagged.u)), shape(taggedBefore));
+  ck.eq("the cut leaves U's lists unchanged", shape(rowsOf(taggedCut, tagged.u)), shape(taggedBefore));
   ck.eq("U reads team.a.lead and not team.b.lead before the cut", decided(tagged.f, tagged.u, LEADS), [true, false]);
-  ck.eq("and after it", decided(cut(tagged.f, tagged.o, tagged.t, "team.b.lead"), tagged.u, LEADS), [true, false]);
+  ck.eq("and after it", decided(taggedCut, tagged.u, LEADS), [true, false]);
+  agree(ck, "tagged before the cut", tagged.f, tagged.u, TEAM_NAMES);
+  agree(ck, "tagged after the cut", taggedCut, tagged.u, TEAM_NAMES);
   const whole = team("tagged", true);
-  const wholeBefore = rowsOf(whole.f, whole.u), wholeAfter = rowsOf(cut(whole.f, whole.o, whole.t, "team.b.lead"), whole.u);
+  const wholeCut = cut(whole.f, whole.o, whole.t, "team.b.lead");
+  const wholeBefore = rowsOf(whole.f, whole.u), wholeAfter = rowsOf(wholeCut, whole.u);
   ck.eq("control: W also holds team.>: U's list is team.> before the cut", shape(wholeBefore), want({ patterns: ["team.>"] }));
-  ck.eq("control: and team.a.> after it", shape(wholeAfter), want({ patterns: ["team.a.>"] }));
-  ck.ok("control: the narrower list is covered by the wider one", covered(wholeBefore, wholeAfter));
+  ck.eq("control: and team.> with the deny of the name after it", shape(wholeAfter), want({ patterns: ["team.>"], deny: ["team.b.lead"] }));
+  ck.ok("control: the list after the cut is covered by the one before", covered(wholeBefore, wholeAfter));
+  agree(ck, "control: whole before the cut", whole.f, whole.u, TEAM_NAMES);
+  agree(ck, "control: whole after the cut", wholeCut, whole.u, TEAM_NAMES);
+}
+
+type Chain = { readonly f: Fixture; readonly o: string; readonly t: string; readonly u: string };
+
+/** O holds only `held`. O's rule gives T `team.>`, and T's rule gives U `team.>`, and T and U are O's agents. */
+function chain(held: string): Chain {
+  const f = emptyFixture();
+  const o = addPerson(f);
+  standing(f, person(o), "read", { kind: "channel", pattern: held });
+  const t = addAgent(f, o), u = addAgent(f, o);
+  addRule(f, { who: agentId(t), action: "read", which: channelPattern("team.>"), effect: "may", author: person(o), authorOwner: o });
+  addRule(f, { who: agentId(u), action: "read", which: channelPattern("team.>"), effect: "may", author: agent(t), authorOwner: o });
+  return { f, o, t, u };
+}
+
+const GHOSTS = ["team.a.ghost", "team.a.ghost.deep", "team.b.ghost", "team.b.ghost.deep"];
+
+function cell88b(ck: Ck): void {
+  const c = chain("team.a.>");
+  ck.eq("U holds team.a.> through T, who holds it through O", shape(rowsOf(c.f, c.u)), want({ patterns: ["team.a.>"] }));
+  ck.eq("and so does T", shape(rowsOf(c.f, c.t)), want({ patterns: ["team.a.>"] }));
+  agree(ck, "U", c.f, c.u, GHOSTS);
+  agree(ck, "T", c.f, c.t, GHOSTS);
+  ck.eq("U reads team.a.ghost and not team.b.ghost", decided(c.f, c.u, ["team.a.ghost", "team.b.ghost"]), [true, false]);
+
+  const lost = chain("other.>");
+  ck.eq("control: with O holding other.> and not team.a.>, U has no row", shape(rowsOf(lost.f, lost.u)), want({}));
+  ck.eq("control: and neither has T", shape(rowsOf(lost.f, lost.t)), want({}));
+  agree(ck, "control: U without team.a.>", lost.f, lost.u, GHOSTS);
+  agree(ck, "control: T without team.a.>", lost.f, lost.t, GHOSTS);
+  ck.eq("control: U reads neither", decided(lost.f, lost.u, ["team.a.ghost", "team.b.ghost"]), [false, false]);
+
+  const forbidden = chain("team.a.>");
+  byO(forbidden.f, forbidden.o, agentId(forbidden.t), channelId("team.a.ghost"), "may-not");
+  ck.eq("control: a forbid on T at team.a.ghost gives T the deny", shape(rowsOf(forbidden.f, forbidden.t)), want({ patterns: ["team.a.>"], deny: ["team.a.ghost"] }));
+  ck.eq("control: and U, whose author T is refused it, the same", shape(rowsOf(forbidden.f, forbidden.u)), want({ patterns: ["team.a.>"], deny: ["team.a.ghost"] }));
+  agree(ck, "control: T under the forbid", forbidden.f, forbidden.t, GHOSTS);
+  agree(ck, "control: U under the forbid", forbidden.f, forbidden.u, GHOSTS);
+  ck.eq("control: U is refused team.a.ghost and reads below it", decided(forbidden.f, forbidden.u, ["team.a.ghost", "team.a.ghost.deep"]), [false, true]);
+}
+
+const MEETS = ["team.a.ghost", "x.a.ghost", "team.b.a.ghost", "team.a.ghost.deep", "team.a"];
+
+/** O holds `held` and gives T `team.>`. */
+function meeting(held: string): { f: Fixture; t: string } {
+  const f = emptyFixture();
+  const o = addPerson(f);
+  standing(f, person(o), "read", { kind: "channel", pattern: held });
+  const t = addAgent(f, o);
+  addRule(f, { who: agentId(t), action: "read", which: channelPattern("team.>"), effect: "may", author: person(o), authorOwner: o });
+  return { f, t };
+}
+
+function cell88c(ck: Ck): void {
+  const m = meeting("*.a.>");
+  ck.eq("O holds *.a.> and gives T team.>: T holds team.a.>, where the two meet", shape(rowsOf(m.f, m.t)), want({ patterns: ["team.a.>"] }));
+  agree(ck, "T", m.f, m.t, MEETS);
+  ck.eq("T reads team.a.ghost and below it, and not x.a.ghost, team.b.a.ghost or team.a", decided(m.f, m.t, MEETS), [true, false, false, true, false]);
+  const other = meeting("other.>");
+  ck.eq("control: with O holding other.> T has no row", shape(rowsOf(other.f, other.t)), want({}));
+  agree(ck, "control: T without the meet", other.f, other.t, MEETS);
+  ck.eq("control: T reads none of them", decided(other.f, other.t, MEETS), [false, false, false, false, false]);
+}
+
+const LIMIT_NAMES = ["work.zzz", "work.pay.zzz", "work.pay.ok.zzz"];
+
+/** T holds work.> by U's rule, and O forbids U work.pay.>. When `inside`, a standing grant also gives T work.pay.ok.>. */
+function limit(inside: boolean): { f: Fixture; t: string } {
+  const { f, o, m } = world();
+  const t = addAgent(f, m), u = addAgent(f, m);
+  byO(f, o, agentId(u), channelPattern("work.>"), "may");
+  addRule(f, { who: agentId(t), action: "read", which: channelPattern("work.>"), effect: "may", author: agent(u), authorOwner: m, reach: "owner" });
+  byO(f, o, agentId(u), channelPattern("work.pay.>"), "may-not");
+  if (inside) standing(f, agent(t), "read", { kind: "channel", pattern: "work.pay.ok.>" });
+  return { f, t };
+}
+
+function cell88d(ck: Ck): void {
+  const l = limit(true);
+  ck.eq("T holds work.pay.ok.> inside work.pay.>, which is refused inside work.>: the compile drops work.> and keeps the inner pattern", shape(rowsOf(l.f, l.t)), want({ patterns: ["work.pay.ok.>"] }));
+  ck.eq("the named limit: the rows refuse work.zzz, which evaluateAccess allows, and agree on the others", splits(l.f, l.t, LIMIT_NAMES), ["work.zzz: rows deny, evaluateAccess allows"]);
+  ck.eq("evaluateAccess allows work.zzz and the inner pattern and refuses work.pay.zzz", decided(l.f, l.t, LIMIT_NAMES), [true, false, true]);
+  const without = limit(false);
+  ck.eq("control: without the inner grant the refusal is expressible, as work.> with the deny work.pay.>", shape(rowsOf(without.f, without.t)), want({ patterns: ["work.>"], deny: ["work.pay.>"] }));
+  agree(ck, "control: T without the inner grant", without.f, without.t, LIMIT_NAMES);
+  ck.eq("control: evaluateAccess allows work.zzz and refuses the other two", decided(without.f, without.t, LIMIT_NAMES), [true, false, false]);
+}
+
+const ATOM_NAMES = ["work.x", "work.a.b", "work.x.y.z"];
+
+/** O holds work.> and gives T the `grants` by rules, and `forbids` reach T by rules of O. */
+function atoms(grants: readonly string[], forbids: readonly string[]): { f: Fixture; t: string } {
+  const f = emptyFixture();
+  const o = addPerson(f);
+  standing(f, person(o), "read", { kind: "channel", pattern: "work.>" });
+  const t = addAgent(f, o);
+  const rule = (which: string, effect: "may" | "may-not"): void =>
+    addRule(f, { who: agentId(t), action: "read", which: channelPattern(which), effect, author: person(o), authorOwner: o });
+  for (const pattern of grants) rule(pattern, "may");
+  for (const pattern of forbids) rule(pattern, "may-not");
+  return { f, t };
+}
+
+function cell88e(ck: Ck): void {
+  const over = atoms(["work.*"], []);
+  const overRows = rowsOf(over.f, over.t);
+  ck.eq("T holds only work.*, and work.> is in the records: T gets work.* and not work.>", shape(overRows), want({ patterns: ["work.*"] }));
+  agree(ck, "over-grant", over.f, over.t, ATOM_NAMES);
+  ck.eq("T reads work.x and not work.a.b or work.x.y.z", decided(over.f, over.t, ATOM_NAMES), [true, false, false]);
+  ck.eq("control: evaluateAccess answers alike at two names of work.>, which no narrower pattern holds, and the rows do not hold it", [decided(over.f, over.t, ["work.a.b", "work.q.r.s"]), overRows.patterns.includes("work.>")], [[false, false], false]);
+
+  const under = atoms(["work.>"], ["work.*"]);
+  ck.eq("T holds work.> and a work.* forbid reaches it: T gets work.> and the deny work.*", shape(rowsOf(under.f, under.t)), want({ patterns: ["work.>"], deny: ["work.*"] }));
+  agree(ck, "under-grant", under.f, under.t, ATOM_NAMES);
+  ck.eq("T reads work.a.b and work.x.y.z and not work.x", decided(under.f, under.t, ATOM_NAMES), [false, true, true]);
+
+  const both = atoms(["work.*", "work.*.>"], []);
+  ck.eq("control: with work.* and work.*.> both held, work.> has no name of its own and T gets both", shape(rowsOf(both.f, both.t)), want({ patterns: ["work.*", "work.*.>"] }));
+  agree(ck, "control: both held", both.f, both.t, [...ATOM_NAMES, "work.a.b.c"]);
+  ck.eq("control: T reads all of them", decided(both.f, both.t, [...ATOM_NAMES, "work.a.b.c"]), [true, true, true, true]);
 }
 
 const WORK: AccessTarget = { kind: "channel", pattern: "work.>" };
@@ -137,41 +293,53 @@ function work(): Work {
   return { f, o, t, u, c, s };
 }
 
+const WORK_NAMES = ["work.pay", "work.other", "work.ops", "work.zzz", "work.zzz.deep"];
+
 function cell89(ck: Ck): void {
   const w = work();
   const cutU = cut(w.f, w.o, w.u, "work.pay");
   const cBefore = rowsOf(w.f, w.c), cAfter = rowsOf(cutU, w.c);
   ck.eq("C holds work.> through its spawner before the cut", shape(cBefore), want({ patterns: ["work.>"] }));
-  ck.eq("a cut of U, outside C's chain, takes the pattern and leaves C work.other as a literal, with no deny", shape(cAfter), want({ literals: ["work.other"] }));
-  ck.eq("T loses the pattern and keeps work.other as a literal", shape(rowsOf(cutU, w.t)), want({ literals: ["work.other"] }));
+  ck.eq("a cut of U, outside C's chain, leaves C work.> with the deny work.pay", shape(cAfter), want({ patterns: ["work.>"], deny: ["work.pay"] }));
+  ck.eq("T keeps the pattern and gets the same deny", shape(rowsOf(cutU, w.t)), want({ patterns: ["work.>"], deny: ["work.pay"] }));
   ck.eq("the lists of C and T after the cut are covered by those before", [covered(cBefore, cAfter), covered(rowsOf(w.f, w.t), rowsOf(cutU, w.t))], [true, true]);
   ck.eq("C reads work.pay and work.other before the cut", decided(w.f, w.c, ["work.pay", "work.other"]), [true, true]);
   ck.eq("C reads work.other and not work.pay after it", decided(cutU, w.c, ["work.pay", "work.other"]), [false, true]);
   ck.eq("control: S, whose spawner holds work.> by a standing grant, holds it before the cut", shape(rowsOf(w.f, w.s)), want({ patterns: ["work.>"] }));
   ck.eq("control: and after it", shape(rowsOf(cutU, w.s)), shape(rowsOf(w.f, w.s)));
+  agree(ck, "C before the cut", w.f, w.c, WORK_NAMES);
+  agree(ck, "C after the cut of U", cutU, w.c, WORK_NAMES);
+  agree(ck, "T after the cut of U", cutU, w.t, WORK_NAMES);
 
   const cutT = cut(w.f, w.o, w.t, "work.pay");
   const cForbidden = rowsOf(cutT, w.c);
   ck.eq("a cut of T keeps the pattern for C, with T's forbid as C's own deny", shape(cForbidden), want({ patterns: ["work.>"], deny: ["work.pay"] }));
-  ck.eq("the rows agree with the evaluator on an unrecorded name and on the forbidden one", [["work.zzz", "work.pay"].map(name => rowAllows(cForbidden, name)), decided(cutT, w.c, ["work.zzz", "work.pay"])], [[true, false], [true, false]]);
+  ck.eq("the rows agree with the evaluator on an unrecorded name and on the forbidden one", [["work.zzz", "work.pay"].map(name => rowAllows(cForbidden, name, false)), decided(cutT, w.c, ["work.zzz", "work.pay"])], [[true, false], [true, false]]);
   ck.ok("C's list after the cut on T is covered by the list before", covered(cBefore, cForbidden));
   ck.eq("T keeps its pattern and denies the name", shape(rowsOf(cutT, w.t)), want({ patterns: ["work.>"], deny: ["work.pay"] }));
   ck.eq("control: S is unchanged by the cut on T", shape(rowsOf(cutT, w.s)), shape(rowsOf(w.f, w.s)));
+  agree(ck, "C after the cut of T", cutT, w.c, WORK_NAMES);
+  agree(ck, "T after the cut of T", cutT, w.t, WORK_NAMES);
 }
 
 function cell90(ck: Ck): void {
   const w = work();
   const cutU = cut(w.f, w.o, w.u, "work.pay");
   const cutS = cut(cutU, w.o, w.s, "work.ops");
-  ck.eq("T and C hold work.other as a literal and no pattern before the cut", [shape(rowsOf(cutU, w.t)), shape(rowsOf(cutU, w.c))], [want({ literals: ["work.other"] }), want({ literals: ["work.other"] })]);
-  ck.eq("a forbid naming a new exact channel gives T and C no row for it", [shape(rowsOf(cutS, w.t)), shape(rowsOf(cutS, w.c))], [shape(rowsOf(cutU, w.t)), shape(rowsOf(cutU, w.c))]);
-  ck.eq("S still gets the deny for it", shape(rowsOf(cutS, w.s)), want({ patterns: ["work.>"], deny: ["work.ops"] }));
-  ck.eq("the lists of T, C and S after the cut are covered by those before", [w.t, w.c, w.s].map(uid => covered(rowsOf(cutU, uid), rowsOf(cutS, uid))), [true, true, true]);
-  ck.eq("the evaluator still allows T the name, so only an allowing record gives the row", decided(cutS, w.t, ["work.ops"]), [true]);
+  const held = want({ patterns: ["work.>"], deny: ["work.pay"] });
+  ck.eq("T and C hold work.> and the deny work.pay before the cut of S", [shape(rowsOf(cutU, w.t)), shape(rowsOf(cutU, w.c))], [held, held]);
+  ck.eq("a forbid naming a new exact channel changes no row of T or C", [shape(rowsOf(cutS, w.t)), shape(rowsOf(cutS, w.c))], [held, held]);
+  ck.eq("S gets the deny for it", shape(rowsOf(cutS, w.s)), want({ patterns: ["work.>"], deny: ["work.ops"] }));
+  ck.eq("the list of S after the cut is covered by the one before", covered(rowsOf(cutU, w.s), rowsOf(cutS, w.s)), true);
+  ck.eq("the evaluator allows T and C the name and refuses S", [decided(cutS, w.t, ["work.ops"]), decided(cutS, w.c, ["work.ops"]), decided(cutS, w.s, ["work.ops"])], [[true], [true], [false]]);
   const allowed: Fixture = { ...cutS, rules: [...cutS.rules] };
   byO(allowed, w.o, agentId(w.t), channelId("work.ops"), "may");
-  ck.eq("control: a rule allowing T the name gives T an exact row", [rowsOf(allowed, w.t).exact, rowsOf(allowed, w.t).literals], [["work.ops"], ["work.other"]]);
-  ck.eq("control: and C, whose launch grant allows the name, a literal row", rowsOf(allowed, w.c).literals, ["work.ops", "work.other"]);
+  ck.eq("control: a rule allowing T the name gives T an exact row", shape(rowsOf(allowed, w.t)), want({ exact: ["work.ops"], patterns: ["work.>"], deny: ["work.pay"] }));
+  ck.eq("control: and leaves C, whose launch grant allows the name, as it was", shape(rowsOf(allowed, w.c)), held);
+  agree(ck, "T after the cut of S", cutS, w.t, WORK_NAMES);
+  agree(ck, "C after the cut of S", cutS, w.c, WORK_NAMES);
+  agree(ck, "S after the cut of S", cutS, w.s, WORK_NAMES);
+  agree(ck, "control: T with the rule allowing the name", allowed, w.t, WORK_NAMES);
 
   const { f, o, m } = world();
   const t = addAgent(f, m), u = addAgent(f, m), x = addAgent(f, m);
@@ -179,15 +347,100 @@ function cell90(ck: Ck): void {
   addRule(f, { who: agentId(u), action: "read", which: channelPattern("work.>"), effect: "may", author: agent(t), authorOwner: m, reach: "owner" });
   byO(f, o, agentId(x), channelId("work.other"), "may");
   const cutT = cut(f, o, t, "work.ops");
+  const second = ["work.other", "work.ops", "work.zzz", "work.zzz.deep"];
   ck.eq("control: before the cut U holds work.>", rowsOf(f, u).patterns, ["work.>"]);
   ck.eq("a cut of T on a name no other record names gives T the deny and keeps its pattern", shape(rowsOf(cutT, t)), want({ patterns: ["work.>"], deny: ["work.ops"] }));
-  ck.eq("U loses work.> and keeps the recorded name as a literal, with no deny", shape(rowsOf(cutT, u)), want({ literals: ["work.other"] }));
+  ck.eq("U, whose author is cut there, keeps the pattern with the same deny", shape(rowsOf(cutT, u)), want({ patterns: ["work.>"], deny: ["work.ops"] }));
   ck.eq("the lists of T and U after the cut are covered by those before", [covered(rowsOf(f, t), rowsOf(cutT, t)), covered(rowsOf(f, u), rowsOf(cutT, u))], [true, true]);
   ck.eq("U reads work.other and not work.ops", decided(cutT, u, ["work.other", "work.ops"]), [true, false]);
+  agree(ck, "T after the cut of T", cutT, t, second);
+  agree(ck, "U before the cut", f, u, second);
+  agree(ck, "U after the cut of T", cutT, u, second);
+}
+
+function cell90b(ck: Ck): void {
+  const w = work();
+  const cutU = cut(w.f, w.o, w.u, "work.pay");
+  const cutS = cut(cutU, w.o, w.s, "work.ops");
+  const held = want({ patterns: ["work.>"], deny: ["work.pay"] });
+  ck.eq("a forbid on S at work.ops leaves T and C their rows, which allow work.ops", [shape(rowsOf(cutS, w.t)), shape(rowsOf(cutS, w.c))], [held, held]);
+  ck.eq("S gets the pattern and the deny", shape(rowsOf(cutS, w.s)), want({ patterns: ["work.>"], deny: ["work.ops"] }));
+  ck.eq("evaluateAccess allows T and C work.ops and refuses S", [decided(cutS, w.t, ["work.ops"]), decided(cutS, w.c, ["work.ops"]), decided(cutS, w.s, ["work.ops"])], [[true], [true], [false]]);
+  agree(ck, "T", cutS, w.t, WORK_NAMES);
+  agree(ck, "C", cutS, w.c, WORK_NAMES);
+  agree(ck, "S", cutS, w.s, WORK_NAMES);
+
+  const cutT = cut(cutU, w.o, w.t, "work.ops");
+  const both = want({ patterns: ["work.>"], deny: ["work.ops", "work.pay"] });
+  ck.eq("control: a forbid that reaches T removes work.ops from T", shape(rowsOf(cutT, w.t)), both);
+  ck.eq("control: and from its child C, through the chain", shape(rowsOf(cutT, w.c)), both);
+  ck.eq("control: evaluateAccess refuses both", [decided(cutT, w.t, ["work.ops"]), decided(cutT, w.c, ["work.ops"])], [[false], [false]]);
+  agree(ck, "control: T under the forbid", cutT, w.t, WORK_NAMES);
+  agree(ck, "control: C under the forbid", cutT, w.c, WORK_NAMES);
+
+  const cutC = cut(cutU, w.o, w.c, "work.ops");
+  ck.eq("control: a forbid on C alone leaves T its rows", shape(rowsOf(cutC, w.t)), held);
+  ck.eq("control: and gives C the deny", shape(rowsOf(cutC, w.c)), both);
+  ck.eq("control: evaluateAccess allows T and refuses C", [decided(cutC, w.t, ["work.ops"]), decided(cutC, w.c, ["work.ops"])], [[true], [false]]);
+  agree(ck, "control: T beside the forbid on C", cutC, w.t, WORK_NAMES);
+  agree(ck, "control: C under the forbid on C", cutC, w.c, WORK_NAMES);
+}
+
+const PLUGIN_NAMES = ["general", "general.deep.x", "ext.linear.issues", "ext.linear.zzz"];
+
+function cell90c(ck: Ck): void {
+  const f = emptyFixture(true);
+  const o = addPerson(f);
+  standing(f, person(o), "read", { kind: "channel", pattern: ">" });
+  standing(f, person(o), "read", { kind: "channel", pattern: "ext.linear.>" });
+  const chat = addAgent(f, o), plugin = addAgent(f, o);
+  addRule(f, { who: agentId(chat), action: "read", which: channelPattern(">"), effect: "may", author: person(o), authorOwner: o });
+  addRule(f, { who: agentId(plugin), action: "read", which: channelPattern("ext.linear.>"), effect: "may", author: person(o), authorOwner: o });
+  addTag(f, channelObject("ext.linear.issues"), "kind:x", o);
+  ck.eq("a chat > row is the whole row of an agent that holds >", shape(rowsOf(f, chat)), want({ patterns: [">"] }));
+  agree(ck, "the chat agent, with the plugin route on", f, chat, PLUGIN_NAMES);
+  ck.eq("it reads the chat names and no plugin name", decided(f, chat, PLUGIN_NAMES), [true, true, false, false]);
+  ck.ok("control: bare matching would call a plugin name allowed by >, so the rail rule is what the agreement uses", subjectMatches(">", "ext.linear.issues"));
+  ck.eq("control: an agent that holds ext.linear.> gets that pattern", shape(rowsOf(f, plugin)), want({ patterns: ["ext.linear.>"] }));
+  agree(ck, "control: the plugin agent", f, plugin, PLUGIN_NAMES);
+  ck.eq("control: it reads the plugin names and no chat name", decided(f, plugin, PLUGIN_NAMES), [false, false, true, true]);
+}
+
+const LIMIT_MESSAGE = "channel row compile: more than 256 channel patterns";
+
+/** O holds `count` disjoint patterns, and A is O's agent with no rule. */
+function manyPatterns(count: number): { f: Fixture; a: string } {
+  const f = emptyFixture();
+  const o = addPerson(f);
+  for (let i = 0; i < count; i++) standing(f, person(o), "read", { kind: "channel", pattern: `p${i}.>` });
+  return { f, a: addAgent(f, o) };
+}
+
+function refusal(make: () => unknown): string | null {
+  try {
+    make();
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function cell88f(ck: Ck): void {
+  const limit256 = manyPatterns(256), limit257 = manyPatterns(257);
+  ck.eq("control: 256 patterns compile", refusal(() => rowsOf(limit256.f, limit256.a)), null);
+  ck.eq("and the agent, who holds none of them, has no row", shape(rowsOf(limit256.f, limit256.a)), want({}));
+  ck.eq("257 patterns are refused with the stated message", refusal(() => rowsOf(limit257.f, limit257.a)), LIMIT_MESSAGE);
 }
 
 export async function compileCells(cell: Cell): Promise<void> {
   await cell("cell 88 a forbid keeps every widest sub-pattern that the author and the subject hold, and never widens a list", cell88);
-  await cell("cell 89 a launch grant keeps its pattern while its spawner is forbidden and loses it when the spawner loses the pattern", cell89);
-  await cell("cell 90 a forbid names no exact or literal allow row, and a forbid on an author removes the pattern it supplies", cell90);
+  await cell("cell 88b a pattern that an author holds through a chain of rules reaches the subject", cell88b);
+  await cell("cell 88c a pattern that two rules share reaches the subject", cell88c);
+  await cell("cell 88d the named limit: an allowed region inside a refused one inside a held pattern drops the wider pattern", cell88d);
+  await cell("cell 88e a pattern is judged at a name of its own region and not at a name of a narrower pattern", cell88e);
+  await cell("cell 88f the compile refuses more than 256 channel patterns", cell88f);
+  await cell("cell 89 a launch grant keeps its pattern while its spawner is forbidden and a forbid outside its chain is a deny", cell89);
+  await cell("cell 90 a forbid on a new exact channel changes no row of the principals it does not reach", cell90);
+  await cell("cell 90b a forbid on an unrelated principal changes no row of T and C, and a forbid that reaches T removes the name", cell90b);
+  await cell("cell 90c with the plugin route on, a chat pattern covers no plugin channel", cell90c);
 }

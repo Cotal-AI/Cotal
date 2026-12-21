@@ -24,7 +24,7 @@
  *  H3  a governed observer's stream reads, refused by the broker (_access-history-live.ts)
  *  C1, C2, C3, C4  the call forbid lowering: rows, the profiles that carry request rows, the refusals, and the broker's own refusals (_access-call-cells.ts)
  *  X1  every signed credential that carries an endpoint request row is minted through permissionsFor or is on a named list, read from the syntax tree, and every file naming a request builder or subject function is classified (_access-call-census.ts)
- *  cell 88, cell 89, cell 90  the rows under a forbid: sub-patterns, launch grants and forbidden names (_access-compile-cells.ts)
+ *  cell 88 to cell 90c  the rows under a forbid, through rule chains and with the plugin route on, each checked against evaluateAccess (_access-compile-cells.ts)
  *
  * Run: pnpm smoke:access-lowering   (needs nats-server on PATH for L1 and L2)
  */
@@ -36,9 +36,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 import {
-  channelCeiling, channelRoute, chatSubject, chatStream, chatWildcard, createSpaceAuth, credsClaims, DEV_OWNER, eventPayloadStream, eventPayloadSubject,
+  channelCeiling, channelInAllow, channelRoute, chatSubject, chatStream, chatWildcard, createSpaceAuth, credsClaims, DEV_OWNER, eventPayloadStream, eventPayloadSubject,
   grantOverreach, historyReaderConsumer, HISTORY_READERS, isReachable, mintCreds, mintLifecycleUid, mintPublicUserJwt, newIdentity,
-  permissionsFor, serverConfig, spacePrefix, subjectMatches, type EpCaller, type MintOpts, type MintPrincipal,
+  permissionsFor, serverConfig, spacePrefix, type EpCaller, type MintOpts, type MintPrincipal,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { PROFILE_MINTS, SWEEP_SPACE } from "../../../packages/core/smoke/_profile-permissions.js";
@@ -119,14 +119,13 @@ const compileFor = (m: Mini, ownerActors: readonly string[] = [], existing?: rea
 const sorted = (items: readonly string[]): string[] => [...items].sort();
 const chatRows = (rows: readonly string[], space = SPACE): string[] => rows.filter(row => row.startsWith(`${spacePrefix(space)}.chat.`));
 
-function rowAllows(set: ChannelRowSet, name: string): boolean {
-  const covered = [...set.exact, ...set.literals].includes(name) || set.patterns.some(pattern => subjectMatches(pattern, name));
-  return covered && !set.deny.some(denied => subjectMatches(denied, name));
+/** The rails are kept apart as the evaluator keeps them: with the plugin route on, a chat pattern matches no plugin channel. */
+function rowAllows(set: ChannelRowSet, name: string, plugin: boolean): boolean {
+  const covered = [...set.exact, ...set.literals].includes(name) || channelInAllow(set.patterns, name, plugin);
+  return covered && !channelInAllow(set.deny, name, plugin);
 }
 
 // ---- A0 ----------------------------------------------------------------------------------------
-
-const PREDICTED_A0_II: string[] = [];
 
 await cell("A0 agreement with evaluateAccess", ck => {
   const { f, subjects, names } = a0Space();
@@ -142,7 +141,7 @@ await cell("A0 agreement with evaluateAccess", ck => {
     for (const action of actions) for (const name of names) {
       const decision = decisions[i++];
       assert.ok(decision !== undefined, "decision present");
-      const compiled = rowAllows(rows[action], name);
+      const compiled = rowAllows(rows[action], name, f.plugin);
       const label = `${s.label} ${action} ${name}`;
       if (compiled && !decision.allowed) breaches.push(`${label} (evaluateAccess: ${decision.reason})`);
       else if (!compiled && decision.allowed) denied.push(label);
@@ -150,10 +149,9 @@ await cell("A0 agreement with evaluateAccess", ck => {
       else deniedBoth++;
     }
   }
-  for (const label of denied) console.log(`    A0 (ii) rows deny, evaluateAccess allows: ${label}`);
   console.log(`    A0 checked ${queries.length} (subject, action, name): ${allowedBoth} allowed by both, ${deniedBoth} denied by both, ${denied.length} rows-deny only, ${breaches.length} breaches`);
   ck.eq("(i) no name the rows allow that evaluateAccess denies", breaches, []);
-  ck.eq("(ii) the rows-deny-only list is the predicted one", denied, PREDICTED_A0_II);
+  ck.eq("(ii) no name the rows deny that evaluateAccess allows", denied, []);
   ck.ok("both outcomes occur", allowedBoth > 0 && deniedBoth > 0);
   const y1 = subjects.find(s => s.label === "y1");
   assert.ok(y1 !== undefined, "y1 is in the fixture");
@@ -179,7 +177,7 @@ await cell("Y2 an author who holds proj.a.> inside a rule on proj.> gets the nar
   let allowed = 0;
   decisions.forEach((decision, i) => {
     const name = N1_NAMES[i] ?? "";
-    if (rowAllows(rows.read, name) !== decision.allowed) disagree.push(`${name} (evaluateAccess: ${decision.reason})`);
+    if (rowAllows(rows.read, name, f.plugin) !== decision.allowed) disagree.push(`${name} (evaluateAccess: ${decision.reason})`);
     if (decision.allowed) allowed++;
   });
   console.log(`    N1 checked ${N1_NAMES.length} names under proj.>: ${allowed} allowed by evaluateAccess, ${disagree.length} disagreements`);
