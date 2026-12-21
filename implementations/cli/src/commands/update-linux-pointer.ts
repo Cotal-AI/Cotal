@@ -20,6 +20,7 @@ export interface PointerIo {
   /** Whether the path itself, not followed, is something other than a regular file; it throws when the path cannot be looked up. */
   isOther(path: string): boolean;
   isFile(fd: number): boolean;
+  /** Reads the next bytes, from where the last read ended, into `buffer`, and returns how many; 0 at the end of the file. */
   read(fd: number, buffer: Buffer): number;
   close(fd: number): void;
 }
@@ -29,15 +30,15 @@ const NODE_IO: PointerIo = {
   open: path => openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW),
   isOther: path => !lstatSync(path).isFile(),
   isFile: fd => fstatSync(fd).isFile(),
-  read: (fd, buffer) => readSync(fd, buffer, 0, buffer.length, 0),
+  read: (fd, buffer) => readSync(fd, buffer, 0, buffer.length, null),
   close: fd => closeSync(fd),
 };
 
 /**
  * The pointer at `path`. No file is absent, and a link refused by O_NOFOLLOW (ELOOP) is broken. Any other failed open asks what the
  * path itself is: something other than a regular file (a socket, which cannot be opened, among them) is broken, and a regular file,
- * or a path that cannot be read either, is unreadable. Once open, something other than a regular file, more than 4096 bytes or other
- * bytes is broken, and a failed stat or read is unreadable.
+ * or a path that cannot be read either, is unreadable. Once open, it is read to its end: something other than a regular file, more
+ * than 4096 bytes or other bytes is broken, and a failed stat or read is unreadable.
  */
 export function readPointer(path: string, io: PointerIo = NODE_IO): PointerReading {
   let fd: number;
@@ -51,10 +52,18 @@ export function readPointer(path: string, io: PointerIo = NODE_IO): PointerReadi
   }
   try {
     if (!io.isFile(fd)) return { reading: "broken" };
-    const buffer = Buffer.alloc(MAX_BYTES + 1);
-    const length = io.read(fd, buffer);
-    if (length > MAX_BYTES) return { reading: "broken" };
-    const run = POINTER.exec(buffer.subarray(0, length).toString("utf8"))?.[1];
+    // A read may return fewer bytes than asked for, so the file is read until it ends, or until it is past 4096 bytes.
+    const parts: Buffer[] = [];
+    let length = 0;
+    for (;;) {
+      const part = Buffer.alloc(MAX_BYTES + 1 - length);
+      const got = io.read(fd, part);
+      if (got === 0) break;
+      parts.push(part.subarray(0, got));
+      length += got;
+      if (length > MAX_BYTES) return { reading: "broken" };
+    }
+    const run = POINTER.exec(Buffer.concat(parts).toString("utf8"))?.[1];
     return run === undefined ? { reading: "broken" } : { reading: "names", run };
   } catch {
     return { reading: "unreadable" };

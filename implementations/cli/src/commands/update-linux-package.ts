@@ -128,13 +128,10 @@ function runText(name: string): string | undefined {
   return boundedText(join(RUNS, name));
 }
 
-/** The last-installed pointer as resultOf takes it: the run it names, or whether the file is broken or could not be read, with the
- *  automatic-install setting, which picks the words for a broken pointer and the administrator remedy. */
+/** The last-installed pointer as readPointer read it, with the automatic-install setting, which picks the words for a broken pointer
+ *  and the administrator remedy. */
 function pointers(): LinuxUpdatePointers {
-  const read = readPointer(join(STATE, "last-installed.json"));
-  const policy = installPolicy(STATE);
-  if (read.reading === "names") return { lastInstalled: read.run, policy };
-  return read.reading === "absent" ? { policy } : { lastInstalledFile: read.reading, policy };
+  return { lastInstalled: readPointer(join(STATE, "last-installed.json")), policy: installPolicy(STATE) };
 }
 
 function boundedText(path: string): string | undefined {

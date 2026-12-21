@@ -4,6 +4,7 @@
  * over plain data, graded against the shared fixture the desktop window answers to.
  */
 import type { ErrorCode, Outcome } from "@cotal-ai/workspace";
+import type { PointerReading } from "./update-linux-pointer.js";
 import { readingOf, type RunFile } from "./update-linux-runs.js";
 
 /** A reading: a fixed word, the run it is about when there is one, and the newest run when several are new. */
@@ -162,23 +163,28 @@ const administratorRemedy = (pointers: LinuxUpdatePointers): string => LINUX_UPD
  * installs on, unconfirmed otherwise); an unreadable one claims neither. Both, and only they, name how an administrator installs,
  * which ends the pause if there is one.
  */
-const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => ({
-  ...unconfirmed(),
-  ...(pointers.lastInstalledFile === "broken" && pointers.policy === "on" ? { message: LINUX_UPDATE_PAUSED } : {}),
-  ...(pointers.lastInstalledFile ? { remedy: administratorRemedy(pointers) } : {}),
-});
+const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
+  const read = pointers.lastInstalled.reading;
+  return {
+    ...unconfirmed(),
+    ...(read === "broken" && pointers.policy === "on" ? { message: LINUX_UPDATE_PAUSED } : {}),
+    ...(read === "broken" || read === "unreadable" ? { remedy: administratorRemedy(pointers) } : {}),
+  };
+};
 const withVersion = (sentence: string, version: string | null): string => sentence.replace("{version}", version ?? "");
 
 /**
- * The pointers read with a run: the run last-installed.json names, when one is read; whether that file is broken (present but not
- * one exact pointer, a reason the worker pauses on) or could not be read at all; and the automatic-install setting, which picks the
- * words for a broken pointer and the administrator remedy.
+ * The pointers read with a run: last-installed.json as readPointer read it, exactly one of naming a run, absent, broken (present
+ * but not one exact pointer, a reason the worker pauses on) or unreadable; and the automatic-install setting, which picks the words
+ * for a broken pointer and the administrator remedy.
  */
 export interface LinuxUpdatePointers {
-  readonly lastInstalled?: string;
-  readonly lastInstalledFile?: "broken" | "unreadable";
+  readonly lastInstalled: PointerReading;
   readonly policy?: "on" | "off" | "unknown";
 }
+
+/** No pointer read: as if last-installed.json were absent. */
+const NO_POINTERS: LinuxUpdatePointers = { lastInstalled: { reading: "absent" } };
 
 /** The result of an ended run file: what it says, unless anything in it could have changed and is not confirmed. */
 function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdateResult {
@@ -188,7 +194,7 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
   switch (file.outcome) {
     // Only a pointer proves an install, as the window reads it: a run that ended installed with last-installed naming another
     // run, or none, is not proven.
-    case "installed": return pointers.lastInstalled === file.run
+    case "installed": return pointers.lastInstalled.reading === "names" && pointers.lastInstalled.run === file.run
       ? { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) } : unproven(pointers);
     case "none": return { outcome: "no-op", message: LINUX_UPDATE_SENTENCES.current! };
     case "newer-available": return { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.available!, file.candidate) };
@@ -209,7 +215,7 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
 
 /** A reading's outcome, error code and sentence. Every reading that proves nothing is unknown, observe only (v8 §9); only a
  *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. */
-export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = {}): LinuxUpdateResult {
+export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = NO_POINTERS): LinuxUpdateResult {
   switch (reading.reading) {
     case "latest-run-of-mode":
     case "joined":
