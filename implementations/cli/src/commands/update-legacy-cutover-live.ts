@@ -439,8 +439,10 @@ export async function cutoverLocalLegacyManagers(
   targetVersion: string,
 ): Promise<{ ok: boolean; userLines: string[] }> {
   const userLines: string[] = [];
-  // An interrupted cut stopped the source Manager and did not finish the move, so the update is not
-  // a success whatever else it did. Every other outcome keeps the result this function had.
+  // An interrupted cut reached the call that stops the source Manager and did not finish the move.
+  // Whether that Manager died is not known here, which is why the cut reports no state it did not
+  // observe, and why the update is not a success whatever else it did. Every other outcome keeps the
+  // result this function had.
   let ok = true;
   const own = selectOwnManagers(target);
   for (const manager of own) {

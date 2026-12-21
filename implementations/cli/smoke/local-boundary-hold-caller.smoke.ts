@@ -964,7 +964,7 @@ async function runCellDeliveryOrder(root: string): Promise<void> {
   );
 }
 
-/** The one control these three cells share: a refusal BEFORE the stop call is still a stay, with
+/** The one control these four cells share: a refusal BEFORE the stop call is still a stay, with
  *  the stay line and no stop counted. Run inside each cell so the interrupted assertions cannot be
  *  passing because every outcome became interrupted. */
 async function preStopStayControl(root: string, label: string, space: string): Promise<{
@@ -981,12 +981,14 @@ async function preStopStayControl(root: string, label: string, space: string): P
  *
  *  The host is gone at that point, so the stay line would say the agent host is still serving on
  *  its earlier release while nothing is serving. `deliveryRestarted` stays false because the call
- *  that would have recorded it threw. The control is in the cell. */
+ *  that would have recorded it threw, and the failure path does not call the handle a second time
+ *  to find out. The control is in the cell. */
 async function runCellReleaseRejects(root: string): Promise<void> {
   const out = await runOrderedCut(root, "cellint-release", "cut_int_rel", { releaseThrows: "delivery daemon launch failed" });
   const line = legacyInterruptedLine("cut_int_rel", "0.205.1", "0.206.0");
+  const releases = out.order.filter((step) => step === "release").length;
   const ok = out.out.kind === "interrupted" && out.out.reason === "post-stop-failure" &&
-    out.out.stops === 1 && out.out.deliveryRestarted === false &&
+    out.out.stops === 1 && releases === 1 && out.out.deliveryRestarted === false &&
     out.out.userLine === line && out.out.userLine !== legacyStayLine("cut_int_rel", "0.205.1") &&
     out.order.join(">") === "fence>stop-source>release" &&
     !out.order.includes("start-candidate") && out.out.lift?.ok === true;
@@ -996,7 +998,7 @@ async function runCellReleaseRejects(root: string): Promise<void> {
   record(
     "caller-reports-a-rejected-delivery-restart-after-the-stop-as-interrupted",
     ok && control.ok,
-    `kind=${out.out.kind}:${out.out.reason ?? "none"} stops=${out.out.stops} deliveryRestarted=${out.out.deliveryRestarted} order=${out.order.join(">")} line=${out.out.userLine ?? "none"} | control=${control.out.kind}:${control.out.reason ?? "none"}:${control.out.stops}`,
+    `kind=${out.out.kind}:${out.out.reason ?? "none"} stops=${out.out.stops} releases=${releases} deliveryRestarted=${out.out.deliveryRestarted} order=${out.order.join(">")} line=${out.out.userLine ?? "none"} | control=${control.out.kind}:${control.out.reason ?? "none"}:${control.out.stops}`,
   );
 }
 
@@ -1021,22 +1023,56 @@ async function runCellCandidateRejects(root: string): Promise<void> {
 
 /** A stop call that itself rejects is an interrupted cut with ZERO stops counted: the throw does
  *  not say whether the Manager died, so the cut neither counts the stop nor claims the host stayed.
- *  Nothing is released and no candidate starts. The control is in the cell. */
+ *
+ *  The fence still comes back. The stop rejected before anything asked for the delivery daemon, so
+ *  the failure path calls the release handle once, which is why `release` is in the order after
+ *  `stop-source` and `deliveryRestarted` is true with no stop counted. No candidate starts. The
+ *  control is in the cell. */
 async function runCellStopRejects(root: string): Promise<void> {
   const out = await runOrderedCut(root, "cellint-stop", "cut_int_stop", { stopThrows: "stopping the manager failed" });
+  const releases = out.order.filter((step) => step === "release").length;
   const ok = out.out.kind === "interrupted" && out.out.reason === "post-stop-failure" &&
-    out.out.stops === 0 && out.out.deliveryRestarted === false &&
+    out.out.stops === 0 && releases === 1 && out.out.deliveryRestarted === true &&
     out.out.userLine === legacyInterruptedLine("cut_int_stop", "0.205.1", "0.206.0") &&
     out.out.userLine !== legacyStayLine("cut_int_stop", "0.205.1") &&
-    out.order.join(">") === "fence>stop-source" &&
-    !out.order.includes("release") && !out.order.includes("start-candidate") && out.out.lift?.ok === true;
+    out.order.join(">") === "fence>stop-source>release" &&
+    !out.order.includes("start-candidate") && out.out.lift?.ok === true;
 
   const control = await preStopStayControl(root, "cellint-stop-control", "cut_int_stop_pre");
 
   record(
     "caller-reports-a-rejected-stop-as-interrupted-with-no-stop-counted",
     ok && control.ok,
-    `kind=${out.out.kind}:${out.out.reason ?? "none"} stops=${out.out.stops} order=${out.order.join(">")} line=${out.out.userLine ?? "none"} | control=${control.out.kind}:${control.out.stops}`,
+    `kind=${out.out.kind}:${out.out.reason ?? "none"} stops=${out.out.stops} releases=${releases} deliveryRestarted=${out.out.deliveryRestarted} order=${out.order.join(">")} line=${out.out.userLine ?? "none"} | control=${control.out.kind}:${control.out.stops}`,
+  );
+}
+
+/** A stop call that rejects and a release that then rejects too: still one interrupted cut, still
+ *  one release call.
+ *
+ *  The handle clears itself before it runs, so a second call would return quietly and record a
+ *  restart nobody saw. `deliveryRestarted` stays false because the one call threw, the lift still
+ *  runs, and the failure from the release does not replace the interrupted outcome. The control is
+ *  in the cell. */
+async function runCellStopAndReleaseReject(root: string): Promise<void> {
+  const out = await runOrderedCut(root, "cellint-stoprel", "cut_int_stoprel", {
+    stopThrows: "stopping the manager failed",
+    releaseThrows: "delivery daemon launch failed",
+  });
+  const releases = out.order.filter((step) => step === "release").length;
+  const ok = out.out.kind === "interrupted" && out.out.reason === "post-stop-failure" &&
+    out.out.stops === 0 && releases === 1 && out.out.deliveryRestarted === false &&
+    out.out.userLine === legacyInterruptedLine("cut_int_stoprel", "0.205.1", "0.206.0") &&
+    out.out.userLine !== legacyStayLine("cut_int_stoprel", "0.205.1") &&
+    out.order.join(">") === "fence>stop-source>release" &&
+    !out.order.includes("start-candidate") && out.out.lift?.ok === true;
+
+  const control = await preStopStayControl(root, "cellint-stoprel-control", "cut_int_stoprel_pre");
+
+  record(
+    "caller-releases-once-when-the-stop-and-the-release-both-reject",
+    ok && control.ok,
+    `kind=${out.out.kind}:${out.out.reason ?? "none"} stops=${out.out.stops} releases=${releases} deliveryRestarted=${out.out.deliveryRestarted} order=${out.order.join(">")} line=${out.out.userLine ?? "none"} | control=${control.out.kind}:${control.out.stops}`,
   );
 }
 
@@ -1991,6 +2027,7 @@ try {
   await runCell("caller-reports-a-rejected-delivery-restart-after-the-stop-as-interrupted", () => runCellReleaseRejects(scratchRoot));
   await runCell("caller-reports-a-rejected-candidate-manager-as-interrupted-and-releases-once", () => runCellCandidateRejects(scratchRoot));
   await runCell("caller-reports-a-rejected-stop-as-interrupted-with-no-stop-counted", () => runCellStopRejects(scratchRoot));
+  await runCell("caller-releases-once-when-the-stop-and-the-release-both-reject", () => runCellStopAndReleaseReject(scratchRoot));
   await runCell("caller-reports-non-missing-resume-failure", () => runCell4(scratchRoot));
   await runCell("caller-refuses-remote-authority-and-skips-custodied", () => runCell5(scratchRoot));
   await runCell("mover-outside-custody-leaves-legacy-manager-zero-mints-zero-holds", () => runCell6(scratchRoot));

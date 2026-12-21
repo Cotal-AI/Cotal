@@ -343,6 +343,10 @@ async function executeCommittedCut(
   // not observe.
   let stops = 0;
   let deliveryRestarted = false;
+  // Whether the release handle has been CALLED, which is not the same as whether it succeeded. The
+  // handle clears itself before it runs, so a second call after one that rejected returns quietly
+  // and would look like a restart nobody saw. The catch below reads this rather than the field.
+  let releaseAttempted = false;
   try {
     await opts.deps.stopSourceManager(attemptId);
     stops = 1;
@@ -355,6 +359,7 @@ async function executeCommittedCut(
     // replacement's registration is what needs the responder, and what fails when it is not there.
     // The source Manager is already stopped here and no candidate has started, so the daemon's own
     // old-Manager preflight has no live record to refuse either.
+    releaseAttempted = true;
     await releaseDelivery();
     deliveryRestarted = true;
 
@@ -379,6 +384,16 @@ async function executeCommittedCut(
     };
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error);
+    // The fence still has to come back. A failure in the stop call itself leaves the delivery daemon
+    // stopped with nothing having asked for it back, and the caller's catch cannot do it: this scope
+    // returns rather than rethrows. The call runs ONCE, only when it has not run yet, and a release
+    // that rejects here leaves `deliveryRestarted` false and still returns the interrupted cut.
+    if (!releaseAttempted) {
+      try {
+        await releaseDelivery();
+        deliveryRestarted = true;
+      } catch { /* the release failed; the field stays false */ }
+    }
     // The lift runs here too, and a lift that throws must not carry this failure back out to the
     // caller's catch, which reports a stay. The holds are reported as whatever the lift returned.
     const lift = await finishLift().catch(() => undefined);
