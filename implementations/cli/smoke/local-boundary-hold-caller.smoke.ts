@@ -875,6 +875,79 @@ async function runCell3(root: string): Promise<void> {
   );
 }
 
+/** One cut whose every sequenced dependency records its own name, so the cell reads the order the
+ *  caller actually used rather than the one it means to use. */
+async function runOrderedCut(
+  root: string,
+  label: string,
+  space: string,
+  candidateThrows?: string,
+): Promise<{ out: Awaited<ReturnType<typeof runLocalLegacyBoundaryCutover>>; order: string[] }> {
+  const { ws, seat } = makeWorkspace(root, label);
+  const auth = await createSpaceAuth(space);
+  const order: string[] = [];
+  const base = makeBaseDeps(makeHoldLoopTracker(), [seat], {
+    fenceDelivery: async () => {
+      order.push("fence");
+      return async () => { order.push("release"); };
+    },
+    stopSourceManager: async () => { order.push("stop-source"); },
+    startCandidateManager: async () => {
+      order.push("start-candidate");
+      if (candidateThrows) throw new Error(candidateThrows);
+    },
+    resumeCandidate: async () => {
+      order.push("resume");
+      return { resumedLifecycleUids: [seat.lifecycleUid], resumedSessions: [seat.sessionId] };
+    },
+    commitResume: async () => { order.push("commit-resume"); },
+    finalizeResume: async () => { order.push("finalize"); },
+  });
+  const out = await runLocalLegacyBoundaryCutover({
+    space,
+    root: ws,
+    servers: "nats://127.0.0.1:4222",
+    mode: "auth",
+    auth,
+    oldVersion: "0.205.1",
+    targetVersion: "0.206.0",
+    capMs: 5_000,
+    stackKind: "controller",
+    seats: [seat],
+    deps: base.deps,
+  });
+  return { out, order };
+}
+
+/** The delivery daemon is back BEFORE the replacement Manager starts.
+ *
+ *  The candidate's registration barrier verify-evicts the superseded serve family over
+ *  `ctl.delivery-admin`, and only the delivery daemon answers that rail, so a candidate started
+ *  while the fence still holds waits out that rail until its own boot window elapses.
+ *
+ *  The assertion is the recorded position of `release` against `start-candidate`, and it is written
+ *  so the earlier order cannot satisfy it: releasing after the resume steps puts `release` last,
+ *  which fails both the index comparison and the exact sequence below. The second point keeps that
+ *  true when the candidate never answers, where releasing only from the failure path would also put
+ *  `release` after `start-candidate`. */
+async function runCellDeliveryOrder(root: string): Promise<void> {
+  const moved = await runOrderedCut(root, "cellord-moved", "cut_order_ok");
+  const movedOk = moved.out.kind === "moved" && moved.out.deliveryRestarted === true &&
+    moved.order.indexOf("release") < moved.order.indexOf("start-candidate") &&
+    moved.order.join(">") === "fence>stop-source>release>start-candidate>resume>commit-resume>finalize";
+
+  const refused = await runOrderedCut(root, "cellord-no-candidate", "cut_order_bad", "candidate manager did not answer");
+  const releasedBeforeFailure = refused.order.indexOf("release") < refused.order.indexOf("start-candidate") &&
+    refused.order.join(">") === "fence>stop-source>release>start-candidate" &&
+    refused.out.kind === "stayed" && refused.out.deliveryRestarted === true;
+
+  record(
+    "caller-releases-delivery-before-the-candidate-manager-starts",
+    movedOk && releasedBeforeFailure,
+    `moved=${moved.out.kind} order=${moved.order.join(">")} | candidateFailed=${refused.out.kind} order=${refused.order.join(">")} deliveryRestarted=${refused.out.deliveryRestarted}`,
+  );
+}
+
 async function runCell4(root: string): Promise<void> {
   const { ws, seat } = makeWorkspace(root, "cell4-lift-fail");
   const auth = await createSpaceAuth("cut_liftfail");
@@ -1815,6 +1888,7 @@ try {
   await runCell("caller-cuts-idle-legacy-manager-with-boundary-hold", () => runCell1(scratchRoot, sharedXdgHome));
   await runCell("caller-cap-lifts-all-holds-and-moves-nothing", () => runCell2(scratchRoot));
   await runCell("caller-aborts-and-lifts-on-post-prepare-turn-or-refusal", () => runCell3(scratchRoot));
+  await runCell("caller-releases-delivery-before-the-candidate-manager-starts", () => runCellDeliveryOrder(scratchRoot));
   await runCell("caller-reports-non-missing-resume-failure", () => runCell4(scratchRoot));
   await runCell("caller-refuses-remote-authority-and-skips-custodied", () => runCell5(scratchRoot));
   await runCell("mover-outside-custody-leaves-legacy-manager-zero-mints-zero-holds", () => runCell6(scratchRoot));

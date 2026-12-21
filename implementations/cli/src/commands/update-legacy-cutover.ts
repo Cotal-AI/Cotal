@@ -313,11 +313,17 @@ async function executeCommittedCut(
   const startAttempt: ServiceAdapterAttempt | { resumeAttempt: string } = opts.stackKind === "controller"
     ? { kind: "maintenance-resume", attemptId }
     : { resumeAttempt: attemptId };
+  // The delivery daemon comes back BEFORE the replacement Manager, which is the order `cotal up`
+  // uses. The candidate's registration barrier verify-evicts the superseded serve family over
+  // `ctl.delivery-admin`, and only the daemon answers that rail, so starting the Manager first left
+  // it waiting out that rail while this waited out the Manager. The source Manager is already
+  // stopped here and no candidate has started, so the daemon's own old-Manager preflight has no
+  // live record to refuse either.
+  await releaseDelivery();
   await opts.deps.startCandidateManager(startAttempt);
   const resumed = await opts.deps.resumeCandidate(attemptId);
   await opts.deps.commitResume(attemptId);
   await opts.deps.finalizeResume(attemptId);
-  await releaseDelivery();
   const finalLift = await finishLift();
   return {
     kind: "moved",
