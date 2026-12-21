@@ -46,6 +46,11 @@ export function eventPrincipalLocation(opts: {
 
 const isSafeNonNegInt = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 
+/** The newest acknowledgement a thread log has durably recorded, folded or awaiting its fold. */
+export function eventThreadLastAcknowledgement(folded: number, ackedPending: number | undefined): number {
+  return ackedPending ?? folded;
+}
+
 /**
  * Read without following the record's final component. Absence is distinct from an explicit zero.
  * The caller validates the parent chain. O_NOFOLLOW narrows final-component replacement races
@@ -159,18 +164,19 @@ export async function recoverEventSubjectTip(principalDir: string, principal: st
     const seq = doc.frontier?.lastSubjectSeq;
     if (!isSafeNonNegInt(seq))
       throw new SubjectFrontierCorruptError(walPath, "frontier.lastSubjectSeq is a safe non-negative integer", String(seq));
-    if (seq > best) best = seq;
     // An acked pending can be ahead of the persisted frontier after a crash. A sent_unacked
     // record has no observed assignment: never guess, even when that leaves a later CAS refusal.
     const pending = doc.pending;
+    let acked: number | undefined;
     if (pending && pending.state === "acked") {
-      const acked = pending.ackSeq;
+      acked = pending.ackSeq;
       if (!isSafeNonNegInt(acked))
         throw new SubjectFrontierCorruptError(walPath, "an acked pending carries a safe non-negative ackSeq", String(acked));
       if (!(acked > seq))
         throw new SubjectFrontierCorruptError(walPath, "an acked pending is ahead of the frontier it will fold into", `ackSeq=${acked} frontier.lastSubjectSeq=${seq}`);
-      if (acked > best) best = acked;
     }
+    const observed = eventThreadLastAcknowledgement(seq, acked);
+    if (observed > best) best = observed;
   }
   return best;
 }

@@ -13,7 +13,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { isAguiFramePart, isCasLoss, principalKey, type Part } from "@cotal-ai/core";
+import { eventThreadLastAcknowledgement, isAguiFramePart, isCasLoss, principalKey, type Part } from "@cotal-ai/core";
 import {
   AguiBrackets,
   AguiVocabularyError,
@@ -430,7 +430,11 @@ export class AguiEmitter<T> {
     // thread would republish against the wrong tip.
     await wal.bindSubjectFrontier(opts.subjectFrontier);
     const subjectTip = wal.expectedTip;
-    const threadTip = wal.frontier.lastSubjectSeq;
+    const pending = wal.pending;
+    const threadTip = eventThreadLastAcknowledgement(
+      wal.frontier.lastSubjectSeq,
+      pending?.state === "acked" ? pending.ackSeq : undefined,
+    );
     if (subjectTip < threadTip)
       throw new Error(
         `event emitter for ${channel}: the principal subject record tip ${subjectTip} is behind this ` +
