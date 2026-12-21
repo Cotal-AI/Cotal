@@ -29,7 +29,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, connect as netConnect, type Socket } from "node:net";
-import { connect, credsAuthenticator, nanos, type Msg } from "@nats-io/transport-node";
+import { connect, credsAuthenticator, nanos, type Msg, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -51,6 +51,7 @@ import {
   spacePrefix,
   TAKE_ROUTE,
   takeServeFilter,
+  takeSubject,
   taskDurable,
   taskStream,
 } from "../../../packages/core/dist/index.js";
@@ -383,26 +384,57 @@ try {
   // take rail, and never answers, keeps the take waiting. The link drops only once it has arrived.
   // nats.js does not settle a request whose connection closes before its answer.
   console.log("[11] a take still waiting when the link drops ends with that link, and the request is taken again");
+  const natsOf = (ep: object) => (ep as unknown as { conn: { nc: NatsConnection } }).conn.nc;
   const stopDaemon = async () => {
     // Nothing here renews the daemon's lease, so the bucket TTL may have expired it already.
     await daemon.releaseDeliveryLease(0, lease).catch(async (e) => { if (await daemon.readDeliveryLease(0)) throw e; });
+    // stop() closes its connection, and the broker drops a closed client's queue subscriptions only once
+    // it notices the socket is gone. A drain has the broker process every unsubscribe before it returns,
+    // so a rail subscribed afterwards is the queue group's only member. stop() closes last, after its
+    // own teardown, so the close it makes is made a drain.
+    const nc = natsOf(daemon);
+    const close = nc.close.bind(nc);
+    nc.close = () => (nc.isClosed() || nc.isDraining() ? close() : nc.drain());
     await daemon.stop();
+    if (!nc.isClosed()) throw new Error("the stopped daemon's connection did not drain closed");
   };
-  const silentResponder = async (subject: string, queue: string, wanted: (m: Msg) => boolean) => {
+  // A rail that never answers. Messages on probeSubject are counted apart, so they never count as the
+  // request a cell is waiting for.
+  const silentResponder = async (subject: string, queue: string, wanted: (m: Msg) => boolean, probeSubject?: string) => {
     const nc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(auth, newIdentity(), "delivery"))), maxReconnectAttempts: 0 });
     stops.push(() => nc.close());
     let arrived!: () => void;
     const received = new Promise<void>((resolve) => { arrived = resolve; });
-    nc.subscribe(subject, { queue, callback: (_e, m) => { if (wanted(m)) arrived(); } });
+    let probes = 0;
+    nc.subscribe(subject, { queue, callback: (_e, m) => { if (m.subject === probeSubject) probes++; else if (wanted(m)) arrived(); } });
     await nc.flush();
-    return { received: Promise.race([received.then(() => true), sleep(10_000).then(() => false)]), close: () => nc.close() };
+    return { received: Promise.race([received.then(() => true), sleep(10_000).then(() => false)]), close: () => nc.close(), probes: () => probes };
+  };
+  // After the daemon is stopped and a rail subscribed, every probe published on the rail's subject must
+  // reach it: a member of the group that still served would take some of them.
+  const PROBES = 20;
+  const probeRoute = async (count: () => number, subject: string) => {
+    const nc = natsOf(holder.agent.ep);
+    for (let i = 0; i < PROBES; i++) nc.publish(subject);
+    await nc.flush();
+    await until(() => count() >= PROBES || undefined, 3000);
+    return count();
+  };
+  const probeTake = takeSubject(space, "reviewer", DEV_OWNER, holder.config.id!);
+  const probeCtl = `${spacePrefix(space)}.ctl.delivery.${DEV_OWNER}.${holder.config.id!}`;
+  // A wait that starts from a time the cell never recorded fails with that said, and sleeps nothing.
+  const waitFrom = async (what: string, at: number | undefined, ms: number) => {
+    check(`${what} was recorded, so a wait can start from it`, at !== undefined, { at });
+    if (at !== undefined) await sleep(Math.max(0, at + ms - Date.now()));
   };
   const dropper = await mkAgent("drop_holder", "droprole");
   await until(() => sender.agent.ep.getRoster().some((p) => p.card.id === dropper.id), 8000);
   const sent11 = await sender.agent.ep.anycastAttributed("droprole", "asked as the link drops");
   const key11 = await until(() => dropper.agent.inboxKeys().find((k) => k === sent11.msg.id));
   await stopDaemon();
-  const takeRail = await silentResponder(takeServeFilter(space), TAKE_ROUTE, () => true);
+  const takeRail = await silentResponder(takeServeFilter(space), TAKE_ROUTE, () => true, probeTake);
+  const probed11 = await probeRoute(takeRail.probes, probeTake);
+  check("11p every probe sent to the take rail after the daemon stopped reached the rail", probed11 === PROBES, { probed11, sent: PROBES });
   const waitMs11 = 20_000;
   const started11 = Date.now();
   const read11 = dropper.agent.takeChosen("all", (preview) => preview.filter((i) => i.recvKey === key11), waitMs11);
@@ -440,7 +472,9 @@ try {
   const sent11e = await sender.agent.ep.anycastAttributed("droprole", "asked while only the probe can answer");
   const key11e = await until(() => dropper.agent.inboxKeys().find((k) => k === sent11e.msg.id));
   await stopDaemon();
-  const probeRail = await silentResponder(`${spacePrefix(space)}.ctl.delivery.*.*`, "delivery", (m) => m.json<{ op?: string }>().op === ANYCAST_TAKES_OP);
+  const probeRail = await silentResponder(`${spacePrefix(space)}.ctl.delivery.*.*`, "delivery", (m) => m.json<{ op?: string }>().op === ANYCAST_TAKES_OP, probeCtl);
+  const probedCtl11e = await probeRoute(probeRail.probes, probeCtl);
+  check("11q every probe sent to the control rail after the daemon stopped reached the rail", probedCtl11e === PROBES, { probedCtl11e, sent: PROBES });
   const started11e = Date.now();
   const read11e = dropper.agent.takeChosen("all", (preview) => preview.filter((i) => i.recvKey === key11e), waitMs11);
   const probed11e = await probeRail.received;
@@ -745,8 +779,11 @@ try {
   const railNc18 = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(auth, newIdentity(), "delivery"))), maxReconnectAttempts: 0 });
   stops.push(() => railNc18.close());
   const asked18: number[] = [];
-  railNc18.subscribe(takeServeFilter(space), { queue: TAKE_ROUTE, callback: () => { asked18.push(Date.now()); } });
+  let probes18 = 0;
+  railNc18.subscribe(takeServeFilter(space), { queue: TAKE_ROUTE, callback: (_e, m) => { if (m.subject === probeTake) probes18++; else asked18.push(Date.now()); } });
   await railNc18.flush();
+  const probed18 = await probeRoute(() => probes18, probeTake);
+  check("18p every probe sent to the take rail after the daemon stopped reached the rail", probed18 === PROBES && asked18.length === 0, { probed18, sent: PROBES, asked: asked18.length });
   const sent18 = await sender.agent.ep.anycastAttributed("inplacerole", "asked across an in-place reconnect");
   await until(() => inPlace.agent.inboxKeys().includes(sent18.msg.id));
   const read18 = inPlace.agent.takeChosen("all", (preview) => preview.filter((i) => i.recvKey === sent18.msg.id), 1500);
@@ -758,7 +795,7 @@ try {
   await inPlace.agent.takeChosen("all", (preview) => preview.filter((i) => i.recvKey === sent18.msg.id), 500);
   check("18a a read after the reconnect asks for the take again rather than waiting on the old link's", asked18.length === 2, { asked: asked18.length });
   // The old take ends at its request timeout, while the one asked on the new link still waits.
-  await sleep(Math.max(0, asked18[0]! + 5_500 - Date.now()));
+  await waitFrom("18 the first take's ask time", asked18[0], 5_500);
   check(
     "18b the old take ending announces nothing while the new one is still asked",
     inPlace.incoming.filter((i) => i.recvKey === sent18.msg.id).length === 1,
@@ -769,7 +806,7 @@ try {
   // With no read after the reconnect, nothing asks again on the new link, so the old take ending is
   // what tells the host about the request once more. The takes above ended undecided, so their
   // retry wait is let pass first.
-  await sleep(Math.max(0, asked18[1]! + 5_000 + 10_500 - Date.now()));
+  await waitFrom("18 the second take's ask time", asked18[1], 5_000 + 10_500);
   const sent18d = await sender.agent.ep.anycastAttributed("inplacerole", "asked across a reconnect nothing reads after");
   const announcedAt18d: number[] = [];
   const onAnnounce18d = (i: InboxItem) => { if (i.recvKey === sent18d.msg.id) announcedAt18d.push(Date.now()); };
@@ -785,7 +822,7 @@ try {
   const down18d = await until(() => edges18d.find((e) => !e.connected)?.at, 3000);
   const up18d = await until(() => edges18d.find((e) => e.connected && down18d !== undefined && e.at >= down18d)?.at, 15_000);
   await until(() => inPlace.agent.connected || undefined, 15_000);
-  await sleep(Math.max(0, (asked18d ?? Date.now()) + 5_500 - Date.now()));
+  await waitFrom("18d the third take's ask time", asked18d, 5_500);
   inPlace.agent.off("incoming", onAnnounce18d);
   inPlace.agent.off("transport", onEdge18d);
   // Only the arrival is announced before the drop. The link is back while the old take is still out,
