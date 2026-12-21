@@ -1881,7 +1881,11 @@ async function runCell9(root: string): Promise<void> {
 async function runCell10(root: string): Promise<void> {
   const REPAUSE_TIMER_MS = 25;
   const LATE_WAIT_MS = REPAUSE_TIMER_MS * 3 + 10;
-  const points = ["after-commit-before-stop", "after-stop-before-start", "after-resume-before-finalize"] as const;
+  // The first point throws from INSIDE `stopSourceManager`, so it is named for where it throws.
+  // It used to be called "after-commit-before-stop" and to expect a stay, which assumed a stop that
+  // throws did nothing; a stop that killed the process and then failed in its own bookkeeping
+  // throws the same way, and nothing outside it can tell the two apart.
+  const points = ["at-stop-source", "after-stop-before-start", "after-resume-before-finalize"] as const;
   let allOk = true;
   const details: string[] = [];
   for (const point of points) {
@@ -1916,7 +1920,7 @@ async function runCell10(root: string): Promise<void> {
         };
       },
       stopSourceManager: async () => {
-        if (point === "after-commit-before-stop") { pausesAtFailure = tracker.pauseTimestamps.length; throw new Error("stop-failed"); }
+        if (point === "at-stop-source") { pausesAtFailure = tracker.pauseTimestamps.length; throw new Error("stop-failed"); }
       },
       startCandidateManager: async () => {
         if (point === "after-stop-before-start") { pausesAtFailure = tracker.pauseTimestamps.length; throw new Error("start-failed"); }
@@ -1942,10 +1946,10 @@ async function runCell10(root: string): Promise<void> {
     stopTimer();
     const postFailurePauses = pausesAtFailure >= 0 ? tracker.pauseTimestamps.length - pausesAtFailure : -1;
     // What the cell is about is the lift and the absence of a re-pause, at every failure point.
-    // The kind depends on where the failure lands: before the source Manager is stopped it is a
-    // stay, after it an interrupted cut, and a stay there would be the lie this suite now refuses.
-    const wantKind = point === "after-commit-before-stop" ? "stayed" : "interrupted";
-    const ok = out.kind === wantKind && out.lift?.ok === true && postFailurePauses === 0;
+    // All three points are at or after the stop, so all three are interrupted cuts; a stay from any
+    // of them would be the lie this suite refuses. The pre-stop stay has its own controls in the
+    // honesty and post-stop cells.
+    const ok = out.kind === "interrupted" && out.lift?.ok === true && postFailurePauses === 0;
     if (!ok) allOk = false;
     details.push(`${point}=${ok}:${postFailurePauses}:${out.kind}`);
   }
