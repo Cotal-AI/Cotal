@@ -1,12 +1,13 @@
 // Moves an installed Linux .deb from N to N+1 through the package's own system worker on a disposable hosted runner,
 // with the desktop's user service and a hosted Manager running and the app closed, and writes one receipt in three
 // parts: who started the install, which versions then run, and whether the seat and its conversation carried across.
+// Each receipt line is appended as it is said, so a run that is cancelled or killed leaves every line said before it.
 // The timer route also runs one stand-in seat and one queued message. Everything printed is a fixed word, a count or a
 // stage label.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -556,8 +557,9 @@ async function main() {
   assert(route && versions.source && versions.target && versions.source !== versions.target, 'select a route and the two versions');
   const output = join(process.env.RUNNER_TEMP, 'package-update-evidence');
   mkdirSync(output, { mode: 0o700, recursive: true });
-  const lines = [];
-  const say = text => { lines.push(text); console.log(text); };
+  const receipt = join(output, 'receipt.md');
+  writeFileSync(receipt, '', { mode: 0o600 });
+  const say = text => { appendFileSync(receipt, `- ${text}\n`); console.log(text); };
   let stage = 'initialize the proof';
   const setStage = name => { stage = name; };
   say(`route ${route}`);
@@ -577,8 +579,6 @@ async function main() {
     say(`error: ${command?.errorName ?? enumValue(error?.name, errorNames) ?? 'Error'}, code ${enumValue(error?.code, errorCodes) ?? command?.code ?? 'none'}`
       + (error instanceof RehearsalCommandError ? `, reason ${error.message}` : ''));
     process.exitCode = 1;
-  } finally {
-    writeFileSync(join(output, 'receipt.md'), `${lines.map(text => `- ${text}`).join('\n')}\n`, { mode: 0o600 });
   }
 }
 
