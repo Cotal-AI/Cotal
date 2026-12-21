@@ -319,3 +319,64 @@ stopped before installing. It didn’t change the installed Cotal." (exit 5)."
 The changeset, still naming only "cotal-ai" as a patch, gains a second sentence:
 
 "An update stopped before it installed anything now says so, with exit 5."
+
+## After review: a run this command started, its own record, and the read after the start
+
+Written before the change and before any run. The base is fb795bd3a5482151da82c49320125e5ea9efe2ac.
+
+### Scope: a run this command started
+
+The new results cover a run this command started. A run it joined, whose file was already listed when the command began, keeps
+its reading (unknown, exit 3); that case is not changed here. The docs, the changeset, the entry's doc comment and the R4 header
+say "a run this command started". No code changes for joins.
+
+### The re-read checks the record against its file name
+
+The entry's re-read of the run file now goes through the same parser the listing uses (update-linux-runs.ts parseRunFile), which
+requires the record's `run` to equal the file's name. A file that no longer reads as valid under its own name leaves the old
+path: unknown, OPERATION_UNKNOWN, exit 3, the unconfirmed sentence.
+
+### The stand-in answers the cell's unit state only after the start
+
+The systemctl stand-in marks the start. Before it, a cell's state read answers as it does today (`inactive`, or `activating` for
+a cell that asks for that), so the command starts the unit. After it, the state read answers the cell's unit state and its
+invocation id, and may replace the run file first, as the cell asks.
+
+### The cells (bin/smoke/update-linux-package.smoke.ts)
+
+Each is a plain install with automatic installs on, the test-owned state folder, a start that copies one install-mode run file
+into runs/ and exits 1, exactly one start, no npm and no update record:
+
+| cell | the run file the start leaves | the read after the start | exit | output | a state read after the start |
+| --- | --- | --- | --- | --- | --- |
+| W1 | waiting, lock, changed no | failed, no invocation id | 5 | didn't start | yes |
+| W2 | running, install, changed maybe | failed | 3 | unconfirmed | yes |
+| W3 | waiting, lock, changed maybe | (none) | 3 | unconfirmed | no |
+| W4 | running, check, changed no | failed | 5 | stopped before installing | yes |
+| W5 | running, check, changed maybe | (none) | 3 | unconfirmed | no |
+| W6 | waiting, lock, changed no | failed, and the file replaced first by a valid waiting record whose run is another id | 3 | unconfirmed, neither new sentence | yes |
+| W6C (control) | waiting, lock, changed no | failed, and the file replaced first by a valid waiting record with the same run id (started 2000) | 5 | didn't start | yes |
+| W7 (control) | waiting, lock, changed no | activating, invocation id the run's own | 3 | unconfirmed, neither new sentence | yes |
+
+W3 and W5 leave a file the record's rules refuse, so the start reads as `unreadable` and the entry never reaches the re-read: no
+state read follows the start. Their cells assert that there is none. Every other W cell asserts a state read after the start.
+
+W7 is the cell where only the read after the start decides: its file is W1's, and the answer `activating` with the run's own id
+reads as in progress, so the old path reports, unconfirmed, exit 3. Before this change the stand-in answered `failed` before the
+start as well, so a reading that never read the unit after the start passed W1 and W4. W7 fails such a reading.
+
+EXPECTED_CELLS goes from 34 to 37. Predicted, on a host with the test-owned state folder, each W cell as in the table, and every
+other cell's COUNT line as at fb795bd3.
+
+### R4, docs and changeset
+
+R4 stays at 16 rows with the same outcomes; only its header says "a run this command started".
+
+The docs sentences become: "A run this command started that never got past the updater's own lock, because another update held
+it too long or the run was stopped while it waited, is reported as "The update didn’t start." (exit 5). A run this command started
+that stopped before it reached the install, as one killed while checking or downloading does, is reported as "The update stopped
+before installing. It didn’t change the installed Cotal." (exit 5)."
+
+The changeset, still naming only "cotal-ai" as a patch, becomes: "On Linux, `cotal update` no longer says an update may have
+changed the installed version when an update it started never got past the system updater's lock. It now says the update didn't
+start, with exit 5. An update it started that stopped before it installed anything now says so, with exit 5."
