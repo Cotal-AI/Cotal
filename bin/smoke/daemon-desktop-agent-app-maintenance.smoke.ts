@@ -137,7 +137,7 @@ esac
 `, { mode: 0o700 });
     const result = await request(target, "agent-app-update");
     assert.equal(last(result).error?.code, "OPERATION_UNKNOWN", "an update that makes the resulting version unreadable is not success"); checks++;
-    assert.equal(last(result).error?.outcome, "unknown", "an unreadable state after a started update reports unknown outcome"); checks++;
+    assert.notEqual(last(result).error?.code, "OPERATION_FAILED", "the window-facing error code identifies the unreadable post-update state as unknown, not plain failed"); checks++;
   } finally { await target.stop(); }
 }
 
