@@ -7,8 +7,24 @@
  *  - the same home holding state but missing its retained service Node copy and its receipt: `install --dry-run` and the
  *    real install each refuse with CONFLICT, "the surviving daemon source does not match this installation's protected
  *    unit; nothing was changed", and the receipt stays absent;
+ *  - the home emptied while the service runs, so the folder stays and holds nothing: `install --dry-run` answers recovered
+ *    true, and the real install answers recovered true and writes the receipt. Its control, in the same cell: the same empty
+ *    home plus one unrelated file, `kept.txt`; the dry run and the real install each refuse with CONFLICT and that same
+ *    message, and the receipt stays absent;
  *  - the suite ends exit 0 with its last line "lost-home recovery: stock client verifies the same daemon and refuses an
  *    unverified native owner".
+ *
+ * The rule the install's plan follows, dry run and real alike: a missing retained service Node copy is tolerated when, as
+ * the plan reads it, the daemon home is absent or holds nothing but the install lock's own files. Those are
+ * `service-repair.lock` and the names the lock writes beside it (packages/core/src/advisory-lock.ts):
+ *    :218 `const tmp = `${path}.${randomBytes(8).toString("hex")}.tmp`;` and
+ *    :240 `const sentinel = `${path}.reclaim`;`,
+ * so `service-repair.lock.<16 hex>.tmp` and `service-repair.lock.reclaim`. Any other entry is state, and the plan refuses
+ * with CONFLICT. The real install reads the home under service-repair.lock, which it takes after creating the home; the dry
+ * run reads it without the lock. The other callers of the same recovery keep the older rule, tolerating the missing copy
+ * only while the home is absent: the receipt repair that Repair plans and restores, the lifetime repair's receipt read, and
+ * a recorded unit read with recovery. A writer that adds to the home without that lock after the plan has read it is the
+ * one window left: startup recovery puts a parked receipt back without it (startup-recovery.ts:473 and :570).
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
