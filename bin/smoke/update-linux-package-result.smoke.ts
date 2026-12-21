@@ -47,11 +47,11 @@
  *      last-installed (naming the reported run or another; absent; broken; unreadable), 45 rows, each against 8 run outcomes
  *      (installed, up to date, newer available, refused unresolved, held or opted out, a failed code, changed maybe). Each of the
  *      360 cells writes out its exit, sentence, remedy and warning, and the cell checks that the rows are the whole product, each
- *      once, with every outcome. While installs are paused only installed, up to date and newer available warn; held and opted-out
- *      refusals and every failure keep their own sentence and exit with no warning, and an unresolved refusal names the way out.
+ *      once, with every outcome. While installs are paused, three outcomes warn: installed, up to date and newer available.
  *      Six rows give the remedy and the paused sentence by setting (`cotal update --self` with automatic installs off, the
- *      administrator unit otherwise). The collector's own rows count every read, a pass being last-install, that
- *      run's file, then last-installed: two agreeing passes end the read; a run that wrote last-install and ended between two
+ *      administrator unit otherwise). The collector's own rows write every read to one ordered log and assert it whole, a pass
+ *      being last-install, that run's file, then last-installed, and a grouped log with the same counts is the order check's
+ *      control, which it must call wrong. Two agreeing passes end the read; a run that wrote last-install and ended between two
  *      passes, a run that ended between two passes, and a last-installed that moved each take a third pass; a last-install that
  *      never holds still gives up after four passes as unreadable; a run still running claims nothing;
  *  R15 a run file read through the same bounded read as the pointers (`update-linux-pointer.ts` readText), driven by the real
@@ -465,7 +465,7 @@ try {
     console.log(`  COUNT pointer_policy rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
 
     // The collector itself, driven through scripted reads. Each read of a pointer takes the next answer its script has for that file,
-    // and each read of a run's file the next text its script has for that run; the last answer repeats. Every read is counted.
+    // and each read of a run's file the next text its script has for that run; the last answer repeats. Every read is logged in order.
     const runFile = (id: string, state: "ended" | "running"): string => JSON.stringify({
       kind: "cotal-linux-package-update-run", schema: 1, run: id, mode: "install", started: 1000, state, stage: "install",
       outcome: state === "ended" ? "failed" : null, code: state === "ended" ? "install" : null, changed: "maybe", installedBefore: "0.206.0",
@@ -473,57 +473,65 @@ try {
     });
     const a = "a".repeat(32), b = "b".repeat(32);
     type Script = { readonly install: readonly PointerRead[]; readonly installed: readonly PointerRead[]; readonly runs: Readonly<Record<string, readonly string[]>> };
+    // The three readers write to one ordered log: I for last-install, R for the run file it names, D for last-installed.
     const collect = (script: Script) => {
-      const calls = { install: 0, installed: 0, runs: 0 };
+      const calls = { install: 0, installed: 0 };
+      const log: string[] = [];
       const runReads: Record<string, number> = {};
       const take = <T,>(list: readonly T[], n: number): T => list[Math.min(n, list.length - 1)]!;
       const got = reading?.collectPointers?.({
-        pointer: name => name === "last-install.json" ? take(script.install, calls.install++) : take(script.installed, calls.installed++),
-        runText: id => { calls.runs++; const texts = script.runs[id]; if (!texts) return undefined; const n = runReads[id] ?? 0; runReads[id] = n + 1; return take(texts, n); },
+        pointer: name => {
+          if (name === "last-install.json") { log.push("I"); return take(script.install, calls.install++); }
+          log.push("D"); return take(script.installed, calls.installed++);
+        },
+        runText: id => { log.push("R"); const texts = script.runs[id]; if (!texts) return undefined; const n = runReads[id] ?? 0; runReads[id] = n + 1; return take(texts, n); },
       });
-      return { got, calls };
+      return { got, log: log.join(" ") };
     };
+    // A log is in order when it splits into passes that are each "I R D" or "I D": last-install, then its run, then last-installed.
+    const ordered = (log: string): boolean => /^I (R )?D( I (R )?D)*$/.test(log);
     type Collected = { readonly label: string; readonly script: Script; readonly paused: boolean; readonly lastInstall: string; readonly lastInstallRun?: string;
-      readonly lastInstalled: string; readonly calls: { readonly install: number; readonly installed: number; readonly runs: number } };
+      readonly lastInstalled: string; readonly log: string };
     const shown = (pointer: PointerRead | undefined): string => pointer === undefined ? "none" : pointer.reading === "names" ? pointer.run.slice(0, 1) : pointer.reading;
     const collected: readonly Collected[] = [
       // A run B writes last-install and ends between the first two passes: they differ, the second and third agree on B ended.
       { label: "restart_sees_later_run", script: { install: [namesRun(a), namesRun(b)], installed: [namesRun(a)], runs: { [a]: [runFile(a, "ended")], [b]: [runFile(b, "ended")] } },
-        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", calls: { install: 3, installed: 3, runs: 3 } },
+        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", log: "I R D I R D I R D" },
       // last-install changes on every pass: three comparisons differ, four passes, and last-install is given as unreadable.
       { label: "never_holds_still", script: { install: [namesRun(a), namesRun(b), namesRun(a), namesRun(b)], installed: [namesRun(a)], runs: { [a]: [runFile(a, "ended")], [b]: [runFile(b, "ended")] } },
-        paused: false, lastInstall: "unreadable", lastInstalled: "a", calls: { install: 4, installed: 4, runs: 4 } },
+        paused: false, lastInstall: "unreadable", lastInstalled: "a", log: "I R D I R D I R D I R D" },
       // Control: A named by both, A ended, holding still: no pause, in two passes.
       { label: "control_stable_both_a", script: { install: [namesRun(a)], installed: [namesRun(a)], runs: { [a]: [runFile(a, "ended")] } },
-        paused: false, lastInstall: "a", lastInstallRun: "ended", lastInstalled: "a", calls: { install: 2, installed: 2, runs: 2 } },
+        paused: false, lastInstall: "a", lastInstallRun: "ended", lastInstalled: "a", log: "I R D I R D" },
       // B still running: no claim.
       { label: "b_running", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: [runFile(b, "running")] } },
-        paused: false, lastInstall: "b", lastInstallRun: "running", lastInstalled: "a", calls: { install: 2, installed: 2, runs: 2 } },
+        paused: false, lastInstall: "b", lastInstallRun: "running", lastInstalled: "a", log: "I R D I R D" },
       // The worker's window between recording B ended and writing last-installed, holding still: paused, as pausedBy's comment says.
       { label: "window_b_ended_installed_old", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: [runFile(b, "ended")] } },
-        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", calls: { install: 2, installed: 2, runs: 2 } },
+        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", log: "I R D I R D" },
       // The pointers hold still, and B reads running in the first pass and ended from the second: a third pass agrees on ended.
       { label: "b_ends_between", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: [runFile(b, "running"), runFile(b, "ended")] } },
-        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", calls: { install: 3, installed: 3, runs: 3 } },
+        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", log: "I R D I R D I R D" },
       // last-installed moves from A to B between the first two passes: a third pass agrees, with B in both.
       { label: "installed_moves", script: { install: [namesRun(b)], installed: [namesRun(a), namesRun(b)], runs: { [b]: [runFile(b, "ended")] } },
-        paused: false, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "b", calls: { install: 3, installed: 3, runs: 3 } },
+        paused: false, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "b", log: "I R D I R D I R D" },
       // Control: B running in every pass: two passes, running, no pause.
       { label: "control_b_running_every_pass", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: [runFile(b, "running"), runFile(b, "running")] } },
-        paused: false, lastInstall: "b", lastInstallRun: "running", lastInstalled: "a", calls: { install: 2, installed: 2, runs: 2 } },
+        paused: false, lastInstall: "b", lastInstallRun: "running", lastInstalled: "a", log: "I R D I R D" },
     ];
     const collectedWrong = collected.filter(row => {
-      const { got, calls } = collect(row.script);
+      const { got, log } = collect(row.script);
       if (!got) return true;
       const pausedNow = reading?.resultOf({ reading: "latest-run-of-mode", run: String(none.run) }, none, { ...got, policy: "on" })?.warning !== undefined;
       return pausedNow !== row.paused || shown(got.lastInstall) !== row.lastInstall || got.lastInstallRun !== row.lastInstallRun
-        || shown(got.lastInstalled) !== row.lastInstalled
-        || calls.install !== row.calls.install || calls.installed !== row.calls.installed || calls.runs !== row.calls.runs;
+        || shown(got.lastInstalled) !== row.lastInstalled || log !== row.log || !ordered(log);
     });
-    console.log(`  COUNT pointer_collect rows=${collected.length} wrong=${collectedWrong.length}${collectedWrong.map(row => ` ${row.label}`).join("")} attempts=${reading?.POINTER_ATTEMPTS ?? "none"}`);
+    // The order check's control: the same counts as two passes, read grouped, which it must call wrong.
+    const orderControlWrong = !ordered("I I R R D D");
+    console.log(`  COUNT pointer_collect rows=${collected.length} wrong=${collectedWrong.length}${collectedWrong.map(row => ` ${row.label}`).join("")} attempts=${reading?.POINTER_ATTEMPTS ?? "none"} order_control=${orderControlWrong ? "wrong" : "accepted"}`);
     cell(names.r14, reading !== undefined && product.length === 45 && cells === 360 && complete && productWrong.length === 0
       && rows.length === 6 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note
-      && collected.length === 8 && collectedWrong.length === 0 && reading.POINTER_ATTEMPTS === 3);
+      && collected.length === 8 && collectedWrong.length === 0 && orderControlWrong && reading.POINTER_ATTEMPTS === 3);
   }
 
   {
