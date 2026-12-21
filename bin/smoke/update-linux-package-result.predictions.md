@@ -205,3 +205,55 @@ waited, is reported as "The update didn’t start." (exit 5)."
 
 A changeset naming only "cotal-ai" as a patch: "On Linux, Cotal no longer says an update may have changed the installed version
 when the update never got past the updater's lock. The app and `cotal update` now say the update didn't start."
+
+## After the command line repro: the command line half only
+
+Written after the repro and before the change, and before any run. The base is 38f01f0a58d03da958fb7fc07efd89bd3c6635d8.
+
+The repro, on a test package whose worker and command line reader equal main's: another user held the install lock, and
+`cotal update --self` started the install unit. The unit ran 600 s and failed (Result=exit-code, ExecMainStatus=1). The run file
+read waiting, stage lock, changed no, outcome null, ended null. The command said "Cotal couldn’t confirm whether the update
+finished. It may have changed the installed Cotal.", OPERATION_UNKNOWN, exit 3.
+
+This change is the command line half only. The window's reader, and its Rust cell in desktop/test/linux-update-waiting.predictions.md,
+wait for their own repro, so nothing in the window changes here.
+
+### The update entry
+
+After the start, when the reading is `unproven` and exactly one new run file of the start's mode is listed, the entry reads that
+run's unit, then reads the run file again. reconcileRun (update-linux-reading.ts) reads them: a file still `waiting` whose unit is
+not activating with its id is `did-not-run`. resultOf gives `did-not-run` failed, OPERATION_FAILED, exit 5, and "The update didn’t
+start.". A unit read that fails, a file that no longer reads as waiting, or any other reading leaves the result as before,
+unknown, exit 3.
+
+### The cells (bin/smoke/update-linux-package.smoke.ts)
+
+The systemctl stand-in can now answer a unit's ActiveState as `failed` (STAND_IN_UNIT_STATE), as systemd did in the repro. Before
+this it answered only `activating` or `inactive`. Each cell is a plain install with automatic installs on and the test-owned
+state folder. The stand-in's start copies one run file of mode install into runs/, then exits 1, and the unit reads as `failed`
+with no invocation id:
+
+| cell | the run file the start leaves | exit | output |
+| --- | --- | --- | --- |
+| W1 | waiting, stage lock, changed no, outcome null, ended null | 5 | "The update didn’t start.", and not the unconfirmed sentence |
+| W2 (control: a stage past the lock) | running, stage install, changed maybe, outcome null, ended null | 3 | the unconfirmed sentence |
+| W3 (control: changed maybe) | waiting, stage lock, changed maybe, outcome null, ended null | 3 | the unconfirmed sentence |
+
+W3's file breaks the record's own rule, since a waiting run is at the lock with changed no, so it does not read as a run.
+The entry reads it as unreadable before any unit read. W2's file is a valid run the unit reads as dead past the lock.
+
+Each makes exactly one start, calls no npm and writes no update record. D1 to D3 stay as they are. EXPECTED_CELLS goes from 29 to
+32, in place of the 31 predicted above. Predicted, on a host with the test-owned state folder:
+`update-linux-package.smoke: 32 passed, 0 failed, 0 not reached`.
+
+### R4 and the docs, as predicted above
+
+R4 goes from 13 to 16 rows, as in the earlier section: did_not_run failed/OPERATION_FAILED/5, in_progress and
+stopped_before_install unknown/OPERATION_UNKNOWN/3. The docs sentence is as quoted above.
+
+### The changeset
+
+The earlier text named the app, which this change does not touch. It becomes, naming only "cotal-ai" as a patch:
+
+"On Linux, `cotal update` no longer says an update may have changed the installed version when the update never got past the
+system updater's lock. It now says the update didn't start, with exit 5."
