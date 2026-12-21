@@ -1637,6 +1637,14 @@ try {
   const WITNESS = "/var/lib/cotal-lock-witness";
   const witness = (box: Box, path = LOCK): boolean => shell(box, `install -d -m 700 ${WITNESS} && ln -- ${path} ${WITNESS}/lock`).status === 0;
   const sameFile = (box: Box, path = LOCK): boolean => shell(box, `[[ ${path} -ef ${WITNESS}/lock ]]`).status === 0;
+  /** A hard link to the entry at the lock's path itself, never its target: `ln -P` links a symlink or a FIFO as it is. sameEntry
+   *  then compares device and inode of the path and of that link, read with stat and no -L, so neither is followed. */
+  const entryWitness = (box: Box): boolean => shell(box, `install -d -m 700 ${WITNESS} && ln -P -- ${LOCK} ${WITNESS}/entry`).status === 0;
+  const sameEntry = (box: Box): boolean => {
+    const ids = shell(box, `stat -c %d:%i -- ${LOCK} ${WITNESS}/entry`);
+    const [path, entry] = ids.stdout.trim().split("\n");
+    return ids.status === 0 && path !== undefined && path !== "" && path === entry;
+  };
   /** nobody's (uid 65534) open and shared lock of the install lock, without waiting: flock exits 66 when it cannot open the file. */
   const nobodyOpen = (box: Box): number | null => docker(["exec", "-u", "65534", box.id, "flock", "-n", "-s", LOCK, "true"]).status;
   inBoxWhy(names.w98, box => {
@@ -1706,41 +1714,53 @@ try {
       `chown 65534:65534 /srv/nobody/lock && chmod 644 /srv/nobody/lock && ln -s /srv/nobody/lock ${LOCK}`);
     if (made.status !== 0) return "the symlinked lock could not be made";
     if (!witness(box, "/srv/nobody/lock")) return "the witness link could not be made";
+    if (!entryWitness(box)) return "the entry witness link could not be made";
     const digest = () => shell(box, "sha256sum /srv/nobody/lock").stdout.split(" ")[0] ?? "";
     const before = digest();
     const { id, r, calls } = countedCheck(box);
     if (r.status === null) return "the worker run did not end";
     const target = shell(box, "stat -c '%a %U:%G' /srv/nobody/lock").stdout.trim(), same = sameFile(box, "/srv/nobody/lock");
     const kept = before !== "" && digest() === before;
-    const link = shell(box, `readlink ${LOCK}`).stdout.trim();
+    const link = shell(box, `readlink ${LOCK}`).stdout.trim(), entry = sameEntry(box);
     const refused = refusedLock(box, id, r);
+    // Control for the reading itself: a new symlink to the same target in the entry's place is not the same entry.
+    if (shell(box, `ln -sfn /srv/nobody/lock ${LOCK}`).status !== 0) return "the symlink could not be replaced";
+    const replaced = sameEntry(box);
     const control = controlCalls(box);
     if (control === undefined) return "the control check could not be run";
-    console.log(`  COUNT lock_symlink_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target=${target.replace(" ", "_")} target_same_file=${same ? 1 : 0} target_content_kept=${kept ? 1 : 0} link_kept=${link === "/srv/nobody/lock" ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
-    return refused && calls === 0 && target === "644 nobody:nogroup" && same && kept && link === "/srv/nobody/lock" && control > 0;
+    console.log(`  COUNT lock_symlink_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target=${target.replace(" ", "_")} target_same_file=${same ? 1 : 0} target_content_kept=${kept ? 1 : 0} link_kept=${link === "/srv/nobody/lock" ? 1 : 0} same_entry=${entry ? 1 : 0} replaced_same_entry=${replaced ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && target === "644 nobody:nogroup" && same && kept && link === "/srv/nobody/lock" && entry && !replaced && control > 0;
   });
   inBoxWhy(names.w106, box => {
     if (shell(box, `mkfifo -m 644 ${LOCK}`).status !== 0) return "the FIFO could not be made";
+    if (!entryWitness(box)) return "the entry witness link could not be made";
     const { id, r, calls } = countedCheck(box);
     if (r.status === null) return "the worker run did not end";
-    const fifo = shell(box, `[ -p ${LOCK} ]`).status === 0;
+    const fifo = shell(box, `[ -p ${LOCK} ]`).status === 0, entry = sameEntry(box);
     const refused = refusedLock(box, id, r);
+    // Control for the reading itself: a new FIFO in the entry's place is not the same entry.
+    if (shell(box, `rm -f -- ${LOCK} && mkfifo -m 644 ${LOCK}`).status !== 0) return "the FIFO could not be replaced";
+    const replaced = sameEntry(box);
     const control = controlCalls(box);
     if (control === undefined) return "the control check could not be run";
-    console.log(`  COUNT lock_fifo_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} still_fifo=${fifo ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
-    return refused && calls === 0 && fifo && control > 0;
+    console.log(`  COUNT lock_fifo_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} still_fifo=${fifo ? 1 : 0} same_entry=${entry ? 1 : 0} replaced_same_entry=${replaced ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && fifo && entry && !replaced && control > 0;
   });
   inBoxWhy(names.w117, box => {
     if (shell(box, `install -d -o 65534 -g 65534 -m 755 /srv/nobody && ln -s /srv/nobody/absent ${LOCK}`).status !== 0) return "the dangling symlink could not be made";
+    if (!entryWitness(box)) return "the entry witness link could not be made";
     const { id, r, calls } = countedCheck(box);
     if (r.status === null) return "the worker run did not end";
     const absent = shell(box, "[ ! -e /srv/nobody/absent ] && [ ! -L /srv/nobody/absent ]").status === 0;
-    const link = shell(box, `readlink ${LOCK}`).stdout.trim();
+    const link = shell(box, `readlink ${LOCK}`).stdout.trim(), entry = sameEntry(box);
     const refused = refusedLock(box, id, r);
+    // Control for the reading itself: a new symlink to the same target in the entry's place is not the same entry.
+    if (shell(box, `ln -sfn /srv/nobody/absent ${LOCK}`).status !== 0) return "the symlink could not be replaced";
+    const replaced = sameEntry(box);
     const control = controlCalls(box);
     if (control === undefined) return "the control check could not be run";
-    console.log(`  COUNT lock_dangling_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target_absent=${absent ? 1 : 0} link_kept=${link === "/srv/nobody/absent" ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
-    return refused && calls === 0 && absent && link === "/srv/nobody/absent" && control > 0;
+    console.log(`  COUNT lock_dangling_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target_absent=${absent ? 1 : 0} link_kept=${link === "/srv/nobody/absent" ? 1 : 0} same_entry=${entry ? 1 : 0} replaced_same_entry=${replaced ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && absent && link === "/srv/nobody/absent" && entry && !replaced && control > 0;
   });
   // W118 and W119: a chown of the lock that fails, read by the chown stand-in.
   const withChownStandIn = (box: Box, fail: "before" | "after"): boolean =>
