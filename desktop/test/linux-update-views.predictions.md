@@ -47,7 +47,7 @@ pause with that policy as `sentences.unconfirmed`. It shows its paused sentence 
 sentence is not in result-cases.json.
 
 Each case records in the views file whether the window offers the administrator install, and the cell asserts that from
-the case. Two accepted views offer it: the paused case and the unreadable-result control. For the four refused views the
+the case. Two accepted views offer it: the paused case and the unreadable-result control. For the four rejected views the
 cell asserts only that the parser refuses them. The last test prints and asserts `20 of 20 accepted views compared, 0
 unequal`.
 
@@ -67,4 +67,4 @@ folder missing and no systemd. The paused view is the reader's pause, which main
 
 ## At the fix
 
-All 24 tests pass.
+All 26 tests pass.

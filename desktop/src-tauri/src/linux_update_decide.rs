@@ -63,6 +63,7 @@ pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce()
         _ => {
             // A reason the worker writes into a receipt is sent as it is, and the window holds the only list of words it shows.
             // Any other stored reason is sent as none, which the window refuses, so a file cannot assert a reader's own word.
+            // A failed run's code arrives here too, and every code a failed run may carry is one of these words.
             view.phase = "failed";
             view.reason = receipt.reason.as_deref().filter(|reason| LEGACY_FAILURE_REASONS.contains(reason)).map(Into::into);
         }
