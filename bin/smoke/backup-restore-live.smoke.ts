@@ -2327,7 +2327,8 @@ async function pluginStack(space: string) {
   return { root, server, space, history: history!, auth, run, must, backup, seedHistory, switchTo, close };
 }
 
-/** The last sequence of every backed-up stream of a stopped preserved store, read on a private clone. */
+/** The last sequence of each backed-up stream of a stopped preserved store, the display label stream
+ *  aside, read on a private clone. */
 async function preservedSequences(stack: Awaited<ReturnType<typeof pluginStack>>): Promise<Record<string, number>> {
   const { root, space, auth } = stack;
   const clone = createAttemptClone(root, join(root, ".cotal", "nats"), `sequences-${mintLifecycleUid()}`);
@@ -2835,7 +2836,7 @@ async function registeredPluginSpace(options: { switchedOn?: boolean } = {}) {
   }
 }
 
-/** One agent that posts on the ordinary channel, and on the plugin thread where the space has one. */
+/** One agent that posts on the ordinary channel, and with `switchedOn` on the plugin thread too. */
 async function pluginSpacePoster(fixture: PluginSpace, switchedOn = true) {
   const channels = switchedOn ? [fixture.chatChannel, fixture.channel] : [fixture.chatChannel];
   const agent = await fixture.mintAgent({ read: channels, post: channels, legacy: !switchedOn });
