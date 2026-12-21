@@ -6,7 +6,7 @@
  * Run: pnpm smoke:advisory-lock-link
  */
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -76,6 +76,10 @@ function dangling(path: string): string {
   return target;
 }
 
+function staleLock(path: string): void {
+  writeFileSync(path, `${JSON.stringify({ pid: 0, nonce: "stale", ts: Date.now() })}\n`);
+}
+
 function expectedRefusal(path: string): string {
   return `advisory lock path ${path} is a symbolic link with an unreadable target - remove the stray link there and retry`;
 }
@@ -102,6 +106,26 @@ try {
     const outcome = await runChild(acquirer(path, "async"));
     expect(outcome.kind === "error" && outcome.error === expectedRefusal(path) && outcome.elapsedMs < REFUSAL_MS, outcome);
     expect(lstatSync(path).isSymbolicLink() && !existsSync(target), { link: lstatSync(path).isSymbolicLink(), target: existsSync(target) });
+  });
+
+  await check("acquireLock refuses a dangling reclaim symbolic link immediately and preserves it", async () => {
+    const path = join(root, "sync-reclaim.lock");
+    const sentinel = `${path}.reclaim`;
+    staleLock(path);
+    const target = dangling(sentinel);
+    const outcome = await runChild(acquirer(path, "sync"));
+    expect(outcome.kind === "error" && outcome.error === expectedRefusal(sentinel) && outcome.elapsedMs < REFUSAL_MS, outcome);
+    expect(lstatSync(sentinel).isSymbolicLink() && !existsSync(target), { link: lstatSync(sentinel).isSymbolicLink(), target: existsSync(target) });
+  });
+
+  await check("acquireLockAsync refuses a dangling reclaim symbolic link immediately and preserves it", async () => {
+    const path = join(root, "async-reclaim.lock");
+    const sentinel = `${path}.reclaim`;
+    staleLock(path);
+    const target = dangling(sentinel);
+    const outcome = await runChild(acquirer(path, "async"));
+    expect(outcome.kind === "error" && outcome.error === expectedRefusal(sentinel) && outcome.elapsedMs < REFUSAL_MS, outcome);
+    expect(lstatSync(sentinel).isSymbolicLink() && !existsSync(target), { link: lstatSync(sentinel).isSymbolicLink(), target: existsSync(target) });
   });
 
   await check("a symbolic link to a live lock remains ordinary contention", async () => {
@@ -132,4 +156,4 @@ try {
 
 console.log(`\nadvisory-lock-link.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || passed !== 5) process.exitCode = 1;
+if (failed > 0 || passed !== 7) process.exitCode = 1;
