@@ -16,7 +16,7 @@ description: "Map what an existing Cotal change could break across callers, runt
 
 ## After finishing, clean up
 
-Finished, failed or cancelled: save your results and any work that must survive, remove your own temporary files, worktrees and processes, and check nothing is left behind. Make sure your direct reports did the same for themselves and their own reports; once one has stopped and saved its work, remove any disposable leftovers it missed. Leave shared files and live work alone.
+Finished, failed or cancelled: save your results and any work that must survive. Delete your temporary files and worktrees, stop temporary processes, clean up anything else no longer needed, and check nothing is left behind. Make sure your direct reports cleaned up, as each lead does for its own; once a report has stopped and saved its work, remove any disposable leftovers it missed. Leave shared files and live work alone.
 
 ## Return
 
