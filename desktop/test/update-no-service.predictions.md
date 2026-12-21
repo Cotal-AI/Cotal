@@ -136,3 +136,49 @@ In `bin/smoke/daemon-desktop-install.smoke.ts`:
 
 The ownership observation (`observeDesktopOwnership`) keeps its own path through `assertNoServiceRepair`'s observe mode, which
 does not change.
+
+## Revision 3: the shared systemctl fixture, and a positive reason for every no-mark row (written before any run of this change)
+
+`bin/smoke/fixtures/daemon-systemd-tool.mjs` now takes the unit as the first argument after `show` that does not start with
+`-`. Before this change it took the word right after `show`. So `systemctl --user show --no-pager --property=LoadState --value
+<unit>` (install.ts, nativeDaemonPresence) read `--no-pager` as the unit and exited 89. Every argv that puts the unit right after
+`show` names the same unit as before.
+
+The other call with `--no-pager` before the unit is `installedDaemonActivity` (install.ts, ActiveState). Its callers are
+`desktopAppRoute` (desktop-app-routing.ts, the agent-app requests) and the stopped-daemon logout (logout-computer.ts). Neither
+is reached through this fixture by any smoke that loads it, so its answer there is unchanged.
+
+Cell A gains a check on the fixture's calls log for each row: how many LoadState reads the row made, and what each answered.
+
+| Row | LoadState reads | Answer | Expected |
+| --- | --- | --- | --- |
+| A1 `status_no_receipt` | 1 | `not-found` | `{ installed: false }` |
+| A8 `unit_loaded` | 1 | `loaded` | no `detail` |
+| A9 `repair_lock_held` | 0 (refused first) | none | no `detail` |
+| A10 `load_state_read_fails` | 1 | failed (exit 89) | no `detail` |
+| A11 `recovery_lock_held` | 0 (refused first) | none | no `detail` |
+| A12 `recovery_lock_stale` | 1 | `not-found` | `{ installed: false }` |
+| A5 `unit_present` | 0 (the unit file answers first) | none | no `detail` |
+| A6 `parked_receipt` | 0 (refused first) | none | no `detail` |
+| A7 `unit_folder_unreadable` | 0 (the lstat fails first) | none | no `detail` |
+
+The fixture logs a LoadState read as `unit-read`. To tell the answers apart, it now also writes the LoadState it gave to the
+calls log, or `failed` when it refused the read. `COUNT bridge_no_service rows=12 wrong=0`.
+
+The lock holder child imports `acquireLock` from `@cotal-ai/core`, as install.ts does.
+
+The other smokes that load the fixture, found by `grep -rln daemon-systemd-tool.mjs` plus the smokes importing the two
+fixtures that load it:
+
+- daemon-stop, daemon-service-manage, daemon-desktop-install, daemon-install-native, stopped-portrait-held-seat,
+  daemon-desktop-no-service;
+- daemon-desktop (through `fixtures/daemon-desktop-native.ts`);
+- daemon-lost-home-recovery and daemon-service-connect (through `fixtures/daemon-lost-home.ts`).
+
+Every one keeps its results:
+
+- None of them asserts an argv with an option before the unit.
+- The bridge's no-receipt status reads in daemon-desktop (`:110`, `:166`) now add one `directory-read` and one `unit-read` to
+  its calls log. The checks there assert only that the read was refused. Its operations checks (`:220`, `:375`, `:541`) count
+  from just before an `install` request, so those two lines are outside them.
+- daemon-desktop-install changes as in revision 2.
