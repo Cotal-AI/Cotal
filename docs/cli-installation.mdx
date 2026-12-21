@@ -372,7 +372,8 @@ Install as administrator, and offers it too when it can't read the updater's rec
 installed but the command cannot read the updater's last-installed record, it reports the update as unconfirmed (exit 3), or says
 the updates are paused when that record is damaged and automatic installs are on. It names how an administrator installs: `cotal
 update --self` while automatic installs are off, otherwise `systemctl start cotal-package-update@admin-install.service`. A refusal
-while paused names the same way out.
+while paused names the same way out. The command reads each run file and the last-installed record whole, through one read
+bounded at 4096 bytes. Apart from a damaged last-installed record, it doesn't report whether the updater has paused installs.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
