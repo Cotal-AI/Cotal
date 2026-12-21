@@ -223,3 +223,86 @@ Each paused row makes one LoadState read, answered `not-found`, so none of them 
 
 The fixture gains a `pauseLoadState` context field naming a file. With it, a LoadState read writes `<file>.waiting`, waits until
 `<file>.go` exists, then answers. Only the paused rows set it, so every other smoke's fixture behaviour is unchanged.
+
+## Revision 5: two full rounds, a mark that is read again each time, and a watched lock folder (written before the change, not run)
+
+### The rule
+
+In its observe mode, `nativeDaemonPresence` answers `"absent"` only when two full rounds both find nothing. One round reads, in
+this order:
+
+1. service-repair.lock, through `assertNoServiceRepair`'s observe mode, which also refuses on an unfinished repair, policy
+   repair or source edit, or a parked receipt;
+2. the startup-recovery lock;
+3. the receipt;
+4. the unit file at install's path;
+5. the unit's LoadState.
+
+A lock held by another live process refuses. A receipt or unit file answers present. A LoadState other than `not-found`
+answers present, and a failed read answers unavailable. The first round that finds something ends the check with that
+answer. So every source is read twice before `"absent"`, and the LoadState read runs twice on every absent row.
+
+The mode without observe, used by `desktop-app-routing.ts` under the lifetime lock, keeps its one round and one LoadState read.
+
+### Cell A (`bin/smoke/daemon-desktop-no-service.smoke.ts`): 19 rows
+
+Rows A1-A16 keep their expected replies. Their LoadState reads, each stated literally:
+
+| Row | LoadState reads |
+| --- | --- |
+| A1 `status_no_receipt` | `["not-found", "not-found"]` |
+| A5 `unit_present`, A6 `parked_receipt`, A7 `unit_folder_unreadable`, A9 `repair_lock_held`, A11 `recovery_lock_held` | `[]` |
+| A8 `unit_loaded` | `["loaded"]` |
+| A10 `load_state_read_fails` | `["failed"]` |
+| A12 `recovery_lock_stale` | `["not-found", "not-found"]` |
+| A13 `concurrent_install_holding` | `["not-found"]`: the second round refuses on the held lock before its read |
+| A14 `concurrent_install_released` | `["not-found"]`: the second round finds the receipt before its read |
+| A15 `recovery_lock_during_read` | `["not-found"]`: the second round refuses on the held lock before its read |
+| A16 `paused_read_nothing_changes` | `["not-found", "not-found"]` |
+
+The fixture's pause holds only the first LoadState read: `<file>.go` stays once written, so the second read answers at once.
+
+New and changed rows:
+
+| Row | State | Expected |
+| --- | --- | --- |
+| A17 `no_lock_file_touched` | an inotify watch (`fs.watch`) on the row's state folder for the whole of the A16 `ask()`, then 200 ms for events to arrive | zero events whose file name starts with `service-repair.lock` or `service-startup-recovery.lock` (that covers `acquireLock`'s `<lock>.<hex>.tmp` and `<lock>.reclaim`); both lock paths are absent before and after |
+| A18 `manager_unit_during_read` | nothing set up; while the first LoadState read waits, a second process makes the fixture's user manager know the unit, with no unit file, no receipt and no lock | no `detail`; LoadState reads `["not-found", "loaded"]` |
+| A19 `lock_watch_sees_a_take` (A17's control) | the same watch on another row's state folder, while a child takes service-repair.lock with the shipped `acquireLock`, then the same 200 ms | at least 1 event naming service-repair.lock |
+
+The fixture gains a context field, `managerKnows`, naming a file. While that file exists, LoadState reads `loaded` though no
+unit file exists: a unit only the user manager knows. Only A18 sets it, so every other smoke's fixture behaviour is unchanged.
+
+`COUNT bridge_no_service rows=19 wrong=0`.
+
+In `bin/smoke/daemon-desktop-install.smoke.ts`, the first no-receipt status read now reads LoadState twice. The operations
+recorded before the second status read (`:554`) become `directory-read`, `unit-read`, `unit-read`, `directory-read`,
+`directory-read`, `linger-read`, `daemon-reload`, `enable`, `start`. The unit folder is still asked for once.
+
+In `bin/smoke/daemon-desktop.smoke.ts`, the no-receipt status reads at `:110` and `:166` find a unit loaded, or fail the read,
+in the first round. So they make no second read, and the operations checks there, which count from before an `install`, are
+unchanged.
+
+### Cell B (`desktop/test/onboarding.test.ts`): 8 rows
+
+The mark is a current observation, not a latch. The window keeps the receipt that the latest status read found with no
+service in `noServiceUpdate`, beside `verifiedUpdate`. While it is that receipt, the window shows the update as installed, as a
+verified one. It is cleared:
+
+- on any refused status read that does not carry the mark, or that comes during the window's own setup or action;
+- on any status read that answers (`showStatus`), where a ready read at the target still verifies through `:1809` as today.
+
+Setting it also clears the restart wait's start time, so a wait that comes back starts counting again.
+
+Rows B1-B5 keep their expectations. New rows, with the B1 receipt, platform `linux` and app version 0.214.1; "a later read" is
+one `tick()` of the window's poll:
+
+| Row | Reads | Expected |
+| --- | --- | --- |
+| B6 `mark_then_no_mark` | first `{ installed: false }`; a later read with no `detail` | after the first, the applied-update line reads "Updated to Cotal 0.214.1."; after the later read, the connection description reads "Restarting the background service…" and the page has no "Updated to Cotal 0.214.1." |
+| B7 `mark_then_unit_found` | first `{ installed: false }`; a later read with `{ installed: true }` | the same as B6 |
+| B8 `mark_then_mark` (control) | `{ installed: false }` both times | after the later read the applied-update line still reads "Updated to Cotal 0.214.1.", and the page has no "Restarting the background service" |
+
+`rows: 8, wrong: []`.
+
+Cell C is unchanged.
