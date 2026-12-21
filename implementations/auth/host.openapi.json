@@ -1133,6 +1133,193 @@
           }
         }
       }
+    },
+    "/service-management": {
+      "post": {
+        "operationId": "auth-host-service-management",
+        "summary": "Manage service endpoint callers",
+        "description": "Appoint or withdraw a caller-management delegate for one of the owner's services, or use a current appointment to read its status or run a host operation on the owner's behalf. operation is appoint, withdraw, status or manage; each body carries only the fields its own operation needs, no others. idpToken proves the sender: the owner for appoint and withdraw, the delegate named by owner, delegate and appointment for status and manage. space and accountPublicKey must match the running service's own values. The caller must present the local exchange capability as a bearer token. A request carrying an Origin header is refused. Every response other than the method, capability, content-type and body-size refusals carries Cache-Control: no-store.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServiceManagementRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "400": {
+            "description": "The request body is not valid JSON.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid loopback capability. For status, the forwarded native status read can also answer its own unauthenticated or proof-mismatch refusal here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "An Origin header, an invalid or mismatched field, a failed owner or delegate proof, a missing service host or authority door, or a stale appointment is refused with the single body { \"error\": \"service management refused\" }. For status, the forwarded native status read can also answer its own account or authority refusal here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Only POST is accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "appoint or withdraw found the appointment already recorded for a different binding. For status, the forwarded native status read can also answer its own conflict here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request exceeds the 65536-byte body limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Content-Type must be application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "status only: the forwarded native status read refused the request as malformed or unsupported.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Invalid-capability attempts exceeded the rolling-minute limit. For status, the forwarded native status read can also answer its own rate limit here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "appoint and withdraw answer the written appointment. manage answers the forwarded native host result for the appointment's permitted operations. status answers the forwarded native status read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ServiceManagementAppointmentResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ServiceManagementHostResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "status only: the forwarded native status read found no matching record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected failure while reading the body or running the operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "status only: the forwarded native status read could not tell whether the request is bound.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2146,8 +2333,412 @@
           "state"
         ],
         "additionalProperties": false
+      },
+      "ServiceManagementRequest": {
+        "description": "space must match the running service's own space and accountPublicKey its own account public key, or the request is refused.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "space": {
+                "type": "string"
+              },
+              "accountPublicKey": {
+                "type": "string"
+              },
+              "owner": {
+                "type": "string",
+                "pattern": "^u_[a-z2-7]{26}$"
+              },
+              "delegate": {
+                "type": "string",
+                "pattern": "^u_[a-z2-7]{26}$",
+                "description": "Must differ from owner."
+              },
+              "appointment": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$",
+                "description": "A fresh random 16-byte lowercase hex id."
+              },
+              "idpToken": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A fresh IdP proof of the owner."
+              },
+              "operation": {
+                "const": "appoint"
+              },
+              "allowSelf": {
+                "type": "boolean",
+                "description": "Must be true to let the appointment grant to the delegate's own principals."
+              }
+            },
+            "required": [
+              "space",
+              "accountPublicKey",
+              "owner",
+              "delegate",
+              "appointment",
+              "idpToken",
+              "operation",
+              "allowSelf"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "space": {
+                "type": "string"
+              },
+              "accountPublicKey": {
+                "type": "string"
+              },
+              "owner": {
+                "type": "string",
+                "pattern": "^u_[a-z2-7]{26}$"
+              },
+              "delegate": {
+                "type": "string",
+                "pattern": "^u_[a-z2-7]{26}$",
+                "description": "Must differ from owner."
+              },
+              "appointment": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$",
+                "description": "The appointment id to withdraw. A withdrawn id is not reused."
+              },
+              "idpToken": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A fresh IdP proof of the owner."
+              },
+              "operation": {
+                "const": "withdraw"
+              }
+            },
+            "required": [
+              "space",
+              "accountPublicKey",
+              "owner",
+              "delegate",
+              "appointment",
+              "idpToken",
+              "operation"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "space": {
+                "type": "string"
+              },
+              "accountPublicKey": {
+                "type": "string"
+              },
+              "owner": {
+                "type": "string",
+                "pattern": "^u_[a-z2-7]{26}$"
+              },
+              "delegate": {
+                "type": "string",
+                "pattern": "^u_[a-z2-7]{26}$",
+                "description": "Must differ from owner."
+              },
+              "appointment": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "idpToken": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A fresh IdP proof of the delegate."
+              },
+              "operation": {
+                "const": "status"
+              },
+              "request": {
+                "type": "object",
+                "description": "A service-endpoint-authority request restricted to operation \"status\" with target.kind \"instance\"; its space and accountPublicKey must match the ones above. See POST /service-endpoint-authority in the Auth HTTP reference.",
+                "properties": {
+                  "v": {
+                    "const": 1
+                  },
+                  "kind": {
+                    "const": "service-endpoint-authority"
+                  },
+                  "operation": {
+                    "const": "status"
+                  },
+                  "requestId": {
+                    "type": "string"
+                  },
+                  "space": {
+                    "type": "string"
+                  },
+                  "accountPublicKey": {
+                    "type": "string"
+                  },
+                  "endpoint": {
+                    "type": "string"
+                  },
+                  "instanceId": {
+                    "type": "string"
+                  },
+                  "target": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "instance"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "v",
+                  "kind",
+                  "operation",
+                  "requestId",
+                  "space",
+                  "accountPublicKey",
+                  "endpoint",
+                  "instanceId",
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "space",
+              "accountPublicKey",
+              "owner",
+              "delegate",
+              "appointment",
+              "idpToken",
+              "operation",
+              "request"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "space": {
+                "type": "string"
+              },
+              "accountPublicKey": {
+                "type": "string"
+              },
+              "owner": {
+                "type": "string",
+                "pattern": "^u_[a-z2-7]{26}$"
+              },
+              "delegate": {
+                "type": "string",
+                "pattern": "^u_[a-z2-7]{26}$",
+                "description": "Must differ from owner."
+              },
+              "appointment": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{32}$"
+              },
+              "idpToken": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A fresh IdP proof of the delegate."
+              },
+              "operation": {
+                "const": "manage"
+              },
+              "request": {
+                "type": "object",
+                "description": "A service-endpoint-host request with no granter field; the handler adds { kind: \"owner\", owner, delegate, appointment }. The appointment restricts operation to instance-read, instance-list, proposal-read, caller-policy-read, caller-policy-list, caller-grant or caller-revoke; any other operation is refused. See POST /service-endpoint-host in the Auth HTTP reference."
+              }
+            },
+            "required": [
+              "space",
+              "accountPublicKey",
+              "owner",
+              "delegate",
+              "appointment",
+              "idpToken",
+              "operation",
+              "request"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "ServiceManagementAppointmentResult": {
+        "type": "object",
+        "description": "The appointment binding appoint or withdraw wrote.",
+        "properties": {
+          "operation": {
+            "type": "string",
+            "enum": [
+              "appoint",
+              "withdraw"
+            ]
+          },
+          "space": {
+            "type": "string"
+          },
+          "accountPublicKey": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string",
+            "pattern": "^u_[a-z2-7]{26}$"
+          },
+          "delegate": {
+            "type": "string",
+            "pattern": "^u_[a-z2-7]{26}$"
+          },
+          "appointment": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$"
+          },
+          "allowSelf": {
+            "type": "boolean",
+            "description": "Present only when operation is appoint."
+          }
+        },
+        "required": [
+          "operation",
+          "space",
+          "accountPublicKey",
+          "owner",
+          "delegate",
+          "appointment"
+        ],
+        "additionalProperties": false
+      },
+      "ServiceManagementHostResult": {
+        "type": "object",
+        "description": "Transport envelope only. Echoes the native service-endpoint-host engine result for one of the appointment's seven permitted operations; nested fields vary by operation and state. See ServiceHostResult in implementations/auth/src/service-host-contract.ts.",
+        "properties": {
+          "v": {
+            "const": 1
+          },
+          "kind": {
+            "const": "service-endpoint-host"
+          },
+          "operation": {
+            "type": "string",
+            "enum": [
+              "instance-read",
+              "instance-list",
+              "proposal-read",
+              "caller-policy-read",
+              "caller-policy-list",
+              "caller-grant",
+              "caller-revoke"
+            ]
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "space": {
+            "type": "string"
+          },
+          "accountPublicKey": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "v",
+          "kind",
+          "operation",
+          "requestId",
+          "space",
+          "accountPublicKey",
+          "state"
+        ]
+      },
+      "ServiceManagementStatusAnswer": {
+        "type": "object",
+        "description": "Transport envelope only. Echoes the native service-endpoint-authority status read this operation forwards. state \"status\" carries the current status; state \"denied\" carries a refusal reason. See answerServiceAuthority in implementations/auth/src/service-endpoint-authority.ts.",
+        "properties": {
+          "v": {
+            "const": 1
+          },
+          "kind": {
+            "const": "service-endpoint-authority"
+          },
+          "operation": {
+            "const": "status"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "space": {
+            "type": "string"
+          },
+          "accountPublicKey": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "instanceId": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "status",
+              "denied"
+            ]
+          },
+          "status": {
+            "type": "object",
+            "description": "Present only with state \"status\". Its own state names the instance's current registration phase; fields beyond state vary by phase and are not modeled here.",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "proposed",
+                  "approved-unregistered",
+                  "registering",
+                  "revoking",
+                  "registered",
+                  "ready",
+                  "retired",
+                  "refused",
+                  "superseded"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Present only with state \"denied\"."
+          }
+        },
+        "required": [
+          "v",
+          "kind",
+          "operation",
+          "requestId",
+          "space",
+          "accountPublicKey",
+          "endpoint",
+          "instanceId",
+          "state"
+        ]
       }
     }
   },
-  "x-source": "implementations/auth/src/service.ts ROUTES; implementations/auth/src/service-manager-routes.ts lifecycle handlers; implementations/auth/src/service-exchange-routes.ts exchange and face policy"
+  "x-source": "implementations/auth/src/service.ts ROUTES; implementations/auth/src/service-manager-routes.ts lifecycle handlers; implementations/auth/src/service-exchange-routes.ts exchange and face policy; implementations/auth/src/service-management.ts caller appointment and management"
 }
