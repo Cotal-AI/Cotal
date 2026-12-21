@@ -27,7 +27,9 @@
  *
  * The stock provider's own remote exchange arm runs against two more stand-in HTTP services in
  * this process, an IdP token endpoint and an exchange face: the base exchange answers a bearer,
- * and the view exchange answers by scenario. A 5xx answer with a JSON body must report the
+ * and the view exchange answers by scenario. Those children are spawned asynchronously, like the
+ * telemetry child: a blocking spawnSync would starve this process's event loop, and the stand-ins
+ * could not answer a child that waits on them. A 5xx answer with a JSON body must report the
  * dependency outage it is, and the control beside it pins a real 4xx denial with the service's
  * reason. The suite's servers - the intake and the two stand-ins - hold the event loop, so they
  * and the temp home close in a finally around the cells, on a green run, a red cell and a throw
@@ -251,19 +253,26 @@ try {
       ts: new Date().toISOString(),
     });
   }
-  const runReal = (args: string[]) => {
-    const r = spawnSync(process.execPath, [BIN, ...args], { cwd: project, env, encoding: "utf8", timeout: 60_000 });
-    return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+  // Spawned like the telemetry child, not run like the fixture children: these children talk to
+  // this suite's stand-in servers, and a blocking spawnSync would starve this process's event
+  // loop, so the stand-ins could never answer while the child waits on them.
+  const runReal = async (args: string[]) => {
+    const proc = spawn(process.execPath, [BIN, ...args], { cwd: project, env, timeout: 60_000 });
+    let stdout = "", stderr = "";
+    proc.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    proc.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+    const status = await new Promise<number | null>((resolve) => proc.on("close", (code) => resolve(code)));
+    return { status, stdout, stderr };
   };
   const streamRecords = (out: { stdout: string }) =>
     out.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as { type: string; data: { code?: string; message?: string } });
-  const outage = runReal(["watch", "--json", "--space", "viewoutage"]);
+  const outage = await runReal(["watch", "--json", "--space", "viewoutage"]);
   const [outageRecord] = streamRecords(outage);
   check("a 5xx exchange answer is a dependency outage, not a denial of the caller",
     outage.status === 2 && outageRecord?.type === "error" && outageRecord.data.code === "DEPENDENCY_UNAVAILABLE"
       && (outageRecord.data.message ?? "").includes("HTTP 500"),
     { status: outage.status, stdout: outage.stdout.slice(0, 600) });
-  const denial = runReal(["watch", "--json", "--space", "viewdenial"]);
+  const denial = await runReal(["watch", "--json", "--space", "viewdenial"]);
   const [denialRecord] = streamRecords(denial);
   check("control: a 4xx denial with the service's reason stays PERMISSION_DENIED",
     denial.status === 2 && denialRecord?.type === "error" && denialRecord.data.code === "PERMISSION_DENIED"
