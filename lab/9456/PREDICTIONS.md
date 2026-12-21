@@ -28,8 +28,8 @@ whose %pre touches /lab/held and then sleeps. %pre runs inside the transaction, 
 
 - The image is `fedora@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e`, the `fedora:44` digest
   that lab/9435 used. It has rpm and dnf5.
-- The network is used only by the step `setup`, which runs one container with the default network. It installs `rpm-build`
-  and `util-linux-script` (for `script`) from Fedora. It builds three packages with rpmbuild:
+- The network is used only by the step `setup`, which runs one container with the default network. It installs `rpm-build`,
+  `util-linux-script` (for `script`), and `util-linux-core` and `gawk` (the worker's `flock` and `awk`) from Fedora. It builds three packages with rpmbuild:
   - `cotal 1.0.0` and `cotal 1.0.1`, for the machine's own arch, as the worker checks;
   - `lockholder 1.0`, noarch, with the %pre above.
 
