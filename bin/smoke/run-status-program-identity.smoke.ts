@@ -405,25 +405,29 @@ try {
     { status: otherStatusReply.ok ? Object.keys(otherStatusReply.data as object) : otherStatusReply.error, hidden });
 
   console.log("7. one row that fits without the field and not with it is refused, as one that fits neither already is");
-  // Selected by a cursor pinned to that row alone. Cursors are unsigned continuation coordinates, so
-  // this names the row to read and claims nothing about the rows before it. Last of the page cells,
-  // because a walk that reaches this row refuses rather than passing it.
+  // Selected by a cursor pinned to that row, with the cut one sequence past it. Cursors are unsigned
+  // continuation coordinates, so this names the row to read and claims nothing about the rows before
+  // it. The cut sits past the row because a page whose cut IS the row ends its walk there and answers
+  // with no continuation, while the host measures a row inside a page that carries one; calibrating
+  // on the shorter shape sizes the row about two hundred bytes small. Last of the page cells, because
+  // a walk that reaches this row refuses rather than passing it.
   const walkCursor = myPage?.nextCursor;
   if (walkCursor === undefined) throw new Error("the first inventory page returned no cursor to pin one row with");
   const pinnedCursor = (revision: number): string => {
     const fields = JSON.parse(Buffer.from(walkCursor, "base64url").toString("utf8")) as Record<string, unknown>;
-    return Buffer.from(JSON.stringify({ ...fields, cutSeq: revision, nextSeq: revision })).toString("base64url");
+    return Buffer.from(JSON.stringify({ ...fields, cutSeq: revision + 1, nextSeq: revision })).toString("base64url");
   };
   const onlyRow = async (invoke: typeof call, revision: number): Promise<EndpointReply> =>
     await invoke("run-ps", { page: { limit: 1, cursor: pinnedCursor(revision) } });
-  // The field's own bytes and the page's own bytes around one row, measured on a row already there.
+  // The field's own bytes, and the page's own bytes around one row without it, both measured on a row
+  // already there and in that same shape.
   const wideRevision = starterItems.get(fatRuns[0]!)?.specRevision ?? 0;
   const wideMine = await onlyRow(call, wideRevision);
   const wideOther = await onlyRow(otherCall, wideRevision);
   const fieldBytes = bytesOf(wideMine) - bytesOf(wideOther);
-  const pageOverhead = bytesOf(wideMine) - 15_000;
-  // Half a field over the ceiling with it, so half a field under without it.
-  const boundaryRevision = await seedRun("runboundaryrow", "p".repeat(PAGE_CEILING - pageOverhead + Math.floor(fieldBytes / 2)));
+  const pageOverhead = bytesOf(wideOther) - 15_000;
+  // Half a field under the ceiling without it, so half a field over the ceiling with it.
+  const boundaryRevision = await seedRun("runboundaryrow", "p".repeat(PAGE_CEILING - pageOverhead - Math.floor(fieldBytes / 2)));
   await admitRaw("runboundaryrow", { caller: admitted });
   const refusedRow = await onlyRow(call, boundaryRevision);
   const servedRow = await onlyRow(otherCall, boundaryRevision);
@@ -433,7 +437,7 @@ try {
       && refusedRow.ok === false && refusedRow.error?.code === "resource-exhausted"
       && servedPage !== undefined && servedPage.items.length === 1 && servedPage.items[0]?.runId === "runboundaryrow"
       && !("startedBy" in (servedPage.items[0] ?? {})) && bytesOf(servedRow) <= PAGE_CEILING,
-    { refused: refusedRow.ok ? "ok" : refusedRow.error, servedBytes: bytesOf(servedRow), items: servedPage?.items.length, fieldBytes, pageOverhead });
+    { refused: refusedRow.ok ? "ok" : refusedRow.error, served: servedRow.ok ? bytesOf(servedRow) : servedRow.error, items: servedPage?.items.length, fieldBytes, pageOverhead });
 
   // Each record is rewritten through that run's own driver row, the narrowest credential that can
   // write it; the manager's instance id pins it as it pins a real drive.
