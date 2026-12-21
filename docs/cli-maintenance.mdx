@@ -98,8 +98,9 @@ but the first:
 - it was not repaired, with the reason and whether a delivery daemon runs for that folder now
 - another whole-stack operation holds that folder, so nothing there was stopped
 - the records disagree in a way the update cannot resolve, so nothing there was stopped
-- the folder holds a controller stack this machine has no stack registration for, so nothing there
-  was stopped
+- nothing authorizes a repair there, so nothing there was stopped: the folder holds a controller
+  stack this machine has no stack registration for, or that registration names a different broker,
+  or one of the two broker addresses is not one the update can compare
 - the folder's records could not be read
 
 The update reports its own scan too, when it could not read every local stack. So silence from this
@@ -109,8 +110,11 @@ The repair holds the root's whole-stack lock while it stops the daemon and start
 never runs beside `cotal up`, `cotal down` or a restore on the same folder. It repairs a folder only
 where this machine's own registration for it is the one the stack made and names the same broker the
 folder's stack journal saved. A hand-registered or discovered registration points at a broker this
-machine does not run, and never authorizes a stop. A `cotal update` given `--creds` names one mesh by
-its credential file and repairs no registered local folder.
+machine does not run, and never authorizes a stop. Both the records and that registration are read
+again under the lock, and only what that read returns is acted on, so a registration withdrawn while
+the update waited for the lock leaves the folder alone. A broker address the update cannot take
+apart matches nothing. A `cotal update` given `--creds` names one mesh by its credential file and
+repairs no registered local folder.
 
 ## Updating the installation
 

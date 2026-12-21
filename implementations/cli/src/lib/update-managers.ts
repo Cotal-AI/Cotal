@@ -92,12 +92,15 @@ export function selectOwnManagers(target: Record<string, unknown>, on: string | 
   } catch (error) {
     return { managers: [], census: "unreadable", reason: error instanceof Error ? error.message : String(error) };
   }
+  // An address `brokerAddressKey` cannot take apart has no key, and two of those compared directly
+  // matched each other, so an asked-for address that cannot be compared selects no Manager.
+  const asked = typeof target.server === "string" ? brokerAddressKey(target.server) : undefined;
   return {
     census: "read",
     managers: observed.filter((m): m is OwnUpdateManager => {
       if (!isOwnManager(m)) return false;
       if (typeof target.space === "string" && m.space !== target.space) return false;
-      if (typeof target.server === "string" && brokerAddressKey(m.server) !== brokerAddressKey(target.server)) return false;
+      if (typeof target.server === "string" && (asked === undefined || brokerAddressKey(m.server) !== asked)) return false;
       if (on !== undefined && m.instanceId !== on) return false;
       return true;
     }),

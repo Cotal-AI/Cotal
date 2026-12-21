@@ -68,61 +68,100 @@ export function stackDeliveryMember(
   return { definition, instance };
 }
 
-/** What this folder's two delivery records say about each other. `agree` is the only one that
- *  prints nothing, so every other reading reaches the person. */
-type Disagreement =
+/** What the plain delivery record of a folder names. `none` is a positive reading: either no
+ *  record stands there, or its pin proves the process it names has exited. */
+type PlainRecord = { kind: "none" } | { kind: "live"; pid: number } | { kind: "unattributable"; pid?: number };
+
+/** Read the plain delivery record. A pin that is neither a match nor a proven exit leaves a record
+ *  this host cannot attribute, which is a reading of its own and never passes for nothing running. */
+function plainDeliveryRecord(root: string, space: string): PlainRecord {
+  const context = { root, space };
+  if (!processRecorded(DELIVERY_PROCESS, context)) return { kind: "none" };
+  const pin = verifyIdentityPin(localProcessPath(DELIVERY_PROCESS.pidFile, context));
+  if (pin.kind === "gone") return { kind: "none" };
+  if (pin.kind === "match") return { kind: "live", pid: pin.record.pid };
+  return pin.kind === "mismatch" ? { kind: "unattributable", pid: pin.record.pid } : { kind: "unattributable" };
+}
+
+const describePlain = (plain: PlainRecord): string =>
+  plain.kind === "none" ? "names no running process"
+    : plain.kind === "live" ? `names live pid ${plain.pid}`
+      : plain.pid === undefined ? "names a process this host cannot attribute" : `names pid ${plain.pid}, which this host cannot attribute`;
+
+/** What one folder's records say. Every value but `split` is also a {@link RootOutcome} kind, and
+ *  `split` is the only one a stop follows. */
+type FolderReading =
   | { kind: "agree" }
   | { kind: "split"; member: { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot } }
-  | { kind: "unprovable"; state: ServiceProcessState; memberPid?: number; plainPid: number };
+  | { kind: "conflict"; detail: string }
+  | { kind: "unprovable"; member: string; plain: string }
+  | { kind: "unreadable"; detail: string };
 
 /**
  * Read the stack's delivery member against the plain delivery record beside it.
  *
- * `split` is the one state this step repairs, and it is the state the defect was observed in: the
- * member's process is gone and the plain record's own process is the one its identity pin names.
- * `unprovable` is a real disagreement in a state no stop can be justified from. A member reading
- * `foreign-pid`, `unreadable`, `foreign-host`, `previous-boot`, `members-running` or
- * `unresolved-launch` has a process this host cannot account for, and a plain record this host
- * cannot attribute can front that member's own daemon, so stopping it would end delivery for
- * nothing. Those are reported and left alone rather than passed over, because a person reads
- * silence from this step as records that agree.
+ * `agree` needs both records read and either naming the same process or both positively naming
+ * nothing running. It is the one reading that prints nothing, so nothing a read did not establish
+ * may reach it.
  *
- * Both records saying nothing runs is agreement: a pidfile whose pin reads `gone` names a dead
- * process, and so does a member that is gone.
+ * `split` is the one reading this step repairs, and it is the state the defect was observed in:
+ * the member's process is gone and the plain record's own process is the one its identity pin
+ * names. Everything else is `unprovable`: a member reading `foreign-pid`, `unreadable`,
+ * `foreign-host`, `previous-boot`, `members-running` or `unresolved-launch` has a process this
+ * host cannot account for, a plain record this host cannot attribute can front that member's own
+ * daemon, and a journal that names a delivery member this host cannot resolve beside a live plain
+ * daemon is a disagreement with nothing on one side. None of those justifies a stop, and all of
+ * them are reported.
  */
-function deliveryDisagreement(root: string, space: string): Disagreement {
+function readFolderRecords(root: string, space: string): FolderReading {
+  const journal = readStackJournal(root)?.journal;
+  const deliveryRow = journal?.space === space ? journal.members.find((row) => row.role === "delivery") : undefined;
+  // No controller stack claims delivery in this folder, so there is no second record to disagree
+  // with and a plain daemon here is simply a plain daemon.
+  if (!deliveryRow) return { kind: "agree" };
+  const plain = plainDeliveryRecord(root, space);
   const member = stackDeliveryMember(root, space, () => true);
-  if (!member) return { kind: "agree" };
-  const context = { root, space };
-  if (!processRecorded(DELIVERY_PROCESS, context)) return { kind: "agree" };
-  const pin = verifyIdentityPin(localProcessPath(DELIVERY_PROCESS.pidFile, context));
-  if (pin.kind === "gone") return { kind: "agree" };
-  const memberPid = member.instance.record.value.process?.pid;
-  if (pin.kind === "match" && pin.record.pid === memberPid) return { kind: "agree" };
+  if (!member) {
+    return plain.kind === "none"
+      ? { kind: "agree" }
+      : { kind: "unprovable", member: "names a delivery member this host cannot resolve", plain: describePlain(plain) };
+  }
   const state = observeServiceProcess(member.instance.record.value);
-  if (pin.kind === "match" && state === "gone") return { kind: "split", member };
-  const plainPid = pin.kind === "match" || pin.kind === "mismatch" ? pin.record.pid : -1;
-  return { kind: "unprovable", state, ...(memberPid === undefined ? {} : { memberPid }), plainPid };
+  const memberPid = member.instance.record.value.process?.pid;
+  const described = `reads ${state}${memberPid === undefined ? "" : ` (pid ${memberPid})`}`;
+  if (plain.kind === "none") return state === "gone" ? { kind: "agree" } : { kind: "unprovable", member: described, plain: describePlain(plain) };
+  if (plain.kind === "live" && plain.pid === memberPid) return { kind: "agree" };
+  if (plain.kind === "live" && state === "gone") return { kind: "split", member };
+  return { kind: "unprovable", member: described, plain: describePlain(plain) };
 }
 
 /** Whether this update may stop and start the delivery member of `root` for `space`.
  *
- *  Positive authority only. The root's own stack journal has to name a delivery member for this
- *  space, and this machine's registration for that root and space has to be one the stack itself
- *  made, with a broker that agrees with the journal's saved one. `localMeshesForRoot` is the
+ *  Positive authority only. The root's own stack journal has to be readable and name this space,
+ *  this machine's registration for that root and space has to be one the stack itself made, and
+ *  that registration's broker has to be the journal's saved one. `localMeshesForRoot` is the
  *  registry's own answer to which entries a root runs, the same one a local teardown acts on, and
  *  it excludes a hand-registered or discovered record. Such a record can name a broker on another
  *  machine while sharing a root with an older controller stack, and it is no authority to stop
- *  that stack's daemon. */
-function repairAuthority(root: string, space: string): { kind: "none" | "authorized" } | { kind: "conflict"; detail: string } {
+ *  that stack's daemon.
+ *
+ *  Both broker keys have to exist. `brokerAddressKey` answers `undefined` for an address it cannot
+ *  take apart, so comparing the two keys directly let two different unparseable addresses prove
+ *  each other; an address that cannot be compared is a conflict and says so. */
+function repairAuthority(root: string, space: string): { kind: "authorized" } | { kind: "conflict"; detail: string } {
+  const conflict = (detail: string): { kind: "conflict"; detail: string } => ({ kind: "conflict", detail });
   const journal = readStackJournal(root)?.journal;
-  if (journal?.space !== space || !journal.members.some((row) => row.role === "delivery")) return { kind: "none" };
+  if (journal?.space !== space) return conflict(`${root} has no readable stack journal for ${space}`);
   const registered = localMeshesForRoot(root).filter((entry) => entry.space === space);
   if (!registered.length) {
-    return { kind: "conflict", detail: `${root} holds a controller stack for ${space}, and this machine has no stack registration for it; a hand-registered or discovered record is not one` };
+    return conflict(`${root} holds a controller stack for ${space}, and this machine has no stack registration for it; a hand-registered or discovered record is not one`);
   }
-  if (!registered.some((entry) => brokerAddressKey(entry.server) === brokerAddressKey(journal.server))) {
-    return { kind: "conflict", detail: `${root} is registered for ${space} at ${registered.map((entry) => entry.server).join(", ")} and its stack journal saved ${journal.server}` };
+  const saved = brokerAddressKey(journal.server);
+  if (saved === undefined) {
+    return conflict(`${root} saved the broker ${journal.server} for ${space} in its stack journal, and that is not an address this can compare with a registration`);
+  }
+  if (!registered.some((entry) => brokerAddressKey(entry.server) === saved)) {
+    return conflict(`${root} is registered for ${space} at ${registered.map((entry) => entry.server).join(", ")} and its stack journal saved ${journal.server}`);
   }
   return { kind: "authorized" };
 }
@@ -169,7 +208,7 @@ type RootOutcome =
   | { kind: "not-repaired"; detail: string; running: boolean }
   | { kind: "held"; detail: string }
   | { kind: "conflict"; detail: string }
-  | { kind: "unprovable"; state: ServiceProcessState; memberPid?: number; plainPid: number }
+  | { kind: "unprovable"; member: string; plain: string }
   | { kind: "unreadable"; detail: string };
 
 /** The one line an outcome prints, or undefined for the one outcome that prints nothing. */
@@ -187,9 +226,30 @@ function outcomeLine(folder: RepairFolder, outcome: RootOutcome): string | undef
     case "conflict":
       return `${head} was not repaired: ${outcome.detail}. No delivery daemon was stopped, because this update has no registration that authorizes it to stop one in that folder.`;
     case "unprovable":
-      return `${head} disagrees with the delivery daemon recorded beside it and was not repaired: the stack member reads ${outcome.state}${outcome.memberPid === undefined ? "" : ` (pid ${outcome.memberPid})`} and the plain record names pid ${outcome.plainPid}. Nothing was stopped, because neither record proves which process serves. To repair it yourself, ${MANUAL_REMEDY}.`;
+      return `${head} disagrees with the delivery daemon recorded beside it and was not repaired: the stack member ${outcome.member} and the plain record ${outcome.plain}. Nothing was stopped, because neither record proves which process serves. To repair it yourself, ${MANUAL_REMEDY}.`;
     case "unreadable":
       return `${head} was not read: ${outcome.detail}. To repair it yourself, ${MANUAL_REMEDY}.`;
+  }
+}
+
+/** The one decision this step makes about a folder, from the folder's own records.
+ *
+ *  Every read it needs happens here, and it answers rather than throws, so a folder that cannot be
+ *  read becomes a reported outcome instead of the update's problem. The first look and the look
+ *  under the lock call this same function, so the two cannot diverge and a caller cannot act on
+ *  half a decision.
+ *
+ *  The records come first and authority second: a folder whose records agree is silent whether or
+ *  not this update would have been allowed to touch it, and a folder nothing authorizes is a
+ *  `conflict` only once there is something there to act on. */
+function readFolder(folder: RepairFolder): FolderReading {
+  try {
+    const seen = readFolderRecords(folder.root, folder.space);
+    if (seen.kind === "agree") return seen;
+    const authority = repairAuthority(folder.root, folder.space);
+    return authority.kind === "authorized" ? seen : { kind: "conflict", detail: authority.detail };
+  } catch (error) {
+    return { kind: "unreadable", detail: detailOf(error) };
   }
 }
 
@@ -199,15 +259,15 @@ function outcomeLine(folder: RepairFolder, outcome: RootOutcome): string | undef
  *  operation holds for its whole run (stack-journal.ts:426-432). Without it a `cotal down` starting
  *  between the stop and the start plans this member as gone, then finds it running and ends partial,
  *  while this step reports a repair. A root another operation already holds is reported, not waited
- *  on and not repaired. The records are read again under the lock, because the operation that held
- *  the root first may have been the one that settled them. */
+ *  on and not repaired.
+ *
+ *  The first read decides only whether this folder is worth locking; it is thrown away. What the
+ *  stop and the start act on is the read taken under the lock, records and authority together,
+ *  because both can change while the lock is being waited for and a registry write takes no lock of
+ *  this root. A registration that is gone by then reads as a `conflict` and nothing is stopped. */
 async function repairOneFolder(folder: RepairFolder): Promise<RootOutcome> {
-  const authority = repairAuthority(folder.root, folder.space);
-  if (authority.kind === "none") return { kind: "agree" };
-  const seen = deliveryDisagreement(folder.root, folder.space);
-  if (seen.kind === "agree") return { kind: "agree" };
-  if (authority.kind === "conflict") return { kind: "conflict", detail: authority.detail };
-  if (seen.kind === "unprovable") return seen;
+  const first = readFolder(folder);
+  if (first.kind !== "split") return first;
   let lock: MaintenanceLock;
   try {
     lock = acquireStackOperationLock(folder.root, "update delivery repair");
@@ -215,9 +275,8 @@ async function repairOneFolder(folder: RepairFolder): Promise<RootOutcome> {
     return { kind: "held", detail: detailOf(error) };
   }
   try {
-    const held = deliveryDisagreement(folder.root, folder.space);
-    if (held.kind === "agree") return { kind: "agree" };
-    if (held.kind === "unprovable") return held;
+    const held = readFolder(folder);
+    if (held.kind !== "split") return held;
     // The plain record goes first: the delivery adapter refuses to build a launch while a live,
     // foreign or unresolved plain record stands beside the member it is starting. The stop is
     // inside this try because two of its throws follow a delivered signal, so neither leaves the
@@ -237,12 +296,23 @@ async function repairOneFolder(folder: RepairFolder): Promise<RootOutcome> {
   }
 }
 
+/** Whether a registered root goes on this update's list.
+ *
+ *  A root whose authority cannot be read is kept: the folder, not the list, owns that failure, and
+ *  `repairOneFolder` reports it as `unreadable` rather than the update failing on a folder it was
+ *  only passing by. A root that reads cleanly and is not authorized is left off, so a
+ *  hand-registered or discovered record never puts one on the list. */
+function admitRegistryRoot(root: string, space: string): boolean {
+  try { return repairAuthority(root, space).kind === "authorized"; }
+  catch { return true; }
+}
+
 /** Whether the scan that built the folder list saw everything it was supposed to. `incomplete`
  *  carries why, and a scan that is incomplete says so even when every folder it did reach agrees. */
 type Scan = { folders: RepairFolder[]; incomplete?: string };
 
 /** Every local folder this update works over, as root, space and broker address: the Managers the
- *  selector returned, plus the registered roots that `repairAuthority` admits.
+ *  selector returned, plus the registered roots that `admitRegistryRoot` admits.
  *
  *  A split folder outlives the Manager that was running when the fence made it, so a root is read
  *  from the registry too rather than only through a live Manager; a folder whose Manager has since
@@ -254,7 +324,12 @@ type Scan = { folders: RepairFolder[]; incomplete?: string };
  *  A registry record this step cannot read makes the scan incomplete. `readMeshRegistry` throws
  *  only when the directory itself cannot be listed and reports a damaged or unreadable record in
  *  `unusable`, so a root that vanished between the Manager census and this read would otherwise be
- *  dropped without a word. */
+ *  dropped without a word.
+ *
+ *  Building this list reads other folders' records, and a damaged one throws. That throw belongs to
+ *  the folder it came from, not to the list, so a root whose authority cannot be read is kept and
+ *  reported by `repairOneFolder` as `unreadable`. The list builder never decides a folder's
+ *  outcome; it only decides whether the folder is this update's to look at. */
 function repairFolders(target: Record<string, unknown>, managers: readonly OwnUpdateManager[]): Scan {
   const found = new Map<string, RepairFolder>();
   const add = (row: RepairFolder): void => {
@@ -267,10 +342,13 @@ function repairFolders(target: Record<string, unknown>, managers: readonly OwnUp
   let registry: ReturnType<typeof readMeshRegistry>;
   try { registry = readMeshRegistry(); }
   catch (error) { return { folders: folders(), incomplete: detailOf(error) }; }
+  const asked = typeof target.server === "string" ? brokerAddressKey(target.server) : undefined;
   for (const entry of registry.entries) {
     if (typeof target.space === "string" && entry.space !== target.space) continue;
-    if (typeof target.server === "string" && brokerAddressKey(entry.server) !== brokerAddressKey(target.server)) continue;
-    if (repairAuthority(entry.root, entry.space).kind !== "authorized") continue;
+    // An address neither side can take apart is not a match. `brokerAddressKey` answers `undefined`
+    // for one, and two of those compared directly would select a mesh the person did not ask for.
+    if (typeof target.server === "string" && (asked === undefined || brokerAddressKey(entry.server) !== asked)) continue;
+    if (!admitRegistryRoot(entry.root, entry.space)) continue;
     add({ root: entry.root, space: entry.space, server: entry.server });
   }
   if (!registry.unusable.length) return { folders: folders() };
