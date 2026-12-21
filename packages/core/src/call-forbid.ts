@@ -58,8 +58,9 @@ function forbidList(value: unknown): readonly CallForbid[] {
 
 /**
  * The permissions with every call forbid lowered into the publish side: denies added, the allow rows they cover dropped.
- * Throws when the denies cover every allow row. An empty `pub.allow` is read by NATS as no allow restriction, so a credential
- * left with none would publish anywhere a deny does not name (SPEC 15.4: an empty allow list MUST NOT become an unrestricted grant).
+ * Throws whenever no publish allow row is left, an empty `pub.allow` on the way in included. NATS reads an empty `pub.allow` as
+ * no allow restriction, so a credential left with none would publish anywhere a deny does not name (SPEC 15.4: an empty allow list
+ * MUST NOT become an unrestricted grant).
  */
 export function lowerCallForbids(space: string, permissions: Record<string, unknown>, forbids: unknown): Record<string, unknown> {
   const list = forbidList(forbids);
@@ -70,7 +71,7 @@ export function lowerCallForbids(space: string, permissions: Record<string, unkn
   const allow = strings(Reflect.get(pub, "allow"), "pub.allow");
   const deny = Reflect.get(pub, "deny") === undefined ? [] : strings(Reflect.get(pub, "deny"), "pub.deny");
   const kept = allow.filter((row) => !denied.some((pattern) => subjectPatternCovers(pattern, row)));
-  if (allow.length > 0 && kept.length === 0)
-    throw new Error("permissionsFor: callForbids cover every publish allow row, and an empty allow list would be read as no restriction (SPEC 15.4)");
+  if (kept.length === 0)
+    throw new Error("permissionsFor: callForbids leave no publish allow row, and an empty allow list would be read as no restriction (SPEC 15.4)");
   return { ...permissions, pub: { ...pub, allow: kept, deny: [...new Set([...deny, ...denied])] } };
 }

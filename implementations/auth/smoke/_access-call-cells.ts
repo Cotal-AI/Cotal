@@ -8,8 +8,8 @@
  *       the issued rail (live), with the rows that confine it (rows)
  *  C2   a class form that cannot be confined to one instance is denied and omitted, and the global describe
  *       wildcard stays (live and rows)
- *  C3   every profile whose minted rows carry an endpoint request row takes the input and lowers it; every other profile refuses it
- *  C4   a forbid that covers every publish allow row, and an input that is no array, are refused, and a partial cover keeps the rows it leaves
+ *  C3   every profile whose minted rows carry an endpoint request row takes the input and lowers it; every other profile, and a channel purger minted without a listing generation, refuses it
+ *  C4   a forbid that leaves no publish allow row (an empty allow list included), and an input that is no array, are refused, and a partial cover keeps the rows it leaves
  */
 import {
   DEV_OWNER, endpointNameOf, epDescribeAllGrantRow, epJournalGrantRow, epRequestGrantRows, epRequestSubject, epjSubject, mintAcceptedToken, mintCreds, mintGeneration,
@@ -298,13 +298,24 @@ function c3(env: RowCellsEnv): Promise<void> {
     ck.ok("control: the profiles without a request row include the principal route caller and the observer", ["agent-caller", "observer"].every(name => !carriers.includes(name)));
     ck.eq("control: the agent profile takes it", throws(() => permissionsFor("agent", env.space, env.principal, { lifecycleUid: env.uid, callForbids })), null);
     ck.ok("control: the manager-caller view holds a status row on its instance without the forbid", env.rowsOf(NON_AGENT_MINTS["manager-caller"]({})).pub.allow.some(row => row.startsWith(`${spacePrefix(MINT_SPACE)}.ep.inst.manager.${iid}.status.`)));
+    const purger = NON_AGENT_MINTS["channel-purger"];
+    const bare = (extra: MintOpts) => purger({ ...extra, listing: undefined });
+    const bareRequestRows = pubOf(bare({})).allow.filter(row => REQUEST_ROW.test(row));
+    const values: ReadonlyArray<readonly [string, MintOpts["callForbids"]]> = [["a nonempty callForbids", callForbids], ["an empty callForbids", []]];
+    const refusals = values.map(([label, value]) => ({ label, message: throws(() => bare({ callForbids: value })) }));
+    for (const { label, message } of refusals)
+      ck.ok(`a channel purger minted without a listing generation refuses ${label}, naming the input`, message !== null && message.startsWith("permissionsFor:") && message.includes("callForbids") && message.includes("listing"));
+    ck.eq("control: that purger holds no endpoint request row without the input", bareRequestRows, []);
+    ck.ok("control: the purger minted with its listing generation holds a request row", pubOf(purger({})).allow.some(row => REQUEST_ROW.test(row)));
+    ck.eq("control: the purger with its listing generation lowers the forbid built from its own rows", lowerOne(env, "channel-purger", purger), { carried: true, problems: [] });
+    console.log(`    C3 listing-less purger: ${refusals.length} callForbids values refused, ${bareRequestRows.length} request rows held without the input, 1 listing purger lowered`);
   });
 }
 
 const looseOpts = (base: MintOpts, patch: object): MintOpts => Object.assign({}, base, patch);
 
 function c4(env: RowCellsEnv): Promise<void> {
-  return env.cell("C4 a forbid that covers every publish allow row, and a callForbids that is no array, are refused, and a partial cover keeps the rest", ck => {
+  return env.cell("C4 a forbid that leaves no publish allow row, an empty allow list included, and a callForbids that is no array, are refused, and a partial cover keeps the rest", ck => {
     const f = INSTANCE("f");
     const covered = `${spacePrefix("s")}.ep.inst.tools.${f}.run.local.a.${"u".repeat(26)}.*`;
     const left = `${spacePrefix("s")}.ep.inst.tools.${f}.stat.local.a.${"u".repeat(26)}.*`;
@@ -312,6 +323,8 @@ function c4(env: RowCellsEnv): Promise<void> {
     const forbid = [{ endpoint: "tools", instanceId: f, commands: ["run"] }];
     const whole = throws(() => lowerCallForbids("s", { pub: { allow: [covered] }, sub }, forbid));
     ck.ok("every allow row covered: refused, naming the input and the empty allow list", whole !== null && whole.startsWith("permissionsFor:") && whole.includes("callForbids") && whole.includes("allow"));
+    const empty = throws(() => lowerCallForbids("s", { pub: { allow: [] }, sub }, forbid));
+    ck.ok("an allow list that is empty on the way in: refused, naming the input and the empty allow list", empty !== null && empty.startsWith("permissionsFor:") && empty.includes("callForbids") && empty.includes("allow"));
     const partial = lowerCallForbids("s", { pub: { allow: [covered, left] }, sub }, forbid);
     const kept = pubOf(partial);
     ck.eq("control: one row left uncovered: it stays and the covered one goes", kept.allow, [left]);
@@ -323,6 +336,7 @@ function c4(env: RowCellsEnv): Promise<void> {
       ck.ok(`${label} is refused by permissionsFor as no array`, message !== null && message.startsWith("permissionsFor:") && message.includes("callForbids") && message.includes("array"));
     }
     ck.eq("control: an empty array is accepted and mints what the agent mints without it", env.rowsOf(permissionsFor("agent", env.space, env.principal, looseOpts(base, { callForbids: [] }))), env.rowsOf(permissionsFor("agent", env.space, env.principal, base)));
+    console.log(`    C4 ${[whole, empty].filter(message => message !== null).length} of 2 inputs with no publish allow row left refused, ${kept.allow.length} allow row kept by the partial cover`);
   });
 }
 

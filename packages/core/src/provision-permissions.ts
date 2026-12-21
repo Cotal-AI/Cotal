@@ -181,7 +181,7 @@ export function taskRoles(role: string | undefined, capabilities: readonly strin
 /** The profiles whose credential carries caller rails, and can therefore be minted as an
  *  issuance (SPEC 13.15). Everything else is infrastructure or a one-shot with no rail to bind. */
 const ISSUABLE_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["agent", "control-caller-privileged", "control-caller-admin", "deployer", "manager-caller"]);
-/** The profiles whose credential holds endpoint request rows, issuable or not, and so the only ones a `call` forbid can lower into (SPEC 15.4). The six besides the issuable ones hold them for fixed endpoints only, and the channel purger holds its row with its listing generation. */
+/** The profiles whose credential holds endpoint request rows, issuable or not, and so the only ones a `call` forbid can lower into (SPEC 15.4). The six besides the issuable ones hold them for fixed endpoints only, and the channel purger holds its row with its listing generation, so a purger minted without one refuses the input. */
 const CALLER_RAIL_PROFILES: ReadonlySet<Profile> = new Set<Profile>([
   ...ISSUABLE_PROFILES, "channel-purger", "teardown", "retirement-requester", "environment-bootstrap", "environment-manager-executor", "run-mediator",
 ]);
@@ -271,8 +271,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     for (const input of AGENT_CHANNEL_POLICY)
       if (opts[input] !== undefined)
         throw new Error(`permissionsFor: ${input} is agent channel policy and "${profile}" mints no channel rows, so it would be dropped (SPEC 15.4)`);
-  if (opts.callForbids !== undefined && !CALLER_RAIL_PROFILES.has(profile))
-    throw new Error(`permissionsFor: callForbids lowers a credential's caller rails and "${profile}" holds none, so it would be dropped (SPEC 15.4)`);
+  if (opts.callForbids !== undefined && (!CALLER_RAIL_PROFILES.has(profile) || (profile === "channel-purger" && !opts.listing)))
+    throw new Error(`permissionsFor: callForbids lowers a credential's caller rails and "${profile}" holds none${profile === "channel-purger" ? " without a listing generation" : ""}, so it would be dropped (SPEC 15.4)`);
   if (opts.governedRead !== undefined && profile !== "observer" && profile !== "admin")
     throw new Error(`permissionsFor: governedRead is the observer and admin read policy and "${profile}" mints no governed rows, so it would be dropped (SPEC 15.4)`);
   if (isEnvironmentManagerProfile(profile)) return environmentManagerPermissions(profile, space, pr, opts.environmentManager);
