@@ -313,8 +313,9 @@ function c4(env: RowCellsEnv): Promise<void> {
     const whole = throws(() => lowerCallForbids("s", { pub: { allow: [covered] }, sub }, forbid));
     ck.ok("every allow row covered: refused, naming the input and the empty allow list", whole !== null && whole.startsWith("permissionsFor:") && whole.includes("callForbids") && whole.includes("allow"));
     const partial = lowerCallForbids("s", { pub: { allow: [covered, left] }, sub }, forbid);
-    ck.eq("control: one row left uncovered: it stays and the covered one goes", Reflect.get(Reflect.get(partial, "pub"), "allow"), [left]);
-    ck.ok("control: and the deny for the command is present", Array.isArray(Reflect.get(Reflect.get(partial, "pub"), "deny")) && Reflect.get(Reflect.get(partial, "pub"), "deny").includes(`${spacePrefix("s")}.ep.inst.tools.${f}.run.>`));
+    const kept = pubOf(partial);
+    ck.eq("control: one row left uncovered: it stays and the covered one goes", kept.allow, [left]);
+    ck.ok("control: and the deny for the command is present", kept.deny.includes(`${spacePrefix("s")}.ep.inst.tools.${f}.run.>`));
     ck.eq("control: an empty list returns the permissions untouched", lowerCallForbids("s", { pub: { allow: [covered] }, sub }, []), { pub: { allow: [covered] }, sub });
     const base: MintOpts = { lifecycleUid: env.uid };
     for (const [label, value] of [["the empty string", ""], ["an object with length 0", { length: 0 }], ["null", null], ["a string", "x"], ["an object", {}]] as const) {
