@@ -81,6 +81,7 @@
   },
   "files": [
     "dist",
+    "stacks",
     "build/Release",
     "native",
     "scripts"

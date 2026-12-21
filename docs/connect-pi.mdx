@@ -169,6 +169,14 @@ The driver keeps ownership of automatic messages, while focus recall remains rea
 A partially configured managed control endpoint is refused.
 MCP sharing and raw launch options are also refused.
 
+## Skill stacks [#skill-stacks]
+
+A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The connector passes the
+stack's folder as a `--skill` directory for that launch, so pi lists the stack's 17 skills by name
+and description and reads a body only when the agent uses one. An agent whose persona names no stack
+gets none, and your own skill folders are not touched. See
+[Skill stacks](agent-files.mdx#skill-stacks).
+
 ## Continue [#see-also]
 
 <Cards>

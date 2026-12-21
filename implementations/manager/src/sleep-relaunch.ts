@@ -34,6 +34,7 @@ import {
   isTrustedProject,
   loadTrustCheckedPersona,
   manifestPersonaLaunchOptionsRefusal,
+  resolveSkillStacks,
   userAuthStateDir,
   decideLaunchConsent,
 } from "@cotal-ai/workspace";
@@ -490,6 +491,8 @@ async function resolveWakeLaunchSpec(
   const harness = deps.parts.harnessResolution.launchHarness(connector);
   if ("refusal" in harness) return { ok: false as const, error: harness.refusal };
   let launchOptions: Record<string, unknown> | undefined;
+  // Re-read from the persona, as launchOptions is, so a woken seat keeps the stacks it launched with.
+  let stackNames: string[] | undefined;
   let exact = false;
   if (origSource.kind === "manifest") {
     if (!origSource.runId) return { ok: false as const, error: `retained manifest launch for ${wakeEntry.name} has no runId` };
@@ -504,6 +507,7 @@ async function resolveWakeLaunchSpec(
     const checked = loadTrustCheckedPersona(origSource.configPath, "agent");
     if (checked.refusal) return { ok: false as const, error: checked.refusal };
     launchOptions = checked.def.launchOptions;
+    stackNames = checked.def.stacks;
   }
   const runtime = deps.m["runtimeFor"](wakeEntry.launch.runtime);
   if (runtime.sleepPolicy !== "stop") return { ok: false as const, error: `runtime ${runtime.kind} does not support waking stopped seats` };
@@ -529,6 +533,7 @@ async function resolveWakeLaunchSpec(
     model: wakeEntry.launch.model,
     variant: wakeEntry.launch.variant,
     modes: wakeEntry.launch.modes,
+    stacks: resolveSkillStacks(connector.name, stackNames),
     launchOptions,
     continueSession: retainedSession !== undefined && !useReopen ? retainedSession : undefined,
     reopenSession: useReopen ? retainedSession : undefined,
