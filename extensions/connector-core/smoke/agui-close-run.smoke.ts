@@ -363,6 +363,54 @@ try {
     c("recover:a-subject-record-BEHIND-its-thread-log-is-refused-at-start-with-a-REPAIR-path", namedRepair, observed);
   });
 
+  await block("AN ACKED PENDING IS THE THREAD LOG'S LATEST ACKNOWLEDGEMENT", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-acked-behind");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 30, duplicate: false }];
+    await em.pump();
+    const cursor = wal.frontier.sourceCursor;
+    if (cursor === undefined) throw new Error("setup did not persist a source cursor");
+    await wal.beginSend({
+      id: "00000000-0000-4000-8000-000000000031",
+      E: 30,
+      seq: 2,
+      sourceCursor: cursor,
+      body: [{ kind: "text", text: "frozen terminal" }],
+      brackets: { run: undefined, text: [], reasoning: [], tools: [] },
+    });
+    await wal.recordAck(31);
+    writeFileSync(subjectPath, JSON.stringify({ v: 1, space: SPACE, principal: PRINCIPAL_KEY, tip: 30 }));
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const restoredFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: restoredFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    const namedRepair =
+      restarted.err !== undefined &&
+      /subject record tip 30 is behind this thread log's last acknowledgement 31/.test(restarted.err.message);
+    const observed = restarted.err
+      ? `start refused: ${restarted.err.message}`
+      : `start accepted; pending: ${String(wal2.pending?.state ?? null)}; terminal published: ${ep2.publishes.length}`;
+    c(
+      "recover:an-ACKED-pending-ahead-of-the-folded-frontier-is-refused-before-it-can-fold",
+      namedRepair && wal2.pending?.state === "acked" && wal2.frontier.lastSubjectSeq === 30 && ep2.publishes.length === 0,
+      observed,
+    );
+  });
+
   await block("A SUBJECT RECORD AHEAD OF ITS THREAD LOG IS HEALTHY", async () => {
     const { d, src, walPath, wal, source } = await fresh("restart-ahead");
     const subjectPath = join(d, "subject.json");
