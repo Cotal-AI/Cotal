@@ -43,7 +43,8 @@ export { pinnedPath } from "./desktop-path.js";
 export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-win32.js";
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
-import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile, startupRecoveryReceiptLockFile } from "./startup-recovery.js";
+import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
+import { observedRecoveryOrReceipt } from "./install-presence-observe.js";
 import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked } from "./install-source-edit.js";
 import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
 import { finishNativeInstall, installNativeSource, pendingNativeInstall, resumeNativeInstall } from "./install-native-intent.js";
@@ -696,11 +697,7 @@ export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string, ob
    *  file or a unit the user manager knows, and unavailable when the LoadState read fails. The unit directory is asked for once. */
   const round = (): "absent" | "present" | "unavailable" => {
     assertNoServiceRepair(paths, undefined, observe ? "observe" : false);
-    if (observe) {
-      const recovery = inspectLock(startupRecoveryReceiptLockFile(paths));
-      if (recovery.state === "active" && recovery.owner.pid !== process.pid) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
-      if (lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return "present";
-    }
+    if (observe && observedRecoveryOrReceipt(paths)) return "present";
     path ??= join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
     try { lstatSync(path); return "present"; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
