@@ -21,8 +21,12 @@ the acting person's `idpToken`. Use a fresh random 16-byte lowercase hex appoint
 Check current membership and appointment in the embedding before each request, including retries.
 Each person is bound to their `cli` actor if present at appointment, otherwise their `web` actor.
 An inactive `cli` row blocks appointment even if `web` is active. A later CLI sign-in does not
-replace a web binding. If a bound actor leaves or changes lifecycle,
-make a new appointment with a fresh id. Keep the appointment id server-side. Never reuse a host request id across appointments or actors.
+replace a web binding. Refreshing a live grant with the same lifecycle UID preserves the appointment.
+Revoking either bound grant ends it, even if the person rejoins with the same UID. A different
+lifecycle also ends it. Make a new appointment with a fresh id in either case. After upgrading,
+replace appointments that predate the grant continuity check. The host refuses them because it
+cannot verify uninterrupted access. Keep the appointment id server-side. Never reuse a host
+request id across appointments or actors.
 
 ## Caller policy [#caller-policy]
 

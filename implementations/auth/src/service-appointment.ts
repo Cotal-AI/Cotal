@@ -4,11 +4,12 @@ import { join } from "node:path";
 import { assertDerivedOwnerToken, assertLifecycleToken, canonicalJson } from "@cotal-ai/core";
 import { mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
 import { findInteractiveActor } from "./ledger.js";
+import { currentGrantEvidence } from "./managed-parent-admission.js";
 import { readStoreFile } from "./store-file.js";
 
 export type ServiceAppointment = { owner: string; delegate: string; appointment: string };
 type Ledger = { dir: string; space: string; accountPublicKey: string };
-type Interactive = { actor: "cli" | "web"; uid: string };
+type Interactive = { actor: "cli" | "web"; uid: string; tenure: string };
 type Decision = ServiceAppointment & { ver: 1; space: string; accountPublicKey: string; principal: Interactive; manager: Interactive; allowSelf: boolean };
 
 function pathFor(ctx: Ledger, a: ServiceAppointment) {
@@ -26,7 +27,10 @@ function decision(ctx: Ledger, a: ServiceAppointment, allowSelf: boolean, stored
     const actor = pin?.actor ?? (findInteractiveActor(ctx.dir, person, "cli") ? "cli" : "web");
     const row = findInteractiveActor(ctx.dir, person, actor);
     if (!row?.lifecycleUid || row.parent) throw new Error("inactive principal");
-    return { actor, uid: assertLifecycleToken(row.lifecycleUid) };
+    const uid = assertLifecycleToken(row.lifecycleUid);
+    const evidence = currentGrantEvidence(ctx.dir, { owner: person, actor, uid });
+    if (!evidence) throw new Error("unverified interactive grant");
+    return { actor, uid, tenure: evidence.tenure };
   };
   return { ver: 1, space: ctx.space, accountPublicKey: ctx.accountPublicKey, owner: a.owner, delegate: a.delegate,
     appointment: a.appointment, principal: interactive(a.owner, stored?.principal), manager: interactive(a.delegate, stored?.manager), allowSelf };

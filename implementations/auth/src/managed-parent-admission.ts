@@ -41,21 +41,30 @@ function fileIdentity(file: string): string {
   return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
 }
 
-export function recordGrantOccurrence(dir: string, row: GrantOccurrence, file: string): void {
+// Only the local grant file carries tenure. A permission rewrite replaces the parent
+// occurrence, but does not interrupt an interactive actor's service appointment.
+export function recordGrantOccurrence(dir: string, row: GrantOccurrence, file: string, tenure?: string): void {
   try {
     mkSecretDir(join(dir, "parent-evidence"));
-    writeSecretFileAtomic(path(dir, "grant", [row.owner, row.actor]), JSON.stringify({ ...row, file, fileIdentity: fileIdentity(file) }));
+    writeSecretFileAtomic(path(dir, "grant", [row.owner, row.actor]), JSON.stringify({ ...row, tenure, file, fileIdentity: fileIdentity(file) }));
   } catch { /* The grant is already written; without its occurrence it cannot attest an edge. */ }
 }
 
 export function captureGrantOccurrence(dir: string, caller: EpCaller): GrantOccurrence | undefined {
+  return currentGrantEvidence(dir, caller)?.occurrence;
+}
+
+export function currentGrantEvidence(dir: string, caller: EpCaller) {
   const row = readOccurrence(path(dir, "grant", [caller.owner, caller.actor])) as
-    (GrantOccurrence & { file?: string; fileIdentity?: string }) | undefined;
+    (GrantOccurrence & { file?: string; fileIdentity?: string; tenure?: string }) | undefined;
   try {
     if (row?.owner === caller.owner && row.actor === caller.actor && row.lifecycleUid === caller.uid &&
         row.file && row.fileIdentity === fileIdentity(row.file)) {
       const { owner, actor, lifecycleUid, grantOccurrence } = row;
-      return { owner, actor, lifecycleUid, grantOccurrence };
+      // An existing grant's first provable occurrence starts its tenure on upgrade.
+      const tenure = Object.hasOwn(row, "tenure") ? row.tenure : grantOccurrence;
+      if (!isLinkOperationId(tenure)) return undefined;
+      return { occurrence: { owner, actor, lifecycleUid, grantOccurrence }, tenure };
     }
   } catch { /* An older writer or restored row cannot inherit the original occurrence. */ }
   return undefined;

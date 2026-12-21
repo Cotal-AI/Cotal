@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
 import { SERVICE_AUTHORITY_MAX_BYTES, contractDigest, epAuthBucket } from "@cotal-ai/core";
-import { findInteractiveActor, grantActor } from "../src/ledger.js";
+import { findInteractiveActor, grantActor, revokeActor } from "../src/ledger.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR, SERVICE_CALLER_PAYLOAD_OVERHEAD } from "../src/service-caller-payload.js";
 import { parseServiceHostResult } from "../src/service-host-contract.js";
 import { openServiceHostOperations, serviceMarkerCeilSeconds, type ServiceHostOperations } from "../src/service-host-ops.js";
@@ -171,6 +171,21 @@ const revisionOf = async (f: Fixture, key: string) => (await f.auth.get(key))?.r
     const own = await handle(e, grantReq(svc.service, self, [pin(svc.selector, "lookup")], 0, { kind: "owner", ...next }));
     c.check("appointment: explicit self scope permits an ordinary caller grant", own.state === "granted", own);
     c.check("appointment: reappointment does not revive an old request", await denied(grant));
+    for (const [role, person] of [["delegate", third], ["owner", f.owner]] as const) {
+      const binding = { ...a, appointment: rid() };
+      const request = grantReq(svc.service, principal(dir, other, role), [pin(svc.selector, "lookup")], 0, { kind: "owner", ...binding });
+      const row = { ...principal(dir, person), scope: [], allowSubscribe: [], allowPublish: [] };
+      recordServiceAppointment(ctx, binding, { allowSelf: false });
+      grantActor(dir, row);
+      const before = await handle(e, request);
+      c.check(`appointment: ${role} refresh keeps authority`, before.state === "granted", before);
+      c.check(`appointment: ${role} revoke ends authority`, revokeActor(dir, person, "cli") && await denied(request));
+      grantActor(dir, row);
+      c.check(`appointment: ${role} rejoin with the same uid cannot replay`, await denied(request));
+      let restored = false;
+      try { recordServiceAppointment(ctx, binding, { allowSelf: false }); restored = true; } catch { /* a fresh id is required */ }
+      c.check(`appointment: ${role} rejoin needs a new id`, !restored);
+    }
   } finally { await f.close(); }
 }
 

@@ -61,7 +61,7 @@ import {
   type RunDelegation,
 } from "@cotal-ai/core";
 import { grantCommandLine } from "./grant-command.js";
-import { captureGrantOccurrence, clearGrantOccurrence, recordGrantOccurrence } from "./managed-parent-admission.js";
+import { captureGrantOccurrence, clearGrantOccurrence, currentGrantEvidence, recordGrantOccurrence } from "./managed-parent-admission.js";
 import { assertManagedParentContinuity, assertManagedParentEdge, type ManagedParentEdge } from "./managed-parent-edge.js";
 import { assertRecordedStartChain, recordedStartChain, sameStartChain, type StartEntry } from "./spawner-chain.js";
 import { chatSessionAliasPresent } from "./chat-session-row.js";
@@ -328,16 +328,18 @@ export function findActorUnified(dir: string, owner: string, actor: string): (Ac
 
 function writeRow(dir: string, kind: ActorKind, row: ActorRow, authorityNeutral = false): void {
   const path = rowPath(dir, kind, row.owner, row.actor);
-  const previous = authorityNeutral && row.lifecycleUid ? captureGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) : undefined;
+  // Revoke clears this evidence before unlinking the grant. Never take tenure from the caller.
+  const previous = kind === "interactive" && row.lifecycleUid
+    ? currentGrantEvidence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) : undefined;
   mkSecretDir(dir);
   mkSecretDir(spaceDir(dir, kind));
   const tmp = `${path}.${process.pid}.tmp`;
   writeSecretFile(tmp, JSON.stringify({ ...row, ver: LEDGER_VER } satisfies RowFile, null, 2));
   if (!authorityNeutral) clearGrantOccurrence(dir, row.owner, row.actor);
   renameSync(tmp, path);
-  if (previous) recordGrantOccurrence(dir, previous, path);
+  if (authorityNeutral && previous) recordGrantOccurrence(dir, previous.occurrence, path, previous.tenure);
   else if (!authorityNeutral && row.lifecycleUid) recordGrantOccurrence(dir, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid,
-    grantOccurrence: row.originalDelegation?.grantOccurrence ?? randomBytes(16).toString("hex") }, path);
+    grantOccurrence: row.originalDelegation?.grantOccurrence ?? randomBytes(16).toString("hex") }, path, previous?.tenure);
 }
 
 /** An alias present in the chat-session row space is never written as an interactive or managed
