@@ -5,12 +5,12 @@ import { COMPONENT, parseCall, selector, strings, targetFits } from "./access-re
 
 // The cut-agent request: its closed body, its parse, the shapes of its answers and refusals, and the
 // constants a reader needs. Each constant and shape here follows the proposed §15.8 text, which SPEC.md does not hold
-// yet; SPEC.md at this revision defines only the refused detail kind and the refusal envelope (SPEC 10592-10598).
+// yet. Of the detail kinds named here, SPEC.md at this revision defines only the refused one, with the refusal envelope (SPEC 10592-10598).
 // Nothing here stores, reads a clock or a file, or calls the network: each function takes values and returns a value.
 
 /**
  * The detail kinds of a cut-agent reply, as the proposed §15.8 text names them. Only `refused` is in SPEC.md
- * (SPEC 10595); `cutPending` and `requestConflict` are the proposed text's.
+ * (SPEC 10594); `cutPending` and `requestConflict` are the proposed text's.
  */
 export const CUT_DETAIL_KINDS = {
   refused: "ai.cotal.access.refused",
