@@ -214,9 +214,16 @@ Its controls, in the same run:
 
 The line, replacing `hook file: real=root:root 644 symlink=refused`:
 
-`hook file: real=root:root 644 parents=root-only symlink=refused writable_parent=refused`
+`hook file: real=root:root 644 parents=root-only symlink=refused copy=root:root 644 writable_parent=refused control_removed=1`
 
-The proof fails unless all four read so. A real path whose folder chain fails reads `real=refused` and fails.
+- `real` is the hook file's own reading, and `parents` its folder walk. A real path whose folder chain fails prints
+  `parents=refused`, with `real` still `root:root 644`, and the proof fails.
+- `copy` is the control copy's own file reading, so `writable_parent=refused` (the whole check on the copy) can only come from
+  its folder walk.
+- `control_removed=1` says the control folder is gone after the `finally`. The finally's removal stays a plain call that never
+  masks the first error, and the proof reads the folder's absence after it.
+
+The proof fails unless all six read so.
 
 ### The receipt's reason
 
