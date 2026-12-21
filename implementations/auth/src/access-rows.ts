@@ -24,15 +24,17 @@ function denyRows(records: Records, subject: AccessPrincipal, action: AccessActi
   return sorted(out);
 }
 
-/** The one pattern inside `pattern` that the rule's author holds whole, when the author holds exactly one such pattern there. */
+/** The widest patterns inside `pattern` that the rule's author and the subject both hold whole. */
 function authorCoverage(records: Records, action: AccessAction, subject: AccessPrincipal, author: AccessPrincipal, pattern: string): string[] {
   const plugin = records.pluginChannelsEnabled;
   const { grants, rules } = sourcesOf(records, action, author);
   const found = [...grants.map(grant => selectorPattern(grant.which)), ...rules.map(({ rule }) => uniformPattern(rule))];
   const within = sorted(found.filter((q): q is string => q !== undefined && q !== pattern && patternCovers(pattern, q, plugin)));
-  const held = within.filter(q => patternHolders(records, action, q, subject).has(principalKey(author)));
-  const widest = held.filter(q => !held.some(other => other !== q && patternCovers(other, q, plugin)));
-  return widest.length === 1 ? widest : [];
+  const held = within.filter(q => {
+    const holding = patternHolders(records, action, q, subject);
+    return holding.has(principalKey(author)) && holding.has(principalKey(subject));
+  });
+  return held.filter(q => !held.some(other => other !== q && patternCovers(other, q, plugin)));
 }
 
 /** The patterns whose rule has the same effect for every name under them, and that the subject holds whole. */
@@ -48,7 +50,7 @@ function patternRows(records: Records, subject: AccessPrincipal, action: AccessA
     const pattern = uniformPattern(rule);
     if (pattern === undefined) continue;
     if (holds(pattern)) out.push(pattern);
-    else out.push(...authorCoverage(records, action, subject, rule.author, pattern).filter(holds));
+    else out.push(...authorCoverage(records, action, subject, rule.author, pattern));
   }
   return sorted(out);
 }

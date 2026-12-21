@@ -124,7 +124,7 @@ function rowAllows(set: ChannelRowSet, name: string): boolean {
 
 // ---- A0 ----------------------------------------------------------------------------------------
 
-const PREDICTED_A0_II = ["y1 read team.a.ghost"];
+const PREDICTED_A0_II: string[] = [];
 
 await cell("A0 agreement with evaluateAccess", ck => {
   const { f, subjects, names } = a0Space();
@@ -148,11 +148,14 @@ await cell("A0 agreement with evaluateAccess", ck => {
       else deniedBoth++;
     }
   }
-  for (const label of denied) console.log(`    A0 (ii) rows deny, evaluateAccess allows: ${label}: no single narrower pattern covers the author's reach, so only assigned names get rows`);
+  for (const label of denied) console.log(`    A0 (ii) rows deny, evaluateAccess allows: ${label}`);
   console.log(`    A0 checked ${queries.length} (subject, action, name): ${allowedBoth} allowed by both, ${deniedBoth} denied by both, ${denied.length} rows-deny only, ${breaches.length} breaches`);
   ck.eq("(i) no name the rows allow that evaluateAccess denies", breaches, []);
   ck.eq("(ii) the rows-deny-only list is the predicted one", denied, PREDICTED_A0_II);
   ck.ok("both outcomes occur", allowedBoth > 0 && deniedBoth > 0);
+  const y1 = subjects.find(s => s.label === "y1");
+  assert.ok(y1 !== undefined, "y1 is in the fixture");
+  ck.eq("y1, whose author holds two sub-patterns of team.>, gets both", compileChannelRows(compileInput(f), agent(y1.agentUid)).read.patterns, ["team.a.>", "team.b.>"]);
 });
 
 // ---- Y2 ----------------------------------------------------------------------------------------
