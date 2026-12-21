@@ -128,10 +128,13 @@ function runText(name: string): string | undefined {
   return boundedText(join(RUNS, name));
 }
 
-/** The last-installed pointer as readPointer read it, with the automatic-install setting, which picks the words for a broken pointer
- *  and the administrator remedy. */
+/** Both pointers as readPointer read them, with the automatic-install setting, which picks the words while installs are paused and
+ *  the administrator remedy. */
 function pointers(): LinuxUpdatePointers {
-  return { lastInstalled: readPointer(join(STATE, "last-installed.json")), policy: installPolicy(STATE) };
+  return {
+    lastInstalled: readPointer(join(STATE, "last-installed.json")), lastInstall: readPointer(join(STATE, "last-install.json")),
+    policy: installPolicy(STATE),
+  };
 }
 
 function boundedText(path: string): string | undefined {
@@ -192,6 +195,8 @@ function report(presentation: Presentation, mode: PackageUpdateMode, reading: Li
   writeResult(presentation, {
     command: "update", target: null, result: { kind: "update-package", mode, reading: reading.reading, message: result.message },
     noOp: result.outcome === "no-op",
+    // A result that succeeded while installs are paused keeps its outcome and exit, and says so as one warning.
+    ...(result.warning === undefined ? {} : { warnings: [{ code: "UPDATES_PAUSED", target: null, message: result.warning }] }),
   }, (r) => ({ sections: [{ blocks: [{ kind: "lines", lines: [r.message] }] }] }));
 }
 

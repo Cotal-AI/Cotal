@@ -78,6 +78,12 @@ export const LINUX_UPDATE_ADMINISTRATOR_REMEDIES: Readonly<Record<"on" | "off" |
   unknown: "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`",
 };
 
+/**
+ * The note a result the command proves carries while installs are paused, under every setting: the result itself is proven, so
+ * neither the window's paused sentence (which says automatic updates are paused) nor the unconfirmed one fits it.
+ */
+export const LINUX_UPDATE_PAUSED_NOTE = "Installs are paused because Cotal couldn\u2019t confirm whether an earlier update finished.";
+
 const fileName = (run: string) => `${run}.json`;
 const INVOCATION_ID = /^[0-9a-f]{32}$/;
 /** systemctl's exit status when the manager answers a start with AccessDenied. */
@@ -153,33 +159,53 @@ export interface LinuxUpdateResult {
   readonly code?: ErrorCode;
   readonly message: string;
   readonly remedy?: string;
+  /** On a result that succeeded while installs are paused: the note and the administrator remedy, given as one warning. */
+  readonly warning?: string;
 }
 
 const unconfirmed = (): LinuxUpdateResult => ({ outcome: "unknown", code: "OPERATION_UNKNOWN", message: LINUX_UPDATE_SENTENCES.unconfirmed! });
 const administratorRemedy = (pointers: LinuxUpdatePointers): string => LINUX_UPDATE_ADMINISTRATOR_REMEDIES[pointers.policy ?? "unknown"];
 /**
  * An installed run no last-installed pointer proves (absent, naming another run, broken or unreadable): it may have changed Cotal,
- * so it stays unknown. A broken pointer is a reason the worker pauses on, said as the window says it (paused with automatic
- * installs on, unconfirmed otherwise); an unreadable one claims neither. Both, and only they, name how an administrator installs,
- * which ends the pause if there is one.
+ * so it stays unknown. While installs are paused (pausedBy) it says so as the window does (paused with automatic installs on,
+ * unconfirmed otherwise); an unreadable pointer claims neither. Paused, or with either pointer unreadable, and only then, it names
+ * how an administrator installs, which ends the pause if there is one.
  */
 const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
+  const paused = pausedBy(pointers);
   const read = pointers.lastInstalled.reading;
   return {
     ...unconfirmed(),
-    ...(read === "broken" && pointers.policy === "on" ? { message: LINUX_UPDATE_PAUSED } : {}),
-    ...(read === "broken" || read === "unreadable" ? { remedy: administratorRemedy(pointers) } : {}),
+    ...(paused && pointers.policy === "on" ? { message: LINUX_UPDATE_PAUSED } : {}),
+    ...(paused || read === "unreadable" || pointers.lastInstall?.reading === "unreadable" ? { remedy: administratorRemedy(pointers) } : {}),
   };
 };
+/**
+ * Whether the updater pauses installs, by its own rule (package-update, `unresolved`): either pointer is broken, or last-install
+ * names a run last-installed does not name. A pointer the command could not read says nothing either way, so with one, and none
+ * broken, nothing is said paused.
+ */
+export function pausedBy(pointers: LinuxUpdatePointers): boolean {
+  const install = pointers.lastInstall ?? { reading: "absent" }, installed = pointers.lastInstalled;
+  if (install.reading === "broken" || installed.reading === "broken") return true;
+  if (install.reading !== "names") return false;
+  if (installed.reading === "unreadable") return false;
+  return !(installed.reading === "names" && installed.run === install.run);
+}
+/** A result the command proves, with the note and the administrator remedy added while installs are paused. */
+const proven = (result: LinuxUpdateResult, pointers: LinuxUpdatePointers): LinuxUpdateResult => pausedBy(pointers)
+  ? { ...result, warning: `${LINUX_UPDATE_PAUSED_NOTE} ${capitalized(administratorRemedy(pointers))}.` } : result;
+const capitalized = (sentence: string): string => sentence.charAt(0).toUpperCase() + sentence.slice(1);
 const withVersion = (sentence: string, version: string | null): string => sentence.replace("{version}", version ?? "");
 
 /**
- * The pointers read with a run: last-installed.json as readPointer read it, exactly one of naming a run, absent, broken (present
- * but not one exact pointer, a reason the worker pauses on) or unreadable; and the automatic-install setting, which picks the words
- * for a broken pointer and the administrator remedy.
+ * The pointers read with a run: last-installed.json and last-install.json as readPointer read them, each exactly one of naming a
+ * run, absent, broken (present but not one exact pointer) or unreadable; and the automatic-install setting, which picks the words
+ * while installs are paused and the administrator remedy. A missing last-install reads as absent.
  */
 export interface LinuxUpdatePointers {
   readonly lastInstalled: PointerReading;
+  readonly lastInstall?: PointerReading;
   readonly policy?: "on" | "off" | "unknown";
 }
 
@@ -195,9 +221,9 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
     // Only a pointer proves an install, as the window reads it: a run that ended installed with last-installed naming another
     // run, or none, is not proven.
     case "installed": return pointers.lastInstalled.reading === "names" && pointers.lastInstalled.run === file.run
-      ? { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) } : unproven(pointers);
-    case "none": return { outcome: "no-op", message: LINUX_UPDATE_SENTENCES.current! };
-    case "newer-available": return { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.available!, file.candidate) };
+      ? proven({ outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) }, pointers) : unproven(pointers);
+    case "none": return proven({ outcome: "no-op", message: LINUX_UPDATE_SENTENCES.current! }, pointers);
+    case "newer-available": return proven({ outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.available!, file.candidate) }, pointers);
     case "refused": {
       // A worker policy's refusal before anything changed: automatic updates off, or the package held or pinned.
       const sentence = LINUX_UPDATE_REFUSAL_SENTENCES[file.code ?? ""];

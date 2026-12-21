@@ -42,12 +42,15 @@
  *      reader must add up in more than one read, stopping at the first part that takes the total past 4096. Controls in the cell:
  *      the same failure given at open with ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
  *      two parts whose second makes it other bytes are broken;
- *  R14 the result of an installed run whose pointer is broken or unreadable, and of a run refused unresolved: each stays as it
- *      was (unknown exit 3, or refused exit 2) and names how an administrator installs, by the setting: `cotal update --self` with
- *      automatic installs off, the administrator unit with systemctl otherwise. A broken pointer with automatic installs on says
- *      the window's paused sentence; otherwise, and an unreadable pointer always, the unconfirmed sentence. Controls in the
- *      cell: a pointer naming the run is installed with no remedy, an absent one is unconfirmed with no remedy, and a check that
- *      found a newer version is unchanged by a broken pointer;
+ *  R14 the result while installs are paused, by the updater's own rule (either pointer broken, or last-install naming a run
+ *      last-installed does not), and with a pointer the command cannot read. Each names how an administrator installs, by the
+ *      setting: `cotal update --self` with automatic installs off, the administrator unit with systemctl otherwise. An installed
+ *      run the pointers do not prove stays unknown (exit 3): paused, it says the window's paused sentence with automatic installs
+ *      on and the unconfirmed one otherwise, with the remedy. A refusal while paused stays refused (exit 2), with the remedy. A
+ *      result the command proves (an install last-installed names, a check's answer) keeps its outcome and exit, and while paused
+ *      gains one warning, the note that installs are paused with the remedy. An unreadable pointer claims no pause: it adds only
+ *      the remedy, and only to a result that is not proven. Controls in the cell: both pointers naming the run is installed with
+ *      nothing added, and an installed run no pointer proves, with no last-install, is unconfirmed with no remedy;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -85,7 +88,7 @@ interface UnitModule {
 type Reading = { readonly reading: string; readonly run?: string; readonly newest?: string };
 interface RunsModule { parseRunFile(name: string, text: string): Reading }
 type PointerRead = { readonly reading: "names"; readonly run: string } | { readonly reading: "absent" | "broken" | "unreadable" };
-type Pointers = { readonly lastInstalled: PointerRead; readonly policy?: "on" | "off" | "unknown" };
+type Pointers = { readonly lastInstalled: PointerRead; readonly lastInstall?: PointerRead; readonly policy?: "on" | "off" | "unknown" };
 const namesRun = (run: string): PointerRead => ({ reading: "names", run });
 const readAs = (reading: "absent" | "broken" | "unreadable"): PointerRead => ({ reading });
 interface PointerIo { open(path: string): number; isOther(path: string): boolean; isFile(fd: number): boolean; read(fd: number, buffer: Buffer): number; close(fd: number): void }
@@ -93,12 +96,13 @@ interface PointerModule { readPointer(path: string, io?: PointerIo): { readonly 
 interface ReadingModule {
   reconcileRun(file: unknown, unit: unknown): Reading;
   attributeStart(input: unknown): Reading;
-  resultOf(reading: Reading, file?: unknown, pointers?: Pointers): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string };
+  resultOf(reading: Reading, file?: unknown, pointers?: Pointers): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string; readonly warning?: string };
   readonly LINUX_UPDATE_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>>;
   readonly LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_PAUSED?: string;
+  readonly LINUX_UPDATE_PAUSED_NOTE?: string;
 }
 
 const names = {
@@ -112,7 +116,7 @@ const names = {
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
-  r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs, in the window's words",
+  r14: "a pause or an unreadable pointer names how an administrator installs: as the result's remedy, or as a note on a proven one",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -327,7 +331,14 @@ try {
     const off = "an administrator can install the update with `cotal update --self`";
     const unit = "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`";
     const paused = "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
-    type Want = { readonly exit: number; readonly message: string; readonly remedy?: string };
+    type Want = { readonly exit: number; readonly message: string; readonly remedy?: string; readonly warning?: string };
+    // The note a proven result carries while installs are paused, with the remedy for the setting.
+    const note = "Installs are paused because Cotal couldn\u2019t confirm whether an earlier update finished.";
+    const noteOn = `${note} An administrator can install the update with \`systemctl start cotal-package-update@admin-install.service\`.`;
+    const noteOff = `${note} An administrator can install the update with \`cotal update --self\`.`;
+    const other = "c".repeat(32);
+    const ready = fixture.sentences.ready!.replace("{version}", String(installed.installedAfter));
+    const none = fileOf(fixture, "parse: up to date");
     const rows: readonly [string, Record<string, unknown>, Pointers, Want][] = [
       ["broken_on", installed, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 3, message: paused, remedy: unit }],
       ["broken_off", installed, { lastInstalled: readAs("broken"), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
@@ -338,14 +349,28 @@ try {
       ["refused_unresolved_off", refused, { lastInstalled: namesRun("b".repeat(32)), policy: "off" }, { exit: 2, message: fixture.refusalSentences.unresolved!, remedy: off }],
       ["control_proven", installed, { lastInstalled: namesRun(run), policy: "on" }, { exit: 0, message: fixture.sentences.ready!.replace("{version}", String(installed.installedAfter)) }],
       ["control_absent", installed, { lastInstalled: readAs("absent"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed! }],
-      ["control_check_broken", newer, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)) }],
+      // A check is proven: with a broken last-installed it keeps its answer and exit, and gains the note.
+      ["check_broken_note", newer, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)), warning: noteOn }],
+      // last-install names a run last-installed does not: paused, as the updater pauses.
+      ["install_pending_on", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), policy: "on" }, { exit: 3, message: paused, remedy: unit }],
+      ["install_pending_off", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
+      ["proven_install_last_install_broken", installed, { lastInstalled: namesRun(run), lastInstall: readAs("broken"), policy: "on" }, { exit: 0, message: ready, warning: noteOn }],
+      ["check_none_pending_off", none, { lastInstalled: namesRun(other), lastInstall: namesRun(run), policy: "off" }, { exit: 0, message: fixture.sentences.current!, warning: noteOff }],
+      ["check_newer_pending_on", newer, { lastInstalled: namesRun(other), lastInstall: namesRun(run), policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)), warning: noteOn }],
+      // An unreadable last-install claims nothing: a proven result is unchanged, and an unproven one gains only the remedy.
+      ["unreadable_last_install_proven", installed, { lastInstalled: namesRun(run), lastInstall: readAs("unreadable"), policy: "on" }, { exit: 0, message: ready }],
+      ["unreadable_last_install_unproven", installed, { lastInstalled: readAs("absent"), lastInstall: readAs("unreadable"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
+      // Controls: both pointers name the run, and a lagging last-installed with no last-install, are not paused.
+      ["control_both_name_run", installed, { lastInstalled: namesRun(run), lastInstall: namesRun(run), policy: "on" }, { exit: 0, message: ready }],
+      ["control_lagging_no_last_install", installed, { lastInstalled: namesRun(other), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed! }],
     ];
     const wrong = rows.filter(([, file, pointers, want]) => {
       const got = of(file, pointers);
-      return got === undefined || exitCode(got.outcome, got.code) !== want.exit || got.message !== want.message || got.remedy !== want.remedy;
+      return got === undefined || exitCode(got.outcome, got.code) !== want.exit || got.message !== want.message || got.remedy !== want.remedy
+        || got.warning !== want.warning;
     });
     console.log(`  COUNT pointer_results rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
-    cell(names.r14, reading !== undefined && rows.length === 10 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused);
+    cell(names.r14, reading !== undefined && rows.length === 19 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note);
   }
 
   const unit = await load<UnitModule>("update-linux-unit.js");
