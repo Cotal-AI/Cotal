@@ -61,6 +61,22 @@ export const LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>> = {
   "administrator-refused": "no update was started; an administrator can run `cotal update --self`",
 };
 
+/** What the window says while installs are paused and automatic installs are on (desktop/src/app-update.ts, LINUX_PAUSED). */
+export const LINUX_UPDATE_PAUSED =
+  "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
+
+/**
+ * How an administrator installs while installs are paused, by the automatic-install setting. With it off, `cotal update --self`
+ * already starts the administrator unit. With it on, the update starts the plain unit, which the worker refuses while paused, so
+ * the remedy names the unit the window's Install as administrator starts; the system asks for an administrator to start it. Unread,
+ * the update starts nothing, and the same unit is named.
+ */
+export const LINUX_UPDATE_ADMINISTRATOR_REMEDIES: Readonly<Record<"on" | "off" | "unknown", string>> = {
+  off: "an administrator can install the update with `cotal update --self`",
+  on: "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`",
+  unknown: "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`",
+};
+
 const fileName = (run: string) => `${run}.json`;
 const INVOCATION_ID = /^[0-9a-f]{32}$/;
 /** systemctl's exit status when the manager answers a start with AccessDenied. */
@@ -139,10 +155,29 @@ export interface LinuxUpdateResult {
 }
 
 const unconfirmed = (): LinuxUpdateResult => ({ outcome: "unknown", code: "OPERATION_UNKNOWN", message: LINUX_UPDATE_SENTENCES.unconfirmed! });
+const administratorRemedy = (pointers: LinuxUpdatePointers): string => LINUX_UPDATE_ADMINISTRATOR_REMEDIES[pointers.policy ?? "unknown"];
+/**
+ * An installed run whose proof could not be read: it may have changed Cotal, so it stays unknown. A broken pointer is the worker's
+ * reason to pause, said as the window says it (paused with automatic installs on, unconfirmed otherwise); an unreadable one claims
+ * neither. Both name how an administrator installs, the one way the record is written again.
+ */
+const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => ({
+  ...unconfirmed(),
+  ...(pointers.lastInstalledFile === "broken" && pointers.policy === "on" ? { message: LINUX_UPDATE_PAUSED } : {}),
+  ...(pointers.lastInstalledFile ? { remedy: administratorRemedy(pointers) } : {}),
+});
 const withVersion = (sentence: string, version: string | null): string => sentence.replace("{version}", version ?? "");
 
-/** The pointers read with a run: the run last-installed.json names, when one is read. */
-export interface LinuxUpdatePointers { readonly lastInstalled?: string }
+/**
+ * The pointers read with a run: the run last-installed.json names, when one is read; whether that file is broken (present but not
+ * one exact pointer, the worker's own reason to pause) or could not be read at all; and the automatic-install setting, which picks
+ * the words and the way out while paused.
+ */
+export interface LinuxUpdatePointers {
+  readonly lastInstalled?: string;
+  readonly lastInstalledFile?: "broken" | "unreadable";
+  readonly policy?: "on" | "off" | "unknown";
+}
 
 /** The result of an ended run file: what it says, unless anything in it could have changed and is not confirmed. */
 function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdateResult {
@@ -153,13 +188,14 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
     // Only a pointer proves an install, as the window reads it: a run that ended installed with last-installed naming another
     // run, or none, is not proven.
     case "installed": return pointers.lastInstalled === file.run
-      ? { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) } : unconfirmed();
+      ? { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.ready!, file.installedAfter) } : unproven(pointers);
     case "none": return { outcome: "no-op", message: LINUX_UPDATE_SENTENCES.current! };
     case "newer-available": return { outcome: "ok", message: withVersion(LINUX_UPDATE_SENTENCES.available!, file.candidate) };
     case "refused": {
       // A worker policy's refusal before anything changed: automatic updates off, or the package held or pinned.
       const sentence = LINUX_UPDATE_REFUSAL_SENTENCES[file.code ?? ""];
-      return sentence && (file.code === "opted-out" || file.code === "held" || file.code === "unresolved")
+      if (sentence && file.code === "unresolved") return { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence, remedy: administratorRemedy(pointers) };
+      return sentence && (file.code === "opted-out" || file.code === "held")
         ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed();
     }
     case "failed": {
