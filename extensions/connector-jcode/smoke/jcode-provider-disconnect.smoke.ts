@@ -334,11 +334,16 @@ try {
     await waitFor("mesh presence", () => peerId);
     check("Jcode host joins before the provider stall", Boolean(peerId));
 
-    // Presence can precede the post-join kickoff's turn boundary. A DM arriving during that
-    // turn takes the soft-interrupt path, which does not exercise this fixture's send-message
-    // disconnect trigger. Observe the real boundary before starting the provider-stall case.
+    // This fixture's disconnect triggers fire on a `send_message`, so every message that must start
+    // its own turn here is an ambient post on the seat's channel, not a DM. The host steers only
+    // directed traffic into a turn that is still open, and it holds dispatch until its idle write
+    // returns, a moment after the fake logs `turn_done_emitted`. A DM sent in that gap takes the
+    // soft-interrupt path, which these triggers cannot see. An ambient post is never steered. With
+    // the seat's attention open, the default here, it is sent as its own turn: at once if the host
+    // is idle, otherwise when the open turn releases. The waits on the fake's turn ends keep each
+    // case in its own turn.
     await waitFor("post-join kickoff turn boundary", () => entries().find((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("You are now connected to the Cotal mesh as")));
-    await operator.unicast(peerId!, "SIMULATE_PROVIDER_STALL");
+    await operator.multicast("SIMULATE_PROVIDER_STALL", { channel: "team" });
     await waitFor("simulated provider disconnect", () => existsSync(closeOnce) ? closeOnce : undefined);
     await waitFor("synthetic transient recovery attach failure", () => existsSync(failAttachOnce) ? failAttachOnce : undefined, BRIDGE_RECOVERY_WINDOW_MS).catch(() => undefined);
     check("the recovery attempt deterministically loses its first attach race (#971)", entries().some((entry) => entry.ev === "attach_failed_once"), entries());
@@ -383,16 +388,16 @@ try {
     }).catch(() => []);
     check("recovered seat redrives the unacknowledged stalled turn (#781)", retriedTurn.length >= 2, retriedTurn);
 
-    // The redriven turn owns the session until its boundary, so the post-recovery work is only sent
-    // once that turn is done. A directed DM arriving while it is still live is delivered through
-    // Jcode's soft-interrupt queue instead, which is the documented mid-turn path and commits at the
-    // containing turn's boundary — a correct delivery that never opens the new turn this cell reads.
+    // The redriven turn owns the session until its boundary. The post-recovery work is an ambient
+    // post, so it opens the new turn this cell reads once that turn has released. A directed DM
+    // could still be steered into the redriven turn's tail through Jcode's soft-interrupt queue: a
+    // correct delivery, but one that never opens that turn.
     await waitFor("redriven stalled turn boundary", () =>
       entries().find(
         (entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("SIMULATE_PROVIDER_STALL"),
       ),
     );
-    await operator.unicast(peerId!, "RECOVERED_MESH_WORK");
+    await operator.multicast("RECOVERED_MESH_WORK", { channel: "team" });
     const recoveredTurn = await waitFor("post-recovery turn", () =>
       entries().find(
         (entry) =>
@@ -410,7 +415,7 @@ try {
     );
 
     const secondCloseStarted = Date.now();
-    await operator.unicast(peerId!, "SIMULATE_SECOND_PROVIDER_STALL");
+    await operator.multicast("SIMULATE_SECOND_PROVIDER_STALL", { channel: "team" });
     await waitFor("second provider disconnect remains terminal", () =>
       stderr.includes("private Harness connection closed after its one recovery attempt") ? stderr : undefined,
     );
@@ -459,7 +464,8 @@ try {
     await waitFor("safety initial bridge", () => entriesOf(safetyLog).find((entry) => entry.ev === "listening"));
     await waitFor("safety mesh presence", () => safetyPeerId);
     await waitFor("safety post-join kickoff turn boundary", () => entriesOf(safetyLog).find((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("You are now connected to the Cotal mesh as")));
-    await operator.unicast(safetyPeerId!, "SIMULATE_UNPROVEN_TEARDOWN");
+    // An ambient post, for the reason given at the first provider stall.
+    await operator.multicast("SIMULATE_UNPROVEN_TEARDOWN", { channel: "team" });
     await waitFor("safety replacement attach failure", () => existsSync(safetyFailAttachOnce) ? true : undefined, BRIDGE_RECOVERY_WINDOW_MS);
     const safetyDeadline = Date.now() + 10_000;
     while (
