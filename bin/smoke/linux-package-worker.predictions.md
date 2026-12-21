@@ -100,8 +100,8 @@ The two shapes most rows use:
 | W116 | after P, apt exits 0 without running the hook | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
 
 What each row shows:
-- W108 and W109: a lock still held when the wait ends leaves the installed version and both records as they were, and the
-  run says `busy`.
+- W108 and W109: a lock still held when the wait ends starts no install, leaves both records as they were, and the run says
+  `busy`.
 - W110: a busy run doesn't pause later installs. Its control shows that an unresolved install does pause them.
 - W111 and W112: a hook that can't publish the pointer stops apt before dpkg. The run says `install` with changed no.
 - W113: once the hook has published, a failure is today's failed install, with changed maybe. It pauses.
@@ -132,8 +132,8 @@ comparison calls changed and the reading reads `other`. The other five cells' li
   the first install it checks that `stat -c '%U:%G %a'` reads `root:root 644` for /usr/lib/Cotal/package-update and
   /usr/lib/Cotal/package-update-pre-invoke.
 - scripts/linux-package-update-proof.mjs: the hook joins the updater files that must be present after the real package
-  installs. The proof prints `hook file: root:root 644` when its owner is uid 0, its group is gid 0 and its mode is 644, and
-  fails otherwise.
+  installs. The proof prints `hook file: real=root:root 644 symlink=refused` when the hook is a regular file owned by uid 0
+  and gid 0 with mode 644 and a symlink to it is refused, and fails otherwise (see the last section).
 - desktop/scripts/prepare-linux-repository.mjs: the hook joins `common`, so both the deb and the rpm ship it. The rpm
   install never runs apt-get, so nothing there invokes it.
 
@@ -145,3 +145,38 @@ valid: linux_update_record.rs CODES :44 and the failed arm :92, and update-linux
 window then shows the busy sentence, and `cotal update` reports it as a failure with exit 5, as the docs say. No cell in this
 suite reads a run file through either reader: every cell compares the run file's own fields. So no cell's line, name or count
 changes with the merge, and the suite stays at 112 cells, all predicted to pass.
+
+## After the second review: what busy promises, and the proof's hook check
+
+Written after the review and before the change, and before any run. The base is a801d9a73c0f0d1161003272fb4a9ee3934d89f3.
+
+A busy run is recorded while another process still holds the dpkg lock. That process may still change the installed version
+after the worker's re-read. So the promise is about the run, not the package: the run starts no install, it leaves its records
+as they were, and it is recorded as `busy`, which adds no pause. The hook proves exactly that: last-install.json names a run
+only when dpkg may have run for it. There is no behaviour change. W114 and the re-read stay as they are, and every cell line
+and the count of 112 are unchanged.
+
+The sentences, as they become:
+- The changeset: "On Linux with the `.deb` package, an update now waits up to five minutes when another software update is
+  running. If that update is still running, this update stops without installing, says so, and doesn't pause later updates."
+- docs/cli-installation.mdx, the deb paragraph: "On a `.deb` package, the updater installs through `apt-get`, which waits up to
+  five minutes for another software update to release the package lock. If the lock is still held, the run starts no install,
+  leaves its records as they were, and is recorded as `busy`, which adds no pause. The process holding the lock can still
+  change the installed version afterwards."
+- package-update's after_apt comment: the re-read only makes the run more cautious. A version that already differs when read
+  again is a failed install, changed maybe. It can't see a change the lock's owner makes after it. "nothing proves cotal
+  unchanged" goes.
+- This file, W108 and W109's line under "What each row shows": "a lock still held when the wait ends starts no install,
+  leaves both records as they were, and the run says `busy`."
+
+The proof's hook check (scripts/linux-package-update-proof.mjs) reads the hook with lstat, not stat. It trusts owner and mode
+only when the path itself is a regular file, so a symlink to a root:root 0644 file is refused. Its control: a symlink in the
+proof's own temp folder pointing at the real hook, refused by the same check that accepts the real path. The proof prints one
+line with both outcomes:
+
+`hook file: real=root:root 644 symlink=refused`
+
+and fails unless the real path reads `root:root 644` and the symlink reads `refused`. Any other real reading prints `other`.
+The line replaces `hook file: root:root 644` above.
+
+Predicted: the worker suite at 112 passed, 0 failed, 0 not reached, unchanged.
