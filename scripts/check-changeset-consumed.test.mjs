@@ -9,9 +9,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { versionStepModules } from "./check-changeset-consumed.mjs";
 
 const root = join(import.meta.dirname, "..");
 const gate = join(root, "scripts/check-changeset-consumed.mjs");
@@ -40,6 +43,31 @@ function workspace(files) {
 
 const frontMatter = (entries) => `---\n${entries.map(([name, bump]) => `"${name}": ${bump}`).join("\n")}\n---\n\nsummary\n`;
 const run = (dir) => spawnSync(process.execPath, [gate, dir], { encoding: "utf8", timeout: 60_000 });
+
+/**
+ * Ask the version step itself what it does with a workspace's changesets, short of writing a file.
+ *
+ * `changeset version` reads the packages, the config and the changesets and hands them to
+ * `assembleReleasePlan` before it applies anything (`@changesets/cli` `dist/version.mjs`). This
+ * makes that same call with the same three inputs, through the modules the pinned CLI resolves to,
+ * so a sentence the guard prints about the version step can be held against the version step.
+ * It returns the message the call threw, or undefined when it returned a plan.
+ */
+async function versionStepRefusal(dir) {
+  const { getPackages, readConfig, readChangesets } = await versionStepModules();
+  const fromCli = createRequire(createRequire(join(root, "package.json")).resolve("@changesets/cli/package.json"));
+  const { assembleReleasePlan } = await import(pathToFileURL(fromCli.resolve("@changesets/assemble-release-plan")).href);
+  const packages = await getPackages(dir);
+  const { config, errors } = await readConfig(packages.rootDir, packages);
+  assert.equal(errors, undefined, `the fixture's config is invalid: ${errors?.join("; ")}`);
+  const changesets = await readChangesets(packages.rootDir);
+  try {
+    assembleReleasePlan(changesets, packages, config, undefined);
+  } catch (error) {
+    return String(error?.message ?? error);
+  }
+  return undefined;
+}
 
 /** A pass is graded on the files it says it read, never on its count: one file read is the same
  *  count whichever file it was, and no file read is still a pass line. */
@@ -78,6 +106,20 @@ test("a changeset naming both packages is refused as a mixed changeset", () => {
   assert.match(result.stderr, /\.changeset\/both\.md declares synthetic-private \(private\), synthetic-released/);
   assert.match(result.stderr, /mixes skipped and released packages/);
   assert.match(result.stderr, /Drop the skipped package from the front matter/);
+});
+
+// The guard says the version step FAILS on a private package beside a released one. That is a
+// statement about Changesets, so it is held against Changesets here: the pinned version step's own
+// planning call has to throw on that fixture, name both packages, and return a plan for the same
+// workspace when the changeset names the released package alone. The second half is the control,
+// so a throw cannot come from the fixture being unreadable.
+test("the pinned version step itself throws on a private package beside a released one", async () => {
+  const mixed = await versionStepRefusal(workspace({ "both.md": frontMatter([[PRIVATE, "patch"], [RELEASED, "patch"]]) }));
+  assert.ok(mixed !== undefined, "the version step returned a plan for a mixed changeset");
+  assert.match(mixed, /Found mixed changeset both/);
+  assert.ok(mixed.includes(PRIVATE) && mixed.includes(RELEASED), mixed);
+  const released = await versionStepRefusal(workspace({ "released.md": frontMatter([[RELEASED, "patch"]]) }));
+  assert.equal(released, undefined, `the version step refused a released-only changeset: ${released}`);
 });
 
 test("README.md in .changeset is not treated as a changeset", () => {

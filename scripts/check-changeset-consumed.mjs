@@ -18,7 +18,10 @@
  *
  * A changeset that names a skipped package BESIDE a released one is refused here too, for a second
  * reason: `@changesets/assemble-release-plan@7.0.0/dist/index.mjs:326` throws on a mixed changeset,
- * so the version step fails outright rather than leaving a file behind.
+ * so the version step fails outright rather than leaving a file behind. That check sorts the
+ * packages with the same `shouldSkipPackage` call (`:321-325`), so a private package counts as
+ * skipped there as an ignored one does, though its message says "ignored" for both. The control
+ * suite makes that planning call on a private-beside-released fixture and requires the throw.
  *
  * A changeset with EMPTY front matter names no package, so no release of it is skipped: the same
  * guard deletes it, and it is accepted here. The rule is about skipped packages, not about a
