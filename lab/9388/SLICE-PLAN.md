@@ -83,15 +83,18 @@ The hook, and why there is no separate marker:
     deb (:1471, :1481). desktop/src-tauri/tauri.linux.conf.json itself lists only /usr/lib/Cotal/package-format (:13, :19).
   - Slice 2 adds `'/usr/lib/Cotal/package-update-pre-invoke': \`${source}/package-update-pre-invoke\`` to `common`, so
     the hook ships in both packages. In the rpm it is harmless: install_rpm never runs apt-get, so nothing invokes it.
-  - Owner and mode, from the bundler's own code:
-    - deb: tauri-bundler's debian.rs copies `deb.files` into the data folder and writes data.tar with
-      `header.set_metadata_in_mode(&stat, HeaderMode::Deterministic)`. The tar crate's Deterministic mode sets
-      `set_uid(0)`, `set_gid(0)` and mode `0o644` for a file without the user execute bit (tar header.rs,
-      fill_platform_from). So the file is root:root 644 once installed.
-    - rpm: tauri-bundler's rpm.rs adds each `rpm.files` entry with `FileOptions::new(...)`. rpm-rs documents that
-      "files will be owned by the \"root\" user and group, and inherit their permissions from the on-disk file", with
-      `mode: FileMode::regular(0o644)` as the default (rpm headers/types.rs). The source file is committed without the exec
-      bit, as package-update is.
+  - Owner and mode, from the bundler's own code. The bundler that builds the packages is the one inside the locked tauri CLI: desktop/package.json pins
+  `"@tauri-apps/cli": "2.12.4"` (:30), whose tag tauri-cli-v2.12.4 (commit 993038c491) locks tauri-utils 2.10.2,
+  tauri-bundler 2.10.4, rpm 0.30.2 and tar 0.4.46 in its Cargo.lock. desktop/src-tauri/Cargo.lock also locks
+  tauri-utils 2.10.2. Every crate line below is at those versions.
+    - deb: tauri-bundler 2.10.4, crates/tauri-bundler/src/bundle/linux/debian.rs :82 `fs_utils::copy_custom_files(&settings
+      .deb().files, &data_dir)`, then :366 `header.set_metadata_in_mode(&stat, HeaderMode::Deterministic);`. tar 0.4.46,
+      src/header.rs fill_platform_from :797-811: `HeaderMode::Deterministic => {` … `self.set_uid(0);` `self.set_gid(0);` and
+      `0o644` for a file without the user execute bit. So the file is root:root 644 once installed.
+    - rpm: tauri-bundler 2.10.4, rpm.rs :209 `builder.with_file(src_path, FileOptions::new(rpm_path.to_string_lossy()))?;`.
+      rpm 0.30.2, src/rpm/headers/types.rs :237 "By default, files will be owned by the \"root\" user and group, and inherit
+      their permissions", :249 `mode: FileMode::regular(0o644),`. The source file is committed without the exec bit, as
+      package-update is.
   - The test root used by desktop/scripts/check-linux-package-lifecycle.sh (:36) installs with `install -m 644` to match.
     That is a test root, not the shipped package.
   - The unit runs package-update through /bin/bash (cotal-package-update@.service :12), not by its exec bit.

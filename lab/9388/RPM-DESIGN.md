@@ -103,9 +103,18 @@ The manual says of %pre: "Executed just before unpacking the contents of the pac
 installation of the containing package." From transaction.cc above, every slot runs after `rpmtxnBegin`. So %pre runs only
 with the lock held, and before any file of cotal changes.
 
-- Tauri's rpm bundle supports it. RpmConfig has `pre_install_script`, "Path to script that will be executed before the
-  package is unpacked" (tauri-utils config.rs). There is no pretrans field, and %pre is the right slot anyway: %pretrans is
-  "a very special and a dangerous slot, and is best avoided", in the manual's own words.
+- Tauri's rpm bundle supports it.
+  - The bundler that builds the packages is the one inside the locked tauri CLI. desktop/package.json pins
+    `"@tauri-apps/cli": "2.12.4"` (:30). Its tag tauri-cli-v2.12.4 (commit 993038c491) locks tauri-utils 2.10.2,
+    tauri-bundler 2.10.4, rpm 0.30.2 and tar 0.4.46 in its Cargo.lock, and desktop/src-tauri/Cargo.lock also locks
+    tauri-utils 2.10.2. Every crate line below is at those versions.
+  - tauri-utils 2.10.2, crates/tauri-utils/src/config.rs: :440 `pub struct RpmConfig`, and :467-470 inside it, documented
+    "Path to script that will be executed before the package is unpacked", then `#[serde(alias = "pre-install-script")]
+    pub pre_install_script: Option<PathBuf>`.
+  - tauri-bundler 2.10.4, crates/tauri-bundler/src/bundle/linux/rpm.rs :161-163: `if let Some(script_path) =
+    &settings.rpm().pre_install_script {` … `builder.pre_install_script(script);`.
+  - There is no pretrans field, and %pre is the right slot anyway: %pretrans is "a very special and a dangerous slot, and is
+    best avoided", in the manual's own words.
 - The worker passes its run id to the scriptlet in the environment, as `COTAL_PACKAGE_UPDATE_RUN=<run id>` on the `rpm -F`
   command line.
 - %pre, which is new (installers/command-line/linux-preinst), has three cases:
@@ -148,20 +157,20 @@ Every row runs with stdin from /dev/null and no terminal.
 
 | Row | What | Predicted |
 | --- | --- | --- |
-| R0 | holder held, `rpm --nosignature -F N+1` | fails at once, exit non-zero (measured), `can't create transaction lock on <path> (Resource temporarily unavailable)`, `rpm -q cotal` N, file list unchanged |
+| R0 | holder held, `rpm --nosignature -F N+1` | fails at once, exit code recorded as measured (not predicted), `can't create transaction lock on <path> (Resource temporarily unavailable)`, `rpm -q cotal` N, file list unchanged |
 | R1 | the same under `script -qc` (a terminal) | `waiting for transaction lock on <path>`, then installs once the holder exits |
 | R2 | `dnf5 -y install ./N+1` with the holder | fails at once, as #2998 says, with no wait |
 | R3 | no holder; N+1's %pre writes `env` to a file, and rpm runs with `COTAL_PACKAGE_UPDATE_RUN=<id>` set | the variable is in the file (F1) |
 | R4 | holder held; N+1's %pre touches a marker | the marker is absent: %pre never ran without the lock |
-| R5 | no holder; N+1's %pre exits 1 | exit non-zero (measured); `rpm -q cotal` N, file list and rpmdb header unchanged (F3, F4) |
+| R5 | no holder; N+1's %pre exits 1 | exit code recorded as measured (not predicted), and not 0; `rpm -q cotal` N, file list and rpmdb header unchanged (F3, F4) |
 | R6 | the publishing %pre (the deb hook through linux-preinst) with no holder | last-install moves P to R, and cotal is N+1 |
 | R7 | the publishing %pre with the holder held | last-install stays P, `.new` is present, and cotal is N |
 | R8 | the retry loop, with the holder released at 25 s | installs on the third attempt, after about 20-30 s |
 | R9 | a control with no holder and no variable (an administrator's own install) | %pre is a no-op, it installs, and last-install is untouched |
 
-R3 and R5 decide 3b. If F1 fails (rpm clears the environment), the fallback is a run file the worker writes under its
-lock, `$state/install-run`, holding the run id, which %pre reads in place of the variable. That fallback has to be designed
-against the same root-ownership argument as the deb hook, so I would rather measure first.
+R3 and R5 decide 3b. If R3 shows that rpm clears the environment, this design changes to a run-file route: a file the
+worker writes under its lock, holding the run id, which %pre reads in place of the variable. That route gets its own note,
+with the root-ownership argument, before any code is written. The worker never carries both routes.
 
 ## 5. Open for you
 
