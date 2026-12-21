@@ -571,7 +571,8 @@ async function setUpChats(name: string, space: string | undefined, emit: Emit): 
 export type AgentAppRequest =
   | { readonly op: "agent-apps"; readonly refresh?: boolean }
   | { readonly op: "agent-app-install"; readonly name: string; readonly replace?: true }
-  | { readonly op: "agent-app-update" | "agent-app-remove"; readonly name: string }
+  | { readonly op: "agent-app-update"; readonly name: string }
+  | { readonly op: "agent-app-remove"; readonly name: string }
   | { readonly op: "agent-app-sign-in"; readonly name: string }
   | { readonly op: "agent-app-setup"; readonly name: string; readonly space?: string };
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
@@ -665,8 +666,9 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     return { app: fresh as AgentApp };
   }
   try {
-    const installed = await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
-    if (!req.replace && mutation && installed.app.state !== "missing" && installed.app.version) recordAgentAppInstall(mutation.paths, req.name, installed.app.version);
+    const replace = req.op === "agent-app-install" ? req.replace : undefined;
+    const installed = await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, replace);
+    if (!replace && mutation && installed.app.state !== "missing" && installed.app.version) recordAgentAppInstall(mutation.paths, req.name, installed.app.version);
     return installed;
   } catch (error) {
     if (isCommandFailure(error) && (management === "local" || mutation ||

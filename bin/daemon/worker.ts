@@ -79,7 +79,7 @@ function managerUnavailable(op: string, cause: string) {
   return { code: "MANAGER_UNAVAILABLE" as const, message: `the daemon could not complete ${op}: ${cause}`, remedy: "read \`cotal daemon status\`, restore the Manager connection if needed, then run the same command again" };
 }
 
-async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
+async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers }: WorkerRequestDependencies, write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   try {
     if (req.appVersion !== opts.version) {
@@ -269,7 +269,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
     if (req.op === "agent-app-versions") { replyTask(readAppVersions(req, deps, connection)); return; }
-    if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
+    if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, write)); return; }
     const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {
         if (result === undefined) return;
