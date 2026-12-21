@@ -110,9 +110,11 @@
  *  W76 RED: with U, an administrator install that fails at the install command does not resolve the pause: its run is now the
  *      unresolved one (last-install names it, last-installed still names P), and a plain install after it still refuses
  *      `refused unresolved` and changes no record;
- *  W77 RED: with U and its unit still active by systemd's own answer (a stand-in `systemctl`, STANDIN_UNIT_STATE=activating with
- *      U's invocation id), the administrator unit refuses `refused unresolved` at check: nothing fetched or installed, no record
- *      changed;
+ *  W77 RED: with U and its unit still active by systemd's own answer (a stand-in `systemctl` that answers per unit name:
+ *      U's unit, cotal-package-update@install.service, activating with U's invocation id; every other unit inactive), the
+ *      administrator unit refuses `refused unresolved` at check: nothing fetched or installed, no record changed. Control in the
+ *      same cell, in its own container: U's unit inactive and the administrator unit active with the administrator run's own
+ *      invocation id is not another live run, so the administrator unit installs once and both pointers name its run;
  *  W78 control: with U, a dpkg hold on cotal stops the administrator unit as `refused held`, nothing fetched, no record changed;
  *  W82 control: with U, an APT pin that keeps cotal at its installed version (APT's candidate under the pins is the installed
  *      version while a newer signed one exists, as in W56) stops the administrator unit the same way;
@@ -131,8 +133,9 @@
  *  W84 RED: while an administrator install holds the install lock (the stand-in's install command waits on STANDIN_INSTALL_WAIT,
  *      then fails, so the pause stays on, now on that run), a plain install and then the timer's run, started meanwhile, install
  *      nothing: each waits for the lock or refuses, and ends `refused unresolved` at check, with no pointer naming it;
- *  W85-W88 RED: W77 for each state other than inactive and failed that systemd can report for U's unit: active, activating,
- *      deactivating and reloading. The administrator unit refuses `refused unresolved` in each and changes no record;
+ *  W85-W88 RED: W77 for each state other than inactive and failed that systemd can report for U's unit, named as
+ *      cotal-package-update@install.service: active, activating, deactivating and reloading. The administrator unit refuses
+ *      `refused unresolved` in each and changes no record;
  *  W89 control: a local non-root user (a real account made in the container, the worker's files left as the worker made them) can
  *      write, create or replace none of last-install.json, last-installed.json and the run files: each attempt is refused by the
  *      kernel, the bytes are unchanged afterwards, and the state folder and runs folder are root-owned with no group or other
@@ -278,19 +281,25 @@ case $name in
     esac ;;
   rpmkeys) exit 0 ;;
   systemctl)
-    # A labelled stand-in fact for the unit of an earlier run: systemd's own ActiveState and InvocationID, as 'systemctl show'
-    # answers them. STANDIN_UNIT_STATE and STANDIN_UNIT_INVOCATION name them; by default the unit is inactive with no invocation.
+    # A labelled stand-in fact for the worker's units: systemd's own ActiveState and InvocationID for the one unit named, as
+    # 'systemctl show' answers them. STANDIN_UNITS lists '<mode>=<state>:<invocation>' entries, space separated; a unit it does not
+    # name is inactive with no invocation.
     printf 'systemctl\n' >> /run/standin.events
+    unit='' unit_state=inactive unit_invocation=''
+    for arg in "$@"; do [[ $arg == cotal-package-update@*.service ]] && { unit=${"$"}{arg#cotal-package-update@}; unit=${"$"}{unit%.service}; }; done
+    for entry in ${"$"}{STANDIN_UNITS:-}; do
+      [[ -n $unit && ${"$"}{entry%%=*} == "$unit" ]] && { value=${"$"}{entry#*=}; unit_state=${"$"}{value%%:*}; unit_invocation=${"$"}{value#*:}; }
+    done
     if [[ " $* " == *" show "* ]]; then
       for arg in "$@"; do
         case $arg in
-          --property=ActiveState) printf 'ActiveState=%s\n' "${"$"}{STANDIN_UNIT_STATE:-inactive}" ;;
-          --property=InvocationID) printf 'InvocationID=%s\n' "${"$"}{STANDIN_UNIT_INVOCATION:-}" ;;
+          --property=ActiveState) printf 'ActiveState=%s\n' "$unit_state" ;;
+          --property=InvocationID) printf 'InvocationID=%s\n' "$unit_invocation" ;;
         esac
       done
       exit 0
     fi
-    [[ " $* " == *" is-active "* ]] && { printf '%s\n' "${"$"}{STANDIN_UNIT_STATE:-inactive}"; [[ ${"$"}{STANDIN_UNIT_STATE:-inactive} == active || ${"$"}{STANDIN_UNIT_STATE:-} == activating ]]; exit $?; } ;;
+    [[ " $* " == *" is-active "* ]] && { printf '%s\n' "$unit_state"; [[ $unit_state == active || $unit_state == activating ]]; exit $?; } ;;
   dnf5|dnf-3)
     # The version report the worker reads first: Fedora 45's DNF5 lines, or CentOS Stream 10's DNF4 lines for dnf-3.
     # STANDIN_DNF_VERSION=bad makes dnf5 print a first line that is not a DNF5 version.
@@ -1033,9 +1042,8 @@ try {
     console.log(`  COUNT unresolved_admin_failed admin_unresolved=${adminUnresolved ? 1 : 0} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0}`);
     return adminUnresolved && terminal && installs === 0 && downloads === 0 && unchanged;
   });
-  const adminPaused = (name: string, label: string, env: (u: string) => Readonly<Record<string, string>>, outcome: string, code: string,
-    hold?: (box: Box) => boolean): void => {
-    inBoxWhy(name, box => {
+  const adminPausedBody = (label: string, env: (u: string) => Readonly<Record<string, string>>, outcome: string, code: string,
+    hold?: (box: Box) => boolean) => (box: Box): boolean | string => {
       const prior = unresolvedU(box);
       if (!prior) return NO_U;
       if (hold && !hold(box)) return "the install lock could not be held";
@@ -1050,9 +1058,26 @@ try {
       const terminal = ended(runFile(box, id), outcome, code, "check", "no");
       console.log(`  COUNT ${label} exit=${r.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0}`);
       return terminal && installs === 0 && downloads === 0 && unchanged;
-    });
-  };
-  adminPaused(names.w77, "unresolved_admin_unit_active", u => ({ STANDIN_UNIT_STATE: "activating", STANDIN_UNIT_INVOCATION: u }), "refused", "unresolved");
+    };
+  const adminPaused = (name: string, label: string, env: (u: string) => Readonly<Record<string, string>>, outcome: string, code: string,
+    hold?: (box: Box) => boolean): void => inBoxWhy(name, adminPausedBody(label, env, outcome, code, hold));
+  inBoxWhy(names.w77, box => {
+    const refused = adminPausedBody("unresolved_admin_unit_active", u => ({ STANDIN_UNITS: `install=activating:${u}` }), "refused", "unresolved")(box);
+    if (typeof refused === "string") return refused;
+    // Control: U's unit inactive, and the administrator unit active with this run's own invocation id: no other run is live.
+    const control = prepare();
+    if (!control) return "the control's container could not be prepared";
+    const prior = unresolvedU(control);
+    if (!prior) return NO_U;
+    const e0 = eventsNow(control);
+    const id = runId();
+    const r = work(control, "admin-install", id, { ...AFTER_U, STANDIN_UNITS: `install=inactive: admin-install=active:${id}` });
+    if (r.status === null) return "the control's worker run did not end";
+    const installs = count(eventsNow(control), "install") - count(e0, "install");
+    const resolved = ended(runFile(control, id), "installed", null, "install", "yes") && POINTERS.every(file => pointerNames(json(control, `${STATE}/${file}`), id));
+    console.log(`  COUNT unresolved_admin_own_unit_active exit=${r.status} installs=${installs} resolved=${resolved ? 1 : 0}`);
+    return refused && r.status === 0 && installs === 1 && resolved;
+  });
   adminPaused(names.w78, "unresolved_admin_held", () => STANDIN_HOLD("cotal"), "refused", "held");
   // After U the stand-in reports U's candidate, 0.208.0, as installed; the pin keeps APT's candidate there while 0.209.0 is signed.
   adminPaused(names.w82, "unresolved_admin_pinned", () => ({ STANDIN_NEWEST: "0.209.0", STANDIN_CANDIDATE: "0.208.0" }), "refused", "held");
@@ -1102,7 +1127,7 @@ try {
     return installs === 0 && refusedBoth && noOwnPointer;
   });
   for (const [name, state] of [[names.w85, "active"], [names.w86, "activating"], [names.w87, "deactivating"], [names.w88, "reloading"]] as const)
-    adminPaused(name, `unresolved_admin_unit_${state}`, u => ({ STANDIN_UNIT_STATE: state, STANDIN_UNIT_INVOCATION: u }), "refused", "unresolved");
+    adminPaused(name, `unresolved_admin_unit_${state}`, u => ({ STANDIN_UNITS: `install=${state}:${u}` }), "refused", "unresolved");
   inBoxWhy(names.w89, box => {
     const p = provenP(box);
     if (!p) return NO_P;
