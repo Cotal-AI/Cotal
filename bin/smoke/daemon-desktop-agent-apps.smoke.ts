@@ -53,13 +53,15 @@
  *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in, before the close: the run reports
  *      code 0 and not timed out. The control in the same cell is C8's looping login with the same limit: the run reports timed
  *      out. COUNT `own_exit_before_time_limit code=0 timed_out=0 limit_before_close=1 control_timed_out=1`;
- *  C11: a running service's `agent-apps`, read through the bridge. The stand-in `claude`'s `--version` prints
- *      `9.8.7 (Claude Code)` and exits 0 while a grandchild in its own session, started with setsid's absolute path, touches
- *      `$HOME/.held` and holds its output for about 11 s, past the 10 s limit of the service's version read. The list shows
- *      Claude Code at version 9.8.7, and `.held` exists. The control in the same read, a stand-in `codex` whose `--version`
- *      prints `codex-cli 0.1.0` and is still running at the limit, shows no version. With no setsid at `/usr/bin/setsid` or
- *      `/bin/setsid`, the cell prints NOT REACHED with that reason and the run fails. COUNT
- *      `own_exit_version_held management=service version=9.8.7 held=1 control_version=none`.
+ *  C11: two reads of a running service's `agent-apps`, through the bridge. Read A has only the stand-in `claude` installed. Its
+ *      `--version` starts a grandchild in its own session, with setsid's absolute path, that sleeps 20 s and then touches
+ *      `$HOME/.held-done`, prints `9.8.7 (Claude Code)` and exits 0. The grandchild holds the output past the 10 s limit of the
+ *      service's version read. The cell times the request: `held_past_limit` is 1 only when it took at least 20 s and
+ *      `.held-done` exists when the reply arrives, so a holder that does not sleep or does not inherit the output gives a fast
+ *      reply and 0. The list shows Claude Code at version 9.8.7. Read B, the control, has the `claude` stand-in removed and a
+ *      stand-in `codex` whose `--version` prints `codex-cli 0.1.0` and is still running at the limit. A fresh `agent-apps`
+ *      shows no version for it. With no setsid at `/usr/bin/setsid` or `/bin/setsid`, the cell prints NOT REACHED with that
+ *      reason and the run fails. COUNT `own_exit_version_held management=service version=9.8.7 held_past_limit=1 control_version=none`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
