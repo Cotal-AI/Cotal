@@ -51,6 +51,7 @@ import {
   spacePrefix,
   TAKE_ROUTE,
   takeServeFilter,
+  taskDurable,
   taskStream,
 } from "../../../packages/core/dist/index.js";
 import { MeshAgent, type InboxItem } from "../src/agent.js";
@@ -933,21 +934,46 @@ try {
   const ackedNc = (acked.agent.ep as unknown as { consumers: { taskPull: { nc: { publish(...a: unknown[]): void } } } }).consumers.taskPull.nc;
   const realAckedPublish = ackedNc.publish.bind(ackedNc);
   const ACK_DELAY_MS = 600;
+  let ackHeldAt: number | undefined;
   ackedNc.publish = (...a: unknown[]) => {
     if (!String(a[0]).startsWith("$JS.ACK.")) return realAckedPublish(...a);
+    ackHeldAt ??= Date.now();
     setTimeout(() => realAckedPublish(...a), ACK_DELAY_MS);
   };
+  const jsm23 = await jetstreamManager(provNc);
   await sender.agent.ep.anycastAttributed("ackedrole", "shown while its ack is on the way");
   await until(() => ackedSignals.length === 1 || undefined, 8000);
   const read23 = await ackedCall("cotal_inbox");
   const counted23 = await acked.agent.ep.roleQueue.taskPending();
+  const ackPending23 = (await jsm23.consumers.info(taskStream(space), taskDurable("ackedrole"))).num_ack_pending;
+  const sampledAt23 = Date.now();
   await sleep(ACK_DELAY_MS + 1500);
   check(
     "23a a read that showed a request leaves none counted as waiting, though its ack has not reached the broker",
     read23.text.includes("shown while its ack is on the way") && counted23 === 0 && ackedSignals.length === 1,
     { counted23, signals: ackedSignals.length, text: read23.text.slice(0, 120) },
   );
-  check("23b once the ack lands nothing waits either", await acked.agent.ep.roleQueue.taskPending() === 0, { pending: await acked.agent.ep.roleQueue.taskPending() });
+  const heldFor23 = ackHeldAt === undefined ? undefined : sampledAt23 - ackHeldAt;
+  check(
+    "23b the broker still showed the copy as ack-pending while the delay ran, so the window existed",
+    ackPending23 === 1 && heldFor23 !== undefined && heldFor23 < ACK_DELAY_MS,
+    { ackPending23, heldFor23, delay: ACK_DELAY_MS },
+  );
+  check("23c once the ack lands nothing waits either", await acked.agent.ep.roleQueue.taskPending() === 0, { pending: await acked.agent.ep.roleQueue.taskPending() });
+  // Control: the same read on a holder whose ack is not delayed counts none as waiting and signals once.
+  const control = await holderOf("control_holder", "controlrole", [], servers, true);
+  const controlSignals: number[] = [];
+  const controlCall = await gatewayFor(control, controlSignals);
+  await sender.agent.ep.anycastAttributed("controlrole", "shown with its ack not delayed");
+  await until(() => controlSignals.length === 1 || undefined, 8000);
+  const readControl = await controlCall("cotal_inbox");
+  const countedControl = await control.agent.ep.roleQueue.taskPending();
+  await sleep(ACK_DELAY_MS + 1500);
+  check(
+    "23d a read on a holder whose ack is not delayed counts none as waiting and is signalled once",
+    readControl.text.includes("shown with its ack not delayed") && countedControl === 0 && controlSignals.length === 1,
+    { countedControl, signals: controlSignals.length, text: readControl.text.slice(0, 120) },
+  );
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);
 } finally {
