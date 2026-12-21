@@ -195,7 +195,7 @@ export function pausedBy(pointers: LinuxUpdatePointers): boolean {
   return !(installed.reading === "names" && installed.run === install.run);
 }
 /** One of the three results that warn while installs are paused (an install last-installed names, up to date, a newer version
- *  available), with the note and the administrator remedy added then. Refusals and failures are not passed through it. */
+ *  available), with the note and the administrator remedy added then. */
 const proven = (result: LinuxUpdateResult, pointers: LinuxUpdatePointers): LinuxUpdateResult => pausedBy(pointers)
   ? { ...result, warning: `${LINUX_UPDATE_PAUSED_NOTE} ${capitalized(administratorRemedy(pointers))}.` } : result;
 const capitalized = (sentence: string): string => sentence.charAt(0).toUpperCase() + sentence.slice(1);
