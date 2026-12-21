@@ -170,9 +170,10 @@ try {
       lstatSync(join(skills, A_SKILL)).isSymbolicLink() && readlinkSync(join(skills, A_SKILL)) === join(SKILLS, A_SKILL), readlinkSync(join(skills, A_SKILL)));
     discardLaunchArtifacts(on.spec.artifacts);
     const off = built(jcodeConnector, { name: "jcode-off" });
-    const offHome = readdirSync(join(root, ".cotal", "jcode")).find((d) => d.startsWith("smoke-jcode-off"))!;
+    // A launch without a stack makes no private home at build time, so there may be no folder to look in.
+    const offHome = readdirSync(join(root, ".cotal", "jcode")).find((d) => d.startsWith("smoke-jcode-off"));
     check("a persona without a stack writes no skills folder and leaves no trace in its launch",
-      !existsSync(join(root, ".cotal", "jcode", offHome, "skills")) && !off.text.includes("cstack"), off.text);
+      (offHome === undefined || !existsSync(join(root, ".cotal", "jcode", offHome, "skills"))) && !off.text.includes("cstack"), off.text);
     discardLaunchArtifacts(off.spec.artifacts);
   }
   refusesUnknown("jcode", jcodeConnector, "jcode");
