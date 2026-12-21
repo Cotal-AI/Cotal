@@ -254,7 +254,8 @@ async function readWinner(kv: KV, row: LinkTarget) {
   if (!found) return undefined;
   try {
     return { row: parseLinkWinner(readJson(found.value), row), revision: found.revision };
-  } catch {
+  } catch (error) {
+    if (error instanceof EpEnvelopeError) throw error;
     return refuseLink("has an unreadable winner row");
   }
 }

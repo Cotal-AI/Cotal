@@ -383,6 +383,12 @@ async function winnerAuthorityCells(f: Fixture, check: Check, rejects: Rejects) 
     await damage(`a winner row holding ${field} of the wrong type`, () => put({ ...real, [field]: value }));
   }
   await damage("a winner row that is a JSON list", () => put([]));
+  await put({ ...real, agentUid: mintAgentUid() });
+  const foreignId = await f.commit(accepted.run).then(() => undefined, (error: unknown) => error);
+  check("a winner row for another permanent ID keeps its parser refusal reason",
+    foreignId instanceof EpEnvelopeError && foreignId.code === "failed-precondition" &&
+    foreignId.message === "Agent link has a winner row for another permanent ID.");
+  await put(real);
   await damage("a winner row bound to another permanent ID", () => put({ ...real, agentUid: mintAgentUid() }));
   await damage("a winner row of another space", () => put({ ...real, space: "link-other" }));
   await damage("a winner row with a lifecycleUid that is not a lifecycle token", () => put({ ...real, lifecycleUid: "bad" }));
