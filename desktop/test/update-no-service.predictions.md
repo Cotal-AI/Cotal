@@ -774,3 +774,43 @@ B10's three. `rows: 13, wrong: []`. Cell A is unchanged from
 Revision 11: `COUNT bridge_no_service rows=23 wrong=0`.
 
 The desktop suite gains no test and keeps its counts.
+
+## Revision 11c: B10's busy hold sends no status read (corrected after a run of the code commit, before its push)
+
+The code commit was run once before it was pushed. B10's busy rows used a sign-in as the hold, and its control
+`no_frame_mark_holds` came out wrong, because that hold makes a status read of its own:
+
+- The space change's refused read sets `ready` false (`main.ts:2154`).
+- So the sign-in takes `if (!ready) { await startService(); await refresh(); … }` (`:2244`). That refresh is refused and
+  marked, and it is made while busy.
+- `observeNoServiceMark` ends the mark on any read made during the window's action (`:221-223`).
+
+So the mark ended before any frame, and the busy row passed for two reasons at once. The mechanism doesn't change. The hold
+does.
+
+### The hold
+
+A held manual update check, `manualUpdateCheck` (`main.ts:2688`):
+
+- It sets `busy = true` (`:2698`) and, with the updater configured, awaits `checkAppUpdates(true)` (`:2705`). That awaits the
+  native `app_update_check` invoke (`:582`), which is not a daemon request.
+- It reads the update policy after the check (`:607`), and only after the invoke returns.
+- While the invoke is held, it sends no status read. Nothing on that path calls `refresh` or sends `status`: `:2698-2705`,
+  then `:576-582`.
+- The harness holds the invoke with `pauseCheck()` (`onboarding.test.ts:164`, `:410`) until `finishCheck()`.
+
+The rows open with an update view configured (`appUpdate: { phase: "current" }`), so the check goes to the native invoke and
+not to `checkRelease` (`:2704`).
+
+### The rows
+
+| Row | Hold | Frame | Expected |
+| --- | --- | --- | --- |
+| `answer_while_busy_clears` | the held manual check | an answering watch frame | right after it, while still busy, "Updated to Cotal 0.214.1." is no longer shown |
+| `answer_while_idle_clears` (control) | none | the same frame | the same |
+| `no_frame_mark_holds` (control) | the held manual check | none | "Updated to Cotal 0.214.1." is still shown |
+
+Each row starts as Revision 11b says (a watch open from a ready read; a space change refused and marked, with Updated shown).
+Each also checks that no `status` request was sent between the hold and its reading.
+
+`rows: 13, wrong: []`. Every other row, cell and count is as Revision 11b says.
