@@ -89,7 +89,7 @@ export interface InboxSnapshot {
 
 /** Wire message ids from one inbox read commit batch; the lists contain no empty or repeated ids and
  *  an id in both inputs appears only in `committedIds`. `committedIds` proves broker acknowledgement.
- *  `handedOverIds` records a confirmed handoff whose copy was no longer buffered, not a broker
+ *  `handedOverIds` records a confirmed handoff of a copy that had already left the buffer, not a broker
  *  acknowledgement, so it may be redelivered after process replacement. */
 export interface ReadCommittedEvent {
   readonly committedIds: readonly string[];
