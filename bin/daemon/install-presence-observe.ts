@@ -8,12 +8,13 @@ import { nativeRun } from "./install-native-run.js";
 import { unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryReceiptLockFile } from "./startup-recovery.js";
 
-/** The presence check's observe-mode reads of one round (install.ts, nativeDaemonPresence): it refuses while another live process
- *  holds the startup-recovery lock, and answers present when the receipt exists. */
+/** The presence check's observe-mode reads of one round (install.ts, nativeDaemonPresence): it answers present when the receipt
+ *  exists, and otherwise refuses while another live process holds the startup-recovery lock. The receipt is read first, so a
+ *  recovery that parks it after that read still holds its lock when the lock is read. */
 export function observedRecoveryOrReceipt(paths: Pick<DaemonPaths, "state">): "present" | undefined {
+  if (lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return "present";
   const recovery = inspectLock(startupRecoveryReceiptLockFile(paths));
   if (recovery.state === "active" && recovery.owner.pid !== process.pid) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
-  if (lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return "present";
   return undefined;
 }
 
@@ -31,7 +32,8 @@ export function managerLoadState(name: string): "absent" | "present" | "unavaila
  *  mode when `observe` is set. Each round ends at the first source that finds something. */
 export function presenceRounds(paths: Pick<DaemonPaths, "state">, name: string, observe: boolean, checkLocks: () => void): "absent" | "present" | "unavailable" {
   let path: string | undefined;
-  /** The locks and recorded intents, then (observing) the receipt, then the unit file: a refusal, present, or undefined. */
+  /** The service-repair lock, the recorded intents and the parked receipt, then (observing) the receipt and the startup-recovery
+   *  lock, then the unit file: a refusal, present, or undefined. */
   const local = (): "present" | undefined => {
     checkLocks();
     if (observe && observedRecoveryOrReceipt(paths)) return "present";
@@ -41,7 +43,8 @@ export function presenceRounds(paths: Pick<DaemonPaths, "state">, name: string, 
     return undefined;
   };
   /** One round. Observing, it asks the user manager's LoadState first and reads `local` after; otherwise, under the caller's
-   *  lock, `local` comes first, as before. The unit directory is asked for once. */
+   *  lock, `local` comes first, as before. The unit directory is asked for once. Why this order is enough is traced in
+   *  desktop/test/update-no-service.predictions.md. */
   const round = (): "absent" | "present" | "unavailable" => {
     if (observe) path ??= join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
     else { const found = local(); if (found) return found; }

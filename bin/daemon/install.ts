@@ -684,10 +684,11 @@ export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daem
  * Read the native registration without creating a unit, including when its receipt was lost. With `observe`, on Linux, it takes
  * no lock and changes nothing: it refuses on a parked receipt instead of restoring it, and refuses while another live process
  * holds the service-repair or startup-recovery lock; a stale lock does not refuse. Each round asks the user manager first, then
- * reads the locks and recorded intents, the receipt and the unit file. Every path that writes the unit or its receipt, or makes
- * the manager learn it, holds one of those locks or leaves the unit file, the receipt or an intent refused here. So an absent
- * answer holds at the moment the last round read service-repair.lock, and a second round still catches a unit the manager
- * learned during the first.
+ * reads service-repair.lock with the recorded intents and the parked receipt, the receipt, the startup-recovery lock and the unit
+ * file. Every path that writes the unit or its receipt, parks the receipt, or makes the manager learn it, holds one of those locks
+ * or leaves the unit file, the receipt or an intent refused here. A change made under service-repair.lock leaves files read after
+ * that lock; a park of the receipt holds the startup-recovery lock, read after the receipt. So an absent answer holds at the moment
+ * the last round read service-repair.lock, and a second round still catches a unit the manager learned during the first.
  */
 export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string, observe = false): "absent" | "present" | "unavailable" {
   if (process.platform !== "linux") {
