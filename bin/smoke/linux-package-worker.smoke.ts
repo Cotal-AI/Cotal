@@ -16,6 +16,9 @@
  *      the named hold, `cotal<TAB>install` when another package is held, and lists that package as `hold` only when no name is asked;
  *  C3  control of the stand-in itself: each selection form answers as labelled: six tabs held and unheld, exit 2 with nothing on
  *      stdout, empty, another package only, cotal twice, cotal with no state;
+ *  C4  control of the stand-in itself: its apt-cache answers only the worker's two whole argument lists. The exact list under the
+ *      pins and the exact list with the pins left out are answered; a list with a third preferences option, one with an extra
+ *      option, and the second list with its two preferences options swapped are each refused with an E: line and exit 100;
  *  W1  RED: a check writes `runs/<INVOCATION_ID>.json`, ended, newer-available, changed no;
  *  W2  RED: without INVOCATION_ID the worker refuses, installs nothing and writes no run file;
  *  W3  RED: with automatic installs off, the plain install unit ends `refused opted-out` at stage check and fetches nothing;
@@ -36,8 +39,9 @@
  *  W16 control: on an rpm package with automatic installs on, a plain install installs once;
  *  W17 RED: on an rpm package with automatic installs off, the plain install unit ends `refused opted-out` and fetches nothing;
  *  W18 control: an argument after the mode selects nothing: the worker installs only its own newest candidate, once;
- *  W19 NOT REACHED here: an APT preferences pin that keeps cotal at its installed version is a hold (see below);
- *  W20 NOT REACHED here: an APT preferences pin for another package refuses nothing (see below);
+ *  W19 control: an APT preferences pin that keeps cotal at its installed version is a hold: the plain install ends `refused held`
+ *      at check and fetches nothing;
+ *  W20 control: an APT preferences pin for another package refuses nothing: the plain install installs once;
  *  W21 RED: an rpm versionlock entry for cotal is a hold: the plain install ends `refused held`;
  *  W22 RED: an rpm `excludepkgs` naming cotal is a hold: the plain install ends `refused held`;
  *  W23 control: an rpm versionlock entry for another package refuses nothing: the plain install installs once;
@@ -169,8 +173,12 @@
  *    and the stand-in answers that with the words DNF5 5.2.17 printed in the real control (a transaction listing cotal, "only
  *    packages excluded by versionlock", "only excluded packages", or "Nothing to do."). The files' paths and forms are only the
  *    stand-in's inputs; the real policy is proven on real DNF5 by the separate control.
- *  - APT pin (W19, W20): NOT REACHED. apt applies a pin when it chooses the candidate, and this rig's apt-cache is a stand-in with
- *    no repository, so apt's own reading cannot be reached here; that part of the product stays held.
+ *  - APT pin (W19, W20): an inert FIXTURE FILE, /etc/apt/preferences.d/cotal-fixture, that the stand-in apt-cache reads, never the
+ *    worker. The worker reads no preferences file: it asks `apt-cache policy cotal` under the system's preferences and again with
+ *    them left out, and the stand-in answers both with the words real APT 2.6.2 and 2.8.4 printed with a signed local repository
+ *    and a real dpkg install (a pin keeping cotal at the installed version names it the candidate at priority 1001; a pin on
+ *    another package changes nothing). The file's path and form are only the stand-in's input; the real reading is proven on
+ *    real APT by the separate control.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
@@ -193,7 +201,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 99;
+const EXPECTED_CELLS = 100;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -209,6 +217,15 @@ candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
 # STANDIN_LATE changes one answer from its second read on: hold or selection-fails (dpkg's selection), pin or policy-fails (APT's
 # policy under the pins), drift or drift-fails (the installed version dpkg-query reports). The first read answers as usual.
 late() { local n; n=$(cat "/run/late-$1" 2>/dev/null || echo 0); echo $((n + 1)) > "/run/late-$1"; (( n >= 1 )); }
+# apt-cache policy cotal as real APT 2.6.2 and 2.8.4 printed it, with cotal <installed> installed and <newest> newer in the
+# updater's repository: pin_policy <candidate> <the installed version's priority> <newest>. The repository line is a stand-in
+# path; the worker reads only the Candidate line. Only the pin fixture answers in this layout; every other cell reads the
+# shorter answer below, as before.
+pin_policy() {
+  printf 'cotal:\n  Installed: %s\n  Candidate: %s\n  Version table:\n' "$installed" "$1"
+  printf '     %s 500\n        500 file:/run/cotal-repo/apt stable/main amd64 Packages\n' "$3"
+  printf ' *** %s %s\n        500 file:/run/cotal-repo/apt stable/main amd64 Packages\n        100 /var/lib/dpkg/status\n' "$installed" "$2"
+}
 case $name in
   dpkg-query)
     if [[ ${"$"}{STANDIN_LATE:-} == drift || ${"$"}{STANDIN_LATE:-} == drift-fails ]] && late query; then
@@ -218,20 +235,57 @@ case $name in
     printf 'installed %s\n' "$installed"; exit 0 ;;
   apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
   apt-cache)
-    [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && exit "${"$"}STANDIN_POLICY_EXIT"
-    if [[ ${"$"}{STANDIN_LATE:-} == pin || ${"$"}{STANDIN_LATE:-} == policy-fails ]] && [[ " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && late policy; then
+    # The worker sends apt-cache exactly two argument lists (package-update): apt_policy_candidate's read under the pins, its
+    # apt_opts then "policy cotal"; and apt_candidate's read with the pins left out, the same apt_opts, then
+    # "-o Dir::Etc::Preferences=/dev/null -o Dir::Etc::PreferencesParts=/dev/null policy cotal". The one part that varies is the
+    # run's scratch folder W, taken here from the call's own Dir::Cache= argument; Dir::State::lists must then be W/lists. The whole
+    # argument list is compared, element by element, with each of the two: equal to the first is the read under the pins, equal to
+    # the second the read with the pins left out. Every other list is refused with an E: line on stderr and exit 100.
+    w='' read=''
+    for arg in "$@"; do [[ $arg == Dir::Cache=* ]] && w=${"$"}{arg#Dir::Cache=}; done
+    base=(-o Dir::Etc::sourcelist=/usr/lib/Cotal/cotal.sources -o Dir::Etc::sourceparts=- -o "Dir::State::lists=$w/lists" -o "Dir::Cache=$w"
+      -o Acquire::AllowInsecureRepositories=false)
+    pins=("${"$"}{base[@]}" policy cotal)
+    off=("${"$"}{base[@]}" -o Dir::Etc::Preferences=/dev/null -o Dir::Etc::PreferencesParts=/dev/null policy cotal)
+    given=("$@")
+    same() { local -n want=$1; (( ${"$"}{#want[@]} == ${"$"}{#given[@]} )) || return 1; local i; for i in "${"$"}{!want[@]}"; do [[ ${"$"}{want[i]} == "${"$"}{given[i]}" ]] || return 1; done; }
+    if [[ -n $w ]] && same pins; then read=pins
+    elif [[ -n $w ]] && same off; then read=off
+    else echo "E: The stand-in answers only the worker's two apt-cache policy argument lists" >&2; exit 100
+    fi
+    [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && $read == pins ]] && exit "${"$"}STANDIN_POLICY_EXIT"
+    if [[ ${"$"}{STANDIN_LATE:-} == pin || ${"$"}{STANDIN_LATE:-} == policy-fails ]] && [[ $read == pins ]] && late policy; then
       [[ $STANDIN_LATE == policy-fails ]] && exit 100
       printf 'cotal:
   Installed: %s
   Candidate: %s
 ' "$installed" "$installed"; exit 0
     fi
+    # An inert fixture pin, read here and never by the worker (W19, W20), and only on the read under the pins; the read with the
+    # pins left out never opens it and answers in the branch below. Real APT was measured with both preferences options and
+    # with neither, under three fixtures: the cotal pin, the pin on another package, and a malformed record. On the read under
+    # the pins, only the two files compared here byte for byte are known: "Package: cotal / Pin: version <installed> /
+    # Pin-Priority: 1001" answers the installed version as the candidate at 1001, and "Package: libother / Pin: version
+    # 0.206.0 / Pin-Priority: 1001" answers the newest. Real APT accepted the malformed record without an error, so the
+    # stand-in does not guess an answer for any other content: by its own rule it refuses it, with an E: line on stderr and
+    # exit 100.
+    if [[ $read == pins && -e /etc/apt/preferences.d/cotal-fixture ]]; then
+      fixture=/etc/apt/preferences.d/cotal-fixture
+      if cmp -s "$fixture" <(printf 'Package: cotal\nPin: version %s\nPin-Priority: 1001\n' "$installed"); then
+        pin_policy "$installed" 1001 "$candidate"
+      elif cmp -s "$fixture" <(printf 'Package: libother\nPin: version 0.206.0\nPin-Priority: 1001\n'); then
+        pin_policy "$candidate" 500 "$candidate"
+      else
+        echo "E: Invalid record in the preferences file $fixture" >&2; exit 100
+      fi
+      exit 0
+    fi
     # With preference pins left out, the candidate is the newest signed version: STANDIN_NEWEST, or the pinned candidate when
     # none is set, so a cell that sets no pin reads both alike.
-    if [[ " $* " == *" policy cotal "* && " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then
+    if [[ $read == off ]]; then
       printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "${"$"}{STANDIN_NEWEST:-$candidate}"; exit 0
     fi
-    [[ " $* " == *" policy cotal "* ]] && { printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0; } ;;
+    printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0 ;;
   apt-get)
     case " $* " in
       *" update "*) exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
@@ -421,6 +475,7 @@ const names = {
   c1: "with automatic installs on, a plain install of a newer candidate installs it once",
   c2: "the stand-in dpkg selection answers exactly hold or install, and a query for cotal never reports another package's hold",
   c3: "each stand-in selection form answers exactly as labelled",
+  c4: "the stand-in apt-cache answers only the worker's two whole policy argument lists, and refuses every other list",
   w1: "a check writes its run file, ended, newer-available, changed no",
   w2: "without INVOCATION_ID the worker installs nothing and writes no run file",
   w3: "with automatic installs off, the plain install unit ends refused opted-out at check and fetches nothing",
@@ -594,6 +649,28 @@ try {
     console.log(`  COUNT stand_in_selection_forms forms=${answers.length} exact=${exact}`);
     return exact === answers.length;
   });
+  inBox(names.c4, box => {
+    // The stand-in itself, run in the box as apt-cache, with W a scratch folder of the box's own.
+    const w = "/run/c4-work";
+    const base = ["-o", "Dir::Etc::sourcelist=/usr/lib/Cotal/cotal.sources", "-o", "Dir::Etc::sourceparts=-", "-o", `Dir::State::lists=${w}/lists`,
+      "-o", `Dir::Cache=${w}`, "-o", "Acquire::AllowInsecureRepositories=false"];
+    const pins = [...base, "policy", "cotal"];
+    const off = [...base, "-o", "Dir::Etc::Preferences=/dev/null", "-o", "Dir::Etc::PreferencesParts=/dev/null", "policy", "cotal"];
+    const ask = (args: readonly string[]) => docker(["exec", box.id, "apt-cache", ...args]);
+    const answer = "cotal:\n  Installed: 0.206.0\n  Candidate: 0.207.0\n";
+    const refused = (r: ReturnType<typeof ask>) => r.status === 100 && r.stdout === "" && /^E: /.test(r.stderr) && r.stderr.trim().split("\n").length === 1;
+    const rows = [
+      ["reader_three_preferences", refused(ask([...base, "-o", "Dir::Etc::Preferences=/dev/null", "-o", "Dir::Etc::PreferencesParts=/dev/null",
+        "-o", "Dir::Etc::Preferences=/etc/apt/preferences", "policy", "cotal"]))],
+      ["extra_option", refused(ask([...base, "-o", "Debug::NoLocking=1", "policy", "cotal"]))],
+      ["off_swapped", refused(ask([...base, "-o", "Dir::Etc::PreferencesParts=/dev/null", "-o", "Dir::Etc::Preferences=/dev/null", "policy", "cotal"]))],
+      ["exact_pins", (r => r.status === 0 && r.stdout === answer)(ask(pins))],
+      ["exact_off", (r => r.status === 0 && r.stdout === answer)(ask(off))],
+    ] as const;
+    const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
+    console.log(`  COUNT stand_in_apt_cache_lists rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
+    return rows.length === 5 && wrong.length === 0;
+  });
   inBox(names.c1, box => {
     const r = work(box, "install", runId());
     line("install_on", r);
@@ -753,9 +830,21 @@ try {
   const installedOnce = (box: Box, id: string, r: Run): boolean =>
     r.status === 0 && count(r.events, "install") === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
   const versionlock = (pkg: string) => `install -d /etc/dnf/plugins && printf '${pkg}-0:0.206.0-1.*\\n' > /etc/dnf/plugins/versionlock.list`;
-  const pinUnreached = "apt applies a pin when it chooses the candidate; this rig's apt-cache is a stand-in with no repository (no network, no signed index), so apt's own reading of the pin cannot be reached here and the pin part of the product stays held";
-  notReached(names.w19, pinUnreached);
-  notReached(names.w20, pinUnreached);
+  /** An inert APT preferences fixture the stand-in apt-cache reads; the worker reads no preferences file. */
+  const aptPin = (pkg: string) => `install -d /etc/apt/preferences.d && printf 'Package: ${pkg}\\nPin: version 0.206.0\\nPin-Priority: 1001\\n' > /etc/apt/preferences.d/cotal-fixture`;
+  for (const [name, setup, expect, label] of [
+    [names.w19, aptPin("cotal"), "held", "install_apt_pin_cotal"],
+    [names.w20, aptPin("libother"), "installed", "install_apt_pin_other"],
+  ] as const) {
+    inBox(name, box => {
+      if (shell(box, setup).status !== 0) return "unreached";
+      const id = runId();
+      const r = work(box, "install", id);
+      line(label, r);
+      if (r.status === null) return "unreached";
+      return expect === "held" ? r.status === 0 && refusedHeld(box, id, r) : installedOnce(box, id, r);
+    });
+  }
   /** Unsupported at check before any dnf call but the version read: one version read, nothing after it, nothing fetched. */
   /** Unsupported at check with exactly `versionReads` version reads and no other dnf call: no lookup, no decision, nothing
    *  fetched or installed. A dnf that is not named dnf5 is refused before its version is read; a dnf5 is read once. */
