@@ -14,6 +14,8 @@ import {
   evaluateAccess,
   type AccessAction,
   type AccessAssignment,
+  type AccessCall,
+  type AccessInstance,
   type AccessBaseGrant,
   type AccessDecision,
   type AccessInput,
@@ -57,9 +59,10 @@ type Space = {
   grants: AccessBaseGrant[];
   checks: Check[];
   plugin: boolean;
+  instances: AccessInstance[];
 };
 
-const space = (): Space => ({ rules: [], assignments: [], people: [], agents: [], grants: [], checks: [], plugin: false });
+const space = (): Space => ({ rules: [], assignments: [], people: [], agents: [], grants: [], checks: [], plugin: false, instances: [] });
 const asPerson = (id: string): AccessPrincipal => ({ kind: "person", id });
 const asAgent = (agentUid: string): AccessPrincipal => ({ kind: "agent", agentUid });
 const channel = (id: string): AccessObject => ({ kind: "channel", id });
@@ -136,7 +139,7 @@ function inputOf(s: Space): AccessInput {
   return loose({
     rules: s.rules, assignments: s.assignments, people: s.people, agents: [], grants: s.grants, queries: s.checks.map(c => c.query),
     pluginChannelsEnabled: s.plugin,
-  }, { agents: s.agents });
+  }, { agents: s.agents, ...(s.instances.length > 0 ? { instances: s.instances } : {}) });
 }
 
 /** A record with fields its type does not allow, so a malformed one can be fed to the evaluator without a cast. */
@@ -184,9 +187,10 @@ function sub<T>(label: string, body: () => T): T {
 
 function queryText(query: AccessQuery): string {
   const { subject, object } = query;
+  const action = typeof query.action === "string" ? query.action : `call ${query.action.call.join(",")} on ${short(query.action.instanceId)}`;
   const who = subject.kind === "person" ? `person ${short(subject.id)}` : `agent ${short(subject.agentUid)}`;
   const target = object.kind === "channel" ? object.id : `${object.kind} ${typeof object.id === "string" ? short(object.id) : JSON.stringify(object.id)}`;
-  return `${who} ${query.action} ${target}`;
+  return `${who} ${action} ${target}`;
 }
 
 /** Evaluate the space, pin every decision and the count, and return the count checked. */
@@ -1933,7 +1937,302 @@ pair("R6-15", "the same retired record carrying its chain lets the child be deri
 cell("E33 the queries are read once: a getter that answers differently the second time changes nothing", e33Cell);
 pair("E33", "the same getter whose first read is no array is refused on that read", e33Pair);
 
-const CELLS = 123;
+type Endpoint = readonly [name: string, owner: string];
+
+const instanceToken = (): string => nextToken("i");
+const endpointObject = (id: Endpoint): AccessObject => ({ kind: "endpoint", id });
+const callOf = (endpoint: Endpoint, instanceId: string, ...call: string[]): AccessCall => ({ call, endpoint, instanceId });
+
+/** A call rule over one endpoint instance, written by `author` for the agent `who`. */
+function callRule(s: Space, who: string, author: string, endpoint: Endpoint, instanceId: string, commands: readonly string[], effect: "may" | "may-not"): void {
+  rule(s, { who: { kind: "agent", id: who }, action: callOf(endpoint, instanceId, ...commands), which: { kind: "endpoint", id: endpoint }, effect, author: asPerson(author), authorOwner: author });
+}
+
+function askCall(s: Space, uid: string, endpoint: Endpoint, instanceId: string, command: string, reason: AccessReason): void {
+  want(s, asAgent(uid), callOf(endpoint, instanceId, command), endpointObject(endpoint), reason);
+}
+
+/** A forbid on one command of one instance, a grant over two commands of it, a grant on another instance, and an endpoint nobody registered. */
+function e34Forbid(forbid = true): Space {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob], other: Endpoint = ["acme.other", bob];
+  const f = instanceToken(), g = instanceToken(), o = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run", "list"] }, { endpoint: jobs, instanceId: g, commands: ["run"] }, { endpoint: other, instanceId: o, commands: ["run"] });
+  callRule(s, ag, bob, jobs, f, ["run", "list"], "may");
+  callRule(s, ag, bob, jobs, g, ["run"], "may");
+  if (forbid) callRule(s, ag, bob, jobs, f, ["run"], "may-not");
+  askCall(s, ag, jobs, f, "run", forbid ? "forbidden" : "granted");
+  askCall(s, ag, jobs, f, "list", "granted");
+  askCall(s, ag, jobs, g, "run", "granted");
+  askCall(s, ag, jobs, f, "stat", "ungranted");
+  askCall(s, ag, other, o, "run", "ungranted");
+  return s;
+}
+
+/** A grant holds only for a registered instance whose current contract lists the command; a forbid stands for an instance nobody registered. */
+function e35Registered(wide = false): Space {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken(), u = instanceToken(), v = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: wide ? ["run", "list"] : ["run"] });
+  if (wide) s.instances.push({ endpoint: jobs, instanceId: v, commands: ["run"] });
+  callRule(s, ag, bob, jobs, f, ["run", "list"], "may");
+  callRule(s, ag, bob, jobs, u, ["run"], "may");
+  callRule(s, ag, bob, jobs, u, ["run"], "may-not");
+  callRule(s, ag, bob, jobs, v, ["run"], "may");
+  askCall(s, ag, jobs, f, "run", "granted");
+  askCall(s, ag, jobs, f, "list", wide ? "granted" : "ungranted");
+  askCall(s, ag, jobs, u, "run", "forbidden");
+  askCall(s, ag, jobs, v, "run", wide ? "granted" : "ungranted");
+  return s;
+}
+
+/** The same rules with no registered instance at all: no grant holds, and the forbid still stands. */
+function e35Absent(): Space {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken(), u = instanceToken();
+  callRule(s, ag, bob, jobs, f, ["run"], "may");
+  callRule(s, ag, bob, jobs, u, ["run"], "may-not");
+  askCall(s, ag, jobs, f, "run", "ungranted");
+  askCall(s, ag, jobs, u, "run", "forbidden");
+  return s;
+}
+
+/** A standing grant of calls on one instance: the access a holder has without owning the service. */
+function holdCall(s: Space, who: AccessPrincipal, endpoint: Endpoint, instanceId: string, ...commands: string[]): void {
+  s.grants.push({ source: "standing", principal: who, action: callOf(endpoint, instanceId, ...commands), which: { kind: "endpoint", id: endpoint } });
+}
+
+/**
+ * SPEC 15.3: "For a `call` grant on the author's own service, proved ownership of the service instance counts as holding the concrete call access,
+ * so the author needs no separate caller grant, and the requirement on the person the subject acts for does not apply." Only the proved owner
+ * has that: SPEC 15.2 says "Ownership of the calling agent, membership, space ownership, and possession of a callable command do not supply service
+ * owner authority." Carol holds the command on both instances and still supplies nothing; a forbid needs no ownership. `carolOwns` makes the
+ * fourth rule's endpoint hers, the control where her own grant supplies.
+ */
+function e36Owner(carolOwns = false): Space {
+  const s = space();
+  const bob = member(s), carol = member(s);
+  const agB = agent(s, bob), agC = agent(s, carol), agD = agent(s, carol);
+  const jobs: Endpoint = ["acme.jobs", bob], mine: Endpoint = ["acme.mine", carolOwns ? carol : bob];
+  const f = instanceToken(), m = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run"] }, { endpoint: mine, instanceId: m, commands: ["run"] });
+  holdCall(s, asPerson(carol), jobs, f, "run");
+  holdCall(s, asPerson(carol), mine, m, "run");
+  callRule(s, agB, bob, jobs, f, ["run"], "may");
+  callRule(s, agC, carol, jobs, f, ["run"], "may");
+  callRule(s, agD, carol, jobs, f, ["run"], "may-not");
+  callRule(s, agC, carol, mine, m, ["run"], "may");
+  askCall(s, agB, jobs, f, "run", "granted");
+  askCall(s, agC, jobs, f, "run", "ungranted");
+  askCall(s, agD, jobs, f, "run", "forbidden");
+  askCall(s, agC, mine, m, "run", carolOwns ? "granted" : "ungranted");
+  return s;
+}
+
+/** An agent author under the service owner is no proved owner: it supplies a call grant only as a holder of the access, as any other author does. */
+function e36Agent(holds = false): Space {
+  const s = space();
+  const bob = member(s);
+  const author = agent(s, bob), target = agent(s, bob), other = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run"] });
+  if (holds) {
+    holdCall(s, asPerson(bob), jobs, f, "run");
+    holdCall(s, asAgent(author), jobs, f, "run");
+  }
+  rule(s, { who: { kind: "agent", id: target }, action: callOf(jobs, f, "run"), which: { kind: "endpoint", id: jobs }, effect: "may", author: asAgent(author), authorOwner: bob });
+  callRule(s, other, bob, jobs, f, ["run"], "may");
+  askCall(s, target, jobs, f, "run", holds ? "granted" : "ungranted");
+  askCall(s, other, jobs, f, "run", "granted");
+  return s;
+}
+
+/** One endpoint's tag-selected `who`, tag-selected `which` and `same` grants, with every tag written by `by` (the owner himself when it is absent). */
+function e37Side(s: Space, bob: string, name: string, by: AccessPrincipal | undefined, reason: AccessReason): void {
+  const ep: Endpoint = [name, bob];
+  const t1 = agent(s, bob), t2 = agent(s, bob), t3 = agent(s, bob);
+  const f = instanceToken(), g = instanceToken(), h = instanceToken();
+  s.instances.push({ endpoint: ep, instanceId: f, commands: ["run"] }, { endpoint: ep, instanceId: g, commands: ["run"] }, { endpoint: ep, instanceId: h, commands: ["run"] });
+  tag(s, agentObject(t1), "role:worker", bob, by);
+  tag(s, endpointObject(ep), "tier:prod", bob, by);
+  tag(s, agentObject(t3), "project:red", bob, by);
+  tag(s, endpointObject(ep), "project:red", bob, by);
+  const base = { effect: "may", author: asPerson(bob), authorOwner: bob } as const;
+  rule(s, { ...base, who: { kind: "agent", tags: ["role:worker"] }, action: callOf(ep, f, "run"), which: { kind: "endpoint", id: ep } });
+  rule(s, { ...base, who: { kind: "agent", id: t2 }, action: callOf(ep, g, "run"), which: { kind: "endpoint", tags: ["tier:prod"] } });
+  rule(s, { ...base, who: { kind: "agent", id: t3 }, action: callOf(ep, h, "run"), which: { kind: "endpoint", id: ep }, same: ["project"] });
+  askCall(s, t1, ep, f, "run", reason);
+  askCall(s, t2, ep, g, "run", reason);
+  askCall(s, t3, ep, h, "run", reason);
+}
+
+/** SPEC 15.3: the tags a call grant reads must be written by someone who holds the access, and the owner's own assignments count. His agent holds nothing, so what it wrote does not. */
+function e37Tags(): Space {
+  const s = space();
+  const bob = member(s);
+  const scribe = agent(s, bob);
+  e37Side(s, bob, "acme.jobs", undefined, "granted");
+  e37Side(s, bob, "acme.jobx", asAgent(scribe), "ungranted");
+  return s;
+}
+
+/** SPEC 15.1: "A retired author holds no access and its grants supply none." The owner's agent holds the grant only while its owner is a member. */
+function e38Retired(retired = true): Space {
+  const s = space();
+  const bob = member(s, { active: !retired });
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run"] });
+  callRule(s, ag, bob, jobs, f, ["run"], "may");
+  askCall(s, ag, jobs, f, "run", retired ? "ungranted" : "granted");
+  return s;
+}
+
+/** An agent author that holds the access supplies its grant only while its identity record is live. */
+function e38RetiredAgent(retired = true): Space {
+  const s = space();
+  const bob = member(s);
+  const author = agent(s, bob, { active: !retired }), target = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run"] });
+  holdCall(s, asPerson(bob), jobs, f, "run");
+  holdCall(s, asAgent(author), jobs, f, "run");
+  rule(s, { who: { kind: "agent", id: target }, action: callOf(jobs, f, "run"), which: { kind: "endpoint", id: jobs }, effect: "may", author: asAgent(author), authorOwner: bob });
+  askCall(s, target, jobs, f, "run", retired ? "ungranted" : "granted");
+  return s;
+}
+
+/** SPEC 15.3 caps a call grant against the same effective access, forbids included: an owner forbidden `run` supplies none. A forbid on another command leaves him whole. */
+function e38Forbidden(forbid = true): Space {
+  const s = space();
+  const alice = member(s, { spaceOwner: true }), bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run", "list"] });
+  callRule(s, ag, bob, jobs, f, ["run", "list"], "may");
+  rule(s, { who: { kind: "person", id: bob }, action: callOf(jobs, f, forbid ? "run" : "stat"), which: { kind: "endpoint", id: jobs }, effect: "may-not", author: asPerson(alice), authorOwner: alice, spaceOwner: true, spaceOwnerTags: false });
+  askCall(s, ag, jobs, f, "run", forbid ? "ungranted" : "granted");
+  askCall(s, ag, jobs, f, "list", "granted");
+  return s;
+}
+
+/** SPEC 15.1: `spaceOwnerTags` is always false on a call grant, and a space owner may write a call forbid that reads co-owners' tags. Dora, a co-owner, tags the agent; the forbid sees it only when the flag is true. */
+function e39Forbid(flag = true): Space {
+  const s = space();
+  const alice = member(s, { spaceOwner: true }), dora = member(s, { spaceOwner: true }), bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run"] });
+  callRule(s, ag, bob, jobs, f, ["run"], "may");
+  tag(s, agentObject(ag), "quarantined", dora);
+  rule(s, { who: { kind: "agent", tags: ["quarantined"] }, action: callOf(jobs, f, "run"), which: { kind: "endpoint", id: jobs }, effect: "may-not", author: asPerson(alice), authorOwner: alice, spaceOwner: true, spaceOwnerTags: flag });
+  askCall(s, ag, jobs, f, "run", flag ? "forbidden" : "granted");
+  return s;
+}
+
+function e39Refused(): number {
+  const s = e39Forbid(true);
+  const asGrant = { ...s.rules[1], id: "b".repeat(32), effect: "may" };
+  failsClosed(s, { rules: [asGrant] }, /^unreadable-rule: record \d+: a call grant carries no space owner tags$/, "a call grant carrying spaceOwnerTags true is refused beside the forbid that carries it");
+  return 0;
+}
+
+type Both = { readonly s: Space; readonly both: AccessQuery };
+
+/** SPEC 15.1: "Each command is evaluated as its own decision", so a query names one and a list is unreadable. A forbid on one command and two grants of one each decide per command. */
+function e40(split: boolean): Both {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run", "list"] });
+  if (split) {
+    callRule(s, ag, bob, jobs, f, ["run"], "may");
+    callRule(s, ag, bob, jobs, f, ["list"], "may");
+  } else {
+    callRule(s, ag, bob, jobs, f, ["run", "list"], "may");
+    callRule(s, ag, bob, jobs, f, ["run"], "may-not");
+  }
+  askCall(s, ag, jobs, f, "run", split ? "granted" : "forbidden");
+  askCall(s, ag, jobs, f, "list", "granted");
+  return { s, both: { subject: asAgent(ag), action: callOf(jobs, f, "run", "list"), object: endpointObject(jobs) } };
+}
+
+function e40Cell(): number {
+  return [false, true].reduce((checked, split) => {
+    const { s, both } = e40(split);
+    const counted = sub(split ? "split grants" : "a forbid on one command", () => settle(s, 2));
+    failsClosed(s, { queries: [both] }, /^unreadable-query: a call query names one command$/, `${split ? "split grants" : "a forbid on one command"}: a query naming both commands is refused`);
+    return checked + counted;
+  }, 0);
+}
+
+/** One contract is registered for each endpoint instance. Two rows of one are refused, never merged into the union of their commands. */
+function e41Instances(twice: boolean): Space {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken(), g = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run"] }, { endpoint: jobs, instanceId: twice ? f : g, commands: ["list"] });
+  callRule(s, ag, bob, jobs, f, ["run", "list"], "may");
+  askCall(s, ag, jobs, f, "run", "granted");
+  askCall(s, ag, jobs, f, "list", "ungranted");
+  return s;
+}
+
+/** A call grant names the endpoint it calls, as a call rule does. */
+function e41Grant(): { s: Space; wrong: AccessBaseGrant } {
+  const s = space();
+  const bob = member(s);
+  const ag = agent(s, bob);
+  const jobs: Endpoint = ["acme.jobs", bob];
+  const f = instanceToken();
+  s.instances.push({ endpoint: jobs, instanceId: f, commands: ["run"] });
+  const good: AccessBaseGrant = { source: "standing", principal: asAgent(ag), action: callOf(jobs, f, "run"), which: { kind: "endpoint", id: jobs } };
+  s.grants.push(good);
+  askCall(s, ag, jobs, f, "run", "granted");
+  return { s, wrong: { ...good, which: { kind: "endpoint", id: ["acme.other", bob] } } };
+}
+
+function e41Cell(): number {
+  const checked = sub("distinct instances", () => settle(e41Instances(false), 2));
+  inner("two rows of one instance are refused as a failed precondition", () =>
+    assert.throws(() => evaluateAccess(inputOf(e41Instances(true))), { name: "EpEnvelopeError", code: "failed-precondition", message: /^unreadable-instance: the instance i[a-z2-7]{26} of acme\.jobs is registered twice$/ }));
+  const { s, wrong } = e41Grant();
+  const grants = sub("a grant on its own endpoint", () => settle(s, 1));
+  failsClosed(s, { grants: [wrong] }, /^unreadable-grant: record \d+: which: a call grant names the endpoint it calls$/, "a grant whose which names another endpoint is refused");
+  return checked + grants;
+}
+
+cell("E34 a call forbid refuses its command on its instance and nothing else", () => settle(e34Forbid(), 5));
+pair("E34a", "the same input without the forbid grants the command", () => nearMiss(e34Forbid(), e34Forbid(false), 5, [0]));
+cell("E35 a call grant needs a registered instance whose contract lists the command, and a forbid does not", () => settle(e35Registered(), 4) + settle(e35Absent(), 2));
+pair("E35a", "the instances registered with the command listed grant it", () => nearMiss(e35Registered(), e35Registered(true), 4, [1, 3]));
+cell("E36 a call grant needs the proved service owner as its writer: holding the command or owning the calling agent supplies none, and a forbid needs no ownership", () => settle(e36Owner(), 4) + settle(e36Agent(), 2));
+pair("E36a", "the same grant on a service its writer owns holds, and an agent author that holds the access supplies it", () => nearMiss(e36Owner(), e36Owner(true), 4, [3]) + nearMiss(e36Agent(), e36Agent(true), 2, [0]));
+cell("E37 a call grant reads the tags the service owner wrote himself, and none written by a writer that holds nothing", () => settle(e37Tags(), 6));
+cell("E38 a retired author, a retired agent author and an owner forbidden the command supply no call grant, and a live unforbidden owner does", () =>
+  nearMiss(e38Retired(), e38Retired(false), 1, [0]) + nearMiss(e38RetiredAgent(), e38RetiredAgent(false), 1, [0]) + nearMiss(e38Forbidden(), e38Forbidden(false), 2, [0]));
+cell("E39 a space owner's call forbid may carry spaceOwnerTags and reads a co-owner's tag, and a call grant carrying it is refused", () => nearMiss(e39Forbid(), e39Forbid(false), 1, [0]) + e39Refused());
+cell("E40 a call query names one command: a list is refused, and each command decides on its own", e40Cell);
+cell("E41 one contract for each endpoint instance, and a call grant names the endpoint it calls", e41Cell);
+
+const CELLS = 134;
 const PER_LINE = 4;
 const MAX_LINE = 300;
 

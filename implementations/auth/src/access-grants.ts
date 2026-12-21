@@ -1,4 +1,5 @@
 import { patternCovers } from "@cotal-ai/core";
+import { actionCovers, actionKey, isCall, isRegistered } from "./access-call.js";
 import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule, AccessSelector } from "./access-evaluator.js";
 import {
   forbids, forbidsOver, isLive, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
@@ -36,20 +37,37 @@ export function supplyingGrants(records: Records, holds: Holds, who: AccessPrinc
   if (!isLive(records, who)) return [];
   const key = principalKey(who);
   return records.grants.filter(grant =>
-    grant.action === action && principalKey(grant.principal) === key
+    actionCovers(grant.action, action) && principalKey(grant.principal) === key
     && (grant.source === "standing" || (ownerIsMember(records, who) && spawnerHolds(records, holds, who))));
+}
+
+/**
+ * Does `person` prove ownership of the service instance a `call` rule grants? SPEC 15.3: "For a `call`
+ * grant on the author's own service, proved ownership of the service instance counts as holding the
+ * concrete call access, so the author needs no separate caller grant, and the requirement on the
+ * person the subject acts for does not apply." Only the person whose key is the endpoint owner proves
+ * it, and only while that person is a live member and no forbid stops them calling this command.
+ */
+function provesOwnership(records: Records, rule: AccessRule, person: AccessPrincipal, action: AccessAction): boolean {
+  if (!isCall(rule.action) || !isCall(action) || person.kind !== "person" || person.id !== rule.action.endpoint[1]) return false;
+  return isLive(records, person) && !forbids(records, person, action, { kind: "endpoint", id: action.endpoint });
+}
+
+/** SPEC 15.2: "A `call` grant needs the writer to act as the proved owner of the targeted service instance". A writer acting for anyone else supplies none, whatever access they hold. */
+function writtenForOwner(rule: AccessRule): boolean {
+  return !isCall(rule.action) || rule.authorOwner === rule.action.endpoint[1];
 }
 
 /** The rules that give `who` the action wherever their `which` and `same` reach: the author, the owner and each tag writer must hold it, and the author must not be forbidden `access` over `who`. */
 export function supplyingRules(records: Records, holds: Holds, who: AccessPrincipal, action: AccessAction, tagHolds: Holds = holds): Supplier[] {
   if (!isLive(records, who)) return [];
   const ownerHeld = who.kind === "person" || holds({ kind: "person", id: ownerOf(records, who) });
-  if (!ownerHeld) return [];
   return records.rules.flatMap((rule): Supplier[] => {
-    if (rule.effect !== "may" || rule.action !== action || !holds(rule.author)) return [];
+    if (rule.effect !== "may" || !actionCovers(rule.action, action) || !writtenForOwner(rule)) return [];
+    if (!provesOwnership(records, rule, rule.author, action) && !(ownerHeld && holds(rule.author))) return [];
     if (forbids(records, rule.author, "access", principalObject(who))) return [];
     const readable = readableBy(records, rule);
-    const eligible: Eligible = assignment => readable(assignment) && tagHolds(assignment.addedBy);
+    const eligible: Eligible = assignment => readable(assignment) && (provesOwnership(records, rule, assignment.addedBy, action) || tagHolds(assignment.addedBy));
     return whoMatches(records, rule, who, eligible) ? [{ rule, eligible }] : [];
   });
 }
@@ -95,9 +113,14 @@ const found = new WeakMap<Records, Map<string, ReadonlySet<string>>>();
 export function holders(records: Records, action: AccessAction, object: AccessObject): ReadonlySet<string> {
   const memo = found.get(records) ?? new Map<string, ReadonlySet<string>>();
   found.set(records, memo);
-  const key = `${action} ${objectKey(object)}`;
+  const key = `${actionKey(action)} ${objectKey(object)}`;
   const known = memo.get(key);
   if (known !== undefined) return known;
+  if (isCall(action) && !isRegistered(records.instances, action)) {
+    const none: ReadonlySet<string> = new Set();
+    memo.set(key, none);
+    return none;
+  }
   const candidates = everyone(records).filter(who => !forbids(records, who, action, object));
   const held = fixpoint(candidates, (who, holds) => baseGrant(records, holds, who, action, object) || ruleSupplies(records, holds, who, action, object),
     () => records.observe?.("holders", action, object));

@@ -1,6 +1,7 @@
 import { channelInAllow, patternsOverlap } from "@cotal-ai/core";
+import { actionCovers } from "./access-call.js";
 import type {
-  AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessObject, AccessPerson, AccessPrincipal, AccessRule, AccessSelector,
+  AccessAction, AccessAgent, AccessAssignment, AccessBaseGrant, AccessEntry, AccessInstance, AccessObject, AccessPerson, AccessPrincipal, AccessRule, AccessSelector,
 } from "./access-evaluator.js";
 
 /** Told once for each fixpoint a decision runs, with the action and object it decides. */
@@ -14,6 +15,7 @@ export type Records = {
   readonly people: ReadonlyMap<string, AccessPerson>;
   readonly agents: ReadonlyMap<string, AccessAgent>;
   readonly grants: readonly AccessBaseGrant[];
+  readonly instances: readonly AccessInstance[];
   /** Whether the space routes plugin channels (SPEC 7.1), so that a chat pattern never covers `ext.<plugin>.*`. */
   readonly pluginChannelsEnabled: boolean;
 };
@@ -148,7 +150,7 @@ export type ForbidRule = { readonly rule: AccessRule; readonly reached: readonly
 
 export function forbidRules(records: Records, subject: AccessPrincipal, action: AccessAction): ForbidRule[] {
   const reached = reachedBy(records, subject).filter(who => !exemptOwner(records, who, action));
-  return records.rules.filter(rule => rule.effect === "may-not" && rule.action === action).map(rule => ({ rule, reached }));
+  return records.rules.filter(rule => rule.effect === "may-not" && actionCovers(rule.action, action)).map(rule => ({ rule, reached }));
 }
 
 /** Does the forbid's who side match any entity it is tested against? */

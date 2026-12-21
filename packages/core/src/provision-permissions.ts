@@ -1,6 +1,7 @@
 import { spaceQuiescenceReaderGrants } from "./space-quiescence-resources.js";
 import { eventPayloadStream, eventPayloadSubject } from "./event-payloads.js";
 import { channelPolicy, routesClearOf, routesNotCovered } from "./channel-policy.js";
+import { lowerCallForbids } from "./call-forbid.js";
 import { observerPermissions } from "./provision-observer-permissions.js";
 import { spacePrefix, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
@@ -180,6 +181,10 @@ export function taskRoles(role: string | undefined, capabilities: readonly strin
 /** The profiles whose credential carries caller rails, and can therefore be minted as an
  *  issuance (SPEC 13.15). Everything else is infrastructure or a one-shot with no rail to bind. */
 const ISSUABLE_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["agent", "control-caller-privileged", "control-caller-admin", "deployer", "manager-caller"]);
+/** The profiles whose credential holds endpoint request rows, issuable or not, and so the only ones a `call` forbid can lower into (SPEC 15.4). The six besides the issuable ones hold them for fixed endpoints only, and the channel purger holds its row with its listing generation, so a purger minted without one refuses the input. */
+const CALLER_RAIL_PROFILES: ReadonlySet<Profile> = new Set<Profile>([
+  ...ISSUABLE_PROFILES, "channel-purger", "teardown", "retirement-requester", "environment-bootstrap", "environment-manager-executor", "run-mediator",
+]);
 /** The operator instruments: the only profiles issued with no source and no presence key of their own. */
 const INSTRUMENT_PROFILES: ReadonlySet<Profile> = new Set<Profile>(["control-caller-privileged", "control-caller-admin", "deployer"]);
 
@@ -220,10 +225,16 @@ export function permissionsFor(
   pr: MintPrincipal,
   opts: MintOpts,
 ): Record<string, unknown> {
-  return withLegacyPluginChannelDeny(space, profilePermissions(profile, space, pr, opts, "not-activated"), opts.pluginChannelsEnabled);
+  return loweredPermissions(profile, space, pr, opts, "not-activated");
 }
 
 export type SeeActivation = "not-activated" | "activated";
+
+function loweredPermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts, seeActivation: SeeActivation): Record<string, unknown> {
+  const built = profilePermissions(profile, space, pr, opts, seeActivation);
+  const lowered = opts.callForbids === undefined ? built : lowerCallForbids(space, built, opts.callForbids);
+  return withLegacyPluginChannelDeny(space, lowered, opts.pluginChannelsEnabled);
+}
 
 /** Projects the permissions to sign. Unlike an incumbent projection, a mint must decide `see`. */
 export function mintPermissionsFor(
@@ -235,7 +246,7 @@ export function mintPermissionsFor(
   const { seeActivation } = opts;
   if (seeActivation !== "not-activated" && seeActivation !== "activated")
     throw new Error("mintPermissionsFor: explicit seeActivation is required");
-  return withLegacyPluginChannelDeny(space, profilePermissions(profile, space, pr, opts, seeActivation), opts.pluginChannelsEnabled);
+  return loweredPermissions(profile, space, pr, opts, seeActivation);
 }
 
 function agentResolveGeneration(opts: MintOpts): string {
@@ -299,6 +310,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     for (const input of AGENT_CHANNEL_POLICY)
       if (opts[input] !== undefined)
         throw new Error(`permissionsFor: ${input} is agent channel policy and "${profile}" mints no channel rows, so it would be dropped (SPEC 15.4)`);
+  if (opts.callForbids !== undefined && (!CALLER_RAIL_PROFILES.has(profile) || (profile === "channel-purger" && !opts.listing)))
+    throw new Error(`permissionsFor: callForbids lowers a credential's caller rails and "${profile}" holds none${profile === "channel-purger" ? " without a listing generation" : ""}, so it would be dropped (SPEC 15.4)`);
   if (opts.governedRead !== undefined && profile !== "observer" && profile !== "admin")
     throw new Error(`permissionsFor: governedRead is the observer and admin read policy and "${profile}" mints no governed rows, so it would be dropped (SPEC 15.4)`);
   if (isEnvironmentManagerProfile(profile)) return environmentManagerPermissions(profile, space, pr, opts.environmentManager);
