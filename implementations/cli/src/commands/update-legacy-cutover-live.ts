@@ -27,7 +27,6 @@ import {
   readMaintenanceJournal,
   readNatsInfoGreeting,
   readPidfile,
-  readProcessRecord,
   resolveControlTarget,
   verifyIdentityPin,
   localProcessPath,
@@ -344,76 +343,55 @@ function stackDeliveryMember(
   return { definition, instance };
 }
 
-/** What the plain delivery pid record beside a journal member shows, read the way the delivery
- *  adapter's own launch reads it: the same `readPidfile` plus `readProcessRecord` pair, and the same
- *  treatment of an empty record, which `readProcessRecord` calls `absent` while the launch refuses
- *  it. One read, taken before anything is stopped, decides both whether a daemon was serving and
- *  whether the fence may touch this stack at all.
- *
- *  `ours` is `alive`: a live pid whose command line read as this component's, or one whose command
- *  line could not be read at all, which `pid.ts` keeps trusted rather than demoting on a failed
- *  read. Here that means a live pid we cannot identify counts as a serving daemon, so the fence
- *  starts delivery again afterwards rather than leaving the stack without one.
- *
- *  `dead` keeps its record: there is a file to clear once the member is stopped. `absent` has
- *  nothing behind it and nothing to clear. Anything else is a record the member could not be
- *  launched over either, because the adapter's own launch refuses exactly these. */
-function readPlainDelivery(ctx: { root: string; space: string }): { kind: "absent" | "dead" | "ours" | "blocked"; path: string; state: string } {
-  const path = localProcessPath(DELIVERY_PROCESS.pidFile, ctx);
-  const raw = readPidfile(path);
-  const state = readProcessRecord(path, DELIVERY_PROCESS.isOwnCommand!).state;
-  if (raw === "") return { kind: "blocked", path, state: "empty" };
-  if (state === "absent" || state === "dead") return { kind: state, path, state };
-  return { kind: state === "alive" ? "ours" : "blocked", path, state };
-}
-
 /** The Plane-3 fence for a stack whose journal names a delivery member. `ensureDelivery` is never
- *  called here: the controller owns this daemon, so the controller stops and starts it.
+ *  called here: the controller owns this daemon, so the controller stops and starts it. Which of
+ *  the two branches below runs is decided by what the member's process shows, and each branch has
+ *  exactly one call that may signal a process.
  *
- *  The plain record beside the member is read FIRST, before anything stops. A record that is
- *  neither absent, nor a dead record, nor this folder's own running daemon refuses here: the member
- *  could not be launched over it afterwards either, so stopping the member first would leave
- *  delivery down with no way to bring it back.
+ *  BRANCH A, THE MEMBER'S PROCESS IS RUNNING, is every healthy cut. The daemon writes its own pid
+ *  into the plain record (`recordDeliveryPid` in the delivery package) and the controller records
+ *  that same child pid, so in a healthy stack that record is either absent or names the member's
+ *  pid. A record naming anything else, an empty one included, may front a second delivery daemon
+ *  serving beside this one, so the cut refuses before it stops anything. One pidfile read decides
+ *  that: nothing probes liveness and nothing reads the path twice. The member is then stopped
+ *  through the controller, and nothing else here is signalled, because the record left behind is
+ *  the member's own and the adapter's launch starts over an absent or a dead record.
  *
- *  Only two things count as a daemon that was serving: the member's process observed running, or
- *  that plain record read as our own live daemon. The existence of a record counts for nothing; a
- *  dead pidfile beside a dead member is a husk, and treating it as evidence would have a cut start
- *  a daemon the folder was not running.
+ *  BRANCH B, THE MEMBER'S PROCESS IS NOT RUNNING. The controller stop runs first: for a process
+ *  observed gone it signals nothing and settles the record, and for anything it cannot establish it
+ *  throws, with nothing stopped at that point. A plain record beside such a member belongs to a
+ *  daemon outside the controller, the one an earlier release's cut started or a husk its crash
+ *  left, so the local stop clears it. That call applies its own identity checks, the creation pin
+ *  included, and it is the only thing that signals here; its errors escape as they are, and this
+ *  fence adds no claim of its own to them.
  *
- *  The member's stop runs whatever its process shows. For a process observed gone it returns and
- *  settles the record to `stopped`; for a foreign or unreadable one, or an exit it cannot establish,
- *  it throws, and those throws escape before the second stop. The plain record is then cleared
- *  through the local stop: that record is the daemon an earlier release's cut started outside the
- *  controller, or a husk its crash left. After the preflight, a throw from that second stop means
- *  the record changed underneath the fence, and by then the member IS stopped, so the error says so
- *  instead of reading as a cut where nothing happened. No restart is attempted there: it would be
- *  refused over the same record.
+ *  Branch B's release follows the plain path's own rule, now through the controller: a plain record
+ *  means the cut clears it and starts the member, and no plain record means the cut starts nothing.
+ *  The fence does not know whether a daemon was actually serving, and nothing here claims it does.
  *
- *  The release starts the member's own instance again, so the record names the process that serves
- *  and the daemon keeps the credential its recorded definition names. A fence that found nothing
- *  serving hands back a no-op release: a cut does not start a daemon this folder was not running. */
+ *  Either release starts the member's own instance, so the stack's record names the process that
+ *  serves and the daemon keeps the credential its recorded definition names. */
 async function fenceControllerDelivery(
   root: string,
   space: string,
   member: { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot },
 ): Promise<() => Promise<void>> {
   const ctx = { root, space };
-  const plain = readPlainDelivery(ctx);
-  if (plain.kind === "blocked")
-    throw new CommandFailure("refused", "CONFLICT", `the plain delivery record at ${plain.path} is ${plain.state}, so it is neither absent, a dead record nor this folder's own delivery daemon, and the stack's delivery member ${member.instance.name} could not be started again over it; nothing was stopped`, {
-      target: { space, definition: STACK_DEFINITION.delivery, instance: member.instance.name, path: plain.path, state: plain.state },
-    });
-  const wasServing = observeServiceProcess(member.instance.record.value) === "running" || plain.kind === "ours";
-  await stopProcessService(member.definition, member.instance);
-  try {
-    if (processRecorded(DELIVERY_PROCESS, ctx)) await stopLocalProcess(DELIVERY_PROCESS, ctx);
-  } catch (error) {
-    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the stack's delivery member ${member.instance.name} was stopped and is not running, and the plain delivery record at ${plain.path} beside it could not be cleared: ${error instanceof Error ? error.message : String(error)}`, {
-      target: { space, definition: STACK_DEFINITION.delivery, instance: member.instance.name, path: plain.path },
-    });
+  const release = async (): Promise<void> => { await startProcessService(member.definition, { instance: member.instance.name }); };
+  if (observeServiceProcess(member.instance.record.value) === "running") {
+    const path = localProcessPath(DELIVERY_PROCESS.pidFile, ctx);
+    const recorded = readPidfile(path);
+    if (recorded !== undefined && recorded !== String(member.instance.record.value.process?.pid))
+      throw new CommandFailure("refused", "CONFLICT", `the plain delivery record at ${path} does not name the stack's running delivery member ${member.instance.name}, so another delivery daemon may be serving beside it; nothing was stopped`, {
+        target: { space, definition: STACK_DEFINITION.delivery, instance: member.instance.name, path },
+      });
+    await stopProcessService(member.definition, member.instance);
+    return release;
   }
-  if (!wasServing) return async () => {};
-  return async () => { await startProcessService(member.definition, { instance: member.instance.name }); };
+  await stopProcessService(member.definition, member.instance);
+  const plain = processRecorded(DELIVERY_PROCESS, ctx);
+  if (plain) await stopLocalProcess(DELIVERY_PROCESS, ctx);
+  return plain ? release : async () => {};
 }
 
 /** Build live cutover collaborators for one local legacy Manager instance. */

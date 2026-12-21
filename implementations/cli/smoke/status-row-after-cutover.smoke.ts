@@ -24,14 +24,16 @@
  * unrecorded one in its place, which is the disagreement the first cell grades, so the cut stops
  * nothing and the agent host stays on its release. The second cell's member is running and the
  * third cell's is not, because who owns delivery is read from the journal alone: a crashed member
- * is still the controller's. Both read the refusal sentence and the member id out of the update's
- * own output, and both require that no remedy follows it, so a stay for any other reason cannot
- * pass them.
+ * is still the controller's. Both require the refusal sentence, with the member id, to be the line
+ * the update prints directly under the stay line, and to be that whole line: a stay for any other
+ * reason cannot pass them, and a remedy rendered after the message would lengthen the same line
+ * and fail the comparison.
  *
- * THE FOURTH CELL leaves a dead member's plain pid record behind instead of clearing it, because
- * the existence of a record is not evidence that a daemon was serving. The fence clears the husk
- * and starts nothing. THE FIFTH empties that record, which is the one shape the delivery adapter's
- * own launch singles out, and the cut refuses before it stops anything.
+ * THE FOURTH CELL leaves a dead member's plain pid record behind instead of clearing it. A plain
+ * record beside a member that is not running means the cut clears it and starts the member, which
+ * is the plain path's own rule carried onto the controller. THE FIFTH empties the record beside a
+ * RUNNING member, so it no longer names that member's process, and the cut refuses before it stops
+ * anything rather than stopping a member while another daemon may be serving beside it.
  *
  * EVERY CELL STOPS THE STACK IT STARTED AND PROVES IT. The teardown reads `cotal down`'s exit
  * status, then every pid the stack recorded for a member. A `down` that refuses says "no member
@@ -398,6 +400,18 @@ async function openControllerStack(
     try { await nc?.close(); } catch { /* ignore */ }
     if (standin) await killAndAwaitExit(standin, "SIGTERM", 3_000).catch(() => {});
 
+    // The replacement Manager a committed cut starts is a legacy pidfile-owned process, and
+    // `stackScopeRefusals` refuses a whole-stack stop while any legacy record under the root reads
+    // live. Killing the stand-in does not touch that replacement, so the stop belongs here, once,
+    // through the product's own local stop, for every cell rather than the cells that remembered.
+    const prevHome = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = cotalHome;
+    try { await stopLocalProcess(MANAGER_PROCESS, { root: ws, space }).catch(() => {}); }
+    finally {
+      if (prevHome === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = prevHome;
+    }
+
     let up: { status: number | null; stdout: string; stderr: string } | undefined;
     if (recover) up = await cli(["up", "-d", "--no-manager", "--server", server, "--space", space], 240_000).catch(() => undefined);
 
@@ -700,24 +714,25 @@ function missingDefinitionRefusal(instanceId: string): string {
  *  the whole stack, broker included, stayed up.
  *
  *  The stack's own `up` saves it instead, which is the sequence the product's own recovery would
- *  take, and the first executed evidence of what `up` does in this state. The dead stand-in
- *  Manager's record is cleared first, through the product's local stop. */
-async function closeDefinitionCell(name: string, live: ControllerStackFixture, space: string): Promise<void> {
-  const prevHome = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = live.cotalHome;
-  try { await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space }).catch(() => {}); }
-  finally {
-    if (prevHome === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = prevHome;
-  }
+ *  take, and the first executed evidence of what `up` does in this state. */
+async function closeDefinitionCell(name: string, live: ControllerStackFixture): Promise<void> {
   const teardown = await live.close(true);
   record(`${name}-teardown`, teardown.ok, teardown.detail);
 }
 
-/** Whether the update printed the refusal, and printed no remedy after it. The control is the
- *  refusal sentence itself: an output with neither proves nothing. */
-function refusalWithoutRemedy(output: string, sentence: string): { said: boolean; noRemedy: boolean } {
-  return { said: output.includes(sentence), noRemedy: !output.includes("records the stack's delivery member again") };
+/** The refusal line the update printed for this host, and whether a remedy was rendered into it.
+ *
+ *  `cutoverLocalLegacyManagers` pushes at most two lines per host, the stay line and then the
+ *  refusal, and renders the second as `<message>.` or, when the error carried a remedy, as
+ *  `<message>. <remedy>.` -- one line either way. `update` writes each of those lines whole. So the
+ *  structural test is that the line under the stay line equals the message and its period and
+ *  nothing else: any rendered remedy, whatever its wording, lengthens that same line and fails the
+ *  comparison. The control is `said`, which requires that line to be this refusal at all. */
+function refusalWithoutRemedy(output: string, stayLine: string, sentence: string): { said: boolean; noRemedy: boolean; printed: string } {
+  const lines = output.split("\n").map((line) => line.trimEnd());
+  const stay = lines.indexOf(stayLine);
+  const printed = stay === -1 ? "" : lines[stay + 1] ?? "";
+  return { said: printed.startsWith(sentence), noRemedy: printed === `${sentence}.`, printed };
 }
 
 /** A delivery member the journal names, whose definition record is gone, refuses the cut before
@@ -766,17 +781,17 @@ async function runMissingDefinitionCell(scratchRoot: string, sharedXdgHome: stri
     });
     const output = `${cliRun.stdout}\n${cliRun.stderr}`;
     const stayed = output.includes(legacyStayLine(DEF_SPACE, SOURCE_VERSION));
-    const { said, noRemedy } = refusalWithoutRemedy(output, missingDefinitionRefusal(memberId));
+    const { said, noRemedy, printed } = refusalWithoutRemedy(output, legacyStayLine(DEF_SPACE, SOURCE_VERSION), missingDefinitionRefusal(memberId));
     const samePid = livePidOf(live.ws, "delivery") === live.deliveryPid && livePidAlive(live.deliveryPid);
     const components = componentsDeliveryBlock(await cliStatusText(distCli, live.ws, env, DEF_SPACE, ["--components"]));
     const stillServing = servingRow(components) && (components ?? []).join(" ").includes(`pid ${live.deliveryPid}`);
     record(
       name,
       cliRun.status === 0 && stayed && said && noRemedy && live.prepareCalls() === 0 && samePid && stillServing,
-      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} samePid=${samePid} stillServing=${stillServing} member=${memberId} · componentRow=${oneLine(components?.join(" ") ?? null, 150)} · out=${oneLine(output, 240)}`,
+      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} samePid=${samePid} stillServing=${stillServing} member=${memberId} · refusalLine=${oneLine(printed, 200)} · componentRow=${oneLine(components?.join(" ") ?? null, 150)}`,
     );
   } finally {
-    await closeDefinitionCell(name, live, DEF_SPACE);
+    await closeDefinitionCell(name, live);
   }
 }
 
@@ -841,28 +856,31 @@ async function runStoppedMemberCell(scratchRoot: string, sharedXdgHome: string):
     });
     const output = `${cliRun.stdout}\n${cliRun.stderr}`;
     const stayed = output.includes(legacyStayLine(DEAD_SPACE, SOURCE_VERSION));
-    const { said, noRemedy } = refusalWithoutRemedy(output, missingDefinitionRefusal(memberId));
+    const { said, noRemedy, printed } = refusalWithoutRemedy(output, legacyStayLine(DEAD_SPACE, SOURCE_VERSION), missingDefinitionRefusal(memberId));
     const startedNothing = livePidOf(live.ws, "delivery") === undefined && !livePidAlive(live.deliveryPid);
     record(
       name,
       cliRun.status === 0 && stayed && said && noRemedy && live.prepareCalls() === 0 && startedNothing,
-      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} startedNothing=${startedNothing} member=${memberId} · ${factsDetail("rec", facts)} · out=${oneLine(output, 240)}`,
+      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} startedNothing=${startedNothing} member=${memberId} · refusalLine=${oneLine(printed, 200)} · ${factsDetail("rec", facts)}`,
     );
   } finally {
-    await closeDefinitionCell(name, live, DEAD_SPACE);
+    await closeDefinitionCell(name, live);
   }
 }
 
-/** A dead member beside a DEAD plain record starts no daemon. The husk is the state an earlier
- *  release's cut, or a crash, leaves: a pidfile whose process is gone. Record existence is not
- *  evidence that anything was serving, so the fence clears the husk and hands back a no-op release,
- *  and the cut starts no delivery daemon in a folder that was not running one.
+/** A member that is not running, with a plain record left beside it, takes branch B: the cut
+ *  clears that record and starts the member. The husk is the state an earlier release's cut, or a
+ *  crash, leaves. This is the plain path's own rule carried onto the controller, so the daemon that
+ *  comes back is a recorded member rather than one the stack knows nothing about, and it is the
+ *  state that produced the two disagreeing status surfaces the first cell grades.
  *
- *  The cell does not grade whether the cut moves. It grades that the fence RETURNED a release,
- *  which the prepare call proves, and that nothing was started. Whether a cut with no delivery
- *  responder at all goes on to commit is a different question this fixture has never answered. */
+ *  The release runs on every path out of the cut: the committed one calls it, the post-prepare
+ *  abort calls it, and the catch before the stop calls it. So the member is running afterwards
+ *  whichever of those the cut took, and the cell can require that without requiring which. It does
+ *  NOT grade whether the cut moved: whether a cut whose delivery was down at the fence goes on to
+ *  commit is a question this fixture has never answered. */
 async function runDeadRecordCell(scratchRoot: string, sharedXdgHome: string): Promise<void> {
-  const name = "cut-starts-no-delivery-when-only-a-dead-record-was-left";
+  const name = "cut-starts-the-member-again-when-a-plain-record-was-left";
   const distCli = distCliPath();
   const seat = makeSeat("husk-seat");
 
@@ -899,11 +917,14 @@ async function runDeadRecordCell(scratchRoot: string, sharedXdgHome: string): Pr
     const after = livePidOf(live.ws, "delivery");
     const facts = deliveryRecordFacts(live.ws, live.cotalHome, HUSK_SPACE);
     const fenceReturned = live.prepareCalls() === 1;
-    const startedNothing = after === undefined && !livePidAlive(live.deliveryPid) && facts.observedProcess !== "running";
+    // The member serves again, on a process that is not the one this cell killed, and the record
+    // follows it: the new daemon writes its own pid, so the plain record names the new process too.
+    const memberBack = facts.observedProcess === "running" && facts.instancePid !== null && facts.instancePid !== live.deliveryPid;
+    const recordFollows = after === facts.instancePid;
     record(
       name,
-      cliRun.status === 0 && fenceReturned && startedNothing,
-      `rc=${String(cliRun.status)} fenceReturned=${fenceReturned} startedNothing=${startedNothing} afterRecord=${after ?? "none"} · ${factsDetail("rec", facts)} · out=${oneLine(output, 240)}`,
+      cliRun.status === 0 && fenceReturned && memberBack && recordFollows,
+      `rc=${String(cliRun.status)} fenceReturned=${fenceReturned} memberBack=${memberBack} recordFollows=${recordFollows} killedPid=${live.deliveryPid} afterRecord=${after ?? "none"} · ${factsDetail("rec", facts)} · out=${oneLine(output, 240)}`,
     );
   } finally {
     const teardown = await live.close();
@@ -911,12 +932,13 @@ async function runDeadRecordCell(scratchRoot: string, sharedXdgHome: string): Pr
   }
 }
 
-/** A plain delivery record the member could not be launched over refuses before anything is
- *  stopped. The state is built by emptying the record file, which is the one case the adapter's own
- *  launch singles out: `readProcessRecord` reports an empty file as `absent`, and the launch
- *  refuses it anyway. Only the record file is touched, and its bytes go back before the teardown. */
+/** A plain delivery record that does not name the running member refuses before anything is
+ *  stopped: another delivery daemon may be serving beside it, and stopping the member first would
+ *  leave that one in place. The state is built by emptying the record file, which the healthy
+ *  stack never has, since the member's own daemon writes its pid there. Only that file is touched,
+ *  and its bytes go back before the teardown. */
 async function runBlockedRecordCell(scratchRoot: string, sharedXdgHome: string): Promise<void> {
-  const name = "cut-refuses-a-plain-delivery-record-it-could-not-launch-over";
+  const name = "cut-refuses-a-plain-delivery-record-that-is-not-the-running-member";
   const distCli = distCliPath();
   const seat = makeSeat("empty-seat");
 
@@ -952,12 +974,12 @@ async function runBlockedRecordCell(scratchRoot: string, sharedXdgHome: string):
     });
     const output = `${cliRun.stdout}\n${cliRun.stderr}`;
     const stayed = output.includes(legacyStayLine(EMPTY_SPACE, SOURCE_VERSION));
-    const { said, noRemedy } = refusalWithoutRemedy(output, `the plain delivery record at ${recordPath} is empty, so it is neither absent, a dead record nor this folder's own delivery daemon, and the stack's delivery member ${memberId} could not be started again over it; nothing was stopped`);
+    const { said, noRemedy, printed } = refusalWithoutRemedy(output, legacyStayLine(EMPTY_SPACE, SOURCE_VERSION), `the plain delivery record at ${recordPath} does not name the stack's running delivery member ${memberId}, so another delivery daemon may be serving beside it; nothing was stopped`);
     const stillRunning = livePidAlive(live.deliveryPid);
     record(
       name,
       cliRun.status === 0 && stayed && said && noRemedy && live.prepareCalls() === 0 && stillRunning,
-      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} daemonRunning=${stillRunning} member=${memberId} · out=${oneLine(output, 240)}`,
+      `rc=${String(cliRun.status)} stayLine=${stayed} saidWhy=${said} noRemedy=${noRemedy} prepare=${live.prepareCalls()} daemonRunning=${stillRunning} member=${memberId} · refusalLine=${oneLine(printed, 200)}`,
     );
   } finally {
     // The bytes this cell took away go back verbatim; nothing invents a record.
@@ -975,8 +997,8 @@ try {
     ["cut-keeps-the-delivery-record-on-the-serving-daemon", runRecordCell],
     ["cut-refuses-a-running-delivery-member-whose-definition-is-missing", runMissingDefinitionCell],
     ["cut-refuses-a-stopped-delivery-member-whose-definition-is-missing", runStoppedMemberCell],
-    ["cut-starts-no-delivery-when-only-a-dead-record-was-left", runDeadRecordCell],
-    ["cut-refuses-a-plain-delivery-record-it-could-not-launch-over", runBlockedRecordCell],
+    ["cut-starts-the-member-again-when-a-plain-record-was-left", runDeadRecordCell],
+    ["cut-refuses-a-plain-delivery-record-that-is-not-the-running-member", runBlockedRecordCell],
   ] as const) {
     const before = passed + failed;
     try {
