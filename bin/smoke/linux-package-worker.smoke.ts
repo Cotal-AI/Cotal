@@ -259,7 +259,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 111;
+const EXPECTED_CELLS = 112;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -679,8 +679,9 @@ const names = {
   w100: "a non-root user cannot open the narrowed install lock, and a check's wait then finds it free",
   w102: "a 0644 install lock is narrowed before the worker opens it, and again after",
   w104: "an install lock owned by another user is made root-owned 0600 as the same file, and that user's open is then refused",
-  w105: "a symlink at the install lock's path is refused before anything is changed or followed, and the update doesn't start",
-  w106: "a FIFO at the install lock's path is refused before anything is changed, and the update doesn't start",
+  w105: "a symlink at the install lock's path is refused before the worker changes the entry or its target, and no package tool runs",
+  w106: "a FIFO at the install lock's path is refused before the worker changes it, and no package tool runs",
+  w117: "a dangling symlink at the install lock's path is refused, its target is not created, and no package tool runs",
   w103: "with no install lock before the run, the one narrowing comes after the open",
   w101: "a descriptor a non-root user opened before the narrowing makes a check wait, and it takes the lock only after that holder ends",
 };
@@ -1593,32 +1594,65 @@ try {
     return before === "644 nobody:nogroup" && control === 0 && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") &&
       after === "600 root:root" && same && refused === 66;
   });
-  /** The refusal W105 and W106 expect: exit 1, the run ended failed unsupported at check with nothing changed, and no receipt. */
+  /** The refusal W105, W106 and W117 expect: exit 1, the run ended failed unsupported at check with changed no, and no receipt. */
   const refusedLock = (box: Box, id: string, r: Run): boolean =>
     r.status === 1 && ended(runFile(box, id), "failed", "unsupported", "check", "no") && shell(box, `[ ! -e ${STATE}/receipt.json ]`).status === 0;
+  /** The package-tool stand-in's calls so far: it adds one line to /run/standin.log per call, and the box keeps the log for its
+   *  life, so a cell counts the lines a run adds. */
+  const toolCalls = (box: Box): number => (raw(box, "/run/standin.log") ?? "").split("\n").filter(line => line !== "").length;
+  /** One check, with the package-tool calls it made. */
+  const countedCheck = (box: Box): { id: string; r: Run; calls: number } => {
+    const id = runId(), start = toolCalls(box);
+    const r = work(box, "check", id);
+    return { id, r, calls: toolCalls(box) - start };
+  };
+  /** The control: with the entry at the lock's path removed, one more check makes package-tool calls. */
+  const controlCalls = (box: Box): number | undefined => {
+    if (shell(box, `rm -f -- ${LOCK}`).status !== 0) return undefined;
+    const { r, calls } = countedCheck(box);
+    return r.status === null ? undefined : calls;
+  };
   inBoxWhy(names.w105, box => {
-    // nobody's own folder outside the state folder, its 0644 file there, and root's symlink to it at the lock's path.
-    const made = shell(box, `install -d -o 65534 -g 65534 -m 755 /srv/nobody && install -o 65534 -g 65534 -m 644 /dev/null /srv/nobody/lock && ln -s /srv/nobody/lock ${LOCK}`);
+    // nobody's own folder outside the state folder, its 0644 file there with known content, and root's symlink to it at the lock's path.
+    const made = shell(box, `install -d -o 65534 -g 65534 -m 755 /srv/nobody && printf 'nobody content\\n' > /srv/nobody/lock && ` +
+      `chown 65534:65534 /srv/nobody/lock && chmod 644 /srv/nobody/lock && ln -s /srv/nobody/lock ${LOCK}`);
     if (made.status !== 0) return "the symlinked lock could not be made";
     if (!witness(box, "/srv/nobody/lock")) return "the witness link could not be made";
-    const id = runId();
-    const r = work(box, "check", id);
+    const digest = () => shell(box, "sha256sum /srv/nobody/lock").stdout.split(" ")[0] ?? "";
+    const before = digest();
+    const { id, r, calls } = countedCheck(box);
     if (r.status === null) return "the worker run did not end";
     const target = shell(box, "stat -c '%a %U:%G' /srv/nobody/lock").stdout.trim(), same = sameFile(box, "/srv/nobody/lock");
+    const kept = before !== "" && digest() === before;
     const link = shell(box, `readlink ${LOCK}`).stdout.trim();
     const refused = refusedLock(box, id, r);
-    console.log(`  COUNT lock_symlink_refused exit=${r.status} refused=${refused ? 1 : 0} target=${target.replace(" ", "_")} target_same_file=${same ? 1 : 0} link_kept=${link === "/srv/nobody/lock" ? 1 : 0}`);
-    return refused && target === "644 nobody:nogroup" && same && link === "/srv/nobody/lock";
+    const control = controlCalls(box);
+    if (control === undefined) return "the control check could not be run";
+    console.log(`  COUNT lock_symlink_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target=${target.replace(" ", "_")} target_same_file=${same ? 1 : 0} target_content_kept=${kept ? 1 : 0} link_kept=${link === "/srv/nobody/lock" ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && target === "644 nobody:nogroup" && same && kept && link === "/srv/nobody/lock" && control > 0;
   });
   inBoxWhy(names.w106, box => {
     if (shell(box, `mkfifo -m 644 ${LOCK}`).status !== 0) return "the FIFO could not be made";
-    const id = runId();
-    const r = work(box, "check", id);
+    const { id, r, calls } = countedCheck(box);
     if (r.status === null) return "the worker run did not end";
     const fifo = shell(box, `[ -p ${LOCK} ]`).status === 0;
     const refused = refusedLock(box, id, r);
-    console.log(`  COUNT lock_fifo_refused exit=${r.status} refused=${refused ? 1 : 0} still_fifo=${fifo ? 1 : 0}`);
-    return refused && fifo;
+    const control = controlCalls(box);
+    if (control === undefined) return "the control check could not be run";
+    console.log(`  COUNT lock_fifo_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} still_fifo=${fifo ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && fifo && control > 0;
+  });
+  inBoxWhy(names.w117, box => {
+    if (shell(box, `install -d -o 65534 -g 65534 -m 755 /srv/nobody && ln -s /srv/nobody/absent ${LOCK}`).status !== 0) return "the dangling symlink could not be made";
+    const { id, r, calls } = countedCheck(box);
+    if (r.status === null) return "the worker run did not end";
+    const absent = shell(box, "[ ! -e /srv/nobody/absent ] && [ ! -L /srv/nobody/absent ]").status === 0;
+    const link = shell(box, `readlink ${LOCK}`).stdout.trim();
+    const refused = refusedLock(box, id, r);
+    const control = controlCalls(box);
+    if (control === undefined) return "the control check could not be run";
+    console.log(`  COUNT lock_dangling_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target_absent=${absent ? 1 : 0} link_kept=${link === "/srv/nobody/absent" ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && absent && link === "/srv/nobody/absent" && control > 0;
   });
   inBoxWhy(names.w100, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
