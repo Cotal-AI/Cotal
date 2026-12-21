@@ -443,3 +443,55 @@ and corrected after the code commit. No row's lock or what it leaves changed:
 
 The recovery reconcile's restore also runs when its second service-repair.lock take fails (:566). It still holds the recovery
 lock then, so the row's answer is the same.
+
+## Revision 7: the receipt before the recovery lock (written before this change, not run)
+
+This revision comes after the revision 6 code commit. That code was already pushed when the gap below was found, so it is
+corrected by a further code commit, not by changing that one.
+
+### The gap
+
+Revision 6's round read the parked receipt (in `assertNoServiceRepair`'s observe mode, install.ts:323), then the
+startup-recovery lock, then the receipt. `withNativeStartupRecoveryReconcile` needs only a receipt or a parked file, not a unit
+file (startup-recovery.ts:524). Take a receipt with no unit file, where the manager says `not-found`:
+
+1. a recovery takes the recovery lock (:526) after the round's lock read;
+2. it parks the receipt (:546) before the round's receipt read.
+
+The parked-file read came before the park and the receipt read came after it, so both miss it. No unit file is found, and the
+round answers absent. Round 2 can't catch a park that falls inside its own window.
+
+### The order now
+
+Each round reads, in this order:
+
+1. the user manager's LoadState;
+2. `assertNoServiceRepair`'s observe mode: service-repair.lock, the recorded intents and the parked receipt;
+3. the receipt;
+4. the startup-recovery lock;
+5. the unit file.
+
+Why this closes it:
+
+- Both of the reconcile's renames happen while the recovery lock is held: it is taken at :526 and released at :577, after
+  `run()` and the restore.
+- A park between step 2's parked-file read and step 3's receipt read leaves that lock held at step 4, so the round refuses.
+- A restore (parked to receipt) in that gap was already caught by step 2's parked-file read, which came before it.
+- `finishNativeStartupRollback` (:388-412) and `restoreParkedStartupReceipt` (:481-498) also move parked to receipt, so the same
+  reasoning covers them.
+- The install argument is unchanged: service-repair.lock (step 2) is still read before the receipt and the unit file.
+
+The fixture can pause only the manager read, so no row can exercise this ordering. It is argued by the order, not exercised,
+and no test hook is added for it.
+
+### A new row in the trace
+
+| Path | Writes | Lock | Left |
+| --- | --- | --- | --- |
+| Startup recovery parks the receipt between the round's parked-file read and its receipt read: `withNativeStartupRecoveryReconcile` (startup-recovery.ts:524, :526, :546) | the receipt renamed to the parked file | the startup-recovery lock, from :526 until :577 | the lock, still held at the round's step 4, which refuses |
+
+### Rows
+
+Every A-row keeps its reply and its LoadState reads, since the manager read is still first in each round. A11
+`recovery_lock_held` and A15 `recovery_lock_during_read` now read the receipt (absent) before they refuse on the recovery lock;
+their replies and reads are unchanged: no `detail`, and `["not-found"]` each. `COUNT bridge_no_service rows=21 wrong=0`.
