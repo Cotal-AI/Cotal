@@ -33,14 +33,15 @@
  *      installed only when last-installed.json names it. With last-installed still naming the run before it, the reading is
  *      unconfirmed (exit 3), never installed. resultOf gets the pointer as readPointer read it, { lastInstalled: { reading: "names",
  *      run } }, and the same file with a pointer naming it stays installed as a control;
- *  R13 the last-installed pointer read four ways, the window's split (linux_update_record.rs), through
- *      `update-linux-pointer.ts` readPointer(path, io?): real files for a valid pointer (names its run), no file (absent), a
- *      symbolic link to a valid pointer, a valid pointer padded past 4096 bytes, bytes that are not one pointer, and a listening
- *      socket, which cannot be opened (each broken), and an open or a read that fails on a regular file, given through the read's
- *      file operations, never a file mode (unreadable, also as root). Through the same operations: a valid pointer given in two
- *      parts names its run, and a read that never ends is broken. Controls in the cell: the same failure given at open with ENOENT
- *      is absent, with ELOOP broken, and on a path that is not a regular file broken; two parts whose second makes it other bytes
- *      are broken;
+ *  R13 the last-installed pointer read four ways, the window's split (linux_update_record.rs), through `update-linux-pointer.ts`
+ *      readPointer(path, io?): real files for a valid pointer (names its run), no file (absent), a symbolic link to a valid
+ *      pointer, a valid pointer padded past 4096 bytes, bytes that are not one pointer, and a listening socket, which cannot be
+ *      opened (each broken), and an open or a read that fails on a regular file, given through the read's file operations, never a
+ *      file mode (unreadable, also as root). Through the same operations: a valid pointer given in two parts names its run, and a
+ *      read that never ends is broken, both when one read fills the buffer and when every read gives at most 100 bytes, which must
+ *      take exactly 41 reads (4097 bytes) to pass the bound. Controls in the cell: the same failure given at open with ENOENT is
+ *      absent, with ELOOP broken, and on a path that is not a regular file broken; two parts whose second makes it other bytes are
+ *      broken;
  *  R14 the result of an installed run whose pointer is broken or unreadable, and of a run refused unresolved: each stays as it
  *      was (unknown exit 3, or refused exit 2) and names how an administrator installs, by the setting: `cotal update --self` with
  *      automatic installs off, the administrator unit with systemctl otherwise. A broken pointer with automatic installs on says
@@ -265,6 +266,20 @@ try {
       };
       // A read that never ends: every call fills the buffer it is given.
       const endless: PointerIo = { open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined, read: (_fd, buffer) => buffer.fill(0x20).length };
+      // A read that never ends and gives at most 100 bytes a call, fewer than the buffer the reader offers until its last call. Only a
+      // reader that adds the parts up stops: past 4096 bytes after 41 calls (40 x 100, then the 97 bytes of room left, 4097 in all).
+      // One read stops after 1 call, and a reader that does not stop at the bound never stops.
+      const trickle = { calls: 0, bytes: 0 };
+      const trickling: PointerIo = {
+        open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined,
+        read: (_fd, buffer) => {
+          trickle.calls++;
+          const got = Math.min(100, buffer.length);
+          buffer.fill(0x20, 0, got);
+          trickle.bytes += got;
+          return got;
+        },
+      };
       const half = Math.floor(valid.length / 2);
       const read = (name: string, io?: PointerIo) => {
         try { return pointerModule?.readPointer(join(dir, name), io); } catch { return undefined; }
@@ -281,6 +296,7 @@ try {
         ["two_parts", read("valid.json", inParts([Buffer.from(valid.slice(0, half)), Buffer.from(valid.slice(half))])), "names"],
         ["control_two_parts_invalid", read("valid.json", inParts([Buffer.from(valid.slice(0, half)), Buffer.from("x")])), "broken"],
         ["endless", read("valid.json", endless), "broken"],
+        ["trickle", read("valid.json", trickling), "broken"],
         ["control_open_enoent", read("valid.json", failing("open", "ENOENT")), "absent"],
         ["control_open_eloop", read("valid.json", failing("open", "ELOOP")), "broken"],
         ["control_open_fails_not_a_file", read("valid.json", failing("open", "ENXIO", true)), "broken"],
@@ -288,8 +304,9 @@ try {
       await new Promise<void>(done => socket.close(() => done()));
       const wrong = rows.filter(([, got, want]) => got?.reading !== want || (want === "names" && got.run !== run));
       console.log(`  COUNT pointer_reading rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
+      console.log(`  COUNT pointer_trickle reads=${trickle.calls} bytes=${trickle.bytes}`);
       if (!pointerModule) notReached(names.r13, "update-linux-pointer.ts does not load");
-      else cell(names.r13, rows.length === 14 && wrong.length === 0);
+      else cell(names.r13, rows.length === 15 && wrong.length === 0 && trickle.calls === 41 && trickle.bytes === 4097);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
