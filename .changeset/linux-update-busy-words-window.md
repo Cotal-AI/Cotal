@@ -1,5 +1,4 @@
 ---
-"@cotal-ai/desktop": patch
 "cotal-ai": patch
 ---
 
