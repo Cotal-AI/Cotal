@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
-  CotalEndpoint, DEV_OWNER, acquireLock, credsClaims, identityFromCreds, mintCreds,
+  DEV_OWNER, acquireLock, credsClaims, identityFromCreds,
   mintLifecycleUid, newIdentity, provisionAgent, resolveService, writeSecretFileCreateOnly,
   type EpCapability, type ParsedArgs,
 } from "@cotal-ai/core";
