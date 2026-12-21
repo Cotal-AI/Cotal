@@ -2797,7 +2797,7 @@
    }
   },
   {
-   "name": "rule failed-at-install-changed-maybe: breach",
+   "name": "rule network-at-check-or-download: breach at install",
    "kind": "parse",
    "input": {
     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
