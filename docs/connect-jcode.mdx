@@ -177,6 +177,15 @@ Use `--resume` for a private fork.
 Project MCP configuration and container deployment are unsupported.
 See [Model selection](jcode-connector-reference.mdx#model-selection) and [Readiness](jcode-connector-reference.mdx#readiness) for the full contracts.
 
+## Skill stacks [#skill-stacks]
+
+A persona with `stacks: [coding]` launches with Cotal's coding skill stack. Jcode reads its skills
+from its home, and the seat's home is the private one Cotal owns, so the connector links the stack's
+17 skills there. Your own Jcode home is untouched, an agent whose persona names no stack gets none,
+and a relaunch after an upgrade re-points what it wrote before. If the persona later drops the
+stack, the agent's next launch removes the links. See
+[Skill stacks](agent-files.mdx#skill-stacks).
+
 ## Keep the host boundary clear [#security-limits]
 
 Remote peer messages can influence Jcode's coding actions.

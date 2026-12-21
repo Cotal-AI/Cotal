@@ -1,5 +1,29 @@
 # cotal-ai
 
+## 0.217.0
+
+### Patch Changes
+
+- 5e9f997: On Linux, the update summary in Settings now changes as soon as you turn Install updates automatically on or off, instead of keeping the old sentence until the next check. A check that was already running when you turned it on or off no longer puts the old setting back, and an answer from the updater that doesn't match what you chose shows that the change couldn't be confirmed instead of saying it was saved.
+- 45fd344: On Linux, `cotal update` can now report that an update didn't run because another software update was running. It reads the system updater's new run result, busy, as a failure that changed nothing and says "Another software update was running, so Cotal didn’t update.". The updater does not write it yet; a later change makes it wait for the package lock and write it when the lock stays held.
+- 45fd344: On Linux, the app can now show that an update didn't run because another software update was running. It reads a new run result, busy, and says "Another software update was running, so Cotal didn’t update.", with no administrator install offered. The updater does not write it yet; a later change makes it wait for the package lock and write it when the lock stays held.
+- Updated dependencies [22d0396]
+- Updated dependencies [23c821e]
+- Updated dependencies [45fd344]
+- Updated dependencies [6ff131c]
+- Updated dependencies [4bc06aa]
+  - @cotal-ai/core@0.217.0
+  - @cotal-ai/connector-core@0.217.0
+  - @cotal-ai/workspace@0.217.0
+  - @cotal-ai/manager@0.217.0
+  - @cotal-ai/cli@0.217.0
+  - @cotal-ai/auth@0.217.0
+  - @cotal-ai/delivery@0.217.0
+  - @cotal-ai/registry@0.217.0
+  - @cotal-ai/runtime@0.217.0
+  - @cotal-ai/owner-session@0.217.0
+  - @cotal-ai/seat@0.217.0
+
 ## 0.216.0
 
 ### Patch Changes

@@ -121,6 +121,7 @@ export {
   type ResumeInventory,
 } from "./resume-inventory.js";
 export * from "./launch-persona.js";
+export * from "./skill-stacks.js";
 
 export {
   LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, unsearchableFolder, shellPath,

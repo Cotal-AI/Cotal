@@ -1,0 +1,3 @@
+# `cotal update` puts a split folder's delivery record back on the daemon that serves it, and
+# declines while another whole-stack operation holds the folder.
+smoke:split-stack-repair

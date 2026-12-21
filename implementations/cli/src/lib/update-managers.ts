@@ -55,6 +55,57 @@ export interface ForeignUpdateManager {
 
 export type UpdateManager = OwnUpdateManager | ForeignUpdateManager;
 
+function isOwnManager(manager: UpdateManager): manager is OwnUpdateManager {
+  return manager.ownership !== "foreign";
+}
+
+/** What one local-root selection observed. `unreadable` means the census did not complete, so the
+ *  empty list is not evidence that this installation runs no local Manager. */
+export interface OwnManagerSelection {
+  readonly managers: OwnUpdateManager[];
+  readonly census: "read" | "unreadable";
+  readonly reason?: string;
+}
+
+/**
+ * The local Managers of this installation that `target` names, by space, broker address and
+ * instance. A census this update cannot complete selects none and says so: the update's own steps
+ * over local roots are additions to it, and neither starts by failing the command.
+ *
+ * A raw credential target selects none. `--creds` names one off-registry mesh by its file, and
+ * `localUpdateManagers` reads no such flag, so every locally owned Manager would come back for a
+ * target that named none of them.
+ *
+ * `on` is the instance id the caller resolved from `--on`, which takes a manager's name or host on
+ * a user-auth mesh. The raw selector matches no `instanceId`, so comparing it directly returned
+ * nothing for a selector the command supports. The resolver lives in the command layer and is
+ * passed in: importing it here closed a module cycle through `manager-choice` to `transient`,
+ * `broker-store-health`, `down` and `service-set-stop`, which imports this file's neighbour
+ * `stack-journal` at its top level.
+ */
+export function selectOwnManagers(target: Record<string, unknown>, on: string | undefined): OwnManagerSelection {
+  if (typeof target.creds === "string") return { managers: [], census: "read" };
+  let observed: UpdateManager[];
+  try {
+    observed = localUpdateManagers(on === undefined ? target : { ...target, on });
+  } catch (error) {
+    return { managers: [], census: "unreadable", reason: error instanceof Error ? error.message : String(error) };
+  }
+  // An address `brokerAddressKey` cannot take apart has no key, and two of those compared directly
+  // matched each other, so an asked-for address that cannot be compared selects no Manager.
+  const asked = typeof target.server === "string" ? brokerAddressKey(target.server) : undefined;
+  return {
+    census: "read",
+    managers: observed.filter((m): m is OwnUpdateManager => {
+      if (!isOwnManager(m)) return false;
+      if (typeof target.space === "string" && m.space !== target.space) return false;
+      if (typeof target.server === "string" && (asked === undefined || brokerAddressKey(m.server) !== asked)) return false;
+      if (on !== undefined && m.instanceId !== on) return false;
+      return true;
+    }),
+  };
+}
+
 const mappedInstallManagers = new WeakSet<UpdateManager>();
 
 /** Whether the install census proved custody through the native mapping alone. */

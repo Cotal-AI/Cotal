@@ -24,6 +24,7 @@ import {
   firstCommandEnv,
   launchEnv,
   materialEnv,
+  stackSkillsDirs,
 } from "@cotal-ai/connector-core";
 import { piCommandCatalog } from "./command-catalog.js";
 import { PI_THINKING_LEVELS } from "./model-switch.js";
@@ -210,6 +211,12 @@ export const piConnector: Connector = {
     if (opts.configPath) env.COTAL_AGENT_FILE = opts.configPath;
 
     const args = ["--extension", SPAWN_ENTRY];
+    // One `--skill` folder per skill stack the persona asked for. pi lists each skill's name and
+    // description and reads its body only when the session uses it, so nothing of the stack enters
+    // the prompt and nothing is written into the person's own skill folders. These are not launch
+    // options, which this connector refuses above: they name a closed set of folders this package
+    // ships, and a name it does not ship refuses here, before any file this launch writes exists.
+    for (const dir of stackSkillsDirs(opts.stacks ?? [])) args.push("--skill", dir);
     // Operator resume is a FORK, matching LaunchOpts.resume's contract: Pi creates a new session and
     // leaves the source transcript untouched. Crash recovery is the opposite operation: reopen the
     // exact already-meshed session rather than forking it again. A fresh managed seat gets an exact
