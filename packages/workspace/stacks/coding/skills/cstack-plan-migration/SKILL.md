@@ -16,9 +16,7 @@ description: "Plan a compatible Cotal upgrade or migration involving old and new
 
 ## After finishing, clean up
 
-Save your results and any work that must survive. Delete your temporary files and worktrees, stop temporary processes, and check nothing is left behind. Leave shared files and live work alone. On failure or cancellation, clean up anything no longer needed.
-
-If you delegated work, make sure your direct reports cleaned up. Once a report has stopped and saved its work, remove any disposable leftovers it missed. Each lead does the same for its own reports.
+Finished, failed or cancelled: save your results and unpushed work, then remove your own temporary files, worktrees and processes, and any left by direct reports that have stopped and saved theirs. Leave shared files and live work alone.
 
 ## Return
 
