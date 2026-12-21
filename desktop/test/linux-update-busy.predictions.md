@@ -64,3 +64,26 @@ That makes 2 rows. The test prints `2 rows read`.
 
 The Rust lib tests gain this one test. Every other prediction in this file and in the crossing's file stays as written. The
 crossing's case "control: legacy failed receipt with an unknown code" still reads rejected.
+
+## After the lab of the review fold
+
+Written after the lab and before the change, and before any run.
+
+The review fold first took busy off the one word list both paths share. A legacy receipt and a failed run file both reach
+decide's last arm, and that arm filtered by LEGACY_FAILURE_REASONS. So a run file's busy also read as no reason. The lab
+measured it: cargo lib 143 passed and 1 failed (a_busy_run_reads_as_busy_with_no_administrator_install read
+`("failed", None)`), and the crossing read `21 of 22 accepted views compared`.
+
+This change gives each path its own words. decide takes the words from its caller. read.rs passes LEGACY_FAILURE_REASONS for
+a legacy receipt (the six words, without busy) and FAILED_RUN_CODES for a run file. FAILED_RUN_CODES is defined in
+linux_update_record.rs: ["unsupported", "network", "metadata", "signature", "install", "busy"]. A failed run can't carry
+opted-out, held or unresolved, and the worker's fail() writes locked as install.
+
+New linux_update_record.rs test, failed_run_codes_are_the_codes_less_the_refusal_only_ones: FAILED_RUN_CODES equals CODES
+without opted-out, held and unresolved, compared as sets. It prints `6 failed-run codes of 9`.
+
+Predicted:
+- cargo lib: 145 passed, 0 failed. That is 143, plus a_legacy_busy_receipt_is_not_trusted_as_busy, plus the new test.
+  a_busy_run_reads_as_busy_with_no_administrator_install passes, with `2 rows read`.
+- The crossing: `22 of 22 accepted views compared, 0 unequal`, 28 tests, all passing.
+- Everything else is as predicted above.
