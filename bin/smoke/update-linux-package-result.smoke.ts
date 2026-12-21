@@ -42,15 +42,18 @@
  *      reader must add up in more than one read, stopping at the first part that takes the total past 4096. Controls in the cell:
  *      the same failure given at open with ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
  *      two parts whose second makes it other bytes are broken;
- *  R14 the result while installs are paused, by the updater's own rule (either pointer broken, or last-install naming a run
- *      last-installed does not), and with a pointer the command cannot read. Each names how an administrator installs, by the
- *      setting: `cotal update --self` with automatic installs off, the administrator unit with systemctl otherwise. An installed
- *      run the pointers do not prove stays unknown (exit 3): paused, it says the window's paused sentence with automatic installs
- *      on and the unconfirmed one otherwise, with the remedy. A refusal while paused stays refused (exit 2), with the remedy. A
- *      result the command proves (an install last-installed names, a check's answer) keeps its outcome and exit, and while paused
- *      gains one warning, the note that installs are paused with the remedy. An unreadable pointer claims no pause: it adds only
- *      the remedy, and only to a result that is not proven. Controls in the cell: both pointers naming the run is installed with
- *      nothing added, and an installed run no pointer proves, with no last-install, is unconfirmed with no remedy;
+ *  R14 the result while installs are paused, by the updater's own rule said only from a settled state (either pointer broken, or
+ *      last-install naming a run whose file has ended and that last-installed does not name), and with a pointer the command cannot
+ *      read. Each names how an administrator installs, by the setting: `cotal update --self` with automatic installs off, the
+ *      administrator unit with systemctl otherwise. An installed run the pointers do not prove stays unknown (exit 3): paused, it
+ *      says the window's paused sentence with automatic installs on and the unconfirmed one otherwise, with the remedy. A refusal
+ *      while paused stays refused (exit 2), with the remedy. A result the command proves (an install last-installed names, a
+ *      check's answer) keeps its outcome and exit, and while paused gains one warning, the note that installs are paused with the
+ *      remedy. An unreadable pointer claims no pause: it adds only the remedy, and only to a result that is not proven. A
+ *      last-install naming a run still running, or one with no run file, is an install in progress or nothing to go on: no pause is
+ *      said, so a check stays clean and an unproven install is plainly unconfirmed. Controls in the cell: both pointers naming the
+ *      run is installed with nothing added, and an installed run no pointer proves, with no last-install, is unconfirmed with no
+ *      remedy;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -88,7 +91,10 @@ interface UnitModule {
 type Reading = { readonly reading: string; readonly run?: string; readonly newest?: string };
 interface RunsModule { parseRunFile(name: string, text: string): Reading }
 type PointerRead = { readonly reading: "names"; readonly run: string } | { readonly reading: "absent" | "broken" | "unreadable" };
-type Pointers = { readonly lastInstalled: PointerRead; readonly lastInstall?: PointerRead; readonly policy?: "on" | "off" | "unknown" };
+type Pointers = {
+  readonly lastInstalled: PointerRead; readonly lastInstall?: PointerRead; readonly lastInstallRun?: "ended" | "running" | "none";
+  readonly policy?: "on" | "off" | "unknown";
+};
 const namesRun = (run: string): PointerRead => ({ reading: "names", run });
 const readAs = (reading: "absent" | "broken" | "unreadable"): PointerRead => ({ reading });
 interface PointerIo { open(path: string): number; isOther(path: string): boolean; isFile(fd: number): boolean; read(fd: number, buffer: Buffer): number; close(fd: number): void }
@@ -116,7 +122,7 @@ const names = {
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
-  r14: "a pause or an unreadable pointer names how an administrator installs: as the result's remedy, or as a note on a proven one",
+  r14: "a pause names how an administrator installs, as the result's remedy or as a note on a proven one; an unreadable pointer adds the remedy only to an unproven one",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -352,16 +358,21 @@ try {
       // A check is proven: with a broken last-installed it keeps its answer and exit, and gains the note.
       ["check_broken_note", newer, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)), warning: noteOn }],
       // last-install names a run last-installed does not: paused, as the updater pauses.
-      ["install_pending_on", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), policy: "on" }, { exit: 3, message: paused, remedy: unit }],
-      ["install_pending_off", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
+      ["install_pending_on", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "on" }, { exit: 3, message: paused, remedy: unit }],
+      ["install_pending_off", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
       ["proven_install_last_install_broken", installed, { lastInstalled: namesRun(run), lastInstall: readAs("broken"), policy: "on" }, { exit: 0, message: ready, warning: noteOn }],
-      ["check_none_pending_off", none, { lastInstalled: namesRun(other), lastInstall: namesRun(run), policy: "off" }, { exit: 0, message: fixture.sentences.current!, warning: noteOff }],
-      ["check_newer_pending_on", newer, { lastInstalled: namesRun(other), lastInstall: namesRun(run), policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)), warning: noteOn }],
+      ["check_none_pending_off", none, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "off" }, { exit: 0, message: fixture.sentences.current!, warning: noteOff }],
+      ["check_newer_pending_on", newer, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)), warning: noteOn }],
       // An unreadable last-install claims nothing: a proven result is unchanged, and an unproven one gains only the remedy.
       ["unreadable_last_install_proven", installed, { lastInstalled: namesRun(run), lastInstall: readAs("unreadable"), policy: "on" }, { exit: 0, message: ready }],
       ["unreadable_last_install_unproven", installed, { lastInstalled: readAs("absent"), lastInstall: readAs("unreadable"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
       // Controls: both pointers name the run, and a lagging last-installed with no last-install, are not paused.
-      ["control_both_name_run", installed, { lastInstalled: namesRun(run), lastInstall: namesRun(run), policy: "on" }, { exit: 0, message: ready }],
+      // last-install names a run whose file is still running: an install in progress, not a pause, so nothing is said.
+      ["check_none_install_running", none, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "running", policy: "on" }, { exit: 0, message: fixture.sentences.current! }],
+      ["unproven_install_running", installed, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "running", policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed! }],
+      // last-install names a run with no run file, or one that is not a run: no claim either.
+      ["check_newer_install_run_absent", newer, { lastInstalled: namesRun(other), lastInstall: namesRun(run), lastInstallRun: "none", policy: "on" }, { exit: 0, message: fixture.sentences.available!.replace("{version}", String(newer.candidate)) }],
+      ["control_both_name_run", installed, { lastInstalled: namesRun(run), lastInstall: namesRun(run), lastInstallRun: "ended", policy: "on" }, { exit: 0, message: ready }],
       ["control_lagging_no_last_install", installed, { lastInstalled: namesRun(other), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed! }],
     ];
     const wrong = rows.filter(([, file, pointers, want]) => {
@@ -370,7 +381,7 @@ try {
         || got.warning !== want.warning;
     });
     console.log(`  COUNT pointer_results rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
-    cell(names.r14, reading !== undefined && rows.length === 19 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note);
+    cell(names.r14, reading !== undefined && rows.length === 22 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note);
   }
 
   const unit = await load<UnitModule>("update-linux-unit.js");

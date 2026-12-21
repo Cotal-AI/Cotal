@@ -181,14 +181,18 @@ const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
   };
 };
 /**
- * Whether the updater pauses installs, by its own rule (package-update, `unresolved`): either pointer is broken, or last-install
- * names a run last-installed does not name. A pointer the command could not read says nothing either way, so with one, and none
- * broken, nothing is said paused.
+ * Whether installs are paused, by the updater's own rule (package-update, `unresolved`), said only from a state that has settled.
+ * Either pointer broken is paused. Otherwise last-install names a run B, and the pause is said only when B's run file reads as a run
+ * that has ended and last-installed does not name B. The worker writes last-install before its install and last-installed after,
+ * under its lock, so while B is still running that mismatch is an install in progress, not a pause: with B running, or its file
+ * absent or not a run, nothing is said. pointers() reads last-installed after it has seen B ended, so a pair read across one
+ * install's two writes cannot be taken for a pause, except in the moment after the worker records B ended and before it writes
+ * last-installed. A pointer the command could not read says nothing either way.
  */
 export function pausedBy(pointers: LinuxUpdatePointers): boolean {
   const install = pointers.lastInstall ?? { reading: "absent" }, installed = pointers.lastInstalled;
   if (install.reading === "broken" || installed.reading === "broken") return true;
-  if (install.reading !== "names") return false;
+  if (install.reading !== "names" || pointers.lastInstallRun !== "ended") return false;
   if (installed.reading === "unreadable") return false;
   return !(installed.reading === "names" && installed.run === install.run);
 }
@@ -200,12 +204,14 @@ const withVersion = (sentence: string, version: string | null): string => senten
 
 /**
  * The pointers read with a run: last-installed.json and last-install.json as readPointer read them, each exactly one of naming a
- * run, absent, broken (present but not one exact pointer) or unreadable; and the automatic-install setting, which picks the words
- * while installs are paused and the administrator remedy. A missing last-install reads as absent.
+ * run, absent, broken (present but not one exact pointer) or unreadable; when last-install names a run, whether that run's file
+ * reads as a run that has ended, one still running, or neither; and the automatic-install setting, which picks the words while
+ * installs are paused and the administrator remedy. A missing last-install reads as absent.
  */
 export interface LinuxUpdatePointers {
   readonly lastInstalled: PointerReading;
   readonly lastInstall?: PointerReading;
+  readonly lastInstallRun?: "ended" | "running" | "none";
   readonly policy?: "on" | "off" | "unknown";
 }
 

@@ -128,13 +128,24 @@ function runText(name: string): string | undefined {
   return boundedText(join(RUNS, name));
 }
 
-/** Both pointers as readPointer read them, with the automatic-install setting, which picks the words while installs are paused and
- *  the administrator remedy. */
+/**
+ * Both pointers as readPointer read them, in the order pausedBy relies on: last-install; when it names a run, that run's file through
+ * the run-file reader; then last-installed, so it is read after that run was seen ended. With the automatic-install setting, which
+ * picks the words while installs are paused and the administrator remedy.
+ */
 function pointers(): LinuxUpdatePointers {
-  return {
-    lastInstalled: readPointer(join(STATE, "last-installed.json")), lastInstall: readPointer(join(STATE, "last-install.json")),
-    policy: installPolicy(STATE),
-  };
+  const lastInstall = readPointer(join(STATE, "last-install.json"));
+  const lastInstallRun = lastInstall.reading === "names" ? runState(lastInstall.run) : undefined;
+  const lastInstalled = readPointer(join(STATE, "last-installed.json"));
+  return { lastInstalled, lastInstall, ...(lastInstallRun === undefined ? {} : { lastInstallRun }), policy: installPolicy(STATE) };
+}
+
+/** Whether a run's file reads as a valid run that has ended, one still running, or neither (absent, unreadable, or not a run). */
+function runState(run: string): "ended" | "running" | "none" {
+  const name = `${run}.json`, text = runText(name);
+  if (text === undefined || parseRunFile(name, text).reading !== "valid") return "none";
+  const state = (JSON.parse(text) as RunFile).state;
+  return state === "ended" ? "ended" : state === "running" || state === "waiting" ? "running" : "none";
 }
 
 function boundedText(path: string): string | undefined {
