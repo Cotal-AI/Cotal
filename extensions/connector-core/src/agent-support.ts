@@ -1,11 +1,12 @@
 import { hostname } from "node:os";
 import {
-  AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, BASELINE_LIFECYCLE_ENDPOINT, type CotalEndpoint, type DmDurableMissingError, type Presence,
+  AGENT_LABEL_META_KEY, AGENT_NAMING_META_KEY, BASELINE_LIFECYCLE_ENDPOINT, type CotalEndpoint, type DmDurableMissingError, type McpConsent, type Presence,
 } from "@cotal-ai/core";
 import { isLocalServer } from "./agent-channels.js";
 import { eventPlaneArmed, type AgentConfig } from "./config.js";
 import type { CommandDispatcher } from "./agent-commands.js";
 import type { AgentNaming } from "./agent-naming.js";
+import type { PromptAnswerers } from "./prompt-desk.js";
 
 /** Grace for a mesh op issued while the link is still coming up. `start()` deliberately returns
  *  immediately so the connector's MCP surface boots while the broker is absent — which means a
@@ -64,6 +65,10 @@ export interface MeshAgentOptions {
   /** The connector process directory is not this session's (one process hosts several sessions),
    *  so `meta.cwd` stays unknown until the harness reports it through {@link MeshAgent.setCwd}. */
   withholdProcessCwd?: boolean;
+  /** `"owner"` for a conversation the person connected themselves: its prompt commands are served to
+   *  caller authority `owner` only (SPEC 13.22). Launched agents leave it unset. A personal host takes
+   *  it from {@link personalAgentOptions}. */
+  promptAnswerers?: PromptAnswerers;
   /** The connector already decided to arm the event plane, then removed `COTAL_EVENTS` from the
    *  process environment. The card and startup check follow this decision. */
   eventsArmed?: boolean;
@@ -83,6 +88,10 @@ export interface MeshAgentOptions {
   writeDiagnostic?: (line: string) => void;
   /** Opaque handoff state returned by {@link MeshAgent.suspendForHandoff} for an in-process worker swap. */
   handoff?: unknown;
+  /** Whether the computer's user allows MCP servers from Cloud for this seat. Only a connector that
+   *  runs a seat Cotal launched passes it, read with `launchConsent` from that launch's env. Absent:
+   *  off, as for every personal or linked connect. */
+  mcpConsent?: McpConsent;
 }
 
 /** Host-authorized participation for one native personal connection. The connector validates the
@@ -188,4 +197,11 @@ export function pauseAnswerCandidate(
     opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
     (args?.endpoint === undefined || args.endpoint === endpoint) &&
     typeof args?.runId === "string" && typeof args?.stepKey === "string";
+}
+
+/** What every agent for a conversation the person connected themselves is built with, on every
+ *  harness: its process directory is not the conversation's, and its prompt commands are served to
+ *  its owner alone (SPEC 13.22). A launched agent is never built with these. */
+export function personalAgentOptions(): Pick<MeshAgentOptions, "withholdProcessCwd" | "promptAnswerers"> {
+  return { withholdProcessCwd: true, promptAnswerers: "owner" };
 }

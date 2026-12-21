@@ -1,5 +1,78 @@
 # @cotal-ai/manager
 
+## 0.214.0
+
+### Patch Changes
+
+- Updated dependencies [987541f]
+  - @cotal-ai/core@0.214.0
+  - @cotal-ai/workspace@0.214.0
+  - @cotal-ai/seat@0.214.0
+
+## 0.213.2
+
+### Patch Changes
+
+- Updated dependencies [f1b7f41]
+- Updated dependencies [d72df61]
+  - @cotal-ai/core@0.213.2
+  - @cotal-ai/workspace@0.213.2
+  - @cotal-ai/seat@0.213.2
+
+## 0.213.1
+
+### Patch Changes
+
+- 384f3c5: An attached terminal is now told when the seat was despawned rather than when it exited on its own. Stopping a seat kills its pty, and the attach bridge reported that exit as the agent's own, so `cotal attach` ended with `process-exit` for a despawn and for a child reaped because its parent left. The manager now records what the exit means before causing it.
+- 8f5e1a6: A session-ledger create the Manager could not perform no longer reports the session as already
+  redeemed.
+  
+  The Manager's own session-ledger adapter caught every exception from its create and answered
+  `exists`. That answer is a claim, not a shrug: core's redemption path reads it as the issuing
+  create-CAS having been burned and refuses the attach with `permission-denied`, saying the session is
+  already redeemed and that only an exact replay of the winning grant can re-release it. With a bare
+  catch, every storage failure said that. A publish the connection's grant does not carry, a timeout,
+  a dropped connection, a broker that is not there.
+  
+  Measured on a mixed-version stack: a first attach failed that way before any input, and the message
+  gave the operator no way to tell it from a real replay.
+  
+  Only a lost create-only CAS now answers `exists`. A refused publish answers `permission-denied` with
+  the outcome `not-executed`, and any other failure answers `unavailable` and says the outcome is
+  unknown.
+  
+  The `SessionLedger.createIssuing` contract in core now says this, so the next implementation of that
+  interface is told what `exists` means before it writes a catch. The interface had documented the
+  return values and not the failures, and both implementations had drifted apart on them.
+- Updated dependencies [39bc23e]
+- Updated dependencies [8f5e1a6]
+  - @cotal-ai/core@0.213.1
+  - @cotal-ai/workspace@0.213.1
+  - @cotal-ai/seat@0.213.1
+
+## 0.213.0
+
+### Patch Changes
+
+- Updated dependencies [dac9ca7]
+- Updated dependencies [04b545b]
+- Updated dependencies [45a5a0b]
+- Updated dependencies [f8873a2]
+  - @cotal-ai/core@0.213.0
+  - @cotal-ai/workspace@0.213.0
+  - @cotal-ai/seat@0.213.0
+
+## 0.212.0
+
+### Patch Changes
+
+- 05252ef: A Manager now writes each session's ledger row under its own serving instance, and its session-ledger credential may no longer write another Manager's row. The credential held a one-token `session.*` grant, so any Manager in a space could overwrite any session's row, a peer's included. It is now also pinned to `session.<instanceId>.*` for the instance it was minted for, and the profile refuses to mint without that pin. The pin comes from the registration's own instance rather than from any new request field, and the one-token grant stays beside it while the unscoped key is still in use, so a Manager of an earlier release keeps working against an updated auth service. The session claim the exchange stamps carries the row's own serving instance rather than the caller's, so the callout re-checks the same row the exchange read.
+- Updated dependencies [beeea77]
+- Updated dependencies [05252ef]
+  - @cotal-ai/core@0.212.0
+  - @cotal-ai/workspace@0.212.0
+  - @cotal-ai/seat@0.212.0
+
 ## 0.211.3
 
 ### Patch Changes

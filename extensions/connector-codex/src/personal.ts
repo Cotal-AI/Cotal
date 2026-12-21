@@ -104,6 +104,7 @@ export async function serveCodexPersonal(): Promise<void> {
     source: "codex-local",
     space: true,
     selection: true,
+    suggest: true,
     approvalResume: true,
     tools: TOOLS,
     instructions: `${GATEWAY_CONNECTING} ${LOCAL} ${LISTENING}`,

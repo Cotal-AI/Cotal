@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { canonicalJson, retryAfterSeconds, type ConversationSelection } from "@cotal-ai/core";
+import { canonicalJson, retryAfterSeconds, type ConversationSelection, type ConversationSuggested } from "@cotal-ai/core";
 import { conversationResumeToken, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
 import type { ConversationMaterial } from "./conversation-identity.js";
 
@@ -19,9 +19,13 @@ interface ConversationBinding {
   label: string;
   requestId: string;
   selection?: ConversationSelection;
+  suggested?: ConversationSuggested;
 }
 
-const bindingOf = (r: ConversationBinding): string => hash(canonicalJson([r.trust, r.session, r.label, r.requestId, r.selection ?? null]));
+/** `suggested` is part of the original request when present and adds nothing when absent, so a
+ *  commitment made without it is the one made before suggestions existed. */
+const bindingOf = (r: ConversationBinding): string =>
+  hash(canonicalJson([r.trust, r.session, r.label, r.requestId, r.selection ?? null, ...(r.suggested ? [r.suggested] : [])]));
 export const matchesResumeBinding = (r: ConversationBinding, proof: ConversationResumeProof): boolean => proof.binding === bindingOf(r);
 
 export function createResumeProof(r: ConversationBinding): { proof: ConversationResumeProof; tokenHash: string } | undefined {

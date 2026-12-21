@@ -702,7 +702,7 @@ export class Manager {
   protected resumeCredRenewal?: () => void;
   protected daemonRenewalLeaseTimer?: ReturnType<typeof setInterval>;
   protected maintenanceState: ManagerMaintenanceState = "active";
-  private serviceAdmissionHeld = false;
+  private serviceAdmissionHeld: false | string = false;
   protected lifecycleInFlight = 0;
   private readonly idleExit: IdleExit | undefined;
   private lifecycleDrainWaiters: Array<() => void> = [];
@@ -1173,7 +1173,7 @@ export class Manager {
 
   protected maintenanceError(): string {
     if (this.leaseStopping) return "manager is stopping; new lifecycle/control work is fenced";
-    if (this.serviceAdmissionHeld) return "background service controls are in progress; new lifecycle work is fenced";
+    if (this.serviceAdmissionHeld) return this.serviceAdmissionHeld;
     if (this.resumeRequired) return `manager is waiting for resume attempt ${this.config.resumeAttemptId}; ordinary lifecycle/control work is fenced`;
     return `manager is in ${this.maintenanceState} mode; new lifecycle/control work is fenced`;
   }
@@ -1920,9 +1920,9 @@ export class Manager {
   reclaimReleasedSeats() { return this.preservationComponent.adoptReleasedSeats(); }
   holdWorkflowStarts(held: boolean, opts?: { allowLive?: boolean; attemptId?: string }): boolean { return this.runHosting?.holdWorkflowStarts(held, opts) ?? true; }
 
-  async holdServiceAdmission(held: boolean, attemptId?: string): Promise<boolean> {
+  async holdServiceAdmission(held: boolean, attemptId?: string, refusal = "background service controls are in progress; new lifecycle work is fenced"): Promise<boolean> {
     if (held && (this.leaseStopping || this.maintenanceState !== "active" || this.resumeRequired || !this.holdWorkflowStarts(true, { allowLive: true, attemptId }))) return false;
-    this.serviceAdmissionHeld = held;
+    this.serviceAdmissionHeld = held && refusal;
     if (held) await this.awaitLifecycleDrain();
     else this.holdWorkflowStarts(false);
     return true;

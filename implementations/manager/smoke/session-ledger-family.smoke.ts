@@ -28,12 +28,13 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
-  mintLifecycleUid, standaloneConnectOpts, principalKey, DEV_OWNER, credentialIdOf,
+  mintLifecycleUid, standaloneConnectOpts, principalKey, DEV_OWNER, credentialIdOf, EpEnvelopeError,
   epAuthBucket, epcredFamilyPrefix, sessionsBucket, recordsBucket, recordStatusKey, RECORD_KINDS,
   parseServiceStatus, signArtifact, verifyArtifactSignature, type ServiceStatus, type SignerAnchor,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
+import { kvManagerSessionLedger } from "../src/session/plane.js";
 import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -147,6 +148,39 @@ try {
     };
     check("CONFINEMENT the session-ledger cred CAN leader-read its OWN sessions bucket", await msgGet(sessionsBucket(space), "session.probe"));
     check("CONFINEMENT the session-ledger cred is broker-DENIED a read of the AUTH bucket (creds/gates unreachable — the §13.9 subject-blindness fix)", !(await msgGet(epAuthBucket(space), "cred.probe.probe")));
+
+    // REFUSED CREATE. The grant writes `session.<iid>.*` and nothing else, so a ledger pointed at
+    // ANOTHER instance's subtree is refused by the broker at publish. The answer a refused create
+    // gives is the whole point: `exists` means the one-use was burned by a racing writer, and the
+    // caller renders that into "a fresh sessionId never repeats". A write that never reached the
+    // stream must not produce that sentence, because nothing was recorded and the id is untouched.
+    //
+    // This drives the REAL adapter against a REAL broker refusal rather than a thrown stub, so it
+    // measures the classification on the path a manager actually takes.
+    {
+      const foreignIid = mintLifecycleUid();
+      const sessKv = await new Kvm(swNc).open(sessionsBucket(space));
+      const foreign = kvManagerSessionLedger(sessKv, foreignIid);
+      const row = { sessionId: mintLifecycleUid(), state: "issuing" } as unknown as Parameters<typeof foreign.createIssuing>[0];
+      let answer: unknown, thrown: unknown;
+      try { answer = await foreign.createIssuing(row); } catch (e) { thrown = e; }
+      check("REFUSED CREATE a create the grant does not carry is not reported as `exists`", answer !== "exists", { answer });
+      check("REFUSED CREATE it throws, and says the write did not execute rather than that the id was taken",
+        thrown instanceof EpEnvelopeError && thrown.code === "permission-denied" && thrown.outcome === "not-executed",
+        { code: (thrown as { code?: unknown })?.code, outcome: (thrown as { outcome?: unknown })?.outcome });
+      // The control: the SAME adapter against its OWN subtree still creates, so the cell above is
+      // measuring the refusal and not an adapter that cannot write at all.
+      const own = kvManagerSessionLedger(sessKv, iid);
+      const ownRow = { sessionId: mintLifecycleUid(), state: "issuing" } as unknown as Parameters<typeof own.createIssuing>[0];
+      check("REFUSED CREATE (control) the same adapter still creates inside its own subtree", await own.createIssuing(ownRow) === "created");
+      // The OTHER control, and the one the narrowing could break. `exists` is now reached only
+      // through `isCasLoss`, so if that predicate did not match what the KV client raises for a
+      // create on a key that is already there, a genuine duplicate would THROW instead. That
+      // breaks core's one authenticated exception: a holder whose redemption response was lost
+      // retries the same call and must re-release the same credential. Create the SAME row twice.
+      check("REFUSED CREATE (control) a real duplicate still answers `exists`, so the lost-response replay survives",
+        await own.createIssuing(ownRow) === "exists");
+    }
   }
 
   // ── ANCHORS: the session signing key's anchors ride in the manager's own service status ─────

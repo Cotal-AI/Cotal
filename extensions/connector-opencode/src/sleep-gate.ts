@@ -11,8 +11,9 @@
  *     the state file. The gate is already held and the id already proven.
  *  3. A held workflow turn or an in-flight turn pull refuses. A trapped turn under a gated seat has
  *     no yield path until `unquiesce`, which a refusal never triggers.
- *  4. The seat-local in-flight checks (turn, batch, submission, command, ask, boot prompt, a native
- *     hook still inside its await) refuse and leave the seat live.
+ *  4. The seat-local in-flight checks (turn, batch, submission, command, ask, boot prompt, a session
+ *     steer OpenCode has not answered, a native hook still inside its await) refuse at once, before
+ *     the latch rises, and leave the seat live.
  *  5. The attached TUI is detached, then the native server is asked whether the session is idle.
  *     Local state alone can return success after a prompt was admitted and before the busy event.
  *  6. Every local check is read again. A refusal reattaches the TUI and leaves the gate down.
@@ -45,10 +46,11 @@ export interface QuiesceSeatState {
  *  reason wins. Undefined when all idle. */
 export function reasonWhenInFlight(
   agent: MeshAgent,
-  sources: { turnOrBatch: boolean; submitting: boolean; bootPending: boolean; nativeHook?: boolean },
+  sources: { turnOrBatch: boolean; submitting: boolean; bootPending: boolean; nativeHook?: boolean; sessionSteer?: boolean },
 ): string | undefined {
   return sources.turnOrBatch ? "an opencode turn is still in flight"
     : sources.submitting ? "a connector-submitted prompt is still in flight"
+    : sources.sessionSteer ? "a session steer OpenCode has not answered is in flight"
     : agent.queuedCommands > 0 ? "an owner command is in flight"
     : (agent.prompts?.waiting ?? 0) > 0 ? "a permission ask is still open"
     : sources.bootPending ? "the launch prompt has not been submitted yet"

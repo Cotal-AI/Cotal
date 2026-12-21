@@ -15,7 +15,7 @@ import { isEnvironmentManagerProfile, type EnvironmentManagerGrantPin } from "./
 import { credsClaims, isAccountNkey, isUserNkey, type Identity } from "./identity.js";
 import { type BackupPermissionScope, type RestorePermissionScope } from "./backup.js";
 import type { Profile } from "./provision-permissions.js";
-import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, permissionsFor } from "./provision-permissions.js";
+import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, mintPermissionsFor } from "./provision-permissions.js";
 import { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 
 
@@ -790,7 +790,7 @@ export async function mintCreds(
   const listing = await prepareStaticListing(auth.space, profile, pr, opts, validDates.exp);
   const perms = profile === "endpoint-serve"
     ? withLegacyPluginChannelDeny(auth.space, endpointServePermissions(auth.space, pr, opts), opts.pluginChannelsEnabled)
-    : listing?.permissions ?? permissionsFor(profile, auth.space, pr, opts);
+    : listing?.permissions ?? mintPermissionsFor(profile, auth.space, pr, { ...opts, seeActivation: "not-activated" });
   const userJwt = await encodeUser(
     profile,
     fromPublic(identity.id),
@@ -873,8 +873,8 @@ async function prepareStaticListing(space: string, profile: Profile, pr: MintPri
   if (!pr.lifecycleUid) throw new Error("mintCreds: a listing generation is lifecycle-keyed; mint with opts.lifecycleUid");
   return prepareListing(
     seam,
-    { space, owner: pr.owner, actor: pr.actor, uid: pr.lifecycleUid, connId: pr.connId, horizon: exp, sources: [], expiresAt: exp },
-    (binding) => permissionsFor(profile, space, pr, { ...opts, ...(binding ? { listing: binding } : {}) }),
+    { space, owner: pr.owner, actor: pr.actor, uid: pr.lifecycleUid, connId: pr.connId, horizon: exp, sources: [], expiresAt: exp, seeActivation: "not-activated" },
+    (binding) => mintPermissionsFor(profile, space, pr, { ...opts, ...(binding ? { listing: binding } : {}), seeActivation: "not-activated" }),
   );
 }
 
@@ -949,7 +949,7 @@ export async function mintPublicUserJwt(
   };
   const perms = profile === "endpoint-serve"
     ? withLegacyPluginChannelDeny(auth.space, endpointServePermissions(auth.space, pr, opts), opts.pluginChannelsEnabled)
-    : permissionsFor(profile, auth.space, pr, opts);
+    : mintPermissionsFor(profile, auth.space, pr, { ...opts, seeActivation: "not-activated" });
   const validDates = userValidDates(profile, opts);
   if (validDates.exp === undefined) throw new Error(`mintPublicUserJwt: profile "${profile}" must be bounded`);
   const jwt = await encodeUser(profile, fromPublic(publicId), fromPublic(auth.account.pub),

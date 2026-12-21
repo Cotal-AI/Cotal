@@ -64,7 +64,7 @@
  */
 import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { EpEnvelopeError, assertInboxConnId, assertLifecycleToken, connectionRecordPrefix, endpointToken, epAuthBucket, type PlaneConnTuple } from "@cotal-ai/core";
+import { EpEnvelopeError, assertInboxConnId, assertLifecycleToken, connectionRecordPrefix, endpointToken, epAuthBucket, parseAgentUid, type PlaneConnTuple } from "@cotal-ai/core";
 import { openAuthorityClient, type AuthorityClient } from "./authority-client.js";
 import { drainLiteralConsumer, type LiteralConsumerProbe } from "./literal-consumer.js";
 import { guardedScan, type ScanGuard } from "./plane-claim.js";
@@ -79,6 +79,13 @@ const SCANNER_CONSUMER_NAME = "cotal-ledger-scan";
 /** fact-5 ENFORCED (panel HIGH): the serialization critical section for a space's literal consumer
  *  name lives at MODULE level, keyed by space, shared by every instance for that space. */
 const SPACE_SCAN_CHAINS = new Map<string, Promise<unknown>>();
+
+/** One permanent agent ID, which has no dot and no wildcard, so it forms exactly one key segment. */
+function assertAgentUidSegment(v: string): string {
+  try { return parseAgentUid(v); } catch {
+    throw new EpEnvelopeError("failed-precondition", `the sealed scanner's agent ID ${JSON.stringify(v)} is not a canonical permanent agent ID (SPEC 13.9)`);
+  }
+}
 
 /** One KV key segment (no dots — the separator — no wildcards): the closed ops validate every
  *  id token before it forms a filter, so a dot/wildcard can never widen the scan. */
@@ -111,6 +118,13 @@ export interface AuthLedgerScanner {
   /** LastPerSubject over `cred.<lifecycleUid>.>` — the current last of every credential row in the
    *  agent family (markers included). */
   scanCredentialFamily(lifecycleUid: string): Promise<RawScanEntry[]>;
+  /** LastPerSubject over `cred.>`: the current last of every credential row in the space, root rows
+   *  and the handle and session rows derived from them alike, markers included, whichever lifecycle
+   *  index does or does not name it. */
+  scanCredentialRoots(): Promise<RawScanEntry[]>;
+  /** LastPerSubject over `agentlinkjournal.<agentUid>.>`: every link journal of one permanent ID,
+   *  under whatever actor alias or lifecycle each names (markers included). */
+  scanAgentLinkJournals(agentUid: string): Promise<RawScanEntry[]>;
   /** LastPerSubject over one endpoint instance's `epcred.<endpoint>.<instanceId>.>` family. */
   scanEndpointCredentialFamily(endpoint: string, instanceId: string): Promise<RawScanEntry[]>;
   /** LastPerSubject over `bysrc.<issuerKeyId>.<id>.>` — the current last of every lineage-index row
@@ -250,6 +264,9 @@ function buildScanner(nc: NatsConnection, space: string, onClose: () => Promise<
     scanManagerGates: () => serialized(() => guardedScan(guard, () => scanOnce("epgate.manager."))),
     scanCredentialFamily: (lifecycleUid: string) =>
       serialized(() => guardedScan(guard, () => scanOnce(`cred.${assertLifecycleToken(lifecycleUid)}.`))),
+    scanCredentialRoots: () => serialized(() => guardedScan(guard, () => scanOnce("cred."))),
+    scanAgentLinkJournals: (agentUid: string) =>
+      serialized(() => guardedScan(guard, () => scanOnce(`agentlinkjournal.${assertAgentUidSegment(agentUid)}.`))),
     scanEndpointCredentialFamily: (endpoint: string, instanceId: string) =>
       serialized(() => guardedScan(guard, () => scanOnce(`epcred.${endpointToken(endpoint)}.${assertLifecycleToken(instanceId, "instanceId")}.`))),
     scanBysrc: (issuerKeyId: string, id: string) =>

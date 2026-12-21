@@ -132,7 +132,7 @@ export async function startEnabledPluginSpace() {
       await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 2 }));
     };
     return { servers, space, channel, hiddenChannel, chatChannel, endpoint, mintAgent, mintObserver, mintChannelPurger, seedMembership, startDelivery, removePluginHistory, writeAuthority,
-      recreatePluginHistoryAtNextEpoch, provisioner, jsm, close };
+      recreatePluginHistoryAtNextEpoch, registry, provisioner, jsm, close };
   } catch (error) {
     await close();
     throw error;

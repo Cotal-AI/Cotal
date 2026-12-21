@@ -24,6 +24,16 @@ the CHAT stream position for ordinary chat or the last matching EXT sequence for
 (zero if empty). It rejects reserved names while the route is unknown. Keep positions separate
 across streams and take a new reading after the route changes.
 
+For one concrete plugin channel in isolated mode, save the result of
+`await endpoint.channelFrontier(channel, { bindEpoch: true })`. Pass the whole
+`{ space, channel, epoch, seq }` to `await endpoint.recallChannel(channel, position)`.
+Both calls check the routing projection before and after the read. They reject if the
+route is unknown or the epoch changes. A number alone has no epoch check.
+
+Recall starts after `seq` and omits the reader's own posts. Match `messages[i]` to
+`seqs[i]`. Treat `unanswered` as no answer and `dropped` as possible loss. On rejection,
+keep the saved position for reconciliation. Taking a new frontier skips retained posts.
+
 `multiChannelHistory(channels, { limit, signal })` returns the newest matching chat messages,
 oldest first by stream sequence. Each row contains `{ channel, seq, msg }`. The channel comes
 from the broker subject, not the message payload. The default limit is 100.
@@ -47,7 +57,7 @@ Optional metadata has the following meaning:
 | Field | Meaning |
 |---|---|
 | `activity` | The peer's description of its current work. |
-| `condition` | A structured cause reported by the agent application, such as `rate_limit`, `approval`, or `input`. Missing means no cause was reported. The shared connector clears it when the agent next enters `working`. |
+| `condition` | A structured cause reported by the agent application, such as `rate_limit`, `approval`, or `input`. Missing means no cause was reported. The shared connector clears it when the agent next enters `working`. Offline records omit `approval` and `input`, since an offline process waits on no one, and keep any other code. |
 | `activeAt` | Epoch milliseconds of the last reported work event, such as a token or tool call. Missing means no work event was reported. `noteActivity` records the event locally. The next heartbeat publishes it. |
 | `statusSince` | Epoch milliseconds when either status or activity last changed. A heartbeat or repeated report leaves it unchanged. Offline records omit it because a stale heartbeat does not establish a departure time. |
 | `activitySince` | Epoch milliseconds when the current activity was set. A status change or heartbeat leaves it unchanged. |

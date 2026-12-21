@@ -328,7 +328,7 @@ export class AgentOwner {
         serviceRailCaller: () => ep().serviceRailCaller(),
         tap: (handler, subject) => ep().tap(handler, { subject }),
         listEndpoints: (input) => ep().listEndpoints(input),
-        describeService: (endpoint, opts) => ep().describeService(endpoint, opts),
+        describeService: (endpoint, opts) => ep().discoverService(endpoint, opts),
       },
     };
   }

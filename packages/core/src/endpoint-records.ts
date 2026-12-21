@@ -16,6 +16,7 @@
  * mediator (§13.9 "Mediated reads"); the helpers below run inside trusted principals.
  */
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
+import { PermissionViolationError } from "@nats-io/nats-core";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { token } from "./subjects.js";
 import {
@@ -570,6 +571,53 @@ function encodeValue(value: unknown): Uint8Array {
 export function isCasLoss(e: unknown): boolean {
   const code = (e as { code?: unknown })?.code;
   return code === 10071 || code === 10164;
+}
+
+/** A broker refusal of a PUBLISH the connection's grant does not carry. It is the opposite of an
+ *  ambiguous write: the message never reached the stream, so the write did not happen, and it will
+ *  not happen on a retry either, because a grant does not change under a retrying caller.
+ *
+ *  Keyed on the STRUCTURED error, never on its text, for the reason {@link isCasLoss} gives. The
+ *  client raises `PermissionViolationError` directly for a publish it refuses itself, and wraps it
+ *  as the `cause` of a `RequestError` for one the broker refuses, so both shapes are read here; a
+ *  caller that saw only the first would classify a real broker refusal as ambiguous.
+ *
+ *  `operation` is checked: a refused SUBSCRIPTION says nothing about whether a write landed, and
+ *  folding it in here would report a read-side refusal as a write that did not execute.
+ *
+ *  Module-private on purpose. The classification is only ever useful together with the message
+ *  {@link writeRefusal} builds from it, and a second public entry point is a second place for a
+ *  caller to classify a refused write and word it differently. */
+function isPublishDenied(e: unknown): boolean {
+  const denied = (x: unknown): boolean => x instanceof PermissionViolationError && x.operation === "publish";
+  return denied(e) || denied((e as { cause?: unknown })?.cause);
+}
+
+/**
+ * The envelope for a credential-ledger write that neither succeeded nor lost its CAS.
+ *
+ * A publish the grant does not carry is not ambiguous, so it is not reported as ambiguous.
+ * Answering it `unavailable` with "the barrier retries" asks the caller to do the one thing that
+ * can never work, and a sweep or barrier that believes its own wording retries a permanent wall for
+ * as long as it runs. Measured on a real broker before this existed: the session expiry sweep's
+ * serving-half revoke was refused with `Permissions Violation for Publish` and reported as "is
+ * ambiguous; the barrier retries (SPEC 13.1)", with the broker's own words sitting in the tail.
+ *
+ * Everything else keeps the caller's `ambiguous` wording, because everything else genuinely is
+ * ambiguous: a timeout or a dropped connection leaves a write that may have landed.
+ *
+ * It lives here rather than beside any one caller so core and the auth ledger answer a refused
+ * write with one message instead of two that drift.
+ */
+export function writeRefusal(e: unknown, key: string, ambiguous: string): EpEnvelopeError {
+  const tail = (e as Error)?.message ?? String(e);
+  if (!isPublishDenied(e)) return new EpEnvelopeError("unavailable", `${ambiguous}: ${tail}`);
+  return new EpEnvelopeError(
+    "permission-denied",
+    `the write to ${key} was refused: this connection's grant does not carry that subject, so nothing was written and a retry cannot change it (SPEC 13.1): ${tail}`,
+    undefined,
+    "not-executed",
+  );
 }
 
 /** Read the broker-reported subject tip only from a structured CAS loss. */

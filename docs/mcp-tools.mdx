@@ -482,7 +482,7 @@ List the endpoints registered in this space that this session can call, and for 
 
 *describe an endpoint*
 
-List the commands a registered endpoint serves, as this session's credential sees them: each command's capability, whether it is targeted, and its input schema. The surface comes from the endpoint's describe reply and the content-addressed contract store, digest-verified, never from the endpoint's own claims. Read it before cotal_invoke, with the same instance if you pass one.
+List the commands a registered endpoint serves, as this session's credential sees them: each command's capability, whether it is targeted, and its input schema. Core resolves the endpoint through describe or the space registry and verifies the schemas against their contract digests. Read this before cotal_invoke, with the same instance if you pass one.
 
 * **Side-effect:** none; reads an endpoint's registered command surface.
 * **Available:** any session whose credential carries caller rows for the endpoint (describe rides them).

@@ -147,7 +147,12 @@ function loose<T>(valid: T, patch: object): T {
   return Object.assign({}, valid, patch);
 }
 
-function expected(s: Space): AccessDecision[] {
+type DecisionOutcome = Omit<AccessDecision, "by">;
+
+const outcome = ({ subject, action, object, allowed, reason }: AccessDecision): DecisionOutcome =>
+  ({ subject, action, object, allowed, reason });
+
+function expected(s: Space): DecisionOutcome[] {
   return s.checks.map(c => ({ ...c.query, allowed: c.reason === "granted", reason: c.reason }));
 }
 
@@ -197,7 +202,7 @@ function settle(s: Space, count: number): number {
   inner("the space evaluates", () => { decisions = evaluateAccess(input); });
   inner("decision count", () => assert.equal(decisions.length, count, "decision count"));
   wanted.forEach((w, i) =>
-    inner(`decision ${i}: ${queryText(w)} is ${w.reason}`, () => assert.deepStrictEqual(decisions[i], w, `decision ${i}: want ${JSON.stringify(w)} got ${JSON.stringify(decisions[i])}`)));
+    inner(`decision ${i}: ${queryText(w)} is ${w.reason}`, () => assert.deepStrictEqual(outcome(decisions[i]), w, `decision ${i}: want ${JSON.stringify(w)} got ${JSON.stringify(decisions[i])}`)));
   inner("decisions are plain data", () => assert.deepStrictEqual(JSON.parse(JSON.stringify(decisions)), decisions, "decisions are plain data"));
   inner("a second evaluation of a copy", () => assert.deepStrictEqual(evaluateAccess(structuredClone(input)), decisions, "a second evaluation of a copy"));
   return count;
@@ -785,7 +790,8 @@ const SHUFFLES = 25;
 function shuffledCheck(whole: Space): number {
   const wanted = expected(whole);
   const queries = inputOf(whole).queries;
-  inner("the merged space", () => assert.deepStrictEqual(evaluateAccess(inputOf(whole)), wanted, "the merged space"));
+  const baseline = evaluateAccess(inputOf(whole));
+  inner("the merged space", () => assert.deepStrictEqual(baseline.map(outcome), wanted, "the merged space"));
   const next = prng(20261216);
   for (let i = 0; i < SHUFFLES; i++) {
     const input: AccessInput = loose({
@@ -797,7 +803,7 @@ function shuffledCheck(whole: Space): number {
       queries,
       pluginChannelsEnabled: whole.plugin,
     }, { agents: shuffled(whole.agents, next) });
-    inner(`shuffle ${i}`, () => assert.deepStrictEqual(evaluateAccess(input), wanted, `shuffle ${i}`));
+    inner(`shuffle ${i}`, () => assert.deepStrictEqual(evaluateAccess(input), baseline, `shuffle ${i}`));
   }
   return wanted.length * (1 + SHUFFLES);
 }
@@ -810,8 +816,87 @@ function orderIndependence(): number {
 function orderIndependencePair(): number {
   const base = merged(everyFixture());
   const changed = merged(everyFixture(false));
-  inner("the changed record set decides differently", () => assert.notDeepStrictEqual(evaluateAccess(inputOf(changed)), evaluateAccess(inputOf(base))));
+  inner("the changed record set decides differently", () => assert.notDeepStrictEqual(evaluateAccess(inputOf(changed)).map(outcome), evaluateAccess(inputOf(base)).map(outcome)));
   return sub("base", () => shuffledCheck(base)) + sub("changed records", () => shuffledCheck(changed));
+}
+
+const sourcePattern = { kind: "channel", pattern: "sources.>" } as const;
+const sourceRoom = { kind: "channel", id: "sources.room" } as const;
+const otherRoom = { kind: "channel", id: "outside.room" } as const;
+
+function sourceFixture() {
+  const s = space();
+  const alice = member(s);
+  const target = agent(s, alice);
+  const spec = { who: { kind: "agent", id: target }, action: "read", author: asPerson(alice), authorOwner: alice } as const;
+  const first = rule(s, { ...spec, which: sourceRoom, effect: "may" });
+  const second = rule(s, { ...spec, which: sourcePattern, effect: "may" });
+  rule(s, { ...spec, which: otherRoom, effect: "may" });
+  grant(s, "standing", target, "read", sourcePattern);
+  grant(s, "standing", target, "read", otherRoom);
+  askRead(s, target, sourceRoom.id, "granted");
+  const standing = { source: "standing", which: sourcePattern } as const;
+  return { s, target, spec, first, second, standing };
+}
+
+function checkSources(label: string, input: AccessInput, reason: AccessReason, by: AccessDecision["by"]): void {
+  inner(label, () => assert.deepStrictEqual(evaluateAccess(input), [{ ...input.queries[0], allowed: reason === "granted", reason, by }]));
+}
+
+function grantedSources(): number {
+  const { s, first, second, standing } = sourceFixture();
+  const input = inputOf(s);
+  checkSources("both supplying rules and the matching standing grant", input, "granted", [first.id, second.id, standing]);
+  checkSources("control without the second may rule", { ...input, rules: s.rules.filter(r => r !== second) }, "granted", [first.id, standing]);
+  return 2;
+}
+
+function forbiddenSources(): number {
+  const { s, spec } = sourceFixture();
+  const first = rule(s, { ...spec, which: sourceRoom, effect: "may-not" });
+  const second = rule(s, { ...spec, which: sourcePattern, effect: "may-not" });
+  rule(s, { ...spec, which: otherRoom, effect: "may-not" });
+  const input = inputOf(s);
+  checkSources("both hitting may-not rule IDs only", input, "forbidden", [first.id, second.id]);
+  checkSources("both IDs in the same order with reversed rules", { ...input, rules: [...s.rules].reverse() }, "forbidden", [first.id, second.id]);
+  checkSources("control without the first may-not rule", { ...input, rules: s.rules.filter(r => r !== first) }, "forbidden", [second.id]);
+  return 3;
+}
+
+function ungrantedSources(): number {
+  const { s, first, second, standing } = sourceFixture();
+  const input = inputOf(s);
+  const query = { ...input.queries[0], object: channel("elsewhere.room") };
+  checkSources("no source reaches the queried object", { ...input, queries: [query] }, "ungranted", []);
+  checkSources("control on the object the sources reach", input, "granted", [first.id, second.id, standing]);
+  return 2;
+}
+
+function launchSources(): number {
+  const s = space();
+  const alice = member(s);
+  const starter = agent(s, alice);
+  const child = agent(s, alice, { chain: [starter] });
+  grant(s, "standing", starter, "read", sourceRoom);
+  grant(s, "launch", child, "read", sourcePattern);
+  askRead(s, child, sourceRoom.id, "granted");
+  const input = inputOf(s);
+  checkSources("control with starter access", input, "granted", [{ source: "launch", which: sourcePattern }]);
+  const grants = s.grants.filter(g => g.principal.kind !== "agent" || g.principal.agentUid !== starter);
+  checkSources("the launch grant is still stored but the starter holds no access", { ...input, grants }, "ungranted", []);
+  return 2;
+}
+
+function orderedSources(): number {
+  const { s, target, first, second, standing } = sourceFixture();
+  grant(s, "standing", target, "read", sourceRoom);
+  const input = inputOf(s);
+  const by = [first.id, second.id, { source: "standing", which: sourceRoom }, standing] as const;
+  const shuffled = { ...input, rules: [...input.rules].reverse(), grants: [...input.grants].reverse() };
+  checkSources("control in fixture order", input, "granted", by);
+  checkSources("in reversed record order", shuffled, "granted", by);
+  checkSources("in a copy of the reordered input", structuredClone(shuffled), "granted", by);
+  return 3;
 }
 
 type E10Base = { s: Space; alice: string; ag1: string; good: AccessRule; goodTag: AccessAssignment };
@@ -1752,6 +1837,11 @@ pair("E8b", "the same chain with its prerequisite removed gives nothing", () => 
 pair("E8c", "the same chain with its prerequisite revoked gives nothing", () => nearMiss(e8Chain("held"), e8Chain("revoked"), 3, [0, 1, 2]));
 cell("E9 the result does not depend on record order", orderIndependence);
 pair("E9", "a different set of records that changes the decision is as order independent", orderIndependencePair);
+cell("sources-granted a grant names every supplying rule and matching base grant", grantedSources);
+cell("sources-forbidden a forbid names every hitting may-not rule", forbiddenSources);
+cell("sources-ungranted an ungranted decision has no sources", ungrantedSources);
+cell("sources-launch a launch grant appears only while its starter holds access", launchSources);
+cell("sources-order copies and reordered records give the same sources", orderedSources);
 cell("E10 an unreadable or unknown record fails closed", () => faultCell(E10_SET));
 pair("E10", "each record made readable and known lets the same space decide", () => faultPair(E10_SET));
 cell("E11 with no rules stored the launch and standing grants stand", () => settle(e11Baseline(), 9));
@@ -2142,7 +2232,7 @@ cell("E39 a space owner's call forbid may carry spaceOwnerTags and reads a co-ow
 cell("E40 a call query names one command: a list is refused, and each command decides on its own", e40Cell);
 cell("E41 one contract for each endpoint instance, and a call grant names the endpoint it calls", e41Cell);
 
-const CELLS = 129;
+const CELLS = 134;
 const PER_LINE = 4;
 const MAX_LINE = 300;
 

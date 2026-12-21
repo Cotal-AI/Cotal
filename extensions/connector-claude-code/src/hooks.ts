@@ -286,6 +286,32 @@ function notificationCondition(ev: HookEvent, message: string | undefined): Pres
   };
 }
 
+/** Presence is advisory — never let a failed publish skip the delivery work around it. */
+const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
+  try {
+    await agent.setStatus(status, activity, failure);
+  } catch {
+    /* best-effort */
+  }
+};
+
+const safeCondition = async (agent: MeshAgent, condition: PresenceCondition | null): Promise<void> => {
+  try {
+    await agent.setCondition(condition);
+  } catch {
+    /* best-effort */
+  }
+};
+
+/** Flag deliveries whose confirmation this process could not obtain (keyed by receive key, #624:
+ *  an id-less item's wire id is "", so raw-id keying would label EVERY later id-less message a
+ *  repeat), so a re-surface is labelled a possible repeat. Past the cap the labels go, never the
+ *  messages: an unlabelled repeat is cosmetic, a dropped message is not. */
+const markUnconfirmed = (unconfirmed: Set<string>, ids: readonly string[]): void => {
+  if (unconfirmed.size + ids.length <= REPEAT_LABEL_CAP) for (const id of ids) unconfirmed.add(id);
+  else unconfirmed.clear();
+};
+
 /** What the hooks call on the session's emitter holder, whatever records its source reads. */
 type EventHolder = Pick<AguiEmitterHolder<unknown, unknown>, "adopt" | "flush" | "closeRun"> & Partial<Pick<AguiEmitterHolder<unknown, unknown>, "sourceEnd">>;
 
@@ -494,32 +520,6 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   const unconfirmed = new Set<string>();
   let lastDelivery: { count: number; event: string } | undefined = deps.initial?.lastDelivery ? { ...deps.initial.lastDelivery } : undefined;
 
-  /** Flag deliveries whose confirmation this process could not obtain (keyed by receive key, #624:
-   *  an id-less item's wire id is "", so raw-id keying would label EVERY later id-less message a
-   *  repeat), so a re-surface is labelled a possible repeat. Past the cap the labels go, never the
-   *  messages: an unlabelled repeat is cosmetic, a dropped message is not. */
-  const markUnconfirmed = (ids: readonly string[]): void => {
-    if (unconfirmed.size + ids.length <= REPEAT_LABEL_CAP) for (const id of ids) unconfirmed.add(id);
-    else unconfirmed.clear();
-  };
-
-  /** Presence is advisory — never let a failed publish skip the delivery work around it. */
-  const safeStatus = async (agent: MeshAgent, status: PresenceStatus, activity?: string, failure?: string): Promise<void> => {
-    try {
-      await agent.setStatus(status, activity, failure);
-    } catch {
-      /* best-effort */
-    }
-  };
-
-  const safeCondition = async (agent: MeshAgent, condition: PresenceCondition | null): Promise<void> => {
-    try {
-      await agent.setCondition(condition);
-    } catch {
-      /* best-effort */
-    }
-  };
-
   /** The interrupt ends the turn as `Stop` would. A user's interrupt leaves a record that closes the
    *  run on the event plane, and a mod's leaves none, so it closes here. The prompt the turn may have
    *  been waiting on is gone, so its condition is cleared too. */
@@ -670,6 +670,68 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     return { hookSpecificOutput: { hookEventName: event, additionalContext: text } };
   };
 
+  /** Settle a `Stop` or `StopFailure` turn end: reset turn state, close the run (with `RUN_ERROR` on
+   *  `StopFailure`, see {@link stopFailure}), reset presence, and wake a held channel if anything is
+   *  still pending. */
+  const settleTurnEnd = async (agent: MeshAgent, ev: HookEvent, event: string): Promise<Record<string, unknown>> => {
+    sealAwaiting();
+    turnOpen = false;
+    unwatchTurn();
+    promptOpen = false;
+    pendingTool = undefined; // turn ended — don't let a stale tool attach to an idle-wait notification
+    const stoppedAt = Date.now();
+    const finish = async (position?: string | null): Promise<void> => {
+      flushEvents(ev.transcript_path);
+      // THE TURN TERMINAL, and it has to be a second call rather than part of the flush. The
+      // records this hook fires after do not say the turn ended: the harness knows, and the
+      // file does not. So the run is closed from HERE, after the flush has consumed every
+      // record the turn produced, or the closing frame would land while a message or a tool
+      // call was still open and the emitter would refuse it. It republishes the source cursor
+      // unchanged, because advancing it would mark records consumed that were never mapped.
+      //
+      // AND ON `StopFailure` IT CLOSES WITH `RUN_ERROR` RATHER THAN `RUN_FINISHED`. Both hooks
+      // land here because both end a turn and both must reset presence; only one of them ends a
+      // turn that FAILED, and publishing them identically told a reader of the plane that a turn
+      // killed by a rate limit or a billing error had simply finished. See {@link stopFailure}
+      // for which signals count and why. `RUN_ERROR` closes the run on its own, so there is no
+      // second terminal to follow it.
+      const failed = stopFailure(ev);
+      if (position !== null) await closeEvents(stoppedAt, failed, position);
+      if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
+      await safeStatus(agent, "idle", undefined, failed && failureNote(failed));
+      // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
+      // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
+      // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus
+      // agent declined.) Stop can't inject context itself, so we must NOT surface here — that
+      // would open a batch with no vehicle to the model.
+      // Mode-and-channel-aware (pendingWake): open flushes held normal ambient too; dnd/focus and
+      // per-channel `quiet` wake only for held DIRECTED items (quiet ambient remains pull-only).
+      // This runs after a presence write that can fail; it must NOT be sequenced behind one.
+      if (agent.pendingWake() > 0) agent.requestWake();
+      deps.idle?.();
+    };
+    const answer = events() ? stopAnswer(ev) : undefined;
+    const holder = events();
+    if (answer && deps.replyFirst && adoptedTranscript !== undefined && holder?.sourceEnd) {
+      ending = ending.then(async () => {
+        const position = await settleStop(answer, () => holder.sourceEnd?.());
+        try {
+          await finish(position);
+        } catch {
+          // Nothing awaits this turn end, so a fault in it has no caller to reach. The run is
+          // still closed where it was checked, the seat still reads idle and the queue is told.
+          if (position !== null) await closeEvents(stoppedAt, undefined, position);
+          await safeStatus(agent, "idle");
+          deps.idle?.();
+        }
+      }).catch(() => {});
+      return {};
+    }
+    if (answer) await waitForStopText(answer);
+    await finish();
+    return {};
+  };
+
   const handle = async (agent: MeshAgent, ev: HookEvent): Promise<Record<string, unknown>> => {
     const event = ev.hook_event_name ?? "";
     // The turn before this event ends first: its run is closed and the seat reads idle before the
@@ -782,64 +844,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
         }
         // StopFailure: the turn died on an API error, so Stop won't fire; it resets here too.
         case "Stop":
-        case "StopFailure": {
-          sealAwaiting();
-          turnOpen = false;
-          unwatchTurn();
-          promptOpen = false;
-          pendingTool = undefined; // turn ended — don't let a stale tool attach to an idle-wait notification
-          const stoppedAt = Date.now();
-          const finish = async (position?: string | null): Promise<void> => {
-            flushEvents(ev.transcript_path);
-            // THE TURN TERMINAL, and it has to be a second call rather than part of the flush. The
-            // records this hook fires after do not say the turn ended: the harness knows, and the
-            // file does not. So the run is closed from HERE, after the flush has consumed every
-            // record the turn produced, or the closing frame would land while a message or a tool
-            // call was still open and the emitter would refuse it. It republishes the source cursor
-            // unchanged, because advancing it would mark records consumed that were never mapped.
-            //
-            // AND ON `StopFailure` IT CLOSES WITH `RUN_ERROR` RATHER THAN `RUN_FINISHED`. Both hooks
-            // land here because both end a turn and both must reset presence; only one of them ends a
-            // turn that FAILED, and publishing them identically told a reader of the plane that a turn
-            // killed by a rate limit or a billing error had simply finished. See {@link stopFailure}
-            // for which signals count and why. `RUN_ERROR` closes the run on its own, so there is no
-            // second terminal to follow it.
-            const failed = stopFailure(ev);
-            if (position !== null) await closeEvents(stoppedAt, failed, position);
-            if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
-            await safeStatus(agent, "idle", undefined, failed && failureNote(failed));
-            // Now idle: if ambient channel chatter was held while we were busy, ask the channel to
-            // wake one turn so its UserPromptSubmit surfaces the batch. (Ack sites are two: the
-            // delivery verdict in onReply, and the focus ingest ack-drop for ambient/mentions a focus
-            // agent declined.) Stop can't inject context itself, so we must NOT surface here — that
-            // would open a batch with no vehicle to the model.
-            // Mode-and-channel-aware (pendingWake): open flushes held normal ambient too; dnd/focus and
-            // per-channel `quiet` wake only for held DIRECTED items (quiet ambient remains pull-only).
-            // This runs after a presence write that can fail; it must NOT be sequenced behind one.
-            if (agent.pendingWake() > 0) agent.requestWake();
-            deps.idle?.();
-          };
-          const answer = events() ? stopAnswer(ev) : undefined;
-          const holder = events();
-          if (answer && deps.replyFirst && adoptedTranscript !== undefined && holder?.sourceEnd) {
-            ending = ending.then(async () => {
-              const position = await settleStop(answer, () => holder.sourceEnd?.());
-              try {
-                await finish(position);
-              } catch {
-                // Nothing awaits this turn end, so a fault in it has no caller to reach. The run is
-                // still closed where it was checked, the seat still reads idle and the queue is told.
-                if (position !== null) await closeEvents(stoppedAt, undefined, position);
-                await safeStatus(agent, "idle");
-                deps.idle?.();
-              }
-            }).catch(() => {});
-            return {};
-          }
-          if (answer) await waitForStopText(answer);
-          await finish();
-          return {};
-        }
+        case "StopFailure":
+          return await settleTurnEnd(agent, ev, event);
         case "SessionEnd":
           sealAwaiting();
           turnOpen = false;
@@ -894,18 +900,18 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     if (!ids.length) return; // a turn-only frame holds no inbox batch to release or ack
     agent.releaseInFlight(ids); // verdict is in, either way — ordinary backlog again
     if (!delivered) {
-      markUnconfirmed(ids);
+      markUnconfirmed(unconfirmed, ids);
       return;
     }
     for (const id of ids) unconfirmed.delete(id);
     try {
       const committed = agent.drainInboxDeliveries(ids);
-      if (committed.failedAckKeys?.length) markUnconfirmed(committed.failedAckKeys);
+      if (committed.failedAckKeys?.length) markUnconfirmed(unconfirmed, committed.failedAckKeys);
       if (committed.items.length)
         lastDelivery = { count: committed.items.length, event: ev.hook_event_name ?? "" };
     } catch {
       // If the drain could not report individual outcomes, any replay may have been shown already.
-      markUnconfirmed(ids);
+      markUnconfirmed(unconfirmed, ids);
     }
   };
 
@@ -1007,12 +1013,17 @@ export function createWakePolicy(agent: MeshAgent, notify: ChannelNotify, log: (
     // included: `owed` counts those as well, and the notice shows no body.
     const covered = item ? [item] : batch ?? agent.inboxPending("automatic");
     const n = covered.length;
+    // A run turn wakes the session too, and is no inbox item: a batch notice counts it on its own.
+    const tasks = item ? 0 : agent.peekPendingTurns()?.goalIds.length ?? 0;
+    if (!item && n === 0 && tasks === 0) return;
     for (const it of covered) announced.set(it, covered);
     const content = pullHint
       ? `📨 ${pullHint}`
       : item
       ? `📨 New ${fmtKind(item.kind)}${item.mentionsMe ? " — you were mentioned" : ""} from ${fmtFrom(item)} — delivering your Cotal inbox now.`
-      : `📨 ${n} Cotal message${n === 1 ? "" : "s"} waiting — delivering your inbox now.`;
+      : tasks === 0
+      ? `📨 ${n} Cotal message${n === 1 ? "" : "s"} waiting — delivering your inbox now.`
+      : `📨 ${[`${tasks} Cotal task${tasks === 1 ? "" : "s"}`, ...(n > 0 ? [`${n} Cotal message${n === 1 ? "" : "s"}`] : [])].join(" and ")} waiting — delivering ${tasks + n === 1 ? "it" : "them"} now.`;
     void notify({ content, meta: item ? channelMeta(item) : { kind: "batch" } }).then(
       () => {
         // ONLY the mention's own notice discharges it. Waking for a DM tells the session about the

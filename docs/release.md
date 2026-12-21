@@ -61,7 +61,10 @@ the publish action runs.
 The command prints one UTC line for each step: `command`, `ready`, `merged`, `run`, `published`,
 `visible`, and `run rc`. The budget is ten minutes from `command` to `visible`. `visible` is the
 moment that `npm view cotal-ai@<version> version` answers. The upload ends about two minutes after
-the merge, and npm has then taken four to seven minutes to serve the new `cotal-ai` version. A
+the merge, and npm has then taken four to eleven minutes to serve the new `cotal-ai` version, while
+every scoped `@cotal-ai/*` package answers within a minute. A 404 on `cotal-ai` inside that window
+is npm, not a failed publish: `verify-install` polls for 25 minutes, so read its verdict rather than
+running the publish again. A
 command that you run after the pack is ready fits the budget. A command that you run right after a
 merge also waits for that merge's pack.
 
@@ -151,6 +154,13 @@ by the run.
 
 If the `release-tag` job fails, the Release cut still makes the tag with `gh release create --target` when none exists,
 so the cost is the time the early tag saves, about seventeen minutes on v0.199.5, and nothing else.
+
+Before a signed Linux desktop release, run `bash desktop/scripts/check-linux-package-lifecycle.sh deb desktop`
+in a disposable Debian LXD systemd container and `bash desktop/scripts/check-linux-package-lifecycle.sh rpm desktop`
+in a disposable Fedora LXD systemd container. CI does not run this step. Do not set
+`COTAL_LINUX_REPOSITORY_URL` until the signed HTTPS repository and its metadata are reachable.
+The workflow does not enforce that publication check. When the repository is configured, the `repository-publish` job
+publishes it once a tag's release is GitHub Latest; see `desktop/README.md`.
 
 The job installs the Markdown parser from the workspace lockfile. If that installation fails, a
 version has no changelog section or summaries, or the detail script fails otherwise, the job keeps

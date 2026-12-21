@@ -1,5 +1,33 @@
 # @cotal-ai/connector-claude-code
 
+## 0.214.0
+
+### Minor Changes
+
+- 987541f: A signed-in Claude Code, Codex or personal OpenCode conversation that leaves `capabilities` out of `cotal_connect` now asks the approval page to show spawn and run already ticked. The plugin sends a new advisory `suggested: ["run", "spawn"]` beside `selection` on a new request, only to a mesh that advertises `cloudCapabilities.conversationIdentitySuggestions` version 1, and never on a resume. On a signed-in mesh, an explicit empty `capabilities` list with no channels and no role asks for neither: it opens a request with no selection and no suggestion. It is never a grant: the person can untick either item, and the issued grant is what they approved. The gateway option `suggest` is off by default, so other embedders are unchanged, and `suggested` is bound into the resume commitment only when it is present. `cotal app-identity provision` takes `--suggest`, and core exports `CONVERSATION_SUGGESTED` and `checkConversationSuggested`.
+
+## 0.213.2
+
+No changes in this release.
+
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+### Minor Changes
+
+- f8873a2: A spawn now refuses a model its application's catalog does not list, before anything launches. Before, only a chosen variant or mode was checked, so a spawn that named a model the application could not run started a seat whose first turn failed. A catalog row may now list aliases: Claude lists the model each alias resolves to, so a spawn takes `claude-opus-5-5` as well as `opus`. A connector may also say which model its application runs for a value the list does not show: Claude asks `claude`, so a spawn takes `best`, `opusplan` and the `[1m]` forms as the listed model each runs. A catalog may also say it is incomplete: Claude does so unless it is signed in with a claude.ai subscription, since an API key or another endpoint can serve models its list does not show. The model is left to the application when it lists no catalog, its catalog is incomplete or reports none, or the catalog or that answer cannot be read.
+
+### Patch Changes
+
+- c4dd14c: A Claude agent woken for a relayed task is no longer told "0 Cotal messages waiting". The wake notice now counts waiting run turns as tasks, for example "1 Cotal task waiting", and a wake with no task and no message waiting sends no notice.
+
+## 0.212.0
+
+No changes in this release.
+
 ## 0.211.3
 
 No changes in this release.

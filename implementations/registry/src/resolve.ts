@@ -2,15 +2,16 @@ import {
   assertBoundedOwner, canonicalJson, EpEnvelopeError, isIssuedCaller, readIssuedSubjectPermission, REGISTRY_RESERVED_ENDPOINTS,
   type ClusterCommand, type EpServeContext, type IssuedAuthorityRef, type IssuedSubjectPermission,
   type RegistryResolveDeclaration, type RegistryResolveHiddenRow, type RegistryResolveInput,
-  type RegistryResolveInstance, type RegistryResolveOutput,
+  type RegistryResolveInstance, type RegistryResolveOutput, type RegistryResolveReservedRow, type ServiceStatus,
 } from "@cotal-ai/core";
 import type { RegistryReads } from "./answer.js";
 import { readDeclarations } from "./declarations.js";
+import { resolveState, type ResolveGate } from "./resolve-state.js";
 import { resolveSubjects } from "./resolve-subjects.js";
-import { visibleCommands } from "./resolve-visible.js";
+import { projectVisible } from "./resolve-visible.js";
 
 type Binding = { endpoint: string; owner: string };
-type ServiceRecord = { clusterDigests: string[]; protocol: RegistryResolveInstance["protocol"] };
+type ServiceRecord = { clusterDigests: string[]; protocol: RegistryResolveInstance["protocol"]; revision: number };
 type Registration = ServiceRecord & Omit<RegistryResolveInstance, "state"> & { commands: ClusterCommand[] };
 type Instance = Registration & { state: RegistryResolveInstance["state"] };
 
@@ -21,13 +22,16 @@ export interface TrustedView {
   binding(endpoint: string): Promise<Binding | undefined>;
   see(ref: IssuedAuthorityRef, binding: Binding): Promise<boolean>;
   currentRows(ref: IssuedAuthorityRef, endpoint: string): Promise<IssuedSubjectPermission>;
-  /** The trusted issuance and status read. Throw on a read fault. */
-  state(endpoint: string, instanceId: string): Promise<RegistryResolveInstance["state"]>;
+  /** A validated issuance gate and its broker timestamp. Throw on a read fault. */
+  gate(endpoint: string, instanceId: string): Promise<ResolveGate | undefined>;
+  /** Whether the cancel-bound operation for this gate's assignment records cancelled-nonterminal. */
+  revocationConfirmed(endpoint: string, instanceId: string, assignmentDigest: string): Promise<boolean>;
 }
 
 export interface ResolveReads extends Pick<RegistryReads, "observe" | "artifact"> {
   instances(endpoint: string): Promise<string[]>;
   service(endpoint: string, instanceId: string): Promise<ServiceRecord | undefined>;
+  status(endpoint: string, instanceId: string): Promise<ServiceStatus | undefined>;
 }
 
 export interface ResolveAnswerOptions {
@@ -35,6 +39,7 @@ export interface ResolveAnswerOptions {
   reads: ResolveReads;
   view: TrustedView;
   log: (line: string) => void;
+  now?: () => number;
 }
 
 const source = "recorded-ceiling-and-see" as const;
@@ -78,19 +83,44 @@ async function registrations(reads: ResolveReads, endpoint: string): Promise<Reg
     if (!service) continue; // Withdrawn between enumeration and lookup.
     const { clusterDigests, protocol } = service;
     const declaration = await readDeclarations((digest) => reads.artifact(digest), clusterDigests, protocol.v, true);
-    found.push({ instanceId, clusterDigests, protocol: { v: protocol.v }, ...declaration });
+    found.push({ instanceId, clusterDigests, protocol: { v: protocol.v }, revision: service.revision, ...declaration });
   }
   return found;
 }
 
 async function readStates(opts: ResolveAnswerOptions, endpoint: string, records: Registration[]): Promise<Instance[]> {
   const instances: Instance[] = [];
-  for (const record of records) instances.push({ ...record, state: await opts.view.state(endpoint, record.instanceId) });
+  for (const record of records) {
+    const { instanceId, revision } = record;
+    const gate = await opts.view.gate(endpoint, instanceId);
+    const state = await resolveState(gate, (opts.now ?? Date.now)(), revision,
+      (assignmentDigest) => opts.view.revocationConfirmed(endpoint, instanceId, assignmentDigest),
+      () => opts.reads.status(endpoint, instanceId));
+    instances.push({ ...record, state });
+  }
   return instances;
 }
 
 function seeDeniedInstances(instances: Instance[]): RegistryResolveInstance[] {
   return instances.map(({ instanceId, state, artifacts, protocol }) => ({ instanceId, state, artifacts, protocol }));
+}
+
+function visibleInstance({ instanceId, state, artifacts, protocol, clusterDigests }: Instance) {
+  return { instanceId, state, artifacts, protocol, clusterDigests };
+}
+
+async function answerReserved(opts: ResolveAnswerOptions, ref: IssuedAuthorityRef,
+  endpoint: RegistryResolveReservedRow["endpoint"], ceiling: IssuedSubjectPermission): Promise<RegistryResolveReservedRow> {
+  const records = await registrations(opts.reads, endpoint);
+  const { coveredInstances, projection } = projectVisible(ref, endpoint, [ceiling], records, true);
+  if (!coveredInstances.size) throw notVisible();
+  const instances = [];
+  for (const record of records) {
+    if (!coveredInstances.has(record.instanceId)) continue;
+    const state = (await opts.reads.status(endpoint, record.instanceId))?.state ?? null;
+    instances.push(visibleInstance({ ...record, state }));
+  }
+  return { endpoint, instances, ...projection };
 }
 
 function hiddenDeclarations(names: ReadonlySet<string>, instances: Instance[]): RegistryResolveHiddenRow["commands"] {
@@ -156,8 +186,7 @@ async function answerBound(
   const permissions = [ceiling, current] as const;
   if (see === true) {
     const instances = await readStates(opts, endpoint, await registrations(opts.reads, endpoint));
-    return { endpoint, owner, instances: instances.map(({ instanceId, state, artifacts, protocol, clusterDigests }) =>
-      ({ instanceId, state, artifacts, protocol, clusterDigests })), commands: visibleCommands(ref, endpoint, permissions, instances) };
+    return { endpoint, owner, instances: instances.map(visibleInstance), ...projectVisible(ref, endpoint, permissions, instances).projection };
   }
   const subjects = resolveSubjects(ref, endpoint, permissions);
   if (!subjects.permits()) throw notVisible();
@@ -169,7 +198,7 @@ async function answerBound(
 
 /** Prepare one resolve body from the authenticated registry request. No server subscribes it yet. */
 export async function answerResolve(
-  opts: ResolveAnswerOptions, ctx: Pick<EpServeContext, "subject">, input: RegistryResolveInput,
+  opts: ResolveAnswerOptions, ctx: Pick<EpServeContext, "subject"> & { replyFits: NonNullable<EpServeContext["replyFits"]> }, input: RegistryResolveInput,
 ): Promise<RegistryResolveOutput> {
   const { caller } = ctx.subject;
   if (!isIssuedCaller(caller))
@@ -184,11 +213,16 @@ export async function answerResolve(
     throw unavailable();
   }
   const { endpoint } = input;
-  // Reserved names must never enter the binding or see path.
-  if (REGISTRY_RESERVED_ENDPOINTS.some((name) => name === endpoint)) throw unavailable();
-  const binding = await lookupBinding(opts, endpoint);
+  const reserved = REGISTRY_RESERVED_ENDPOINTS.find((name) => name === endpoint);
   try {
-    return { rows: [await answerBound(opts, ref, binding, ceiling)], source };
+    const row = reserved === undefined
+      ? await answerBound(opts, ref, await lookupBinding(opts, endpoint), ceiling)
+      : await answerReserved(opts, ref, reserved, ceiling);
+    const reply: RegistryResolveOutput = { rows: [row], source };
+    // The unpaged resolve reply uses the broker's payload limit.
+    if (!ctx.replyFits(reply, Number.MAX_SAFE_INTEGER))
+      throw new ResolveRefusal("resource-exhausted", "the registry row does not fit in one reply");
+    return reply;
   } catch (error) {
     if (error instanceof ResolveRefusal) throw error;
     failed(opts, "the resolve records read", error);

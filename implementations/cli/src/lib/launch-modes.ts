@@ -11,9 +11,9 @@ export function launchModes(connector: Connector, flags: string[] | undefined, t
 }
 
 /** Check a spawn in this terminal before anything is provisioned: the connector's own launch check,
- *  then the model catalog for a variant or modes. The catalog is read from the harness, so the harness
- *  runs only for a choice the connector takes. A managed handoff's manager checked the catalog before
- *  handing the launch off, so `managerChecked` skips that read. */
+ *  then the model catalog for a model, variant or modes. The catalog is read from the harness, so the
+ *  harness runs only for a choice the connector takes. A managed handoff's manager checked the catalog
+ *  before handing the launch off, so `managerChecked` skips that read. */
 export async function checkLaunch(connector: Connector, launch: LaunchOpts, managerChecked: boolean, target: { space: string; path: string }): Promise<void> {
   try {
     if (connector.supportsLaunchValidation) connector.buildLaunch({ ...launch, validateOnly: true });
@@ -22,10 +22,10 @@ export async function checkLaunch(connector: Connector, launch: LaunchOpts, mana
   }
   if (managerChecked) return;
   const choice = { model: launch.model, variant: launch.variant, modes: launch.modes };
+  const harness = { resolvedBinaries: launch.resolvedBinaries, ...(launch.envAllow ? { envAllow: launch.envAllow } : {}) };
   let readFailed = false;
   const refusal = await catalogChoiceRefusal(connector, choice, () =>
-    readModelCatalog(connector, { resolvedBinaries: launch.resolvedBinaries, ...(launch.envAllow ? { envAllow: launch.envAllow } : {}) })
-      .catch(error => { readFailed = true; throw error; }));
+    readModelCatalog(connector, harness).catch(error => { readFailed = true; throw error; }), harness);
   if (refusal && readFailed) {
     recordTelemetryError("the foreground model catalog could not be read");
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", refusal, { target, remedy: "retry once the local application can list its models" });

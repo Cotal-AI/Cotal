@@ -112,6 +112,11 @@ export function servePlaneDeps(m: Manager): ServePlaneDeps {
   };
 }
 
+/** What a caller that already registered hands over: the identities, grants and credentials the
+ *  serve connection stands on, so this plane dials rather than registers. */
+type RemoteAuthority = Pick<NonNullable<ManagerOptions["remoteAuthority"]>,
+  "identities" | "goalWriterCreds" | "sessionLedgerCreds" | "serveCreds" | "serveGrant" | "mintSessionServing" | "sessionSigner">;
+
 /** Registers and recovers the manager control service and its dedicated session authority. */
 export class ServePlane {
   /** Maps credentialId → the nkey that credential was minted for, for the live per-session
@@ -152,7 +157,7 @@ export class ServePlane {
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: ServePlaneDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "credentialRenewal" | "goalWriter">, private readonly state: ManagerStartState) {}
 
   private get auth(): SpaceAuth | undefined { return this.state.auth; }
-  private get remoteAuthority(): Pick<NonNullable<ManagerOptions["remoteAuthority"]>, "identities" | "goalWriterCreds" | "sessionLedgerCreds" | "serveCreds" | "serveGrant" | "mintSessionServing" | "sessionSigner"> | undefined { return this.config.remoteAuthority; }
+  private get remoteAuthority(): RemoteAuthority | undefined { return this.config.remoteAuthority; }
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
   private get managerServeIdentity(): Identity { return this.deps.managerServeIdentity(); }
   private get leaseStopping(): boolean { return this.deps.leaseStopping(); }
@@ -295,6 +300,32 @@ export class ServePlane {
     process.exit(1);
   }
 
+  /** Stand the serve connection on identities and grants a caller already holds, instead of
+   *  registering for them. The whole §13.7 and §13.9 path below is skipped: the caller did it. */
+  private async activateRemoteServe(remote: RemoteAuthority): Promise<void> {
+    this.parts.goalWriter.goalWriterIdentity = remote.identities.goalWriter;
+    this.sessionLedgerIdentity = remote.identities.sessionLedger;
+    // A caller that registered with a signer's anchors hands the same signer over. Without one
+    // the session plane makes its own and publishes its anchor before it stands.
+    this.sessionSigner = remote.sessionSigner;
+    this.sessionAnchorsRegistered = remote.sessionSigner !== undefined;
+    this.parts.goalWriter.goalWriterCreds = remote.goalWriterCreds;
+    this.sessionLedgerCreds = remote.sessionLedgerCreds;
+    const state = {
+      handle: undefined as unknown as EpServeHandle,
+      nc: undefined as unknown as NatsConnection,
+      identity: remote.identities.serve,
+      grant: remote.serveGrant,
+      creds: remote.serveCreds,
+    };
+    // The shared dialer wires the closed-connection handler, which re-dials through the all-duty family.
+    const { nc, handle } = await this.dialServeConnection(state);
+    state.handle = handle;
+    state.nc = nc;
+    this.serviceServe = state;
+    console.error(`remote manager service endpoint activated: ${MANAGER_ENDPOINT}/${this.managerInstanceId} (epoch ${state.grant.epoch})`);
+  }
+
   /** Register the manager as an ordinary v0.4 `service` endpoint and serve its typed
    *  command surface on the ep rails - the manager's ONLY control door. On an AUTH mesh
    *  the whole credential path is the SAME one an ordinary endpoint traverses (the enforcement
@@ -310,31 +341,7 @@ export class ServePlane {
    *  old open-mesh ctl trust ("open = single-trusted-host"). */
   async registerManagerService(): Promise<void> {
     const auth = this.auth;
-    if (this.remoteAuthority) {
-      const remote = this.remoteAuthority;
-      this.parts.goalWriter.goalWriterIdentity = remote.identities.goalWriter;
-      this.sessionLedgerIdentity = remote.identities.sessionLedger;
-      // A caller that registered with a signer's anchors hands the same signer over. Without one
-      // the session plane makes its own and publishes its anchor before it stands.
-      this.sessionSigner = remote.sessionSigner;
-      this.sessionAnchorsRegistered = remote.sessionSigner !== undefined;
-      this.parts.goalWriter.goalWriterCreds = remote.goalWriterCreds;
-      this.sessionLedgerCreds = remote.sessionLedgerCreds;
-      const state = {
-        handle: undefined as unknown as EpServeHandle,
-        nc: undefined as unknown as NatsConnection,
-        identity: remote.identities.serve,
-        grant: remote.serveGrant,
-        creds: remote.serveCreds,
-      };
-      // The shared dialer wires the closed-connection handler, which re-dials through the all-duty family.
-      const { nc, handle } = await this.dialServeConnection(state);
-      state.handle = handle;
-      state.nc = nc;
-      this.serviceServe = state;
-      console.error(`remote manager service endpoint activated: ${MANAGER_ENDPOINT}/${this.managerInstanceId} (epoch ${state.grant.epoch})`);
-      return;
-    }
+    if (this.remoteAuthority) return this.activateRemoteServe(this.remoteAuthority);
     // The §13.7 contract store is REGISTRATION's dependency, ensured here MODE-NEUTRALLY:
     // it used to ride the static-only lifecycle reconcile, so a USER-mode manager registered
     // against an absent stream and its artifact publish died no-responders (live-repro'd). A

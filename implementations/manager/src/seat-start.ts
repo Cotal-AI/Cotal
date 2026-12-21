@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat, decideLaunchConsent } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
 import { attestLaunchOwner } from "./launch-owner-match.js";
@@ -180,9 +180,9 @@ export class SeatStart {
     if (launch.once) return "a once seat's first turn is its task, so it takes no first command (once, firstCommand)";
     return undefined;
   }
-  /** Why this launch cannot run its variant or modes: a runtime that starts seats elsewhere carries no
-   *  modes, and the connector's catalog, read with the harness files and spawn.env names the launch
-   *  receives, must list both for the launched model. */
+  /** Why this launch cannot run its model, variant or modes: a runtime that starts seats elsewhere
+   *  carries no modes, and the connector's catalog, read with the harness files and spawn.env names the
+   *  launch receives, must list the model, and the variant and modes for it. */
   private choiceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<LaunchOpts, "resolvedBinaries" | "resolvedPath" | "envAllow">, choice: LaunchChoice): string | Promise<string | undefined> {
     if (choice.modes && runtime.spawnDelegated) return `runtime "${runtime.kind}" starts seats outside this host and carries no modes (modes)`;
     return this.parts.harnessResolution.catalogRefusal(connector, launch.resolvedBinaries, launch.envAllow, choice, launch.resolvedPath);
@@ -1037,10 +1037,13 @@ export class SeatStart {
           mkdirSync(seatHome, { recursive: true, mode: 0o700 });
           launchOpts.carried = { home: seatHome, transcript: carried.path, cwd };
         }
+        // One consent decision feeds both the launch copy of saved servers and the seat's env pin.
+        const consent = decideLaunchConsent(launchOpts);
+        launchOpts.mcpFromCloud = consent.opts.mcpFromCloud;
         spec = await connector.buildLaunch(launchOpts);
         clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
-        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
+        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role), ...consent.env };
         handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, localLaunch, agent, opts.once !== undefined);
       }
       if (onceTask && !handle.waitForExit)

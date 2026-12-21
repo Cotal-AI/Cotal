@@ -602,7 +602,7 @@ export function presenceAsleepKeySubject(space: string, owner: string, actor: st
 const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
 const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
-const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions",
+const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "sessionSteer", "options", "setOption", "nativeControls", "nativeActions",
   "turnNow"];
 /** A member a newer process adds that is one word. A reader keeps a word it does not know, as it does
  *  for `attention`, so a newer process never hides its row from an older reader. */

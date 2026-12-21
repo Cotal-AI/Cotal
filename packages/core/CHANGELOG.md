@@ -1,5 +1,114 @@
 # @cotal-ai/core
 
+## 0.214.0
+
+### Minor Changes
+
+- 987541f: A signed-in Claude Code, Codex or personal OpenCode conversation that leaves `capabilities` out of `cotal_connect` now asks the approval page to show spawn and run already ticked. The plugin sends a new advisory `suggested: ["run", "spawn"]` beside `selection` on a new request, only to a mesh that advertises `cloudCapabilities.conversationIdentitySuggestions` version 1, and never on a resume. On a signed-in mesh, an explicit empty `capabilities` list with no channels and no role asks for neither: it opens a request with no selection and no suggestion. It is never a grant: the person can untick either item, and the issued grant is what they approved. The gateway option `suggest` is off by default, so other embedders are unchanged, and `suggested` is bound into the resume commitment only when it is present. `cotal app-identity provision` takes `--suggest`, and core exports `CONVERSATION_SUGGESTED` and `checkConversationSuggested`.
+
+## 0.213.2
+
+### Patch Changes
+
+- f1b7f41: Report a plugin-channel loss that sits behind the reader's own post. `recallChannel` decided whether
+  a channel had lost anything above the caller's saved position by comparing that position to the first
+  message of the UNFILTERED list, while the rows it returns are built a few statements later by
+  discarding the reader's own echoes, malformed envelopes and stored-origin headers. A discarded
+  message landing right above the watermark therefore satisfied the completeness test on behalf of a
+  window the caller never saw, and a peer's message evicted above it was reported as no loss at all.
+  The test now reads the first position the caller is actually given, and reports possibly-incomplete
+  when nothing above the watermark survived the filter. A new live-broker suite,
+  `pnpm smoke:plugin-channel-recall`, covers both directions.
+- d72df61: Report a plugin-channel loss that falls inside a recalled window, not only at its head. The previous
+  change made `recallChannel` test the first position the caller is given; that test still looked only
+  at the head, so the same eviction was reported or hidden depending on where it fell. A message of the
+  channel's own, evicted between two messages the caller does receive, came back as no loss: the read
+  returned positions 2, 4 and 5 with 3 gone and answered `dropped: false`. The test now holds for the
+  whole window, which is intact only when the returned positions run from the caller's mark upward with
+  nothing missing.
+  
+  The gap this reports is one it cannot attribute. A plugin channel shares one stream with every other
+  plugin channel in its space, so a missing position may be a sibling's message rather than a loss of
+  this channel's. Over-reporting was already the behaviour at the head and is the safe direction; the
+  unsafe one is answering `false` over a gap.
+  
+  Because that makes a plugin channel report an unaccounted position on most reads, the one caller that
+  turns it into words now says it once per channel per focus episode instead of once per read. The
+  wording is unchanged, there is no exemption for plugin channels, and the mark is taken where the
+  warning is rendered rather than where the recall runs, so a programmatic `recallAmbient` cannot
+  consume a reader's only telling. `droppedChannels` itself stays complete for every caller.
+
+## 0.213.1
+
+### Patch Changes
+
+- 39bc23e: A saved position on an isolated plugin channel can now be bound to the routing epoch it was taken
+  in, so a reset cannot make it look valid.
+  
+  A channel can look isolated before and after a reset while the old position no longer names a safe
+  starting point, and the existing reads cannot tell those apart. `channelFrontier(channel,
+  { bindEpoch: true })` returns `{ space, channel, epoch, seq }` instead of a bare number, and
+  `recallChannel` accepts that whole value. It checks the routing projection before and after the
+  read and refuses when the binding is unknown or has changed, including a switch that finished
+  before this connection was cut.
+  
+  Opt-in: passing a number behaves as before and carries no epoch check. Existing callers are
+  unchanged, and the endpoint gains no broker grant.
+- 8f5e1a6: A session-ledger create the Manager could not perform no longer reports the session as already
+  redeemed.
+  
+  The Manager's own session-ledger adapter caught every exception from its create and answered
+  `exists`. That answer is a claim, not a shrug: core's redemption path reads it as the issuing
+  create-CAS having been burned and refuses the attach with `permission-denied`, saying the session is
+  already redeemed and that only an exact replay of the winning grant can re-release it. With a bare
+  catch, every storage failure said that. A publish the connection's grant does not carry, a timeout,
+  a dropped connection, a broker that is not there.
+  
+  Measured on a mixed-version stack: a first attach failed that way before any input, and the message
+  gave the operator no way to tell it from a real replay.
+  
+  Only a lost create-only CAS now answers `exists`. A refused publish answers `permission-denied` with
+  the outcome `not-executed`, and any other failure answers `unavailable` and says the outcome is
+  unknown.
+  
+  The `SessionLedger.createIssuing` contract in core now says this, so the next implementation of that
+  interface is told what `exists` means before it writes a catch. The interface had documented the
+  return values and not the failures, and both implementations had drifted apart on them.
+
+## 0.213.0
+
+### Minor Changes
+
+- f8873a2: A spawn now refuses a model its application's catalog does not list, before anything launches. Before, only a chosen variant or mode was checked, so a spawn that named a model the application could not run started a seat whose first turn failed. A catalog row may now list aliases: Claude lists the model each alias resolves to, so a spawn takes `claude-opus-5-5` as well as `opus`. A connector may also say which model its application runs for a value the list does not show: Claude asks `claude`, so a spawn takes `best`, `opusplan` and the `[1m]` forms as the listed model each runs. A catalog may also say it is incomplete: Claude does so unless it is signed in with a claude.ai subscription, since an API key or another endpoint can serve models its list does not show. The model is left to the application when it lists no catalog, its catalog is incomplete or reports none, or the catalog or that answer cannot be read.
+
+### Patch Changes
+
+- dac9ca7: An agent that stops or drops off the mesh while it waits for an approval or an answer no longer shows as waiting for one. Its offline roster row, in `cotal_roster`, `cotal who`, `cotal ps` and the dashboard, used to keep the `approval` or `input` condition with its age, such as `offline (approval for 7m)`, so a caller could keep waiting on a helper that was already gone. The offline record now drops those two conditions. Other conditions, such as `auth`, stay, because they can say why the agent left.
+- 04b545b: A credential-ledger write the broker refuses is reported as refused, not as ambiguous.
+  
+  The endpoint-serve credential ledger answered every failed write that was not a lost CAS with
+  `unavailable` and the words "is ambiguous", which for most failures is true: a timeout or a dropped
+  connection leaves a write that may have landed, and the caller should retry. A publish the
+  connection's grant does not carry is the opposite. The message never reached the stream, so nothing
+  was written, and a retry cannot change it, because a grant does not move under a retrying caller.
+  
+  Measured on a real broker: the session expiry sweep's serving-half revoke was refused with
+  `Permissions Violation for Publish` and reported as "is ambiguous; the barrier retries", so a
+  barrier reading its own error text retries a permanent wall for as long as it runs.
+  
+  Such a write now answers `permission-denied` with the outcome `not-executed`, and says that the
+  grant does not carry the subject and a retry cannot change it. Every other failure keeps the
+  wording it had. This covers the nine ledger write sites in core and the auth gate touch, which
+  share one classifier so the two cannot word the same refusal differently.
+- 45a5a0b: Prepare credential mints for registry resolution without changing the grants issued today. The dormant mint path binds `resolve` to an agent's listing generation and keeps class `describe` for the five reserved endpoints.
+
+## 0.212.0
+
+### Patch Changes
+
+- beeea77: Agents can resolve an endpoint through the registry when the broker refuses its class describe. The client uses its listing generation, pins an authorized instance and verifies the command schemas. A registry visibility refusal or an absent registry is reported directly.
+- 05252ef: A Manager now writes each session's ledger row under its own serving instance, and its session-ledger credential may no longer write another Manager's row. The credential held a one-token `session.*` grant, so any Manager in a space could overwrite any session's row, a peer's included. It is now also pinned to `session.<instanceId>.*` for the instance it was minted for, and the profile refuses to mint without that pin. The pin comes from the registration's own instance rather than from any new request field, and the one-token grant stays beside it while the unscoped key is still in use, so a Manager of an earlier release keeps working against an updated auth service. The session claim the exchange stamps carries the row's own serving instance rather than the caller's, so the callout re-checks the same row the exchange read.
+
 ## 0.211.3
 
 ### Patch Changes

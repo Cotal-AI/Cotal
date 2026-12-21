@@ -221,6 +221,43 @@ test('stand-in claude records env, launchOptions and MCP execution cleanly', () 
   }
 });
 
+test('the stand-in answers a model-catalog probe without writing a launch record', () => {
+  if (process.platform === 'win32') return;
+  const root = mkdtempSync(join(tmpdir(), 'standin-probe-'));
+  try {
+    const standin = buildStandinClaude(join(root, 'bin'), 'linux');
+    const probeLog = join(root, 'probe.log');
+    const calls = join(root, 'catalog-probes');
+    // The argv the claude connector's catalog read starts this binary with: no --mcp-config and no
+    // --permission-mode, because it is not a launch. Before the probe branch existed, the stand-in
+    // wrote a launch record here with those fields missing, and the NEXT real launch read that
+    // record as the contents of its own probe log.
+    const probeArgv = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--no-session-persistence', '--settings', '{}'];
+    const env = { ...process.env, TRUST_PROBE_LOG: probeLog, TRUST_MATRIX_ENV: EXPECTED_PROJECT_TRUST_ENV, TRUST_LAUNCH_MODE: 'foreground', TRUST_PROBE_CALLS: calls };
+    assert.throws(() => execFileSync(standin.executable, probeArgv, { env, stdio: 'pipe' }), 'the probe must exit nonzero so the connector ends its read at once');
+    assert.equal(existsSync(probeLog), false, 'a catalog probe must leave the launch log untouched');
+    assert.equal(readFileSync(calls, 'utf8').trim(), 'catalog-probe', 'the probe must be counted so the evidence is not blind to it');
+
+    // The control: the same binary, with a launch's argv, still writes its record. Without this a
+    // stand-in that refused everything would pass the assertion above.
+    const mcpCfg = join(root, 'mcp.json');
+    writeFileSync(mcpCfg, JSON.stringify({
+      mcpServers: {
+        cotal: { command: process.execPath, args: ['-e', 'process.exit(0)'] },
+        trustProbe: { command: process.execPath, args: [standin.probeScript, '$TRUST_PROBE_LOG'] },
+      },
+    }));
+    execFileSync(standin.executable, ['--mcp-config', mcpCfg, '--permission-mode', EXPECTED_PROJECT_TRUST_OPTION], { env, stdio: 'pipe' });
+    const record = JSON.parse(readFileSync(probeLog, 'utf8').trim());
+    assert(validProjectTrustLaunchRecord(record, 'foreground'));
+    // The point of the whole change: the launch's probe field is the MCP marker alone, with no
+    // earlier record in front of it.
+    assert.equal(record.probe, EXPECTED_PROJECT_TRUST_MCP);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('verifyProjectTrustEvidence accepts complete cross-platform evidence and rejects any weakened check', () => {
   for (const platform of ['linux', 'darwin', 'win32']) {
     for (const scenario of ['project-trust-migration', 'project-trust-migration-0.182.1']) {

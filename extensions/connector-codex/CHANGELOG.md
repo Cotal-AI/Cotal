@@ -1,5 +1,29 @@
 # @cotal-ai/connector-codex
 
+## 0.214.0
+
+### Minor Changes
+
+- 987541f: A signed-in Claude Code, Codex or personal OpenCode conversation that leaves `capabilities` out of `cotal_connect` now asks the approval page to show spawn and run already ticked. The plugin sends a new advisory `suggested: ["run", "spawn"]` beside `selection` on a new request, only to a mesh that advertises `cloudCapabilities.conversationIdentitySuggestions` version 1, and never on a resume. On a signed-in mesh, an explicit empty `capabilities` list with no channels and no role asks for neither: it opens a request with no selection and no suggestion. It is never a grant: the person can untick either item, and the issued grant is what they approved. The gateway option `suggest` is off by default, so other embedders are unchanged, and `suggested` is bound into the resume commitment only when it is present. `cotal app-identity provision` takes `--suggest`, and core exports `CONVERSATION_SUGGESTED` and `checkConversationSuggested`.
+
+## 0.213.2
+
+No changes in this release.
+
+## 0.213.1
+
+### Patch Changes
+
+- ed0b7ce: A Codex app-server that dies now costs one restart, not two. Node reports a child's death twice, as `exit` and then as `close`, and the second report was settling a child the driver had already replaced. The restart budget counted one death as two crashes and launched a third app-server, so a seat could exhaust its three restarts after a single failure.
+
+## 0.213.0
+
+No changes in this release.
+
+## 0.212.0
+
+No changes in this release.
+
 ## 0.211.3
 
 No changes in this release.

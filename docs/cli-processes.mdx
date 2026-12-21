@@ -1817,6 +1817,33 @@ The daemon replies with a `status` event carrying the request `id` and the statu
 Manager state, hosted agent inventory, update status or pending generation changes. The stream
 ends when the connection closes.
 
+A Windows setup that finds live seats can stop the service and keep its hosted Managers running for
+the new service to adopt. It sends `daemon-retain-stop` on one connection. That request checks that
+every hosted Manager is a separate unit the next service can adopt, and holds that handoff on the
+connection for up to 120 seconds. The service first confirms that the native service launched it.
+If that confirmation and the check together take more than 60 seconds, the request is refused saying
+which one did not finish: `DEPENDENCY_UNAVAILABLE` for the confirmation, `HANDOFF_UNAVAILABLE` for the
+check. A later request is refused until an unfinished check ends. `daemon-retain-stop` with `commit: true` on the same connection checks the handoff again
+and closes the service with the Managers left running. If the second check takes more than 20 seconds,
+the commit is refused with `HANDOFF_CHANGED` saying the check did not finish, the hold is released and
+the service keeps running. A refusal leaves the
+service running: `HANDOFF_UNAVAILABLE` when the Managers cannot be kept or another connection holds
+the handoff, `HANDOFF_NOT_HELD` for a commit on a connection without a hold, and `HANDOFF_CHANGED`
+when the second check fails. Closing the connection releases the hold. Like `daemon-stop`, it is
+refused by a daemon without a verified native launch, and on any platform but Windows.
+
+While the request holds the handoff, each hosted Manager is also asked to hold new seats, all at once.
+If one cannot, every hold is given back and the request is refused with `HANDOFF_UNAVAILABLE` naming
+that Manager's space. Any refusal, an expired hold or a closed connection gives the seat holds back, and
+the service asks again a Manager that does not confirm it. A commit keeps them, so no new seat starts
+while the service is away. The next service releases them when it adopts the Managers, and so does the
+previous service if setup restores it. Until then a Manager refuses a new seat with
+`A Cotal update didn't finish. Run the Cotal installer again; new agents can start once it finishes.`
+
+Setup reports code 20 with outcome
+`agents-not-kept` when the service cannot keep the agents, or when an agent's program runs from the
+Cotal installation, and changes nothing.
+
 An updater can send `managers-prepare-restart` with `checkWorkflowsOnly: true` before asking to stop
 agents. This request reads the hosted Managers and acquires no restart fence. A live or recovering
 workflow replies `GENERATION_PENDING`. Its message and remedy identify the workflow and space.

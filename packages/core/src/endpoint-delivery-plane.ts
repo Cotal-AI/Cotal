@@ -1418,6 +1418,9 @@ export class EndpointDeliveryPlane {
     const bound = await recordBound(this.conn, boundOn, consumer);
     const msgs = await consumer.consume();
     this.delivery.streamMsgs.push(msgs);
+    // Built once, outside the loop, for the reason the DM consumer gives where it does the same: a
+    // closure the endpoint keeps past the handler must not come from a scope that holds the copy.
+    const stopped = () => this.lifecycle.stopped;
     void (async () => {
       for await (const m of msgs) {
         if (hasStoredOrigin(m.headers)) {
@@ -1451,7 +1454,7 @@ export class EndpointDeliveryPlane {
         if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, raw.channel)) { m.ack(); continue; }
         const msg = authenticatedChannelMessage(raw.msg, raw.channel);
         if (msg.from?.id === this.identity.card.id) { m.ack(); continue; } // own echo (defensive)
-        this.emit("message", msg, durableDelivery(m, ackWaitMs, this.conn, bound, boundOn, () => this.lifecycle.stopped), { historical: false, kind: "channel" } satisfies MessageMeta);
+        this.emit("message", msg, durableDelivery(m, ackWaitMs, this.conn, bound, boundOn, stopped), { historical: false, kind: "channel" } satisfies MessageMeta);
       }
     })().catch((e) => { if (!this.lifecycle.stopped) this.emit("error", e as Error); });
   }

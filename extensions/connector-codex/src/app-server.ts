@@ -394,6 +394,12 @@ export class AppServerDriver extends EventEmitter {
    *  so a caller reading {@link gen} on the next line holds ITS OWN incarnation's id — including
    *  on the failure path, where there is no return value to carry one. */
   private generation = 0;
+  /** Whether {@link finalizeChild} has already run for the current incarnation. Reset by
+   *  {@link start} with the rest of the per-incarnation state, so a restart gets its own. The
+   *  reset alone does not make the one-shot per child: a retired child's late event would pass a
+   *  flag the next incarnation just cleared, which is why {@link finalizeChild} also checks that
+   *  the event came from the current {@link child}. */
+  private finalized = false;
 
   /** Has this driver been deliberately stopped? The host's crash rail asks before restarting. */
   get stopped(): boolean {
@@ -685,6 +691,57 @@ export class AppServerDriver extends EventEmitter {
     }
   }
 
+  /**
+   * ONE-SHOT finalizer for every way one child can die, wired by {@link start} to `exit`, `close`
+   * and `error`. A spawn failure (ENOENT/EACCES) emits `error` + `close` but never `exit` — an
+   * exit-only handler would leave `initialize` pending forever while the mesh endpoint sits
+   * connected with no Codex behind it.
+   *
+   * `from` is the child whose event this is, and a `from` that is no longer {@link child} is a
+   * retired incarnation whose event arrived late. Node emits BOTH `exit` and `close` for a child
+   * with piped stdio, and `close` waits for the streams, so it can land a tick or more after
+   * `exit`. By then the host's `closed` handler has already called {@link start}, which clears
+   * {@link finalized} as part of the next incarnation's state, so the second event for the DEAD
+   * child passed the one-shot and settled again, emitting `closed` a second time carrying the dead
+   * child's code. The restart rail counted that as a second crash and launched a third child for
+   * one death: the fake app-server's journal held one `exit` line while the host printed
+   * `app-server exited (7)` twice and spawned three. Keying the one-shot on the child rather than
+   * on the driver is what this comment already claimed it was.
+   */
+  private finalizeChild(code: number, from: ChildProcess): void {
+    if (from !== this.child) return;
+    if (this.finalized) return;
+    this.finalized = true;
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`app-server gone (${p.method})`));
+    }
+    this.pending.clear();
+    this.liveTurns.clear();
+    this.ownedTurns.clear();
+    // Held terminals die with the thread that produced them: the host resets its own delivery
+    // accounting on `closed` and re-drives the un-acked batch, so emitting a terminal for the
+    // dead incarnation here would race the restart's accounting.
+    this.pendingStarts.clear();
+    if (this.compactClaim) this.endCompactClaim(this.compactClaim, new Error("app-server gone during the compaction"));
+    this.compactionTurns.clear();
+    this.buffered = [];
+    this.finishedTurns.clear();
+    // Whoever is awaiting MCP readiness is awaiting THIS child's. Releasing them here (rather
+    // than leaving them armed) is what stops the NEXT incarnation's `ready` from resolving a
+    // dead generation's continuation, which would run two recovery tails over one host.
+    this.mcpStatus.set(MCP_DEAD, { status: "gone" });
+    for (const w of [...this.mcpWaiters]) w();
+    try {
+      this.ws?.close();
+    } catch {
+      /* the child is already gone */
+    }
+    this.ws = undefined;
+    this.serverBuild = undefined;
+    this.emit("closed", code);
+  }
+
   /** Spawn `codex app-server`, initialize, and start or reopen the thread. Resolves with its id.
    *  Re-callable: the host restarts a crashed app-server in place (same mesh lifecycle). */
   async start(threadId?: string): Promise<string> {
@@ -693,6 +750,7 @@ export class AppServerDriver extends EventEmitter {
     // fence every later step against a restart that overtook it.
     const gen = ++this.generation;
     this.terminal = false;
+    this.finalized = false;
     this.threadId = undefined;
     this.threadBuild = undefined;
     this.serverBuild = undefined;
@@ -746,53 +804,18 @@ export class AppServerDriver extends EventEmitter {
           return;
         }
       }
-      this.log(`app-server: ${d.trimEnd()}`);
+      // The child's output can repeat an MCP server's command or error text, so only its size is logged.
+      this.log(`app-server wrote ${Buffer.byteLength(d)} bytes of output`);
     };
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", scan);
     child.stderr!.setEncoding("utf8");
     child.stderr!.on("data", scan);
-    // ONE-SHOT finalizer for every way the child can die. A spawn failure (ENOENT/EACCES)
-    // emits `error` + `close` but never `exit` — an exit-only handler would leave `initialize`
-    // pending forever while the mesh endpoint sits connected with no Codex behind it.
-    let finalized = false;
-    const finalize = (code: number): void => {
-      if (finalized) return;
-      finalized = true;
-      for (const p of this.pending.values()) {
-        clearTimeout(p.timer);
-        p.reject(new Error(`app-server gone (${p.method})`));
-      }
-      this.pending.clear();
-      this.liveTurns.clear();
-      this.ownedTurns.clear();
-      // Held terminals die with the thread that produced them: the host resets its own delivery
-      // accounting on `closed` and re-drives the un-acked batch, so emitting a terminal for the
-      // dead incarnation here would race the restart's accounting.
-      this.pendingStarts.clear();
-      if (this.compactClaim) this.endCompactClaim(this.compactClaim, new Error("app-server gone during the compaction"));
-      this.compactionTurns.clear();
-      this.buffered = [];
-      this.finishedTurns.clear();
-      // Whoever is awaiting MCP readiness is awaiting THIS child's. Releasing them here (rather
-      // than leaving them armed) is what stops the NEXT incarnation's `ready` from resolving a
-      // dead generation's continuation, which would run two recovery tails over one host.
-      this.mcpStatus.set(MCP_DEAD, { status: "gone" });
-      for (const w of [...this.mcpWaiters]) w();
-      try {
-        this.ws?.close();
-      } catch {
-        /* the child is already gone */
-      }
-      this.ws = undefined;
-      this.serverBuild = undefined;
-      this.emit("closed", code);
-    };
-    child.on("exit", (code, signal) => finalize(code ?? (signal ? 1 : 0)));
-    child.on("close", (code, signal) => finalize(code ?? (signal ? 1 : 0)));
+    child.on("exit", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0), child));
+    child.on("close", (code, signal) => this.finalizeChild(code ?? (signal ? 1 : 0), child));
     child.on("error", (e) => {
       this.log(`app-server spawn/pipe error: ${e.message}`);
-      finalize(1);
+      this.finalizeChild(1, child);
     });
 
     // Wait for the port, then dial it. A child that dies during startup rejects here rather than

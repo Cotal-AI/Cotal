@@ -60,6 +60,20 @@ try {
         "exit \"$rc\"",
       ].join("; "),
     ], { encoding: "utf8" });
+    // A MISSING CONTAINER RUNTIME IS NOT A SECURITY VERDICT. `spawnSync` reports an absent binary
+    // as `status: null` with an ENOENT error, and the cell below then reds under the name of a
+    // refusal it never reached: on a machine with no docker it reads as the connector adopting a
+    // foreign-owned directory. The requirement is named here instead. It is not skipped, because a
+    // security cell that passes when it cannot run is worth less than one that says why it could
+    // not: the suite stays red, with the cause a reader can act on.
+    check(
+      "the foreign-owner probe can start a container at all",
+      rootProbe.error === undefined,
+      {
+        error: (rootProbe.error as Error | undefined)?.message,
+        needs: "this cell runs the connector's own source as uid 0 in node:24-slim beside a directory owned by another uid, so it needs a usable docker",
+      },
+    );
     check(
       "root connector refuses a foreign-owned deterministic socket directory",
       rootProbe.status === 0 && /REFUSED_FOREIGN_OWNER/.test(rootProbe.stdout) && !/ADOPTED_FOREIGN_OWNER/.test(rootProbe.stdout),

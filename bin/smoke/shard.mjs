@@ -54,7 +54,7 @@ const shard = Number(positional[0]);
 const count = Number(positional[1]);
 if (!Number.isInteger(shard) || !Number.isInteger(count) || count < 1 || shard < 0 || shard >= count) {
   console.error(
-    `usage: node bin/smoke/shard.mjs <shardIndex 0..N-1> <shardCount N> [--offline]  (got: ${positional.join(" ")})`,
+    `usage: node bin/smoke/shard.mjs <shardIndex 0..N-1> <shardCount N> [--offline] [--keep-going]  (got: ${positional.join(" ")})`,
   );
   process.exit(2);
 }
@@ -293,6 +293,12 @@ async function main() {
     const sentinel = parseSentinel(r.out);
     if (!sentinel) {
       failAt(cmd, i, "no sentinel", 1);
+      continue;
+    }
+    // An unreached cell is not a pass, so a suite that reports one still fails. It fails by its own
+    // name: "no sentinel" said the banner was unreadable, which was a different and wrong claim.
+    if ((sentinel.notReached ?? 0) > 0) {
+      failAt(cmd, i, `${sentinel.notReached} not reached`, 1);
       continue;
     }
     if (hasPostTallyAssertions(r.out)) {

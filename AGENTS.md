@@ -224,6 +224,12 @@ they stay unedited.
 sections, split it at those sections. Do not grow a long function whose sections share mutable
 locals: it cannot be split later without rewriting it. `pnpm check:function-length` fails on a new
 function over 150 lines and on a listed one that grows more than 10 lines past its recorded length.
+The remedy is a split. `pnpm check:function-length:update` re-records a length instead, and it may
+stand in for a split only when a reviewer has read the function and found no section boundary worth
+cutting at; the commit then states that reason for each function it re-records. A function over 150
+lines with no recorded row never gets a re-record without a split attempt first. Do not run the
+update across the tree: it clears a real failure and a stale record alike, which is how a ratchet
+stops being one.
 - **Keep module interfaces narrow.** Export only what another file imports, and keep the rest
 private to the module. Do not add a wrapper that only forwards a call, except to keep a public
 API in place after a split. A module must not import a value from a module that imports it back;
@@ -293,6 +299,30 @@ list. Update the Linear issue in the same step as the event, never as a sweep la
   An agent without Linear access reports each of these moments to its coordinator, who records
   it. Live work never sits at New or Ready.
 
+## Carrying an order through
+
+The first time the owner asks for something, that is the order. Steps inside work they have
+already asked for do not need their own approval, including tests, merges, pushes, pull requests
+and releases. Asking again costs them a round trip and stops the work.
+
+1. **Carry it to a verified result.** A queued job, a delegated order, a running process and
+another agent's promise are none of them the result. Read the thing you were asked to produce and
+check it.
+2. **Clear your own blockers.** When another agent holds something you need, ask that agent to
+release it now. A hold another agent placed is still a blocker you can work.
+3. **Record each step where the work is tracked**, as it happens rather than at the end, so a
+reader can see the state without asking you.
+4. **Send back only what needs them.** A new trust root, money, and access to their own machines
+are theirs to decide. Bring one concrete recommendation with everything else already done.
+
+None of this moves a safety boundary. Authentication, tenant isolation, credential safety, package
+integrity and tool-permission boundaries stay where they are, and a concrete platform or permission
+refusal is reported as soon as you hit it. Never report a check, an approval or a publication that
+did not happen.
+
+A silent pause reads the same as a stall from outside, so if you genuinely cannot proceed, say
+where you stopped and what would release it.
+
 ## Plugins run on service endpoints
 
 An outside plugin hosts a service endpoint in a space so the space's agents can call its commands.
@@ -320,10 +350,9 @@ closed here, as a released change, and these surfaces are a contract (in
   caps in `service-host-records.ts` and the `S2A_*` lifetimes in `service-host-kernel.ts`.
 
 Changing the wire behaviour or refusal codes of these surfaces breaks embedders: ship its changeset
-and doc page in the same change. A new public operation or a wider operator power is the owner's
-decision: open an issue and wait. Open examples: #11287 (the operator settles an owner's approval
-without the owner), #11297 (refuse a host request meant for another account), #11330 (an owner's
-recorded caller decision covers later grantees).
+and doc page in the same change. An ordered feature includes the stock changes it needs. Do not
+ask for that order again. Keep new operations and permissions within the requested scope. The
+order to build a feature never substitutes for a service owner's authorization at runtime.
 
 ## Closing out a lane
 

@@ -26,7 +26,8 @@ interface QueueLane {
   launch: Entry | undefined;
   held: Entry | undefined;
   known(id: string): Entry;
-  closed(): boolean;
+  /** Why the lane refuses work, undefined while it is open. */
+  closed(): string | undefined;
   takesTurns(): boolean;
   pending(id: string): boolean;
 }
@@ -80,13 +81,15 @@ export function moveQueue(ctx: EpPrincipalServeContext, lane: QueueLane, keys: K
   const observer = requireObserver(lane);
   const input = ctx.request.args as unknown as QueueMoveInput;
   if ("before" in input && input.before === input.id) refuse("bad-request", "a turn cannot move before itself");
-  if (lane.closed()) refuse("unavailable", "this agent is stopping");
   const caller = `${ctx.caller.owner}.${ctx.caller.actor}.${ctx.caller.uid}`;
   const { id: envelope } = ctx.request;
   const deadlineAt = ctx.receivedAtMonotonicMs + ctx.request.deadlineMs!;
   const fingerprint = "before" in input ? `move:${input.id}:before:${input.before}` : `move:${input.id}:to:${input.to}`;
+  // A repeat of a bound move gets its first answer, also once the lane has closed.
   const replay = keys.repeat(envelope, input.key, fingerprint, deadlineAt, caller);
   if (replay) return replay;
+  const closed = lane.closed();
+  if (closed !== undefined) refuse("unavailable", closed);
   if (!lane.takesTurns()) refuse("unimplemented", "this agent's connector takes no turn from its owner now");
   if (keys.full(2)) limit("keys", "this agent holds too many queue moves now");
 

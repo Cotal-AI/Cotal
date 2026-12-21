@@ -16,6 +16,7 @@ export * from "./endpoint-grants.js";
 export * from "./endpoint-coverage.js";
 export * from "./registry-contract.js";
 export * from "./agent-endpoint.js";
+export { protectedBroker, protectedConnection } from "./broker-protected.js";
 export * from "./agent-command-list.js";
 export * from "./registry-client.js";
 export * from "./display-label-client.js";
@@ -29,7 +30,8 @@ export {
   recordsBucket, openRecordsBucket, readRecordLeader, LIFECYCLE_HEAD, UID_RESERVATION,
   OBLIGATION_EP_SENTINEL, OBLIGATION, POLICY_VERSION, RETIREMENT_FRONTIER, GOVERN_HEAD,
   RECORD_KINDS, AUTHORITY_KIND_DEFS, callerReadableRecordKind, registerRecordKind,
-  recordAtomicKey, recordSpecKey, recordStatusKey, parseRecordKey, isCasLoss, createRecordEntry,
+  recordAtomicKey, recordSpecKey, recordStatusKey, parseRecordKey, isCasLoss,
+  writeRefusal, createRecordEntry,
   updateRecordEntry, deleteRecordEntry, assertStatusValue, decodeRecordJson, decodeEntry,
   readRecord, readAtomicRecord, watchRecord,
   type RecordQualifier, type RecordKindDef, type ParsedRecordKey, type MergedRecord,

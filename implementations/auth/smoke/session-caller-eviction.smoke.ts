@@ -19,7 +19,7 @@ async function main() {
   const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
   const { CotalEndpoint, mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, provisionAgentDurables } = core;
   const { connect } = await import("@nats-io/transport-node");
-  const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject, closeSession, openSessionAuthStore, saveIdpSession } = auth;
+  const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject, saveIdpSession } = auth;
   const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
   const { startDeliveryService } = await import("../../delivery/src/index.js");
   const { connectionEvictorCredsKey, deliveryCredsKey, homeCotalDir, membershipObserverCredsKey, membershipRwCredsKey, recordMesh, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
@@ -254,8 +254,13 @@ async function main() {
     const ledgerWriter = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: await mintCreds(a.auth, newIdentity(), "session-ledger", { sessionLedger: { instanceId: participant.state.instanceId } }), tls: false }), reconnect: false });
     const sessionKv = await new Kvm(ledgerWriter).open(core.sessionsBucket(a.space));
     try {
-      const sessionAuth = await openSessionAuthStore(attackWriter.nc, a.space);
-      const ledger = kvManagerSessionLedger(sessionKv, participant.state.instanceId);
+      // The row is moved terminal by ITS OWN WRITER, the serving manager's ledger. What this suite
+      // measures is the EVICTION the auth service's session-connections pass performs once the row
+      // is terminal, which is why the close seam it used to call here injected a no-op revoker: the
+      // caller socket dies from the terminal row, not from a credential revoke. It cannot call auth's
+      // `closeSession` on this row at all — auth's reader derives credential ids the manager does not
+      // write, so the read refuses before any party check (AGTEC-9302, reproduced).
+      const managerLedger = (instanceId: string) => kvManagerSessionLedger(sessionKv, instanceId);
       const observerKv = await new Kvm(attackWriter.nc).open(core.sessionsBucket(a.space));
       const cliState = userAuthStateDir(root, a.space);
       mkdirSync(cliState, { recursive: true });
@@ -289,8 +294,7 @@ async function main() {
           if (entry?.operation === "PUT" && entry.json<core.SessionLedgerRow>().state === "active") active.push(entry.json<core.SessionLedgerRow>().sessionId);
         }
         assert.equal(active.length, 1);
-        const end = await closeSession(sessionAuth, { ledger, revokeCredential: async () => {} }, { sessionId: active[0]!, closer: { kind: "operator" } });
-        assert.equal(end.transitioned, true);
+        assert.equal(await managerLedger(participant!.state.instanceId).transitionTerminal(active[0]!, "closed"), true);
       });
       console.log(`OBSERVED CLI one-shot eviction exit ${oneShot.code}: ${JSON.stringify(oneShot.output)}`);
       measurement("one-shot attach reports the terminal connection ended without swallowing the broker failure",
@@ -314,8 +318,7 @@ async function main() {
             const entry = (await sessionKv.get(key))!;
             await sessionKv.update(key, JSON.stringify({ ...entry.json(), exp: Date.now() - 1 }), entry.revision);
           } else {
-            const result = await closeSession(sessionAuth, { ledger, revokeCredential: async () => {} }, { sessionId: eventGrant.sessionId, closer: { kind: "operator" }, to: event });
-            assert.equal(result.transitioned, true);
+            assert.equal(await managerLedger(eventGrant.serving.instanceId).transitionTerminal(eventGrant.sessionId, event), true);
           }
           check(`E1 ${event} evicts only the ended session`, await closedWithin(eventNc));
           await caller.flush(); check(`E1 ${event} leaves actor control connected`, !caller.isClosed());

@@ -220,7 +220,7 @@ export async function runCodexHost(): Promise<void> {
     controlServer?.close();
     swapCoordinator?.cleanup();
     loadedWorker.cleanup();
-    if (driver.lastOutput.trim()) out.log(`last app-server output: ${driver.lastOutput.trim().split(/\r?\n/).slice(-2).join(" | ")}`);
+    if (driver.lastOutput.trim()) out.log("the app-server wrote output before it stopped; it is not logged because it can carry MCP server settings");
     process.exit(1);
   }
 

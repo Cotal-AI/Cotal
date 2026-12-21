@@ -30,8 +30,10 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import {
   assertSessionStateTransition,
   EpEnvelopeError,
+  isCasLoss,
   principalKey,
   sessionLedgerKeyAt,
+  writeRefusal,
   type AnchorResolver,
   type AttachSession,
   type SessionCredential,
@@ -73,8 +75,17 @@ export function kvManagerSessionLedger(source: KV | (() => KV), instanceId: stri
       try {
         await currentKv().create(keyOf(row.sessionId), enc(row));
         return "created";
-      } catch {
-        return "exists"; // the one-use is burned (create-only CAS lost)
+      } catch (e) {
+        // `exists` is a CLAIM, not a shrug. Core's redemption reads it as "the issuing create-CAS
+        // is the one-use" and refuses the attach with `permission-denied`, saying the session is
+        // already redeemed (endpoint-session.ts). A bare catch here made every storage failure
+        // say that: a publish the grant does not carry, a timeout, a dropped connection, a broker
+        // that is not there. Measured on a mixed-version stack, a first attach failed that way
+        // before any input, and the message gave the operator no way to tell it from a real
+        // replay. So only the ONE condition that means the row is there answers `exists`.
+        if (isCasLoss(e)) return "exists"; // the one-use is burned (create-only CAS lost)
+        throw writeRefusal(e, keyOf(row.sessionId),
+          `the issuing create for session ${row.sessionId} is ambiguous; the attach fails closed (SPEC 13.6)`);
       }
     },
     async finalizeActive(id) {
@@ -152,6 +163,11 @@ export interface ManagerSessionPlaneDeps {
   now?(): number;
 }
 
+/** A target incarnation's key in {@link ManagerSessionPlane.expectEnd}'s map. A name alone would
+ *  carry an expectation across a respawn that reuses it; the lifecycleUid never repeats. NUL cannot
+ *  appear in either part, so the two fields cannot run together into one ambiguous key. */
+const targetKey = (name: string, lifecycleUid: string): string => `${name}\u0000${lifecycleUid}`;
+
 /** One live session's serving side: its bridge, its own connection, and the credential id the
  *  terminal must revoke by name. */
 interface LiveSession {
@@ -164,6 +180,10 @@ export class ManagerSessionPlane {
   readonly #deps: ManagerSessionPlaneDeps;
   readonly #registry = new ManagerSessionRegistry();
   readonly #live = new Map<string, LiveSession>();
+  /** What a target incarnation's pty exit means, when this manager already knows it is causing it.
+   *  Written by {@link expectEnd} before the kill, read by each bridge at its exit, dropped by
+   *  {@link endForTarget} on the free-slot path. */
+  readonly #expectedEnd = new Map<string, AttachEndReason>();
   readonly #ledger: SessionLedger;
   readonly #maxSessions: number;
   /** In-flight establishments that have claimed a slot but are not yet live (see {@link claimSlot}). */
@@ -269,6 +289,9 @@ export class ManagerSessionPlane {
       grant: offer.grant,
       session,
       onEnd: () => { void this.#teardown(sessionId); },
+      // Read at exit, not now: the stop that decides this reason usually happens long after the
+      // session was established.
+      exitReason: () => this.#expectedEnd.get(targetKey(offer.target.name, offer.target.lifecycleUid)) ?? "process-exit",
       ...(this.#deps.now ? { now: this.#deps.now } : {}),
     });
     // Occupancy transfers from the reservation to the live map with no `await` between, so the slot
@@ -316,6 +339,23 @@ export class ManagerSessionPlane {
    *  own `onEnd` drives {@link #teardown}, so the connection and credential go with it. */
   endForTarget(name: string, lifecycleUid: string, reason: AttachEndReason): void {
     for (const id of this.#registry.forTarget(name, lifecycleUid)) this.#live.get(id)?.bridge.end(reason);
+    // The slot is freed exactly once per incarnation and this runs on that path, so it is where an
+    // expectation that was recorded but never used is dropped. A lifecycleUid never repeats, so a
+    // leftover entry could not mislead a later seat, but it would keep the incarnation's name alive
+    // in this map for the manager's whole life.
+    this.#expectedEnd.delete(targetKey(name, lifecycleUid));
+  }
+
+  /** Record what the PTY exit of one target incarnation MEANS, before the kill that causes it.
+   *
+   *  A pty exit is the same event whether the agent ended by itself or this manager stopped it, and
+   *  {@link serveSessionBridge} sees only the exit. It used to call every exit `process-exit`, which
+   *  beat the free-slot path's `target-despawn` to an already-ended session: an operator who
+   *  despawned a seat, and a child reaped because its parent left, both told the attached caller the
+   *  agent's own process had exited. The manager knows better synchronously, before it kills, so it
+   *  says so here and the bridge reads it at the exit. */
+  expectEnd(name: string, lifecycleUid: string, reason: AttachEndReason): void {
+    this.#expectedEnd.set(targetKey(name, lifecycleUid), reason);
   }
 
   /** End all live sessions (manager stop / drain). */

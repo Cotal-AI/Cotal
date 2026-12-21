@@ -10,6 +10,7 @@ import {
   type HookEvent,
   type ToolResult,
 } from "@cotal-ai/connector-core";
+import { interactiveSeatConsent } from "./seat-consent.js";
 import { createClaudeEventPlane, type ClaudeEventHolder, type ClaudeEventPlane } from "./claude-events.js";
 import { commandTurns } from "./commands.js";
 import { openCommandFeed, type CommandFeed } from "./command-feed.js";
@@ -86,6 +87,8 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
     withholdProcessCwd: true,
     onceClaimBound: true,
     commands: dispatcher,
+    // Only Cotal's own launch of this seat reads the consent; a link or a hand configuration is off.
+    mcpConsent: interactiveSeatConsent(env),
     naming: claudeNaming(env, config.model),
     ...(handoff ? { handoff: handoff.agent } : {}),
   });
@@ -93,7 +96,7 @@ export function createClaudeWorker(surface: ClaudeSupervisorSurface, handoff?: C
   plane = armed ? createClaudeEventPlane(agent, config, env) : undefined;
   events = plane?.events;
 
-  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn });
+  const prompts = createClaudePrompts({ desk: () => agent.prompts, warn, claudeVersion: () => feed?.claudeVersion?.() });
   const hooks = launchedSessionHooks(prompts, claude, warn, {
     bindPermission: (onResolve) => surface.bindPermission(onResolve),
     onPermissionSettled: () => surface.onLatchCleared(),

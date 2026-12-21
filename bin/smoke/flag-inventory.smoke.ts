@@ -213,6 +213,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // boolean rather than a negation of `--enter`, because parseArgs does not negate under strict.
   input: { flags: [...TARGET, "json:boolean:j", "name:string", "no-enter:boolean", "on:string", "plain:boolean", "text:string"], positionals: true },
   models: { flags: [...TARGET, "harness:string:H", "on:string", "refresh:boolean", "json:boolean:j", "plain:boolean"], positionals: false },
+  host: { flags: ["json:boolean:j", "plain:boolean"], positionals: true },
   // Read-only listing of the manager's spawn backends (pty + installed/known runtime providers).
   runtimes: { flags: ["json:boolean:j", "plain:boolean"], positionals: false },
   // Local definitions, or an exact manager's catalog with `--on`; `--announce` posts after a remote save.
@@ -425,7 +426,9 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   },
   // `app-identity` (2026-10, #4082): hidden plumbing the Claude connector's local server runs to
   // open (`provision`) or retire one Claude app conversation's identity on a local mesh.
-  "app-identity": { flags: ["dir:string", "events:boolean", "name:string", "require-approval:boolean", "selection:string", "session:string", "space:string", "watch-approval:boolean"], positionals: true },
+  // `plugin-release` arrived with #13148: the caller states its own release and `pluginSkew` holds
+  // it to this CLI's, so a plugin and a CLI that have drifted apart refuse rather than transact.
+  "app-identity": { flags: ["dir:string", "events:boolean", "name:string", "plugin-release:string", "require-approval:boolean", "selection:string", "session:string", "space:string", "suggest:boolean", "watch-approval:boolean"], positionals: true },
   // The children `service start` execs under controller custody, the owned user-unit entry and the
   // startup child `setup --start` execs. Each takes only the arguments its launcher writes.
   "__service-auth": {

@@ -46,6 +46,10 @@ on:
         description: 'Run the Mac case where the preference read fails once at the check that finds the update, window closed (about 45 minutes, dispatch only)'
         type: boolean
         default: false
+      linux_package_update:
+        description: 'Update an installed Linux .deb from N to N+1 through its system worker, with a running service, Manager and seat (dispatch only)'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -110,7 +114,8 @@ jobs:
   # where each refresh cancels the previous head's screenshots and feedback checks.
   render:
     if: >-
-      ${{ !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+      ${{ !inputs.linux_package_update &&
+          !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
             github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository) &&
           !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference &&
           !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager &&
@@ -119,7 +124,14 @@ jobs:
     # The render suite grows with every case. At 1,018 cases it took 35 to 41 minutes on a hosted runner,
     # and the two steps after it take about 5 more. At 45 the job was cancelled in the Rule 0 step with
     # every case so far passing.
-    timeout-minutes: 75
+    #
+    # Measured on the last three tag runs, `pnpm --dir desktop test:render` alone took 59.5, 61.0 and
+    # 65.7 minutes (v0.211.3, v0.212.0, v0.213.0) and the whole job 64.5, 66.7 and 72.0. At 72 of 75 the
+    # next cut would have been cancelled with every case passing, which is the one failure mode this
+    # number exists to avoid, and a version-PR run skips render so nothing would have shown it first.
+    # 110 holds that trend for several more cuts. The growth itself is the thing to fix and is tracked
+    # separately; raising the ceiling is not a fix for it.
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
@@ -148,7 +160,8 @@ jobs:
           retention-days: 7
   control-feedback:
     if: >-
-      ${{ !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+      ${{ !inputs.linux_package_update &&
+          !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
             github.head_ref == 'changeset-release/main' && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -164,7 +177,7 @@ jobs:
       - run: pnpm --dir desktop build
       - run: pnpm --dir desktop test:control-feedback
   native-build:
-    if: '!inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
@@ -615,7 +628,7 @@ jobs:
   # and needs no package; the proofs that read the built app stay in the native build. Nothing here is signed, holds a
   # secret or writes, and the mac-stage job waits for every one of them before it stages an installer.
   mac-proofs:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
@@ -709,7 +722,7 @@ jobs:
   # runs the proofs that read the staged runtime. Every other linux job is a proof or the stage job, and the stage job
   # uploads the release installers only when all of them have passed, as the last step of the one job did.
   linux-package:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -738,7 +751,7 @@ jobs:
           cache: pnpm
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: Install Linux webview and tray build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev gnupg
       - run: pnpm install --frozen-lockfile
       - run: pnpm --workspace-concurrency=1 --filter cotal-ai... build
       - name: Build the daemon host primitives
@@ -749,13 +762,76 @@ jobs:
       - name: Check notarization credential selection
         shell: pwsh
         run: ./desktop/scripts/check-notarization.ps1
+      # The Linux package carries the system updater (worker, units, timer, polkit rule, archive key and source file) only
+      # when a package repository is configured: its address and its armored public key, the two inputs of
+      # prepare-linux-repository.mjs. With neither, the packages are built exactly as before. With only one, the build fails.
+      - name: Choose whether the packages carry the system updater
+        id: repository
+        shell: bash
+        env:
+          COTAL_LINUX_REPOSITORY_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL }}
+          COTAL_LINUX_REPOSITORY_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+          RELEASE_BUILD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          # The public fingerprint of the repository signing subkey: the key the package carries must be one public key holding it.
+          COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}
+          # Whether each repository variable exists, never its value. A release ships the updater only with the whole repository.
+          # This job holds no secret: the three repository secrets are checked by the publish job, in the linux-repository
+          # environment that holds them.
+          HAS_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL != '' }}
+          HAS_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY != '' }}
+          HAS_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT != '' }}
+          HAS_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET != '' }}
+          HAS_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT != '' }}
+        run: |
+          set -euo pipefail
+          if [[ $RELEASE_BUILD == true ]]; then
+            missing=()
+            for name in URL PUBLIC_KEY SIGNING_FINGERPRINT BUCKET ENDPOINT; do
+              flag=HAS_$name
+              [[ ${!flag} == true ]] || missing+=("COTAL_LINUX_REPOSITORY_$name")
+            done
+            if (( ${#missing[@]} > 0 && ${#missing[@]} < 5 )); then
+              echo "::error::The Linux repository is partly configured; a release needs all of its settings or none. Missing: ${missing[*]}"
+              exit 1
+            fi
+          fi
+          if [[ -z $COTAL_LINUX_REPOSITORY_URL && -z $COTAL_LINUX_REPOSITORY_PUBLIC_KEY ]]; then
+            echo 'No Linux package repository is configured; the packages carry no system updater.'
+            echo 'config=' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ -n $COTAL_LINUX_REPOSITORY_URL ]] || { echo '::error::COTAL_LINUX_REPOSITORY_PUBLIC_KEY is set but COTAL_LINUX_REPOSITORY_URL is missing; refusing to build a package whose updater has no repository'; exit 1; }
+          [[ -n $COTAL_LINUX_REPOSITORY_PUBLIC_KEY ]] || { echo '::error::COTAL_LINUX_REPOSITORY_URL is set but COTAL_LINUX_REPOSITORY_PUBLIC_KEY is missing; refusing to build a package whose updater has no repository key'; exit 1; }
+          # A release build installs from the published repository, so only HTTPS; loopback HTTP is for test builds only.
+          if [[ $RELEASE_BUILD == true && $COTAL_LINUX_REPOSITORY_URL != https://* ]]; then
+            echo '::error::a release build needs an HTTPS COTAL_LINUX_REPOSITORY_URL; loopback HTTP is for test builds only'
+            exit 1
+          fi
+          key="$RUNNER_TEMP/cotal-linux-repository-key.asc"
+          printf '%s\n' "$COTAL_LINUX_REPOSITORY_PUBLIC_KEY" > "$key"
+          # The key the package will trust is pinned before anything is built: one public key, no secret material, holding the
+          # named signing subkey. gpg only lists the public key file; nothing is imported.
+          [[ -n $COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT ]] || { echo '::error::COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT is missing; refusing to build a package whose key cannot be pinned'; exit 1; }
+          bash desktop/scripts/check-linux-package-key.sh "$key" "$COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT" \
+            || { echo '::error::the repository key is not one public key holding the named signing subkey'; exit 1; }
+          config=$(node desktop/scripts/prepare-linux-repository.mjs "$COTAL_LINUX_REPOSITORY_URL" "$key")
+          [[ -f $config ]] || { echo '::error::the repository configuration was not written'; exit 1; }
+          echo 'A Linux package repository is configured; the packages carry the system updater.'
+          echo "config=$config" >> "$GITHUB_OUTPUT"
       - name: Build desktop packages
         shell: pwsh
+        env:
+          REPOSITORY_CONFIG: ${{ steps.repository.outputs.config }}
         run: |
           $ErrorActionPreference = 'Stop'
           Write-Output 'Building unsigned validation packages.'
-          $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm')
-          & pnpm @args
+          if ($env:REPOSITORY_CONFIG) {
+            $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm', '--config', $env:REPOSITORY_CONFIG)
+            & pnpm @args
+          } else {
+            $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm')
+            & pnpm @args
+          }
           if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
           & pnpm --dir desktop check:size
           if ($LASTEXITCODE -ne 0) { throw 'Desktop bundle size budget exceeded.' }
@@ -779,7 +855,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   linux-daemon:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -803,7 +879,7 @@ jobs:
       - name: Verify retention from a pnpm global installation
         run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
   linux-systemd-installed:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -838,7 +914,7 @@ jobs:
           export PATH="$system_node:$PATH"
           TMPDIR="$RUNNER_TEMP" pnpm smoke:daemon-installed-systemd --real-systemd --expect-root-node
   linux-systemd-hosted:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -891,7 +967,7 @@ jobs:
       - name: Agent apps through the desktop bridge
         run: pnpm smoke:daemon-desktop-agent-apps
   linux-desktop-unit:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -912,7 +988,7 @@ jobs:
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
   linux-rpm-files:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -945,7 +1021,7 @@ jobs:
           FEDORA
   linux-deb:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -979,6 +1055,19 @@ jobs:
           deb_format=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO --wildcards '*usr/lib/Cotal/package-format')
           echo "deb marker: $deb_format"
           test "$deb_format" = deb
+      - name: Verify Linux package repository signatures
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" debian:12 bash -ec '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y apt-utils gnupg systemd
+            bash /scripts/check-linux-repository.sh apt /scripts/build-linux-repository.sh
+          '
+          docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" fedora:44 bash -ec '
+            dnf install -y rpm-build rpm-sign createrepo_c gnupg2 systemd
+            bash /scripts/check-linux-repository.sh rpm /scripts/build-linux-repository.sh
+          '
       - name: Verify the cotal command from the Linux deb
         run: |
           set -euo pipefail
@@ -998,7 +1087,7 @@ jobs:
           retention-days: 7
   linux-deb-service:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -1048,7 +1137,7 @@ jobs:
           retention-days: 7
   linux-rpm-command:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.linux_package_update && !inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -1117,6 +1206,108 @@ jobs:
             desktop/src-tauri/target/release/bundle/**/*-setup.exe.sig
           if-no-files-found: error
           retention-days: 7
+  # Signs the staged packages into the Linux repository and publishes it, once the release is GitHub Latest: the same gate
+  # the macOS and Windows apps update through. With no repository configured it skips after one line; with part of one it
+  # fails, naming what is missing. Its name keeps it out of the release job's wait for the linux- jobs. The refresh job
+  # shares the concurrency group, so one writer at a time.
+  repository-publish:
+    needs: [linux-package, linux-stage, promote-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: linux-repository
+    concurrency:
+      group: cotal-linux-repository
+      cancel-in-progress: false
+    steps:
+      - name: Choose whether the Linux repository is published
+        id: gate
+        env:
+          HAS_URL: ${{ vars.COTAL_LINUX_REPOSITORY_URL != '' }}
+          HAS_PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY != '' }}
+          HAS_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT != '' }}
+          HAS_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET != '' }}
+          HAS_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT != '' }}
+          HAS_SIGNING_SUBKEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY != '' }}
+          HAS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID != '' }}
+          HAS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY != '' }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in URL PUBLIC_KEY SIGNING_FINGERPRINT BUCKET ENDPOINT SIGNING_SUBKEY ACCESS_KEY_ID SECRET_ACCESS_KEY; do
+            flag=HAS_$name
+            [[ ${!flag} == true ]] || missing+=("COTAL_LINUX_REPOSITORY_$name")
+          done
+          if (( ${#missing[@]} == 8 )); then
+            echo 'No Linux repository is configured; nothing is published.'
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::The Linux repository is partly configured; missing: ${missing[*]}"
+            exit 1
+          fi
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+      # promote-release can end without promoting: a draft, or a newer release already Latest. Only Latest is published.
+      - name: Publish only the release GitHub marks Latest
+        id: latest
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [[ $latest != "$TAG" ]]; then
+            echo "Release $TAG is not GitHub Latest ($latest is); the Linux repository is not published."
+            echo 'latest=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'latest=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.latest.outputs.latest == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.latest.outputs.latest == 'true'
+        with:
+          name: desktop-validation-Linux-X64
+          path: desktop/src-tauri/target/release/bundle
+      - name: Check these are the packages that were built
+        if: steps.latest.outputs.latest == 'true'
+        env:
+          PACKAGES: ${{ needs.linux-package.outputs.packages }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri/target/release/bundle
+          digest=$(find deb rpm -type f \( -name '*.deb' -o -name '*.rpm' \) -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum | cut -d' ' -f1)
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$digest" = "$PACKAGES" ]] || { echo "the downloaded packages are not the ones the package job built" >&2; exit 1; }
+      - name: Sign the Linux repository with the signing subkey only
+        if: steps.latest.outputs.latest == 'true'
+        env:
+          PUBLIC_KEY: ${{ vars.COTAL_LINUX_REPOSITORY_PUBLIC_KEY }}
+          COTAL_LINUX_REPO_SIGNING_FINGERPRINT: ${{ vars.COTAL_LINUX_REPOSITORY_SIGNING_FINGERPRINT }}
+          SIGNING_SUBKEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apt-utils rpm createrepo-c
+          export GNUPGHOME="$RUNNER_TEMP/linux-repository-gnupg"
+          trap 'gpgconf --kill all || :; rm -rf -- "$GNUPGHOME"' EXIT
+          mkdir -m 700 "$GNUPGHOME"
+          printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/linux-repository-public.asc"
+          bash desktop/scripts/check-linux-signing-subkey.sh "$RUNNER_TEMP/linux-repository-public.asc" "$COTAL_LINUX_REPO_SIGNING_FINGERPRINT" <<< "$SIGNING_SUBKEY"
+          bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/linux-repository" \
+            desktop/src-tauri/target/release/bundle/deb/*.deb desktop/src-tauri/target/release/bundle/rpm/*.rpm
+      - name: Publish the Linux repository
+        if: steps.latest.outputs.latest == 'true'
+        env:
+          COTAL_LINUX_REPOSITORY_BUCKET: ${{ vars.COTAL_LINUX_REPOSITORY_BUCKET }}
+          COTAL_LINUX_REPOSITORY_ENDPOINT: ${{ vars.COTAL_LINUX_REPOSITORY_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.COTAL_LINUX_REPOSITORY_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.COTAL_LINUX_REPOSITORY_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: bash desktop/scripts/publish-linux-repository.sh "$RUNNER_TEMP/linux-repository" "$RUNNER_TEMP/linux-repository-public.asc"
   updater-arm:
     if: inputs.updater_apply
     uses: ./.github/workflows/desktop-mac-updater.yml
@@ -1212,6 +1403,144 @@ jobs:
             ${{ runner.temp }}/win-updater-build/build-result.json
             ${{ runner.temp }}/win-updater-result/
           if-no-files-found: error
+          retention-days: 7
+  # The Linux package update proof, by dispatch only. N and N+1 are the same source built twice, the second stamped one
+  # patch version higher, both pointing at a loopback repository signed by a key made here and dropped before upload.
+  package-update-build:
+    if: github.event_name == 'workflow_dispatch' && inputs.linux_package_update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      source: ${{ steps.versions.outputs.source }}
+      target: ${{ steps.versions.outputs.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Linux webview, tray and repository build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev apt-utils gnupg
+      - run: pnpm install --frozen-lockfile
+      - name: Choose N and N+1
+        id: versions
+        run: |
+          set -euo pipefail
+          source=$(node -p "require('./bin/package.json').version")
+          [[ $source =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "target=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))" >> "$GITHUB_OUTPUT"
+      - name: Make the repository key for this run
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/proof-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --passphrase '' --quick-generate-key 'Cotal Proof Repository <proof@example.invalid>' rsa3072 sign 2d
+          fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" && !seen++ { print $10 }')
+          gpg --batch --armor --export "$fingerprint" > "$RUNNER_TEMP/proof-key.asc"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "COTAL_LINUX_REPO_SIGNING_FINGERPRINT=$fingerprint" >> "$GITHUB_ENV"
+      - name: Build N and N+1 packages for the loopback repository
+        env:
+          SOURCE: ${{ steps.versions.outputs.source }}
+          TARGET: ${{ steps.versions.outputs.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/proof/packages"
+          config=$(node desktop/scripts/prepare-linux-repository.mjs http://127.0.0.1:18395 "$RUNNER_TEMP/proof-key.asc")
+          for version in "$SOURCE" "$TARGET"; do
+            if [[ $version == "$TARGET" ]]; then
+              pnpm exec node scripts/linux-package-update-version.mjs "$TARGET"
+              rm -rf desktop/src-tauri/runtime desktop/src-tauri/binaries/cotal-node-*
+            fi
+            pnpm --workspace-concurrency=1 --filter cotal-ai... build
+            pnpm --filter @cotal-ai/seat build:native
+            pnpm --filter cotal-ai seeded-connectors
+            pnpm --dir desktop prepare:runtime
+            pnpm --dir desktop exec tauri build --bundles deb --config "$config"
+            cp "desktop/src-tauri/target/release/bundle/deb/Cotal_${version}_amd64.deb" "$RUNNER_TEMP/proof/packages/"
+          done
+      - name: Sign the loopback repository holding N+1, then drop the key
+        env:
+          TARGET: ${{ steps.versions.outputs.target }}
+        run: |
+          set -euo pipefail
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          bash desktop/scripts/build-linux-repository.sh "$RUNNER_TEMP/proof/repository" "$RUNNER_TEMP/proof/packages/Cotal_${TARGET}_amd64.deb"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-update-inputs
+          path: ${{ runner.temp }}/proof/
+          if-no-files-found: error
+          retention-days: 3
+  package-update-proof:
+    needs: [package-update-build]
+    if: github.event_name == 'workflow_dispatch' && inputs.linux_package_update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        route: [timer, cli, app]
+    env:
+      COTAL_TELEMETRY: 'off'
+      PROOF_ROUTE: ${{ matrix.route }}
+      PROOF_SOURCE: ${{ needs.package-update-build.outputs.source }}
+      PROOF_TARGET: ${{ needs.package-update-build.outputs.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-update-inputs
+          path: ${{ runner.temp }}/proof
+      - name: Prepare the disposable user manager, package dependencies and loopback participant
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$(id -u)" "$(id -u)" >> "$GITHUB_ENV"
+          sudo apt-get -qq update
+          dependencies=$(dpkg-deb -f "$RUNNER_TEMP/proof/packages/Cotal_${PROOF_SOURCE}_amd64.deb" Depends)
+          if [[ -n "$dependencies" ]]; then sudo env DO_NOT_TRACK=1 COTAL_TELEMETRY=off apt-get -qy satisfy "$dependencies"; fi
+          mkdir -p "$RUNNER_TEMP/nats" && cd "$RUNNER_TEMP/nats"
+          archive=nats-server-v2.14.0-linux-amd64
+          curl -fsSLO --retry 3 "https://github.com/nats-io/nats-server/releases/download/v2.14.0/$archive.tar.gz"
+          curl -fsSLO --retry 3 https://github.com/nats-io/nats-server/releases/download/v2.14.0/SHA256SUMS
+          awk -v file="$archive.tar.gz" '$2 == file' SHA256SUMS > nats.sha256
+          test -s nats.sha256
+          sha256sum -c nats.sha256
+          tar -xzf "$archive.tar.gz"
+          echo "$PWD/$archive" >> "$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE"
+          pnpm install --frozen-lockfile --child-concurrency=2
+          pnpm --filter @cotal-ai/auth... --workspace-concurrency 3 build
+      - name: Move N to N+1 through the system worker and read the uptake
+        run: |
+          set -uo pipefail
+          umask 077
+          # The fixture's broker, auth and claim lines carry ids; they stay in a private file, and only the receipt prints.
+          status=0
+          node --import tsx scripts/linux-package-update-proof.mjs > "$RUNNER_TEMP/private-proof.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/package-update-evidence/receipt.md"
+          exit "$status"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: package-update-proof-${{ matrix.route }}
+          path: ${{ runner.temp }}/package-update-evidence/
+          if-no-files-found: warn
           retention-days: 7
   # Each platform's installers attach as soon as its build stages them, so a slow macOS notarization
   # never holds back Windows and Linux. When every build has ended, any platform without installers fails

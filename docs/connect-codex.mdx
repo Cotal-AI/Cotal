@@ -124,7 +124,7 @@ Your normal hooks, MCP servers, and configuration do not load into that home.
 Your `auth.json` is linked into it so token refresh uses the same credential file.
 
 Cotal waits for Codex's 30-second app-server listen timeout to settle before returning a detached startup result.
-An immediate app-server exit includes its last output in the failure report.
+If the app-server exits during launch, Cotal reports the exit but withholds the app-server's output because it can contain MCP server settings.
 See the [Codex connector reference](codex-connector-reference.mdx) for message delivery, authentication boundaries, presence, headless operation, and diagnostic logs.
 
 ## Watch structured events [#event-plane]
@@ -141,6 +141,8 @@ A registration that requires events refuses that option.
 ## Connect a conversation you opened [#personal]
 
 For a conversation you started in Codex CLI or the ChatGPT desktop app's **Codex** view, run `cotal setup` on the same computer and select **Codex** to install the local plugin. Open a new conversation and ask, "Connect to Cotal as `codex_chat`." If Codex shows an approval link, open it, check the space and requested permissions, and approve. A local space without user sign-in doesn't use the approval page.
+
+On a signed-in space, only you, the owner, can read and answer the prompts of a chat you connected yourself: a grantee gets `permission-denied`. On an open mesh no caller is authenticated. That covers the prompts. The chat's activity on its event channel follows the space's read permissions.
 
 If the plugin reports that the message queue method is unavailable, update Codex and open a new conversation. For the desktop app's regular **ChatGPT** view, use the [hosted ChatGPT connector](connect-chatgpt.mdx) instead.
 

@@ -74,9 +74,14 @@ registry.register({ kind: "command", name: "spec-less-fixture", summary: "Test e
     const installedEntry = join(cfg, "cotal", "extensions", "node_modules", pkg, "index.js");
     rmSync(installedEntry);
     const refused = cotal(cfg, ["update"], { ...offline, npm_config_cache: join(cfg, "empty-cache") });
+    // THE REFUSAL LINE NAMES THE PACKAGE, which is what this cell is called after. When the set has
+    // only operators in it, `installVerifiedSet` prefixes the failure with their names, so the line
+    // reads `connector and extension reconciliation: <pkg>: extension set npm install failed`. The
+    // literal here was written before this path went through that helper and asked for the sentence
+    // without the package in it, so a correct refusal could not match it. Assert the package.
     check("a failed update names the operator package it tried to repair",
       refused.status === 1 && refused.stderr.includes(`Reconciling extension ${pkg}@${version}`) &&
-      refused.stderr.includes("connector and extension reconciliation: extension set npm install failed") && !existsSync(installedEntry), refused.stderr);
+      refused.stderr.includes(`connector and extension reconciliation: ${pkg}: extension set npm install failed`) && !existsSync(installedEntry), refused.stderr);
 
     const stalePin = readJson(mp);
     stalePin.extensions.find((entry: { pkg: string }) => entry.pkg === pkg).version = "0.0.1";

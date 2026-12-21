@@ -31,7 +31,7 @@ import { join } from "node:path";
 import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parsePrincipalKey } from "@cotal-ai/core";
 import { configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
 import { connect as rawConnect } from "@nats-io/transport-node";
-import { bootPlugin, bootPlugin2, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
+import { bootPlugin, bootPlugin2, deliverPrompt, fakeOpenCode2Context, disposeInProcess } from "./_boot-plugin.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await freePort();
@@ -560,8 +560,15 @@ try {
     req.on("data", (d) => (raw += d));
     req.on("end", () => {
       if (req.method === "POST" && req.url === "/api/session") {
+        // A created session stores the model the create asked for, the way the server does. Without
+        // this the answer never carries a model, so a launch that pins one reads back a session
+        // without its pin, `resolveOpencode2Root` throws, and `plugin2.ts` shuts the seat down a
+        // moment after it joined. That shutdown lands in whichever cell the host happens to be in,
+        // so an unrelated later cell goes red on a loaded machine and green on an idle one.
+        const asked: { model?: unknown } = raw ? JSON.parse(raw) : {};
         void (sessionGate ?? Promise.resolve()).then(() =>
-          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: SID2 } })),
+          res.writeHead(200, { "content-type": "application/json" })
+            .end(JSON.stringify({ data: { id: SID2, ...(asked.model ? { model: asked.model } : {}) } })),
         );
         return;
       }
@@ -576,6 +583,7 @@ try {
       if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
         prompts2.push({ body: raw ? JSON.parse(raw) : {} });
         res.writeHead(204).end();
+        deliverPrompt(SID2, prompts2.at(-1)!.body);
         return;
       }
       res.writeHead(404).end();

@@ -326,12 +326,18 @@ const columnZeroLines = (block: string): string[] =>
 // what section 6 is for. The two together are the claim; neither is it alone.
 {
   const hintSites: ReadonlyArray<readonly [string, string]> = [
-    ["codex", "../../connector-codex/src/host.ts"],
+    ["codex", "../../connector-codex/src/host-turn-loop.ts"],
     ["opencode", "../../connector-opencode/src/plugin-body.ts"],
     ["claude-code", "../../connector-claude-code/src/hooks.ts"],
   ];
   for (const [name, rel] of hintSites) {
     const src = readFileSync(new URL(rel, import.meta.url), "utf8");
+    // THE FILE STILL HOLDS THE HINT. A path in this list is a guess about where a connector writes
+    // its wake hint, and a carve moves the hint without moving the path: codex's went to
+    // `host-turn-loop.ts` and this list went on reading `host.ts`, where the raw-label cell below
+    // then passed because a file with no hint in it interpolates nothing. Only the renderer cell
+    // reddened, and a reader could as easily have read that as the renderer's problem.
+    check(`the ${name} wake hint is in the file this cell reads`, src.includes("You were mentioned by"), rel);
     // Every `#${...}` interpolation in the file must name the shared renderer. A raw `item.channel`
     // there is the pre-fix spelling, and `?? "?"` beside it is the per-call-site fallback the
     // renderer now owns.
@@ -355,7 +361,8 @@ const columnZeroLines = (block: string): string[] =>
 {
   const frames: ReadonlyArray<readonly [string, string]> = [
     ["connector-core", "../src/control.ts"],
-    ["codex", "../../connector-codex/src/host.ts"],
+    // Same carve as the hint list above: codex's injected frames live beside its turn loop now.
+    ["codex", "../../connector-codex/src/host-turn-loop.ts"],
     ["opencode", "../../connector-opencode/src/plugin-body.ts"],
     ["opencode 2", "../../connector-opencode/src/plugin2.ts"],
     ["opencode reply check", "../../connector-opencode/src/reply-check.ts"],

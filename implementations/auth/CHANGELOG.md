@@ -1,5 +1,82 @@
 # @cotal-ai/auth
 
+## 0.214.0
+
+### Patch Changes
+
+- Updated dependencies [987541f]
+  - @cotal-ai/core@0.214.0
+  - @cotal-ai/workspace@0.214.0
+  - @cotal-ai/lang@0.214.0
+
+## 0.213.2
+
+### Patch Changes
+
+- Updated dependencies [f1b7f41]
+- Updated dependencies [d72df61]
+  - @cotal-ai/core@0.213.2
+  - @cotal-ai/workspace@0.213.2
+  - @cotal-ai/lang@0.213.2
+
+## 0.213.1
+
+### Patch Changes
+
+- Updated dependencies [39bc23e]
+- Updated dependencies [8f5e1a6]
+  - @cotal-ai/core@0.213.1
+  - @cotal-ai/workspace@0.213.1
+  - @cotal-ai/lang@0.213.1
+
+## 0.213.0
+
+### Patch Changes
+
+- 19f280f: Access decisions now include the rule IDs and base grants that explain why access was granted or forbidden.
+- 04b545b: A credential-ledger write the broker refuses is reported as refused, not as ambiguous.
+  
+  The endpoint-serve credential ledger answered every failed write that was not a lost CAS with
+  `unavailable` and the words "is ambiguous", which for most failures is true: a timeout or a dropped
+  connection leaves a write that may have landed, and the caller should retry. A publish the
+  connection's grant does not carry is the opposite. The message never reached the stream, so nothing
+  was written, and a retry cannot change it, because a grant does not move under a retrying caller.
+  
+  Measured on a real broker: the session expiry sweep's serving-half revoke was refused with
+  `Permissions Violation for Publish` and reported as "is ambiguous; the barrier retries", so a
+  barrier reading its own error text retries a permanent wall for as long as it runs.
+  
+  Such a write now answers `permission-denied` with the outcome `not-executed`, and says that the
+  grant does not carry the subject and a retry cannot change it. Every other failure keeps the
+  wording it had. This covers the nine ledger write sites in core and the auth gate touch, which
+  share one classifier so the two cannot word the same refusal differently.
+- 8f95890: Add internal discovery decision receipts and registry close acknowledgements for isolated testing.
+  
+  Discovery writes remain off in production. This adds neither production store wiring nor an owner-control route or CLI command.
+- 45a5a0b: Prepare credential mints for registry resolution without changing the grants issued today. The dormant mint path binds `resolve` to an agent's listing generation and keeps class `describe` for the five reserved endpoints.
+- Updated dependencies [dac9ca7]
+- Updated dependencies [04b545b]
+- Updated dependencies [45a5a0b]
+- Updated dependencies [f8873a2]
+  - @cotal-ai/core@0.213.0
+  - @cotal-ai/workspace@0.213.0
+  - @cotal-ai/lang@0.213.0
+
+## 0.212.0
+
+### Minor Changes
+
+- 6fef5ff: The auth package's duplicate session redemption seam is retired. It had no production caller and bound its session rows to the auth store, which holds no session rows. `sessionRedemptionHooks`, `sweepSessions` and `reconcileSessionForTakeover` are gone; `sweepSessionStore` carries the §13.6 backstop, with the properties the old suite pinned ported onto it. A §13.1 barrier now refuses a session-derived credential row in a lifecycle's own family rather than reconciling one, because the retired seam was the only writer of that shape. `closeSession` takes the auth store and the sessions store and builds its ledger for one serving instance itself, instead of accepting a ledger a caller could bond to the wrong bucket. `startAuthService` declares the `log` sink its implementation already read.
+
+### Patch Changes
+
+- 05252ef: A Manager now writes each session's ledger row under its own serving instance, and its session-ledger credential may no longer write another Manager's row. The credential held a one-token `session.*` grant, so any Manager in a space could overwrite any session's row, a peer's included. It is now also pinned to `session.<instanceId>.*` for the instance it was minted for, and the profile refuses to mint without that pin. The pin comes from the registration's own instance rather than from any new request field, and the one-token grant stays beside it while the unscoped key is still in use, so a Manager of an earlier release keeps working against an updated auth service. The session claim the exchange stamps carries the row's own serving instance rather than the caller's, so the callout re-checks the same row the exchange read.
+- Updated dependencies [beeea77]
+- Updated dependencies [05252ef]
+  - @cotal-ai/core@0.212.0
+  - @cotal-ai/workspace@0.212.0
+  - @cotal-ai/lang@0.212.0
+
 ## 0.211.3
 
 ### Patch Changes

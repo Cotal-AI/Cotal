@@ -106,6 +106,9 @@ try {
     && isPresenceRow({ ...row, agentEndpoint: { ...endpoint, steerReach: "at-once", steerAs: "native" } }, key)
     && !isPresenceRow({ ...row, agentEndpoint: { ...endpoint, steerReach: true } }, key)
     && !isPresenceRow({ ...row, agentEndpoint: { ...endpoint, steerAs: 3 } }, key));
+  const sessionSteered = { interrupt: false, turn: true, images: false, usage: true, sessionSteer: true, steerReach: "next-request", steerAs: "user" };
+  check("a row with a boolean sessionSteer and its timing words is a row; one whose sessionSteer is not a boolean is not",
+    isPresenceRow({ ...row, agentEndpoint: sessionSteered }, key) && !isPresenceRow({ ...row, agentEndpoint: { ...sessionSteered, sessionSteer: "yes" } }, key));
   const disconnected = new CotalEndpoint({ space, servers, channels: [], card: { id: "unstarted", name: "unstarted", kind: "agent" } });
   let preconnectError: unknown;
   try { await disconnected.setActivity({ invalid: true } as never); } catch (caught) { preconnectError = caught; }

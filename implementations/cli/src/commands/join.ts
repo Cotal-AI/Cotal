@@ -183,7 +183,9 @@ function readJoinCreds(path: string, channel: string, space: string | undefined)
   }
 }
 
-async function joinSpace(args: ParsedArgs): Promise<void> {
+/** Parse and validate `cotal join`'s flags: the join link, landing channel, auth material and the
+ *  lifecycle UID pairing rules (SPEC 13.1). Pure validation - no connection is attempted here. */
+function parseJoinFlags(args: ParsedArgs) {
   const values = args.values as { space?: string; name?: string; role?: string; channel?: string; server?: string; kind?: string; link?: string; token?: string; creds?: string; "lifecycle-uid"?: string; tls?: boolean; "expires-in"?: string; "expires-at"?: string };
   const expiresAt = seatExpiryAt(values);
   const expiryRefusal = (why: string) => new FlagValueRefusal(`--expires-in and --expires-at set the expiry of the credential a bare join mints on a static mesh; ${why}`, "drop the flag");
@@ -252,6 +254,13 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       "--creds is lifecycle-paired (SPEC 13.1): the credential's durable grants name exact lifecycle-keyed resources, so a made-up uid would name durables it cannot bind",
       { remedy: "pass --lifecycle-uid <uid> (or set COTAL_LIFECYCLE_UID) with the UID that `cotal auth mint <name> --provision` reported for this credential", selfContained: true },
     );
+  return { values, expiresAt, expiryRefusal, link, name, channel, reserved, auth, lifecycleUid };
+}
+
+async function joinSpace(args: ParsedArgs): Promise<void> {
+  const parsed = parseJoinFlags(args);
+  const { values, expiresAt, expiryRefusal, link, name, channel, reserved, auth } = parsed;
+  let lifecycleUid = parsed.lifecycleUid;
 
   let space: string;
   let server: string;

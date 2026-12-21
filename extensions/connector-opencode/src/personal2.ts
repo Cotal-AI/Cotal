@@ -17,7 +17,7 @@ import {
   type CodexPersonalHost, type GatewayConnection, type GatewayWake,
 } from "@cotal-ai/connector-core";
 import type { OpenCode2MessagePage } from "./agui-source2.js";
-import type { OpenCode2Context, OpenCode2SessionCalls, OpenCode2ToolContext } from "./opencode2-types.js";
+import { CODE_MODE_WITHHELD, type OpenCode2Context, type OpenCode2SessionCalls, type OpenCode2ToolContext } from "./opencode2-types.js";
 import { startOpenCodePersonalEvents, sessionEnd } from "./personal-events2.js";
 import { connectedOpenCodeNative, type ConnectedOpenCode } from "./native-connected2.js";
 
@@ -153,12 +153,13 @@ export function createPersonal(ctx: PersonalContext, deps: { env: NodeJS.Process
   const pluginRelease = deps.pluginRelease ?? releaseBeside(here);
   const host = createOpenCodePersonalHost({ ...deps, session: ctx.session, cotal: deps.cotal ?? cliCommand(here), ...(pluginRelease === undefined ? {} : { pluginRelease }) });
   const tools = inProcessGatewayTools(host, "opencode-local", {
-    space: true, selection: true, approvalResume: true, tools: TOOLS, wake: wakeOf(host, ctx.session),
+    space: true, selection: true, suggest: true, approvalResume: true, tools: TOOLS, wake: wakeOf(host, ctx.session),
   });
   return {
     register: (next: OpenCode2Context) => next.tool.transform((ed) => {
       for (const t of tools) ed.add({
         name: t.name,
+        options: CODE_MODE_WITHHELD,
         description: t.name === "cotal_connect" ? `${t.description} ${GATEWAY_CONNECTING} ${LOCAL}` : t.description,
         input: t.input.shape,
         async execute(args: unknown, context?: OpenCode2ToolContext) {

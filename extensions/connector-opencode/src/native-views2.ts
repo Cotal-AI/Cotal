@@ -19,15 +19,15 @@ export function mcpRowKey(name: string, integration: string | undefined) {
  *  shows it locked until then), `omitted` where it never does, since SPEC 13.22 leaves out an action
  *  the connector does not carry out rather than offering it locked. */
 export function mcpRows(header: Header, value: unknown, writable: boolean, credentialsOwned: boolean, credentialRefusal: string | undefined, signIn: "offered" | "omitted" = "offered"): NativeRows["mcp"][] {
-  return mcpRecords(value).map(({ name, status, title, integration }): NativeRows["mcp"] => {
+  // The server's own display title is server-controlled text, so a row never carries it.
+  return mcpRecords(value).map(({ name, status, integration }): NativeRows["mcp"] => {
     const row = header("mcp", mcpRowKey(name, integration), safeName(name) ?? "MCP server", "profile");
     const connection = mcpState(status);
-    const description = connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
     const offers = writable ? mcpOffers(status, integration !== undefined && (credentialsOwned || credentialRefusal !== undefined)) : [];
     const locked = credentialRefusal ? offers.map((offer) => offer.action === "mcp-sign-in"
       ? { action: offer.action, availability: "locked" as const, reason: credentialRefusal } : offer) : offers;
     const actions = signIn === "omitted" ? locked.filter((offer) => offer.action !== "mcp-sign-in") : locked;
-    return { ...row, actions, origin: "configured", transport: "other", connection, ...(description && { description }) };
+    return { ...row, actions, origin: "configured", transport: "other", connection };
   }).sort(byTitle);
 }
 

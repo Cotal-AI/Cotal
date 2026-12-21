@@ -61,6 +61,7 @@ import type {
   MembershipSnapshot,
 } from "./types.js";
 import type { DeliveryLeaseInfo, ManagerLeaseInfo } from "./lease.js";
+import { protectedConnection } from "./broker-protected.js";
 import { EndpointDeliveryLease } from "./endpoint-delivery-lease.js";
 import { EndpointDeliveryPlane, type MaybePromise } from "./endpoint-delivery-plane.js";
 import { EndpointControlPlane } from "./endpoint-control-plane.js";
@@ -91,8 +92,10 @@ import { newDeliveryState, type DeliveryState } from "./endpoint-delivery-state.
 import type { AnycastStatus } from "./anycast-requests.js";
 import {
   MEMBERSHIP_FEED_KEY,
+  isConcreteChannel,
   spaceWildcard,
 } from "./subjects.js";
+import { readPluginChannelRouteProjection } from "./plugin-channel-projection.js";
 
 import { isRoutedPluginChannel } from "./endpoint-channel-route.js";
 import { isPermissionDenied } from "./permission-denied.js";
@@ -144,6 +147,14 @@ export {
   isFromSubjectSender,
 } from "./endpoint-messages.js";
 export type { MulticastOptions } from "./endpoint-messaging.js";
+
+/** A retained position on one concrete plugin channel. It carries no authority. */
+export interface PluginChannelPosition {
+  readonly space: string;
+  readonly channel: string;
+  readonly epoch: number;
+  readonly seq: number;
+}
 
 export class CotalEndpoint extends EventEmitter {
   readonly card: AgentCard;
@@ -228,6 +239,13 @@ export class CotalEndpoint extends EventEmitter {
    *  as one runtime keys on it. */
   get runtimeId(): string {
     return processRuntime(this.identity.ownLifecycleUid).id;
+  }
+
+  /** Whether the live connection protects what it carries now (SPEC 13.22): its transport reports an
+   *  encrypted socket, or the server it uses is a loopback address. Read again on each call, so a
+   *  reconnect to another server is seen. False with no connection. */
+  connectionProtected(): boolean {
+    return protectedConnection(this.conn.nc);
   }
 
   /** The endpoint's own lifecycle UID, REQUIRED for every lifecycle-keyed messaging resource; absent
@@ -695,14 +713,14 @@ export class CotalEndpoint extends EventEmitter {
     return this.controlPlane.followServiceGoal(endpoint, submit, deadlineMs, opts);
   }
 
-  /** The resolved, digest-verified command surface of `endpoint` as this connection's caller sees
-   *  it. Unpinned calls cache the complete discovery surface, and `refresh` drops both the full
-   *  handle and any command-specific invocation handles. `instanceId` selects one instance without
-   *  reading or populating either class cache, as a pinned invoke does. The caller's existing
-   *  credential must permit that route. */
+  /** Resolve a digest-verified invocation handle. `refresh` clears both class caches.
+   *  An explicit `instanceId` bypasses those caches and requires its pinned grant. */
   async describeService(endpoint: string, opts: { deadlineMs?: number; signal?: AbortSignal; refresh?: boolean; instanceId?: string } = {}): Promise<ResolvedService> {
     return this.controlPlane.describeService(endpoint, opts);
   }
+
+  /** Read command contracts without binding an invocation. */
+  discoverService = this.controlPlane.discoverService.bind(this.controlPlane);
 
   /** The caller a registry listing rides (SPEC 13.15). An issued connection lists as itself. Any
    *  other connection reads the listing generation the issuer bound to the credential it presented,
@@ -1934,8 +1952,33 @@ export class CotalEndpoint extends EventEmitter {
     return this.connection.channelRoutingMode();
   }
 
+  /** A saved plugin position must agree with both this bind and the current registry,
+   *  even if a switch finished before this connection was cut. */
+  private async inPluginEpoch<T>(channel: string, epoch: number | undefined, read: (epoch: number) => Promise<T>): Promise<T> {
+    const nc = this.conn.nc;
+    if (!nc || epoch === undefined || this.channelRoutingMode() !== "isolated" || this.conn.pluginChannelEpoch !== epoch ||
+        !isConcreteChannel(channel) || !isRoutedPluginChannel(true, channel))
+      throw new Error("plugin channel position is no longer current");
+    const verify = async () => {
+      const projection = await readPluginChannelRouteProjection(nc, this.identity.space);
+      if (!projection.enabled || projection.epoch !== epoch || this.conn.nc !== nc ||
+          this.channelRoutingMode() !== "isolated" || this.conn.pluginChannelEpoch !== epoch)
+        throw new Error("plugin channel position is no longer current");
+    };
+    await verify();
+    const result = await read(epoch);
+    await verify();
+    return result;
+  }
+
+  /** Save a position for recall on this isolated plugin channel only. */
+  async channelFrontier(channel: string, options: { bindEpoch: true }): Promise<PluginChannelPosition>;
   /** The CHAT stream frontier or the last matching plugin sequence. Never mix the two positions. */
-  async channelFrontier(channel: string): Promise<number> {
+  async channelFrontier(channel: string): Promise<number>;
+  async channelFrontier(channel: string, options?: { bindEpoch: true }): Promise<number | PluginChannelPosition> {
+    if (options?.bindEpoch) return this.inPluginEpoch(channel, this.conn.pluginChannelEpoch, async epoch => ({
+      space: this.identity.space, channel, epoch, seq: await this.history.channelFrontier(channel),
+    }));
     if (!isRoutedPluginChannel(true, channel)) return this.chatFrontier();
     const mode = this.channelRoutingMode();
     if (mode === undefined) throw new Error("channel routing is not ready");
@@ -1995,9 +2038,13 @@ export class CotalEndpoint extends EventEmitter {
    */
   async recallChannel(
     channel: string,
-    sinceSeq: number,
+    sinceSeq: number | PluginChannelPosition,
   ): Promise<{ messages: CotalMessage[]; seqs: number[]; dropped: boolean; unanswered: boolean }> {
-    return this.history.recallChannel(channel, sinceSeq);
+    if (typeof sinceSeq === "number") return this.history.recallChannel(channel, sinceSeq);
+    const { space, channel: savedChannel, epoch, seq } = sinceSeq;
+    if (space !== this.identity.space || savedChannel !== channel || !Number.isSafeInteger(seq) || seq < 0 || seq >= Number.MAX_SAFE_INTEGER)
+      throw new Error("invalid plugin channel position");
+    return this.inPluginEpoch(channel, epoch, () => this.history.recallChannel(channel, seq));
   }
 
   /** #1356: the presence bucket has been refusing writes since this time, or `undefined` when the

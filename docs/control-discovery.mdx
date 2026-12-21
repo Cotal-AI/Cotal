@@ -105,6 +105,16 @@ Core clients accept listings from registry revisions 1 and 2. Registry hosts sti
 revision 1. The registry has an internal `resolve` answer engine, but hosts do not subscribe
 to the command and `see` is inactive.
 
+When a broker refuses the class `describe` publish for a non-reserved endpoint, the agent asks
+the registry to resolve the name if its presented credential proves permission for that request.
+Opaque credentials without that evidence keep the original broker refusal. An explicit instance and a reserved
+endpoint keep their direct `describe` path. A registry refusal of `not visible` is final. If the
+broker reports no registry responder, the agent reports that resolution is not open yet without
+retrying the class `describe`.
+
+Current credential mints keep the existing class `describe` grants. The mint can prepare the
+grant shape for a future `see` cutover, but this release does not activate that shape in any space.
+
 In a space with access rules, a second control sits beside `call`. `see` decides whether an
 endpoint shows up in a caller's listing and whether the registry tells that caller about it in
 full. Seeing an endpoint never lets a caller call it. Each space has a discovery setting, which is
@@ -114,10 +124,12 @@ or through owning the endpoint. A `may-not see` forbid always wins.
 
 Once `see` is activated in a space, an agent looks an endpoint up with the registry's `resolve`
 command instead of the endpoint's own class `describe`, and the listing reports
-`source: "recorded-ceiling-and-see"`. `resolve` gives three kinds of answer:
+`source: "recorded-ceiling-and-see"`. For non-reserved endpoints, `resolve` answers as follows:
 
 - A caller that may see the endpoint gets the full row, with every instance, its cluster digests
-  and the request forms its grants cover.
+  and the request forms that both its recorded ceiling and current permissions allow. The registry
+  counts combinations per form. If a form needs more than 4,096 combinations and reaches a
+  registered instance, the reply names the command in `unprojected` and omits its forms.
 - A caller that may not see it but may call some of its commands gets the owner, every registered
   instance with its status, and the names and declarations of the commands it may call. The reply
   gives no command-to-instance mapping. A declaration gives its `effect` only if every verified
@@ -126,9 +138,26 @@ command instead of the endpoint's own class `describe`, and the listing reports
   unregistered name gets the same refusal, including when a record of the hidden endpoint cannot
   be read.
 
+`cotal_describe` can read command contracts from a registry result without an instance epoch.
+`cotal_invoke` uses the resolved instance's pinned `describe` for its epoch.
+When `see` is allowed, the descriptor can disclose all of its clusters. The invocation handle
+only includes commands with a projected form on the caller's rail for the pinned instance.
+The client also checks the actual request against the form before sending it. A command in
+`unprojected` supplies no form for this path.
+When `see` is denied, they use the registry's callable declarations and verify the schemas at the
+declared digests. A callable name with no unambiguous declaration cannot be invoked through this
+path. The broker still checks the call to that instance.
+
 For a hidden endpoint the registry first checks the recorded ceiling, then looks for a request
 subject the current permissions also allow. Literal command names are decided from those rows.
 Wildcard-only names require verified declarations before the registry reads instance status.
+
+For a non-reserved instance, the registry checks the issuance gate before using its status report.
+A report from an earlier registration gives a `null` state, except for `escalated`. Reserved names
+use the recorded ceiling alone. A class `describe` form covers every registered instance of that
+name; a pinned form covers only its instance. The reserved row has no owner and uses each covered
+instance's recorded status. A reserved name with no covered instance gets the fixed refusal.
+If the whole reply exceeds the broker's payload limit, `resolve` returns `resource-exhausted`.
 
 In a space that evaluates `see`, a service instance must not publish an endpoint card to the
 space roster. After a visibility change that removes access, the authority must verify the end of

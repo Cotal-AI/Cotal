@@ -168,6 +168,11 @@ export function forbids(records: Records, subject: AccessPrincipal, action: Acce
   return forbidRules(records, subject, action).some(forbid => forbidHits(records, forbid, object));
 }
 
+/** Every stored forbid applicable to this subject, action and object. */
+export function hittingForbidRules(records: Records, subject: AccessPrincipal, action: AccessAction, object: AccessObject): AccessRule[] {
+  return forbidRules(records, subject, action).filter(forbid => forbidHits(records, forbid, object)).map(({ rule }) => rule);
+}
+
 /** Every concrete channel name the records mention: tagged, or named by an ID. These are the names a tag condition or `same` can match, whether or not a channel exists. */
 export function channelNames(records: Records): string[] {
   const names = new Set<string>();

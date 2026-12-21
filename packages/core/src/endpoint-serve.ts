@@ -18,6 +18,8 @@
  * run one per-message pipeline, `runRequest`, and differ only in the steps that read the serve
  * grant or the principal's own identity.
  */
+import { sealReply, sealedBodyFault, sealedCommand } from "./endpoint-sealed.js";
+import { protectedConnection } from "./broker-protected.js";
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
 import type { ContractValidator } from "./contract-validator.js";
 import { spacePrefix } from "./subjects.js";
@@ -334,6 +336,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   const receivedAtMonotonicMs = performance.now();
   const parsed = steps.parse(msg.subject);
   if (!parsed) return; // no sender: MUST NOT be handled (§13.2)
+  const seal = sealedCommand(parsed.endpoint, parsed.command);
   let env: EndpointRequest | undefined;
   let dispatched = false;
   let returned = false;
@@ -341,8 +344,20 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   let releasing = false;
   let reply: EndpointReply;
   try {
+    if (seal && sealedBodyFault(seal, msg.data))
+      throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
+    // The body arrived over this connection: refuse it unless the connection is protected now.
+    if (seal && !protectedConnection(nc))
+      throw new EpEnvelopeError("unimplemented", "refused", [{ kind: seal.detail, reason: "transport" }], "not-executed");
     const original: unknown = JSON.parse(dec.decode(msg.data));
     env = parseEndpointRequest(original);
+    // A sealed command is never a cast: a refusal of one must reach its caller, so a cast is refused
+    // and answered here. The log line names the command only.
+    if (seal && !env.replyExpected) {
+      console.error(`! a cast to the sealed command ${parsed.endpoint}.${parsed.command} was refused`);
+      env = { ...env, replyExpected: true };
+      throw new EpEnvelopeError("bad-request", "refused", [{ kind: seal.detail, reason: "envelope" }], "not-executed");
+    }
     checkRequestSubjectAgreement(env, parsed);
     // §13.2 FIRST among the semantic gates, and deliberately ahead of the command's own class,
     // contract, and args: whether this instance is the addressee at all is settled before
@@ -410,6 +425,8 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   // Everything from here to the publish is synchronous, so the route's final decision on the reply
   // is taken in the same step that puts it on the wire.
   if (steps.finalReply) reply = steps.finalReply(reply);
+  // A sealed command's refusal carries only its fixed reason, whatever raised it (SPEC 13.22).
+  if (seal) reply = sealReply(seal, reply);
   // Replacing a reply that cannot be serialized or published changes nothing about whether the
   // command ran, so each replacement below keeps the outcome the replaced reply stated, and a
   // success states `executed`.
@@ -420,7 +437,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   } catch (err) {
     // A non-serializable payload or refusal detail (cycle, BigInt) must not silently drop the reply.
     const fallback: EndpointReply = { v: 1, id: reply.id, ok: false, error: { code: "internal", message: `the reply does not serialize: ${(err as Error).message}`, ...(outcome !== undefined ? { outcome } : {}) } };
-    bytes = enc.encode(JSON.stringify(fallback));
+    bytes = enc.encode(JSON.stringify(seal ? sealReply(seal, fallback) : fallback));
   }
   if (steps.mayReply?.() === false) return;
   const replySubject = steps.replySubject(parsed);
@@ -444,7 +461,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
         ? `the broker's payload limit is too small: the serialized reply is ${bytes.length} bytes and the broker's max_payload is ${limit}; a reply that cannot be published is refused loudly, never dropped`
         : `the serialized reply is ${bytes.length} bytes and the broker refused it (${(err as Error)?.message ?? String(err)}); a reply that cannot be published is refused loudly, never dropped`, ...(outcome !== undefined ? { outcome } : {}) },
     };
-    nc.publish(replySubject, enc.encode(JSON.stringify(refused)));
+    nc.publish(replySubject, enc.encode(JSON.stringify(seal ? sealReply(seal, refused) : refused)));
   }
 }
 
@@ -858,34 +875,20 @@ export interface EpPrincipalServeHandle {
   stop(): Promise<void>;
 }
 
-/**
- * Serve a principal's own command set on the principal route (SPEC 13.21), on one connection.
- * `Endpoint.servePrincipal` is the entry point an agent uses: it requires a lifecycle UID, re-binds
- * on every replaced connection and owns the presence field.
+/** The table {@link servePrincipalRoute} serves, built and checked against the cluster before the
+ *  route subscribes.
  *
- * The cluster is a core constant, not a registration: construction parses it and refuses a command
- * that declares no `authorities`, one that is not ephemeral, one with a governed trait (this route
- * has no governed gate), and a set of defs that is not exactly the cluster's commands with compiled
- * contracts equal to the declared digests. `describe` is built here: it answers the cluster inline,
- * the same answer for every caller, and admits every authority word.
- *
- * The subscription is this process's own head with no queue group. Each request runs the shared
- * pipeline: a head that is not this process is dropped with no reply, the subject's authority word
- * MUST be one the command declares (`permission-denied`), and the reply goes to the subject derived
- * from this process and the parsed caller, never to a transport reply field.
- *
- * Stopping aborts every handler's `signal` and waits for each handler in flight until its request's
- * `deadlineMs` has passed since the request arrived, and no longer: the caller has stopped waiting
- * by then. The route refuses a `deadlineMs` over 30 s, so stop waits at most 30 s. A reply that comes
- * later is dropped.
- */
-export function servePrincipalRoute(
-  nc: NatsConnection,
-  space: string,
+ *  The cluster is a core constant, not a registration: this parses it and refuses a command that
+ *  declares no `authorities`, one that is not ephemeral, one with a governed trait (the route has no
+ *  governed gate), and a set of defs that is not exactly the cluster's commands with compiled
+ *  contracts equal to the declared digests. `describe` is built here: it answers the cluster inline,
+ *  the same answer for every caller, and admits every authority word. Every disagreement between the
+ *  declaration and the defs is a construction bug and throws, so the live route below holds a table
+ *  it can trust. */
+function principalServeTable(
   self: EpPrincipal,
   serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
-): EpPrincipalServeHandle {
-  const filter = epPrincipalServeFilter(space, serve.endpoint, self);
+): { byCommand: Map<string, PrincipalDef>; legacyNative: PrincipalDef | undefined } {
   const cluster = parseClusterDocument(serve.cluster);
   const declared = new Map(cluster.commands.map((c) => [c.name, c]));
   for (const c of cluster.commands) {
@@ -942,8 +945,17 @@ export function servePrincipalRoute(
     authorities: new Set(EP_PRINCIPAL_AUTHORITIES),
     handler: () => answer,
   });
-  const byCommand = new Map(defs.map((d) => [d.command, d]));
-  const legacyNative = legacyNativeControls(defs, serve.endpoint, cluster);
+  return { byCommand: new Map(defs.map((d) => [d.command, d])), legacyNative: legacyNativeControls(defs, serve.endpoint, cluster) };
+}
+
+export function servePrincipalRoute(
+  nc: NatsConnection,
+  space: string,
+  self: EpPrincipal,
+  serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
+): EpPrincipalServeHandle {
+  const filter = epPrincipalServeFilter(space, serve.endpoint, self);
+  const { byCommand, legacyNative } = principalServeTable(self, serve);
 
   const steps: RouteSteps<ParsedEpPrincipalRequest, EpPrincipalServeContext, PrincipalDef> = {
     parse: (subject) => {

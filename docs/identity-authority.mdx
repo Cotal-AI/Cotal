@@ -173,8 +173,11 @@ only `registry` `endpoints`, its reply row, and the read of its own accepted row
 callout an `agent` connection and an unissued `manager-caller` view get one, with the bearer's
 expiry as its horizon. In a space where `see` is activated, an `agent` connection's generation also
 carries the registry's `resolve` form, and the `manager-caller` view is unchanged
-([SPEC §13.7](../SPEC.md#137-contracts-and-discovery)). Current credentials keep the revision 1
-listing grants. The evidence records the credential's complete ceiling. The accepted row's
+([SPEC §13.7](../SPEC.md#137-contracts-and-discovery)). The `resolve` grant replaces the wildcard
+class `describe` grant alongside five reserved class `describe` grants on the credential's original
+caller rail. The user-mode deployer gets only the reserved `describe` grants in place of its
+wildcard. Current mints keep the existing grants because no production path selects activation.
+The evidence records the credential's complete ceiling. The accepted row's
 token is derived from the connection's inbox name and that expiry, so the client finds the row
 without being handed a token. If a row already exists under that token, the callout reuses its
 generation only for the same caller, a generation that is still live and an identical ceiling;
@@ -186,7 +189,8 @@ same bearer. The owner, actor and lifecycle stay the same.
 
 The registry's `resolve` engine starts with the same disclosure read. It checks the current
 publish permissions from the space authority separately. The two sets must permit the same
-request subject for a command to count as callable. The answer does not authorize an invocation.
+request subject for a command to count as callable. For a reserved name, the recorded ceiling alone
+decides which instances are covered. The answer does not authorize an invocation.
 
 The discovery decision reader uses receipts for the current creation of the space. The latest
 revision decides, including a legacy Stop at revision zero. An empty, readable receipt history

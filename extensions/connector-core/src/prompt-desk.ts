@@ -42,6 +42,11 @@ export const PROMPT_SETTLE_MS = Object.freeze({ min: 1000, max: 24 * 60 * 60 * 1
 
 // ---- the adapter's interface ------------------------------------------------------------------
 
+/** Who may read and answer the desk's prompts. A personally connected conversation serves them to
+ *  caller authority `owner` only; a launched agent also to a `grant` caller. The code path that
+ *  builds the agent decides, never the wire. */
+export type PromptAnswerers = "owner" | "owner-or-grant";
+
 export interface PromptSpec {
   /** Set once and never changed: the digest covers all of it. */
   content: PromptContent;
@@ -371,7 +376,7 @@ class Desk implements ServedPromptDesk {
   /** The adapter's logger. A logger that throws stops no step and no close. */
   private readonly warn: (msg: string) => void;
 
-  constructor(private readonly ep: CotalEndpoint, warn: (msg: string) => void) {
+  constructor(private readonly ep: CotalEndpoint, warn: (msg: string) => void, private readonly answerers: PromptAnswerers = "owner-or-grant") {
     this.warn = (msg) => {
       try {
         warn(msg);
@@ -616,7 +621,15 @@ class Desk implements ServedPromptDesk {
     return { ...h.base, state: h.state };
   }
 
+  /** A personally connected conversation serves its prompts to the owner only. The caller's
+   *  authority comes from the request subject, which the broker admitted. */
+  private admit(ctx: EpPrincipalServeContext): void {
+    if (this.answerers === "owner" && ctx.authority !== "owner")
+      throw refused("permission-denied", "prompts of a personally connected conversation are owner-only");
+  }
+
   private list(ctx: EpPrincipalServeContext): PromptsOutput {
+    this.admit(ctx);
     const open: PromptSummary[] = [];
     for (const h of this.held.values()) if (h.state.kind !== "closed") open.push(this.summary(h));
     const closed = this.closedOrder.map((id) => this.summary(this.held.get(id)!));
@@ -625,6 +638,7 @@ class Desk implements ServedPromptDesk {
   }
 
   private read(ctx: EpPrincipalServeContext): { prompt: AgentPrompt } {
+    this.admit(ctx);
     const { id } = ctx.request.args as { id: string };
     const h = this.held.get(id);
     if (h === undefined) throw refused("not-found", `prompt ${id} is not known to this runtime`);
@@ -635,6 +649,7 @@ class Desk implements ServedPromptDesk {
   }
 
   private answer(ctx: EpPrincipalServeContext): { state: PromptState } | Promise<{ state: PromptState }> {
+    this.admit(ctx);
     const got = this.run(() => this.decide(ctx));
     return got instanceof Promise ? got.then((state) => ({ state })) : { state: got };
   }
@@ -752,6 +767,6 @@ function answerFingerprint(a: PromptAnswerInput, caller: EpCaller): string {
   });
 }
 
-export function createPromptDesk(ep: CotalEndpoint, warn: (msg: string) => void): ServedPromptDesk {
-  return new Desk(ep, warn);
+export function createPromptDesk(ep: CotalEndpoint, warn: (msg: string) => void, answerers?: PromptAnswerers): ServedPromptDesk {
+  return new Desk(ep, warn, answerers);
 }

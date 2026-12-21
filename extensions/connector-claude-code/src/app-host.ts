@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_ENDPOINT_TOOLS, GATEWAY_TOOLS, JsonlFileSource, NATIVE_GATEWAY_TOOLS, MeshAgent, NameTaken, personalAgentOptions, TURN_IMAGES_TOOL, TurnImageStore, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
@@ -101,6 +101,7 @@ interface Watch {
   name: string;
   space?: string;
   selection?: ConversationSelection;
+  suggest?: boolean;
   args: string[];
   approval: ConversationApprovalPending;
   timer?: NodeJS.Timeout;
@@ -170,46 +171,17 @@ function identityCall(o: AppHostOptions, args: string[]): Promise<Reply> {
   });
 }
 
-export function createAppHost(o: AppHostOptions): AppHost {
-  const held = new Map<string, Held>();
-  const bindings = new Map<string, NativeBinding>();
-  const pending = new Map<string, string>();
-  const watches = new Map<string, Watch>();
-  let compactions: { connectionId: string; detach: () => void } | undefined;
-  const detachCompactions = (connectionId: string): void => {
-    if (compactions?.connectionId !== connectionId) return;
-    compactions.detach();
-    compactions = undefined;
-  };
-  // A native refusal notice carries no server text. Reading its approval handle returns this
-  // saved explanation without issuing another request or asking for another approval.
-  const refusals = new Map<string, { name: string; id: string; error: string }>();
-  const watch = o.watch ?? WATCH;
-  let opening: Promise<unknown> = Promise.resolve();
-  /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
-  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = opening.then(fn);
-    opening = next.catch(() => {});
-    return next;
-  };
-  let reaping: Promise<void> | undefined;
-  let reapAgain = false;
-  let reapSpace: string | undefined;
-  const plumbing = (args: string[]) => identityCall(o, args);
-  const retire = async (dir?: string): Promise<void> => {
-    if (!dir) return;
-    const reply = await plumbing(["retire", "--dir", dir]);
-    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "identity retirement is unconfirmed");
-  };
-  // Retiring other conversations' dead identities runs after a connection and never delays one. A
-  // request made while a run is in flight starts one more run when it ends.
-  const reap = (space?: string): void => {
-    if (reaping) { reapAgain = true; reapSpace = space; return; }
-    reaping = plumbing(["reap", ...(space === undefined ? [] : ["--space", space])]).then(() => {}, () => {}).finally(() => {
-      reaping = undefined;
-      if (reapAgain) { reapAgain = false; const next = reapSpace; reapSpace = undefined; reap(next); }
-    });
-  };
+/** A bound session's pending approval request: replay it against the saved record until it is
+ *  decided, expires, or the session ends. `stopWatch` and `startWatch` are this host's own
+ *  interface into it; `tell` and `replay` stay internal to how a watch is driven. */
+function createApprovalWatch(
+  o: AppHostOptions,
+  watches: Map<string, Watch>,
+  refusals: Map<string, { name: string; id: string; error: string }>,
+  serial: <T>(fn: () => Promise<T>) => Promise<T>,
+  plumbing: (args: string[]) => Promise<Reply>,
+  watch: typeof WATCH,
+): { stopWatch: (session: string) => Watch | undefined; startWatch: (session: string, request: Omit<Watch, "stopped">) => void } {
   const stopWatch = (session: string): Watch | undefined => {
     const w = watches.get(session);
     if (!w) return undefined;
@@ -268,6 +240,50 @@ export function createAppHost(o: AppHostOptions): AppHost {
     w.timer = setTimeout(() => replay(session, w), watch.pollMs);
     w.timer.unref();
   };
+  return { stopWatch, startWatch };
+}
+
+export function createAppHost(o: AppHostOptions): AppHost {
+  const held = new Map<string, Held>();
+  const bindings = new Map<string, NativeBinding>();
+  const pending = new Map<string, string>();
+  const watches = new Map<string, Watch>();
+  let compactions: { connectionId: string; detach: () => void } | undefined;
+  const detachCompactions = (connectionId: string): void => {
+    if (compactions?.connectionId !== connectionId) return;
+    compactions.detach();
+    compactions = undefined;
+  };
+  // A native refusal notice carries no server text. Reading its approval handle returns this
+  // saved explanation without issuing another request or asking for another approval.
+  const refusals = new Map<string, { name: string; id: string; error: string }>();
+  const watch = o.watch ?? WATCH;
+  let opening: Promise<unknown> = Promise.resolve();
+  /** Every CLI provision runs alone: a replay and a `cotal_connect` for one session share a record lock. */
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = opening.then(fn);
+    opening = next.catch(() => {});
+    return next;
+  };
+  let reaping: Promise<void> | undefined;
+  let reapAgain = false;
+  let reapSpace: string | undefined;
+  const plumbing = (args: string[]) => identityCall(o, args);
+  const retire = async (dir?: string): Promise<void> => {
+    if (!dir) return;
+    const reply = await plumbing(["retire", "--dir", dir]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "identity retirement is unconfirmed");
+  };
+  // Retiring other conversations' dead identities runs after a connection and never delays one. A
+  // request made while a run is in flight starts one more run when it ends.
+  const reap = (space?: string): void => {
+    if (reaping) { reapAgain = true; reapSpace = space; return; }
+    reaping = plumbing(["reap", ...(space === undefined ? [] : ["--space", space])]).then(() => {}, () => {}).finally(() => {
+      reaping = undefined;
+      if (reapAgain) { reapAgain = false; const next = reapSpace; reapSpace = undefined; reap(next); }
+    });
+  };
+  const { stopWatch, startWatch } = createApprovalWatch(o, watches, refusals, serial, plumbing, watch);
   /** Serve this conversation's tool permissions on a control endpoint of its own, which only this
    *  session's hook can read the key of. The desk is read when a permission opens and again when
    *  its answer arrives, so a connection stopped, retired or re-bound in between answers nothing. */
@@ -282,12 +298,13 @@ export function createAppHost(o: AppHostOptions): AppHost {
       const desk = h.conn.agent.prompts;
       return desk ? { id: h.conn.id, desk } : undefined;
     };
-    const server = await serveLinkedPrompts({ session: binding.session, transcript: binding.path, space, name: label, live, warn, ...(images ? { images } : {}) });
+    const server = await serveLinkedPrompts({ session: binding.session, transcript: binding.path, space, name: label, live, warn, ...(images ? { images } : {}),
+      claudeVersion: () => o.commands?.claudeVersion?.() });
     const current = held.get(id);
     if (current && !current.closing) current.prompts = server;
     else server.close();
   };
-  const open = async (name: string, context?: string, selection?: ConversationSelection, approvalId?: string, space?: string): Promise<GatewayConnection> => {
+  const open = async (name: string, context?: string, selection?: ConversationSelection, approvalId?: string, space?: string, suggest = false): Promise<GatewayConnection> => {
     // The native hook binds this conversation before the connect call. It does not put the session
     // into the call's arguments: a host that blocks a hook for changing tool input would refuse the
     // first connect. One bound session is this server's conversation. More than one is not a guess.
@@ -308,7 +325,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
     // Fill only omitted choices from this session's matching watch; the full comparison below still applies.
     if (approvalId !== undefined && watched) {
       space ??= watched.space;
-      selection ??= watched.selection;
+      // A call naming a selection is compared whole. One that names none resumes the request as it was made.
+      if (selection === undefined && watched.selection !== undefined) { selection = watched.selection; suggest = watched.suggest === true; }
     }
     const prior = context ? [...held].find(([, h]) => h.session === context) : undefined;
     if (prior && !prior[1].stopped) throw new Error("this native conversation already has a connection; disconnect it before connecting again");
@@ -321,7 +339,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       pending.delete(context!);
     }
     const args = ["provision", "--require-approval", "--name", name, ...(space === undefined ? [] : ["--space", space]), ...(binding ? ["--session", binding.session, "--events"] : []),
-      ...(selection ? ["--selection", JSON.stringify(selection)] : [])];
+      ...(selection ? ["--selection", JSON.stringify(selection)] : []), ...(suggest ? ["--suggest"] : [])];
     if (watched && JSON.stringify(watched.args) !== JSON.stringify(args)) {
       if (approvalId !== undefined)
         throw new Error("approval_id resumes only the unchanged request; omit it to replace the pending name or permissions");
@@ -337,7 +355,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (!reply.ok) {
       if (reply.pending) {
         // A bound session can be told the decision, so the host follows the request for it.
-        if (binding) startWatch(binding.session, { name, args, space, selection, approval: reply.approval, watchOnly: reply.watchOnly });
+        if (binding) startWatch(binding.session, { name, args, space, selection, suggest, approval: reply.approval, watchOnly: reply.watchOnly });
         throw new ApprovalRequired({ requestId: reply.requestId, approval: reply.approval, proposed: reply.proposed }, space, reply.error);
       }
       if ((reply.refused || reply.retryable === false) && binding) stopWatch(binding.session);
@@ -363,7 +381,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       // conversation reads them with `cotal_turn_images` on this connection alone.
       const images = o.commands ? new TurnImageStore() : undefined;
       agent = new MeshAgent(config, env, {
-        withholdProcessCwd: true,
+        ...personalAgentOptions(),
         ...(o.commands ? { commands: claudeSessionCommands({
           env, armed: eventPlaneArmed(config, env), warn, feed: () => o.commands, agent: () => agent!,
           interrupting: () => hooks?.interrupting(agent!), publishes: () => plane?.events !== undefined, openTurn: () => plane?.openTurn(),
@@ -438,7 +456,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
   };
   return {
     account: () => "local",
-    open: (_account, name, context, selection, approvalId, space) => serial(() => open(name, context, selection, approvalId, space)),
+    open: (_account, name, context, selection, approvalId, space, suggest) => serial(() => open(name, context, selection, approvalId, space, suggest)),
     async find(_account, id) {
       const h = held.get(id);
       if (h?.stopped) throw new Error(h.closing ? "This conversation is disconnecting from the mesh." : unfinished(id, h.unfinished ?? "it was interrupted"));

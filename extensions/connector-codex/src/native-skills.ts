@@ -43,15 +43,18 @@ export function skillSwitch(host: () => SkillSwitchHost) {
 
   return {
     act,
-    /** Record the skills one extensions read listed, by the row id each was read as, and offer each
-     *  skill row the switch to the state it is not in. */
-    listed(rows: NativeExtensionRow[], listedSkills: ReadonlyMap<string, ListedSkill>): void {
+    /** Offer each skill row one extensions read listed the switch to the state it is not in. The
+     *  skill lookup, by the row id each was read as, changes only through the returned commit, which
+     *  runs once the lane admits the page. */
+    listed(rows: NativeExtensionRow[], listedSkills: ReadonlyMap<string, ListedSkill>): () => void {
+      const next = new Map<string, ListedSkill>();
       for (const row of rows) {
         const skill = listedSkills.get(row.id);
         if (row.category !== "skill" || !skill) continue;
-        skills.set(row.id, skill);
+        next.set(row.id, skill);
         row.actions = [{ action: skill.enabled ? "extension-disable" : "extension-enable", availability: "enabled" }];
       }
+      return () => { for (const [id, skill] of next) skills.set(id, skill); };
     },
   };
 }

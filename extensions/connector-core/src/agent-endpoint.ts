@@ -4,15 +4,17 @@
  * commands, so this module is the one owner of that serve.
  */
 import { setImmediate as yieldToLoop } from "node:timers/promises";
-import { AGENT_CONTRACTS, type CotalEndpoint, type FirstCommand, type SetModelOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type CotalEndpoint, type FirstCommand, type McpConsent, type SetModelOutput } from "@cotal-ai/core";
 import { createCommandLane, FIRST_COMMAND_READY_MS, servedCommands, type CommandDispatcher, type CommandQueue } from "./agent-commands.js";
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
-import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "./prompt-desk.js";
+import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptAnswerers, type PromptDesk } from "./prompt-desk.js";
 import { steerHandler, steerLaneFor } from "./agent-steer.js";
 import type { SteerAttachment } from "./steer-lane.js";
+import { sessionSteerHandler, sessionSteerLaneFor } from "./agent-session-steer.js";
+import type { SessionSteerAttachment } from "./session-steer-lane.js";
 import { optionHandlers, optionLaneFor } from "./agent-options.js";
-import { nativeHandlers, nativeLaneFor } from "./agent-native.js";
+import { mcpHandlers, mcpLaneFor, nativeHandlers, nativeLaneFor } from "./agent-native.js";
 import { createSentStore, type SentReports } from "./sent-store.js";
 
 export interface AgentEndpoint {
@@ -63,6 +65,18 @@ function cardHold(dispatcher: CommandDispatcher | undefined, show: () => void): 
   };
 }
 
+/** The steer attachment the serve's handler reads, bound once the serve is accepted. Before that it
+ *  serves nothing. */
+function lateSteer(current: () => SteerAttachment | undefined): SteerAttachment {
+  return {
+    served: () => current()?.served() ?? false,
+    reach: () => current()?.reach(),
+    as: () => current()?.as(),
+    steer: (req, budget, signal) => current()!.steer(req, budget, signal),
+    detach: () => current()?.detach(),
+  };
+}
+
 // Each getter compiles and caches one command's validators. Share the cold pass so concurrent
 // opens leave room for I/O between commands and none can register a partial table.
 let contractsReady: Promise<void> | undefined;
@@ -86,7 +100,11 @@ async function prepareContracts(): Promise<void> {
  * puts the model and variant an owner's `set-model` switched the harness to on the agent's card;
  * without it the card takes them as they are. `policed` names the role whose `modelPolicy` the agent launched under, and then every
  * `set-model` is refused. `authed` says the seat's connection authenticates its owner; only then does
- * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22).
+ * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22). `promptAnswerers`
+ * `"owner"` serves the prompt commands to caller authority `owner` only, for a personally connected
+ * conversation; the default also serves a `grant` caller. MCP changes are served only while it is
+ * authenticated and the endpoint's live connection is protected (TLS on the socket, or a loopback
+ * server), read on each request.
  *
  * Rejects without a lifecycle UID, when the broker refuses the subscription (a credential minted
  * before the rows existed), and when the connection's
@@ -97,9 +115,10 @@ async function prepareContracts(): Promise<void> {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean; promptAnswerers?: PromptAnswerers; mcpConsent?: McpConsent },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
+  if (opts.dispatcher?.steer && opts.dispatcher.sessionSteer) throw new TypeError("a connector serves at most one of steer and session-steer");
   await (contractsReady ??= prepareContracts());
   const max = ep.maxPayload;
   if (max < PROMPT_DESK_MIN_MAX_PAYLOAD)
@@ -109,7 +128,7 @@ export async function openAgentEndpoint(
       opts.warn(msg);
     } catch { /* a logger that throws stops nothing */ }
   };
-  const desk = createPromptDesk(ep, warn);
+  const desk = createPromptDesk(ep, warn, opts.promptAnswerers);
   let showSent = (): void => {};
   // A store opened again under this runtime starts above every `seq` an earlier one used, and records
   // each step, so a reader never sees a lower counter for one runtime (SPEC 13.22).
@@ -138,21 +157,25 @@ export async function openAgentEndpoint(
   // owner, so an open mesh answers every revision 11 command `unimplemented`.
   let onNative = (): void => {};
   const native = nativeLaneFor(ep.runtimeId, { warn });
+  // MCP changes carry definitions in clear, so they are served only over a protected connection too.
+  const mcp = mcpLaneFor(ep.runtimeId, native, { warn, consent: opts.mcpConsent ?? "off" });
   let steer: SteerAttachment | undefined;
-  const steerFor: SteerAttachment = {
-    served: () => steer?.served() ?? false,
-    reach: () => steer?.reach(),
-    as: () => steer?.as(),
-    steer: (req, budget, signal) => steer!.steer(req, budget, signal),
-    detach: () => steer?.detach(),
-  };
+  const steerFor = lateSteer(() => steer);
+  // The session-steer lane is the runtime's too, with its own keys and slot, and serves only where the
+  // connection authenticates the owner.
+  const sessionSteerLane = sessionSteerLaneFor(ep.runtimeId, warn);
+  let sessionSteer: SessionSteerAttachment | undefined;
   const serve = ep.servePrincipal({ handlers: [
     ...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, model.choices,
-    ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native),
+    ...store.handlers, steerHandler(steerFor), sessionSteerHandler(() => sessionSteer ?? sessionSteerLane.attach(undefined, authed)),
+    ...optionHandlers(options), ...nativeHandlers(native), ...mcpHandlers(mcp),
   ] });
   steer = steerLane.attach(opts.dispatcher?.steer, store.serves ? store : undefined);
+  sessionSteer = sessionSteerLane.attach(opts.dispatcher?.sessionSteer, authed);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
+  // The live connection decides, read on each request: a reconnect can move it to another server.
+  const detachMcp = mcp.attach(opts.dispatcher?.mcp, () => authed && ep.connectionProtected());
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
@@ -163,9 +186,11 @@ export async function openAgentEndpoint(
       // The native flags and the native counter go out in one presence record (SPEC §6), so no reader
       // sees the flag without its counter or a counter beside a false flag.
       const nativeFlagsNow = native.flags();
-      const reach = steerFor.reach();
-      const steerAs = steerFor.as();
-      ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...(reach ? { steerReach: reach } : {}), ...(steerAs ? { steerAs } : {}), ...options.flags(), ...nativeFlagsNow },
+      const sessionSteered = sessionSteer?.served() === true;
+      const reach = sessionSteered ? sessionSteer?.reach() : steerFor.reach();
+      const steerAs = sessionSteered ? sessionSteer?.as() : steerFor.as();
+      ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher, lane.closed() !== undefined), sent: store.serves, steer: steerFor.served(), ...(opts.dispatcher?.sessionSteer ? { sessionSteer: sessionSteered } : {}),
+        ...(reach ? { steerReach: reach } : {}), ...(steerAs ? { steerAs } : {}), ...options.flags(), ...nativeFlagsNow },
         nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
     }
     // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
@@ -183,15 +208,19 @@ export async function openAgentEndpoint(
     if (closing || !store.serves) return;
     ep.setSentPresence(store.presence()).catch((e) => warn(`presence does not show the read-back store: ${(e as Error).message}`));
   };
+  lane.onClosed(showServed);
   showServed();
   showSent();
   opts.dispatcher?.watch?.(showServed);
+  opts.dispatcher?.sessionSteer?.watch?.(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     hold.stop();
     ep.off("transport", onTransport);
     steerFor.detach();
+    sessionSteer?.detach();
     detachOptions();
     detachNative();
+    detachMcp();
     desk.close();
     lane.close();
     naming.close();

@@ -25,7 +25,7 @@ import { SignJWT, decodeJwt, generateKeyPair } from "jose";
 import type { CryptoKey } from "jose";
 import {
   chatStream,
-  spacePrefix, mintLifecycleUid, mintSessionId } from "@cotal-ai/core";
+  spacePrefix, mintLifecycleUid, mintSessionId, mintGeneration, permissionsFor, type MintOpts, type Profile } from "@cotal-ai/core";
 // One lifecycle for the smoke's minted agent grants (SPEC 13.1: grants are lifecycle-keyed).
 const smokeUid = mintLifecycleUid();
 import {
@@ -183,6 +183,28 @@ const forManagerView = calloutPermissions(
   },
 );
 type Perms = { sub?: { allow?: string[] }; pub?: { allow?: string[] } };
+{
+  const listing = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 600), acceptedToken: "a".repeat(32) };
+  const principal = { owner: OWNER, actor: "cli", connId: CONN, readerId: READER, lifecycleUid: smokeUid };
+  const project = calloutPermissions(
+    () => ({ allowPublish: ["general"], allowSubscribe: ["general"], lifecycleUid: smokeUid, scope: rowScope }),
+    async () => {}, undefined, undefined, undefined,
+    async ({ mint, seeActivation }) => {
+      if (seeActivation !== "not-activated") throw new Error("production callout must be dormant");
+      return mint(listing);
+    },
+  );
+  const cases: Array<[UserTokenView | undefined, string[], Profile, MintOpts]> = [
+    [undefined, ["spawn"], "agent", { allowPublish: ["general"], allowSubscribe: ["general"], capabilities: ["spawn"], listing }],
+    ["deployer", ["spawn"], "deployer", { controlTier: "privileged" }],
+    ["manager-caller", ["spawn"], "manager-caller", { capabilities: ["spawn"], lifecycleUid: smokeUid, managerInstanceId: MANAGER_IID, listing }],
+    ["channel-purger", ["admin"], "channel-purger", { listing }],
+  ];
+  for (const [view, scope, profile, opts] of cases) {
+    const bytes = JSON.stringify(await project(tok(view, scope), CONN, READER));
+    check(`${profile} callout retains the incumbent permission bytes`, bytes === JSON.stringify(permissionsFor(profile, SPACE, principal, opts)));
+  }
+}
 {
   const manager = await forManagerView(tok("manager-caller", ["spawn"]), CONN, READER) as Perms;
   const pub = manager.pub?.allow ?? [];

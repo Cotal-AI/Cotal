@@ -3,8 +3,8 @@
     "total": 1273,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
-    "command-ack": 25,
-    "non-render/control": 1028
+    "command-ack": 26,
+    "non-render/control": 1027
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -231,6 +231,13 @@
       "class": "non-render/control"
     },
     {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "derived-output",
+      "anchor": "pauseAnswerCandidate(this.config, endpoint, command, args, opts)",
+      "class": "non-render/control",
+      "rationale": "Decides whether this endpoint call is the answer to a pending pause before the turn store is polled; a routing decision that renders nothing."
+    },
+    {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "status-token",
       "anchor": "ry {\n      if (prev !== \"working\" && status === \"working\"",
@@ -336,7 +343,7 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
-      "anchor": "`${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}`",
+      "anchor": "`${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}${rosterDescription(p.card.description)}`",
       "class": "honest-text",
       "rationale": "Textual presence status; the cited output assertion or checked renderer makes working progress uncertainty explicit.",
       "proof": {
@@ -479,6 +486,13 @@
       "anchor": "`  resume inventory: ${join(root, \".cotal\", \"maintenance\", \"v1\", resume.file)}`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/down-preserve.ts",
+      "kind": "derived-output",
+      "anchor": "preflightRetriedDestination(root, mesh.space, resume, attemptId)",
+      "class": "non-render/control",
+      "rationale": "Preflights the retried preservation destination before the re-prepared inventory; a path and lock check, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/ext.ts",
@@ -1322,7 +1336,7 @@
     {
       "path": "implementations/cli/src/lib/seat-restore.ts",
       "kind": "derived-output",
-      "anchor": "`seat ${seat.name}: the restored tree reports a different status than the checkpoint recorded\\n  recorded: ${JSON.stringify(seat.checkpoint.repository.status)}\\n  restored: ${JSON.stringify(status)}`",
+      "anchor": "`seat ${seat.name}: the restored tree reports a different status than the checkpoint recorded\\n  recorded: ${JSON.stringify(repository.status)}\\n  restored: ${JSON.stringify(status)}`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
     },
@@ -1454,7 +1468,7 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
-      "anchor": "captureSeatCheckpoints(root, mesh.space, resume, seatCheckpointDir(root, attemptId), sessionStores)",
+      "anchor": "captureSeatCheckpoints(root, mesh.space, attemptId, resume, seatCheckpointDir(root, attemptId), sessionStores)",
       "class": "non-render/control",
       "rationale": "Teardown control flow: snapshots seat state before stopping components; not a rendered status."
     },
@@ -1657,7 +1671,7 @@
     {
       "path": "implementations/cli/src/lib/seat-restore.ts",
       "kind": "derived-output",
-      "anchor": "JSON.stringify(seat.checkpoint.repository.status)",
+      "anchor": "JSON.stringify(repository.status)",
       "class": "non-render/control",
       "rationale": "Persistence payload: serializes the git status string into a checkpoint file; no terminal or DOM rendering."
     },
@@ -4132,7 +4146,7 @@
     {
       "path": "implementations/cli/src/commands/whoami.ts",
       "kind": "status-token",
-      "anchor": " text: \"unknown\", tone: \"waiting\" } : g === \"all\" ? \"all\"",
+      "anchor": " text: \"unknown\", tone: \"waiting\" } : g === \"all\" ? wildc",
       "class": "non-render/control"
     },
     {
@@ -6451,14 +6465,14 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "checkDiscoveryDocument(response)",
+      "anchor": "  const checked = await checkDiscoveryDocument(response);\n          if (checked.",
       "class": "non-render/control",
       "rationale": "Validates an HTTP discovery response before accepting original registration pins; response status is transport evidence, not agent presence."
     },
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "trust(original)",
+      "anchor": " };\n                if (trust(original) === record.trust) {\n   ",
       "class": "non-render/control",
       "rationale": "Hashes the reconstructed original registration and adopts it only when it matches saved trust; this is an authority comparison without rendered text."
     },
@@ -6549,14 +6563,14 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "trust(current)",
+      "anchor": "vailable || !current || trust(current) === record.trust) throw",
       "class": "non-render/control",
       "rationale": "Compares the current registration with saved trust after unavailable retirement to decide whether to retain state separately or rethrow; nothing is rendered."
     },
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "    const infra = await getSpaceAuth(store, target.space);\n      if (!infra) thro",
+      "anchor": "getSpaceAuth(store, target.space)",
       "class": "non-render/control",
       "rationale": "Loads the exact space's local authority for conversation retirement and refuses if it is absent; it reads auth state rather than rendering peer presence."
     },
@@ -7729,23 +7743,16 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "lected.status !== 0 || !isAbsolute(root) || /[\\r\\n]/.test(root))",
+      "anchor": "lected.status !== 0 || !isAbsolute(root) || /[\\r\\n]/.test(root) ",
       "class": "non-render/control",
       "rationale": "Recovery validates the npm root path using a child process exit status, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "|| !isAbsolute(root) || /[\\r\\n]/.test(root)) throw new Error(\"canno",
+      "anchor": "|| !isAbsolute(root) || /[\\r\\n]/.test(root) ? undefined : root;\n}\n\n",
       "class": "non-render/control",
       "rationale": "Recovery rejects malformed npm root output before installation; this regular expression handles paths, not presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.claimGlobalUpdate(root)",
-      "class": "non-render/control",
-      "rationale": "Recovery claims installation mutation custody for a validated npm root, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/update.ts",
@@ -7760,69 +7767,6 @@
       "anchor": "process.exit(status)",
       "class": "non-render/control",
       "rationale": "A JSON follow that failed during setup exits with its command status after writing its records, not an agent presence or activity state."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "          const entry = rt.verifyGlobalEntry(root, version);\n          if (realpath",
-      "class": "non-render/control",
-      "rationale": "Paused recovery verifies the installed package entry and version before executing it, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "realpathSync(entry)",
-      "class": "non-render/control",
-      "rationale": "Paused recovery compares canonical executable paths to bind repair authority, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.spawnGlobal(root, \"reconcile\", rt.nodePath, [entry, \"update\"], env, true)",
-      "class": "non-render/control",
-      "rationale": "Paused recovery launches the verified reconciliation child under global install custody, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": " !== 0) throw new Error(failure(reconciled));\n          if (!startu",
-      "class": "non-render/control",
-      "rationale": "Paused recovery formats a failed reconciliation process result as an error, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.spawnGlobal(root, \"install\", \"npm\", [\"install\", \"-g\", ...(prefix ? [\"--prefix\", prefix] : []), `cotal-ai@${record.previous}`], rt.env, true)",
-      "class": "non-render/control",
-      "rationale": "Interrupted recovery starts the npm reinstall process for the recorded previous package, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": " !== 0) throw new Error(failure(installed));\n          entry = rt.",
-      "class": "non-render/control",
-      "rationale": "Interrupted recovery converts the installer process exit status into a failure diagnostic, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.verifyGlobalEntry(root, record.previous)",
-      "class": "non-render/control",
-      "rationale": "Interrupted recovery verifies the previous installed executable and release before launch, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": "rt.spawnGlobal(root, \"reconcile\", rt.nodePath, [entry, \"update\"], env, !isWaitingRestore(record))",
-      "class": "non-render/control",
-      "rationale": "Interrupted recovery executes the verified previous generation's reconciliation child, not peer presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/update.ts",
-      "kind": "derived-output",
-      "anchor": " !== 0) throw new Error(failure(reconciled));\n        if (!startup ",
-      "class": "non-render/control",
-      "rationale": "Interrupted recovery checks reconciliation exit status before discarding its snapshot, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/update.ts",
@@ -8995,7 +8939,7 @@
     {
       "path": "extensions/connector-core/src/turn-now-keys.ts",
       "kind": "status-token",
-      "anchor": "Promise<\"interrupted\" | \"idle\">;\n    try { asked = Pro",
+      "anchor": "Promise<\"interrupted\" | \"idle\">;\n  try { asked = Promi",
       "class": "non-render/control",
       "rationale": "The outcome of stopping the running turn for turn-now ('idle': no turn was running), not a presence state; nothing renders it."
     },
@@ -9023,9 +8967,65 @@
     {
       "path": "extensions/connector-core/src/turn-now-keys.ts",
       "kind": "status-token",
-      "anchor": "pped> = Promise.resolve(\"idle\");\n    if (handle !== un",
+      "anchor": "resolve<TurnNowStopped>(\"idle\")\n      : new Promise<Tu",
       "class": "non-render/control",
       "rationale": "The outcome of stopping the running turn for turn-now ('idle': no turn was running), not a presence state; nothing renders it."
+    },
+    {
+      "path": "extensions/connector-core/src/personal-host.ts",
+      "kind": "derived-output",
+      "anchor": "tell(thread, w, status)",
+      "class": "command-ack",
+      "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "status-token",
+      "anchor": "string\" ? found.state : \"idle\";\n      return state ===",
+      "class": "non-render/control",
+      "rationale": "Reads a Manager ps row's own status word for the cutover's idle gate; the token drives a boolean and is never rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "status-token",
+      "anchor": "\n      return state === \"idle\" || state === \"ready\" ||",
+      "class": "non-render/control",
+      "rationale": "Compares that Manager ps status word with the states a hold may be placed from; a control comparison that renders nothing."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-legacy-cutover-live.ts",
+      "kind": "derived-output",
+      "anchor": "buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch)",
+      "class": "non-render/control",
+      "rationale": "Builds the live cutover's dependency bundle from the resolved Manager and control target; construction, not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/seed/verify.ts",
+      "kind": "derived-output",
+      "anchor": "`cannot read npm pack file list (${res.error?.message ?? `exit ${String(res.status)}`})`",
+      "class": "non-render/control",
+      "rationale": "Converts an npm pack process failure into a seed verification diagnostic; a child process result, not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/seed/verify.ts",
+      "kind": "derived-output",
+      "anchor": "`exit ${String(res.status)}`",
+      "class": "non-render/control",
+      "rationale": "Formats the npm pack child's exit status for that diagnostic; a process exit code, not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/seed/verify.ts",
+      "kind": "derived-output",
+      "anchor": "String(res.status)",
+      "class": "non-render/control",
+      "rationale": "Stringifies the npm pack child's exit status for that diagnostic; a process exit code, not peer presence."
+    },
+    {
+      "path": "packages/workspace/src/control/seats-outside-custody.ts",
+      "kind": "derived-output",
+      "anchor": "Array.isArray(agents)",
+      "class": "non-render/control",
+      "rationale": "Guards the Manager's own stop-impact list before it is read, so an unreadable list is reported as unknown rather than as no seats."
     }
   ]
 }

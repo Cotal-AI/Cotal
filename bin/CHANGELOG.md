@@ -1,5 +1,103 @@
 # cotal-ai
 
+## 0.214.0
+
+### Patch Changes
+
+- Updated dependencies [51ed929]
+- Updated dependencies [987541f]
+  - @cotal-ai/connector-core@0.214.0
+  - @cotal-ai/core@0.214.0
+  - @cotal-ai/cli@0.214.0
+  - @cotal-ai/manager@0.214.0
+  - @cotal-ai/auth@0.214.0
+  - @cotal-ai/delivery@0.214.0
+  - @cotal-ai/registry@0.214.0
+  - @cotal-ai/runtime@0.214.0
+  - @cotal-ai/owner-session@0.214.0
+  - @cotal-ai/workspace@0.214.0
+  - @cotal-ai/seat@0.214.0
+
+## 0.213.2
+
+### Patch Changes
+
+- Updated dependencies [f1b7f41]
+- Updated dependencies [d72df61]
+  - @cotal-ai/core@0.213.2
+  - @cotal-ai/connector-core@0.213.2
+  - @cotal-ai/auth@0.213.2
+  - @cotal-ai/cli@0.213.2
+  - @cotal-ai/delivery@0.213.2
+  - @cotal-ai/manager@0.213.2
+  - @cotal-ai/registry@0.213.2
+  - @cotal-ai/runtime@0.213.2
+  - @cotal-ai/owner-session@0.213.2
+  - @cotal-ai/workspace@0.213.2
+  - @cotal-ai/seat@0.213.2
+
+## 0.213.1
+
+### Patch Changes
+
+- Updated dependencies [384f3c5]
+- Updated dependencies [39bc23e]
+- Updated dependencies [8f5e1a6]
+  - @cotal-ai/manager@0.213.1
+  - @cotal-ai/core@0.213.1
+  - @cotal-ai/connector-core@0.213.1
+  - @cotal-ai/auth@0.213.1
+  - @cotal-ai/cli@0.213.1
+  - @cotal-ai/delivery@0.213.1
+  - @cotal-ai/registry@0.213.1
+  - @cotal-ai/runtime@0.213.1
+  - @cotal-ai/owner-session@0.213.1
+  - @cotal-ai/workspace@0.213.1
+  - @cotal-ai/seat@0.213.1
+
+## 0.213.0
+
+### Patch Changes
+
+- eabfac8: Restoring an interrupted update after the installer replaced the installed package now refreshes the restored descriptor for the new manifest, so the updater no longer locks out with "its recorded launch route changed". A timestamp-only touch of `package.json` also keeps a healthy retained selection on macOS.
+- Updated dependencies [19f280f]
+- Updated dependencies [dac9ca7]
+- Updated dependencies [04b545b]
+- Updated dependencies [8f95890]
+- Updated dependencies [45a5a0b]
+- Updated dependencies [f8873a2]
+  - @cotal-ai/auth@0.213.0
+  - @cotal-ai/core@0.213.0
+  - @cotal-ai/connector-core@0.213.0
+  - @cotal-ai/cli@0.213.0
+  - @cotal-ai/manager@0.213.0
+  - @cotal-ai/delivery@0.213.0
+  - @cotal-ai/registry@0.213.0
+  - @cotal-ai/runtime@0.213.0
+  - @cotal-ai/owner-session@0.213.0
+  - @cotal-ai/workspace@0.213.0
+  - @cotal-ai/seat@0.213.0
+
+## 0.212.0
+
+### Patch Changes
+
+- Updated dependencies [beeea77]
+- Updated dependencies [1a9cc3c]
+- Updated dependencies [6fef5ff]
+- Updated dependencies [05252ef]
+  - @cotal-ai/core@0.212.0
+  - @cotal-ai/connector-core@0.212.0
+  - @cotal-ai/registry@0.212.0
+  - @cotal-ai/auth@0.212.0
+  - @cotal-ai/manager@0.212.0
+  - @cotal-ai/cli@0.212.0
+  - @cotal-ai/delivery@0.212.0
+  - @cotal-ai/runtime@0.212.0
+  - @cotal-ai/owner-session@0.212.0
+  - @cotal-ai/workspace@0.212.0
+  - @cotal-ai/seat@0.212.0
+
 ## 0.211.3
 
 ### Patch Changes

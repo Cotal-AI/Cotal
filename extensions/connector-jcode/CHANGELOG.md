@@ -1,5 +1,35 @@
 # @cotal-ai/connector-jcode
 
+## 0.214.0
+
+No changes in this release.
+
+## 0.213.2
+
+### Patch Changes
+
+- 5e25311: Serve a directed message that arrives while a Jcode seat is still starting up. The queue fallback
+  was armed only for ambient arrivals, so a DM reaching a seat whose native session was already busy
+  took the idle-drive branch, found the host not yet initialized, and then waited for an unrelated
+  later event: measured at 30 seconds and at 60 seconds against a 50 ms steer for a message arriving
+  after startup. Every automatic arrival now arms the level-triggered server, which returns at once
+  when nothing is owed.
+
+## 0.213.1
+
+No changes in this release.
+
+## 0.213.0
+
+### Patch Changes
+
+- 503ccf6: Jcode keeps your next turn queued while the terminal is working. The seat recognizes the terminal's provider request even when Jcode sends no busy status.
+- 458a347: Jcode now reports a failed terminal turn as a failure even when the session never showed as busy. The connector uses the session's explicit failure signal when closing the run.
+
+## 0.212.0
+
+No changes in this release.
+
 ## 0.211.3
 
 No changes in this release.

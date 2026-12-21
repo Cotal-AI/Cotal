@@ -15,6 +15,7 @@ import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.j
 import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachineConnectionVersion, waitForHostedGeneration, waitForInstalledDaemonGeneration } from "./update-generation.js";
+import { whileWorkerSwitches } from "./update-switch-wait.js";
 import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
@@ -370,7 +371,7 @@ async function preflightUpdateReplacement(): Promise<void> {
 
 async function restartHostedGeneration(paths: DaemonPaths, expectedVersion: string, hosted: boolean): Promise<boolean> {
   if (hosted) {
-    try { await managerViaDaemon({ paths }, { op: "managers-prepare-restart" }); }
+    try { await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart" })); }
     catch (error) {
       if (!(error instanceof CommandFailure) || error.native?.code !== "GENERATION_PENDING") throw error;
       console.log(error.remedy ?? error.message);
@@ -578,7 +579,7 @@ const composed: Command = { ...command, async run(args) {
     const paths = daemonPaths();
     const daemon = hold ? await observeUpdateDaemon(paths) : undefined;
     if (hold) releaseWorkflowHold = () => releaseConsentHold(paths, daemon);
-    const reason = await pendingHostedWorkflow(paths, hold);
+    const reason = await whileWorkerSwitches(paths, () => pendingHostedWorkflow(paths, hold));
     if (hold) assertUpdateDaemon(daemon, paths);
     if (reason) deferActivation(reason);
     return reason;
@@ -650,7 +651,7 @@ const composed: Command = { ...command, async run(args) {
           try {
             const reply = await queryDaemon({ paths });
             if (!reply.ok) throw new Error("daemon status unavailable for ambiguous update repair");
-            await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
+            await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart" }));
             repairService = paths;
           } catch (error) {
             if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") throw error;
@@ -785,7 +786,7 @@ const composed: Command = { ...command, async run(args) {
       if (!restoring && admission.disposition === "deferred" && !isWorkflowUpdateWait(admission.reason) && linuxUpdateStopConsent(args.values["stop-agents"]))
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", admission.reason);
       if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
-        await managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true });
+        await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true }));
       targetAdmissionChecked = true;
       return async () => {};
     }
@@ -795,7 +796,7 @@ const composed: Command = { ...command, async run(args) {
     }
     try {
       if (restoring) { if (!await prepareRestoreFence(paths)) return async () => {}; }
-      else await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
+      else await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart" }));
     }
     catch (error) {
       if (restoring) throw error;
@@ -892,7 +893,7 @@ const composed: Command = { ...command, async run(args) {
       if (recovery.phase === "restoring" && !evidence?.prepared) {
         // Restart ownership belongs to a daemon generation. Restoration cannot reuse a dead
         // generation's fence, so the current host must independently fence and confirm zero seats.
-        await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
+        await whileWorkerSwitches(paths, () => managerViaDaemon({ paths }, { op: "managers-prepare-restart" }));
         recoveryFence = true;
         observed = await queryDaemon({ paths });
         evidence = observed.ok ? observed.result.update?.restartEvidence : undefined;
@@ -930,7 +931,7 @@ const composed: Command = { ...command, async run(args) {
     hostedSpaces = active.map((manager) => manager.space);
     if (!active.length && (!reconcileDaemonObserved || process.platform !== "linux" || typeof flags.creds === "string"))
       return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
-    const workflow = active.length ? await pendingHostedWorkflow(daemonPaths()) : undefined;
+    const workflow = active.length ? await whileWorkerSwitches(daemonPaths(), () => pendingHostedWorkflow(daemonPaths())) : undefined;
     if (workflow) return deferForWorkflow(workflow, standaloneReconcile, deferActivation);
     const blockedAgents: { space: string; describe: string; stop(): Promise<void> }[] = [];
     if (standaloneReconcile && !activationObserved && process.env.COTAL_INSTALL_RECONCILE !== "1" &&
