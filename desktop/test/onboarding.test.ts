@@ -1154,19 +1154,19 @@ test("a Linux package with its system updater offers Update and starts nothing u
   } finally { a.dom.window.close(); }
 });
 
-// The Linux summary follows the switch. The update view carries its own copy of the policy, so after a switch the window
-// confirms, it reads the view again with app_update_check { manual: false }, which on Linux returns the updater's view and
-// starts no check (src-tauri/src/updater.rs app_update_check). Predictions, with 0.214.1 available:
-//  - off to on, confirmed: the summary reads "Cotal 0.214.1 is available.", with 0 checks and 1 view read;
+// The Linux summary follows the switch. The summary reads the policy from the update view's own copy, so once the updater
+// confirms a switch, the window writes the confirmed policy into that copy. It reads nothing more: no check and no view read.
+// Predictions, with 0.214.1 available:
+//  - off to on, confirmed: the summary reads "Cotal 0.214.1 is available.", with 0 checks and 0 view reads;
 //  - on to off, confirmed: it reads "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic
-//    updates will stay off.", with 0 checks and 1 view read;
+//    updates will stay off.", with 0 checks and 0 view reads;
 //  - control: off to on, not confirmed: the summary stays "Cotal 0.214.1 is available. Updating now requires administrator
 //    approval. Automatic updates will stay off.", with 0 checks and 0 view reads.
 const LINUX_AVAILABLE = "Cotal 0.214.1 is available.";
 const LINUX_AVAILABLE_OFF = "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic updates will stay off.";
 for (const [label, from, to, confirmed, summary, reads] of [
-  ["off to on", "off", "on", true, LINUX_AVAILABLE, 1],
-  ["on to off", "on", "off", true, LINUX_AVAILABLE_OFF, 1],
+  ["off to on", "off", "on", true, LINUX_AVAILABLE, 0],
+  ["on to off", "on", "off", true, LINUX_AVAILABLE_OFF, 0],
   ["off to on, not confirmed (control)", "off", "on", false, LINUX_AVAILABLE_OFF, 0],
 ] as const) {
   test(`the Linux update summary follows the automatic-updates switch: ${label}`, async () => {
