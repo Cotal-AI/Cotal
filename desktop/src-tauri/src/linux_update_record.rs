@@ -132,7 +132,7 @@ impl Run {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnitAnswer { Read { active_state: String, invocation_id: String }, Failed }
 
-/// A run that has not ended, reconciled against its unit (v8 §9, the shared `reconcile` cases).
+/// What a run's own unit says about it (v8 §9, the shared `reconcile` cases).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reconciled { InProgress, Unconfirmed, StoppedBeforeInstall, DidNotRun, Unknown }
 
