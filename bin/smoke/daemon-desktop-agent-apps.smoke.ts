@@ -30,8 +30,8 @@
  *      attempt answers `completed` with it, and the row reads signed in. The control in the same cell, on a fresh attempt
  *      still held, answers `cancelled` and its login is gone, as in C1. COUNT `sign_in_cancel_completed
  *      reply=completed attempt_matches=1 row=signed-in control_reply=cancelled control_left=0`;
- *  C7: one sign-in held in the service, and a cancel naming a well-formed 22-character attempt the service never started. It
- *      answers `not-found` with that attempt, and the held sign-in's login is alive. The control in the same cell, a cancel
+ *  C7: one sign-in held in the service, and a cancel naming a fixed well-formed 22-character attempt this cell never received.
+ *      It answers `not-found` with that attempt, and the held sign-in's login is alive. The control in the same cell, a cancel
  *      naming the held sign-in's own attempt, answers `cancelled` and its login is gone. COUNT
  *      `sign_in_cancel_not_found reply=not-found attempt_matches=1 held_alive=1 control_reply=cancelled control_left=0`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
@@ -320,7 +320,7 @@ async function signInCancelCells() {
       check(reply.result?.outcome === "completed" && reply.result.attempt === attempt && row === "signed-in" && control.result?.outcome === "cancelled" && controlLeft === 0,
         `C6: ${JSON.stringify({ reply, row, control })}`);
     }
-    // C7: a cancel naming a well-formed attempt the service never started.
+    // C7: a cancel naming a fixed well-formed attempt this cell never received.
     {
       const held = heldSignIn(target, "c7");
       const { pid, attempt } = await held.started();
