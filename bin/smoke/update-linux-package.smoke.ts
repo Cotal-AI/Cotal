@@ -411,7 +411,8 @@ try {
     if (unproven.status === null || alreadyActive.status === null) notReached(names.r7, "the run did not end");
     else cell(names.r7, starts(unproven) === 0 && unprovenInstalling === 0 && unproven.status === 3 && unproven.output.includes(UNCONFIRMED)
       && !unproven.output.includes(READY)
-      && starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY));
+      && starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY)
+      && !alreadyActive.output.includes(UNCONFIRMED));
   }
 
   const stateCells: [keyof typeof names, Extra, readonly { readonly name: string; readonly text: string }[], (r: Run) => boolean][] = [
