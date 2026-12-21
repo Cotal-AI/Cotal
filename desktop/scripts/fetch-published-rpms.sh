@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Copy the RPM packages an earlier publication already put in the bucket, for build-linux-repository.sh to keep:
 #   fetch-published-rpms.sh <new-output-directory> <package.rpm>...
-# For each package, the bucket is listed under rpm/<arch>/<file name> as JSON, and jq compares each listed key with that
-# key as a whole string. The package is absent only when the listing succeeds and names no object with exactly that key;
-# it is fetched when it does. Any failed listing, unreadable answer or failed fetch stops the run with the bucket's
-# message and leaves no partial file. Reads only; needs jq, list and read access, and no signing material.
+# For each package, the bucket is listed under rpm/<arch>/<file name> as JSON. Only two answers are read: null, which is an
+# empty listing, and a list of names, which jq compares with that key as whole strings. The package is absent when the
+# answer is null or a list without exactly that key, and fetched when the list names it. Any other answer, a failed listing
+# or a failed fetch stops the run with the bucket's message and leaves no partial file. Reads only; needs jq, list and
+# read access, and no signing material.
 set -euo pipefail
 export LC_ALL=C
 
@@ -29,7 +30,8 @@ trap 'rm -f -- "$partial" "$err"' EXIT
 s3() { aws --endpoint-url "$endpoint" s3api "$@"; }
 
 # Absence is read from the listing, never from error text, which can quote any error code. The listing is JSON because a
-# key may hold a tab or a newline, which the text output uses as separators.
+# key may hold a tab or a newline, which the text output uses as separators. Any other shape of answer is no proof of
+# absence, so it stops the run.
 for package in "$@"; do
   [[ -f $package && $package == *.rpm ]] || fail "Not an RPM package: $package"
   key=rpm/$(rpm -qp --queryformat '%{ARCH}' "$package")/${package##*/}
@@ -37,7 +39,10 @@ for package in "$@"; do
     cat "$err" >&2
     fail "Could not list $key in the bucket."
   fi
-  answer=$(jq -r --arg key "$key" 'if any(.[]?; . == $key) then "present" else "absent" end' <<< "$listing" 2> "$err") || answer=
+  answer=$(jq -r --arg key "$key" '
+    if . == null then "absent"
+    elif type == "array" and all(.[]; type == "string") then (if any(.[]; . == $key) then "present" else "absent" end)
+    else "unreadable" end' <<< "$listing" 2> "$err") || answer=
   case $answer in
     present) ;;
     absent) printf 'The bucket holds no %s.\n' "$key"; continue ;;
