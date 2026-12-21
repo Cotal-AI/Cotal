@@ -42,6 +42,22 @@
  *      cancelled. The control in the same cell, with a 60 s limit, aborts first: the run reports cancelled and not timed out.
  *      One check, so the file's total goes from 241 to 242. COUNT
  *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 abort_before_close=1 control_timed_out=0 control_cancelled=1`.
+ *  run() also keeps the login's own exit as a thing that stopped it, so a cancel or time limit after that exit, and before the
+ *  close, does not take the stop as its own. C9, C10 and C11 add one check each, so the file's total goes from 242 to 245.
+ *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes a marker file just before it exits,
+ *      and exits 3. The signal is aborted 200 ms after the marker is seen, so the exit has arrived, and before the close, with a
+ *      60 s limit: the run reports
+ *      code 3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted: the run reports
+ *      cancelled. COUNT
+ *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 marker_before_abort=1 abort_before_close=1 control_cancelled=1`;
+ *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in, before the close: the run reports
+ *      code 0 and not timed out. The control in the same cell is C8's looping login with the same limit: the run reports timed
+ *      out. COUNT `own_exit_before_time_limit code=0 timed_out=0 limit_before_close=1 control_timed_out=1`;
+ *  C11: a running service's `agent-apps`, read through the bridge. The stand-in `claude`'s `--version` prints
+ *      `9.8.7 (Claude Code)` and exits 0 while a grandchild in its own session holds its output for about 11 s, past the 10 s
+ *      limit of the service's version read. The list shows Claude Code at version 9.8.7. The control in the same read, a stand-in
+ *      `codex` whose `--version` prints `codex-cli 0.1.0` and is still running at the limit, shows no version. COUNT
+ *      `own_exit_version_held management=service version=9.8.7 control_version=none`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
