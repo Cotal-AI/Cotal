@@ -157,8 +157,8 @@
  *      check of a newer, unheld candidate ends newer-available, and every decision the stand-in saw was asked in C.
  *  W95 RED: an rpm install that goes through makes five dnf calls (the version read, the lookup, the decision before the
  *      download, the download, and the decision again before the install), counted from the stand-in's own record of each call
- *      it was invoked for. Every one names a logdir, and that logdir is the folder the call ran in: a fresh folder under /tmp,
- *      the run's own, gone once the run ends. A call with no logdir would write DNF5's log to /var/log as root.
+ *      it was invoked for. Every one names the run's own folder as its logdir: the folder the call ran in, a fresh one under
+ *      /tmp, gone once the run ends. This rig has no real DNF5, so whether DNF5 honours the option is not shown here.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -515,7 +515,7 @@ const names = {
   w92: "with an unresolved earlier install and the newest version installed, a plain install refuses unresolved",
   w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
   w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
-  w95: "rpm: every dnf call of an install, the version read included, writes its log to the run's own folder",
+  w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
 };
 
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
