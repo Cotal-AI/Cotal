@@ -584,4 +584,19 @@ mod tests {
         println!("{} rows read", rows.len());
         assert_eq!(rows.len(), 2);
     }
+
+    /// A legacy receipt has no changed field, so naming busy proves nothing: it reads with no reason, as an unknown legacy reason
+    /// does. Control: the same receipt naming install keeps it.
+    #[test]
+    fn a_legacy_busy_receipt_is_not_trusted_as_busy() {
+        let rows = [("busy", None), ("install", Some("install"))];
+        for (reason, want) in rows {
+            let state = state();
+            put(&state, "receipt.json", &legacy(WINDOW, "0.207.0", "failed", Some(reason)));
+            let (view, _) = read(&state);
+            assert_eq!((view.phase, view.reason.as_deref()), ("failed", want), "{reason}");
+        }
+        println!("{} rows read", rows.len());
+        assert_eq!(rows.len(), 2);
+    }
 }
