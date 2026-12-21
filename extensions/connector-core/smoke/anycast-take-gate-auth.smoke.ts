@@ -934,30 +934,31 @@ try {
   const ackedNc = (acked.agent.ep as unknown as { consumers: { taskPull: { nc: { publish(...a: unknown[]): void } } } }).consumers.taskPull.nc;
   const realAckedPublish = ackedNc.publish.bind(ackedNc);
   const ACK_DELAY_MS = 600;
-  let ackHeldAt: number | undefined;
+  let acksHeld = 0;
+  let acksLanded = 0;
   ackedNc.publish = (...a: unknown[]) => {
     if (!String(a[0]).startsWith("$JS.ACK.")) return realAckedPublish(...a);
-    ackHeldAt ??= Date.now();
-    setTimeout(() => realAckedPublish(...a), ACK_DELAY_MS);
+    acksHeld++;
+    setTimeout(() => { acksLanded++; realAckedPublish(...a); }, ACK_DELAY_MS);
   };
   const jsm23 = await jetstreamManager(provNc);
   await sender.agent.ep.anycastAttributed("ackedrole", "shown while its ack is on the way");
   await until(() => ackedSignals.length === 1 || undefined, 8000);
   const read23 = await ackedCall("cotal_inbox");
   const counted23 = await acked.agent.ep.roleQueue.taskPending();
+  const landedBefore23 = acksLanded;
   const ackPending23 = (await jsm23.consumers.info(taskStream(space), taskDurable("ackedrole"))).num_ack_pending;
-  const sampledAt23 = Date.now();
+  const landedAfter23 = acksLanded;
   await sleep(ACK_DELAY_MS + 1500);
   check(
     "23a a read that showed a request leaves none counted as waiting, though its ack has not reached the broker",
     read23.text.includes("shown while its ack is on the way") && counted23 === 0 && ackedSignals.length === 1,
     { counted23, signals: ackedSignals.length, text: read23.text.slice(0, 120) },
   );
-  const heldFor23 = ackHeldAt === undefined ? undefined : sampledAt23 - ackHeldAt;
   check(
-    "23b the broker still showed the copy as ack-pending while the delay ran, so the window existed",
-    ackPending23 === 1 && heldFor23 !== undefined && heldFor23 < ACK_DELAY_MS,
-    { ackPending23, heldFor23, delay: ACK_DELAY_MS },
+    "23b the broker still showed the copy as ack-pending while its ack was held back, so the window existed",
+    ackPending23 === 1 && acksHeld >= 1 && landedBefore23 === 0 && landedAfter23 === 0,
+    { ackPending23, acksHeld, landedBefore23, landedAfter23 },
   );
   check("23c once the ack lands nothing waits either", await acked.agent.ep.roleQueue.taskPending() === 0, { pending: await acked.agent.ep.roleQueue.taskPending() });
   // Control: the same read on a holder whose ack is not delayed counts none as waiting and signals once.
