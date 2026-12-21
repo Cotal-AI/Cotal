@@ -183,21 +183,25 @@
  *      creates reads `600 root:root`; runs/ reads 755, the run file 644, last-install.json 644 and last-installed.json 644;
  *  W99: a lock file made 0644 as an earlier worker made it reads `644 root:root` before a check (the control); after the
  *      check, which exits 0 and ends newer-available, it reads `600 root:root` with the same inode number;
+ *  W104: a lock file owned by nobody at 0644 reads `644 nobody:nogroup` before a check, and nobody's open of it exits 0. Root
+ *      makes it inside the container: only root can create a file in the root-owned 0755 state folder, so this models a state
+ *      only root can make. After a check, which exits 0 and ends newer-available, it reads `600 root:root` on the same inode,
+ *      and nobody's open exits 66. W99's root-owned lock is its control;
  * In W100 and W101 a flock stand-in at /usr/sbin/flock, ahead of the real /usr/bin/flock on the worker's own PATH, reads the
  * worker's wait. For a call on fd 9 it first tries `/usr/bin/flock -n 9`: if that takes the lock it logs `free`; otherwise it logs
- * `held`, runs the real call with the worker's own arguments, logs `acquired <epoch ms>` and exits with that call's status. The
- * lock stays with the worker's inherited fd 9 either way. Every other call goes straight to /usr/bin/flock.
+ * `held`, runs the real call with the worker's own arguments, logs `acquired` once it takes the lock and exits with that call's
+ * status. The lock stays with the worker's inherited fd 9 either way. Every other call goes straight to /usr/bin/flock.
  *  W100: on such a 0644 lock nobody's open exits 0 (the control). After one check, nobody's open exits 66, and a second
  *      check exits 0 and ends newer-available, and the stand-in logged `free` for it: its wait found the lock free;
  *  W101 control, a stated limit: nobody opens the 0644 lock and holds it before the change reaches it. A check then narrows the
  *      file (after it, a new nobody open exits 66: the control) but still waits behind that descriptor. The holder's last steps
- *      before it exits copy the check's run file and write their own time in epoch ms to a marker. The copy reads waiting, stage
- *      lock; the stand-in logged `held` for the check (W100's `free` is the other answer); and the check's `acquired` time and
- *      its run's `ended` both come after the marker's time. The check exits 0 and ends newer-available. The narrowing cannot
- *      revoke a descriptor opened before it; the holder's exit ends the wait.
+ *      before it exits copy the check's run file and append `holder-exit` to the stand-in's log. The copy reads waiting, stage
+ *      lock, and the log reads `held`, `holder-exit`, `acquired` in that order, by line: the check waited (W100's `free` is the
+ *      other answer) and took the lock only after the holder's last step. The check exits 0 and ends newer-available. The
+ *      narrowing cannot revoke a descriptor opened before it; the holder's exit ends the wait.
  * The order of the narrowing and the open. A chmod stand-in at /usr/sbin/chmod, ahead of the real /usr/bin/chmod on the worker's
  * own PATH, logs each call whose last argument is the lock, with whether the calling worker then holds a descriptor on the lock
- * (from /proc/<worker>/fd), and runs the real chmod. Predictions, as literals:
+ * (from /proc/<worker>/fd), and runs the real chmod. The chown before each chmod is not logged. Predictions, as literals:
  *  W102: with a 0644 lock left by an earlier worker, a check exits 0 and ends newer-available; the stand-in logged 2 calls on
  *      the lock, the first with no descriptor open and the second with one open; the lock reads `600 root:root` on the same
  *      inode as before;
