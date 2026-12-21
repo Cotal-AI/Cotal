@@ -285,8 +285,8 @@
  *      descriptor open; `lock_bytes=0` afterwards agrees.
  * The worker records its own end before the install stage (bin/smoke/linux-package-worker.predictions.md gives each cell's lines). A
  * stand-in /usr/sbin/flock shortens the worker's own lock wait (STANDIN_FLOCK_WAIT) or fails it (STANDIN_FLOCK_EXIT); a root holder
- * keeps the lock with `flock -x`; a signal goes to the worker's whole process group, as systemd's stop sends it to every process of
- * the unit, with the worker started under setsid:
+ * keeps the lock with `flock -x`; a signal goes to every process in the worker's session, as systemd's stop sends it to every
+ * process of the unit, with the worker started under setsid:
  *  W120: a lock wait that runs out ends failed lock-wait, stage lock, changed no, exit 1; control: the holder lets go in time;
  *  W121: flock failing otherwise ends failed stopped at lock, exit 2; W120's run is its control;
  *  W122: a command failing at check (package-format removed) ends failed stopped at check; control: the file present;
@@ -2067,7 +2067,10 @@ try {
     const value = Number((raw(box, "/run/bg.done") ?? "").trim());
     return Number.isInteger(value) ? value : undefined;
   };
-  const signalGroup = (box: Box, signal: string): boolean => shell(box, `kill -${signal} -- -$(cat /run/bg.pgid)`).status === 0;
+  /** The signal to every process in the worker's session, as systemd's stop sends it to every process of the unit. A process
+   *  group is not enough: timeout(1) moves itself and its command into a group of their own. */
+  const signalGroup = (box: Box, signal: string): boolean => shell(box, `sid=$(cat /run/bg.pgid) && for p in /proc/[0-9]*; do ` +
+    `st=$(cat "$p/stat" 2>/dev/null) || continue; set -- \${st##*) }; [ "$4" = "$sid" ] && kill -${signal} "\${p#/proc/}" 2>/dev/null; done; true`).status === 0;
   const waitingAt = (id: string): string => `grep -qF '"state":"waiting"' ${STATE}/runs/${id}.json 2>/dev/null`;
   const ownEnd = (label: string, exit: number | undefined, file: Record<string, unknown> | undefined, extra = ""): void =>
     console.log(`  COUNT ${label} exit=${exit ?? "none"} outcome=${file?.outcome ?? "none"} code=${file?.code ?? "none"} stage=${file?.stage ?? "none"} changed=${file?.changed ?? "none"}${extra}`);
