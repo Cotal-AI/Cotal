@@ -1,7 +1,7 @@
 /** The desktop bridge's refusal when no service answers: a status read marks installed false only when install's own presence check finds no service. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
@@ -19,7 +19,7 @@ const core = import.meta.resolve("@cotal-ai/core");
 
 type Setup = {
   receipt?: boolean; stoppedByYou?: boolean; unitFile?: boolean; parked?: boolean; unitFolderUnreadable?: boolean;
-  loaded?: boolean; unitReadFails?: boolean;
+  loaded?: boolean; unitReadFails?: boolean; pause?: boolean;
 };
 
 /**
@@ -35,7 +35,8 @@ function home(name: string, setup: Setup): { paths: DaemonPaths; home: string; u
   for (const folder of [state, unitFolder, join(dir, "native")]) mkdirSync(folder, { recursive: true, mode: 0o700 });
   const unit = daemonUnitName(dir), unitPath = join(unitFolder, unit);
   writeFileSync(join(dir, "context.json"), JSON.stringify({ home: dir, config, calls: join(dir, "calls.jsonl"),
-    units: setup.unitReadFails ? [] : [unit], recordLoadState: true, ...(setup.loaded ? {} : { observeMissingUnit: true }) }), { mode: 0o600 });
+    units: setup.unitReadFails ? [] : [unit], recordLoadState: true, ...(setup.loaded ? {} : { observeMissingUnit: true }),
+    ...(setup.pause ? { pauseLoadState: join(dir, "pause") } : {}) }), { mode: 0o600 });
   writeFileSync(join(dir, "native", "systemctl"), `#!${process.execPath}\n${fixture}`, { mode: 0o700 });
   if (setup.receipt) writeReceipt({ state }, { v: 1, unit, unitPath, unitSha256: "0".repeat(64), installedAt: "2026-12-01T00:00:00.000Z" });
   if (setup.stoppedByYou) writeFileSync(join(state, "service-stopped-by-you"), "stopped\n", { mode: 0o600 });
@@ -43,6 +44,48 @@ function home(name: string, setup: Setup): { paths: DaemonPaths; home: string; u
   if (setup.parked) writeFileSync(join(state, "service-startup-recovery.json"), "{}\n", { mode: 0o600 });
   const runtime = join(dir, "rt");
   return { paths: { dir: runtime, socket: join(runtime, "daemon.sock"), state, lock: join(state, "daemon.lock") }, home: dir, unitFolder };
+}
+
+/**
+ * A second process for a paused row, started before the bridge's read. The bridge's LoadState read blocks this process, so the
+ * second one acts on its own: once the read is waiting, it does `act` (take a lock with the shipped acquireLock, and write the
+ * unit file and the receipt), optionally releases the lock, and then lets the read answer. It holds anything it still holds until
+ * it is stopped.
+ */
+function during(target: { home: string }, act: { lock?: string; writeUnit?: string; writeReceipt?: string; release?: boolean }): ChildProcess {
+  const pause = join(target.home, "pause");
+  const receipt = act.writeReceipt === undefined ? undefined
+    : JSON.stringify({ v: 1, unit: daemonUnitName(target.home), unitPath: act.writeUnit ?? "", unitSha256: "0".repeat(64), installedAt: "2026-12-01T00:00:00.000Z" });
+  const script = `
+    import { existsSync, writeFileSync } from "node:fs";
+    const { acquireLock } = await import(${JSON.stringify(core)});
+    const until = Date.now() + 2500;
+    while (!existsSync(${JSON.stringify(`${pause}.waiting`)})) { if (Date.now() > until) process.exit(3); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); }
+    const held = ${act.lock ? `acquireLock(${JSON.stringify(act.lock)}, { waitMs: 0 })` : "undefined"};
+    ${act.writeUnit ? `writeFileSync(${JSON.stringify(act.writeUnit)}, "[Unit]\\n", { mode: 0o600 });` : ""}
+    ${act.writeReceipt ? `writeFileSync(${JSON.stringify(act.writeReceipt)}, ${JSON.stringify(`${receipt}
+`)}, { mode: 0o600 });` : ""}
+    ${act.release ? "held?.release();" : ""}
+    writeFileSync(${JSON.stringify(`${pause}.go`)}, "go\\n");
+    console.log("done");
+    setInterval(() => {}, 1000);`;
+  return spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "inherit"] });
+}
+
+/** Whether the second process finished its part: it prints "done" once it has let the read answer. */
+async function finished(child: ChildProcess): Promise<boolean> {
+  return await new Promise<boolean>(resolve => {
+    let text = "";
+    child.stdout!.on("data", chunk => { text += String(chunk); if (text.includes("done")) resolve(true); });
+    child.once("exit", () => resolve(text.includes("done")));
+    setTimeout(() => resolve(text.includes("done")), 3000);
+  });
+}
+
+/** A lock file's identity, so a cell can tell it was left alone: absent, or the same inode and modification time. */
+function lockMark(path: string): string {
+  const stat = statSync(path, { throwIfNoEntry: false });
+  return stat ? `${stat.ino}:${stat.mtimeMs}` : "absent";
 }
 
 /** A child process that takes `path` with the shipped acquireLock and holds it until it is killed. Resolves once the lock is held. */
@@ -123,6 +166,29 @@ try {
   const staleLeft = existsSync(recoveryLock);
   const recoveryStale = await ask({ op: "status" }, recoveryHome);
   const recoveryStaleReads = loadStates(recoveryHome).slice(recoveryHeldReads.length);
+
+  // The paused rows: the LoadState read waits while a second process changes the state, then answers not-found.
+  const pausedRow = async (name: string, act: (state: string, unitPath: string) => Parameters<typeof during>[1]) => {
+    const target = home(name, { pause: true });
+    const child = during(target, act(target.paths.state, join(target.unitFolder, daemonUnitName(target.home))));
+    const done = finished(child);
+    const reply = await ask({ op: "status" }, target);
+    const ran = await done;
+    await stop(child);
+    return { reply, ran, reads: loadStates(target) };
+  };
+  const installHolding = await pausedRow("concurrent-install-holding", (state, unitPath) => ({ lock: join(state, "service-repair.lock"), writeUnit: unitPath, writeReceipt: join(state, "service-unit.json") }));
+  const installReleased = await pausedRow("concurrent-install-released", (state, unitPath) => ({ lock: join(state, "service-repair.lock"), writeUnit: unitPath, writeReceipt: join(state, "service-unit.json"), release: true }));
+  const recoveryDuring = await pausedRow("recovery-lock-during-read", state => ({ lock: join(state, "service-startup-recovery.lock") }));
+  const quietHome = home("paused-nothing-changes", { pause: true });
+  const quietLocks = [join(quietHome.paths.state, "service-repair.lock"), join(quietHome.paths.state, "service-startup-recovery.lock")];
+  const quietBefore = quietLocks.map(lockMark);
+  const quietChild = during(quietHome, {});
+  const quietDone = finished(quietChild);
+  const quiet = await ask({ op: "status" }, quietHome);
+  const quietRan = await quietDone;
+  await stop(quietChild);
+  const quietAfter = quietLocks.map(lockMark);
   const rows = [
     ["status_no_receipt", notRunning(absent, { installed: false }) && same(loadStates(noneHome), ["not-found"])
       && absent.message === "The background service is not running on this computer. Choose Start service to set it up and start it."],
@@ -137,20 +203,30 @@ try {
     ["load_state_read_fails", notRunning(readFails, undefined) && same(loadStates(readFailsHome), ["failed"])],
     ["recovery_lock_held", notRunning(recoveryHeld, undefined) && same(recoveryHeldReads, [])],
     ["recovery_lock_stale", staleLeft && notRunning(recoveryStale, { installed: false }) && same(recoveryStaleReads, ["not-found"])],
+    ["concurrent_install_holding", installHolding.ran && notRunning(installHolding.reply, undefined) && same(installHolding.reads, ["not-found"])],
+    ["concurrent_install_released", installReleased.ran && notRunning(installReleased.reply, undefined) && same(installReleased.reads, ["not-found"])],
+    ["recovery_lock_during_read", recoveryDuring.ran && notRunning(recoveryDuring.reply, undefined) && same(recoveryDuring.reads, ["not-found"])],
+    ["paused_read_nothing_changes", quietRan && notRunning(quiet, { installed: false }) && same(loadStates(quietHome), ["not-found"])],
+    ["no_lock_file_touched", same(quietBefore, ["absent", "absent"]) && same(quietAfter, quietBefore)],
   ] as const;
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
   console.log(`  COUNT bridge_no_service rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
   for (const [label, reply] of [["status_no_receipt", absent], ["status_receipt", installed], ["status_stopped_by_you", byYou], ["target_unresolved", unresolved],
     ["name_no_receipt", named], ["unit_present", unitPresent], ["parked_receipt", parked], ["unit_folder_unreadable", folderUnreadable], ["unit_loaded", loaded],
-    ["repair_lock_held", repairHeld], ["load_state_read_fails", readFails], ["recovery_lock_held", recoveryHeld], ["recovery_lock_stale", recoveryStale]] as const) {
+    ["repair_lock_held", repairHeld], ["load_state_read_fails", readFails], ["recovery_lock_held", recoveryHeld], ["recovery_lock_stale", recoveryStale],
+    ["concurrent_install_holding", installHolding.reply], ["concurrent_install_released", installReleased.reply], ["recovery_lock_during_read", recoveryDuring.reply],
+    ["paused_read_nothing_changes", quiet]] as const) {
     console.log(`  ${label}: ${JSON.stringify(reply)}`);
   }
   console.log(`  stale recovery lock file left: ${staleLeft}`);
+  console.log(`  PAUSED ran holding=${installHolding.ran} released=${installReleased.ran} recovery=${recoveryDuring.ran} quiet=${quietRan}; quiet locks before=${quietBefore.join(",")} after=${quietAfter.join(",")}`);
   for (const [label, reads] of [["status_no_receipt", loadStates(noneHome)], ["unit_present", loadStates(unitPresentHome)], ["parked_receipt", loadStates(parkedHome)],
     ["unit_folder_unreadable", loadStates(unreadable)], ["unit_loaded", loadStates(loadedHome)], ["repair_lock_held", loadStates(repairHome)],
-    ["load_state_read_fails", loadStates(readFailsHome)], ["recovery_lock_held", recoveryHeldReads], ["recovery_lock_stale", recoveryStaleReads]] as const) {
+    ["load_state_read_fails", loadStates(readFailsHome)], ["recovery_lock_held", recoveryHeldReads], ["recovery_lock_stale", recoveryStaleReads],
+    ["concurrent_install_holding", installHolding.reads], ["concurrent_install_released", installReleased.reads], ["recovery_lock_during_read", recoveryDuring.reads],
+    ["paused_read_nothing_changes", loadStates(quietHome)]] as const) {
     console.log(`  LOADSTATE ${label} reads=${reads.length}${reads.map(answer => ` ${answer}`).join("")}`);
   }
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 12, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 17, wrong: [] });
   console.log("daemon-desktop-no-service: passed");
 } finally { rmSync(root, { recursive: true, force: true }); }

@@ -84,6 +84,12 @@ if (basename(process.argv[1]) === "loginctl") {
   };
   const requested = args.filter((arg) => arg.startsWith("--property=")).map((arg) => arg.slice(11));
   if (args.includes("--value") && requested.length === 1 && requested[0] === "UnitFileState") operation = "autostart-read";
+  // With `pauseLoadState` naming a file, a LoadState read says it is waiting and waits for the test before it answers, so a cell
+  // can change the state between a caller's checks and its read's answer.
+  if (loadStateOnly && typeof context.pauseLoadState === "string") {
+    writeFileSync(`${context.pauseLoadState}.waiting`, "waiting\n");
+    while (!existsSync(`${context.pauseLoadState}.go`)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
   if (loadStateOnly) { console.log(fields.LoadState); appendFileSync(context.calls, JSON.stringify({ operation, loadState: fields.LoadState }) + "\n"); process.exit(0); }
   else if (args.includes("--value") && requested.length === 1 && requested[0] in fields) console.log(fields[requested[0]]);
   else if (requested.length) { for (const key of requested) if (key in fields) console.log(`${key}=${fields[key]}`); }

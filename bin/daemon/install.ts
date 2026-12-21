@@ -680,28 +680,42 @@ export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daem
 }
 
 /**
- * Read the native registration without creating a unit, including when its receipt was lost. With `observe`, on Linux, it moves
- * nothing: it refuses on a parked receipt instead of restoring it, and while another live process holds the startup-recovery
- * lock, which a recovery can hold with neither receipt in place. A stale recovery lock does not refuse.
+ * Read the native registration without creating a unit, including when its receipt was lost. With `observe`, on Linux, it takes
+ * no lock and changes nothing: it refuses on a parked receipt instead of restoring it, and refuses while another live process
+ * holds the service-repair or startup-recovery lock; a stale lock does not refuse. It makes those checks, and looks for the receipt
+ * and the unit file, both before and after the unit's LoadState read, and answers absent only when both rounds find nothing, so a
+ * service that appears during the read is not missed.
  */
 export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string, observe = false): "absent" | "present" | "unavailable" {
   if (process.platform !== "linux") {
     const plan = planInstall(paths, daemonHome);
     return plan.alreadyInstalled || plan.recovered ? "present" : "absent";
   }
-  assertNoServiceRepair(paths, undefined, observe ? "observe" : false);
-  if (observe) {
-    const recovery = inspectLock(startupRecoveryReceiptLockFile(paths));
-    if (recovery.state === "active" && recovery.owner.pid !== process.pid) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
-  }
   const name = daemonUnitName(daemonHome);
-  const path = join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
-  try { lstatSync(path); return "present"; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  let path: string | undefined;
+  /** One round of checks. It throws a refusal, or answers present when a receipt or the unit file exists. The unit directory is
+   *  asked for once, after the first round's lock checks, as before. */
+  const check = (): "present" | undefined => {
+    assertNoServiceRepair(paths, undefined, observe ? "observe" : false);
+    if (observe) {
+      const recovery = inspectLock(startupRecoveryReceiptLockFile(paths));
+      if (recovery.state === "active" && recovery.owner.pid !== process.pid) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
+      if (lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return "present";
+    }
+    path ??= join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
+    try { lstatSync(path); return "present"; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    return undefined;
+  };
+  const before = check();
+  if (before) return before;
   const observed = nativeRun("systemctl", ["--user", "show", "--no-pager", "--property=LoadState", "--value", name], daemonUserServiceEnv(), 3000);
   if (observed.status !== 0) return "unavailable";
   const load = observed.stdout.trim();
-  return load === "not-found" ? "absent" : load ? "present" : "unavailable";
+  if (load !== "not-found") return load ? "present" : "unavailable";
+  // The second round: anything that appeared or started while the unit was read leaves "absent" unsaid.
+  if (observe) return check() ?? "absent";
+  return "absent";
 }
 
 /** The caller still needs lifetime exclusion. In particular, an installed service whose
