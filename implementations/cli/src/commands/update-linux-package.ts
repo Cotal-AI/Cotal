@@ -188,9 +188,9 @@ function report(presentation: Presentation, mode: PackageUpdateMode, reading: Li
  * Update through the system updater the desktop's Update button uses, and report the run it produced. A check starts the check unit;
  * an update starts the unit the machine's automatic-install setting picks, and none while the setting is unread. The selected unit's
  * own definition is read before any start, and a unit already running is joined rather than started. Only the administrator unit
- * may ask for approval. The start's exit status is not the result: the run record is, attributed by name, read with the
- * last-installed pointer (update-linux-pointer.ts) and the automatic-install setting. Every systemctl read is bounded; one that
- * fails or times out starts nothing. Nothing is written, and none of the CLI's locks is taken.
+ * may ask for approval. The start's exit status is not the result: the run record is, attributed by name, read with both pointers
+ * and the automatic-install setting. Every run file and both pointers go through one bounded read (update-linux-pointer.ts). Every
+ * systemctl read is bounded; one that fails or times out starts nothing. Nothing is written, and none of the CLI's locks is taken.
  */
 export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" | "check", worker: string, presentation: Presentation): void {
   const mode = request === "check" ? "check" : installMode(installPolicy(STATE));

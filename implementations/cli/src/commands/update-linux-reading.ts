@@ -213,7 +213,7 @@ export interface LinuxUpdatePointers {
   readonly policy?: "on" | "off" | "unknown";
 }
 
-/** The reads collectPointers makes: a pointer file by name, and a run's file text by run id (undefined when it does not read). */
+/** The reads collectPointers makes: a pointer file by name, and a run's file text by run id, undefined unless it reads whole. */
 export interface PointerSource {
   pointer(name: "last-install.json" | "last-installed.json"): PointerReading;
   runText(run: string): string | undefined;
