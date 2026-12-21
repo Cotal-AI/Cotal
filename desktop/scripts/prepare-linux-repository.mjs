@@ -28,6 +28,7 @@ const source = 'installers/linux-update';
 const common = {
   [key]: `${stage}/key.asc`,
   '/usr/lib/Cotal/package-update': `${source}/package-update`,
+  '/usr/lib/Cotal/package-update-pre-invoke': `${source}/package-update-pre-invoke`,
   '/usr/lib/systemd/system/cotal-package-update@.service': `${source}/cotal-package-update@.service`,
   '/usr/lib/systemd/system/cotal-package-update.timer': `${source}/cotal-package-update.timer`,
   '/usr/share/polkit-1/rules.d/49-cotal-package-update.rules': `${source}/49-cotal-package-update.rules`,
