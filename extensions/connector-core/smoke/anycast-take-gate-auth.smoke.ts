@@ -936,9 +936,11 @@ try {
   const ACK_DELAY_MS = 600;
   let acksHeld = 0;
   let acksLanded = 0;
+  const ackSubjects23: string[] = [];
   ackedNc.publish = (...a: unknown[]) => {
     if (!String(a[0]).startsWith("$JS.ACK.") || !String(a[0]).includes(`.${taskDurable("ackedrole")}.`)) return realAckedPublish(...a);
     acksHeld++;
+    ackSubjects23.push(String(a[0]));
     setTimeout(() => { acksLanded++; realAckedPublish(...a); }, ACK_DELAY_MS);
   };
   const jsm23 = await jetstreamManager(provNc);
@@ -958,7 +960,7 @@ try {
   check(
     "23b the broker still showed the copy as ack-pending while its ack was held back, so the window existed",
     ackPending23 === 1 && acksHeld > landedBefore23 && acksHeld > landedAfter23,
-    { ackPending23, acksHeld, landedBefore23, landedAfter23 },
+    { ackPending23, acksHeld, landedBefore23, landedAfter23, ackSubjects23 },
   );
   check("23c once the ack lands nothing waits either", await acked.agent.ep.roleQueue.taskPending() === 0, { pending: await acked.agent.ep.roleQueue.taskPending() });
   // Control: the same read on a holder whose ack is not delayed counts none as waiting and signals once.
