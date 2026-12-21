@@ -64,8 +64,7 @@ The run has no terminal. Every row runs under `docker exec` without `-t`, with s
   than cotal.
 - A1: the frontend holder, released 10 s after the command starts. apt waits, then installs.
 - A2: the frontend holder kept past the 20 s timeout. apt exits 100 after about 20 s. The hook never runs, dpkg never runs
-  and cotal is unchanged. The worker's lock pattern matches the output through apt's "Could not get lock … It is held by"
-  waiting lines.
+  and cotal is unchanged.
 - A3, ubuntu only: the inner holder on `/var/lib/dpkg/lock` for 60 s, with the frontend lock free. apt takes the
   frontend lock, waits on the inner one with the same countdown, and exits 100 after about 20 s. Nothing changed.
 - A4: A1 under `setsid -w`, with no controlling terminal and stdin from `/dev/null`. apt still waits.
@@ -97,7 +96,7 @@ Columns: image, row, exit, marker, status, version, list, dpkglog, hooks, second
 | debian | D0 | 2 | absent | ii | 1.0.0 | equal | none | 0 | 0-3 | dpkgmsg=yes;regex=yes |
 | debian | A0 | 0 | present | ii | 1.0.1 | differs | some | 1 | 0-10 | others=0 |
 | debian | A1 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | - |
-| debian | A2 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | regex=yes |
+| debian | A2 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | - |
 | debian | A4 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | - |
 | debian | D1 | 100 | present | ii | 1.0.0 | equal | some | 1 | 0-10 | - |
 | debian | A5a | 0 | present | ii | 1.0.1 | differs | some | 1 | 0-10 | pointer=R;new=absent |
@@ -106,8 +105,8 @@ Columns: image, row, exit, marker, status, version, list, dpkglog, hooks, second
 | ubuntu | D0 | 2 | absent | ii | 1.0.0 | equal | none | 0 | 0-3 | dpkgmsg=yes;regex=yes |
 | ubuntu | A0 | 0 | present | ii | 1.0.1 | differs | some | 1 | 0-10 | others=0 |
 | ubuntu | A1 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | - |
-| ubuntu | A2 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | regex=yes |
-| ubuntu | A3 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | regex=yes |
+| ubuntu | A2 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | - |
+| ubuntu | A3 | 100 | absent | ii | 1.0.0 | equal | none | 0 | 19-28 | - |
 | ubuntu | A4 | 0 | present | ii | 1.0.1 | differs | some | 1 | 9-20 | - |
 | ubuntu | D1 | 100 | present | ii | 1.0.0 | equal | some | 1 | 0-10 | - |
 | ubuntu | A5a | 0 | present | ii | 1.0.1 | differs | some | 1 | 0-10 | pointer=R;new=absent |
@@ -119,6 +118,11 @@ There are 19 rows: 9 on debian and 10 on ubuntu.
 apt's "Waiting for cache lock" line is recorded as seen or not, and is not compared. apt prints it through its progress
 display, and with stdout not a terminal apt runs quiet, so whether the line appears is not a prediction made here. The
 wall time decides whether apt waited.
+
+Whether the worker's lock pattern matches apt's output on a timeout (A2, A3) is also recorded and not compared. apt drops
+each "Could not get lock … It is held by" error between its tries, so its last line may be only "Unable to acquire the
+dpkg frontend lock (…), is another process using it?", which the pattern does not match. The proposed design reads the
+marker and cotal's state, not this pattern. D0's match is compared, because today's pause depends on it.
 
 ## What the rows decide
 
