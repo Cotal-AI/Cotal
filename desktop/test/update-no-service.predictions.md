@@ -306,3 +306,125 @@ one `tick()` of the window's poll:
 `rows: 8, wrong: []`.
 
 Cell C is unchanged.
+
+## Revision 6: the manager first in each round, a read-only state folder, and the fixture's `--property` value (written before the change, not run)
+
+### Why the order inside a round decides it
+
+In revision 5 each round read the locks, the receipt and the unit file, then asked the user manager last. An install that took
+service-repair.lock after round 2's lock read, and had written nothing yet when round 2's LoadState read answered `not-found`,
+was reported absent while it held the lock.
+
+Each round now asks the user manager first, then reads, in this order. The unit directory, which only names the unit file's
+path, is still asked for once, before round 1's manager read.
+
+1. service-repair.lock and the recorded intents (`assertNoServiceRepair`'s observe mode);
+2. the startup-recovery lock;
+3. the receipt;
+4. the unit file.
+
+"Absent" then holds at the moment of round 2's service-repair.lock read. That rests on one premise, traced below: every path that
+writes the unit file or the receipt, or makes the user manager learn the unit, either holds service-repair.lock or the
+startup-recovery lock across those writes, or leaves the unit file, the receipt or an intent that observe mode refuses on.
+
+- An install that took a lock before that read still holds it there, and the read refuses.
+- One that has already finished has left its unit file or receipt, which the later reads find.
+- One that takes a lock after that read began after the check.
+
+Both rounds stay. The second round still catches a unit that only the user manager learns during the first round, with no lock
+or file (A18).
+
+### The trace (`bin/daemon`, at 0c3c5433)
+
+The "Lock" column says which lock the path holds across its writes. The "Left" column says what it leaves once it releases.
+
+| Path | Writes | Lock | Left |
+| --- | --- | --- | --- |
+| `applyInstall` → `applyInstallUnlocked` (install.ts:388-389, :393) | unit file `createSystemdSource` :430, receipt :432, `reload`/`enable`/`start` :441-443; recovered receipt :418 | service-repair.lock, taken at :388 before `applyInstallUnlocked` | unit file and receipt |
+| `applyInstall`'s first step, `resumeInterruptedServiceChange` (install.ts:381, :453-457), runs before :388 | its three parts below | each part takes service-repair.lock itself before it writes | as below |
+| ↳ `resumeSourceEdit` → `resumeSourceEditLocked` (install-source-edit.ts:34-41) → `finishSourceEdit` (:60-74), reload via `reloadRecoveredSystemdSource` (install-linux-repair.ts:281-288) | receipt :74, reload :288 | service-repair.lock, install-source-edit.ts:38 | the receipt; observe refuses on the source-edit intent while it remains (install.ts:322) |
+| ↳ `resumeInterruptedRemoval` (install-removal.ts:60-89) | `reload` :81, receipt removed :44 | service-repair.lock, :62 | the removal journal until `discardServiceRemoval`; a removal only takes things away |
+| ↳ `resumeNativeInstall` (install-native-intent.ts:57-62) | macOS and Windows only (`pendingNativeInstall`, :15-16) | service-repair.lock, :59 | not Linux |
+| `planInstalledPathRefresh`'s returned edit (install.ts:609-616) → `publishSourceEdit` (install-source-edit.ts:43-57) | unit file :51, receipt :54, `reload` :55 | service-repair.lock, install.ts:610 | the source-edit intent is written first (:50), so a crash leaves it, and observe refuses on it |
+| `reconcileMissingShellRuntime` (install.ts:731-738) → `reconcileShellRuntime` → `publishSourceEdit` (:754) | as above | service-repair.lock, :735 | as above |
+| `repairMissingInstalledProgram` (install.ts:799-990) | receipt :863, :947; `reload` :951; `start` :960 | service-repair.lock, :822, released at :986 | an existing receipt; the service-repair intent (`readServiceRepair`) until :84 of that block, which observe refuses on |
+| `startInstalled` (service-stop.ts:23-) | `enable` :55; `start` through `startSystemdDaemonUnit` :62; `prepareLinuxAccountResume`'s `reload` (install.ts:634) | service-repair.lock through `claimSuspendableServiceRepairLock` :24; it is suspended around `systemctl start` (startup-recovery.ts:806-810) | runs only on a recorded unit: `recordedUnit` :44 needs the receipt (install.ts:541-543), which stays |
+| `restartInstalled` (install.ts:1239-) | `restart`/`start` | service-repair.lock via `claimSuspendableServiceRepairLock` :1240, suspended around start | runs only on a recorded unit (:1243); the receipt stays |
+| `startEnabledInstalled` (install.ts:639-) | `start` | service-repair.lock :640, suspended around start | recorded unit (:643); the receipt stays |
+| `restartDesktopService` → `restartLocked` → `restartNative` (service-manage.ts:432-459, :382-399) | `enable` :260, `restart` :373 | service-repair.lock through `withServiceLock` :413-415 | recorded unit (:388); the receipt stays |
+| `stopInstalled` / uninstall paths (service-stop.ts:163, install.ts:1272-1293, service-manage.ts:475, :505) | `disable`, unit file removed :1291, receipt removed through `finishServiceRemoval` | service-repair.lock (service-stop.ts:163, install.ts:1275, service-manage.ts:415 for :505) | only takes things away; the removal journal is written first (`recordServiceRemoval`, :1290) |
+| `applyMove` (install.ts:1421-1455), and `restoreMovedUnit` (:1473-) inside it | unit file removed :1436, `reload` :1437, a new unit through `applyInstallUnlocked` :1443, restore :1490 | service-repair.lock, :1422, to :1455 | the new unit file and receipt, or the restored ones |
+| `repairLinuxLifetime` (install-linux-repair.ts:48-57) | receipt :55 | service-repair.lock, :50 | the receipt |
+| `restoreDamagedReceipt` (install-receipt.ts:54-61), from `restoreServiceReceipt` (install.ts:534) | receipt :59 | service-repair.lock through `claim`, :55 | the receipt |
+| OOMPolicy: `reconcileInstalledSystemdOomPolicy` (install-linux-repair.ts:419-) and `finishRecordedOomPolicyIntent` (:398-416) → `completeInPlaceOomPolicyIntent` (:369-) | unit file, receipt :387, :494; `reload` :325 | service-repair.lock, :437 and :404 | the policy intent is written first (:489-490); observe refuses on it (install.ts:322) |
+| `update-entry.ts` `repairAmbiguousUpdate` (:467-476) | `stop` only | n/a | only takes things away |
+| Startup recovery: `withNativeStartupRecoveryReconcile` (startup-recovery.ts:506-578) | receipt parked by `renameSync` :546, restored :570 | the startup-recovery lock across both (:526, released :575), and service-repair.lock at each rename (:531, :561) | a parked receipt while the recovery lock is held; the rename is atomic, so the receipt or the parked file always exists |
+| `finishNativeStartupRollback` (startup-recovery.ts:388-412) | restores the parked receipt :403 | the startup-recovery lock :396 and service-repair.lock :400 | the receipt |
+| `restoreParkedStartupReceipt` (startup-recovery.ts:481-498), from `assertNoServiceRepair` when not observing (install.ts:324) | renames the parked receipt back :473 | none of its own; its callers hold service-repair.lock, and it refuses while another process holds the recovery lock (:490-492) | the receipt; until then the parked file, on which observe refuses (install.ts:323) |
+
+No path writes the unit file or the receipt, or makes the user manager learn the unit, without one of the two locks, or without
+leaving the unit file, the receipt or an intent that observe refuses on. The suspended lock in `startInstalled`,
+`restartInstalled` and `startEnabledInstalled` covers only `systemctl start` of a unit whose receipt already exists, so the
+round's receipt read finds it.
+
+### Cell A (`bin/smoke/daemon-desktop-no-service.smoke.ts`): rows and LoadState reads
+
+Every row keeps its expected reply. Because LoadState is now read first in each round, a row that ends in round 1 on a lock, a
+receipt or a unit file has now read LoadState once.
+
+| Row | LoadState reads |
+| --- | --- |
+| A1 `status_no_receipt` | `["not-found", "not-found"]` |
+| A5 `unit_present` | `["loaded"]`: the fixture's manager knows a unit with a unit file, so round 1 stops at the manager |
+| A6 `parked_receipt` | `["not-found"]` |
+| A7 `unit_folder_unreadable` | `["not-found"]`: the unit file's lstat, after the manager read, fails on the mode-000 folder |
+| A8 `unit_loaded` | `["loaded"]` |
+| A9 `repair_lock_held` | `["not-found"]` |
+| A10 `load_state_read_fails` | `["failed"]` |
+| A11 `recovery_lock_held` | `["not-found"]` |
+| A12 `recovery_lock_stale` | `["not-found", "not-found"]` |
+| A13 `concurrent_install_holding`, A14 `concurrent_install_released`, A15 `recovery_lock_during_read` | `["not-found"]`: round 1's paused manager read answers, then the lock or receipt written during it refuses or answers present |
+| A16 `paused_read_nothing_changes` | `["not-found", "not-found"]` |
+| A18 `manager_unit_during_read` | `["not-found", "loaded"]` |
+
+New row:
+
+| Row | While the read waits | Expected |
+| --- | --- | --- |
+| A20 `lock_only_install_during_read` | Nothing set up. While round 2's manager read waits, a second process takes service-repair.lock with the shipped `acquireLock`, writes nothing, and holds it. | no `detail`; LoadState reads `["not-found", "not-found"]`. Control in the same row: the same pause at round 2 with no second-process action gives exactly `{ installed: false }` and the same two reads. |
+
+A20 pauses round 2's manager read, which is where the earlier order was blind: there, round 2 read the lock before the manager,
+so a lock taken during that manager read was never read. The fixture's pause gains `pauseAt`, the number of the LoadState
+read to hold (default 1, as before); A20 sets 2.
+
+### The no-lock row reads a read-only state folder
+
+`no_lock_file_touched` and the fs.watch helper and its control are dropped. In their place:
+
+| Row | State | Expected | Control |
+| --- | --- | --- | --- |
+| A17 `state_folder_read_only` | A16's state, with the row's state folder set to mode 0500 for the whole status read, then set back to 0700 | `NOT_RUNNING`, `detail` exactly `{ installed: false }`; both lock paths absent before and after. The status path makes no `checkDir` of the state folder on this read, so 0500 is accepted. Any lock created there would fail and leave the mark out. | `lock_take_fails_read_only`: a child's `acquireLock` of service-repair.lock in that same 0500 folder throws (exit code 1 and `EACCES` on stderr) |
+
+### The fixture reads the unit as systemctl does
+
+`bin/smoke/fixtures/daemon-systemd-tool.mjs` takes the unit as the first argument after `show` that is not an option and is not
+the value of `--property` or `-p` given as the next argument. So `show --property LoadState --value <unit>` names `<unit>`, as
+`show --property=LoadState --value <unit>` does.
+
+| Row | Call | Expected |
+| --- | --- | --- |
+| F1 `fixture_separate_property_value` | the fixture run directly on a row of its own with nothing set up: `systemctl --user show --property LoadState --value <its unit>` | stdout `not-found`, exit 0 |
+| F1 control | the same with `--property=LoadState` | the same answer |
+
+`COUNT bridge_no_service rows=21 wrong=0`: A1-A16, A17 `state_folder_read_only`, A17 control `lock_take_fails_read_only`, A18
+`manager_unit_during_read`, A20 `lock_only_install_during_read` (its control inside the row), F1
+`fixture_separate_property_value` (its control inside the row). The earlier `rows=19` is replaced.
+
+In `bin/smoke/daemon-desktop-install.smoke.ts`, the first no-receipt status read still records `directory-read`, then two
+`unit-read`, so its operation list (`:554`) is unchanged: the unit directory is still asked for once, before the first LoadState read.
+
+### What the comment and changeset now say
+
+`nativeDaemonPresence`'s doc and the bridge changeset state the ordering argument, not a round count. The changeset's "no
+service repair or recovery under way" becomes "it checks the service's locks and files after asking the service manager, so
+nothing set up, or being set up, before those checks is reported missing".
