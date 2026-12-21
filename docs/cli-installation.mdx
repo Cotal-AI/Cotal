@@ -378,8 +378,9 @@ The command reads each run file and the last-installed record whole, through one
 paused only when the reported run was refused for that reason or the last-installed record is damaged.
 
 On a `.deb` package, the updater installs through `apt-get`, which waits up to five minutes for another software update to
-release the package lock. If the lock is still held, the run starts no install, leaves its records as they were, and is
-recorded as `busy`, which adds no pause. The process holding the lock can still change the installed version afterwards.
+release the package lock. If the lock is still held, the run starts no install, writes its receipt and its run record, and
+leaves the install pointers (last-install.json and last-installed.json) as they were. It is recorded as `busy`, which adds no
+pause. The process holding the lock can still change the installed version afterwards.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
