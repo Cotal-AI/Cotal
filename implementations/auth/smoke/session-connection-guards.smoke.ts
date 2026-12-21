@@ -21,9 +21,8 @@ import { listConnectionRecords } from "../src/connection-records.js";
 import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { grantManagedActor, newActorToken } from "../src/ledger.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
-import { BROKER_CLOCK_TOLERANCE_STAND_IN_SEC, RELEASE_MARGIN_SEC, cutPluginChannelConnections } from "../src/plugin-channel-cut.js";
+import { cutPluginChannelConnections } from "../src/plugin-channel-cut.js";
 import { loadOwnerSecret } from "../src/store.js";
-import { CLOCK_TOLERANCE_SEC } from "../src/token.js";
 
 let passed = 0, failed = 0;
 const check = (name: string, ok: boolean) => { if (ok) { passed++; console.log(`PASS ${name}`); } else { failed++; console.error(`FAIL ${name}`); } };
@@ -456,107 +455,128 @@ try {
       return listed.filter((c) => planeNames.includes(c.name ?? "")).map((c) => `${c.name} ${c.cid}`);
     };
     const scanner = makeLedgerScannerOverConnection(admin.nc, a.space);
-    const run = async (calloutTimeoutMs: number, onList?: (evictions: number) => Promise<void>, withheld?: string) => {
-      let toWithhold = withheld;
+    // The two timing values and the clock are this fixture's own, not product defaults.
+    const responseDeadlineMs = 1_500, brokerClockToleranceMs = 500;
+    const releaseWindow = responseDeadlineMs + 2_000 + brokerClockToleranceMs;
+    let clock = 0;
+    type Hooks = { during?: () => Promise<void>; onList?: (evictions: number) => Promise<void>; narrowed?: string };
+    type Timing = { responseDeadlineMs?: number; brokerClockToleranceMs?: number };
+    const run = ({ during, onList, narrowed }: Hooks = {}, timing: Timing = {}) => {
+      let toNarrow = narrowed;
       const events: Array<{ name: "bound" | "list" | "evict"; at: number; principal?: string; pairs?: number }> = [];
-      const lines: string[] = [];
-      const started = performance.now();
-      const note = (name: "bound" | "list" | "evict", extra: { principal?: string; pairs?: number } = {}) => { events.push({ name, at: performance.now() - started, ...extra }); };
+      const lines: string[] = [], sleeps: number[] = [];
+      const note = (name: "bound" | "list" | "evict", extra: { principal?: string; pairs?: number } = {}) => { events.push({ name, at: clock, ...extra }); };
       const boundReader = { streams: { getMessage: async (stream: string, query: Parameters<typeof jsm.streams.getMessage>[1]) => { note("bound"); return jsm.streams.getMessage(stream, query); } } };
       const done = cutPluginChannelConnections({
-        space: a.space, scanner, calloutTimeoutMs, log: (line) => lines.push(line),
+        space: a.space, scanner, log: (line) => lines.push(line),
+        ...({ responseDeadlineMs, brokerClockToleranceMs, ...timing } as Required<Timing>),
+        sleep: async (ms) => { sleeps.push(ms); clock += ms; await during?.(); },
         jsm: boundReader as unknown as typeof jsm,
         listRecords: async (...args) => { note("list"); await onList?.(events.filter((e) => e.name === "evict").length); return listConnectionRecords(...args); },
         evict: async (principal, connections) => {
           note("evict", { principal, pairs: connections!.length });
-          if (principal !== toWithhold) return evict(principal, connections);
-          toWithhold = undefined;
-          return { principal, kicked: 0, remaining: 1, verifiedGone: false, scanComplete: false, note: "fixture: request withheld" };
+          if (principal !== toNarrow) return evict(principal, connections);
+          toNarrow = undefined;
+          return evict(principal, connections!.slice(1));
         },
       });
-      return { done, events, lines };
+      return { done, events, lines, sleeps };
     };
+    const left = (result: Awaited<ReturnType<typeof cutPluginChannelConnections>>) => result.unverified.flatMap((group) => group.connections);
 
     const one = await seat("cut_one");
     const first = await one.dial();
     const openBefore = await works(first) && await recorded() === 1;
     const planeBefore = await planeConnections();
-    const calloutTimeoutMs = 1500;
-    const single = await run(calloutTimeoutMs);
+    const acknowledgedAt = clock;
+    const single = run();
     const singleResult = await single.done;
     const firstGone = await gone(first);
+    const requestsSent = single.events.filter((e) => e.name === "evict");
     check("C1 a recorded connection admitted before the bound is cut and verified gone: cut 1, unverified empty, one request and one verifying request",
-      openBefore && singleResult.cut === 1 && singleResult.unverified.length === 0 && firstGone && single.events.filter((e) => e.name === "evict").map((e) => e.pairs).join() === "1,1");
+      openBefore && singleResult.cut === 1 && singleResult.unverified.length === 0 && firstGone && requestsSent.map((e) => e.pairs).join() === "1,1");
     const planeAfter = await planeConnections();
     check("C3 the auth service's own standing connections keep their broker ids across the cut that closed C1's connection",
       planeBefore.length === planeNames.length && planeBefore.every((c) => planeAfter.includes(c)) && firstGone);
-    const window = calloutTimeoutMs + (RELEASE_MARGIN_SEC + BROKER_CLOCK_TOLERANCE_STAND_IN_SEC) * 1000;
-    const names = single.events.map((e) => e.name).join();
-    check("C6 the window is the callout timeout, 2 s and the tolerance stand-in; the bound is read after it, then records are listed, then evictions are sent",
-      RELEASE_MARGIN_SEC === 2 && BROKER_CLOCK_TOLERANCE_STAND_IN_SEC === CLOCK_TOLERANCE_SEC &&
-      /^bound,(list,)+evict,(list,)+evict$/.test(names) && single.events.every((e) => e.at >= window - 5));
+    check("C6 one wait of the response deadline, 2 s and the broker clock tolerance comes before the bound, and the verifying request starts no earlier than that after the acknowledgement",
+      single.sleeps.join() === String(releaseWindow) && /^bound,(list,)+evict,(list,)+evict$/.test(single.events.map((e) => e.name).join()) &&
+      single.events.every((e) => e.at >= acknowledgedAt + releaseWindow) && requestsSent[1]!.at >= acknowledgedAt + responseDeadlineMs + 2_000 + brokerClockToleranceMs);
+    let refusals = 0, touched = 0;
+    const refuses = async (timing: Timing, reason: string) => {
+      const refused = run({}, timing);
+      try { await refused.done; } catch (e) { if ((e as Error).message.includes(reason)) refusals++; }
+      touched += refused.events.length + refused.sleeps.length;
+    };
+    for (const name of ["responseDeadlineMs", "brokerClockToleranceMs"] as const)
+      for (const value of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY])
+        await refuses({ [name]: value }, `${name} must be a positive finite number`);
+    await refuses({ responseDeadlineMs: 2 ** 31 }, "longer than a timer can wait");
+    check("C10 with either timing value unset or unusable the call is refused by name before it waits, reads or sends a request",
+      refusals === 11 && touched === 0 && requestsSent.length === 2);
 
     const two = await seat("cut_two");
     const before = await two.dial();
-    let after: Socket | undefined, atBound = -1;
-    const windowed = await run(1, async () => {
-      if (atBound >= 0) return;
-      atBound = await recorded();
-      after = await two.dial();
+    let after: Socket | undefined, inWindow: Socket | undefined, atBound = -1;
+    const windowed = run({
+      during: async () => { inWindow = await two.dial(); },
+      onList: async () => {
+        if (atBound >= 0) return;
+        atBound = await recorded();
+        after = await two.dial();
+      },
     });
-    await wait(1_000);
-    const inWindow = await two.dial();
-    const admittedInWindow = windowed.events.length === 0;
     const windowedResult = await windowed.done;
-    const bothGone = await gone(before, inWindow);
+    const bothGone = inWindow !== undefined && await gone(before, inWindow);
     check("C2 a connection recorded after the bound is not cut and still works, while the earlier ones of the same run are cut",
       atBound === 3 && windowedResult.cut === 3 && windowedResult.unverified.length === 0 && bothGone && after !== undefined && await works(after));
-    check("C7 a connection admitted after the call and inside the release window is cut", admittedInWindow && inWindow.isClosed() && windowedResult.unverified.length === 0);
+    check("C7 a connection admitted after the call and inside the release window is cut", inWindow !== undefined && inWindow.isClosed() && windowedResult.unverified.length === 0);
 
     const many = await seat("cut_many");
     const bulk: Socket[] = [];
     while (bulk.length < 257) bulk.push(...await Promise.all(Array.from({ length: Math.min(4, 257 - bulk.length) }, () => many.dial())));
     const bulkPairs = bulk.map(pairOf);
     const total = await recorded();
-    const large = await run(1);
+    const large = run();
     const largeResult = await large.done;
     const sizes = large.events.filter((e) => e.principal === many.principal).map((e) => e.pairs!);
     const oversized = await evict(many.principal, bulkPairs.slice(0, Math.max(...sizes) + 1));
     check("C4 257 pairs of one principal go out as 256 and 1, every recorded pair is accounted for, and the daemon refuses one more than the group",
-      total === 261 && largeResult.cut + largeResult.unverified.length === total && largeResult.unverified.length === 0 && sizes.join() === "256,1,256,1" &&
+      total === 261 && largeResult.cut === total && largeResult.unverified.length === 0 && sizes.join() === "256,1,256,1" &&
       await gone(...bulk) && !oversized.verifiedGone && /send 1 to 256 exact serverId/.test(oversized.note ?? ""));
 
     const survivor = await (await seat("cut_five")).dial();
     const survivorPair = pairOf(survivor);
     await delivery!.close(); delivery = undefined;
     const held = await recorded();
-    const down = await run(1);
+    const down = run();
     const downResult = await down.done;
     check("C5 with no delivery daemon every recorded pair comes back unverified, nothing is counted cut and the call does not throw",
-      downResult.cut === 0 && downResult.unverified.length === held && downResult.unverified.some((p) => p.serverId === survivorPair.serverId && p.cid === survivorPair.cid) && await works(survivor));
+      downResult.cut === 0 && left(downResult).length === held && left(downResult).some((p) => p.serverId === survivorPair.serverId && p.cid === survivorPair.cid) &&
+      downResult.unverified.every((group) => group.reply?.verifiedGone === false) && await works(survivor));
     delivery = await startDeliveryService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity });
-    const up = await run(1);
+    const up = run();
     const upResult = await up.done;
     check("C5 control: with the daemon answering, the same call returns an empty unverified list and closes the connection",
       upResult.unverified.length === 0 && upResult.cut === held && await gone(survivor));
 
     await (await seat("cut_six")).dial();
     const unread = await recorded();
-    const failing = await run(1, async (evictions) => { if (evictions > 0) throw new Error("fixture: records unreadable"); });
+    const failing = run({ onList: async (evictions) => { if (evictions > 0) throw new Error("fixture: records unreadable"); } });
     const failingResult = await failing.done;
     const requests = failing.events.filter((e) => e.name === "evict").length;
     check("C8 when the records cannot be read again every pair is unverified and no verifying request is sent",
-      failingResult.cut === 0 && failingResult.unverified.length === unread && requests > 0 &&
+      failingResult.cut === 0 && left(failingResult).length === unread && failingResult.unverified.every((group) => group.reply === undefined) && requests > 0 &&
       requests === up.events.filter((e) => e.name === "evict").length / 2 + 1 && failing.lines.some((line) => line.includes("could not be read again")));
 
     const late = await seat("cut_seven");
-    const unsent = await late.dial();
-    const unsentPair = pairOf(unsent);
+    const pair = [await late.dial(), await late.dial()];
     const all = await recorded();
-    const caught = await run(1, undefined, late.principal);
+    const caught = run({ narrowed: late.principal });
     const caughtResult = await caught.done;
-    check("C9 a connection the verifying request finds live is closed by it, reported unverified and not counted cut, while the pairs already gone are counted",
-      caughtResult.cut === all - 1 && JSON.stringify(caughtResult.unverified) === JSON.stringify([unsentPair]) && await gone(unsent));
+    const [group] = caughtResult.unverified;
+    check("C9 a verifying request that kicks one pair of a group leaves the whole group unverified with its counts and counts neither pair as cut",
+      caughtResult.cut === all - 2 && caughtResult.unverified.length === 1 && group?.principal === late.principal && group.connections.length === 2 &&
+      group.reply?.kicked === 1 && group.reply.remaining === 0 && await gone(...pair));
   } finally { await cutHost.close(); }
 } finally {
   for (const nc of sockets) await nc.close();

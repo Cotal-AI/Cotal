@@ -6,16 +6,15 @@
  * It waits the release window, takes its bound from the auth stream's leader, and evicts the pairs
  * recorded up to that bound. It then reads their records again and sends a second, verifying
  * eviction. It assumes a callout that read the old state answers within the authorization timeout or
- * is not admitted, and that its record is written before it answers (callout.ts:577). `cut` counts
- * the pairs verified gone, a recorded connection that had already closed included.
+ * is not admitted, and that its record is written before it answers (callout.ts:577). The shipped
+ * callout signs no `exp` on its response (callout.ts:382), so pass a response deadline no shorter
+ * than the broker's authorization timeout. `cut` counts the pairs verified gone, a recorded
+ * connection that had already closed included.
  *
  * There is no total deadline. It scans once for the credential rows, then once for every one of
  * those rows (revoked ones included) and once more for each that has records. Each credential with a
  * pair to cut costs two more scans. A scan waits its turn behind the space's other scans, and
  * eviction requests go one at a time.
- *
- * Two choices await a ruling, each in one place: `BROKER_CLOCK_TOLERANCE_STAND_IN_SEC` and
- * `unverifiedAfter`.
  */
 import { setTimeout as wait } from "node:timers/promises";
 import type { JetStreamManager } from "@nats-io/jetstream";
@@ -23,17 +22,15 @@ import { connectionRecordKey, decodeRecordJson, epAuthBucket, parseLedgerRow, ty
 import type { makeDeliveryAdminEvictor } from "./barrier-evict.js";
 import type { listConnectionRecords } from "./connection-records.js";
 import { assertScannerSpace, type AuthLedgerScanner, type RawScanEntry } from "./ledger-scanner.js";
-import { CLOCK_TOLERANCE_SEC } from "./token.js";
 
-/** The release window is the callout timeout plus this plus the broker clock tolerance: SPEC 15.5
- *  (SPEC.md:11015) starts its verifying scan after the response deadline plus 2 seconds plus it. */
-export const RELEASE_MARGIN_SEC = 2;
+/** SPEC 15.5 (SPEC.md:11015) starts a verifying scan no earlier than the response deadline plus
+ *  2 seconds plus the broker clock tolerance. These are the 2 seconds. */
+const SPEC_MARGIN_MS = 2_000;
 
-/** A stand-in, pending a ruling, for the broker clock tolerance of SPEC 15.5, which no setting here
- *  carries. It is the bearer verifier's tolerance, not a value SPEC gives for the broker's clock. */
-export const BROKER_CLOCK_TOLERANCE_STAND_IN_SEC = CLOCK_TOLERANCE_SEC;
+/** The longest delay a Node timer takes. A longer one fires after 1 ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
-/** The delivery daemon refuses a larger group (packages/core/src/endpoint-delivery-plane.ts:997).
+/** The delivery daemon refuses a larger group (packages/core/src/endpoint-delivery-plane.ts:993).
  *  Core exports no constant for this bound. */
 const EVICT_GROUP = 256;
 
@@ -44,42 +41,65 @@ interface PluginChannelCut {
   scanner: AuthLedgerScanner;
   listRecords: typeof listConnectionRecords;
   evict: ReturnType<typeof makeDeliveryAdminEvictor>;
-  /** The broker's `authorization { timeout }`, in milliseconds. */
-  calloutTimeoutMs: number;
+  /** SPEC 15.5's response deadline, the callout's own, in milliseconds. */
+  responseDeadlineMs: number;
+  /** SPEC 15.5's broker clock tolerance: how far the callout's clock and a broker's can differ. */
+  brokerClockToleranceMs: number;
   log: (line: string) => void;
+  /** Waits out the release window. Absent: a Node timer. */
+  sleep?: (ms: number) => Promise<unknown>;
 }
 
 interface Target { holder: CredentialLedgerRow; connection: KickTarget }
 
+/** The pairs of one eviction request. */
+interface Group { principal: string; connections: KickTarget[] }
+
+/** A group not verified gone. `reply` answers the verifying request and is absent when none was sent. */
+interface Unverified extends Group { reply?: EvictionResult }
+
 /**
- * Cut every recorded connection of the space. A pair is returned in `unverified` when the verifying
- * request for its group reports a kick or does not report the group gone, or when the records cannot
- * be read again. It throws when it cannot make the first read: a scanner of another space, a bad
- * timeout, a failed scan or an invalid row. It writes nothing itself, so it can be called again.
+ * Cut every recorded connection of the space. A group is returned in `unverified`, with the verifying
+ * request's reply, when that reply reports a kick or does not report the group gone. Every group is
+ * returned without a reply when the records cannot be read again. It throws for a scanner of another
+ * space, a timing value it cannot wait on, or a failed first read or invalid row. It writes nothing
+ * itself, so it can be called again.
  */
-export async function cutPluginChannelConnections(opts: PluginChannelCut): Promise<{ cut: number; unverified: KickTarget[] }> {
+export async function cutPluginChannelConnections(opts: PluginChannelCut): Promise<{ cut: number; unverified: Unverified[] }> {
   assertScannerSpace(opts.scanner, opts.space);
-  if (!Number.isSafeInteger(opts.calloutTimeoutMs) || opts.calloutTimeoutMs <= 0)
-    throw new Error("plugin channel cut: calloutTimeoutMs must be a positive whole number of milliseconds");
-  await wait(opts.calloutTimeoutMs + (RELEASE_MARGIN_SEC + BROKER_CLOCK_TOLERANCE_STAND_IN_SEC) * 1000);
+  const windowMs = releaseWindowMs(opts);
+  await (opts.sleep ? opts.sleep(windowMs) : wait(windowMs));
   const bound = await authStreamBound(opts);
   const targets = await recordedTargets(opts, bound, await credentialRows(opts.scanner));
-  await evictTargets(opts.evict, targets);
-  const unverified = await unverifiedAfter(opts, bound, targets);
-  return { cut: targets.length - unverified.length, unverified };
+  const groups = groupsOf(targets);
+  await requestEach(opts.evict, groups);
+  const unverified = await unverifiedAfter(opts, bound, targets, groups);
+  return { cut: targets.length - unverified.reduce((n, group) => n + group.connections.length, 0), unverified };
+}
+
+/** Both timing values are required and have no default: a guess could end the wait too early. */
+function releaseWindowMs({ responseDeadlineMs, brokerClockToleranceMs }: PluginChannelCut): number {
+  for (const [name, value] of Object.entries({ responseDeadlineMs, brokerClockToleranceMs }))
+    if (!Number.isFinite(value) || value <= 0)
+      throw new Error(`plugin channel cut: ${name} must be a positive finite number of milliseconds, got ${String(value)}`);
+  const total = responseDeadlineMs + SPEC_MARGIN_MS + brokerClockToleranceMs;
+  if (total > MAX_TIMER_MS)
+    throw new Error(`plugin channel cut: responseDeadlineMs and brokerClockToleranceMs make a release window of ${total} ms, longer than a timer can wait`);
+  return total;
 }
 
 /** The verifying step: the records are read again, then each group gets a second request. That
  *  request also kicks what it finds, so a group it reports a kick for stays unverified. The reply
  *  counts kicks for the whole group and does not name the pairs. */
-async function unverifiedAfter(opts: PluginChannelCut, bound: number, targets: Target[]): Promise<KickTarget[]> {
+async function unverifiedAfter(opts: PluginChannelCut, bound: number, targets: Target[], groups: Group[]): Promise<Unverified[]> {
   try {
     await recordedTargets(opts, bound, holdersOf(targets));
   } catch (e) {
     opts.log(`plugin channel cut: the records could not be read again (${e instanceof Error ? e.message : String(e)}); every pair is unverified`);
-    return targets.map((target) => target.connection);
+    return groups;
   }
-  return evictTargets(opts.evict, targets, (result) => result.verifiedGone && result.kicked === 0);
+  const answered = await requestEach(opts.evict, groups);
+  return answered.filter(({ reply }) => !reply.verifiedGone || reply.kicked > 0);
 }
 
 /** The highest sequence stored in the auth stream, by the leader-served `STREAM.MSG.GET` (the bucket
@@ -131,21 +151,22 @@ function holdersOf(targets: Target[]): CredentialLedgerRow[] {
   return [...new Set(targets.map((target) => target.holder))];
 }
 
-/** One targeted eviction per principal and group, in turn. Returns the pairs of every group whose
- *  reply `gone` does not accept. */
-async function evictTargets(evict: PluginChannelCut["evict"], targets: Target[], gone = (result: EvictionResult) => result.verifiedGone): Promise<KickTarget[]> {
+/** One group per principal, split at the daemon's bound. */
+function groupsOf(targets: Target[]): Group[] {
   const byPrincipal = new Map<string, KickTarget[]>();
   for (const { holder, connection } of targets) {
     const held = byPrincipal.get(holder.holderPrincipal);
     if (held) held.push(connection);
     else byPrincipal.set(holder.holderPrincipal, [connection]);
   }
-  const unverified: KickTarget[] = [];
-  for (const [principal, connections] of byPrincipal) {
-    for (let i = 0; i < connections.length; i += EVICT_GROUP) {
-      const group = connections.slice(i, i + EVICT_GROUP);
-      if (!gone(await evict(principal, group))) unverified.push(...group);
-    }
-  }
-  return unverified;
+  return [...byPrincipal].flatMap(([principal, connections]) =>
+    Array.from({ length: Math.ceil(connections.length / EVICT_GROUP) }, (_, i) =>
+      ({ principal, connections: connections.slice(i * EVICT_GROUP, (i + 1) * EVICT_GROUP) })));
+}
+
+/** One targeted eviction per group, in turn. */
+async function requestEach(evict: PluginChannelCut["evict"], groups: Group[]): Promise<Array<Group & { reply: EvictionResult }>> {
+  const answered: Array<Group & { reply: EvictionResult }> = [];
+  for (const group of groups) answered.push({ ...group, reply: await evict(group.principal, group.connections) });
+  return answered;
 }
