@@ -2248,7 +2248,7 @@ export class Manager {
   protected lifecycleMembershipRefusal(...args: Parameters<SeatStop["lifecycleMembershipRefusal"]>): ReturnType<SeatStop["lifecycleMembershipRefusal"]> { return this.seatStopComponent.lifecycleMembershipRefusal(...args); }
 
   /** {@link BrokerTransport.withProvisioner}. */
-  protected withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> { return this.brokerTransportComponent.withProvisioner(fn); }
+  protected withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> { return this.brokerTransportComponent.withPlainProvisioner(fn); }
 
 
   /** {@link SeatStop.opPurge}. */
