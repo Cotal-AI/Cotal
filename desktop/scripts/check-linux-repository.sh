@@ -138,6 +138,39 @@ SPEC
   mismatched_pair_refused "$package" "$arch" "${dnf_opts[@]}"
   rpm --root "$installroot" -e cotal
   published_rpm_kept "$package" "$arch" "${dnf_opts[@]}"
+  shared_rpm_digests "$package" "$arch"
+}
+
+# build and refresh both tell packages apart with rpm_digests from rpm-digests.sh, which must read a real pair on this rpm:
+# another package of the same name differs, and the same package signed by another key does not. The refresh needs a
+# bucket, so here its use is checked by reading the script, and its run is in the repository lab.
+shared_rpm_digests() {
+  local package=$1 arch=$2 name=${1##*/} scripts=${builder%/*} other ours theirs signed_elsewhere line
+  digests() { ( fail() { printf '%s\n' "$*" >&2; exit 1; }; RPM_DIGESTS_REFUSAL='Nothing was checked.'; source "$scripts/rpm-digests.sh"; rpm_digests "$1" ); }
+  sed -e 's/^echo fixture /echo other /' "$root/cotal.spec" > "$root/other.spec"
+  rpmbuild --define "_topdir $root/other-rpmbuild" --define 'fixture_version 1.0.1' -bb "$root/other.spec"
+  other=$root/other-rpmbuild/RPMS/$arch/$name
+  [[ -f $other ]] || { printf 'FAIL: control: no other package named %s\n' "$name" >&2; exit 1; }
+  ours=$(digests "$package")
+  theirs=$(digests "$other")
+  signed_elsewhere=$(digests "$root/bad/rpm/$arch/$name")
+  [[ $ours =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] || { printf 'FAIL: control: rpm_digests read no pair: "%s"\n' "$ours" >&2; exit 1; }
+  [[ $ours != "$theirs" ]] || { printf '%s\n' 'FAIL: another package of the same name has the same digests' >&2; exit 1; }
+  [[ $ours == "$signed_elsewhere" ]] || { printf '%s\n' 'FAIL: signing with another key changed the digests' >&2; exit 1; }
+  printf 'not a package\n' > "$root/not-a-package.rpm"
+  if digests "$root/not-a-package.rpm" > "$root/not-a-package.log" 2>&1; then
+    printf '%s\n' 'FAIL: rpm_digests read digests from a file that is not a package' >&2; exit 1
+  fi
+  grep -Fx 'Cannot read the digests of not-a-package.rpm. Nothing was checked.' "$root/not-a-package.log"
+  for line in "$scripts/build-linux-repository.sh" "$scripts/refresh-linux-repository.sh"; do
+    grep -Fqx 'source "$(dirname -- "${BASH_SOURCE[0]}")/rpm-digests.sh"' "$line" \
+      || { printf 'FAIL: %s does not source rpm-digests.sh\n' "${line##*/}" >&2; exit 1; }
+    if grep -n 'SHA256HEADER\|PAYLOAD' "$line"; then printf 'FAIL: %s reads digests itself\n' "${line##*/}" >&2; exit 1; fi
+  done
+  grep -Fx '  published=$(rpm_digests "$work/pool.rpm")' "$scripts/refresh-linux-repository.sh" > /dev/null \
+    && grep -Fx '  released=$(rpm_digests "$rpm")' "$scripts/refresh-linux-repository.sh" > /dev/null \
+    || { printf '%s\n' 'FAIL: the refresh does not compare the published and released packages with rpm_digests' >&2; exit 1; }
+  printf '%s\n' 'PASS: build and refresh tell packages apart with one rpm_digests, which reads a real pair on this rpm'
 }
 
 # A rebuild keeps the package an interrupted publication left in the bucket when it is the same package signed by the

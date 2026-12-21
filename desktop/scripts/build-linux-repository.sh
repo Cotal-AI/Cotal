@@ -12,6 +12,8 @@ usage() {
 }
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+RPM_DIGESTS_REFUSAL='Nothing was built.'
+source "$(dirname -- "${BASH_SOURCE[0]}")/rpm-digests.sh"
 
 (( $# >= 2 )) || usage
 output=$1
@@ -76,26 +78,11 @@ keep_published() {
   fi
   rpmkeys --dbpath "$keys/rpmdb" --define '_pkgverify_level signature' --checksig "$kept" > /dev/null \
     || fail "The published $name is not signed by the pinned key. Nothing was built."
-  kept_digests=$(digests_of "$kept")
-  fresh_digests=$(digests_of "$fresh")
+  kept_digests=$(rpm_digests "$kept")
+  fresh_digests=$(rpm_digests "$fresh")
   [[ $kept_digests == "$fresh_digests" ]] || fail "The published $name is another package than this one. Nothing was built."
   install -m 644 -- "$kept" "$fresh"
   printf 'Kept the published %s.\n' "$name"
-}
-
-# "<header sha256> <payload sha256>", which signing does not change. RPM 6 names the payload digest PAYLOADSHA256 and has no
-# PAYLOADDIGEST, and it answers a query for an unknown tag with empty output and success, so the tag is chosen from the ones
-# this rpm lists and the answer must hold two digests.
-digests_of() {
-  local tags payload answer
-  tags=$(rpm --querytags)
-  if grep -qx PAYLOADSHA256 <<< "$tags"; then payload=PAYLOADSHA256
-  elif grep -qx PAYLOADDIGEST <<< "$tags"; then payload=PAYLOADDIGEST
-  else fail "Cannot read the digests of ${1##*/}. Nothing was built."
-  fi
-  answer=$(rpm -qp --nosignature --queryformat "%{SHA256HEADER} %{$payload}" "$1") || answer=
-  [[ $answer =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] || fail "Cannot read the digests of ${1##*/}. Nothing was built."
-  printf '%s\n' "$answer"
 }
 
 add_package() {
