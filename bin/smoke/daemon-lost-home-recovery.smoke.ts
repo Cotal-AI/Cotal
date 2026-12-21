@@ -100,7 +100,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -184,7 +184,21 @@ try {
   assert.equal(call("install", "--dry-run").result?.recovered, true);
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
-
+  const said = (r: ReturnType<typeof call>) => r.result?.recovered === true ? "recovered" : `${r.error?.code}: ${r.error?.message}`;
+  const modeOf = (dir: string) => (lstatSync(dir).mode & 0o777).toString(8);
+  // An explicit --daemon-home at 0755, kept as observed: the command's own directory check refuses it before any plan.
+  {
+    empty();
+    chmodSync(home, 0o755);
+    const dry = call("install", "--dry-run"), real = call("install");
+    const line = `ROW an empty home at 0755 | dry run: ${said(dry)} | real install: ${said(real)} | receipt: ${existsSync(receipt) ? "written" : "absent"} | mode after: ${modeOf(home)}`;
+    console.log(`  ${line}`);
+    const refused = `PERMISSION_DENIED: ${home} has mode 0755, not 0700`;
+    assert.equal(line, `ROW an empty home at 0755 | dry run: ${refused} | real install: ${refused} | receipt: absent | mode after: 755`);
+    chmodSync(home, 0o700);
+    assert.equal(call("install").result?.recovered, true);
+    assert.ok(existsSync(receipt));
+  }
   /** A child that takes service-repair.lock through the shipped acquireLock and keeps it until its stdin ends. */
   const holdLock = async () => {
     const holder = spawn(process.execPath, ["--input-type=module", "-e", `import { acquireLock } from "@cotal-ai/core";
@@ -256,35 +270,38 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
 
-  // Startup recovery cannot take the repair lock while another process holds it: it throws the lock's own refusal, parks
-  // nothing while it runs, and leaves the receipt as it was.
+  // Startup recovery cannot take the repair lock while another process holds it: it throws the lock's own refusal, the home's
+  // watcher reports no parked receipt during the call, and the receipt is left as it was.
   {
     const before = readFileSync(receipt);
     const parked = join(home, "service-startup-recovery.json");
     const holder = await holdLock();
-    let parkedSeen = 0, polls = 0;
+    // Every event the home's watcher reports for the parked name, for the whole call; the probe is the watcher's own control.
+    let parkedEvents = 0, probeSeen = 0;
+    const probe = "watch-probe";
+    const watcher = watch(home, (_event, name) => {
+      if (name === "service-startup-recovery.json") parkedEvents++;
+      if (name === probe) probeSeen = 1;
+    });
     try {
+      writeFileSync(join(home, probe), "");
+      rmSync(join(home, probe));
+      for (let i = 0; i < 100 && probeSeen === 0; i++) await delay(20);
       const reconcile = spawn(process.execPath, ["--input-type=module", "-e", `import { withNativeStartupRecoveryReconcile } from ${JSON.stringify(new URL("../dist/daemon/startup-recovery.js", import.meta.url).href)};
 try { await withNativeStartupRecoveryReconcile(async () => "ran", { stateDir: process.argv[1], env: { COTAL_DAEMON_NATIVE_SERVICE: "1" } }); process.stdout.write("ran"); }
 catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? error.message : String(error))); }`, home], { stdio: ["ignore", "pipe", "ignore"] });
       let out = "";
       reconcile.stdout!.on("data", (chunk: Buffer) => { out += chunk; });
-      const exited = once(reconcile, "exit");
-      let running = true;
-      void exited.then(() => { running = false; });
-      while (running) {
-        polls++;
-        if (existsSync(parked)) parkedSeen++;
-        await delay(50);
-      }
-      await exited;
+      await once(reconcile, "exit");
+      // Let the watcher deliver any event still queued from the call.
+      await delay(200);
       const message = JSON.parse(out) as string;
       const expected = `the daemon service lock is held by a live process (pid ${holder.pid}) and did not release within 5s`;
-      console.log(`  STARTUP threw=${message.startsWith(expected) ? 1 : 0} parked_seen=${parkedSeen} polls_above_0=${polls > 0 ? 1 : 0} parked_after=${existsSync(parked) ? 1 : 0} receipt_same=${readFileSync(receipt).equals(before) ? 1 : 0}`);
+      console.log(`  STARTUP threw=${message.startsWith(expected) ? 1 : 0} parked_events=${parkedEvents} watch_probe_seen=${probeSeen} parked_after=${existsSync(parked) ? 1 : 0} receipt_same=${readFileSync(receipt).equals(before) ? 1 : 0}`);
       assert.ok(message.startsWith(expected), `startup recovery throws the lock's own refusal: ${message}`);
-      assert.ok(polls > 0, "the parked file was polled while the call ran");
-      assert.equal(parkedSeen, 0, "no parked receipt exists while the call runs");
-    } finally { await holder.release(); }
+      assert.equal(probeSeen, 1, "the watcher reported the probe file before the call");
+      assert.equal(parkedEvents, 0, "the watcher reported no parked receipt during the call");
+    } finally { watcher.close(); await holder.release(); }
     assert.equal(existsSync(parked), false, "no parked receipt exists afterwards");
     assert.ok(readFileSync(receipt).equals(before), "the receipt is byte for byte as before");
   }
@@ -315,6 +332,59 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
   assert.equal(existsSync(receipt), false);
   assert.equal(daemon.exitCode, null, "the incumbent is left running when native identity cannot be verified");
   assert.doesNotMatch(readFileSync(native.calls, "utf8").slice(before), /"operation":"(?:start|stop|restart|enable|disable|daemon-reload)"/);
+  // After the check above, which covers every recovery before it: the default install this cell begins with is a fresh install,
+  // which reloads, enables and starts its own unit.
+  // The default daemon home, with calls that pass no --daemon-home: an emptied home at 0755 recovers in both, and the real
+  // install's create leaves it 0700. Its control holds one unrelated file: both refuse.
+  {
+    const defaultHome = join(env.COTAL_HOME, "daemon");
+    const defaultReceipt = join(defaultHome, "service-unit.json");
+    const callDefault = (op: string, ...flags: string[]) => {
+      const child = spawnSync(process.execPath, [cli, "daemon", op, "--json", ...flags], { env, cwd: root, encoding: "utf8", timeout: 20_000 });
+      assert.ok(child.stdout, child.stderr || child.error?.message);
+      return JSON.parse(child.stdout) as ReturnType<typeof call>;
+    };
+    native.defaultUnit(true);
+    try {
+      const installed = callDefault("install");
+      assert.equal(installed.result?.state, "installed", `the default install: ${JSON.stringify(installed)}`);
+      assert.ok(existsSync(join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName)), "the default unit is written");
+      assert.ok(readdirSync(join(defaultHome, "service-node")).length > 0, "the default install retains its Node");
+      const reset = (withState: boolean) => {
+        rmSync(defaultHome, { recursive: true });
+        mkdirSync(defaultHome, { mode: 0o755 });
+        chmodSync(defaultHome, 0o755);
+        if (withState) writeFileSync(join(defaultHome, "kept.txt"), "state\n");
+      };
+      reset(false);
+      const dry = callDefault("install", "--dry-run");
+      const afterDry = modeOf(defaultHome);
+      const real = callDefault("install");
+      console.log(`  ROW an empty default home at 0755 | dry run: ${said(dry)} | real install: ${said(real)} | receipt: ${existsSync(defaultReceipt) ? "written" : "absent"} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`);
+      assert.equal(dry.result?.recovered, true, `an empty default home at 0755, dry run: ${JSON.stringify(dry)}`);
+      assert.equal(real.result?.recovered, true, `an empty default home at 0755, real install: ${JSON.stringify(real)}`);
+      assert.ok(existsSync(defaultReceipt), "an empty default home at 0755: the receipt is written");
+      assert.equal(afterDry, "755", "the dry run leaves the mode");
+      assert.equal(modeOf(defaultHome), "700", "the real install leaves the home 0700");
+      reset(true);
+      const keptDry = callDefault("install", "--dry-run");
+      const keptAfterDry = modeOf(defaultHome);
+      const keptReal = callDefault("install");
+      console.log(`  ROW a default home at 0755 holding kept.txt | dry run: ${said(keptDry)} | real install: ${said(keptReal)} | receipt: ${existsSync(defaultReceipt) ? "written" : "absent"} | mode after the dry run: ${keptAfterDry} | mode after the real install: ${modeOf(defaultHome)}`);
+      for (const [which, answer] of [["dry run", keptDry], ["real install", keptReal]] as const) {
+        assert.equal(answer.error?.code, "CONFLICT", `a default home at 0755 holding kept.txt, ${which}: ${JSON.stringify(answer)}`);
+        assert.equal(answer.error?.message, conflict, `a default home at 0755 holding kept.txt, ${which}`);
+      }
+      assert.equal(existsSync(defaultReceipt), false, "a default home at 0755 holding kept.txt: the receipt stays absent");
+      assert.equal(keptAfterDry, "755", "the dry run leaves the mode");
+      assert.equal(modeOf(defaultHome), "700", "the real install's create leaves the home 0700");
+    } finally {
+      native.defaultUnit(false);
+      rmSync(defaultHome, { recursive: true, force: true });
+      rmSync(join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName), { force: true });
+    }
+  }
+
   console.log("lost-home recovery: stock client verifies the same daemon and refuses an unverified native owner");
 } finally {
   if (daemon?.pid && daemon.exitCode === null && daemon.signalCode === null) await killAndAwaitExit(daemon, "SIGTERM");

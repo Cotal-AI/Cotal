@@ -32,7 +32,11 @@ function homeLost(state: string, read: HomeRead): boolean {
 }
 
 /** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`homeRead`), it is also
- *  tolerated when the home holds nothing but its lock, as homeLost reads it; any other entry is state, and it is refused. */
+ *  tolerated when the home holds nothing but its lock, as homeLost reads it; any other entry is state, and it is refused.
+ *  In the dry run, a home homeLost counts lost whose only fault is its mode, which checkDir refuses as DIR_WRONG_MODE after
+ *  its symlink, type and owner checks, is tolerated too: the real install's create sets that mode to 0700 before its plan.
+ *  An explicit --daemon-home at that mode is refused earlier, by the command's target() checkDir, so this reaches only the
+ *  default home. */
 export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, homeRead?: HomeRead): T {
   const recoveredSource = readLocalRecordSource(unitPath, 64 * 1024, true)?.toString("utf8");
   if (!recoveredSource) throw new Error("the surviving daemon source could not be read");
@@ -42,7 +46,13 @@ export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, ren
   if (retained && retained !== linuxServiceNodePath(state)) throw new Error("the retained service runtime does not match this Node");
   if (retained) {
     try { verifyLinuxServiceNode(state, retained); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT" || (existsSync(state) && !(homeRead && homeLost(state, homeRead)))) throw error; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const lost = () => homeRead !== undefined && homeLost(state, homeRead);
+      if (code === "ENOENT" && (!existsSync(state) || lost())) return rendered;
+      if (code === "DIR_WRONG_MODE" && homeRead !== undefined && "dryRun" in homeRead && lost()) return rendered;
+      throw error;
+    }
   }
   return rendered;
 }
