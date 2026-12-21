@@ -19,8 +19,8 @@ import {
   chatHistDurable, chatStream, chatSubject, chatWildcard, dlvDurable, dlvStream, dmStream, eventPayloadStream, eventPayloadSubject, HISTORY_READERS,
   historyReaderConsumer, permissionsFor, pluginChannelStream, spacePrefix, subjectsOverlap, type MintOpts, type MintPrincipal,
 } from "@cotal-ai/core";
-import { compileChannelRows, type ChannelRows } from "../src/access-evaluator.js";
-import { NON_AGENT_MINTS, a0Space, addAgent, addPerson, agent, compileInput, emptyFixture, person, standing } from "./_access-lowering-fixture.js";
+import type { ChannelRows } from "../src/access-evaluator.js";
+import { NON_AGENT_MINTS, a0Space, addAgent, addPerson, agent, completeRows, compileInput, emptyFixture, person, standing } from "./_access-lowering-fixture.js";
 import type { Ck } from "./_access-history-live.js";
 
 type RowsLike = { readonly pub: { readonly allow: string[]; readonly deny: string[] }; readonly sub: { readonly allow: string[]; readonly deny: string[] } };
@@ -90,7 +90,7 @@ function closedCell(env: RowCellsEnv, [id, text, closed]: (typeof FORBIDS)[numbe
     const { f, subjects } = a0Space();
     const who = subjects.find(s => s.label === closed.subject);
     if (who === undefined) throw new Error(`the fixture has no subject ${closed.subject}`);
-    const rows = compileChannelRows(compileInput(f), agent(who.agentUid));
+    const rows = completeRows(compileInput(f), agent(who.agentUid));
     ck.ok(`${closed.label}: the compiled read holds ${closed.pattern} and denies ${closed.deny}`, rows.read.patterns.includes(closed.pattern) && rows.read.deny.includes(closed.deny));
     const opts = env.optsFor(rows);
     const permissions = env.rowsOf(permissionsFor("agent", env.space, env.principal, { ...opts, ...(closed.open === undefined ? {} : { allowSubscribe: [...(opts.allowSubscribe ?? []), closed.open] }), lifecycleUid: env.uid }));
@@ -128,7 +128,7 @@ function d1(env: RowCellsEnv): Promise<void> {
     const { f, subjects } = a0Space();
     const x2 = subjects.find(s => s.label === "x2");
     if (x2 === undefined) throw new Error("the fixture has no subject x2");
-    const compiled = mint(env.optsFor(compileChannelRows(compileInput(f), agent(x2.agentUid))));
+    const compiled = mint(env.optsFor(completeRows(compileInput(f), agent(x2.agentUid))));
     ck.eq("control: a compiled read keeps the delivery fetch and ack rows", bindRows(env, compiled.pub.allow).length, 2);
     console.log("    D1 checked 4 credentials against the delivery bind rows");
   });
@@ -209,7 +209,7 @@ function p4(env: RowCellsEnv): Promise<void> {
     standing(f, agent(z), "read", { kind: "channel", id: event });
     standing(f, agent(z), "read", { kind: "channel", id: "work.open" });
     const calls: string[] = [];
-    const rows = compileChannelRows({
+    const rows = completeRows({
       ...compileInput(f),
       observe: (label, action, object) => { calls.push(`${label} ${action} ${object.kind === "channel" ? object.id : object.kind}`); },
     }, agent(z));
