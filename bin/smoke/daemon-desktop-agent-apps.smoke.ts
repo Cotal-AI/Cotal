@@ -183,6 +183,159 @@ function recordService(target: Isolated, entry = cli) {
   return { paths, unitPath, unit, receiptFile, receipt };
 }
 
+/** A stand-in `codex` for the sign-in cancel cells. Each `login` takes the name in `$HOME/.next-login`, records its pid as
+ *  `$HOME/.pid-<name>` and waits for `$HOME/.release-<name>`; once released it marks the account signed in and exits 0. */
+const HELD_CODEX = `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo "codex-cli 0.1.0";;
+  "login status") if [ -f "$HOME/.signed-in" ]; then echo "Logged in"; exit 0; fi; printf 'Not logged in\\n' >&2; exit 1;;
+  "login ") name=$(cat "$HOME/.next-login"); printf '%s\\n' "$$" > "$HOME/.pid-$name"; echo "Waiting for the browser"
+    while [ ! -e "$HOME/.release-$name" ]; do sleep 0.1; done; touch "$HOME/.signed-in"; exit 0;;
+esac
+`;
+
+/** Whether a stand-in login's recorded pid is still a process whose environment names this HOME, read from /proc as Cell 7
+ *  reads it, so a reused pid cannot pass for it. */
+function loginAlive(home: string, pid: number): boolean {
+  try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`HOME=${home}`); } catch { return false; }
+}
+
+/** One service sign-in through the bridge, held by the stand-in until its release file appears. */
+function heldSignIn(target: Isolated, name: string) {
+  writeFileSync(join(target.home, ".next-login"), name);
+  let attempt: string | undefined;
+  let settled = false;
+  const frames = new Promise<Frame[]>((resolve, reject) => {
+    const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "ignore"] });
+    let out = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      out += chunk;
+      for (const line of out.split("\n").slice(0, -1)) {
+        const frame = JSON.parse(line) as Frame & { attempt?: string };
+        if (frame.event === "agent-app-progress" && typeof frame.attempt === "string") attempt ??= frame.attempt;
+      }
+    });
+    child.once("close", () => {
+      settled = true;
+      try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(error); }
+    });
+    child.stdin.end(`${JSON.stringify({ op: "agent-app-sign-in", name: "codex" })}\n`);
+  });
+  const pidFile = join(target.home, `.pid-${name}`);
+  return {
+    frames,
+    settled: () => settled,
+    started: async () => {
+      const pid = await waitFor(() => existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : undefined, `the ${name} login to start`);
+      return { pid, attempt: await waitFor(() => attempt, `the ${name} attempt`) };
+    },
+    release: () => writeFileSync(join(target.home, `.release-${name}`), ""),
+  };
+}
+
+const cancelSignIn = async (target: Isolated, attempt: string) => resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+const nativeCode = (frame: Frame) => (frame.error?.native as { code?: string } | undefined)?.code;
+
+/** Cancelling a waiting sign-in through a running service: C1, C2, C5, C6 and C7 in the header. */
+async function signInCancelCells() {
+  const target = isolated("sign-in-cancel");
+  recordService(target);
+  const native = fakeSystemd(target);
+  const codex = join(target.home, ".local", "bin", "codex");
+  mkdirSync(join(target.home, ".local", "bin"), { recursive: true, mode: 0o700 });
+  writeFileSync(codex, HELD_CODEX, { mode: 0o700 });
+  const running = launchService(target);
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    const paths = daemonPaths(target.env, target.env.COTAL_HOME);
+    // C1: A through the service, B a held stand-in this cell starts itself in another HOME.
+    {
+      const other = isolated("sign-in-cancel-b");
+      writeFileSync(join(other.home, ".next-login"), "b");
+      const b = spawn(codex, ["login"], { env: other.env, stdio: "ignore" });
+      const bPid = await waitFor(() => existsSync(join(other.home, ".pid-b")) ? Number(readFileSync(join(other.home, ".pid-b"), "utf8")) : undefined, "B's login");
+      const a = heldSignIn(target, "c1");
+      const { pid, attempt } = await a.started();
+      const reply = await cancelSignIn(target, attempt);
+      const end = resultOf(await a.frames);
+      const aLeft = loginAlive(target.home, pid) ? 1 : 0;
+      const lockFree = await withAppMutation(paths, async () => true).catch(() => false);
+      const bAlive = loginAlive(other.home, bPid) ? 1 : 0;
+      b.kill("SIGKILL");
+      console.log(`  COUNT sign_in_cancel_only reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === attempt ? 1 : 0} a_left=${aLeft} sign_in_reply=${end.error?.code}:${nativeCode(end)} lock_free=${lockFree ? 1 : 0} b_alive=${bAlive}`);
+      check(reply.ok && reply.result?.outcome === "cancelled" && reply.result.attempt === attempt && aLeft === 0 && end.error?.code === "USAGE_INVALID"
+        && nativeCode(end) === "CANCELLED" && lockFree && bAlive === 1, `C1: ${JSON.stringify({ reply, end })}`);
+    }
+    // C2: attempt 1 cancelled, then attempt 2. Attempt 1's release, written while attempt 2 runs, writes nothing.
+    {
+      const first = heldSignIn(target, "c2a");
+      const one = await first.started();
+      check((await cancelSignIn(target, one.attempt)).result?.outcome === "cancelled", "C2: attempt 1 was cancelled");
+      await first.frames;
+      const second = heldSignIn(target, "c2b");
+      await second.started();
+      first.release();
+      await delay(1000);
+      const lateWrote = existsSync(join(target.home, ".signed-in")) ? 1 : 0;
+      const retry = second.settled() ? "settled" : "signing-in";
+      second.release();
+      const controlRetry = (resultOf(await second.frames).result?.app as App | undefined)?.state;
+      console.log(`  COUNT sign_in_late_after_cancel retry_state=${retry} late_wrote=${lateWrote} control_retry_state=${controlRetry}`);
+      check(retry === "signing-in" && lateWrote === 0 && controlRetry === "signed-in", `C2: ${JSON.stringify({ retry, lateWrote, controlRetry })}`);
+      rmSync(join(target.home, ".signed-in"), { force: true });
+    }
+    // C5: attempt 1 cancelled, attempt 2 running. A second cancel naming attempt 1 stops nothing; one naming attempt 2 stops it.
+    {
+      const first = heldSignIn(target, "c5a");
+      const one = await first.started();
+      check((await cancelSignIn(target, one.attempt)).result?.outcome === "cancelled", "C5: attempt 1 was cancelled");
+      await first.frames;
+      const second = heldSignIn(target, "c5b");
+      const two = await second.started();
+      const late = await cancelSignIn(target, one.attempt);
+      const retryAlive = loginAlive(target.home, two.pid) ? 1 : 0;
+      const control = await cancelSignIn(target, two.attempt);
+      await second.frames;
+      const controlLeft = loginAlive(target.home, two.pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_names_attempt late_reply=${late.result?.outcome} late_attempt=${late.result?.attempt === one.attempt ? 1 : 0} retry_alive=${retryAlive} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(late.result?.outcome === "cancelled" && late.result.attempt === one.attempt && retryAlive === 1 && control.result?.outcome === "cancelled"
+        && control.result.attempt === two.attempt && controlLeft === 0, `C5: ${JSON.stringify({ late, control })}`);
+    }
+    // C6: a sign-in that ends on its own answers completed; the control cancels a fresh held attempt.
+    {
+      const own = heldSignIn(target, "c6a");
+      const { attempt } = await own.started();
+      own.release();
+      const row = (resultOf(await own.frames).result?.app as App | undefined)?.state;
+      const reply = await cancelSignIn(target, attempt);
+      rmSync(join(target.home, ".signed-in"), { force: true });
+      const fresh = heldSignIn(target, "c6b");
+      const held = await fresh.started();
+      const control = await cancelSignIn(target, held.attempt);
+      await fresh.frames;
+      const controlLeft = loginAlive(target.home, held.pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_completed reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === attempt ? 1 : 0} row=${row} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(reply.result?.outcome === "completed" && reply.result.attempt === attempt && row === "signed-in" && control.result?.outcome === "cancelled" && controlLeft === 0,
+        `C6: ${JSON.stringify({ reply, row, control })}`);
+    }
+    // C7: a cancel naming a well-formed attempt the service never started.
+    {
+      const held = heldSignIn(target, "c7");
+      const { pid, attempt } = await held.started();
+      const never = "AAAAAAAAAAAAAAAAAAAAAA";
+      const reply = await cancelSignIn(target, never);
+      const heldAlive = loginAlive(target.home, pid) ? 1 : 0;
+      const control = await cancelSignIn(target, attempt);
+      await held.frames;
+      const controlLeft = loginAlive(target.home, pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_not_found reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === never ? 1 : 0} held_alive=${heldAlive} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(reply.result?.outcome === "not-found" && reply.result.attempt === never && heldAlive === 1 && control.result?.outcome === "cancelled" && controlLeft === 0,
+        `C7: ${JSON.stringify({ reply, control })}`);
+    }
+  } finally { await running.stop(); }
+}
+
 async function ownedInstall() {
   const target = isolated("owned-install");
   const service = recordService(target);
@@ -940,6 +1093,7 @@ async function standardCells() {
   }
   if (process.platform === "linux") {
     await routingCells(target);
+    await signInCancelCells();
     await foreignOwnerCells();
     await ownedInstall();
     await checkAgainAfterSeat();
@@ -976,6 +1130,7 @@ async function routingCells(target: Isolated) {
     const ops: string[] = [];
     let dropMutation = false;
     let refusal: { code: string; message: string } | undefined;
+    let cancelAnswer = false;
     mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
     const lifetime = holdLifetime(paths.lock);
     const blocked = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
@@ -986,7 +1141,7 @@ async function routingCells(target: Isolated) {
       peer.on("data", chunk => {
         buffer += chunk;
         for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
-          const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string; appVersion?: string };
+          const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string; appVersion?: string; attempt?: string };
           const { id, v, op } = wire;
           if (op === "status") {
             peer.write(`${JSON.stringify({ id, v, ok: true, result: { state: "ready", protocol: v, version: "0.183.1", pid: process.pid, managers: [] } })}\n`);
@@ -1002,7 +1157,8 @@ async function routingCells(target: Isolated) {
             return;
           }
           const row = { name: "claude", title: "Claude Code", state: "signed-in", version: "9.8.7" };
-          const reply = op === "agent-app-sign-in" ? { ok: true, result: { app: row } }
+          const reply = op === "agent-app-sign-in-cancel" && cancelAnswer ? { ok: true, result: { outcome: "cancelled", attempt: wire.attempt } }
+            : op === "agent-app-sign-in" ? { ok: true, result: { app: row } }
             : op === "agent-apps" ? { ok: true, result: { apps: [row], management: "service", serviceAppPickup: true } }
               : { ok: false, error: { code: "UNKNOWN_OP", message: `unexpected ${op}` } };
           peer.write(`${JSON.stringify({ id, v, ...reply })}\n`);
@@ -1041,6 +1197,19 @@ async function routingCells(target: Isolated) {
       check(readFileSync(target.env.CURL_CALLS!, "utf8") === downloads, "the Desktop sidecar did not run a second installer");
       check(readFileSync(unitPath, "utf8") === unit && readFileSync(receiptFile, "utf8") === receipt, "the unit and its receipt are unchanged");
       check(!existsSync(systemctlCalls), `the service was never reloaded or restarted: ${existsSync(systemctlCalls) ? readFileSync(systemctlCalls, "utf8") : ""}`);
+      // C3: an older service sends no attempt and answers the cancel op UNKNOWN_OP; the same rig answering cancelled is the control.
+      refusal = undefined;
+      const older = await request(target, { op: "agent-app-sign-in", name: "claude" });
+      const relayed = older.some(frame => "attempt" in frame) ? 1 : 0;
+      const attempt = "BBBBBBBBBBBBBBBBBBBBBB";
+      const unknown = resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+      cancelAnswer = true;
+      const answered = resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+      cancelAnswer = false;
+      console.log(`  COUNT sign_in_cancel_older relayed_attempt=${relayed} cancel_code=${unknown.error?.code} control_reply=${(answered.result as { outcome?: string } | undefined)?.outcome}`);
+      check(relayed === 0 && unknown.ok === false && unknown.error?.code === "UNKNOWN_OP" && answered.ok === true
+        && (answered.result as { outcome?: string; attempt?: string }).outcome === "cancelled" && (answered.result as { attempt?: string }).attempt === attempt,
+        `C3: ${JSON.stringify({ unknown, answered })}`);
     } finally {
       await new Promise<void>(resolve => daemon.close(() => resolve()));
       lifetime.release();

@@ -15,7 +15,7 @@ import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
 import { controls, recover, type Recovery, type RecoveryHost } from "./worker-recovery.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
-import type { DaemonGenerationMeta, DaemonGenerationState, DaemonStatus } from "./protocol.js";
+import type { CancelResult, DaemonGenerationMeta, DaemonGenerationState, DaemonStatus } from "./protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
@@ -27,6 +27,8 @@ type Pending = {
   timer: ReturnType<typeof setTimeout>;
   statusOnDisconnect?: () => DaemonStatus;
   login?: string;
+  /** The attempt a service agent-app sign-in named on its first progress frame. */
+  signIn?: string;
   replied?: boolean;
   managerStart?: { state: "queued"; deadlinePassed: () => boolean; stopWatchingDisconnect?: () => void } | { state: "admitted" | "expired" | "withdrawn" };
 };
@@ -108,6 +110,7 @@ export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, 
   if (message.kind === "reply") {
     pending.replied ||= !("event" in message.frame) || message.frame.event === "login-result";
     const frame = message.frame;
+    if (frame.ok && "event" in frame && frame.event === "agent-app-progress" && frame.attempt !== undefined) pending.signIn ??= frame.attempt;
     if (frame.ok && "result" in frame && "state" in frame.result && frame.result.state === "ready" && "protocol" in frame.result) {
       void pending.connection.write({ ...frame, result: projectStatus(frame.result as DaemonStatus) });
     } else void pending.connection.write(frame);
@@ -331,6 +334,15 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
       const recipient = [...retiring, ...(peer ? [peer] : [])].find(candidate => [...candidate.pending.values()].some(p => p.login === request.attempt));
       if (recipient && recipient !== peer) {
         connection.replyTask(recipient.calls.call("cancel-login", [request.attempt]).then(result => connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: true, result: result as Awaited<ReturnType<DaemonRequestWorker["cancelLogin"]>> }), () => connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "the retiring daemon worker did not confirm cancellation" } })));
+        return;
+      }
+    }
+    if (request.op === "agent-app-sign-in-cancel") {
+      // A cancel goes to the worker running the named attempt, a retiring one included. A worker that holds no such attempt
+      // answers from what it remembers, so the active worker takes any cancel no worker is running.
+      const recipient = [...retiring, ...(peer ? [peer] : [])].find(candidate => [...candidate.pending.values()].some(p => p.signIn === request.attempt));
+      if (recipient && recipient !== peer) {
+        connection.replyTask(recipient.calls.call("cancel-agent-app-sign-in", [request.attempt]).then(result => connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: true, result: result as CancelResult }), () => connection.write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "the retiring daemon worker did not confirm cancellation" } })));
         return;
       }
     }

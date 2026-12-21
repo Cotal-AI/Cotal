@@ -14,6 +14,7 @@ import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexRepla
 import { installedVersion, statusReading } from "./agent-app-status.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
+import type { SignInAttempt } from "./agent-app-sign-in-attempts.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
 import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
@@ -91,16 +92,16 @@ export function shownLine(raw: string): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 
-interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
+interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
 
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
  *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. */
-function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
+function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const tail: string[] = [];
-    let timedOut = false, partial = "";
+    let timedOut = false, cancelled = false, partial = "";
     let blockedFolder: string | undefined;
     const take = (chunk: Buffer) => {
       const parts = (partial + chunk.toString("utf8")).split(/\r\n|\r|\n/);
@@ -129,21 +130,24 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
       } catch { /* already ended */ }
     };
     const timer = setTimeout(() => { timedOut = true; kill(); }, opts.timeoutMs);
+    // A cancel kills the same process group the time limit does; the run still settles only once the child has closed.
+    const cancel = () => { cancelled = true; kill(); };
+    if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
     // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in
     // either, so it stops instead of outliving the app.
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") kill(); } }, 2_000);
-    const settle = () => { clearTimeout(timer); clearInterval(watch); };
+    const settle = () => { clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); };
     child.once("error", error => { settle(); reject(error); });
-    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, tail, blockedFolder }); });
+    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, cancelled: cancelled && code !== 0, tail, blockedFolder }); });
   });
 }
 
 /** Run an executable found on `path`, through cmd.exe when Windows finds a batch shim. */
-function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: ApprovalOutput): Promise<Ran> {
+function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: ApprovalOutput, signal?: AbortSignal): Promise<Ran> {
   const env = { ...process.env, PATH: path };
   const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
-  return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...(emit ? { emit } : {}), ...(approval ? { approval } : {}) });
+  return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...(emit ? { emit } : {}), ...(approval ? { approval } : {}), ...(signal ? { signal } : {}) });
 }
 
 async function versionOf(command: string, path: string, timeoutMs = 10_000): Promise<string | undefined> {
@@ -534,14 +538,22 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
   }
 }
 
-/** Start the harness's own browser sign-in and wait for it to finish, then check it. */
-async function signInAgentApp(name: string, emit: Emit, service: boolean): Promise<AgentApp> {
+/** The sentence for a sign-in a cancel stopped, on the service's reply and the bridge's alike. */
+export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed in.";
+
+/** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
+ *  sign-in for `agent-app-sign-in-cancel`, and a cancel ends its process group before the sign-in refuses as cancelled. */
+async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
   const path = await accountPath();
-  const ran = await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path, AGENT_APP_SIGN_IN_TIMEOUT_MS, emit,
-    { url: line => daemonAppApproval(name, line), local: !service });
+  const ran = attempt?.signal.aborted ? undefined : await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path,
+    AGENT_APP_SIGN_IN_TIMEOUT_MS, emit, { url: line => daemonAppApproval(name, line), local: !service }, attempt?.signal);
+  if (!ran || ran.cancelled) {
+    attempt?.stoppedByCancel();
+    throw new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } });
+  }
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `sign-in did not finish within 10 minutes and was stopped`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   return await row(app, path);
@@ -621,7 +633,7 @@ function servicePickup(dirs: readonly string[]) {
 }
 
 /** One host operation core. The bridge may refresh the service after the terminal reply. */
-export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit): Promise<ServiceAppResult> {
+export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit, attempt?: SignInAttempt): Promise<ServiceAppResult> {
   if (req.op === "agent-apps") {
     if (management === "local") return { apps: await agentApps(), management };
     if (!req.refresh) return { apps: await agentApps(), management, serviceAppPickup: true };
@@ -631,7 +643,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" ? [] : serviceAppDirs(app, path));
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
-  if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service") };
+  if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service", attempt) };
   if (req.op === "agent-app-setup") return { app: await setUpChats(req.name, req.space, progress) };
   try {
     return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
