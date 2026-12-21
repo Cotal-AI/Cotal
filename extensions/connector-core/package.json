@@ -63,7 +63,8 @@
     "@nats-io/transport-node": "3.4.0"
   },
   "files": [
-    "dist"
+    "dist",
+    "stacks"
   ],
   "publishConfig": {
     "access": "public"

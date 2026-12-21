@@ -854,6 +854,16 @@ try {
   const packedPkg = execFileSync("tar", ["xzf", cotalTgz, "-O", "package/package.json"], { env: cleanEnv, encoding: "utf8" });
   check("cotal-ai tarball has concrete dep versions (workspace: replaced)", !packedPkg.includes("workspace:"));
 
+  // The skill stacks ship once, in the connector-core every connector depends on. A `files` entry
+  // that drops the dot-directory would leave the Claude Code plugin path broken in a release that
+  // otherwise looks complete, so the packed tarball is read rather than the working tree.
+  const coreTgz = join(tgz, tarballs.find((f) => /^cotal-ai-connector-core-\d/.test(f)) ?? "");
+  const coreListing = execFileSync("tar", ["tzf", coreTgz], { env: cleanEnv, encoding: "utf8" });
+  check("connector-core tarball ships the coding stack's Claude Code plugin manifest",
+    coreListing.includes("package/stacks/coding/.claude-plugin/plugin.json"), coreTgz);
+  const stackSkills = coreListing.split("\n").filter((line) => /^package\/stacks\/coding\/skills\/cstack-[a-z-]+\/SKILL\.md$/.test(line));
+  check("connector-core tarball ships all 17 coding stack skills", stackSkills.length === 17, stackSkills.length);
+
   // Every bundled payload must carry the umbrella's exact version — the reconcile stamps that version
   // as the generation, so a skewed payload would be installed and treated as current (F1). The prepack
   // asserts this too; the tarball is the last place to catch it before a customer install.
