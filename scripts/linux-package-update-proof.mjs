@@ -52,10 +52,11 @@ const formats = {
     served: 'rpm/x86_64/repodata/repomd.xml.asc',
   },
 };
+// No format is assumed: main() refuses a run whose PROOF_FORMAT names neither, before anything reads `packaged`.
 const format = enumValue(process.env.PROOF_FORMAT, Object.keys(formats));
-const packaged = formats[format] ?? formats.deb;
+const packaged = formats[format];
 const hookFile = '/usr/lib/Cotal/package-update-pre-invoke';
-const updaterFiles = ['/usr/lib/Cotal/package-update', hookFile, packaged.sourceList, '/usr/share/keyrings/cotal-archive.asc',
+const updaterFiles = () => ['/usr/lib/Cotal/package-update', hookFile, packaged.sourceList, '/usr/share/keyrings/cotal-archive.asc',
   '/usr/lib/systemd/system/cotal-package-update@.service', `/usr/lib/systemd/system/${timer}`,
   '/usr/share/polkit-1/rules.d/49-cotal-package-update.rules'];
 // Each counted line is the daemon's own, matched by a fixed part of its text.
@@ -439,7 +440,7 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   await requireCall('install N', call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', ...packaged.install(join(packages, packaged.file(versions.source)))], 300_000));
   const installedBefore = await installedVersion(call);
   say(`package before: ${installedBefore === versions.source ? 'N' : 'other'}`);
-  const missing = updaterFiles.filter(file => !existsSync(file));
+  const missing = updaterFiles().filter(file => !existsSync(file));
   say(`updater files: ${missing.length === 0 ? 'present' : `${missing.length} missing`}`);
   assertRehearsal(installedBefore === versions.source && missing.length === 0, 'N or its updater files are not installed');
   // apt runs the hook as root before dpkg. The check reads the path itself, never followed: a regular file, uid 0, gid 0, mode
