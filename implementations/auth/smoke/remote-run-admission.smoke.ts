@@ -361,7 +361,7 @@ try {
   const writtenAgent = mintAgentUid();
   await admit({ runId: agentRun, subject: subjectFor(alice) }, {}, {}, async () => ({ kind: "agent", id: writtenAgent }));
   await admit({ runId: personRun, subject: subjectFor(alice) }, {}, {}, async () => ({ kind: "person", id: personA }));
-  const [agentView, personView] = [await readRunAdmission(jsm, SPACE, "manager", agentRun), await readRunAdmission(jsm, SPACE, "manager", personRun)];
+  const agentView = await readRunAdmission(jsm, SPACE, "manager", agentRun), personView = await readRunAdmission(jsm, SPACE, "manager", personRun);
   c("a starter the resolver returns is written into the admission, and read back as an agent or a person",
     agentView.admission.starter?.kind === "agent" && agentView.admission.starter.id === writtenAgent &&
     personView.admission.starter?.kind === "person" && personView.admission.starter.id === personA);
