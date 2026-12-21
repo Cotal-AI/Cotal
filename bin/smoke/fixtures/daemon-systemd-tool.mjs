@@ -41,7 +41,9 @@ if (basename(process.argv[1]) === "loginctl") {
   operation = "directory-read";
   console.log(context.environmentOutput ?? `HOME=${context.home}\nXDG_CONFIG_HOME=${context.config}${context.cotalHome ? `\nCOTAL_HOME=${context.cotalHome}` : ""}`);
 } else if (args.includes("show")) {
-  const unit = args[args.indexOf("show") + 1];
+  // The unit is the first argument after `show` that is not an option, as systemctl reads it: `show --no-pager <unit>` names
+  // the same unit as `show <unit> --no-pager`.
+  const unit = args.slice(args.indexOf("show") + 1).find((arg) => !arg.startsWith("-"));
   if (unit === "*") {
     operation = "all-units-read";
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
@@ -56,7 +58,14 @@ if (basename(process.argv[1]) === "loginctl") {
     process.exit(0);
   }
   operation = "unit-read";
-  if (!context.units.includes(unit)) process.exit(89);
+  // With `recordLoadState`, a read of LoadState alone records what it answered, `failed` when the unit is unknown here, so a
+  // cell can tell a unit reported not found from a read that failed. Without it the calls log is as before.
+  const requestedProperties = args.filter((arg) => arg.startsWith("--property=")).map((arg) => arg.slice(11));
+  const loadStateOnly = context.recordLoadState === true && args.includes("--value") && requestedProperties.length === 1 && requestedProperties[0] === "LoadState";
+  if (!context.units.includes(unit)) {
+    if (loadStateOnly) appendFileSync(context.calls, JSON.stringify({ operation, loadState: "failed" }) + "\n");
+    process.exit(89);
+  }
   if (context.changeSourceDuringUnitRead && args.includes("--property=FragmentPath")) {
     context.recoveryUnitReads = (context.recoveryUnitReads ?? 0) + 1;
     writeFileSync(process.env.DAEMON_UNIT_FIXTURE, `${JSON.stringify(context)}\n`);
@@ -75,7 +84,8 @@ if (basename(process.argv[1]) === "loginctl") {
   };
   const requested = args.filter((arg) => arg.startsWith("--property=")).map((arg) => arg.slice(11));
   if (args.includes("--value") && requested.length === 1 && requested[0] === "UnitFileState") operation = "autostart-read";
-  if (args.includes("--value") && requested.length === 1 && requested[0] in fields) console.log(fields[requested[0]]);
+  if (loadStateOnly) { console.log(fields.LoadState); appendFileSync(context.calls, JSON.stringify({ operation, loadState: fields.LoadState }) + "\n"); process.exit(0); }
+  else if (args.includes("--value") && requested.length === 1 && requested[0] in fields) console.log(fields[requested[0]]);
   else if (requested.length) { for (const key of requested) if (key in fields) console.log(`${key}=${fields[key]}`); }
   else console.log(`Id=${unit}\nLoadState=loaded\nFragmentPath=${fields.FragmentPath}\nDropInPaths=${fields.DropInPaths}\nNeedDaemonReload=${fields.NeedDaemonReload}`);
 } else {
