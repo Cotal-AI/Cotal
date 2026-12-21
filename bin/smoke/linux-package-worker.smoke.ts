@@ -240,16 +240,17 @@ case $name in
   Candidate: %s
 ' "$installed" "$installed"; exit 0
     fi
-    # An inert fixture pin, read here and never by the worker (W19, W20). Only the two files real APT was measured under are
-    # known, compared byte for byte: "Package: cotal / Pin: version <installed> / Pin-Priority: 1001" answers, under the pins,
-    # the installed version as the candidate at 1001, and with preference pins left out the newest; "Package: libother / Pin:
-    # version 0.206.0 / Pin-Priority: 1001" answers the newest in both reads. Any other content fails closed, as apt-cache does
-    # on a preferences file it cannot parse: an E: line on stderr and exit 100.
-    if [[ " $* " == *" policy cotal "* && -e /etc/apt/preferences.d/cotal-fixture ]]; then
+    # An inert fixture pin, read here and never by the worker (W19, W20), and only on the read under the pins. The read with
+    # preference pins left out never reads it: the worker's off read passes both Preferences options, so real APT does not open
+    # preferences.d there, and that read falls through to the branch below. Only the two files real APT was measured under
+    # are known, compared byte for byte: "Package: cotal / Pin: version <installed> / Pin-Priority: 1001" answers the
+    # installed version as the candidate at 1001, and "Package: libother / Pin: version 0.206.0 / Pin-Priority: 1001" answers
+    # the newest. Real APT was measured accepting a malformed record without an error, so the stand-in does not guess an
+    # answer for any other content: by its own rule it refuses it, with an E: line on stderr and exit 100.
+    if [[ " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* && -e /etc/apt/preferences.d/cotal-fixture ]]; then
       fixture=/etc/apt/preferences.d/cotal-fixture
       if cmp -s "$fixture" <(printf 'Package: cotal\nPin: version %s\nPin-Priority: 1001\n' "$installed"); then
-        if [[ " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then pin_policy "$candidate" 500 "$candidate"
-        else pin_policy "$installed" 1001 "$candidate"; fi
+        pin_policy "$installed" 1001 "$candidate"
       elif cmp -s "$fixture" <(printf 'Package: libother\nPin: version 0.206.0\nPin-Priority: 1001\n'); then
         pin_policy "$candidate" 500 "$candidate"
       else
