@@ -147,7 +147,7 @@
  *  W90 RED: deb, the administrator unit reinstalls the installed version once (APT simulates it only with --reinstall), its run
  *      ends installed, and both pointers name its run, which ends the pause;
  *  W91 RED: rpm, the administrator unit cannot reinstall the installed version, so it ends `refused unresolved` at check, installs
- *      nothing, and changes no record: the pause stays on and is never reported up to date;
+ *      nothing, and changes no record: the pause stays on;
  *  W92 RED: a plain install ends `refused unresolved` at check, installs nothing and changes no record;
  *  W93 RED: the timer's run with automatic installs on ends the same way;
  *  W94 control: the timer's run with automatic installs off is a check, as it is for a newer version: it ends `none` as before.

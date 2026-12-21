@@ -351,9 +351,10 @@ case $kind in
   *) fail unsupported ;;
 esac
 if [[ $from == "$target" ]]; then
-  # An unresolved earlier install is never reported up to date: what that install left is not known. The plain install, and the
-  # timer's run that would install, refuse as they do for a newer version. The paused administrator install reinstalls the
-  # installed version on deb, so its own verified install ends the pause; rpm's install cannot reinstall it, so it refuses.
+  # A run that would install is never told up to date while an earlier install is unresolved: what that install left is not
+  # known. The plain install, and the timer's run that would install, refuse as they do for a newer version; a check, and the
+  # timer's run with automatic installs off, still end none. The paused administrator install reinstalls the installed version
+  # on deb, so its own verified install ends the pause; rpm's install cannot reinstall it, so it refuses.
   if [[ $paused_admin == yes && $kind == rpm ]] \
     || { [[ $mode == install || ( $mode == scheduled && ! -e $state/automatic-off ) ]] && unresolved; }; then
     record ended refused unresolved no

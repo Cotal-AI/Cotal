@@ -147,6 +147,46 @@ fn the_resolve_command_starts_the_administrator_install_only_while_installs_are_
     }
 }
 
+/// A pointer file the app cannot open says nothing about the pause: the worker reads it as root and finds it valid, so the
+/// window shows the unreadable result and Install as administrator starts nothing. Control: the same file readable again.
+#[cfg(unix)]
+#[test]
+fn a_pointer_file_the_app_cannot_read_is_not_a_pause() {
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["last-install.json", "last-installed.json"] {
+        let state = state();
+        put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+        put(&state, "last-install.json", &pointer(P));
+        put(&state, "last-installed.json", &pointer(P));
+        let path = state.0.join(name);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            eprintln!("skipped: this test runs as root, which opens a mode 000 file, so an unreadable pointer cannot be made");
+            return;
+        }
+        let closed = view(&state);
+        assert_eq!((closed.phase, closed.reason.as_deref(), unresolved(&closed)), ("failed", Some("unreadable-result"), None), "{name} at 000");
+        assert!(!crate::linux_update_decide::resolve_starts(&closed), "{name} at 000 starts nothing");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let open = view(&state);
+        assert_eq!(unresolved(&open), None, "control: {name} at 0644");
+        assert_ne!(open.phase, "failed", "control: {name} at 0644");
+    }
+}
+
+/// How a pointer's bounded read is read: only complete bytes that are not one exact pointer, or a file that is not a regular
+/// file of at most 4096 bytes, are Invalid, the worker's reason to pause. A failed read is Unknown. Control: the worker's bytes.
+#[test]
+fn a_read_that_fails_is_unknown_and_never_a_pause() {
+    use crate::linux_update_record::{pointer_from, Fault, Pointer};
+    assert!(matches!(pointer_from(Err(Fault::Failed)), Pointer::Unknown));
+    assert!(matches!(pointer_from(Err(Fault::Invalid)), Pointer::Invalid));
+    assert!(matches!(pointer_from(Ok(Some(b"{".to_vec()))), Pointer::Invalid));
+    assert!(matches!(pointer_from(Ok(None)), Pointer::Absent));
+    let worker = format!("{}\n", pointer(P));
+    assert!(matches!(pointer_from(Ok(Some(worker.into_bytes()))), Pointer::Names(run) if run == P), "control: the worker's exact pointer");
+}
+
 /// The window's way out of the pause asks the system updater for one thing only: the administrator install, which always
 /// asks for an administrator. The command is compiled only into the Linux desktop build, which tests do not build, so its
 /// declaration is read from the source: it takes nothing from the window but the app handle, and names no mode but

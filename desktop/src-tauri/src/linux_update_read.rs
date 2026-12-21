@@ -78,7 +78,7 @@ fn last_installed(state: &Path) -> Result<Option<Run>, ()> {
     match read_pointer(&state.join("last-installed.json")) {
         Pointer::Absent => Ok(None),
         Pointer::Names(run) => read_run(state, &run).ok().filter(Run::installed).map(Some).ok_or(()),
-        Pointer::Unreadable => Err(()),
+        Pointer::Invalid | Pointer::Unknown => Err(()),
     }
 }
 
@@ -102,9 +102,10 @@ fn phase_view(phase: &'static str, version: Option<String>, reason: Option<&str>
 /// the proven one is unconfirmed, whatever ran after it; otherwise the single newest run says what was last seen. Nothing
 /// unknown reads as installed, ready, current or available, and the legacy files are not read.
 fn record_view(state: &Path, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
-    // The worker pauses when either pointer file does not read as one pointer, trusting neither, and only the administrator's
-    // install passes, so the window says paused and offers it. A pointer that reads but names a run that does not is unreadable.
-    if ["last-install.json", "last-installed.json"].iter().any(|name| matches!(read_pointer(&state.join(name)), Pointer::Unreadable)) {
+    // The window shows the pause only when it can see the worker's own reason itself: a pointer file present and not one exact
+    // pointer. A pointer the app could not read is unknown and shows the unreadable result below, never a pause; so does a
+    // pointer that reads but names a run that does not.
+    if ["last-install.json", "last-installed.json"].iter().any(|name| matches!(read_pointer(&state.join(name)), Pointer::Invalid)) {
         let mut view = phase_view("unconfirmed", None, None);
         view.unresolved = Some(true);
         return view;
@@ -114,7 +115,7 @@ fn record_view(state: &Path, current: &str, unit: impl FnOnce(&str) -> UnitAnswe
         Pointer::Absent => None,
         Pointer::Names(run) if proven.as_ref().is_some_and(|proven| proven.run == run) => None,
         Pointer::Names(run) => Some(run),
-        Pointer::Unreadable => return unreadable(),
+        Pointer::Invalid | Pointer::Unknown => return unreadable(),
     };
     let Ok(runs) = read_runs(state) else { return unreadable() };
     let Ok(latest) = latest(&runs) else { return unreadable() };
