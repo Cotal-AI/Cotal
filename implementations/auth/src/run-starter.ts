@@ -12,6 +12,7 @@ async function naming(reg: LifecycleRegistry, run: Run) {
   try { return await readIdentityNaming(reg, run); } catch { throw unavailable(); }
 }
 
+/** The ledger read of the person branch. A caller may supply its own to stand in for the disk. */
 type LedgerReader = (dir: string) => Promise<ReturnType<typeof loadActorLedger>>;
 
 /** The person keys that own a live interactive ledger row of this lifecycle UID. A row is live while

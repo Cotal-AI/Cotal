@@ -76,9 +76,10 @@ try {
   // The link switch gates the starter writer: absent writes today's bytes, anything else refuses before any record.
   const cellsBefore = counted.cells();
   const ledgerDir = mkdtempSync(join(tmpdir(), "cotal-keyed-starter-"));
+  const conn = nc;
   const registryAt = async (name: string, row?: unknown) => {
     await createEndpointStreams(jsm, kvm, name);
-    const reg = await openLifecycleRegistry(nc!, name);
+    const reg = await openLifecycleRegistry(conn, name);
     if (row !== undefined) await registryStores(reg).authKv.put("agentlink.enable", new TextEncoder().encode(JSON.stringify(row)));
     return reg;
   };
@@ -86,7 +87,11 @@ try {
   const unknownSwitch = await registryAt("keyed-switch-odd", { v: 2, enabled: false });
   const keysOf = async () => { const out: string[] = []; for await (const key of await kv.keys()) out.push(key); return out.sort(); };
   const todaysKeys = ["admittedAt", "caller", "ceiling", "endpoint", "instanceId", "provenance", "runId", "space", "version"];
-  const written = async (runId: string) => JSON.parse(new TextDecoder().decode((await kv.get(`admission.v1.manager.${runId}`))?.value)) as Record<string, unknown>;
+  const written = async (runId: string): Promise<Record<string, unknown>> => {
+    const found = await kv.get(`admission.v1.manager.${runId}`);
+    const parsed: Record<string, unknown> = found ? JSON.parse(new TextDecoder().decode(found.value)) : {};
+    return parsed;
+  };
   const control = await forward("run-start-keyed", { id: mintLifecycleUid() });
   const gated = await forward("run-start-keyed", { id: mintLifecycleUid() }, {}, runStarterOf(absentSwitch, ledgerDir));
   assert.equal(control.winner, true); assert.equal(gated.winner, true);

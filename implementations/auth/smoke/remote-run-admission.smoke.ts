@@ -167,7 +167,7 @@ try {
   const starterChecksBefore = checks;
   const enc = new TextEncoder(), dec = new TextDecoder();
   const person = (sub: string) => deriveOwnerForIdpSubject("run-starter-secret-32-bytes-long!!", "https://idp.example/starter", sub);
-  const [personA, personB] = [person("a"), person("b")] as [string, string];
+  const personA = person("a"), personB = person("b");
   const ledgerDir = mkdtempSync(join(tmpdir(), "cotal-starter-ledger-"));
   const registryAt = async (space: string, switchRow?: unknown) => {
     await createEndpointStreams(jsm, kvm, space);
@@ -338,16 +338,17 @@ try {
     Object.values(gateRefusals).every((r) => r === "refused unavailable"), gateRefusals);
 
   // Both admission literals: the absent switch writes today's bytes, a refusing gate records nothing, a present starter is written.
-  const rawAdmission = async (id: string) => {
+  const rawAdmission = async (id: string): Promise<Record<string, unknown>> => {
     const found = await admissions.get(`admission.v1.manager.${id}`);
-    return found ? JSON.parse(dec.decode(found.value)) as Record<string, unknown> : undefined;
+    const parsed: Record<string, unknown> = found ? JSON.parse(dec.decode(found.value)) : {};
+    return parsed;
   };
   const todaysKeys = ["admittedAt", "caller", "ceiling", "endpoint", "instanceId", "provenance", "runId", "space", "version"];
   const control = runId(), gatedRun = runId();
   await admit({ runId: control, subject: subjectFor(alice) }, {}, {}, noStarter);
   await admit({ runId: gatedRun, subject: subjectFor(alice) }, {}, {}, runStarterOf(lreg, ledgerDir));
-  const shape = async (id: string) => { const { runId: _id, admittedAt: _at, ...rest } = await rawAdmission(id) ?? {}; return rest; };
-  const controlKeys = Object.keys(await rawAdmission(control) ?? {}).sort(), gatedKeys = Object.keys(await rawAdmission(gatedRun) ?? {}).sort();
+  const shape = async (id: string) => { const { runId: _id, admittedAt: _at, ...rest } = await rawAdmission(id); return rest; };
+  const controlKeys = Object.keys(await rawAdmission(control)).sort(), gatedKeys = Object.keys(await rawAdmission(gatedRun)).sort();
   c("the absent switch admits with today's canonical field set and bytes, as an admission with no resolver does",
     controlKeys.join() === todaysKeys.join() && gatedKeys.join() === todaysKeys.join() &&
     canonicalJson(await shape(control)) === canonicalJson(await shape(gatedRun)), { controlKeys, gatedKeys });
@@ -498,7 +499,7 @@ try {
     httpOkRes.status === 200 && (httpOkRes.body as { v?: number }).v === 1 && !(httpOkView instanceof Error) &&
     httpOkView.admission.caller.actor === "alice" && httpOkView.admission.instanceId === httpInstanceId, { httpOkRes, httpOkView });
   c("HTTP route: with the link switch absent the written admission carries today's field set and no starter",
-    !(httpOkView instanceof Error) && Object.keys(await rawAdmission(httpOkRun) ?? {}).sort().join() === todaysKeys.join(), httpOkView);
+    !(httpOkView instanceof Error) && Object.keys(await rawAdmission(httpOkRun)).sort().join() === todaysKeys.join(), httpOkView);
 
   // Negative HTTP: missing supervise scope
   const nosupProof = remoteManagerCurrentRegistrationProof(auth.account.signingSeed, httpOwner, { ...httpBaseReq, actor: "nosupervise" }, httpGate);
