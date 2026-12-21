@@ -9,12 +9,26 @@ import { linuxResolveAction, parseAppUpdate, renderAppUpdate, type AppUpdate } f
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 interface ViewCase { case: string; expect: "rejected" | { phase: string; reason: string | null }; view: unknown }
+interface Contract { sentences: Record<string, string>; failureSentences: Record<string, string | null> }
 
 const out = process.env.COTAL_LINUX_VIEWS_OUT;
 if (!out || !existsSync(out)) {
   throw new Error("COTAL_LINUX_VIEWS_OUT names no file. Write it first: COTAL_LINUX_VIEWS_OUT=<file> cargo test --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib linux_update_view_cases::views_for_the_window -- --exact");
 }
 const doc = JSON.parse(readFileSync(out, "utf8")) as { kind: string; count: number; cases: ViewCase[] };
+const contract = JSON.parse(readFileSync(new URL("../src-tauri/installers/linux-update/test/result-cases.json", import.meta.url), "utf8")) as Contract;
+
+function fixed(value: string | null | undefined, key: string): string {
+  if (typeof value !== "string") assert.fail(`result-cases.json holds no sentence for ${key}`);
+  return value;
+}
+
+/** The sentence result-cases.json gives for an accepted view. */
+function expectedSentence(phase: string, reason: string | null): string {
+  if (phase === "failed" && (reason === "locked" || reason === "interrupted")) return fixed(contract.sentences.unconfirmed, "sentences.unconfirmed");
+  if (phase === "failed") return fixed(contract.failureSentences[reason ?? ""], `failureSentences.${reason}`);
+  return fixed(contract.sentences[phase], `sentences.${phase}`);
+}
 
 function rendered(state: AppUpdate): string {
   const dom = new JSDOM('<p aria-live="polite"></p>');
@@ -23,6 +37,14 @@ function rendered(state: AppUpdate): string {
     renderAppUpdate(node, state, true, false, "linux");
     return node.textContent ?? "";
   } finally { dom.window.close(); }
+}
+
+const accepted = doc.cases.filter(entry => entry.expect !== "rejected").length;
+let compared = 0, unequal = 0;
+function compare(text: string, expected: string): void {
+  compared++;
+  if (text !== expected) unequal++;
+  assert.equal(text, expected);
 }
 
 test("the views file holds every case the Rust side made", () => {
@@ -39,20 +61,21 @@ for (const { case: name, expect, view } of doc.cases) {
       assert.equal(parsed, undefined, "the window refuses this view");
       // What main.ts's acceptAppUpdate shows for a refused view.
       const shown: AppUpdate = { phase: "failed", reason: "rejected-view" };
-      assert.equal(rendered(shown), "Cotal couldn’t check the updater.");
+      assert.equal(rendered(shown), fixed(contract.failureSentences["unreadable-result"], "failureSentences.unreadable-result"));
       assert.equal(linuxResolveAction(shown), undefined, "a refused view offers no administrator install");
       return;
     }
     assert.ok(parsed, `the window accepts ${JSON.stringify(view)}`);
     assert.equal(parsed.phase, expect.phase);
     assert.equal(parsed.reason, expect.reason ?? undefined);
-    const text = rendered(parsed);
-    if (expect.reason === "unreadable-result") {
-      assert.equal(text, "Cotal couldn’t check the updater.");
-      assert.ok(linuxResolveAction(parsed), "an unreadable result offers the administrator install");
-    } else {
-      assert.notEqual(text, "Cotal couldn’t check the updater.");
-      assert.equal(linuxResolveAction(parsed), undefined);
-    }
+    compare(rendered(parsed), expectedSentence(expect.phase, expect.reason));
+    if (expect.reason === "unreadable-result") assert.ok(linuxResolveAction(parsed), "an unreadable result offers the administrator install");
+    else assert.equal(linuxResolveAction(parsed), undefined);
   });
 }
+
+test("every accepted view was compared with its sentence", () => {
+  console.log(`${compared} of ${accepted} accepted views compared, ${unequal} unequal`);
+  assert.equal(compared, accepted);
+  assert.equal(unequal, 0);
+});

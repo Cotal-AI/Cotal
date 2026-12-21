@@ -4,8 +4,8 @@ use crate::{update_receipt::Receipt, update_view::UpdateView};
 use std::time::SystemTime;
 
 /// The view of a packaged install that this machine cannot update, or None when the updater can run. `snapshot` returns it
-/// before reading any record. The window words it: an unsupported view carries the missing prerequisite's word, and a
-/// machine without the updater's state folder is setup-incomplete.
+/// before reading any record. A missing prerequisite gives an unsupported view carrying that prerequisite's word; a machine
+/// with every prerequisite and no updater state folder is setup-incomplete.
 pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<UpdateView> {
     let mut view = UpdateView::disabled();
     view.reason = None;

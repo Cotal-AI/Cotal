@@ -26,7 +26,8 @@ fn state() -> State {
     State(dir)
 }
 
-/// The view of a folder holding the given files, read as the window's snapshot reads it.
+/// The view read_view gives a folder holding the given files, with the app admitted, no legacy job running and the unit read
+/// failing.
 fn read(files: &[(String, String)]) -> UpdateView {
     let state = state();
     for (name, text) in files { fs::write(state.0.join(name), text).unwrap(); }
@@ -48,10 +49,11 @@ fn legacy(phase: &str, reason: Option<&str>) -> (String, String) {
     ("receipt.json".into(), format!("{{\"schema\":1,\"from\":\"{WINDOW}\",\"target\":\"0.207.0\",\"phase\":\"{phase}\",\"reopen\":false,\"reason\":{reason}}}"))
 }
 
-/// What `snapshot` returns on a machine that has every file except `absent`, or None when the updater can run.
+/// The view `snapshot` returns on a machine that has the prerequisite files plus `present`, minus `absent`. Each case is one the
+/// updater cannot run under, so `setup_view` must give a view.
 fn setup(format: Option<&str>, absent: &str, present: &[&str], state_dir: bool) -> UpdateView {
     let files = ["/run/systemd/system", "/usr/bin/systemctl", "/usr/libexec/polkitd", "/usr/bin/apt-get", "/usr/bin/dnf"];
-    setup_view(format, |p| (files.contains(&p) || present.contains(&p)) && p != absent, state_dir).expect("an unsupported view")
+    setup_view(format, |p| (files.contains(&p) || present.contains(&p)) && p != absent, state_dir).expect("a view the updater cannot run under")
 }
 
 fn accepted(phase: &str, reason: Option<&str>) -> Value { json!({ "phase": phase, "reason": reason }) }
@@ -62,7 +64,10 @@ fn cases() -> Vec<(String, Value, UpdateView)> {
         cases.push((format!("failed run, code {code}"), accepted("failed", Some(code)), read(&[ended("failed", Some(code), stage, None)])));
     }
     cases.push(("legacy failed receipt, reason locked".into(), accepted("failed", Some("locked")), read(&[legacy("failed", Some("locked"))])));
-    cases.push(("refused run, opted-out".into(), accepted("failed", Some("unsupported")), read(&[ended("refused", Some("opted-out"), "check", None)])));
+    for code in ["opted-out", "held", "unresolved"] {
+        cases.push((format!("refused run, {code}, reads as the update didn't start"), accepted("failed", Some("unsupported")),
+            read(&[ended("refused", Some(code), "check", None)])));
+    }
     cases.push(("interrupted run".into(), accepted("failed", Some("interrupted")), read(&[ended("interrupted", None, "install", Some(B))])));
     cases.push(("legacy receipt left installing with no job".into(), accepted("failed", Some("interrupted")), read(&[legacy("installing", None)])));
     for (word, format, absent, present) in [("image-based", Some("deb"), "", &["/run/ostree-booted"][..]), ("no-systemd", Some("deb"), "/run/systemd/system", &[][..]),
@@ -71,6 +76,8 @@ fn cases() -> Vec<(String, Value, UpdateView)> {
         cases.push((format!("snapshot, unsupported {word}"), accepted("unsupported", Some(word)), setup(format, absent, present, true)));
     }
     cases.push(("snapshot, state folder missing".into(), accepted("setup-incomplete", None), setup(Some("deb"), "", &[], false)));
+    cases.push(("snapshot, state folder missing and no systemd".into(), accepted("unsupported", Some("no-systemd")),
+        setup(Some("deb"), "/run/systemd/system", &[], false)));
     cases.push(("control: unreadable result".into(), accepted("failed", Some("unreadable-result")), read(&[("receipt.json".into(), "{".into())])));
     cases.push(("control: legacy failed receipt with an unknown code".into(), json!("rejected"), read(&[legacy("failed", Some("not-a-code"))])));
     cases.push(("control: legacy failed receipt with no code".into(), json!("rejected"), read(&[legacy("failed", None)])));

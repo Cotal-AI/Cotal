@@ -2,4 +2,4 @@
 "@cotal-ai/desktop": patch
 ---
 
-On Linux, Settings now shows why an update failed or can't run, instead of "Cotal couldn’t check the updater.". The app sends the window the updater's own reason word, such as `signature`, `network` or `no-systemd`, and the window words it. A machine without the updater's state folder reads "Cotal’s updater isn’t set up.".
+On Linux, Settings now says why an update failed, such as "Cotal couldn’t verify the update." or "Cotal couldn’t reach the update service.", instead of "Cotal couldn’t check the updater.". A run the updater refused reads "The update didn’t start.", and a system missing something the updater needs reads "Automatic updates aren’t available on this Linux system.". A system with everything the updater needs but without its state folder reads "Cotal’s updater isn’t set up.".
