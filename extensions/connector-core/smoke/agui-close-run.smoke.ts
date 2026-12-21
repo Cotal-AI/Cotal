@@ -322,6 +322,41 @@ try {
     });
   });
 
+  await block("A SUBJECT RECORD BEHIND ITS THREAD LOG IS REFUSED AT RESTART", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-behind");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 31, duplicate: false }];
+    await em.pump();
+    await frontier.reset();
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const lowerFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: lowerFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    const close = restarted.value ? await attempt(() => restarted.value!.closeRun({ timestamp: 99 })) : undefined;
+    const namedRepair =
+      restarted.err !== undefined &&
+      /subject record tip 0 is behind this thread log's last acknowledgement 31/.test(restarted.err.message) &&
+      /restore the subject record to 31 or abandon this thread log/.test(restarted.err.message);
+    const observed = restarted.err
+      ? `start refused: ${restarted.err.message}`
+      : `start accepted; close ${close?.err && /behind this thread's last acknowledgement/.test(close.err.message) ? "refused behind the acknowledgement" : "was not refused as expected"}; terminal published: ${ep2.publishes.length}`;
+    c("recover:a-subject-record-BEHIND-its-thread-log-is-refused-at-start-with-a-REPAIR-path", namedRepair, observed);
+  });
+
   // ── A HALTED EMITTER REFUSES TO CLOSE ────────────────────────────────────────────────────────
   await block("A HALTED EMITTER REFUSES TO CLOSE", async () => {
     const { src, wal, source } = await fresh("halted");
