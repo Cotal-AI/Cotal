@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -31,7 +31,8 @@ const scheduled = 'cotal-package-update@scheduled.service';
 const queuedText = 'update-proof:queued';
 const laterText = 'upgrade-proof:after';
 const replyWindowSeconds = 10;
-const updaterFiles = ['/usr/lib/Cotal/package-update', '/usr/lib/Cotal/cotal.sources', '/usr/share/keyrings/cotal-archive.asc',
+const hookFile = '/usr/lib/Cotal/package-update-pre-invoke';
+const updaterFiles = ['/usr/lib/Cotal/package-update', hookFile, '/usr/lib/Cotal/cotal.sources', '/usr/share/keyrings/cotal-archive.asc',
   '/usr/lib/systemd/system/cotal-package-update@.service', `/usr/lib/systemd/system/${timer}`,
   '/usr/share/polkit-1/rules.d/49-cotal-package-update.rules'];
 const receiptReasons = ['', 'available', 'signature', 'locked', 'network', 'metadata', 'install', 'unsupported'];
@@ -402,6 +403,11 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   const missing = updaterFiles.filter(file => !existsSync(file));
   say(`updater files: ${missing.length === 0 ? 'present' : `${missing.length} missing`}`);
   assertRehearsal(installedBefore === versions.source && missing.length === 0, 'N or its updater files are not installed');
+  // apt runs the hook as root before dpkg, so only root may write it: the package installs it root:root 0644.
+  const hook = statSync(hookFile);
+  const hookRoot = hook.uid === 0 && hook.gid === 0 && (hook.mode & 0o7777) === 0o644;
+  say(`hook file: ${hookRoot ? 'root:root 644' : 'other'}`);
+  assertRehearsal(hookRoot, 'the install hook is not root:root 0644');
   // The route moves the package; a timer run during the setup would move it too early.
   await requireCall('stop the updater timer', call('sudo', ['-n', 'systemctl', 'stop', timer]));
   setStage('serve the loopback repository');

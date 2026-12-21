@@ -7,7 +7,8 @@
  * started directly with `bash`, with `INVOCATION_ID` set as systemd would set it and no systemd. The worker fixes its own PATH, so
  * the package tools it calls are replaced inside the container: `apt-get`, `apt-cache`, `apt-config`, `dpkg-query`, `dpkg-deb` and
  * `dpkg` are one stand-in that records each call, answers the calls the worker makes for a check and an install, and exits 1 for
- * any other (fail closed). The stand-in `dpkg --install` records the candidate as installed; nothing is fetched or installed.
+ * any other (fail closed). The stand-in `apt-get install ./<file>` runs the worker's Pre-Invoke hook as apt does and then records
+ * the candidate as installed; nothing is fetched or installed.
  *
  * Cells:
  *  C0  control: an unknown mode exits 2 and writes nothing in the state folder;
@@ -177,6 +178,17 @@
  *      R's run file, and R's last logged call is that run file. A plain install after it, offering 0.209.0, ends `refused
  *      unresolved` at check, changed no, nothing downloaded or installed, both pointers and R's run file byte for byte as
  *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
+ * The deb install through apt-get, its lock wait and its Pre-Invoke hook (bin/smoke/linux-package-worker.predictions.md, which
+ * gives each cell's lines as literals). STANDIN_LOCK (frontend or inner) and STANDIN_LOCK_FOR make the stand-in apt-get print the
+ * lines apt prints when the dpkg lock stays held past its wait, or go on when it is released in time; nothing sleeps that long.
+ *  W104 control: after P, an install with no lock installs once through the hook, with the lock wait 300 and the hook exact;
+ *  W105, W106: a frontend or an inner lock held past the wait ends failed busy at install, changed no, both pointers on P;
+ *  W107: after a busy run, a plain install installs; its control, after U, refuses unresolved;
+ *  W108, W109: a hook that is missing, or finds no pending pointer, stops apt before dpkg: failed install, changed no;
+ *  W110: dpkg failing after the hook published ends failed install, changed maybe, and the next install refuses unresolved;
+ *  W111: a lock line with the installed version moved by another package manager ends failed install, changed maybe;
+ *  W112: after U, a busy administrator install leaves the pause as it was;
+ *  W113: apt exiting 0 without running the hook ends failed install, changed maybe.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -214,8 +226,9 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
+const HOOK = join(repo, "desktop/src-tauri/installers/linux-update/package-update-pre-invoke");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 102;
+const EXPECTED_CELLS = 112;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -312,6 +325,43 @@ case $name in
         printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"
         [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && printf 'Inst libother [1.0] (1.1 Debian:stable [amd64])\n'
         exit 0 ;;
+      *" install ./"*)
+        # The install, as apt answers it: the dpkg lock, then the Pre-Invoke hook run with sh -c, then dpkg. A lock held past
+        # DPkg::Lock::Timeout prints the lines apt printed in the measured control and exits 100.
+        timeout='' hook=''
+        for arg in "$@"; do
+          case $arg in DPkg::Lock::Timeout=*) timeout=${"$"}{arg#*=} ;; DPkg::Pre-Invoke::=*) hook=${"$"}{arg#DPkg::Pre-Invoke::=} ;; esac
+        done
+        printf 'path %s\n' "${"$"}{@: -1}" >> /run/standin.paths
+        exact=other; [[ $hook == "/bin/sh /usr/lib/Cotal/package-update-pre-invoke ${"$"}{INVOCATION_ID:-}" ]] && exact=exact
+        printf 'apt-install timeout=%s hook=%s\n' "$timeout" "$exact" >> /run/standin.apt
+        if [[ -n ${"$"}{STANDIN_LOCK:-} ]]; then
+          sleep 1
+          if (( ${"$"}{STANDIN_LOCK_FOR:-0} > ${"$"}{timeout:-0} )); then
+            [[ -n ${"$"}{STANDIN_OTHER_INSTALL:-} ]] && printf '%s\n' "$STANDIN_OTHER_INSTALL" > /run/standin-installed
+            if [[ $STANDIN_LOCK == inner ]]; then
+              echo 'E: Could not get lock /var/lib/dpkg/lock. It is held by process 4242 (dpkg)' >&2
+              echo 'E: Unable to lock the administration directory (/var/lib/dpkg/), is another process using it?' >&2
+            else
+              echo 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get)' >&2
+              echo 'E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?' >&2
+            fi
+            exit 100
+          fi
+        fi
+        [[ -n ${"$"}{STANDIN_SKIP_HOOK:-} ]] && exit 0
+        case ${"$"}{STANDIN_HOOK:-} in
+          missing) rm -f /usr/lib/Cotal/package-update-pre-invoke ;;
+          no-new) rm -f /var/lib/cotal-package-update/last-install.new ;;
+        esac
+        if ! sh -c "$hook"; then
+          printf "E: Problem executing scripts DPkg::Pre-Invoke '%s'\nE: Sub-process returned an error code\n" "$hook" >&2; exit 100
+        fi
+        printf 'hook\ninstall\n' >> /run/standin.events
+        [[ -n ${"$"}{STANDIN_INSTALL_WAIT:-} ]] && { : > /run/standin-installing; sleep "$STANDIN_INSTALL_WAIT"; }
+        [[ -n ${"$"}{STANDIN_INSTALL_EXIT:-} ]] && { echo 'E: Sub-process /usr/bin/dpkg returned an error code (1)' >&2; exit 100; }
+        if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
+        printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
     esac ;;
   dpkg-deb)
     printf 'path %s\n' "$2" >> /run/standin.paths
@@ -347,13 +397,6 @@ case $name in
           done
         done
         exit 0 ;;
-      *" --install "*)
-        printf 'path %s\n' "${"$"}{@: -1}" >> /run/standin.paths
-        printf 'install\n' >> /run/standin.events
-        [[ -n ${"$"}{STANDIN_INSTALL_WAIT:-} ]] && { : > /run/standin-installing; sleep "$STANDIN_INSTALL_WAIT"; }
-        [[ -n ${"$"}{STANDIN_INSTALL_EXIT:-} ]] && { echo 'dpkg: error processing archive (--install)' >&2; exit "$STANDIN_INSTALL_EXIT"; }
-        if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
-        printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
     esac ;;
   rpm)
     case " $* " in
@@ -458,9 +501,11 @@ function prepare(format: "deb" | "rpm" = "deb"): Box | undefined {
   const steps: (readonly string[])[] = [
     ["exec", id, "install", "-d", "-m", "755", "/usr/lib/Cotal", STATE, "/usr/share/keyrings"],
     ["cp", WORKER, `${id}:/usr/lib/Cotal/package-update`],
+    ["cp", HOOK, `${id}:/usr/lib/Cotal/package-update-pre-invoke`],
     ["cp", standInFile, `${id}:/run/stand-in`],
     ["exec", id, "bash", "-c", [
       `printf '${format}\\n' > /usr/lib/Cotal/package-format`,
+      "chmod 644 /usr/lib/Cotal/package-update-pre-invoke",
       ": > /usr/lib/Cotal/cotal.repo",
       ": > /usr/lib/Cotal/cotal.sources",
       ": > /usr/share/keyrings/cotal-archive.asc",
@@ -571,7 +616,7 @@ const names = {
   w64: "a policy read that fails just before the install ends failed metadata, installing nothing",
   w65: "a pointer that is a FIFO does not hold the run, which ends newer-available and prunes nothing",
   w66: "a pointer that is a symlink is not followed: it reads as unreadable, and nothing is pruned",
-  w67: "a downloaded file name starting with a dash reaches dpkg-deb and dpkg as ./<name>",
+  w67: "a downloaded file name starting with a dash reaches dpkg-deb and apt-get as ./<name>",
   w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
   w68: "with an unresolved earlier install, a plain install ends refused unresolved at check and changes no record",
   w69: "with an unresolved earlier install, the timer's run ends refused unresolved at check and changes no record",
@@ -603,8 +648,19 @@ const names = {
   w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
   w96: "with an mv wrapper that kills nothing, a plain install ends installed and both pointers name its run",
   w97: "a worker killed right after its ended installed record is renamed leaves last-installed on the run before, and a plain install refuses unresolved",
+  w104: "a deb install with no dpkg lock goes through apt-get, its lock wait and its hook, and ends installed",
+  w105: "a dpkg frontend lock held past the wait ends failed busy, changed no, with both pointers as they were",
+  w106: "a dpkg administration lock held past the wait ends failed busy, changed no, with both pointers as they were",
+  w107: "a busy run does not pause the next install, as an unresolved one does",
+  w108: "a missing install hook stops apt before dpkg: failed install, changed no, both pointers as they were",
+  w109: "a hook that finds no pending pointer stops apt before dpkg: failed install, changed no, both pointers as they were",
+  w110: "dpkg failing after the hook published the pointer ends failed install, changed maybe, and pauses",
+  w111: "a lock line with the installed version moved by another install ends failed install, changed maybe",
+  w112: "a busy administrator install leaves an earlier unresolved install's pause as it was",
+  w113: "apt exiting 0 without running the hook ends failed install, changed maybe",
 };
 
+const cellNames = names;
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
 /** A file's exact text, or undefined when it cannot be read (absent included). */
 const raw = (box: Box, path: string): string | undefined => {
@@ -643,6 +699,112 @@ function inBox(name: string, body: (box: Box) => boolean | "unreached", format: 
   const result = body(box);
   if (result === "unreached") notReached(name, "the worker run did not end");
   else cell(name, result);
+}
+
+/** One run as the predictions write it: exit, the run file's words, the install and hook events it caused, the pointers by who
+ *  they name, and whether a pending pointer is left. */
+function runLine(box: Box, id: string, r: Run, before: readonly string[], who: Readonly<Record<string, string>>): string {
+  const file = runFile(box, id);
+  const after = eventsNow(box);
+  const named = (name: string): string => {
+    const text = raw(box, `${STATE}/${name}`);
+    if (text === undefined) return "absent";
+    const run = (json(box, `${STATE}/${name}`) ?? {}).run;
+    return typeof run === "string" ? (run === id ? "R" : who[run] ?? "other") : "other";
+  };
+  const pending = shell(box, `test -e ${STATE}/last-install.new`).status === 0 ? "present" : "absent";
+  return `exit=${r.status ?? "none"} outcome=${String(file?.outcome ?? "none")} code=${String(file?.code ?? null)} stage=${String(file?.stage ?? "none")} `
+    + `changed=${String(file?.changed ?? "none")} installs=${count(after, "install") - count(before, "install")} hooks=${count(after, "hook") - count(before, "hook")} `
+    + `last_install=${named("last-install.json")} last_installed=${named("last-installed.json")} pending=${pending}`;
+}
+const INSTALLED_LINE = "exit=0 outcome=installed code=null stage=install changed=yes installs=1 hooks=1 last_install=R last_installed=R pending=absent";
+const BUSY_LINE = "exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent";
+
+/** W104-W113: the deb install through apt-get, its lock wait and its hook. */
+function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: string; u: string } | undefined, NO_U: string): void {
+  const AFTER_P = { STANDIN_CANDIDATE: "0.208.0" };
+  // One run after P in its own container, with its line, or the reason it was not reached.
+  const afterP = (env: Readonly<Record<string, string>>, then?: (box: Box, p: string, first: string) => string[]): string[] | string => {
+    const box = prepare();
+    if (!box) return "the container could not be prepared";
+    const p = provenP(box);
+    if (!p) return NO_P;
+    shell(box, ": > /run/standin.apt");
+    const before = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, { ...AFTER_P, ...env });
+    if (r.status === null) return "the worker run did not end";
+    const first = runLine(box, id, r, before, { [p]: "P" });
+    return [first, ...(then ? then(box, p, id) : [])];
+  };
+  const judge = (name: string, label: string, lines: readonly (string[] | string)[], want: readonly (readonly string[])[]): void => {
+    const missing = lines.find(entry => typeof entry === "string");
+    if (typeof missing === "string") { notReached(name, missing); return; }
+    lines.forEach((entry, i) => (entry as string[]).forEach((text, j) => console.log(`  COUNT ${label}_${i === 0 ? "case" : "control"}${j ? `_${j + 1}` : ""} ${text}`)));
+    cell(name, lines.every((entry, i) => JSON.stringify(entry) === JSON.stringify(want[i])));
+  };
+  const receiptReason = (box: Box): string => String((json(box, `${STATE}/receipt.json`) ?? {}).reason ?? "none");
+  const thenPlain = (box: Box, p: string, first: string): string[] => {
+    const before = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_CANDIDATE: "0.208.0" });
+    return [runLine(box, id, r, before, { [p]: "P", [first]: "F" })];
+  };
+  const withReason = (box: Box): string[] => [`receipt=${receiptReason(box)}`];
+  const apt = (box: Box): string[] => [`apt=${(raw(box, "/run/standin.apt") ?? "").trim()}`];
+
+  judge(names.w104, "lock_none", [afterP({}, apt)], [[INSTALLED_LINE, "apt=apt-install timeout=300 hook=exact"]]);
+  for (const [name, label, lock] of [[names.w105, "lock_frontend", "frontend"], [names.w106, "lock_inner", "inner"]] as const) {
+    judge(name, label, [afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "400" }, withReason), afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "5" })],
+      [[BUSY_LINE, "receipt=busy"], [INSTALLED_LINE]]);
+  }
+  // W107's control: after U, a plain install refuses unresolved.
+  const afterU = (): string[] | string => {
+    const box = prepare();
+    if (!box) return "the control's container could not be prepared";
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const before = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_CANDIDATE: "0.209.0" });
+    if (r.status === null) return "the worker run did not end";
+    return [runLine(box, id, r, before, { [prior.p]: "P", [prior.u]: "U" })];
+  };
+  judge(names.w107, "busy_then_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, thenPlain), afterU()],
+    [[BUSY_LINE, INSTALLED_LINE], ["exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent"]]);
+  const HOOK_FAILED = "exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent";
+  judge(names.w108, "hook_missing", [afterP({ STANDIN_HOOK: "missing" }), afterP({})], [[HOOK_FAILED], [INSTALLED_LINE]]);
+  judge(names.w109, "hook_no_pending", [afterP({ STANDIN_HOOK: "no-new" }), afterP({})], [[HOOK_FAILED], [INSTALLED_LINE]]);
+  judge(names.w110, "dpkg_fails_after_hook", [afterP({ STANDIN_INSTALL_EXIT: "1" }, thenPlain), afterP({})],
+    [["exit=1 outcome=failed code=install stage=install changed=maybe installs=1 hooks=1 last_install=R last_installed=P pending=absent",
+      "exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=F last_installed=P pending=absent"], [INSTALLED_LINE]]);
+  judge(names.w111, "lock_with_other_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400", STANDIN_OTHER_INSTALL: "0.207.5" }),
+    afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" })],
+  [["exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent"], [BUSY_LINE]]);
+  // W112: after U, the administrator install with the lock held, then a plain install; its control has no lock.
+  const adminAfterU = (env: Readonly<Record<string, string>>, plain: boolean): string[] | string => {
+    const box = prepare();
+    if (!box) return "the container could not be prepared";
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const who = { [prior.p]: "P", [prior.u]: "U" };
+    const before = eventsNow(box);
+    const id = runId();
+    const r = work(box, "admin-install", id, { STANDIN_CANDIDATE: "0.209.0", ...env });
+    if (r.status === null) return "the administrator run did not end";
+    const lines = [runLine(box, id, r, before, who)];
+    if (plain) {
+      const next = eventsNow(box);
+      const later = runId();
+      lines.push(runLine(box, later, work(box, "install", later, { STANDIN_CANDIDATE: "0.209.0" }), next, who));
+    }
+    return lines;
+  };
+  judge(names.w112, "busy_admin_after_u", [adminAfterU({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, true), adminAfterU({}, false)],
+    [["exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent",
+      "exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent"], [INSTALLED_LINE]]);
+  judge(names.w113, "apt_exit_0_without_hook", [afterP({ STANDIN_SKIP_HOOK: "1" }), afterP({})],
+    [["exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent"], [INSTALLED_LINE]]);
 }
 
 const boxes: Box[] = [];
@@ -1139,6 +1301,7 @@ try {
   };
   const NO_U = "the unresolved earlier install U could not be set up";
   const AFTER_U = { STANDIN_CANDIDATE: "0.209.0" };
+  lockWaitCells(names, unresolvedU, NO_U);
   const records = (box: Box, u?: string): readonly (string | undefined)[] =>
     [...POINTERS.map(file => raw(box, `${STATE}/${file}`)), ...(u ? [raw(box, `${STATE}/runs/${u}.json`)] : [])];
   const paused = (name: string, label: string, mode: string, outcome: string, code: string | null,
