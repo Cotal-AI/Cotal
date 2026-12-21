@@ -310,3 +310,17 @@ result is unknown. After this change the worker records its own end, while it is
 Predicted: `linux-package-worker.smoke: 134 passed, 0 failed, 0 not reached`, with EXPECTED_CELLS 124 to 134. Every COUNT
 line of W1-W119 as at the base. Each new cell prints one COUNT line naming its exit, its record's outcome, code, stage and
 changed, and its control's.
+
+### W130: a check stopped at stage check, as on the test VM
+
+Written before the change and before any run. The base is e1cc11a43518f26af7151f715254afbf714cdbdd.
+
+Before, on unchanged main: `systemctl stop` on the install unit at stage check → unit failed by signal 15, the record running/check/changed no with no ending, the CLI exit 3 with "Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal."
+
+W130 drives that stop with the check unit, so the record is the one the window reads as check-incomplete (desktop/test/linux-update-own-end.predictions.md row 3). The stand-in's `apt-get update`, which the worker calls at stage check, waits while /run/hold-update exists, after writing /run/standin-updating. Once it does, SIGTERM goes to every process in the worker's session.
+
+| cell | setup | expected | control |
+| --- | --- | --- | --- |
+| W130 | check mode, `apt-get update` held at stage check, SIGTERM to the session | exit 143; the run file ended, failed, stopped, stage check, changed no; no download call | the same check with no hold: newer-available |
+
+No other row stops a run at stage check by a signal: W122 reaches stopped at check by a failing command, and W124 and W126 signal at the lock. EXPECTED_CELLS goes from 134 to 135. Predicted: `linux-package-worker.smoke: 135 passed, 0 failed, 0 not reached`, with every COUNT line of W1-W129 unchanged.
