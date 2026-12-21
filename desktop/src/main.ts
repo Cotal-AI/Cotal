@@ -18,7 +18,7 @@ import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, readResult, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { announceIn } from "./announcer";
-import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
+import { cancelledWatchRecovery, noServiceSetUp, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, SURFACE_COPY, SURFACE_DOT, removeConfirmationCopy, surfaceOf, type SurfaceCause } from "./surface-copy";
 import { confirmRemoval, keepRemovalConfirmation, removalHasFocus } from "./remove-confirmation";
@@ -212,6 +212,20 @@ const rowMemory = new Map<string, Held<RowWord>>();
 let updateServiceWaitSince: number | undefined;
 let updateWaitStarted: number | undefined;
 let verifiedUpdate: AppUpdateReceipt | undefined;
+/** The target version of the applied update the latest status read found with no service set up, so there is no service to
+ *  restart. It records only that latest read: observeNoServiceMark clears it on a refused status read without the mark, or made
+ *  during the window's own setup or action, and a read that answers clears it when it arrives, in showStatus and in the watch
+ *  before a busy window defers the frame. */
+let noServiceTarget: string | undefined;
+/** A refused status read without the no-service mark, or one made during the window's own setup or action, ends that mark. */
+function observeNoServiceMark(error: unknown): void {
+  if (!noServiceSetUp(error) || setupActive || busy) noServiceTarget = undefined;
+}
+/** Whether `receipt` needs no more waiting: a ready service at its target verified it, or the latest read found no service for
+ *  an installed update of the running version with no continuity loss. The mark names the target, so a receipt the updater's
+ *  service record replaced for the same target stays done, whatever that record says. */
+const updateDone = (receipt: AppUpdateReceipt | undefined) => !!receipt && (receipt === verifiedUpdate
+  || receipt.phase === "installed" && receipt.target === noServiceTarget && receipt.target === appVersion && !continuityLoss(receipt));
 /** A service reply belongs beside the connection, not in place of its controls. */
 function activationLine(): string | undefined {
   if (continuityLoss(appliedUpdate) || appliedUpdate?.phase === "failed" || setupActive) return;
@@ -219,13 +233,13 @@ function activationLine(): string | undefined {
   if (serviceStatus?.state === "ready" && serviceStatus.generation == null && receipt?.phase === "installed" && !serviceNotConfirmed(receipt)
     && upgradeNeeded && Date.now() < nextServiceUpdate && runningAgents() === 0) return progressCopy.readService;
   const phase = activationSummary(serviceStatus, receipt);
-  if (phase || !receipt || receipt === verifiedUpdate || serviceStatus?.state !== "ready") return phase;
+  if (phase || !receipt || updateDone(receipt) || serviceStatus?.state !== "ready") return phase;
   const step = appliedUpdateProgress(receipt, serviceStatus);
   return step?.failed ? undefined : step?.text;
 }
 function updateProgress(): { text: string; failed?: true; startedAt?: number } | undefined {
   if (continuityLoss(appliedUpdate)) return;
-  const installed = appliedUpdate?.phase === "installed" && appliedUpdate !== verifiedUpdate && appVersion === appliedUpdate.target;
+  const installed = appliedUpdate?.phase === "installed" && !updateDone(appliedUpdate) && appVersion === appliedUpdate.target;
   if (installed && setupActive && upgradeNeeded) return { text: "Restarting the background service…" };
   const failedConnector = Array.isArray(serviceStatus?.managers) && serviceStatus.managers.find(manager => manager?.hostingIntent !== false && manager?.state === "refused" && manager.startupFailure === "connector-generation-mismatch");
   if (failedConnector) return { text: `Couldn't update agent app connectors for ${failedConnector.space}.`, failed: true };
@@ -704,7 +718,7 @@ function renderSettings(skipPortraitLoad = false): void {
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
   el("release-notes").hidden = !appVersion;
-  const applied = activation ?? continuityLoss(appliedUpdate) ?? (appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone, appPlatform));
+  const applied = activation ?? continuityLoss(appliedUpdate) ?? (appliedUpdate && updateDone(appliedUpdate) ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone, appPlatform));
   // While setup is interrupted after it stopped partway, the recovery card says this with its button.
   const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
   el("applied-update").hidden = !applied || onCard || !!progress;
@@ -1824,6 +1838,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   selectionPending = false;
   serviceStatus = status;
   statusReadDone = true;
+  noServiceTarget = undefined;
   if (appliedUpdate?.phase === "installed" && appVersion === appliedUpdate.target && !appliedUpdateProgress(appliedUpdate, status)) verifiedUpdate = appliedUpdate;
   updateServiceWaitSince = undefined;
   serviceAvailability = undefined;
@@ -1991,7 +2006,12 @@ function observeMissingService(error: unknown): void {
 
 function observeUpdateServiceGap(error: unknown): boolean {
   statusReadDone = true;
+  // With no service set up there is no service to restart, so the installed app is the whole update, for as long as reads keep
+  // saying so (its callers have already run observeNoServiceMark). A read made during the window's own setup or action proves
+  // nothing: setup can move the service and its receipt.
+  const noService = noServiceSetUp(error) && !setupActive && !busy;
   if (appliedUpdate?.phase !== "installed" || appliedUpdate === verifiedUpdate || appVersion !== appliedUpdate.target || continuityLoss(appliedUpdate)) return false;
+  if (noService) { noServiceTarget = appliedUpdate.target; updateServiceWaitSince = undefined; return false; }
   if (!(error instanceof DaemonRefusal) || !["NOT_RUNNING", "SERVICE_STOPPED", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.native ?? error.code)) return false;
   updateServiceWaitSince ??= Date.now();
   serviceAvailability = undefined;
@@ -2035,6 +2055,8 @@ function startStatusWatch(): void {
     watchStarting = false;
     watchActive = true;
     setWatchMode(typeof frame.watchMode === "string" ? frame.watchMode : "push");
+    // The service answered, so no read now says no service is set up, even while the frame itself waits for the window.
+    if (noServiceTarget !== undefined) { noServiceTarget = undefined; renderSettings(); showStage(stage); }
     if (busy || rowOperation || selectionPending || appApplyRunning) {
       if (addingSpace) picker.observe(statusAccount(frame.result));
       deferredStatus = frame.result; return;
@@ -2068,6 +2090,7 @@ function startStatusWatch(): void {
     return reportReadFailure(error, statusWatchFailed);
   });
   async function statusWatchFailed(error: unknown): Promise<void> {
+    observeNoServiceMark(error);
     if (error instanceof DaemonRefusal && error.code === "UNKNOWN_OP") {
       setWatchMode("poll");
       return;
@@ -2121,6 +2144,7 @@ async function refresh(reason?: "power" | "background" | "check-add"): Promise<b
     return status.state === "ready";
   } catch (error) {
     if (!current()) return;
+    observeNoServiceMark(error);
     if (reason === "check-add") { statusProblem = true; showRefusalDetail("Cotal couldn’t read the space’s status. Check again."); return; }
     if (error instanceof DaemonRefusal && error.code === "SETUP_RUNNING") { problem = "SETUP_RUNNING"; showStage(stage); return; }
     if (observeUpdateServiceGap(error)) return;
@@ -2128,7 +2152,7 @@ async function refresh(reason?: "power" | "background" | "check-add"): Promise<b
     silenceMemory = observeSilence(silenceMemory, error instanceof DaemonRefusal && serviceSilence(error), Date.now()).memory;
     selectionPending = false;
     ready = false; serviceStatus = undefined; renderSettings();
-    if (appliedUpdate?.phase === "installed" && appliedUpdate !== verifiedUpdate && appVersion === appliedUpdate.target && serviceAvailability !== "stopped" && (notSetUpYet(error) || error instanceof DaemonRefusal && ["NOT_RUNNING", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.code))) {
+    if (appliedUpdate?.phase === "installed" && !updateDone(appliedUpdate) && appVersion === appliedUpdate.target && serviceAvailability !== "stopped" && !noServiceSetUp(error) && error instanceof DaemonRefusal && ["NOT_RUNNING", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.code)) {
       updateServiceWaitSince ??= Date.now();
       showStage(stage);
       return;

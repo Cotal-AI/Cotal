@@ -10,7 +10,7 @@ import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
-import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
+import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
@@ -197,6 +197,19 @@ function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTar
     return true;
   }
   catch (error) { return error instanceof InvalidServiceReceipt ? error : false; }
+}
+
+/**
+ * Whether nativeDaemonPresence (install.ts), in its observe mode, finds no service. It takes no lock. Each of its two rounds asks
+ * the user manager first and then reads the service's locks, recorded intents, receipt and unit file, so a service that Cotal sets
+ * up, or is setting up, before those reads is not missed; a unit only the user manager knows, learned after its last read, is not
+ * seen. Linux only; any other answer, a throw included, shows nothing. On a status read with no receipt this asks the user manager
+ * up to three times: once for its unit directory (2 s bound), and once per round for the unit's LoadState (3 s bound each).
+ */
+function noServiceShown(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean {
+  if (process.platform !== "linux") return false;
+  try { return nativeDaemonPresence(target.paths, target.home, true) === "absent"; }
+  catch { return false; }
 }
 
 /** True only when the person stopped the service. A disabled unit on its own is not enough. */
@@ -966,6 +979,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     const stoppedService = installation === true;
+    // A status read marks installed false only with no service receipt, and nativeDaemonPresence (install.ts) finding no service.
+    const noService = statusRead && code === "NOT_RUNNING" && target !== undefined && installation === false && noServiceShown(target);
     const stoppedByYou = stoppedService && statusRead && target !== undefined && intentionalStop(target);
     const stoppedAccount = stoppedService && statusRead ? stoppedServiceAccountDetail(target?.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
@@ -994,7 +1009,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const message = (req.op === "setup" || req.op === "install") && omittedRelativePathEntries.length
       ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
       : baseMessage;
-    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
+    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : noService ? { detail: { installed: false } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
       ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
     } });
   }

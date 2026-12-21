@@ -44,6 +44,7 @@ export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-w
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
+import { presenceRounds } from "./install-presence-observe.js";
 import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked } from "./install-source-edit.js";
 import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
 import { finishNativeInstall, installNativeSource, pendingNativeInstall, resumeNativeInstall } from "./install-native-intent.js";
@@ -679,21 +680,23 @@ export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daem
   return true;
 }
 
-/** Read the native registration without creating a unit, including when its receipt was lost. */
-export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string): "absent" | "present" | "unavailable" {
+/**
+ * Read the native registration without creating a unit, including when its receipt was lost. With `observe`, on Linux, it takes
+ * no lock and changes nothing: it refuses on a parked receipt instead of restoring it, and refuses while another live process
+ * holds the service-repair or startup-recovery lock; a stale lock does not refuse. Each round asks the user manager first, then
+ * reads service-repair.lock with the recorded intents and the parked receipt, the receipt, the startup-recovery lock and the unit
+ * file. Every Cotal path that writes the unit or its receipt, parks the receipt, or makes the manager learn it, holds one of those
+ * locks or leaves the unit file, the receipt or an intent refused here. A change made under service-repair.lock leaves files read
+ * after that lock; a park of the receipt holds the startup-recovery lock, read after the receipt. So for every Cotal path an absent
+ * answer holds at the moment the last round read service-repair.lock, and a second round still catches a unit the manager learned
+ * during the first. A unit only the manager knows, learned after the last round asked it, is not seen.
+ */
+export function nativeDaemonPresence(paths: DaemonPaths, daemonHome?: string, observe = false): "absent" | "present" | "unavailable" {
   if (process.platform !== "linux") {
     const plan = planInstall(paths, daemonHome);
     return plan.alreadyInstalled || plan.recovered ? "present" : "absent";
   }
-  assertNoServiceRepair(paths);
-  const name = daemonUnitName(daemonHome);
-  const path = join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
-  try { lstatSync(path); return "present"; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  const observed = nativeRun("systemctl", ["--user", "show", "--no-pager", "--property=LoadState", "--value", name], daemonUserServiceEnv(), 3000);
-  if (observed.status !== 0) return "unavailable";
-  const load = observed.stdout.trim();
-  return load === "not-found" ? "absent" : load ? "present" : "unavailable";
+  return presenceRounds(paths, daemonUnitName(daemonHome), observe, () => assertNoServiceRepair(paths, undefined, observe ? "observe" : false));
 }
 
 /** The caller still needs lifetime exclusion. In particular, an installed service whose
