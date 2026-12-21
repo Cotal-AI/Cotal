@@ -87,3 +87,39 @@ Predicted:
   a_busy_run_reads_as_busy_with_no_administrator_install passes, with `2 rows read`.
 - The crossing: `22 of 22 accepted views compared, 0 unequal`, 28 tests, all passing.
 - Everything else is as predicted above.
+
+## After the second review
+
+Written after the review and before the change, and before any run. The base is 53dd6395734836b080c3ff1d0c1096e5a4b4408e.
+
+### A check never reaches the install command
+
+linux_update_record.rs and update-linux-runs.ts: busy with changed no, and install at install with changed no, now also need a
+mode other than check. bin/smoke/update-linux-package-result.predictions.md gives the two new parse cases, which read
+unreadable, and their controls at mode install, which read valid. The Rust record parse test prints `ran 75 of 75 parse cases,
+0 disagree`.
+
+The crossing builds its own run files in linux_update_view_cases.rs and reads no run file from result-cases.json, so it
+gains no case. It stays at 26 views and 28 tests, `22 of 22 accepted views compared, 0 unequal`.
+
+### A busy run that only last-install names reads as the pause
+
+The worker pauses installs whenever last-install names a run that last-installed does not, whatever that run's file says.
+That is unresolved() at package-update :76-84, and the plain install and the timer's run refuse on it at :392-395. So the
+window reads such a run as the pause, and offers the administrator install, as it does for any run last-install names
+alone.
+
+New linux_update_read.rs test, a_busy_run_named_by_last_install_alone_reads_as_the_pause. A ended installed at 1000 and is
+proven: last-installed names A. last-install names B, and B is an install-mode run, ended failed at install with changed no
+at 2000. It runs as two rows, B with code busy and B with code install. Each row reads phase `unconfirmed` with unresolved
+true, and resolve_starts is true. The test prints `2 rows read`.
+
+The test a_busy_run_reads_as_busy_with_no_administrator_install is unchanged. Only its doc changes: it now says both pointers
+stay on A because the worker leaves them as they were when it proves the package manager never started.
+
+### Predicted
+
+- cargo lib: 146 passed, 0 failed. That is the 145 measured at 53dd6395 plus the new read test. The record parse test reads
+  75 of 75, and both two-row read tests print `2 rows read`.
+- The crossing: as above.
+- The result smoke: 12 cells, 12 passed, with R1 at 75 parse cases and 0 wrong.

@@ -65,3 +65,27 @@ Parse cases go from 68 to 73. `EXPECTED_KINDS.parse` in update-linux-package-res
 - The other cells don't change. The suite stays at 12 cells, 12 passed.
 
 No worker writes busy yet; a later change does.
+
+## After the second review: a check never reaches the install command (R1): 75 parse cases, wrong 0
+
+Written after the review and before the change, and before any run. The base is 53dd6395734836b080c3ff1d0c1096e5a4b4408e.
+
+Both readers accepted a run in check mode that ended failed at stage install with changed no, for busy and for install. A
+check stops before the install command (package-update :387-391), so it can't prove that the install changed nothing. The
+two changed-no rules this change added now also need a mode other than check. The failure rule that needs changed maybe at
+install is left as it is.
+
+Two new parse cases. Each is a full run file at mode check, started 1000, ended 2000, versions 0.206.0 to 0.207.0:
+
+| name | mode | stage | outcome | code | changed | expect |
+| --- | --- | --- | --- | --- | --- | --- |
+| rule busy-in-a-check: breach | check | install | failed | busy | no | unreadable |
+| rule install-changed-no-in-a-check: breach | check | install | failed | install | no | unreadable |
+
+Their controls are the existing cases "rule busy-at-install-changed-no: valid" and "rule install-at-install-changed-no:
+valid": the same files at mode install, which still read valid.
+
+Parse cases go from 73 to 75. `EXPECTED_KINDS.parse` goes from 73 to 75.
+
+- R1: 75 parse cases, 0 wrong.
+- The other cells don't change. The suite stays at 12 cells, 12 passed.
