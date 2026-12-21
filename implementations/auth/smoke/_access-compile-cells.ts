@@ -1,8 +1,9 @@
 /**
  * Cells for the row compile (SPEC 15.4): the compiled rows are the evaluator's decision, so every cell
- * compiles the records of each state it builds and asserts, inside the cell, that the rows and
+ * from 88 to 90c compiles the records of each state it builds and asserts, inside the cell, that the rows and
  * evaluateAccess agree on every recorded and unrecorded name it touches, and that the compile is
- * complete. Every cell carries its control in the same run. The cells that show a limit of the rows
+ * complete. Cells 91 and 91b compile no rows: they read sourcesAt, which the rows read, on the records
+ * evaluateAccess decides from. Every cell carries its control in the same run. The cells that show a limit of the rows
  * (88d, 88g) assert a partial compile and name each name on which the rows and evaluateAccess differ.
  *
  *  cell 88   a forbid keeps every widest sub-pattern that the author and the subject hold, and never widens a list
@@ -18,15 +19,18 @@
  *  cell 90   a forbid names a row for the principals it does not reach, and a forbid on an author removes the pattern it supplies
  *  cell 90b  a forbid on an unrelated principal changes no row of T and C, and a forbid that reaches T removes the name
  *  cell 90c  with the plugin route on, a chat pattern covers no plugin channel
+ *  cell 91   sourcesAt names no grant for a call on an instance nobody registered
+ *  cell 91b  sourcesAt names no grant and no rule for a principal that a forbid reaches
  */
 import { channelInAllow, patternCovers, subjectMatches } from "@cotal-ai/core";
 import {
   accessInput, addAgent, addPerson, addRule, addTag, agent, agentId, agentObject, agentTags, channelId, channelObject, channelPattern, completeRows, compileInput,
   emptyFixture, launch, person, personId, standing, type Fixture,
 } from "./_access-lowering-fixture.js";
-import { relevantClosure } from "../src/access-grants.js";
+import { relevantClosure, sourcesAt } from "../src/access-grants.js";
+import type { Records } from "../src/access-match.js";
 import { readInput, readRecords } from "../src/access-records.js";
-import { compileChannelRows, evaluateAccess, type AccessPrincipal, type AccessQuery, type AccessSelector, type AccessTarget, type ChannelGap, type ChannelRowSet, type ChannelRowsResult } from "../src/access-evaluator.js";
+import { compileChannelRows, evaluateAccess, type AccessCall, type AccessInstance, type AccessObject, type AccessPrincipal, type AccessQuery, type AccessSelector, type AccessTarget, type ChannelGap, type ChannelRowSet, type ChannelRowsResult } from "../src/access-evaluator.js";
 import type { Ck } from "./_access-history-live.js";
 
 type Cell = (name: string, body: (ck: Ck) => Promise<void> | void) => Promise<void>;
@@ -520,6 +524,68 @@ function cell88i(ck: Ck): void {
   ck.eq("control: with one grant fewer the same rule is within the limit", compiled(spare.f, spare.t).kind, "complete");
 }
 
+const JOBS_INSTANCE = "ia1b2c3d4e5f6g7h8i9j0k1l2m3";
+
+type CallWorld = {
+  readonly f: Fixture;
+  readonly records: Records;
+  readonly query: AccessQuery & { readonly action: AccessCall };
+  readonly instances: readonly AccessInstance[];
+};
+
+/** P is a member and A is P's agent. A holds the call "run" on P's endpoint at one instance by a standing grant, and optionally by P's may rule. The instance is registered or not, and P forbids A that call or not. */
+function callWorld(options: { readonly registered: boolean; readonly mayRule: boolean; readonly forbid: boolean }): CallWorld {
+  const f = emptyFixture();
+  const p = addPerson(f), a = addAgent(f, p);
+  const endpoint: readonly [name: string, owner: string] = ["acme.jobs", p];
+  const action: AccessCall = { call: ["run"], endpoint, instanceId: JOBS_INSTANCE };
+  const object: AccessObject = { kind: "endpoint", id: endpoint };
+  standing(f, agent(a), action, { kind: "endpoint", id: endpoint });
+  const written = (effect: "may" | "may-not"): void =>
+    addRule(f, { who: agentId(a), action, which: { kind: "endpoint", id: endpoint }, effect, author: person(p), authorOwner: p });
+  if (options.mayRule) written("may");
+  if (options.forbid) written("may-not");
+  const instances: AccessInstance[] = options.registered ? [{ endpoint, instanceId: JOBS_INSTANCE, commands: ["run"] }] : [];
+  return { f, records: readRecords(readInput({ ...accessInput(f, []), instances })), query: { subject: agent(a), action, object }, instances };
+}
+
+/** What sourcesAt names for the world's query: each grant by its source and selector, each rule by its ID. */
+function named(w: CallWorld): { readonly grants: unknown[]; readonly rules: string[] } {
+  const { grants, rules } = sourcesAt(w.records, w.query.action, w.query.subject, w.query.object);
+  return { grants: grants.map(({ source, which }) => ({ source, which })), rules: rules.map(rule => rule.id) };
+}
+
+/** The decision of evaluateAccess on the same records, without its echo of the query. */
+function judged(w: CallWorld): { readonly allowed: boolean; readonly reason: string; readonly by: readonly unknown[] } {
+  const [decision] = evaluateAccess({ ...accessInput(w.f, [w.query]), instances: w.instances });
+  if (decision === undefined) throw new Error("no decision for the call query");
+  return { allowed: decision.allowed, reason: decision.reason, by: decision.by };
+}
+
+const standingGrant = (w: CallWorld): unknown => ({ source: "standing", which: { kind: "endpoint", id: w.query.action.endpoint } });
+const noSources = { grants: [], rules: [] };
+
+function cell91(ck: Ck): void {
+  const refused = callWorld({ registered: false, mayRule: false, forbid: false });
+  ck.eq("the records of the refused read hold A's standing grant, no rule and no registered instance", { grants: refused.records.grants.length, rules: refused.records.rules.length, instances: refused.records.instances.length }, { grants: 1, rules: 0, instances: 0 });
+  ck.eq("refused: for a call on an instance nobody registered, sourcesAt names no grant, which evaluateAccess does not honour", named(refused), noSources);
+  ck.eq("refused: evaluateAccess refuses the same query as ungranted with no source", judged(refused), { allowed: false, reason: "ungranted", by: [] });
+  const allowed = callWorld({ registered: true, mayRule: false, forbid: false });
+  ck.eq("allowed: with the instance registered, sourcesAt names A's standing grant and no rule", named(allowed), { grants: [standingGrant(allowed)], rules: [] });
+  ck.eq("allowed: evaluateAccess allows the same query as granted, by that grant", judged(allowed), { allowed: true, reason: "granted", by: [standingGrant(allowed)] });
+}
+
+function cell91b(ck: Ck): void {
+  const refused = callWorld({ registered: true, mayRule: true, forbid: true });
+  ck.eq("the records of the refused read hold A's standing grant, P's may rule and P's forbid", { grants: refused.records.grants.length, effects: refused.records.rules.map(rule => rule.effect) }, { grants: 1, effects: ["may", "may-not"] });
+  ck.eq("refused: for a principal P's forbid reaches, sourcesAt names no grant and no rule, which evaluateAccess does not honour", named(refused), noSources);
+  ck.eq("refused: evaluateAccess refuses the same query as forbidden, by the forbid", judged(refused), { allowed: false, reason: "forbidden", by: [refused.f.rules[1]?.id] });
+  const allowed = callWorld({ registered: true, mayRule: true, forbid: false });
+  const ruleId = allowed.f.rules[0]?.id;
+  ck.eq("allowed: without the forbid, sourcesAt names A's standing grant and P's may rule", named(allowed), { grants: [standingGrant(allowed)], rules: [ruleId] });
+  ck.eq("allowed: evaluateAccess allows the same query as granted, by the rule and then the grant", judged(allowed), { allowed: true, reason: "granted", by: [ruleId, standingGrant(allowed)] });
+}
+
 export async function compileCells(cell: Cell): Promise<void> {
   await cell("cell 88 a forbid keeps every widest sub-pattern that the author and the subject hold, and never widens a list", cell88);
   await cell("cell 88b a pattern that an author holds through a chain of rules reaches the subject", cell88b);
@@ -534,4 +600,6 @@ export async function compileCells(cell: Cell): Promise<void> {
   await cell("cell 90 a forbid on a new exact channel changes no row of the principals it does not reach", cell90);
   await cell("cell 90b a forbid on an unrelated principal changes no row of T and C, and a forbid that reaches T removes the name", cell90b);
   await cell("cell 90c with the plugin route on, a chat pattern covers no plugin channel", cell90c);
+  await cell("cell 91 sourcesAt names no grant for a call on an instance nobody registered", cell91);
+  await cell("cell 91b sourcesAt names no grant and no rule for a principal that a forbid reaches", cell91b);
 }

@@ -26,3 +26,14 @@ export function withoutCredentialEnv(env: NodeJS.ProcessEnv, privateData: boolea
     return key !== SEAT_CREDENTIAL_PROOF_ENV && key !== SEAT_CREDENTIAL_REFUSAL_ENV && (!privateData || (key !== SEAT_DATA_ENV && key !== SEAT_DB_ENV));
   }));
 }
+
+/** The inline config's skill folders in the shape the resolved OpenCode line reads. The 2.x line
+ *  documents `skills` as a list of folders, which is what a launch writes; the 1.x line documents
+ *  `skills.paths`. The launcher is the first point that knows the line, because it reads it from
+ *  `opencode --version` of the binary it is about to start, so the launch writes one shape and this
+ *  converts it. A config with no skill folders is returned unchanged. */
+export function seatSkillsForLine(config: Record<string, unknown>, line: 1 | 2): Record<string, unknown> {
+  const skills = config.skills;
+  if (!Array.isArray(skills) || skills.length === 0 || line === 2) return config;
+  return { ...config, skills: { paths: [...skills] } };
+}

@@ -19,6 +19,14 @@ export interface UserAuthLaunch {
   managerOwnerMatch?: boolean;
 }
 
+/** One skill stack a launcher resolved for a launch. */
+export interface LaunchSkillStack {
+  /** Closed stack name from the persona. */
+  name: string;
+  /** Absolute root containing `skills/` and any harness metadata. */
+  root: string;
+}
+
 /** Identity + mesh coordinates the manager hands a connector to launch an agent. */
 export interface LaunchOpts {
   /** Validate options without creating launch files or changing session state. The returned spec
@@ -96,6 +104,16 @@ export interface LaunchOpts {
    *  supports variants renders it in its host form; unsupported connectors fail loud rather than
    *  silently ignoring it. */
   variant?: string;
+  /** The skill stacks the launcher resolved from the persona's `stacks:` list. Each entry carries
+   *  its closed name and absolute bundle root, so a connector never resolves data beside its own
+   *  bundled module. A connector points its harness at the matching bundle for this launch through
+   *  the harness's own on-demand skill loading, so the harness lists each skill's name and
+   *  description and reads a body only when it
+   *  uses one. Nothing is copied into a person's own skill folders and nothing machine-global is
+   *  written. Absent or empty means none, which is what a persona that does not ask gets on every
+   *  harness. A connector that cannot load a stack per launch throws at {@link Connector.buildLaunch}
+   *  rather than starting a seat without it. */
+  stacks?: LaunchSkillStack[];
   /** The modes the launcher resolved, by {@link ModeInfo.id}: a boolean for a toggle, an option id
    *  for a choice. A manager launches only modes the connector's catalog lists for the model, so a
    *  connector renders them as given. A mode the launch does not name runs at the harness default.

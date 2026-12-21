@@ -1177,6 +1177,12 @@ connector uses the same recovery. A pending frame that the broker stored before 
 was lost is settled as published when the broker's two-minute duplicate window still holds its id,
 or when the seat may read its own event channel and that frame is the newest one there. Otherwise
 the plane halts, because nothing proves the frame at the tip is that frame.
+Startup also refuses when the principal subject record is behind the acknowledgement in the
+thread log. It names both positions before freezing or publishing another frame. There is no
+connector command that repairs this disagreement. Stop the connector and restore the principal's
+complete event state from one consistent backup. To abandon the state instead, purge the agent's
+event channel and remove the principal's complete event-state directory before restarting. Do not
+edit or remove either record alone.
 Before a new thread publishes, it also settles pending frames in readable, valid earlier thread
 logs under the same principal and state root. It preserves their frozen ids and expectations.
 When the shared subject record is already available, the connector can skip an earlier thread's
