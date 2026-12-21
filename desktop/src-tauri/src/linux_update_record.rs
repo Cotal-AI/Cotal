@@ -113,9 +113,9 @@ impl Run {
         self.outcome.as_deref() == Some("installed") && self.installed_before.is_some() && self.installed_after.is_some()
     }
 
-    /// A run that has not ended, read against its own mode's unit (v8 §9): `query` is asked once, with that unit's name. Only
-    /// `activating` with this run's invocation id is in progress; a failed read is unknown; any other answer is dead, read by how
-    /// far the run got.
+    /// A run read against its own mode's unit (v8 §9): `query` is asked once, with that unit's name. Only `activating` with this
+    /// run's invocation id is in progress, whatever the run's file records; a failed read is unknown; any other answer is dead,
+    /// read by how far the run got.
     pub(crate) fn reconcile(&self, query: impl FnOnce(&str) -> UnitAnswer) -> Reconciled {
         let answer = query(&format!("cotal-package-update@{}.service", self.mode));
         match answer {
@@ -132,7 +132,7 @@ impl Run {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnitAnswer { Read { active_state: String, invocation_id: String }, Failed }
 
-/// A run that has not ended, reconciled against its unit (v8 §9, the shared `reconcile` cases).
+/// What a run's own unit says about it (v8 §9, the shared `reconcile` cases).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reconciled { InProgress, Unconfirmed, StoppedBeforeInstall, DidNotRun, Unknown }
 
