@@ -140,8 +140,6 @@ let sessionWorkingDir;
 let orientationTurns = 0;
 let failOnceOn = process.env.FAKE_JCODE_FAIL_ONCE_ON_CONTENT;
 let heldSteer = false;
-let receiptSteer = false;
-let pickupTurn = false;
 // Busy model, opt-in via FAKE_JCODE_BUSY_MODEL=1 so every existing suite keeps its exact
 // behaviour. What it encodes was MEASURED against real jcode 0.81.5 (R1, 2026-09-09), not invented:
 // a plain send against a busy agent is accepted and QUEUED and still gets `message_accepted`
@@ -158,34 +156,7 @@ let sessionModel = initialSessionModel;
 let sessionEffort;
 let serviceTier = null;
 const extraCapabilities = (process.env.FAKE_JCODE_CAPABILITIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-// Every served Jcode release advertises soft_interrupt_ids. FAKE_JCODE_NO_SOFT_INTERRUPT_IDS=1 is a
-// bridge without it, which a host must not hand a running turn anything.
-const bridgeCapabilities = [...new Set(["sessions", "streaming", ...(process.env.FAKE_JCODE_NO_SOFT_INTERRUPT_IDS === "1" ? [] : ["soft_interrupt_ids"]), ...extraCapabilities])];
-/** Soft interrupts this daemon queued and no turn has taken yet, by client id. As the real daemon,
- *  each is named in `soft_interrupt_injected` when a turn takes it: at `turn_start` when it started
- *  the turn, at `D` inside a running one. FAKE_JCODE_STEER_STAY_QUEUED leaves the words whose content
- *  contains it queued, so a turn's end cancels them; FAKE_JCODE_STEER_DROPPED drops them, so the
- *  cancel answers not_queued and no turn names them. */
-const queuedSteers = new Map();
-const steerMatches = (knob, content) => Boolean(process.env[knob]) && String(content).includes(process.env[knob]);
-const injectQueuedSteers = (event, sessionId, point) => {
-  const ids = [...queuedSteers.entries()]
-    .filter(([, s]) => !steerMatches("FAKE_JCODE_STEER_STAY_QUEUED", s.content) && !steerMatches("FAKE_JCODE_STEER_DROPPED", s.content))
-    .map(([id]) => id);
-  if (!ids.length) return;
-  const contents = ids.map((id) => String(queuedSteers.get(id).content));
-  for (const id of ids) queuedSteers.delete(id);
-  log({ ev: "steer_injected", point, client_ids: ids, contents });
-  event({ ev: "soft_interrupt_injected", session_id: sessionId, client_ids: ids, point });
-};
-/** FAKE_JCODE_BUSY_TURN_DONE=1 ends a busy window the fixture opened as the daemon ends a turn: it
- *  names the soft interrupts the turn took, then sends `turn_done`. Without it the window ends with
- *  an idle status alone, as the suites written before it expect. */
-const endBusyTurn = (event, sessionId) => {
-  if (process.env.FAKE_JCODE_BUSY_TURN_DONE !== "1") return;
-  injectQueuedSteers(event, sessionId, "D");
-  event({ ev: "turn_done", session_id: sessionId });
-};
+const bridgeCapabilities = [...new Set(["sessions", "streaming", ...extraCapabilities])];
 const emitMcpReady = (event, sessionId) => {
   if (!bridgeCapabilities.includes("mcp_ready") || process.env.FAKE_JCODE_WITHHOLD_MCP_READY === "1") return;
   const failed = (process.env.FAKE_JCODE_MCP_FAILED ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -275,18 +246,6 @@ const persistSession = (sessionId, workingDir) => {
 // busy can be QUEUED and replayed later against its own connection, which is what the real server
 // does. Writes its events to the socket that submitted it rather than to whichever connection
 // happens to be current.
-/** A soft interrupt the daemon took under `client_id`. While a turn runs it waits to be injected; on
- *  an idle session the daemon starts a turn for it and names it at `turn_start`. */
-function recordSteer(frame, event) {
-  if (typeof frame.client_id !== "string" || !bridgeCapabilities.includes("soft_interrupt_ids")) return;
-  queuedSteers.set(frame.client_id, { content: frame.content });
-  if (turnBusy || steerMatches("FAKE_JCODE_STEER_STAY_QUEUED", frame.content) || steerMatches("FAKE_JCODE_STEER_DROPPED", frame.content)) return;
-  queuedSteers.delete(frame.client_id);
-  log({ ev: "steer_injected", point: "turn_start", client_ids: [frame.client_id], contents: [String(frame.content)] });
-  event({ ev: "soft_interrupt_injected", session_id: frame.session_id, client_ids: [frame.client_id], point: "turn_start" });
-  event({ ev: "turn_done", session_id: frame.session_id });
-}
-
 function runTurn(frame, socket) {
   const event = (body) => socket.write(JSON.stringify({ v: 1, ...body }) + "\n");
   // A turn that is actually EXECUTED, as distinct from a frame that merely arrived. Every frame is
@@ -355,7 +314,6 @@ function runTurn(frame, socket) {
         return;
       }
       log({ ev: "turn_hold_released", content: frame.content });
-      injectQueuedSteers(event, frame.session_id, "D");
       event({ ev: "text_delta", session_id: frame.session_id, text: "fake reply" });
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
@@ -408,16 +366,11 @@ function runTurn(frame, socket) {
           // A TUI-owned turn: the session is busy without a host send_message. The host only
           // learns this from session_status. Delay past mesh join so the incoming handler is
           // armed before the seat looks busy.
-          // The daemon is busy for the window, so a soft interrupt then waits for this turn and is
-          // named at D before its turn_done, rather than starting a turn of its own.
           setTimeout(() => {
             log({ ev: "external_turn", status: "working", session_id: frame.session_id });
-            turnBusy = true;
             event({ ev: "session_status", session_id: frame.session_id, status: "working" });
             setTimeout(() => {
               log({ ev: "external_turn", status: "idle", session_id: frame.session_id });
-              injectQueuedSteers(event, frame.session_id, "D");
-              turnBusy = false;
               event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
               event({ ev: "turn_done", session_id: frame.session_id });
             }, externalMs);
@@ -432,7 +385,6 @@ function runTurn(frame, socket) {
         String(frame.content ?? "").includes(process.env.FAKE_JCODE_FOLD_ON_CONTENT) ||
         JSON.stringify(frame).includes(process.env.FAKE_JCODE_FOLD_ON_CONTENT));
     const completeTurn = () => {
-      injectQueuedSteers(event, frame.session_id, "D");
       log({ ev: "turn_done_emitted", content: frame.content });
       event({ ev: "turn_done", session_id: frame.session_id });
       turnBusy = false;
@@ -470,14 +422,10 @@ const server = createServer((socket) => {
   liveSockets.add(socket);
   socket.on("close", () => liveSockets.delete(socket));
   let buffered = "";
-  // Jcode reads one request per connection, acks it and handles it before it reads the next, so
-  // while a held steer's reply is pending, later requests on this connection wait in arrival order.
-  let holding = false;
   socket.setEncoding("utf8");
-  const drain = (chunk) => {
+  socket.on("data", (chunk) => {
     buffered += chunk;
     for (;;) {
-      if (holding) return;
       const newline = buffered.indexOf("\n");
       if (newline < 0) return;
       const line = buffered.slice(0, newline);
@@ -605,14 +553,6 @@ const server = createServer((socket) => {
           }
           break;
         case "soft_interrupt": {
-          // Checked first: the fake answers a request as a whole, so a batch that also carries words
-          // another rule matches would get that rule's answer. The scenario says the bridge is silent
-          // for any request carrying these words.
-          const silent = process.env.FAKE_JCODE_STEER_SILENT;
-          if (silent && String(frame.content).includes(silent)) {
-            log({ ev: "steer_silenced", client_id: frame.client_id });
-            break;
-          }
           const lateReply = process.env.FAKE_JCODE_STEER_LATE_REPLY_FILE;
           if (lateReply) {
             const timer = setInterval(() => {
@@ -622,10 +562,7 @@ const server = createServer((socket) => {
               socket.write(JSON.stringify({ v: 1, ev: "ok", reply_to: frame.id + 100000 }) + "\n");
               if (process.env.FAKE_JCODE_STEER_LATE_ERROR === "1")
                 reply({ ev: "error", code: "invalid_request", message: "owned late refusal" });
-              else {
-                reply({ ev: "ok" });
-                recordSteer(frame, event);
-              }
+              else reply({ ev: "ok" });
               log({ ev: "late_steer_reply", id: frame.id });
             }, 10);
             timer.unref();
@@ -647,56 +584,16 @@ const server = createServer((socket) => {
           if (process.env.FAKE_JCODE_ACCEPT_BEFORE_RECOVERY && [process.env.FAKE_JCODE_ACCEPT_BEFORE_RECOVERY, "SECOND_POST_LATCH_WAKE"].some((marker) => String(frame.content).includes(marker))) {
             log({ ev: "accepted_native_copy", session_id: frame.session_id });
             reply({ ev: "ok" });
-            recordSteer(frame, event);
             break;
           }
           if (process.env.FAKE_JCODE_STEER_BLACKHOLE === "1") {
             log({ ev: "steer_blackholed", session_id: frame.session_id });
             break;
           }
-          // Jcode v1.11.8's bridge forwards each request and reads the next without waiting for a reply
-          // (harness-api-server src/lib.rs:536-667 at the tag). The daemon acks a request before it
-          // handles it (client_lifecycle.rs:993-1004), and the bridge turns that ack into `ok`
-          // (translate.rs:2488-2514). On an idle session the handling then starts a turn for the
-          // words and names them at turn_start (client_lifecycle.rs:1189-1271), with no session_status
-          // or phase. The daemon handles requests in order, so a later one waits behind this handling,
-          // and a message it reads next is refused (client_processing.rs:220-227).
-          const receiptFile = process.env.FAKE_JCODE_STEER_RECEIPT_FILE;
-          const pickupEndFile = process.env.FAKE_JCODE_PICKUP_END_FILE;
-          if (!receiptSteer && receiptFile && pickupEndFile) {
-            receiptSteer = true;
-            holding = true;
-            log({ ev: "steer_receipt_held", session_id: frame.session_id });
-            const receipt = setInterval(() => {
-              if (!existsSync(receiptFile)) return;
-              clearInterval(receipt);
-              reply({ ev: "ok" });
-              turnBusy = true;
-              pickupTurn = true;
-              log({ ev: "steer_injected", point: "turn_start", client_ids: [frame.client_id], contents: [String(frame.content)] });
-              event({ ev: "soft_interrupt_injected", session_id: frame.session_id, client_ids: [frame.client_id], point: "turn_start" });
-              holding = false;
-              drain("");
-              const end = setInterval(() => {
-                if (!existsSync(pickupEndFile)) return;
-                clearInterval(end);
-                pickupTurn = false;
-                turnBusy = false;
-                log({ ev: "pickup_turn_done", session_id: frame.session_id });
-                event({ ev: "turn_done", session_id: frame.session_id, success: true });
-                const next = queuedTurns.shift();
-                if (next) next();
-              }, 10);
-              end.unref();
-            }, 10);
-            receipt.unref();
-            break;
-          }
           const releaseFile = process.env.FAKE_JCODE_STEER_RELEASE_FILE;
           const idleFile = process.env.FAKE_JCODE_STEER_IDLE_FILE;
           if (!heldSteer && releaseFile && idleFile) {
             heldSteer = true;
-            holding = true;
             log({ ev: "steer_held", session_id: frame.session_id });
             const release = setInterval(() => {
               if (!existsSync(releaseFile)) return;
@@ -704,31 +601,18 @@ const server = createServer((socket) => {
               turnBusy = true;
               event({ ev: "session_status", session_id: frame.session_id, status: "working" });
               reply({ ev: "ok" });
-              recordSteer(frame, event);
               const idle = setInterval(() => {
                 if (!existsSync(idleFile)) return;
                 clearInterval(idle);
-                endBusyTurn(event, frame.session_id);
                 turnBusy = false;
                 event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
               }, 10);
               idle.unref();
-              holding = false;
-              drain("");
             }, 10);
             release.unref();
           } else {
             reply({ ev: "ok" });
-            recordSteer(frame, event);
           }
-          break;
-        }
-        case "cancel_soft_interrupts": {
-          const ids = Array.isArray(frame.client_ids) ? frame.client_ids : [];
-          const cancelled = ids.filter((id) => queuedSteers.has(id) && !steerMatches("FAKE_JCODE_STEER_DROPPED", queuedSteers.get(id).content));
-          for (const id of ids) queuedSteers.delete(id);
-          log({ ev: "steer_cancel", client_ids: ids, cancelled });
-          reply({ ev: "soft_interrupts_cancelled", cancelled, not_queued: ids.filter((id) => !cancelled.includes(id)) });
           break;
         }
         case "runtime_command": {
@@ -796,18 +680,6 @@ const server = createServer((socket) => {
             });
             break;
           }
-          // Set only by FAKE_JCODE_STEER_RECEIPT_FILE. Jcode v1.11.8 acks the message before handling it
-          // (client_lifecycle.rs:993-1004), which the bridge reports as message_accepted
-          // (translate.rs:2494-2501). The handling refuses it while the pickup turn runs
-          // (client_processing.rs:220-227), and the bridge streams that error, then ends the turn as a
-          // failure (translate.rs:2532-2609).
-          if (pickupTurn && !frame.no_reply) {
-            log({ ev: "busy_message_refused", session_id: frame.session_id, content: String(frame.content ?? "") });
-            event({ ev: "message_accepted", session_id: frame.session_id });
-            event({ ev: "error", code: "internal", message: "Already processing a message" });
-            event({ ev: "turn_done", session_id: frame.session_id, success: false, stop_reason: "failure" });
-            break;
-          }
           if (busyModel && turnBusy) {
             if (frame.no_reply) {
               // client_processing distinguishes the two topologies R1 measured: true when the busy
@@ -830,13 +702,12 @@ const server = createServer((socket) => {
                 const finishBusy = () => {
                   turnBusy = false;
                   log({ ev: "busy_after_readiness_status", status: "idle", session_id: frame.session_id });
-                  // The native session outlives the original API socket. Its boundary is visible
-                  // to a reattached observer as well, as in the real preserved-session replay.
-                  const boundary = process.env.FAKE_JCODE_REATTACH_BUSY === "1"
-                    ? (body) => { for (const observer of liveSockets) observer.write(JSON.stringify({ v: 1, ...body }) + "\n"); }
-                    : event;
-                  endBusyTurn(boundary, frame.session_id);
-                  boundary({ ev: "session_status", session_id: frame.session_id, status: "idle" });
+                  if (process.env.FAKE_JCODE_REATTACH_BUSY === "1") {
+                    // The native session outlives the original API socket. Its boundary is visible
+                    // to a reattached observer as well, as in the real preserved-session replay.
+                    for (const observer of liveSockets)
+                      observer.write(JSON.stringify({ v: 1, ev: "session_status", session_id: frame.session_id, status: "idle" }) + "\n");
+                  } else event({ ev: "session_status", session_id: frame.session_id, status: "idle" });
                   const afterBusy = queuedTurns.shift();
                   if (afterBusy) afterBusy();
                 };
@@ -1004,8 +875,7 @@ const server = createServer((socket) => {
           reply({ ev: "ok" });
       }
     }
-  };
-  socket.on("data", drain);
+  });
 });
 server.listen(socketPath, () => log({ ev: "listening", socketPath, pid: process.pid }));
 process.on("SIGTERM", () => server.close(() => process.exit(0)));
