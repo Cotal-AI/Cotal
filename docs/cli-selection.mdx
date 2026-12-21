@@ -461,8 +461,8 @@ Next. `--json` carries the refusal as `applyBlockedBy` and as a `LIFECYCLE_BLOCK
 
 ### Live deletion
 
-In static mode the command reads the space's plugin channel record first. If that record cannot be
-read, the preview and the apply refuse with `CONFLICT`, exit 2, name the records store and the
+In static mode the command also reads the space's plugin channel record before it reads the stream
+states. If that record cannot be read, the preview and the apply refuse with `CONFLICT`, exit 2, name the records store and the
 cause, and delete nothing.
 
 `space delete <name>` checks the local registration before requiring confirmation. If the exact

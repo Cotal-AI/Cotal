@@ -10,7 +10,7 @@ export async function pluginHistoryState(nc: NatsConnection, space: string, opti
 }
 
 /** Why a storage command refuses a space over its plugin channels. */
-export type PluginChannelRefusalReason = "plugin-channels-registry-backup" | "plugin-channels-limit-read" |
+type PluginChannelRefusalReason = "plugin-channels-registry-backup" | "plugin-channels-limit-read" |
   "plugin-channels-restore-artifact" | "plugin-channels-restore-destination";
 
 export function pluginChannelRefusal(reason: PluginChannelRefusalReason, space: string, message: string, remedy: string): CommandFailure {

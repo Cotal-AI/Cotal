@@ -2829,7 +2829,7 @@ async function registeredPluginSpace(options: { switchedOn?: boolean } = {}) {
 async function pluginSpacePoster(fixture: PluginSpace, switchedOn = true) {
   const channels = switchedOn ? [fixture.chatChannel, fixture.channel] : [fixture.chatChannel];
   const agent = await fixture.mintAgent({ read: channels, post: channels, legacy: !switchedOn });
-  const ep = fixture.endpoint({ creds: agent.creds, lifecycleUid: agent.lifecycleUid, channels: [], consume: false, registerPresence: false, card: { name: "poster", kind: "agent" } });
+  const ep = fixture.endpoint({ creds: agent.creds, lifecycleUid: agent.lifecycleUid, channels: [], consume: false, registerPresence: false, watchPresence: false, card: { name: "poster", kind: "agent" } });
   await ep.start();
   const post = async (channel: string, count: number) => {
     for (let i = 0; i < count; i++) await ep.multicast(`post ${i}`, { channel });
