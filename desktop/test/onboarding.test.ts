@@ -2110,14 +2110,21 @@ test("an applied update on a computer with no background service shows as instal
         return !restarting.test(page(a)) && !page(a).includes("Updated to Cotal") && a.node("applied-update").hidden;
       } finally { a.dom.window.close(); }
     }],
+    // The sign-in runs inside the window's action. Not ready, it sends install and then one status read, refresh's, while busy:
+    // that read is the one that returns the mark, before the click resolves. The row counts it.
     ["during_action", async () => {
-      let marked = false;
-      const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING", statusErrorDetail: () => marked ? { installed: false } : undefined, appReceipt: receipt });
+      let marked = false, markedReads = 0;
+      const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING",
+        statusErrorDetail: () => { if (!marked) return undefined; markedReads++; return { installed: false }; }, appReceipt: receipt });
       try {
         const before = restarting.test(page(a));
+        const sent = a.calls.length;
         marked = true;
         await a.click("login");
-        return before && a.calls.some(r => r.op === "install") && restarting.test(page(a)) && !page(a).includes(updated);
+        const ops = a.calls.slice(sent).map(r => r.op);
+        const statusAfterInstall = ops.includes("install") && ops.indexOf("status", ops.indexOf("install")) > ops.indexOf("install");
+        console.log(`  COUNT during_action marked_reads=${markedReads} status_after_install=${statusAfterInstall}`);
+        return before && markedReads === 1 && statusAfterInstall && restarting.test(page(a)) && !page(a).includes(updated);
       } finally { a.dom.window.close(); }
     }],
     // The mark is read afresh on every status read: a later read without it puts the restart wait back, and one with it keeps
