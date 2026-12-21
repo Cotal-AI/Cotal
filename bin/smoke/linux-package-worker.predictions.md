@@ -324,3 +324,19 @@ W130 drives that stop with the check unit, so the record is the one the window r
 | W130 | check mode, `apt-get update` held at stage check, SIGTERM to the session | exit 143; the run file ended, failed, stopped, stage check, changed no; no download call | the same check with no hold: newer-available |
 
 No other row stops a run at stage check by a signal: W122 reaches stopped at check by a failing command, and W124 and W126 signal at the lock. EXPECTED_CELLS goes from 134 to 135. Predicted: `linux-package-worker.smoke: 135 passed, 0 failed, 0 not reached`, with every COUNT line of W1-W129 unchanged.
+
+### The signal order of signalGroup
+
+Written before the change and before any run. The base is e516be95e9e32fb9c8e68e7405395a5bde8cf421.
+
+signalGroup now signals the session leader first, then every other process in its session. The session leader is the worker,
+started under setsid, so its pid is the session id; it stands in for the unit's main process, which systemd's stop signals
+first. Before this change it signalled the session's processes in the order of a walk over /proc, so the worker could be
+signalled last. The worker is not changed.
+
+W127's full line:
+
+`COUNT own_end_term_at_install exit=143 outcome=none code=none stage=install changed=maybe state=running control_exit=1 control_failed_install=1`
+
+W124, W125, W126, W129 and W130 are unchanged, as is every other COUNT line. EXPECTED_CELLS stays 135. Predicted:
+`linux-package-worker.smoke: 135 passed, 0 failed, 0 not reached`.
