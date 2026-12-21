@@ -1966,10 +1966,24 @@ test("an applied update on a computer with no background service shows as instal
         return before && a.calls.some(r => r.op === "install") && restarting.test(page(a)) && !page(a).includes(updated);
       } finally { a.dom.window.close(); }
     }],
+    // The mark is read afresh on every status read: a later read without it puts the restart wait back, and one with it keeps
+    // the update shown as done.
+    ...([["mark_then_no_mark", undefined], ["mark_then_unit_found", { installed: true }], ["mark_then_mark", { installed: false }]] as const)
+      .map(([label, later]): [string, () => Promise<boolean>] => [label, async () => {
+        let detail: Record<string, unknown> | undefined = { installed: false };
+        const a = await app({ platform: "linux", appVersion: "0.214.1", installed: true, statusError: "NOT_RUNNING", statusErrorDetail: () => detail, appReceipt: receipt });
+        try {
+          const first = a.node("applied-update").textContent === updated && !a.node("applied-update").hidden && !restarting.test(page(a));
+          detail = later;
+          await a.tick();
+          if (label === "mark_then_mark") return first && a.node("applied-update").textContent === updated && !restarting.test(page(a));
+          return first && a.node("connection-description").textContent === "Restarting the background service…" && !page(a).includes(updated);
+        } finally { a.dom.window.close(); }
+      }]),
   ];
   const wrong: string[] = [];
   for (const [label, run] of rows) if (!await run()) wrong.push(label);
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 5, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 8, wrong: [] });
 });
 
 test("a continuity loss reports the installed version and no update recovery button", async () => {

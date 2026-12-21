@@ -548,10 +548,10 @@ try {
   assert.equal(ready.result?.status.pid, daemon.pid);
   checkInstallation(control);
   const before = operations(control.calls);
-  // The preceding status read found no receipt, so install's presence check asked the user manager for its unit directory and
-  // the unit's LoadState. Install searches for a receipt-less source, then plans the new unit. Each lookup resolves the
-  // user manager's directory before any service effect.
-  assert.deepEqual(before, ["directory-read", "unit-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+  // The preceding status read found no receipt, so install's presence check asked the user manager for its unit directory once,
+  // and for the unit's LoadState in each of its two rounds. Install searches for a receipt-less source, then plans the new unit.
+  // Each lookup resolves the user manager's directory before any service effect.
+  assert.deepEqual(before, ["directory-read", "unit-read", "unit-read", "directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   const alreadyRunning = await request(control, "install");
   assert.equal(alreadyRunning.ok, true);
   // An answering daemon only needs recorded-service validation, not a new install plan.

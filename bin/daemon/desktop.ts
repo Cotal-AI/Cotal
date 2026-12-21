@@ -198,11 +198,10 @@ function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTar
 }
 
 /**
- * Whether nativeDaemonPresence (install.ts), in its observe mode, finds no service: no receipt and no unit file at install's path,
- * the user manager reporting the unit not found, and no repair, parked receipt or startup recovery under way. It takes no lock,
- * and makes its checks both before and after the LoadState read, so a service that appears during the read is not missed. Linux
- * only; any other answer, a throw included, shows nothing. On a status read with no receipt this asks the user manager up to
- * twice: for its unit directory (2 s bound) and for the unit's LoadState (3 s bound).
+ * Whether nativeDaemonPresence (install.ts), in its observe mode, finds no service: it takes no lock, and answers absent only when
+ * two full rounds, each reading both locks, the receipt, the unit file and the unit's LoadState, both find nothing. Linux only; any
+ * other answer, a throw included, shows nothing. On a status read with no receipt this asks the user manager up to three times:
+ * once for its unit directory (2 s bound), and once per round for the unit's LoadState (3 s bound each).
  */
 function noServiceShown(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean {
   if (process.platform !== "linux") return false;

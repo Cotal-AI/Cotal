@@ -1,7 +1,7 @@
 /** The desktop bridge's refusal when no service answers: a status read marks installed false only when install's own presence check finds no service. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
@@ -19,7 +19,7 @@ const core = import.meta.resolve("@cotal-ai/core");
 
 type Setup = {
   receipt?: boolean; stoppedByYou?: boolean; unitFile?: boolean; parked?: boolean; unitFolderUnreadable?: boolean;
-  loaded?: boolean; unitReadFails?: boolean; pause?: boolean;
+  loaded?: boolean; unitReadFails?: boolean; pause?: boolean; managerKnows?: boolean;
 };
 
 /**
@@ -28,7 +28,8 @@ type Setup = {
  * uses is `<row>/config/systemd/user`, and the unit is the one install names for this daemon home. Unless the row says the unit
  * is loaded, `observeMissingUnit` makes the fixture read LoadState `not-found` while no unit file exists; a row whose unit read
  * fails leaves the unit out of the fixture's list, so it refuses the read. `recordLoadState` makes the fixture log each LoadState
- * read with its answer. The home is the row's own, so no account outside the row is read.
+ * read with its answer. With `managerKnows`, the fixture's user manager knows the unit while `<row>/manager-knows` exists, with no
+ * unit file. The home is the row's own, so no account outside the row is read.
  */
 function home(name: string, setup: Setup): { paths: DaemonPaths; home: string; unitFolder: string } {
   const dir = join(root, name), state = join(dir, "daemon"), config = join(dir, "config"), unitFolder = join(config, "systemd", "user");
@@ -36,7 +37,7 @@ function home(name: string, setup: Setup): { paths: DaemonPaths; home: string; u
   const unit = daemonUnitName(dir), unitPath = join(unitFolder, unit);
   writeFileSync(join(dir, "context.json"), JSON.stringify({ home: dir, config, calls: join(dir, "calls.jsonl"),
     units: setup.unitReadFails ? [] : [unit], recordLoadState: true, ...(setup.loaded ? {} : { observeMissingUnit: true }),
-    ...(setup.pause ? { pauseLoadState: join(dir, "pause") } : {}) }), { mode: 0o600 });
+    ...(setup.pause ? { pauseLoadState: join(dir, "pause") } : {}), ...(setup.managerKnows ? { managerKnows: join(dir, "manager-knows") } : {}) }), { mode: 0o600 });
   writeFileSync(join(dir, "native", "systemctl"), `#!${process.execPath}\n${fixture}`, { mode: 0o700 });
   if (setup.receipt) writeReceipt({ state }, { v: 1, unit, unitPath, unitSha256: "0".repeat(64), installedAt: "2026-12-01T00:00:00.000Z" });
   if (setup.stoppedByYou) writeFileSync(join(state, "service-stopped-by-you"), "stopped\n", { mode: 0o600 });
@@ -48,11 +49,11 @@ function home(name: string, setup: Setup): { paths: DaemonPaths; home: string; u
 
 /**
  * A second process for a paused row, started before the bridge's read. The bridge's LoadState read blocks this process, so the
- * second one acts on its own: once the read is waiting, it does `act` (take a lock with the shipped acquireLock, and write the
- * unit file and the receipt), optionally releases the lock, and then lets the read answer. It holds anything it still holds until
- * it is stopped.
+ * second one acts on its own: once the read is waiting, it does `act` (take a lock with the shipped acquireLock, write the unit
+ * file and the receipt, or make the user manager know the unit by writing `managerKnows`), optionally releases the lock, and then
+ * lets the read answer. It holds anything it still holds until it is stopped.
  */
-function during(target: { home: string }, act: { lock?: string; writeUnit?: string; writeReceipt?: string; release?: boolean }): ChildProcess {
+function during(target: { home: string }, act: { lock?: string; writeUnit?: string; writeReceipt?: string; release?: boolean; managerKnows?: string }): ChildProcess {
   const pause = join(target.home, "pause");
   const receipt = act.writeReceipt === undefined ? undefined
     : JSON.stringify({ v: 1, unit: daemonUnitName(target.home), unitPath: act.writeUnit ?? "", unitSha256: "0".repeat(64), installedAt: "2026-12-01T00:00:00.000Z" });
@@ -65,6 +66,7 @@ function during(target: { home: string }, act: { lock?: string; writeUnit?: stri
     ${act.writeUnit ? `writeFileSync(${JSON.stringify(act.writeUnit)}, "[Unit]\\n", { mode: 0o600 });` : ""}
     ${act.writeReceipt ? `writeFileSync(${JSON.stringify(act.writeReceipt)}, ${JSON.stringify(`${receipt}
 `)}, { mode: 0o600 });` : ""}
+    ${act.managerKnows ? `writeFileSync(${JSON.stringify(act.managerKnows)}, "known\\n");` : ""}
     ${act.release ? "held?.release();" : ""}
     writeFileSync(${JSON.stringify(`${pause}.go`)}, "go\\n");
     console.log("done");
@@ -103,6 +105,19 @@ async function stop(child: ChildProcess): Promise<void> {
   const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
   child.kill("SIGKILL");
   await exited;
+}
+
+const LOCK_NAMES = ["service-repair.lock", "service-startup-recovery.lock"];
+/** Watch `folder` (inotify, through fs.watch) while `run` runs and for 200 ms after, and return every event whose file name starts
+ *  with one of the two lock names, so a lock's own file, its `.tmp` publish file and its `.reclaim` sentinel all count. */
+async function lockEvents<T>(folder: string, run: () => Promise<T>): Promise<{ result: T; events: string[] }> {
+  const events: string[] = [];
+  const watcher = watch(folder, (kind, file) => { if (file && LOCK_NAMES.some(name => String(file).startsWith(name))) events.push(`${kind}:${file}`); });
+  try {
+    const result = await run();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    return { result, events };
+  } finally { watcher.close(); }
 }
 
 /** What the row's fixture answered to each LoadState read, in order. */
@@ -168,8 +183,8 @@ try {
   const recoveryStaleReads = loadStates(recoveryHome).slice(recoveryHeldReads.length);
 
   // The paused rows: the LoadState read waits while a second process changes the state, then answers not-found.
-  const pausedRow = async (name: string, act: (state: string, unitPath: string) => Parameters<typeof during>[1]) => {
-    const target = home(name, { pause: true });
+  const pausedRow = async (name: string, act: (state: string, unitPath: string) => Parameters<typeof during>[1], setup: Setup = {}) => {
+    const target = home(name, { ...setup, pause: true });
     const child = during(target, act(target.paths.state, join(target.unitFolder, daemonUnitName(target.home))));
     const done = finished(child);
     const reply = await ask({ op: "status" }, target);
@@ -180,17 +195,21 @@ try {
   const installHolding = await pausedRow("concurrent-install-holding", (state, unitPath) => ({ lock: join(state, "service-repair.lock"), writeUnit: unitPath, writeReceipt: join(state, "service-unit.json") }));
   const installReleased = await pausedRow("concurrent-install-released", (state, unitPath) => ({ lock: join(state, "service-repair.lock"), writeUnit: unitPath, writeReceipt: join(state, "service-unit.json"), release: true }));
   const recoveryDuring = await pausedRow("recovery-lock-during-read", state => ({ lock: join(state, "service-startup-recovery.lock") }));
+  const managerDuring = await pausedRow("manager-unit-during-read", () => ({ managerKnows: join(root, "manager-unit-during-read", "manager-knows") }), { managerKnows: true });
   const quietHome = home("paused-nothing-changes", { pause: true });
-  const quietLocks = [join(quietHome.paths.state, "service-repair.lock"), join(quietHome.paths.state, "service-startup-recovery.lock")];
+  const quietLocks = LOCK_NAMES.map(name => join(quietHome.paths.state, name));
   const quietBefore = quietLocks.map(lockMark);
   const quietChild = during(quietHome, {});
   const quietDone = finished(quietChild);
-  const quiet = await ask({ op: "status" }, quietHome);
+  const { result: quiet, events: quietEvents } = await lockEvents(quietHome.paths.state, () => ask({ op: "status" }, quietHome));
   const quietRan = await quietDone;
   await stop(quietChild);
   const quietAfter = quietLocks.map(lockMark);
+  // The watch's control: the same watch sees a lock taken by the shipped acquireLock in another process.
+  const takenHome = home("lock-watch-sees-a-take", {});
+  const { events: takenEvents } = await lockEvents(takenHome.paths.state, async () => { await stop(await holdLock(join(takenHome.paths.state, "service-repair.lock"))); });
   const rows = [
-    ["status_no_receipt", notRunning(absent, { installed: false }) && same(loadStates(noneHome), ["not-found"])
+    ["status_no_receipt", notRunning(absent, { installed: false }) && same(loadStates(noneHome), ["not-found", "not-found"])
       && absent.message === "The background service is not running on this computer. Choose Start service to set it up and start it."],
     ["status_receipt", notRunning(installed, { installed: true }) && notRunning(byYou, { installed: true, stopped: "by-you" })],
     ["target_unresolved", notRunning(unresolved, undefined)],
@@ -202,12 +221,14 @@ try {
     ["repair_lock_held", notRunning(repairHeld, undefined) && same(loadStates(repairHome), [])],
     ["load_state_read_fails", notRunning(readFails, undefined) && same(loadStates(readFailsHome), ["failed"])],
     ["recovery_lock_held", notRunning(recoveryHeld, undefined) && same(recoveryHeldReads, [])],
-    ["recovery_lock_stale", staleLeft && notRunning(recoveryStale, { installed: false }) && same(recoveryStaleReads, ["not-found"])],
+    ["recovery_lock_stale", staleLeft && notRunning(recoveryStale, { installed: false }) && same(recoveryStaleReads, ["not-found", "not-found"])],
     ["concurrent_install_holding", installHolding.ran && notRunning(installHolding.reply, undefined) && same(installHolding.reads, ["not-found"])],
     ["concurrent_install_released", installReleased.ran && notRunning(installReleased.reply, undefined) && same(installReleased.reads, ["not-found"])],
     ["recovery_lock_during_read", recoveryDuring.ran && notRunning(recoveryDuring.reply, undefined) && same(recoveryDuring.reads, ["not-found"])],
-    ["paused_read_nothing_changes", quietRan && notRunning(quiet, { installed: false }) && same(loadStates(quietHome), ["not-found"])],
-    ["no_lock_file_touched", same(quietBefore, ["absent", "absent"]) && same(quietAfter, quietBefore)],
+    ["paused_read_nothing_changes", quietRan && notRunning(quiet, { installed: false }) && same(loadStates(quietHome), ["not-found", "not-found"])],
+    ["no_lock_file_touched", same(quietEvents, []) && same(quietBefore, ["absent", "absent"]) && same(quietAfter, quietBefore)],
+    ["manager_unit_during_read", managerDuring.ran && notRunning(managerDuring.reply, undefined) && same(managerDuring.reads, ["not-found", "loaded"])],
+    ["lock_watch_sees_a_take", takenEvents.some(event => event.endsWith(":service-repair.lock"))],
   ] as const;
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
   console.log(`  COUNT bridge_no_service rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
@@ -215,18 +236,19 @@ try {
     ["name_no_receipt", named], ["unit_present", unitPresent], ["parked_receipt", parked], ["unit_folder_unreadable", folderUnreadable], ["unit_loaded", loaded],
     ["repair_lock_held", repairHeld], ["load_state_read_fails", readFails], ["recovery_lock_held", recoveryHeld], ["recovery_lock_stale", recoveryStale],
     ["concurrent_install_holding", installHolding.reply], ["concurrent_install_released", installReleased.reply], ["recovery_lock_during_read", recoveryDuring.reply],
-    ["paused_read_nothing_changes", quiet]] as const) {
+    ["paused_read_nothing_changes", quiet], ["manager_unit_during_read", managerDuring.reply]] as const) {
     console.log(`  ${label}: ${JSON.stringify(reply)}`);
   }
   console.log(`  stale recovery lock file left: ${staleLeft}`);
-  console.log(`  PAUSED ran holding=${installHolding.ran} released=${installReleased.ran} recovery=${recoveryDuring.ran} quiet=${quietRan}; quiet locks before=${quietBefore.join(",")} after=${quietAfter.join(",")}`);
+  console.log(`  PAUSED ran holding=${installHolding.ran} released=${installReleased.ran} recovery=${recoveryDuring.ran} manager=${managerDuring.ran} quiet=${quietRan}; quiet locks before=${quietBefore.join(",")} after=${quietAfter.join(",")}`);
+  console.log(`  WATCH quiet events=${quietEvents.length}${quietEvents.map(event => ` ${event}`).join("")}; control events=${takenEvents.length}${takenEvents.map(event => ` ${event}`).join("")}`);
   for (const [label, reads] of [["status_no_receipt", loadStates(noneHome)], ["unit_present", loadStates(unitPresentHome)], ["parked_receipt", loadStates(parkedHome)],
     ["unit_folder_unreadable", loadStates(unreadable)], ["unit_loaded", loadStates(loadedHome)], ["repair_lock_held", loadStates(repairHome)],
     ["load_state_read_fails", loadStates(readFailsHome)], ["recovery_lock_held", recoveryHeldReads], ["recovery_lock_stale", recoveryStaleReads],
     ["concurrent_install_holding", installHolding.reads], ["concurrent_install_released", installReleased.reads], ["recovery_lock_during_read", recoveryDuring.reads],
-    ["paused_read_nothing_changes", loadStates(quietHome)]] as const) {
+    ["paused_read_nothing_changes", loadStates(quietHome)], ["manager_unit_during_read", managerDuring.reads]] as const) {
     console.log(`  LOADSTATE ${label} reads=${reads.length}${reads.map(answer => ` ${answer}`).join("")}`);
   }
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 17, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 19, wrong: [] });
   console.log("daemon-desktop-no-service: passed");
 } finally { rmSync(root, { recursive: true, force: true }); }
