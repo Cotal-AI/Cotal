@@ -350,11 +350,15 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
       return JSON.parse(child.stdout) as ReturnType<typeof call>;
     };
     native.defaultUnit(true);
+    // The calls log's length at the cell's start and after its fresh install: the install's own calls, then the recovery's.
+    const startClass = /"operation":"(?:start|stop|restart|enable|disable|daemon-reload)"/;
+    const atStart = readFileSync(native.calls, "utf8").length;
     try {
       const installed = callDefault("install");
       assert.equal(installed.result?.state, "installed", `the default install: ${JSON.stringify(installed)}`);
       assert.ok(existsSync(join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName)), "the default unit is written");
       assert.ok(readdirSync(join(defaultHome, "service-node")).length > 0, "the default install retains its Node");
+      const afterInstall = readFileSync(native.calls, "utf8").length;
       const reset = (withState: boolean) => {
         rmSync(defaultHome, { recursive: true });
         mkdirSync(defaultHome, { mode: 0o755 });
@@ -383,6 +387,11 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
       assert.equal(existsSync(defaultReceipt), false, "a default home at 0755 holding kept.txt: the receipt stays absent");
       assert.equal(keptAfterDry, "755", "the dry run leaves the mode");
       assert.equal(modeOf(defaultHome), "700", "the real install's create leaves the home 0700");
+      const log = readFileSync(native.calls, "utf8");
+      const installCalls = log.slice(atStart, afterInstall), recoveryCalls = log.slice(afterInstall);
+      console.log(`  CALLS default install: ${startClass.test(installCalls) ? "start-class present" : "none"} | default recovery: ${startClass.test(recoveryCalls) ? "start-class present" : "none"}`);
+      assert.match(installCalls, startClass, "the fresh default install's own calls include a start-class operation");
+      assert.doesNotMatch(recoveryCalls, startClass, "the default-home recovery makes no start-class native call");
     } finally {
       native.defaultUnit(false);
       rmSync(defaultHome, { recursive: true, force: true });
