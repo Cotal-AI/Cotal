@@ -4,7 +4,7 @@
  * A cancel names the attempt it means, so a cancel aimed at a finished attempt never stops a later one. It is answered only
  * after the named attempt has settled, meaning its request has ended: the provider's login process, if it started, has exited
  * and closed its output, and the change it held is released. It answers with what happened: `cancelled` when a cancel stopped
- * it, `completed` when it ended on its own, and `not-found` for an attempt this service never started or no longer remembers.
+ * it, `completed` when it ended on its own, and `not-found` for an attempt this service never started or does not remember.
  * A cancel naming an attempt that isn't running stops nothing.
  */
 import { randomBytes } from "node:crypto";
