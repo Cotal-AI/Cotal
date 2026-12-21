@@ -93,20 +93,21 @@ no new privilege, and no second rule.
   - Reading last-installed before the unit would avoid the steady-state reads, but it reopens the gap. A pass could read
     last-installed A, and then the unit after the worker had written B and exited, so it would see the unit inactive and claim
     the pause.
-  - The bound per read is `READ_MS` (5 s), so 20 s at worst against Rust's 2 s. **Question:** should the collector's unit read use
-    a 2 s bound like Rust's?
+  - The bound per read is 2 s, the window's bound for the same question (`linux_update.rs:41`), so both readers give up at the
+    same point: 8 s at worst over 4 passes. It is passed as a bound to the one `readUnit`, which otherwise keeps `READ_MS`; there
+    is no second reader. (Ruled.)
 - **What a result then says.**
   - A check run in the gap keeps its result with no `UPDATES_PAUSED` warning.
   - An install the command joined and that ended installed, read in the gap, is unproven and not paused. So it reads unconfirmed
     (exit 3) with no remedy, where today it gets the paused sentence and the remedy. `resultOf`'s own rules give that, unchanged.
   - A later reader sees `last-installed` and the proof. **Not in this change:** `attributed` (`update-linux-package.ts:177-189`)
-    could also wait, within its 10 reads, while its own run is `"installing"`, so that an install reports as proven. That's a
-    separate decision.
+    could also wait, within its 10 reads, while its own run is `"installing"`, so that an install reports as proven. Ruled out of
+    this change; it is its own issue.
 
 **Not changed, and kept apart on purpose.** When last-install names a run whose file still reads `running`, the CLI claims nothing
 (`pausedBy`), whatever the unit says. Rust's `unended_view` reconciles that case, and calls a dead unit unconfirmed and unresolved
 (`linux_update_read.rs:138-142`, `:152-157`). That is a different difference (a run that died mid-install) from the gap this issue
-closes. **Question:** align it in this change, or file it separately?
+closes. Ruled out of this change; it is its own issue.
 
 ## 4. The rows, predicted
 
@@ -205,9 +206,12 @@ now covers the unit's answer too.
 > "On a Linux app package, `cotal update` no longer says installs are paused in the moment after an update installs and before the
 > updater finishes recording it."
 
-## Open questions for the ruling
+## Rulings
 
-1. Should the collector's unit read have a 2 s bound like Rust's, or keep `READ_MS` (5 s)?
-2. Should `attributed` wait while its own run is `"installing"`, so a joined install reports as proven? A separate change, or this
-   one?
-3. A last-install naming a `running` run with a dead unit: align it with Rust's `unended_view` (paused), or leave it as it is?
+1. The unit read is bounded at 2 s, passed as a bound to the one `readUnit`. A failed read never claims less than today: in the
+   gap it reads ended, which is paused as now, and in S it isn't paused.
+2. `attributed` waiting while its own run is `"installing"`: not in this change; its own issue.
+3. A `running` run with a dead unit, aligned with `unended_view`: not in this change; its own issue.
+
+Code starts from main once #13412 merges. That merge changes `runText`'s reader, so every line cited here is checked again at that
+main before any code.
