@@ -28,23 +28,27 @@
  * repair that fires on every folder fails here, and it rejects every spelling the step prints about
  * that folder rather than the success one alone. A third cell holds the root's whole-stack lock
  * through the product's own `acquireStackOperationLock`, which is what a concurrent `cotal down`
- * holds, and requires the repair to decline and to stop no daemon. Every cell also requires the
+ * holds, and requires the repair to decline and to stop no daemon, then releases the hold and
+ * requires the next `cotal update` to repair the same folder. Every cell also requires the
  * update to have run its extension pass, which is the gate the step sits behind; that row is named
  * for what it proves and is not evidence the step ran, because both lines it reads are printed
  * before the call.
  *
  * WHICH CELL BINDS WHICH OUTCOME. The step ends every root it looks at on one of agree, repaired,
  * not-repaired, held, conflict, unprovable and unreadable, and prints a line for all but agree.
- * `repaired` is the first cell, `held` the third, and `agree` the second. The first and third read
- * a line the step itself printed, so they prove it ran; the second cannot, because agreement is
- * the one outcome that prints nothing and the update exposes no machine-readable result to read it
- * from (`--json` is refused outside `--check`, `--auto` and `--notify`).
+ * `repaired` is the first cell and the third cell's second update, `held` the third cell's first
+ * update, and `agree` the second cell. The first and third read a line the step itself printed, so
+ * they prove it ran; the second cannot, because agreement is the one outcome that prints nothing
+ * and the update exposes no machine-readable result to read it from (`--json` is refused outside
+ * `--check`, `--auto` and `--notify`).
  *
  * EACH CELL STOPS THE STACK IT STARTED AND PROVES IT. The teardown reads every pid the stack
  * recorded, from the journal member row and the member's instance record, never from a program
  * name or an argument pattern, and ends every one that outlived `cotal down` by that exact recorded
  * pid. It reports what it had to signal either way. It fails its own cell when a process survives
- * that, and when a cell whose own rows all passed still left the teardown something to end.
+ * that, and when a cell whose own rows all passed left the teardown something to end or gave it a
+ * `cotal down` that did not exit 0. Every cell therefore has to leave its folder in a state `down`
+ * can stop, which a split folder is not.
  *
  * NOT COVERED HERE: the path where the plain daemon stops and the member start then fails. No
  * entry point reaches it without changing product code or planting a record the product never
@@ -381,9 +385,12 @@ async function openControllerStack(
     const detail = `space=${space} down=${ran} recordedPids=${recorded.size} standing=${standing.length}`
       + ` left=${left.length ? left.join(",") : "none"} survived=${survived.length ? survived.join(",") : "none"} cellFailed=${cellFailed}`
       + (down && down.status !== 0 ? ` down-said=${diagnosis(down)}` : "");
-    // A process the teardown could not end is always this cell's failure. Anything it had to end by
-    // signal is this cell's failure too, unless the cell already reported why.
-    return { ok: survived.length === 0 && (cellFailed || left.length === 0), detail };
+    // A process the teardown could not end is always this cell's failure. A `down` the teardown
+    // ran and that did not exit 0, and anything it had to end by signal, are this cell's failure
+    // too, unless the cell already reported why. A cell that stopped its own stack leaves the
+    // teardown no `down` to run and is held to the other two.
+    const stopped = left.length === 0 && (down === undefined || down.status === 0);
+    return { ok: survived.length === 0 && (cellFailed || stopped), detail };
   };
 
   try {
@@ -608,6 +615,11 @@ async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCl
  * This is the row that proves the serialization. Without the lock the repair stops the plain daemon
  * and starts the member while a `down` that planned the member as gone is running, which ends that
  * `down` partial while the repair reports success.
+ *
+ * The cell then releases the hold and runs the same `cotal update` again, which repairs the folder.
+ * A declined root has to be repairable by the next update rather than left split, and a split root
+ * is the state `cotal down` refuses, so a cell that stopped after the decline would hand its own
+ * teardown a folder no `cotal down` can stop.
  */
 async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli: string): Promise<void> {
   const name = "update-declines-a-root-another-operation-holds";
@@ -632,13 +644,16 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
     }
 
     live.notePids();
+    // Taken and released through the product's own lock calls, the pair every whole-stack
+    // operation uses. The release has to happen before the second update, which is the one that
+    // repairs the folder, and before the teardown's `cotal down`.
     const lock = withCotalHome(live.cotalHome, () => acquireStackOperationLock(live.ws, "down"));
     let update: CliRun;
+    const hold = { released: false };
     try {
       update = await live.update();
     } finally {
-      // Before the teardown, which runs `cotal down` and would be refused by this same lock.
-      try { releaseMaintenanceLock(lock); } catch { /* the teardown reports what still runs */ }
+      try { releaseMaintenanceLock(lock); hold.released = true; } catch { /* reported with the rows below */ }
     }
     const output = stripAnsi(`${update.stdout}\n${update.stderr}`);
     const ranPass = ranExtensionPass(output);
@@ -661,6 +676,26 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
       plain === splitPlain && livePidAlive(splitPlain) && memberState(live.ws, live.cotalHome, LOCKED_SPACE) === "gone",
       `${control} · plainAfter=${plain ?? "none"} alive=${livePidAlive(splitPlain)} state=${memberState(live.ws, live.cotalHome, LOCKED_SPACE)}`,
     );
+    check(`${name}-the-hold-was-released`, hold.released, `releasedTheProductLock=${hold.released}`);
+    if (!hold.released) return;
+
+    // A declined root is declined once, not forever. The same entry point, the same folder, the
+    // hold gone: this run has to repair it, and it is also what leaves the teardown a stack
+    // `cotal down` can stop, since `down` refuses a split folder.
+    const second = await live.update();
+    const secondOut = stripAnsi(`${second.stdout}\n${second.stderr}`);
+    live.notePids();
+    const repaired = memberPid(live.ws, live.cotalHome, LOCKED_SPACE);
+    const repairedPlain = pidfilePid(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
+
+    check(`${name}-the-next-update-exits-zero`, second.status === 0, diagnosis(second));
+    check(`${name}-the-next-update-repairs-it`, secondOut.includes(repairLine(LOCKED_SPACE)), diagnosis(second));
+    check(
+      `${name}-the-next-update-record-follows-the-serving-daemon`,
+      repaired !== undefined && repairedPlain !== undefined && repaired === repairedPlain && livePidAlive(repaired),
+      `${control} · member=${repaired ?? "none"} plain=${repairedPlain ?? "none"} alive=${livePidAlive(repaired)}`,
+    );
+    check(`${name}-the-next-update-ends-the-old-plain-daemon`, !livePidAlive(splitPlain), `oldPlain=${splitPlain}`);
   } finally {
     const teardown = await live.close(failed() > failedBefore);
     check(`${name}-teardown`, teardown.ok, teardown.detail);
