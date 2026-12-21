@@ -95,6 +95,7 @@ import {
   legacyStayLine,
   mintBoundedBoundaryPauserCreds,
   runLocalLegacyBoundaryCutover,
+  startStackCommand,
   type DeliveryRestore,
   type HostRecovery,
   type LocalLegacyCutoverDeps,
@@ -968,8 +969,8 @@ async function runCell21(root: string): Promise<void> {
   });
   const badOk = bad.out.kind === "interrupted" && bad.out.reason === "post-stop-failure" &&
     !bad.order.includes("start-candidate") && bad.order.includes("recover") &&
-    (bad.out.detail ?? "").includes("delivery daemon did not start again") &&
-    bad.out.deliveryRestarted === false;
+    (bad.out.detail ?? "").includes("delivery did not come back") &&
+    bad.out.deliveryRestarted === false && bad.out.deliveryDown === true;
 
   record(
     "caller-restores-delivery-before-the-candidate-and-reads-the-result",
@@ -1044,8 +1045,8 @@ async function runCell23(root: string): Promise<void> {
   });
   const wantLine = hostStoppedLine("cut_rec_down", down.ws);
   const downOk = down.out.kind === "interrupted" && down.out.hostRecovery?.managerServing === false &&
-    down.out.userLine === wantLine && wantLine.includes("cotal up --space cut_rec_down") &&
-    !wantLine.includes("--with-agents");
+    down.out.userLine === wantLine && wantLine.includes(startStackCommand("cut_rec_down", down.ws)) &&
+    wantLine.includes("--space=cut_rec_down") && !wantLine.includes("--with-agents");
 
   record(
     "caller-recovers-the-host-and-its-line-follows-whether-a-manager-serves",
@@ -1891,10 +1892,10 @@ async function runCell9(root: string): Promise<void> {
 async function runCell10(root: string): Promise<void> {
   const REPAUSE_TIMER_MS = 25;
   const LATE_WAIT_MS = REPAUSE_TIMER_MS * 3 + 10;
-  // The first point throws from INSIDE `stopSourceManager`, so it is named for where it throws.
-  // It used to be called "after-commit-before-stop" and to expect a stay, which assumed a stop that
-  // throws did nothing; a stop that killed the process and then failed in its own bookkeeping
-  // throws the same way, and nothing outside it can tell the two apart.
+  // The first point throws from INSIDE `stopSourceManager`, so it is named for where it throws and
+  // not for a state it would be assuming. A stop that killed the process and then failed in its own
+  // bookkeeping throws the same way as one that did nothing, and nothing outside it can tell the
+  // two apart, so all three points are at or after the stop.
   const points = ["at-stop-source", "after-stop-before-start", "after-resume-before-finalize"] as const;
   let allOk = true;
   const details: string[] = [];
