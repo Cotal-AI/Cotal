@@ -586,10 +586,10 @@ mod tests {
         assert_eq!(rows.len(), 2);
     }
 
-    /// A busy or changed-no install run that last-install names while last-installed names A reads as the pause. The worker's
-    /// gate (package-update's unresolved()) pauses installs whenever last-install names a run last-installed does not, whatever
-    /// that run's file says, and the plain install and the timer's run refuse on it; so the window offers the administrator
-    /// install here, as it does for any run last-install names alone.
+    /// A is proven (last-installed names it); last-install names B, which ended failed busy (or install) with changed no. The
+    /// worker pauses here: package-update's unresolved() (:79-84) is true whenever last-install names a run last-installed does
+    /// not, whatever that run's file says, and the plain install and the timer's run then refuse unresolved (:361-362, :392-393).
+    /// Showing failed busy would hide that pause, so the view is the pause and offers the administrator install.
     #[test]
     fn a_busy_run_named_by_last_install_alone_reads_as_the_pause() {
         let rows = ["busy", "install"];
