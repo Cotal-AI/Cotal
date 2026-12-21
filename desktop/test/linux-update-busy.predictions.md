@@ -1,0 +1,47 @@
+# Predictions for busy and an install failure that changed nothing, in the desktop's tests
+
+Written before the change and before any run. The base is main 9177c76c76eddfe105503a3edfd41fb01359099f.
+
+The shared cases in desktop/src-tauri/installers/linux-update/test/result-cases.json gain a run result, busy, with the
+sentence "Another software update was running, so Cotal didn’t update.", and failed at install with changed no is allowed for
+busy and install. bin/smoke/update-linux-package-result.predictions.md lists the parse cases. The crossing's cases are in
+linux-update-views.predictions.md.
+
+## Readers
+
+- linux_update_record.rs: CODES gains "busy". at_stage gives busy only at install. by_outcome failed allows changed no at
+  install for busy and install, and busy requires changed no.
+- update-linux-runs.ts: the same three rules.
+- linux_update_decide.rs: LEGACY_FAILURE_REASONS gains "busy".
+- app-update.ts: LINUX_FAILURE_REASONS and LINUX_FAILURE_SENTENCES gain busy with the sentence above. linuxResolveAction and
+  linuxNeedsCheckAgain are unchanged: no administrator install, and the button stays at Check now.
+- update-linux-reading.ts: LINUX_UPDATE_FAILURE_SENTENCES gains busy with the same sentence.
+
+## Rust
+
+- linux_update_record.rs parse test: 73 of 73, 0 disagree. The test prints `ran 73 of 73 parse cases, 0 disagree`.
+- New linux_update_read.rs test, a_busy_run_reads_as_busy_with_no_administrator_install: a run failed, busy, at install with
+  changed no is read as the newest run, with both pointers on the earlier proven install. It reads (failed, busy), and
+  resolve_starts is false. Its control is the same run with code install and changed no, which reads (failed, install), with
+  resolve_starts false. 2 rows.
+- decide.rs well-formedness test: busy has a failureSentences entry. It passes as written.
+
+## Crossing (linux_update_view_cases.rs and linux-update-views.cell.ts)
+
+The views file's own predictions are in linux-update-views.predictions.md. The two new cases:
+
+- One new case, "failed run, code busy, changed nothing", expecting accepted("failed", Some("busy")), action false, and the
+  sentence failureSentences.busy.
+- One new case, "failed run, code install, changed nothing", expecting accepted("failed", Some("install")), action false, and
+  the sentence failureSentences.install.
+- Both need a run file with changed no at install, which ended() can't make, so the helper run() gains an explicit `changed`.
+- Totals: 26 views (from 24) and 28 tests (from 26). "22 of 22 accepted views compared, 0 unequal" (from 20).
+
+## Window (app-update.test.ts)
+
+- The parse loop over failureReasons covers busy.
+- New test, "Linux failed busy says another software update was running, with no administrator install and Check now": the
+  rendered text equals failureSentences.busy, linuxResolveAction is undefined, linuxNeedsCheckAgain is false, and the text
+  has no backtick and no "cotal update".
+
+No worker writes busy yet; a later change does.

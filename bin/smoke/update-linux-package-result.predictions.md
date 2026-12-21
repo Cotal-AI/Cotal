@@ -27,3 +27,41 @@ Before the change, update-linux-pointer.ts has no readText, so R15 is NOT REACHE
 Predicted: `COUNT run_reading rows=6 wrong=0 reads control_whole=2 one_byte=317 mid_json=3 control_padded_4096=42
 over_4096=41 read_fails=1`. The result smoke has 12 cells, and all 12 pass. No other cell changes. R13, the pointer's own
 rows, keeps its 15 rows through the same read.
+
+## busy and an install failure that changed nothing (R1, R5): 73 parse cases, wrong 0
+
+Written before the change and before any run. The base is main 9177c76c76eddfe105503a3edfd41fb01359099f.
+
+The shared cases in result-cases.json gain a run result, busy: a failure at install that the worker proved changed nothing,
+because another software update held the package lock. Failed at install with changed no is allowed for two codes: busy and
+install.
+
+- failureReasons gains "busy". failureSentences gains `"busy": "Another software update was running, so Cotal didn’t
+  update."`.
+- New parse cases, each a full run file at mode install, started 1000, ended 2000, versions 0.206.0 to 0.207.0:
+
+| name | stage | outcome | code | changed | expect |
+| --- | --- | --- | --- | --- | --- |
+| rule busy-at-install-changed-no: valid | install | failed | busy | no | valid |
+| rule busy-changed-maybe: breach | install | failed | busy | maybe | unreadable |
+| rule busy-at-verify: breach | verify | failed | busy | no | unreadable |
+| rule busy-refused: breach | check | refused | busy | no | unreadable |
+| rule install-at-install-changed-no: valid | install | failed | install | no | valid |
+
+The case "parse: unknown code" used `"code": "busy"` as its example of a code the readers don't know, and expects
+`unrecognized`. Once busy is a known code that case would contradict itself, so only its code changes, from `busy` to
+`stalled`. `stalled` is a word no worker writes and no reader knows. Its other fields stay the same, it still expects
+`unrecognized`, and the parse count is unchanged by the edit.
+
+The case "rule failed-at-install-changed-maybe: breach" is failed, install, at install, with changed no, and expects
+`unreadable`. The new rule makes that file valid, and the new case "rule install-at-install-changed-no: valid" states the new
+reading. So the old case changes to code `network` at install with changed no, which stays a breach: network is allowed only
+at check or download. Its name, and its expectation of `unreadable`, stay the same.
+
+Parse cases go from 68 to 73. `EXPECTED_KINDS.parse` in update-linux-package-result.smoke.ts goes from 68 to 73.
+
+- R1: 73 parse cases, 0 wrong.
+- R5: sentencePairs' failure list gains busy, so it compares 1 more pair, with unequal 0.
+- The other cells don't change. The suite stays at 12 cells, 12 passed.
+
+No worker writes busy yet; a later change does.
