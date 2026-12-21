@@ -9,10 +9,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  CotalEndpoint, DEV_OWNER, channelBucket, channelRoute, chatHistDurable, createSpaceAuth, credsClaims, mintCreds, mintLifecycleUid,
-  newIdentity, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
+  CotalEndpoint, DEV_OWNER, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject, createSpaceAuth, credsClaims, mintCreds, mintLifecycleUid,
+  newIdentity, pluginChannelStream, rejectionText, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
 } from "@cotal-ai/core";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
 import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
@@ -168,6 +168,76 @@ try {
 
   const fixture = await startEnabledPluginSpace();
   try {
+    // Observation only: a stale credential is deliberately minted without pluginChannelsEnabled,
+    // while the control uses the isolated shape. Nothing below is a verdict for the suite.
+    {
+      const channel = "ext.demo";
+      const stale = await fixture.mintAgent({ read: [channel], post: [channel], legacy: true });
+      const isolated = await fixture.mintAgent({ read: [channel], post: [channel] });
+      const open = async (creds: string, actor: string) => connect({ servers: fixture.servers, ...standaloneConnectOpts({ creds, tls: false }), inboxPrefix: `_INBOX_${actor}`, reconnect: false });
+      const staleNc = await open(stale.creds, stale.actor), isolatedNc = await open(isolated.creds, isolated.actor);
+      const staleJsm = await jetstreamManager(staleNc), chat = chatStream(fixture.space), plugin = pluginChannelStream(fixture.space);
+      const chatPost = chatSubject(fixture.space, DEV_OWNER, stale.actor, channel);
+      const chatRead = chatSubject(fixture.space, "*", "*", channel);
+      const pluginPost = channelRoute(fixture.space, DEV_OWNER, stale.actor, channel, "isolated").subject;
+      const pluginRead = channelRoute(fixture.space, "*", "*", channel, "isolated").subject;
+      const text = (error: unknown) => rejectionText(error).replace(/\s+/g, " ").slice(0, 240);
+      const publish = async (nc: Awaited<ReturnType<typeof open>>, subject: string) =>
+        jetstream(nc, { timeout: 800 }).publish(subject, new TextEncoder().encode("stale observation")).then(() => "accepted", (error: unknown) => `refused: ${text(error)}`);
+      const armSubscribe = async (nc: Awaited<ReturnType<typeof open>>, filter: string) => {
+        let denied = "", received = 0, listening = true;
+        void (async () => { for await (const status of nc.status()) {
+          if (!listening) break;
+          const rendered = JSON.stringify(status);
+          if (/permission|authorization/i.test(rendered) && rendered.includes(filter)) denied = text(status);
+        } })().catch(() => {});
+        const sub = nc.subscribe(filter, { callback: (error) => { if (error) denied = text(error); else received++; } });
+        await nc.flush();
+        return async () => {
+          for (let i = 0; i < 20 && !denied && received === 0; i++) await new Promise(resolve => setTimeout(resolve, 20));
+          sub.unsubscribe(); listening = false;
+          return { subscribe: denied ? `refused: ${denied}` : "succeeded", received };
+        };
+      };
+      try {
+        // Predicted before run: ordinary publish accepted and CHAT +1; old live read succeeds with
+        // one message; isolated chat subscribe is refused and receives none; old CHAT history create
+        // succeeds and fetches retained messages; plugin reader and plugin publish are refused, with
+        // the plugin frontier unchanged.
+        const staleLiveResult = await armSubscribe(staleNc, chatRead);
+        const isolatedLiveResult = await armSubscribe(isolatedNc, chatRead);
+        const chatBefore = (await staleJsm.streams.info(chat)).state.last_seq;
+        const ordinaryPublish = await publish(staleNc, chatPost);
+        const chatAfter = (await staleJsm.streams.info(chat)).state.last_seq;
+        const staleLive = await staleLiveResult(), isolatedLive = await isolatedLiveResult();
+        console.log(`OBS stale_cred ordinary_publish=${ordinaryPublish}`);
+        console.log(`OBS stale_cred chat_seq=${chatBefore}->${chatAfter}`);
+        console.log(`OBS stale_cred old_chat_subscribe=${staleLive.subscribe} received=${staleLive.received}`);
+        console.log(`OBS stale_cred isolated_chat_subscribe=${isolatedLive.subscribe} received=${isolatedLive.received}`);
+
+        const history = chatHistDurable(DEV_OWNER, stale.actor, stale.lifecycleUid);
+        let historyCreate = "created", historyFetched = 0;
+        try {
+          await staleJsm.consumers.add(chat, { name: history, filter_subject: chatRead, deliver_policy: DeliverPolicy.All,
+            ack_policy: AckPolicy.None, inactive_threshold: 10_000_000_000 });
+          const reader = await jetstream(staleNc).consumers.get(chat, history);
+          for await (const _ of await reader.fetch({ max_messages: 20, expires: 800 })) historyFetched++;
+        } catch (error) { historyCreate = `refused: ${text(error)}`; }
+        console.log(`OBS stale_cred chat_history=${historyCreate} messages_fetched=${historyFetched}`);
+
+        let pluginCreate = "created";
+        try {
+          await staleJsm.consumers.add(plugin, { name: history, filter_subject: pluginRead, deliver_policy: DeliverPolicy.All,
+            ack_policy: AckPolicy.None, inactive_threshold: 10_000_000_000 });
+        } catch (error) { pluginCreate = `refused: ${text(error)}`; }
+        console.log(`OBS stale_cred plugin_reader=${pluginCreate}`);
+        const pluginBefore = (await fixture.jsm.streams.info(plugin)).state.last_seq;
+        const pluginPublish = await publish(staleNc, pluginPost);
+        const pluginAfter = (await fixture.jsm.streams.info(plugin)).state.last_seq;
+        console.log(`OBS stale_cred plugin_publish=${pluginPublish}`);
+        console.log(`OBS stale_cred plugin_seq=${pluginBefore}->${pluginAfter}`);
+      } finally { await Promise.allSettled([staleNc.close(), isolatedNc.close()]); }
+    }
     const delivery = await fixture.startDelivery();
     const revision = await delivery.acquireDeliveryLease(0);
     await delivery.markDeliveryLeaseReady(0, revision);
