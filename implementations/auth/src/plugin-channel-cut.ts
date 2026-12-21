@@ -5,11 +5,15 @@
  *
  * It waits the release window, takes its bound from the auth stream's leader, and evicts the pairs
  * recorded up to that bound. It then reads their records again and sends a second, verifying
- * eviction. It assumes a callout that read the old state answers within the authorization timeout or
- * is not admitted, and that its record is written before it answers (callout.ts:577). The shipped
- * callout signs no `exp` on its response (callout.ts:382), so pass a response deadline no shorter
- * than the broker's authorization timeout. `cut` counts the pairs verified gone, a recorded
- * connection that had already closed included.
+ * eviction. It is one pass: the caller repeats it until a pass finds none live, which is an empty
+ * `unverified`. `cut` counts the pairs verified gone, a recorded connection that had already closed
+ * included.
+ *
+ * It assumes a callout that read the old state answers within the authorization timeout or is not
+ * admitted, and that its record is written before it answers (callout.ts:577). SPEC 15.5
+ * (SPEC.md:11019-11020) bounds that response with an `exp`, which the shipped callout does not sign
+ * (callout.ts:382). Until it does, the bound rests on the broker's `auth_timeout`, so pass a
+ * response deadline no shorter than that.
  *
  * There is no total deadline. It scans once for the credential rows, then once for every one of
  * those rows (revoked ones included) and once more for each that has records. Each credential with a
