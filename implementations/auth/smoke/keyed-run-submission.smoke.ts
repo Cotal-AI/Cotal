@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { createEndpointStreams, EpEnvelopeError, ensureIssuedStores, openIssuedStore, issuedBucket, ensureAdmissionStore, admissionBucket,
+import { createEndpointStreams, epAuthBucket, EpEnvelopeError, ensureIssuedStores, openIssuedStore, issuedBucket, ensureAdmissionStore, admissionBucket,
   epRequestSubject, mintLifecycleUid, mintGeneration, newIdentity, remoteManagerActors, contractDigest,
   type EndpointRequest, type IssuedSourceRef } from "@cotal-ai/core";
 import { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, awaitBrokerReady, countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
@@ -85,6 +85,8 @@ try {
   };
   const absentSwitch = await registryAt("keyed-switch-absent"), enabledSwitch = await registryAt("keyed-switch-on", { v: 1, enabled: true });
   const unknownSwitch = await registryAt("keyed-switch-odd", { v: 2, enabled: false });
+  const lostSwitch = await registryAt("keyed-switch-lost");
+  await jsm.streams.delete(`KV_${epAuthBucket("keyed-switch-lost")}`);
   const keysOf = async () => { const out: string[] = []; for await (const key of await kv.keys()) out.push(key); return out.sort(); };
   const todaysKeys = ["admittedAt", "caller", "ceiling", "endpoint", "instanceId", "provenance", "runId", "space", "version"];
   const written = async (runId: string): Promise<Record<string, unknown>> => {
@@ -98,7 +100,7 @@ try {
   assert.deepEqual(Object.keys(await written(control.view.runId)).sort(), todaysKeys);
   assert.deepEqual(Object.keys(await written(gated.view.runId)).sort(), todaysKeys);
   console.log("PASS the absent switch writes no starter on the keyed path, as an admission with no resolver does");
-  for (const [name, reg] of Object.entries({ enabled: enabledSwitch, unknown: unknownSwitch })) {
+  for (const [name, reg] of Object.entries({ enabled: enabledSwitch, unknown: unknownSwitch, failed: lostSwitch })) {
     const before = await keysOf();
     await assert.rejects(forward("run-start-keyed", { id: mintLifecycleUid() }, {}, runStarterOf(reg, ledgerDir)), e => e instanceof EpEnvelopeError && e.code === "unavailable");
     assert.deepEqual(await keysOf(), before);
