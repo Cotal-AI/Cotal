@@ -388,6 +388,17 @@ function arms(ck: Ck) {
   for (const [label, plan, record, why] of refusals) ck.eq(`${label} is not pending`, pending({ journal: bound(plan), record }), `not-pending:${why}`);
 }
 
+function laterLinkCell(ck: Ck) {
+  const l2 = bound(planOf({ agent: D, owner: M, lifecycle: 72, actor: "alias72", linkSeq: 2 }));
+  const l3 = bound(planOf({ agent: D, owner: M, lifecycle: 73, actor: "alias73", linkSeq: 3 }));
+  const over = (seq: number) => recordOf({ agent: D, owner: M, linkSeq: seq, lifecycle: 70 });
+  ck.eq("control: link 2 over the record of link 1 is arm (c)", pending({ journal: l2, record: over(1) }), "pending:c");
+  ck.eq("link 3 over the record of link 1 is refused: the commit writes link 2, which is not the journal's", pending({ journal: l3, record: over(1) }), "not-pending:record-refused");
+  ck.eq("control: link 3 over the record of link 2 is arm (c)", pending({ journal: l3, record: over(2) }), "pending:c");
+  const l4 = bound(planOf({ agent: D, owner: M, lifecycle: 74, actor: "alias74", linkSeq: 4 }));
+  ck.eq("link 4 over the record of link 1 is refused: a gap of three can never commit", pending({ journal: l4, record: over(1) }), "not-pending:record-refused");
+}
+
 for (const [name, run] of [
   ["membership: the gate applies once a start or forbid mark is set, and reads nothing without one", gateCell],
   ["membership: each refusal kind names its own failure, beside the admitted reads", reasonsCell],
@@ -408,8 +419,9 @@ for (const [name, run] of [
   ["cell 80 run 2: an open enforcement record fences the principal's session", cell80run2],
   ["the lookup's three answers, and the edges that fail closed", answersCell],
   ["each pending arm at bound, and each refusal beside them", arms],
+  ["a later link's record must be exactly one link behind, beside the one that is", laterLinkCell],
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 19) suite.check(`cell count: ran ${total}, expected 19`, false);
+if (total !== 20) suite.check(`cell count: ran ${total}, expected 20`, false);
 suite.finish();

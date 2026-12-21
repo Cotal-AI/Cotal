@@ -167,7 +167,8 @@ const NOT_PENDING = {
 } as const satisfies Partial<Record<NotPendingWhy, string>>;
 
 const NO_RECORD_LATER = "A later link needs the record of its earlier link, so with none the commit refuses it and a replacement root would be stranded.";
-const OTHER_LINK = "The record names this lifecycle at another link sequence, actor or state, so the commit refuses it and a replacement root would be stranded.";
+const OTHER_LINK = "The record is neither the earlier link's nor this lifecycle's own at the journal's link sequence and actor, so the commit refuses it and a replacement root would be stranded.";
+const BEHIND = "The record is two or more links behind the journal's, and the commit writes the record's link sequence plus one, so its result can never equal the journal's and a replacement root would be stranded.";
 const OTHER_OWNER = "The record's owner is not the journal's, so the link decision refuses it and a replacement root would be stranded.";
 
 const notPending = (why: Exclude<NotPendingWhy, "record-refused">): PendingLinkRead => ({ answer: "not-pending", why, reason: NOT_PENDING[why] });
@@ -177,14 +178,15 @@ const recordRefused = (reason: string): PendingLinkRead => ({ answer: "not-pendi
 const isFirstLinkRecord = (journal: LinkJournal, record: AgentIdentityRecord): boolean =>
   canonicalJson(record) === canonicalJson(firstIdentity(journal, record.createdAt));
 
-/** The record is the earlier link's, or this lifecycle's own at the journal's link sequence, as the commit reads it. */
+/** The record is the immediately earlier link's, or this lifecycle's own at the journal's link sequence, as the commit reads it. */
 function classifyLater(journal: LinkJournal, record: AgentIdentityRecord): PendingLinkRead {
   if (record.current.lifecycleUid === journal.lifecycleUid) {
     const adopted = record.linkSeq === journal.linkSeq && record.current.actor === journal.actor;
     return adopted ? { answer: "pending", arm: "b-later-link" } : recordRefused(OTHER_LINK);
   }
   if (record.owner !== journal.owner) return recordRefused(OTHER_OWNER);
-  return record.linkSeq < journal.linkSeq ? { answer: "pending", arm: "c" } : recordRefused(OTHER_LINK);
+  if (record.linkSeq === journal.linkSeq - 1) return { answer: "pending", arm: "c" };
+  return recordRefused(record.linkSeq < journal.linkSeq - 1 ? BEHIND : OTHER_LINK);
 }
 
 function classifyRecorded(journal: LinkJournal, record: AgentIdentityRecord): PendingLinkRead {
@@ -200,8 +202,9 @@ function classifyRecorded(journal: LinkJournal, record: AgentIdentityRecord): Pe
  * and its identity record is in one of three states: (a) absent on a first link; (b) active, naming
  * this lifecycle and actor at the journal's link sequence, in its first-link form (the record the
  * first-link fence accepts) or its later-link form (the record the commit adopts); (c) active, owned
- * by the journal's owner, on a later link with a link sequence below the journal's. `committed` counts
- * only when it names this journal's agent and link sequence. The answer reads the values as they
+ * by the journal's owner, on a later link with a link sequence exactly one below the journal's, since
+ * the commit writes the record's link sequence plus one; a record two or more links behind answers
+ * `record-refused`. `committed` counts only when it names this journal's agent and link sequence. The answer reads the values as they
  * stand: it does not show the identity record's storage revision or whether the predecessor run has
  * settled, so `pending` says the record state fits the arm, not that the commit will succeed.
  */
