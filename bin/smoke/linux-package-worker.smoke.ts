@@ -179,7 +179,11 @@
  *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
  * The install lock, $STATE/lock, opened by root only. "nobody" is uid 65534; its open is `flock -n -s` on the lock, whose exit is 66
  * when the file cannot be opened. "The same file" is read with `-ef` against a hard link root makes to the lock before the run, in
- * the root-only folder /var/lib/cotal-lock-witness on the same filesystem, never by comparing inode numbers read apart.
+ * the root-only folder /var/lib/cotal-lock-witness on the same filesystem, never by comparing inode numbers read apart. "The
+ * same entry" is the entry at the lock's path itself, never followed: before the run root hard-links that entry (`ln -P`, which
+ * links a symlink or a FIFO itself) into the same folder as `entry`, and after it `stat -c %d:%i`, without -L, of the path and of
+ * that link must agree. The link holds the inode, so its number cannot be freed and reused. A link that cannot be made is a
+ * setup failure, never a pass.
  * Predictions, as literals:
  *  W98: with no lock file before the run (stat fails: the control), a plain install exits 0 and installs once; the lock it
  *      creates reads `600 root:root`; runs/ reads 755, the run file 644, last-install.json 644 and last-installed.json 644;
@@ -193,14 +197,21 @@
  *  W105, W106 and W117 count the package-tool stand-in's calls during the refused run, from the lines it adds to
  *      /run/standin.log (one per call). Each then removes the entry and runs one more check, whose count is above 0: the
  *      control, showing the count sees calls.
- *  W105: the lock path is a symlink to a regular 0644 file owned by nobody, with known content, in a folder nobody owns
- *      outside the state folder. COUNT `lock_symlink_refused exit=1 refused=1 calls=0 target=644_nobody:nogroup
- *      target_same_file=1 target_content_kept=1 link_kept=1 control_calls_above_0=1`: the run file reads ended, failed, stage
- *      check, code unsupported, changed no, and there is no receipt.json. W104 is its control for a regular file;
- *  W106: the lock path is a FIFO. COUNT `lock_fifo_refused exit=1 refused=1 calls=0 still_fifo=1 control_calls_above_0=1`.
+ *  W105, W106 and W117 each read the same entry after the run, then, as W99 does, root replaces the entry with a new one of
+ *      the same kind and target (`ln -sfn` for a symlink, rm and mkfifo for the FIFO), and the same reading must say it is not
+ *      the same entry: `replaced_same_entry=0`, the reading's own control.
+ *  W105: a symlink at the install lock's path is refused and is the same entry afterwards, pointing where it did; its target
+ *      keeps its owner, mode and content; and no package tool runs. The symlink points to a regular 0644 file owned by nobody,
+ *      with known content, in a folder nobody owns outside the state folder. COUNT `lock_symlink_refused exit=1 refused=1
+ *      calls=0 target=644_nobody:nogroup target_same_file=1 target_content_kept=1 link_kept=1 same_entry=1
+ *      replaced_same_entry=0 control_calls_above_0=1`: the run file reads ended, failed, stage check, code unsupported, changed
+ *      no, and there is no receipt.json. W104 is its control for a regular file;
+ *  W106: a FIFO at the install lock's path is refused and is the same FIFO afterwards, and no package tool runs. COUNT
+ *      `lock_fifo_refused exit=1 refused=1 calls=0 still_fifo=1 same_entry=1 replaced_same_entry=0 control_calls_above_0=1`.
  *      W98 is its control for an absent entry;
- *  W117: the lock path is a dangling symlink to /srv/nobody/absent. COUNT `lock_dangling_refused exit=1 refused=1 calls=0
- *      target_absent=1 link_kept=1 control_calls_above_0=1`;
+ *  W117: a dangling symlink at the install lock's path is refused and is the same entry afterwards, its target is not
+ *      created, and no package tool runs. The symlink points to /srv/nobody/absent. COUNT `lock_dangling_refused exit=1
+ *      refused=1 calls=0 target_absent=1 link_kept=1 same_entry=1 replaced_same_entry=0 control_calls_above_0=1`;
  * In W100 and W101 a flock stand-in at /usr/sbin/flock, ahead of the real /usr/bin/flock on the worker's own PATH, reads the
  * worker's wait. For a call on fd 9 it first tries `/usr/bin/flock -n 9`: if that takes the lock it logs `free`; otherwise it logs
  * `held`, runs the real call with the worker's own arguments, logs `acquired` once it takes the lock and exits with that call's
@@ -258,10 +269,12 @@
  *      before the first narrowing, which /proc cannot see: ruled out by the first call's `:11`.
  *  W103: a chmod that did nothing on a lock created 0644: ruled out by `yes:600>600:0` and `600 root:root`.
  *  W104: an owner left as nobody, or a new file: ruled out by `600 root:root` and `same_file`.
- *  W105: a target deleted and remade: ruled out by `target_same_file` and `target_content_kept`; a run that stopped for another
- *      reason: ruled out by code unsupported at check and `calls=0`.
- *  W106: a FIFO replaced by a regular file: ruled out by `still_fifo`.
- *  W117: a target created then removed: ruled out by `target_absent` (neither -e nor -L) after the run.
+ *  W105: a target deleted and remade: ruled out by `target_same_file` and `target_content_kept`; a symlink removed and made
+ *      again to the same target: ruled out by `same_entry`; a run that stopped for another reason: ruled out by code
+ *      unsupported at check and `calls=0`.
+ *  W106: a FIFO replaced by a regular file: ruled out by `still_fifo`; by another FIFO: ruled out by `same_entry`.
+ *  W117: a target created then removed: ruled out by `target_absent` (neither -e nor -L) after the run; a symlink removed and
+ *      made again to the same target: ruled out by `same_entry`.
  *  W118: a lock deleted, which `644 root:root` could not then read: ruled out by `same_file`; a refusal for another reason:
  *      ruled out by the log `no:1` and `calls=0`; an open that truncated and closed the lock before the failing chown: ruled out
  *      by `content_kept`.
@@ -748,9 +761,9 @@ const names = {
   w100: "a non-root user cannot open the narrowed install lock, and a check's wait then finds it free",
   w102: "the first narrowing of a 0644 install lock comes before the worker's own open, which truncates the lock, and a second after",
   w104: "an install lock owned by another user is made root-owned 0600 as the same file, and that user's open is then refused",
-  w105: "a symlink at the install lock's path is refused before the worker changes the entry or its target, and no package tool runs",
-  w106: "a FIFO at the install lock's path is refused before the worker changes it, and no package tool runs",
-  w117: "a dangling symlink at the install lock's path is refused, its target is not created, and no package tool runs",
+  w105: "a symlink at the install lock's path is refused and is the same entry afterwards, pointing where it did; its target keeps its owner, mode and content; and no package tool runs",
+  w106: "a FIFO at the install lock's path is refused and is the same FIFO afterwards, and no package tool runs",
+  w117: "a dangling symlink at the install lock's path is refused and is the same entry afterwards, its target is not created, and no package tool runs",
   w118: "a chown of the install lock that fails before the worker's own open stops the run, which never opens the lock, and no package tool runs",
   w119: "a chown of the install lock that fails after the open stops the run, and no package tool runs",
   w103: "with no install lock before the run, the one narrowing comes after the open",
