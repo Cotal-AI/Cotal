@@ -78,6 +78,7 @@ export { AUTOMATIC_QUEUE_STALL_MS, CONNECT_GRACE_MS, EVENTS_META_KEY, personalAg
 export type { ConnectionState, Correlation, MeshAgentOptions, NativeTurnParticipationLease, RosterRead } from "./agent-support.js";
 export { afterRecallMark, MAX_INBOX } from "./agent-inbox.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice, ReadCommittedEvent } from "./agent-inbox.js";
+
 // Attention modes + per-channel overrides are defined in core (they're published in presence now);
 // re-exported so connector consumers keep importing them from `@cotal-ai/connector-core`.
 export type { AttentionMode, ChannelMode };
@@ -569,6 +570,7 @@ export class MeshAgent extends EventEmitter {
   private agentEndpointOpened = false;
   private eventStartupChecked = false;
   private eventPlaneBlocked?: string;
+
   private async connectLoop(retryMs: number): Promise<void> {
     while (!this._stopping && !this._connected) {
       try {

@@ -1074,9 +1074,8 @@ export class AgentInbox {
       this.markHandled(p.item.id, p.pullOnly);
       this.evictedClassifications.delete(p.item.id);
     }
-    const committedIds = committed.flatMap((p) => p.item.id === "" ? [] : [p.item.id]);
-    if (committedIds.length || handedOverIds.length)
-      this.deps.readCommitted(readCommittedEvent(committedIds, handedOverIds));
+    const event = readCommittedEvent(committed.map((p) => p.item.id), handedOverIds);
+    if (event) this.deps.readCommitted(event);
   }
 
   private inScope(p: Pending, scope: InboxScope): boolean {

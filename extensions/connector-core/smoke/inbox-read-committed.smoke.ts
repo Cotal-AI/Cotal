@@ -6,6 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { MAX_INBOX, MeshAgent, type InboxItem, type ReadCommittedEvent } from "../src/agent.js";
+import { readCommittedEvent } from "../src/read-committed-event.js";
 
 let pass = 0;
 const failures: string[] = [];
@@ -123,7 +124,28 @@ console.log("\n6. an id-less delivery never exposes its minted receive key");
   check("neither event list names the minted key", named(h.events, "committedIds").length === 0 && named(h.events, "handedOverIds").length === 0, h.events);
 }
 
-console.log("\n7. a throwing listener cannot alter the drain or stop the next listener");
+console.log("\n7. public exact drains do not report empty or repeated requested ids");
+{
+  const empty = harness();
+  const emptyResult = empty.agent.drainInboxDeliveries([""]);
+  check("an empty requested key emits no event and names no id", emptyResult.missingKeys.join(",") === "" && empty.events.length === 0, { result: emptyResult, events: empty.events });
+
+  const repeated = harness();
+  repeated.push("repeated");
+  repeated.agent.drainInboxDeliveries(["repeated", "repeated"]);
+  check("a wire id requested twice appears once", repeated.events.length === 1 && repeated.events[0]!.committedIds.join(",") === "repeated" && repeated.events[0]!.handedOverIds.length === 0, repeated.events);
+}
+
+console.log("\n8. builder normalization enforces the payload contract");
+{
+  const overlap = readCommittedEvent(["shared"], ["shared"]);
+  check("builder: an id in both inputs appears only as committed", overlap?.committedIds.join(",") === "shared" && overlap.handedOverIds.length === 0, overlap);
+  const repeated = readCommittedEvent(["first", "first", "second", "first"], []);
+  check("builder: repeated committed ids appear once in first-seen order", repeated?.committedIds.join(",") === "first,second" && repeated.handedOverIds.length === 0, repeated);
+  check("builder: all-empty input yields no-event", readCommittedEvent(["", ""], [""]) === undefined);
+}
+
+console.log("\n9. throwing and rejecting listeners cannot alter a drain or stop later listeners");
 {
   const baseline = harness(false);
   baseline.push("listener");
@@ -132,17 +154,25 @@ console.log("\n7. a throwing listener cannot alter the drain or stop the next li
   h.push("listener");
   const expectedItem = expected.items.map(({ ts: _ts, ...item }) => item);
   const received: ReadCommittedEvent[] = [];
+  const unhandled: unknown[] = [];
   let once = 0;
+  const onUnhandled = (reason: unknown): void => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
   h.agent.on("read-committed", () => { throw new Error("observer failed"); });
+  h.agent.on("read-committed", async () => { throw new Error("async observer failed"); });
   h.agent.once("read-committed", () => { once++; });
   h.agent.on("read-committed", (event: ReadCommittedEvent) => received.push(event));
   let actual: typeof expected | undefined;
   let thrown: unknown;
   try { actual = h.agent.drainInboxDeliveries(["listener"]); } catch (error) { thrown = error; }
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  process.off("unhandledRejection", onUnhandled);
   const actualItem = actual?.items.map(({ ts: _ts, ...item }) => item);
   check("the drain returns the same result as it does without the listener", thrown === undefined && JSON.stringify(actualItem) === JSON.stringify(expectedItem) && JSON.stringify(actual?.missingKeys) === JSON.stringify(expected.missingKeys) && JSON.stringify(actual?.failedAckKeys) === JSON.stringify(expected.failedAckKeys), { thrown: String(thrown), actual, expected });
   check("a later listener still receives the committed wire id", named(received, "committedIds").join(",") === "listener", received);
-  check("a once listener runs once and is then removed", once === 1 && h.agent.listenerCount("read-committed") === 2, { once, listeners: h.agent.listenerCount("read-committed") });
+  check("a rejecting listener causes no unhandled rejection after two event-loop turns", unhandled.length === 0, unhandled);
+  check("a once listener runs once and is then removed", once === 1 && h.agent.listenerCount("read-committed") === 3, { once, listeners: h.agent.listenerCount("read-committed") });
 }
 
 console.log(`\ninbox read committed: ${pass} cells OK, ${failures.length} failed`);

@@ -87,9 +87,10 @@ export interface InboxSnapshot {
   items: InboxItem[];
 }
 
-/** Wire message ids whose inbox read disposition committed. Acked ids and confirmed handoffs that
- *  were no longer buffered are separate; neither list contains message bodies, senders or minted
- *  receive keys. One event reports one commit batch; a deferred ack forms its own later batch. */
+/** Wire message ids from one inbox read commit batch; the lists contain no empty or repeated ids and
+ *  an id in both inputs appears only in `committedIds`. `committedIds` proves broker acknowledgement.
+ *  `handedOverIds` records a confirmed handoff whose copy was no longer buffered, not a broker
+ *  acknowledgement, so it may be redelivered after process replacement. */
 export interface ReadCommittedEvent {
   readonly committedIds: readonly string[];
   readonly handedOverIds: readonly string[];
