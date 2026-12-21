@@ -1,7 +1,10 @@
 import { lstatSync } from "node:fs";
 import { inspectLock } from "@cotal-ai/core";
 import { CommandFailure } from "@cotal-ai/workspace";
-import type { DaemonPaths } from "./endpoint.js";
+import { join } from "node:path";
+import { daemonUserServiceEnv, type DaemonPaths } from "./endpoint.js";
+import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
+import { nativeRun } from "./install-native-run.js";
 import { unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryReceiptLockFile } from "./startup-recovery.js";
 
@@ -12,4 +15,41 @@ export function observedRecoveryOrReceipt(paths: Pick<DaemonPaths, "state">): "p
   if (recovery.state === "active" && recovery.owner.pid !== process.pid) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
   if (lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return "present";
   return undefined;
+}
+
+/** What the user manager says of `name` (install.ts, nativeDaemonPresence): absent for `not-found`, present for any other
+ *  LoadState, and unavailable when the read fails or answers nothing. */
+export function managerLoadState(name: string): "absent" | "present" | "unavailable" {
+  const observed = nativeRun("systemctl", ["--user", "show", "--no-pager", "--property=LoadState", "--value", name], daemonUserServiceEnv(), 3000);
+  if (observed.status !== 0) return "unavailable";
+  const load = observed.stdout.trim();
+  if (load !== "not-found") return load ? "present" : "unavailable";
+  return "absent";
+}
+
+/** nativeDaemonPresence's rounds (install.ts), for the unit `name`. `checkLocks` is install's assertNoServiceRepair, in observe
+ *  mode when `observe` is set. Each round ends at the first source that finds something. */
+export function presenceRounds(paths: Pick<DaemonPaths, "state">, name: string, observe: boolean, checkLocks: () => void): "absent" | "present" | "unavailable" {
+  let path: string | undefined;
+  /** The locks and recorded intents, then (observing) the receipt, then the unit file: a refusal, present, or undefined. */
+  const local = (): "present" | undefined => {
+    checkLocks();
+    if (observe && observedRecoveryOrReceipt(paths)) return "present";
+    path ??= join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
+    try { lstatSync(path); return "present"; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    return undefined;
+  };
+  /** One round. Observing, it asks the user manager's LoadState first and reads `local` after; otherwise, under the caller's
+   *  lock, `local` comes first, as before. The unit directory is asked for once. */
+  const round = (): "absent" | "present" | "unavailable" => {
+    if (observe) path ??= join(systemdUserUnitDirectory(daemonUserServiceEnv()), name);
+    else { const found = local(); if (found) return found; }
+    const manager = managerLoadState(name);
+    return manager !== "absent" ? manager : (observe ? local() : undefined) ?? "absent";
+  };
+  const first = round();
+  // Without observe the caller holds the lifetime lock, so one round is the answer.
+  if (first !== "absent" || !observe) return first;
+  return round();
 }
