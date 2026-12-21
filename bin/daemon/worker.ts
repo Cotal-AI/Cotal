@@ -26,6 +26,7 @@ import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
+import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
 
 const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
@@ -78,7 +79,7 @@ function managerUnavailable(op: string, cause: string) {
   return { code: "MANAGER_UNAVAILABLE" as const, message: `the daemon could not complete ${op}: ${cause}`, remedy: "read \`cotal daemon status\`, restore the Manager connection if needed, then run the same command again" };
 }
 
-async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
+async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers }: WorkerRequestDependencies, write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
   try {
     if (req.appVersion !== opts.version) {
@@ -95,11 +96,23 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       if (owner !== true && !(typeof owner === "object" && owner.state === "owned")) {
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was changed.");
       }
-      return agentAppRequest(req, "service", line => { void write({ ...base, ok: true, event: "agent-app-progress", line }); });
+      return agentAppRequest(req, "service", line => { void write({ ...base, ok: true, event: "agent-app-progress", line }); }, {
+        paths: opts.paths,
+        runningAgents: async app => {
+          const inventory = await managers.agents(false);
+          return runningAgentCount(inventory, app);
+        },
+      });
     };
     const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
     await write({ ...base, ok: true, result });
   } catch (error) {
+    if ((req.op === "agent-app-update" || req.op === "agent-app-remove") && isCommandFailure(error)) {
+      await write({ ...base, ok: false, error: { code: error.native?.code === "SEATS_ACTIVE" ? "SEATS_ACTIVE" : error.code, message: error.message,
+        ...(error.remedy === undefined ? {} : { remedy: error.remedy }),
+        ...(error.outcome === "unknown" ? { outcome: "unknown" as const } : {}) } });
+      return;
+    }
     if (isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED") {
       await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
       return;
@@ -256,7 +269,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
     if (req.op === "agent-app-versions") { replyTask(readAppVersions(req, deps, connection)); return; }
-    if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
+    if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, write)); return; }
     const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {
         if (result === undefined) return;

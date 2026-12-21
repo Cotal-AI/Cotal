@@ -74,6 +74,13 @@ If Desktop can't confirm that a saved conversation ended at sign-out, the conver
 
 In Cloud, **Computers** reports status for the space you selected. A computer on your account may not be enabled in that space.
 
+Agent app installation and maintenance run as the account that enrolled the background service.
+They do not request administrator access or install an app for other operating-system accounts.
+Cotal offers Update or Remove only when the installed connector declares the maker's procedure for
+this system. Remove is available only for a copy Cotal installed and recorded. After each change,
+Cotal checks the installed state and version again. If it cannot complete that check, it reports an
+unknown outcome instead of success.
+
 | Status | Where you see it | What it means |
 | --- | --- | --- |
 | **Ready** | Older Desktop versions | The computer is signed in, but no space is enabled. Current Desktop can say **This computer is connected to your account** at this stage. |

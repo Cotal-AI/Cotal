@@ -14,6 +14,8 @@ const valid = {
     win32: { script: "https://example.com/install.ps1", binDir: "%LOCALAPPDATA%\\Example\\bin" },
   },
   signIn: { status: ["example", "auth", "status"], login: ["example", "auth", "login"] },
+  update: { linux: { kind: "installer" }, darwin: { kind: "command", argv: ["example", "update"] } },
+  remove: { linux: { kind: "paths", paths: ["~/.example/bin/example", "~/.example/share"] }, win32: { kind: "command", argv: ["example", "uninstall"] } },
 };
 assert.deepEqual(checkedHarnessInstall("example", ["example"], valid), valid); checks++;
 assert.ok(Object.isFrozen(checkedHarnessInstall("example", ["example"], valid).installers.linux!.env)); checks++;
@@ -32,6 +34,11 @@ const refused: Array<[string, unknown, RegExp, (readonly string[])?]> = [
   ["an unknown system", { ...valid, installers: { freebsd: valid.installers.linux } }, /one or more of darwin, linux, win32/],
   ["no installer at all", { ...valid, installers: {} }, /one or more of/],
   ["a sign-in that runs another executable", { ...valid, signIn: { status: ["sh", "-c", "x"], login: ["example", "login"] } }, /starting with an executable the connector requires/],
+  ["an update command that runs another executable", { ...valid, update: { linux: { kind: "command", argv: ["sh", "-c", "x"] } } }, /fixed harness command/],
+  ["an update installer with caller fields", { ...valid, update: { linux: { kind: "installer", url: "https:\/\/example.test" } } }, /unknown fields/],
+  ["maintenance on a system without an installer", { ...valid, installers: { linux: valid.installers.linux }, update: { win32: { kind: "installer" } } }, /no declared installer/],
+  ["an absolute removal path", { ...valid, remove: { linux: { kind: "paths", paths: ["/usr/local/bin/example"] } } }, /account-relative paths/],
+  ["a removal path that climbs out of home", { ...valid, remove: { linux: { kind: "paths", paths: ["~\/..\/example"] } } }, /account-relative paths/],
   ["an unknown field", { ...valid, postInstall: "rm -rf ~" }, /unknown fields: postInstall/],
   ["nothing to install", valid, /requires no executable/, []],
 ];

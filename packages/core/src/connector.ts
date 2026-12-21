@@ -534,7 +534,21 @@ export interface HarnessInstall {
   /** The harness's own sign-in, when it has a command that checks it and one that starts it in the
    *  browser. Each command starts with an executable from {@link Connector.requires}. */
   readonly signIn?: { readonly status: readonly string[]; readonly login: readonly string[] };
+  /** The maker's documented update for each operating system. */
+  readonly update?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessUpdate>>>;
+  /** The maker's documented removal for each operating system. */
+  readonly remove?: Readonly<Partial<Record<"darwin" | "linux" | "win32", HarnessRemove>>>;
 }
+
+/** A maker update either reruns its declared installer or invokes one fixed harness command. */
+export type HarnessUpdate =
+  | { readonly kind: "installer" }
+  | { readonly kind: "command"; readonly argv: readonly string[] };
+
+/** A maker removal invokes one fixed harness command or removes fixed account-relative paths. */
+export type HarnessRemove =
+  | { readonly kind: "command"; readonly argv: readonly string[] }
+  | { readonly kind: "paths"; readonly paths: readonly string[] };
 
 /** One installer script a harness's maker publishes. It runs for the person's own account, with no
  *  terminal and no administrator rights. */
