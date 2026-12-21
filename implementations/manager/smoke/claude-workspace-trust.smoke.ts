@@ -85,6 +85,7 @@ const BLOCKER_SCREENS: [string, string, string][] = [
   ["the first-run text style picker", CLAUDE_THEME, "Choose the text style that looks best with your terminal"],
   ["the login method choice", CLAUDE_LOGIN, "Select login method:"],
   ["the Bypass Permissions warning", CLAUDE_BYPASS, "WARNING: Claude Code running in Bypass Permissions mode"],
+  ["the Auto preference", CLEAR + "Make auto mode your default permission mode", "Make auto mode your default permission mode"],
 ];
 
 /** The pty runtime's screen mirror: @xterm/headless at that runtime's default size or a narrower pane, read as it reads. */

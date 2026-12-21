@@ -100,6 +100,12 @@ jobs:
         run: pnpm check:daemon-smoke-telemetry
       - name: Channel subject builders
         run: pnpm check:channel-subjects
+      # A changeset naming only a private or ignored package survives `changeset version`, and the
+      # release then stops in the pack job. `changeset status` exits 0 on one, so nothing else sees it.
+      - name: Every changeset is consumed by the version step
+        run: pnpm check:changeset-consumed
+      - name: Changeset consumption controls
+        run: pnpm smoke:changeset-consumed
       - name: Docs bundle in sync
         run: pnpm check:docsbundle
       # Broker-free and network-free; it reads the connector built by Typecheck.

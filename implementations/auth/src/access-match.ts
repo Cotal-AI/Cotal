@@ -173,7 +173,7 @@ export function hittingForbidRules(records: Records, subject: AccessPrincipal, a
   return forbidRules(records, subject, action).filter(forbid => forbidHits(records, forbid, object)).map(({ rule }) => rule);
 }
 
-/** Every concrete channel name the records mention: tagged, or named by an ID. These are the names a tag condition or `same` can match, whether or not a channel exists. */
+/** Every concrete channel name the records mention: tagged, or named by an ID, a forbid's included. These are the names a tag condition or `same` can match, whether or not a channel exists. */
 export function channelNames(records: Records): string[] {
   const names = new Set<string>();
   for (const list of records.assignments.values())
@@ -186,15 +186,15 @@ export function channelNames(records: Records): string[] {
   return [...names].sort();
 }
 
-/** Does the forbid reach some channel under `pattern`? A pattern with no channel-side condition decides it alone; any other form is read through the names the records mention. */
-function forbidOverlaps(records: Records, forbid: ForbidRule, pattern: string): boolean {
-  const { which, same } = forbid.rule;
-  if ("pattern" in which && same === undefined) return patternsOverlap(which.pattern, pattern, records.pluginChannelsEnabled);
-  return channelNames(records).some(name =>
-    channelInAllow([pattern], name, records.pluginChannelsEnabled) && forbidHits(records, forbid, { kind: "channel", id: name }));
-}
-
-/** Does a stored forbid applicable to `who` reach some channel under `pattern`? */
-export function forbidsOver(records: Records, who: AccessPrincipal, action: AccessAction, pattern: string): boolean {
-  return forbidRules(records, who, action).some(forbid => forbidReaches(records, forbid) && forbidOverlaps(records, forbid, pattern));
+/** The one pattern that matches the channels both patterns match, or undefined when they share none. */
+export function meetPattern(a: string, b: string, pluginChannelsEnabled: boolean): string | undefined {
+  if (!patternsOverlap(a, b, pluginChannelsEnabled)) return undefined;
+  const x = a.split("."), y = b.split("."), out: string[] = [];
+  for (let i = 0; ; i++) {
+    const left = x[i], right = y[i];
+    if (left === undefined || right === undefined) return out.join(".");
+    if (left === ">") return [...out, ...y.slice(i)].join(".");
+    if (right === ">") return [...out, ...x.slice(i)].join(".");
+    out.push(left === "*" ? right : left);
+  }
 }
