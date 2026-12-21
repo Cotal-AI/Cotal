@@ -91,7 +91,7 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
     }
     cases.push(("legacy failed receipt, reason locked".into(), accepted("failed", Some("locked")), false, read(&[legacy("failed", Some("locked"))])));
     for code in ["opted-out", "held"] {
-        cases.push((format!("refused run, {code}, reads as the update didn't start"), accepted("failed", Some("unsupported")), false,
+        cases.push((format!("refused run, {code}, reads as the update didn't start"), accepted("failed", Some("refused")), false,
             read(&[ended("refused", Some(code), "check", None)])));
     }
     cases.push(("refused run, unresolved, behind an unproven install, reads as paused".into(),
@@ -109,6 +109,10 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
     cases.push(("control: unreadable result".into(), accepted("failed", Some("unreadable-result")), true, read(&[("receipt.json".into(), "{".into())])));
     cases.push(("control: legacy failed receipt with an unknown code".into(), json!("rejected"), false, read(&[legacy("failed", Some("not-a-code"))])));
     cases.push(("control: legacy failed receipt with no code".into(), json!("rejected"), false, read(&[legacy("failed", None)])));
+    for word in ["unreadable-result", "interrupted"] {
+        cases.push((format!("control: legacy failed receipt with reason {word}"), json!("rejected"), false,
+            read(&[legacy("failed", Some(word))])));
+    }
     cases
 }
 

@@ -170,7 +170,8 @@ fn latest_view(run: &Run, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) 
         (Some("none"), _) => as_receipt("installed", run.installed_before.as_ref(), None),
         (Some("installed"), _) => as_receipt("installed", run.installed_after.as_ref(), None),
         (Some("newer-available"), _) => as_receipt("installing", run.candidate.as_ref(), Some("available")),
-        (Some("refused"), _) => return phase_view("failed", None, Some("unsupported")),
+        // Every refusal reads the same for now: the window says the update didn't start, whichever policy refused it.
+        (Some("refused"), _) => return phase_view("failed", None, Some("refused")),
         (Some("interrupted"), _) => return phase_view("failed", None, Some("interrupted")),
         (_, code) => Some(Receipt { phase: "failed".into(), reason: code.map(Into::into), ..proven(run) }),
     };

@@ -29,6 +29,7 @@
   "metadata",
   "install",
   "unsupported",
+  "refused",
   "locked",
   "interrupted",
   "unreadable-result"
@@ -52,6 +53,7 @@
   "metadata": "Cotal couldn’t read the update information.",
   "install": "Cotal couldn’t install the update.",
   "unsupported": "The update didn’t start.",
+  "refused": "The update didn’t start.",
   "locked": null,
   "interrupted": null,
   "unreadable-result": "Cotal couldn’t check the updater."

@@ -3,8 +3,9 @@
 use crate::{update_receipt::Receipt, update_view::UpdateView};
 use std::time::SystemTime;
 
-/// The view `snapshot` returns before reading any record: unsupported, carrying the word of the first checked prerequisite that
-/// is missing; setup-incomplete when every checked prerequisite is present and `state_dir` is false; None otherwise.
+/// The view `snapshot` returns before reading any record: unsupported, carrying the word of the first check `support_word` fails
+/// (an image-based system, or a missing prerequisite); setup-incomplete when every check passes and `state_dir` is false; None
+/// otherwise.
 pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<UpdateView> {
     let mut view = UpdateView::disabled();
     view.reason = None;
@@ -32,6 +33,11 @@ pub(crate) fn support_word(format: Option<&str>, exists: impl Fn(&str) -> bool) 
     }
 }
 
+/// The reasons the worker writes into a legacy failed receipt: package-update's `fail` passes its word to `receipt failed`, and
+/// these are the words its callers pass. interrupted, unreadable-result and refused are never written there: only the reader
+/// makes them.
+const LEGACY_FAILURE_REASONS: [&str; 6] = ["signature", "locked", "metadata", "unsupported", "network", "install"];
+
 /// What the worker's receipt means for a window running `current`. `job_running` is asked only for a receipt left at installing.
 pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce() -> bool) -> UpdateView {
     let mut view = UpdateView::disabled();
@@ -55,9 +61,10 @@ pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce()
             }
         }
         _ => {
-            // The worker's code as it is: the window holds the only list of words and refuses a view with any other.
+            // A reason the worker writes into a receipt is sent as it is, and the window holds the only list of words it shows.
+            // Any other stored reason is sent as none, which the window refuses, so a file cannot assert a reader's own word.
             view.phase = "failed";
-            view.reason = receipt.reason.clone();
+            view.reason = receipt.reason.as_deref().filter(|reason| LEGACY_FAILURE_REASONS.contains(reason)).map(Into::into);
         }
     }
     view
