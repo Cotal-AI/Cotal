@@ -32,8 +32,8 @@ trap cleanup EXIT
 read -r -d '' setup <<'SETUP' || :
 set -euo pipefail
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
-apt-get --version | head -n 1
-dpkg --version | head -n 1
+apt-get --version | sed -n 1p
+dpkg --version | sed -n 1p
 for tool in dpkg-deb perl setsid sha256sum; do command -v $tool > /dev/null; done
 root=/lab
 mkdir -m 755 $root $root/pkgs
@@ -107,7 +107,7 @@ apt_install() { # apt_install <deb file name>: the worker's simulated install, r
   cd $root/work
   APT_CONFIG=$root/work/apt.conf timeout -k 30 900 apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
     -o Dir::State::lists=$root/work/lists -o Dir::Cache=$root/work -o Acquire::AllowInsecureRepositories=false -y \
-    -o DPkg::Lock::Timeout=20 -o DPkg::ConfigurePending=false -o DPkg::Pre-Invoke::=$root/hook.sh \
+    -o DPkg::Lock::Timeout=20 -o DPkg::Pre-Invoke::=$root/hook.sh \
     --only-upgrade --no-remove --no-install-recommends install "./$1" < /dev/null
 }
 dpkg_install() { cp $root/pkgs/$1 $root/work/; cd $root/work; timeout -k 30 600 dpkg --refuse-downgrade --install "./$1" < /dev/null; }
@@ -134,7 +134,7 @@ measure() { # measure <row> <command…>: run it, then record the row's facts
     echo "version=${status_version#*|}"
     echo "list=$([[ $(sha256sum < /var/lib/dpkg/info/cotal.list 2> /dev/null) == "$list_before" ]] && echo equal || echo differs)"
     echo "dpkglog=$([[ -n $new_lines ]] && echo some || echo none)"
-    echo "hooks=$(wc -l < $root/work/hooks 2> /dev/null || echo 0)"
+    echo "hooks=$(if [ -e $root/work/hooks ]; then wc -l < $root/work/hooks; else echo 0; fi)"
     echo "seconds=$((end - start))"
     echo "dpkgmsg=$(yesno eval 'grep -q "dpkg frontend lock" $res.output && grep -q locked $res.output')"
     echo "regex=$(yesno grep -Eiq 'lock (file|directory)|lock.*held|another app|another program' $res.output)"
