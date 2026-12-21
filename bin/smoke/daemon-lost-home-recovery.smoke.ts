@@ -11,10 +11,15 @@
  *    true, and the real install answers recovered true and writes the receipt. Its control, in the same cell: the same empty
  *    home plus one unrelated file, `kept.txt`; the dry run and the real install each refuse with CONFLICT and that same
  *    message, and the receipt stays absent;
- *  - the home's lock entry, each row with the dry run and the real install side by side, each answering the same, the
- *    receipt written only where both recover, and the number of rows asserted as 7:
- *      a directory at service-repair.lock: both refuse with CONFLICT and that message;
- *      a mode-000 regular file at service-repair.lock: both refuse with CONFLICT and that message;
+ *  - the home's lock entry, each row with the dry run and the real install side by side and the same outcome from each:
+ *    recovered in both, with the receipt written, or refused in both, with the receipt absent and the home's entries the
+ *    same after both as before. The number of rows is asserted as 7:
+ *      a directory at service-repair.lock: the dry run refuses with CONFLICT and that message; the real install refuses
+ *        before any plan, at acquireLock (install.ts:387), whose owner read refuses a directory there
+ *        (packages/core/src/advisory-lock.ts:160-163) with "advisory lock path <home>/service-repair.lock is unreadable
+ *        (EISDIR) - remove the stray file or directory there and retry", which the command reports as OPERATION_UNKNOWN
+ *        with that message (implementations/cli/src/command.ts:1403, an error that is not a CommandFailure);
+ *      a mode-000 regular file at service-repair.lock: the same, with EACCES;
  *      a regular file at service-repair.lock holding `not json`: both answer recovered true, and after the real install
  *        the entry the reclaim removed is gone (the home holds no file with that content);
  *      a symlink at service-repair.lock to such a file outside the home: both answer recovered true, and after the real
@@ -22,6 +27,8 @@
  *      a leftover `service-repair.lock.0123456789abcdef.tmp`: both refuse with CONFLICT and that message;
  *      a leftover `service-repair.lock.reclaim`: both refuse with CONFLICT and that message;
  *      a parked `service-startup-recovery.json` in an otherwise emptied home: both refuse with CONFLICT and that message;
+ *    The codes differ in the directory and mode-000 rows because the dry run reads the home without the lock, while the real
+ *    install must take the lock first, and the lock refuses an entry it cannot read before the plan runs.
  *  - a child holds service-repair.lock through the shipped acquireLock while the shipped withNativeStartupRecoveryReconcile
  *    runs on the same home with its receipt in place: it throws after its 5 s wait, the receipt is byte for byte as before,
  *    and no service-startup-recovery.json exists afterwards;
