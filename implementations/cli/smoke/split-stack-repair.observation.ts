@@ -60,7 +60,6 @@ import {
   verifyIdentityPin,
   writePidPair,
 } from "@cotal-ai/workspace";
-import { ensureDelivery } from "../src/lib/delivery-proc.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
 import { instanceProjection, serviceInstances } from "../src/lib/service-instances.js";
@@ -176,6 +175,39 @@ async function inFolder<T>(ws: string, cotalHome: string, run: () => Promise<T>)
     process.chdir(prevCwd);
     if (prevHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = prevHome;
+  }
+}
+
+/** How the plain daemon is started, printed so the run says which route made the state. */
+const PLAIN_START_ROUTE = "ensureDelivery with process.argv[1] = bin/dist/cotal.js";
+
+/**
+ * Start the plain delivery daemon the way the earlier release's fence restored it: the same
+ * `ensureDelivery({ space, server, open })` call, with the same arguments.
+ *
+ * That call re-execs the CLI's own entry for the daemon it starts and refuses to re-exec anything
+ * else, and under `tsx` the running entry is this file. So the built entry this fixture already
+ * drives goes on `process.argv[1]` first and the call is reached through a dynamic import, which
+ * is the route implementations/cli/smoke/delivery-explicit-space.smoke.ts takes to the same
+ * module. The daemon that results is the ordinary detached one: it writes its own pid and pin into
+ * `.cotal/delivery.<spaceKey>.pid`, which is the record the old fence's restore produced. Nothing
+ * here writes a pidfile or a pin.
+ */
+async function startPlainDelivery(
+  ws: string,
+  cotalHome: string,
+  space: string,
+  server: string,
+  open: boolean,
+  distCli: string,
+): Promise<{ running: boolean; pid?: number }> {
+  const previousEntry = process.argv[1];
+  process.argv[1] = distCli;
+  try {
+    const { ensureDelivery } = await import("../src/lib/delivery-proc.js");
+    return await inFolder(ws, cotalHome, () => ensureDelivery({ space, server, open }));
+  } finally {
+    process.argv[1] = previousEntry;
   }
 }
 
@@ -423,7 +455,8 @@ async function observe(scratchRoot: string, sharedXdgHome: string): Promise<bool
     await step("split", async () => {
       const stopped = await inFolder(live.ws, live.cotalHome, () => stopLocalProcess(DELIVERY_PROCESS, { root: live.ws, space: SPACE }));
       obs("fixture.fence.stopReturned", stopped);
-      const restored = await inFolder(live.ws, live.cotalHome, () => ensureDelivery({ space: SPACE, server: live.server, open: live.open }));
+      obs("split.plainStart.route", PLAIN_START_ROUTE);
+      const restored = await startPlainDelivery(live.ws, live.cotalHome, SPACE, live.server, live.open, distCli);
       obs("fixture.fence.restoreRunning", restored.running === true);
       obs("fixture.fence.restorePid", restored.pid ?? "none");
       notePids(live.ws, live.cotalHome, SPACE);
