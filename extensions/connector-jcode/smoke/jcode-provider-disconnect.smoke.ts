@@ -121,12 +121,25 @@ try {
   let safetyPeerId: string | undefined;
   let ambiguousPeerId: string | undefined;
   let guardPeerId: string | undefined;
-  operator.on("presence", (event: { type: string; presence: { card: { id: string; name: string } } }) => {
+  // Each seat's presence statuses, in the order the operator saw them.
+  const statuses = new Map<string, string[]>();
+  operator.on("presence", (event: { type: string; presence: { card: { id: string; name: string }; status: string } }) => {
     if (event.type !== "offline" && event.presence.card.name === "jcodepeer") peerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodesafety") safetyPeerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodeambiguous") ambiguousPeerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodeguard") guardPeerId = event.presence.card.id;
+    statuses.set(event.presence.card.name, [...(statuses.get(event.presence.card.name) ?? []), event.presence.status]);
   });
+  // The fake logs `turn_done_emitted` before the host has read that turn end. A DM sent in between
+  // finds the host's own turn still open, so the host steers it, and the steer's soft interrupt is
+  // invisible to this fixture's send-message triggers. The host ends a turn by publishing idle after
+  // working, and releases dispatch once that write is acknowledged. A DM sent after the operator
+  // sees that idle reaches the host after the acknowledgement.
+  const hostTurnEnded = (name: string) =>
+    waitFor(`${name} publishes idle after its turn`, () => {
+      const seen = statuses.get(name) ?? [];
+      return seen[seen.length - 1] === "idle" && seen.includes("working") ? seen : undefined;
+    });
   await operator.start();
 
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -336,8 +349,10 @@ try {
 
     // Presence can precede the post-join kickoff's turn boundary. A DM arriving during that
     // turn takes the soft-interrupt path, which does not exercise this fixture's send-message
-    // disconnect trigger. Observe the real boundary before starting the provider-stall case.
+    // disconnect trigger. Observe the real boundary before starting the provider-stall case:
+    // the fake's turn end, then the host's.
     await waitFor("post-join kickoff turn boundary", () => entries().find((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("You are now connected to the Cotal mesh as")));
+    await hostTurnEnded("jcodepeer");
     await operator.unicast(peerId!, "SIMULATE_PROVIDER_STALL");
     await waitFor("simulated provider disconnect", () => existsSync(closeOnce) ? closeOnce : undefined);
     await waitFor("synthetic transient recovery attach failure", () => existsSync(failAttachOnce) ? failAttachOnce : undefined, BRIDGE_RECOVERY_WINDOW_MS).catch(() => undefined);
@@ -459,6 +474,7 @@ try {
     await waitFor("safety initial bridge", () => entriesOf(safetyLog).find((entry) => entry.ev === "listening"));
     await waitFor("safety mesh presence", () => safetyPeerId);
     await waitFor("safety post-join kickoff turn boundary", () => entriesOf(safetyLog).find((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("You are now connected to the Cotal mesh as")));
+    await hostTurnEnded("jcodesafety");
     await operator.unicast(safetyPeerId!, "SIMULATE_UNPROVEN_TEARDOWN");
     await waitFor("safety replacement attach failure", () => existsSync(safetyFailAttachOnce) ? true : undefined, BRIDGE_RECOVERY_WINDOW_MS);
     const safetyDeadline = Date.now() + 10_000;
