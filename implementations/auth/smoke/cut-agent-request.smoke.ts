@@ -305,7 +305,7 @@ for (const [name, run] of [
   ["each refusal reply has its code, outcome not-executed and one refused detail", replyCell],
   ["a passing request is returned as stated and the body is untouched", parsedCell],
   ["the contract constants", constantsCell],
-  ["dormancy: neither module is imported, exported or reachable from the package", dormancyCell],
+  ["dormancy: no src file imports either module, and neither the package index nor its export paths name them", dormancyCell],
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();

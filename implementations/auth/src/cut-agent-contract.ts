@@ -20,7 +20,8 @@ export const CUT_DETAIL_KINDS = {
 
 /**
  * The code and clauses of each refusal row of the proposed §15.8 table, in the table's order. A reply carries one
- * `refused` detail for each clause. The `requestConflict` row also carries a `request-conflict` detail.
+ * `refused` detail for each clause. The proposed text gives the `requestConflict` row a `request-conflict` detail too;
+ * nothing here builds that reply.
  */
 export const CUT_REFUSALS = {
   malformedBody: { code: "bad-request", clauses: ["15.1"] },
