@@ -138,6 +138,50 @@ SPEC
   mismatched_pair_refused "$package" "$arch" "${dnf_opts[@]}"
   rpm --root "$installroot" -e cotal
   published_rpm_kept "$package" "$arch" "${dnf_opts[@]}"
+  shared_rpm_digests "$package" "$arch"
+}
+
+# rpm_digests from rpm-digests.sh reads this rpm's header digest and payload digest, each checked against rpm's own answer
+# for that tag. Another package of the same name differs, the same package signed by another key matches, and a file that
+# is not a package is refused with the caller's sentence. build and refresh both source rpm-digests.sh and read no digests
+# of their own. The refresh's refusal of an unequal pair is not run here: it needs a bucket.
+shared_rpm_digests() {
+  local package=$1 arch=$2 name=${1##*/} scripts=${builder%/*} other ours theirs signed_elsewhere line header payload tag answer
+  digests() { ( fail() { printf '%s\n' "$*" >&2; exit 1; }; RPM_DIGESTS_REFUSAL='Nothing was checked.'; source "$scripts/rpm-digests.sh"; rpm_digests "$1" ); }
+  sed -e 's/^echo fixture /echo other /' "$root/cotal.spec" > "$root/other.spec"
+  rpmbuild --define "_topdir $root/other-rpmbuild" --define 'fixture_version 1.0.1' -bb "$root/other.spec"
+  other=$root/other-rpmbuild/RPMS/$arch/$name
+  [[ -f $other ]] || { printf 'FAIL: control: no other package named %s\n' "$name" >&2; exit 1; }
+  ours=$(digests "$package")
+  theirs=$(digests "$other")
+  signed_elsewhere=$(digests "$root/bad/rpm/$arch/$name")
+  [[ $ours =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] || { printf 'FAIL: control: rpm_digests read no pair: "%s"\n' "$ours" >&2; exit 1; }
+  # rpm's own answers, one tag at a time. The payload's is the first of the two names that answers with a digest on this rpm,
+  # decided by rpm's answer rather than by the tag list rpm_digests reads.
+  header=$(rpm -qp --nosignature --queryformat '%{SHA256HEADER}' "$package" 2> /dev/null) || header=
+  payload=
+  for tag in PAYLOADSHA256 PAYLOADDIGEST; do
+    answer=$(rpm -qp --nosignature --queryformat "%{$tag}" "$package" 2> /dev/null) || answer=
+    if [[ $answer =~ ^[0-9a-f]{64}$ ]]; then payload=$answer; break; fi
+  done
+  [[ $header =~ ^[0-9a-f]{64}$ && -n $payload ]] \
+    || { printf 'FAIL: control: rpm answered no header digest or no payload digest: "%s" "%s"\n' "$header" "$payload" >&2; exit 1; }
+  [[ $header != "$payload" ]] || { printf '%s\n' 'FAIL: control: the header and payload digests are equal' >&2; exit 1; }
+  [[ ${ours% *} == "$header" ]] || { printf 'FAIL: rpm_digests read "%s" as the header digest, rpm says "%s"\n' "${ours% *}" "$header" >&2; exit 1; }
+  [[ ${ours#* } == "$payload" ]] || { printf 'FAIL: rpm_digests read "%s" as the payload digest, rpm says "%s"\n' "${ours#* }" "$payload" >&2; exit 1; }
+  [[ $ours != "$theirs" ]] || { printf '%s\n' 'FAIL: another package of the same name has the same digests' >&2; exit 1; }
+  [[ $ours == "$signed_elsewhere" ]] || { printf '%s\n' 'FAIL: signing with another key changed the digests' >&2; exit 1; }
+  printf 'not a package\n' > "$root/not-a-package.rpm"
+  if digests "$root/not-a-package.rpm" > "$root/not-a-package.log" 2>&1; then
+    printf '%s\n' 'FAIL: rpm_digests read digests from a file that is not a package' >&2; exit 1
+  fi
+  grep -Fx 'Cannot read the digests of not-a-package.rpm. Nothing was checked.' "$root/not-a-package.log"
+  for line in "$scripts/build-linux-repository.sh" "$scripts/refresh-linux-repository.sh"; do
+    grep -Fqx 'source "$(dirname -- "${BASH_SOURCE[0]}")/rpm-digests.sh"' "$line" \
+      || { printf 'FAIL: %s does not source rpm-digests.sh\n' "${line##*/}" >&2; exit 1; }
+    if grep -n 'SHA256HEADER\|PAYLOAD' "$line"; then printf 'FAIL: %s reads digests itself\n' "${line##*/}" >&2; exit 1; fi
+  done
+  printf '%s\n' "PASS: rpm_digests reads this rpm's header and payload digests, and build and refresh both source it and read none of their own"
 }
 
 # A rebuild keeps the package an interrupted publication left in the bucket when it is the same package signed by the

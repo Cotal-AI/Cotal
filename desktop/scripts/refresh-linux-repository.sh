@@ -21,6 +21,8 @@ VALIDITY_SECONDS=$(( 14 * 86400 ))
 MARGIN_SECONDS=$(( 13 * 86400 ))
 
 fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
+RPM_DIGESTS_REFUSAL='Nothing was re-signed.'
+source "$(dirname -- "${BASH_SOURCE[0]}")/rpm-digests.sh"
 usage() {
   printf 'Usage: %s check <work-dir> <pinned-public-key.asc> <release.deb> <release.rpm>\n' "$0" >&2
   printf '       %s extend <work-dir> <pinned-public-key.asc>\n' "$0" >&2
@@ -128,9 +130,10 @@ verify_rpm() {
   rpmkeys --dbpath "$work/rpmdb" --import "$pinned"
   rpmkeys --dbpath "$work/rpmdb" --define '_pkgverify_level signature' --checksig "$work/pool.rpm" > /dev/null \
     || fail 'The published RPM package is not signed by the pinned key. Nothing was re-signed.'
-  local q='%{SHA256HEADER} %{PAYLOADDIGEST}'
-  [[ $(rpm -qp --nosignature --queryformat "$q" "$work/pool.rpm") == "$(rpm -qp --nosignature --queryformat "$q" "$rpm")" ]] \
-    || fail 'The published RPM package is not the released one. Nothing was re-signed.'
+  local published released
+  published=$(rpm_digests "$work/pool.rpm")
+  released=$(rpm_digests "$rpm")
+  [[ $published == "$released" ]] || fail 'The published RPM package is not the released one. Nothing was re-signed.'
 }
 
 check() {
