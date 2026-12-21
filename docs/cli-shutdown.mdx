@@ -828,7 +828,7 @@ If a parent has a symbolic-link loop or the path follows too many links, both `-
 the intended real store path as `--store-dir`.
 
 - `history` purges ordinary chat on the **running** broker, plus DMs with `--dms`. It leaves
-  retained plugin history in place. A missing stream is already clear: the command purges the streams
+  plugin channel history in place, whether plugin channels are switched on or off. A missing stream is already clear: the command purges the streams
   that are there, and a missing one counts as 0 messages. The same operation as [`history clear`](cli-messaging-reference.mdx#history), which stays as an alias.
 - `store` deletes the **stopped** mesh's JetStream store (`.cotal/nats`): streams, durable
   consumers, and messages. This is the reset for stale on-disk broker state, e.g. durables

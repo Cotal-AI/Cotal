@@ -2459,8 +2459,6 @@ async function pluginHistoryScenario(): Promise<void> {
       assert.doesNotMatch(output, /could not read plugin channel state/);
     };
     refusesWith(/cannot show the limits of the plugin channel streams yet/, "history", "limit", "--plain");
-    refuses("history", "clear", "--yes", "--plain");
-    refuses("clean", "history", "--force");
     refusesWith(/plugin channel state is unsupported or could not be verified.*no delete request was submitted/s, "space", "delete", space, "--dry-run", "--plain");
     const reader = await fixture();
     try {
@@ -2792,10 +2790,53 @@ async function enabledPluginHistoryLimitCell(): Promise<void> {
   }
 }
 
+/** Needs nats-server 2.12 or newer on PATH.
+ *  `history clear` and `clean history` with plugin channels switched on, with the same commands on a
+ *  space where they were never on and after they were switched off with history retained. */
+async function enabledPluginHistoryClearCell(): Promise<void> {
+  const unavailable = brokerUnavailable();
+  if (unavailable) return console.log(`SKIP enabled plugin history clear: ${unavailable}`);
+  const never = await registeredPluginSpace({ switchedOn: false });
+  const switched = await registeredPluginSpace().catch(async (error) => { await never.close(); throw error; });
+  try {
+    const [history] = spacePluginStreams(switched.fixture.space);
+    type Poster = Awaited<ReturnType<typeof pluginSpacePoster>>;
+    const clearBoth = async (space: typeof never, post: Poster) => {
+      const stream = chatStream(space.fixture.space);
+      const purged: number[] = [], notes: boolean[] = [];
+      for (const args of [["history", "clear", "--yes", "--plain"], ["clean", "history", "--force"]]) {
+        await post(space.fixture.chatChannel, 2);
+        const before = await space.held(stream);
+        const output = space.must(...args).stdout.replace(/\s+/g, " ");
+        purged.push(before - await space.held(stream));
+        notes.push(output.includes("Plugin channel history was not purged."));
+      }
+      return { purged, notes };
+    };
+
+    const neverCleared = await clearBoth(never, await pluginSpacePoster(never.fixture, false));
+    const post = await pluginSpacePoster(switched.fixture);
+    await post(switched.fixture.channel, 3);
+    const enabledCleared = await clearBoth(switched, post);
+    assert.equal(await switched.held(history!), 3, "enabled: every plugin post is kept");
+    await switchPluginChannelsOff(switched.fixture);
+    const retainedCleared = await clearBoth(switched, await pluginSpacePoster(switched.fixture, false));
+    assert.equal(await switched.held(history!), 3, "retained: every plugin post is kept");
+
+    assert.deepEqual(neverCleared, { purged: [2, 2], notes: [false, false] });
+    for (const cleared of [enabledCleared, retainedCleared]) assert.deepEqual(cleared, { purged: [2, 2], notes: [true, true] });
+    console.log(`enabled plugin history clear: chat posts purged by history clear and clean history never=${neverCleared.purged} enabled=${enabledCleared.purged} retained=${retainedCleared.purged}; plugin posts kept=3`);
+  } finally {
+    try { await switched.close(); }
+    finally { await never.close(); }
+  }
+}
+
 /** The cells for storage commands on a space with plugin channels switched on. */
 async function enabledPluginCells(): Promise<void> {
   await timed("enabledPluginBackupCell()", () => enabledPluginBackupCell());
   await timed("enabledPluginHistoryLimitCell()", () => enabledPluginHistoryLimitCell());
+  await timed("enabledPluginHistoryClearCell()", () => enabledPluginHistoryClearCell());
 }
 
 if (process.argv.includes("--enabled-plugin-only")) {

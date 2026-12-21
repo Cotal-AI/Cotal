@@ -1033,7 +1033,8 @@ candidate IDs and refusals in one receipt. Without `--json`, it keeps its earlie
 ## Clearing retained history [#clearing-retained-history]
 
 `history clear` purges ordinary chat history in the space it targets: `--space`, else this
-folder's space, else the selected one. It leaves retained plugin history in place. It takes no channel argument. `--dms` also requests DM
+folder's space, else the selected one. It leaves plugin channel history in place, whether plugin channels are
+switched on or off. It takes no channel argument. `--dms` also requests DM
 history under the existing purger authority. In a terminal, confirmation names the space, broker
 and space-wide scope and defaults to cancellation. Scripts and `--json` require `--yes`. The refusal
 for a missing `--yes` keeps your target, scope and output format in both suggested commands.
