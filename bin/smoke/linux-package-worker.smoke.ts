@@ -201,7 +201,7 @@
  *      the same kind and target (`ln -sfn` for a symlink, rm and mkfifo for the FIFO), and the same reading must say it is not
  *      the same entry: `replaced_same_entry=0`, the reading's own control.
  *  W105: a symlink at the install lock's path is refused and is the same entry afterwards, pointing where it did; its target
- *      keeps its owner, mode and content; and no package tool runs. The symlink points to a regular 0644 file owned by nobody,
+ *      has the same owner, mode and content afterwards; and no package tool runs. The symlink points to a regular 0644 file owned by nobody,
  *      with known content, in a folder nobody owns outside the state folder. COUNT `lock_symlink_refused exit=1 refused=1
  *      calls=0 target=644_nobody:nogroup target_same_file=1 target_content_kept=1 link_kept=1 same_entry=1
  *      replaced_same_entry=0 control_calls_above_0=1`: the run file reads ended, failed, stage check, code unsupported, changed
@@ -209,8 +209,8 @@
  *  W106: a FIFO at the install lock's path is refused and is the same FIFO afterwards, and no package tool runs. COUNT
  *      `lock_fifo_refused exit=1 refused=1 calls=0 still_fifo=1 same_entry=1 replaced_same_entry=0 control_calls_above_0=1`.
  *      W98 is its control for an absent entry;
- *  W117: a dangling symlink at the install lock's path is refused and is the same entry afterwards, its target is not
- *      created, and no package tool runs. The symlink points to /srv/nobody/absent. COUNT `lock_dangling_refused exit=1
+ *  W117: a dangling symlink at the install lock's path is refused and is the same entry afterwards, its target is absent
+ *      afterwards, and no package tool runs. The symlink points to /srv/nobody/absent. COUNT `lock_dangling_refused exit=1
  *      refused=1 calls=0 target_absent=1 link_kept=1 same_entry=1 replaced_same_entry=0 control_calls_above_0=1`;
  * In W100 and W101 a flock stand-in at /usr/sbin/flock, ahead of the real /usr/bin/flock on the worker's own PATH, reads the
  * worker's wait. For a call on fd 9 it first tries `/usr/bin/flock -n 9`: if that takes the lock it logs `free`; otherwise it logs
@@ -249,21 +249,23 @@
  * (update-linux-reading.ts LINUX_UPDATE_FAILURE_SENTENCES.unsupported). Predictions, as literals:
  *  W118: the seeded lock with a witness; the chown before the open fails. COUNT `lock_chown_before_refused exit=1 refused=1
  *      chown_calls=no:1 lock=644_root:root same_file=1 content_kept=1 calls=0 control_exit=0 control_chown_calls=no:0,yes:0
- *      control_lock=600_root:root control_bytes=0`: the refused run never opened the lock, so its 11 bytes are as seeded; the
- *      control in the same cell lets every chown pass, a second check ends newer-available, and its open empties the lock;
+ *      control_lock=600_root:root control_bytes=0`: after the refused run the lock's 11 bytes are as seeded, so it was not left
+ *      truncated; the control in the same cell lets every chown pass, a second check ends newer-available, and afterwards the
+ *      lock is empty;
  *  W119: the seeded lock; the chown after the open fails. COUNT `lock_chown_after_refused exit=1 refused=1 chown_calls=no:0,yes:1
- *      lock_bytes=0 calls=0`: the open ran, and emptied the lock, before the call that failed. W118's control is its control.
+ *      lock_bytes=0 calls=0`: the open had run when the call failed (the log's `yes:1`), and afterwards the lock is empty. W118's
+ *      control is its control.
  * A run whose worker exits while its record still reads waiting at stage lock, as one does when its wait for a lock held through
  * the narrowing runs out, reads unconfirmed in both readers on main 45fd344d: the window through linux_update_record.rs:133
  * (DidNotRun) and linux_update_read.rs:150-157 (unended_view: anything but InProgress is "unconfirmed"), shown as
  * LINUX_UNCONFIRMED_FINISH (app-update.ts:94, :500); the command line through update-linux-reading.ts:101 (did-not-run) and
  * :227-229 to unconfirmed() at :159, OPERATION_UNKNOWN. The sentence both show, "Cotal couldn't confirm whether the update
  * finished. It may have changed the installed Cotal." (update-linux-reading.ts:39), is false for such a run, whose record says
- * changed no. That is main's behaviour already and AGTEC-9483's to fix; this change leaves it as it is.
+ * changed no. That is main's behaviour already, and this change leaves it as it is.
  * The sweep: what else would make each row's final expression true, and what the row reads to rule it out.
  *  W98: an install that wrote nothing at the lock path, so `stat` fails: ruled out by `600 root:root` read after the run.
  *  W99: a lock replaced by a new 0600 file: ruled out by `same_file` and its replaced-file control.
- *  W100: a first check that deleted the seeded lock, so nobody's open fails: now ruled out by `after_first` and `same_file`.
+ *  W100: a first check that deleted the seeded lock, so nobody's open fails: ruled out by `after_first` and `same_file`.
  *  W101: a check that never waited: ruled out by the log order `held,holder-exit,acquired`.
  *  W102: a chmod that did nothing: ruled out by the `before>after` modes it logs. An open that truncated and closed the lock
  *      before the first narrowing, which /proc cannot see: ruled out by the first call's `:11`.
@@ -273,13 +275,13 @@
  *      again to the same target: ruled out by `same_entry`; a run that stopped for another reason: ruled out by code
  *      unsupported at check and `calls=0`.
  *  W106: a FIFO replaced by a regular file: ruled out by `still_fifo`; by another FIFO: ruled out by `same_entry`.
- *  W117: a target created then removed: ruled out by `target_absent` (neither -e nor -L) after the run; a symlink removed and
- *      made again to the same target: ruled out by `same_entry`.
+ *  W117: a target created then removed: not ruled out, since `target_absent` (neither -e nor -L) is read only after the run; a
+ *      symlink removed and made again to the same target: ruled out by `same_entry`.
  *  W118: a lock deleted, which `644 root:root` could not then read: ruled out by `same_file`; a refusal for another reason:
- *      ruled out by the log `no:1` and `calls=0`; an open that truncated and closed the lock before the failing chown: ruled out
- *      by `content_kept`.
- *  W119: a refusal before the open: ruled out by the log `no:0,yes:1`, whose first entry passed, and by `lock_bytes=0`, which
- *      only the worker's own truncating open makes of the seeded lock.
+ *      ruled out by the log `no:1` and `calls=0`; an open that truncated the lock and left it short: ruled out by
+ *      `content_kept`, read after the run.
+ *  W119: a refusal before the open: ruled out by the log `no:0,yes:1`, whose first entry passed and whose second saw the
+ *      descriptor open; `lock_bytes=0` afterwards agrees.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
