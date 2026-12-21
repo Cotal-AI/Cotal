@@ -165,7 +165,7 @@ Every row runs with stdin from /dev/null and no terminal.
 | R5 | no holder; N+1's %pre exits 1 | exit code recorded as measured (not predicted), and not 0; `rpm -q cotal` N, file list and rpmdb header unchanged (F3, F4) |
 | R6 | the publishing %pre (the deb hook through linux-preinst) with no holder | last-install moves P to R, and cotal is N+1 |
 | R7 | the publishing %pre with the holder held | last-install stays P, `.new` is present, and cotal is N |
-| R8 | the retry loop, with the holder released at 25 s | installs on the third attempt, after about 20-30 s |
+| R8 | the retry loop, with the holder released at 25 s | installs on the fourth attempt (attempts at about 0, 10, 20 and 30 s), after about 30 s |
 | R9 | a control with no holder and no variable (an administrator's own install) | %pre is a no-op, it installs, and last-install is untouched |
 
 R3 and R5 decide 3b. If R3 shows that rpm clears the environment, this design changes to a run-file route: a file the
