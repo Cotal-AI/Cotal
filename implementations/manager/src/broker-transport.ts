@@ -244,8 +244,8 @@ export class BrokerTransport {
    *  this window, never as a standing grant on the long-lived supervisor. A provision-only endpoint
    *  (no presence/consume/channel-watch) connected with memory-only `provisioner` creds; it sets its own
    *  `inboxPrefix` so JS-API replies land on the `_INBOX_<id>.>` the provisioner cred subscribes. */
-  async withProvisioner<T>(fn: (prov: CotalEndpoint, pluginChannelsEnabled: boolean) => Promise<T>): Promise<T> {
-    if (!this.auth) throw new Error("withProvisioner: no space auth (an open mesh has no scoped creds)");
+  async withPluginChannelProvisioner<T>(fn: (prov: CotalEndpoint, pluginChannelsEnabled: boolean) => Promise<T>): Promise<T> {
+    if (!this.auth) throw new Error("withPluginChannelProvisioner: no space auth (an open mesh has no scoped creds)");
     // Onboarding runs several provisioning ops, so it keeps the provisioner profile's five-minute window.
     let connection: NatsConnection | undefined;
     const prov = new CotalEndpoint({
@@ -265,8 +265,8 @@ export class BrokerTransport {
     } finally { await prov.stop().catch(() => {}); }
   }
 
-  async withPlainProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> {
-    if (!this.auth) throw new Error("withPlainProvisioner: no space auth (an open mesh has no scoped creds)");
+  async withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> {
+    if (!this.auth) throw new Error("withProvisioner: no space auth (an open mesh has no scoped creds)");
     const prov = new CotalEndpoint({
       space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER,
       creds: await mintCreds(this.auth, newIdentity(), "provisioner", { expiresInSeconds: 5 * 60 }),

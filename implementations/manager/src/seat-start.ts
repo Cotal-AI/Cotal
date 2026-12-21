@@ -924,7 +924,7 @@ export class SeatStart {
         issued = { generation: mintGeneration(now + STATIC_GENERATION_HORIZON_SEC), acceptedToken: mintAcceptedToken(), listing: true };
         const issuedAgent = { name, id: identity.id, lifecycleUid };
         const creds = await this.withIssuer((i) =>
-          this.parts.brokerTransport.withProvisioner((prov, pluginChannelsEnabled) =>
+          this.parts.brokerTransport.withPluginChannelProvisioner((prov, pluginChannelsEnabled) =>
             provisionAgent(prov, this.auth!, identity, {
               eventPayloads,
               subscribe,
