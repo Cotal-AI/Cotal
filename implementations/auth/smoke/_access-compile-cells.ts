@@ -246,6 +246,7 @@ function limit(inside: boolean): { f: Fixture; o: string; t: string } {
 function cell88d(ck: Ck): void {
   const l = limit(true);
   const { read, gaps } = partialOf(l.f, l.t);
+  ck.eq("the compile is partial", compiled(l.f, l.t).kind, "partial");
   ck.eq("T holds work.pay.ok.> inside work.pay.>, which is refused inside work.>: the compile is partial and keeps the inner pattern", shape(read), want({ patterns: ["work.pay.ok.>"] }));
   ck.eq("it names the gap: work.> is dropped, with the deny work.pay.> and the allowed work.pay.ok.> inside", gaps, [{ action: "read", pattern: "work.>", deny: ["work.pay.>"], allowedInside: ["work.pay.ok.>"] }]);
   ck.eq("the named limit: the rows refuse work.zzz, which evaluateAccess allows, and agree on the others", splits(l.f, l.t, LIMIT_NAMES, read), ["work.zzz: rows deny, evaluateAccess allows"]);
@@ -260,6 +261,7 @@ function cell88g(ck: Ck): void {
   const l = limit(true);
   addTag(l.f, channelObject("work.foo"), "kind:x", l.o);
   const { read: rows } = partialOf(l.f, l.t);
+  ck.eq("the compile is partial", compiled(l.f, l.t).kind, "partial");
   ck.eq("evaluateAccess allows T the recorded name work.foo in the dropped part", decided(l.f, l.t, ["work.foo"]), [true]);
   ck.eq("T holds the literal work.foo beside work.pay.ok.>", shape(rows), want({ patterns: ["work.pay.ok.>"], literals: ["work.foo"] }));
   ck.ok("and no work.> row", ![...rows.exact, ...rows.literals, ...rows.patterns].includes("work.>"));
