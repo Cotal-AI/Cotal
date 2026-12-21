@@ -18,10 +18,12 @@
  *  C2: attempt 1 cancelled, then sign-in 2 for the same app. Attempt 1's release file is written once attempt 2 has started;
  *      one second later `$HOME/.signed-in` is absent and attempt 2's request has not settled. Writing attempt 2's own release
  *      file (the control) settles it. COUNT `sign_in_late_after_cancel retry_settled=0 late_wrote=0 control_retry_settled=1`;
- *  C3: a stand-in service on the routing rig that sends no attempt and answers `agent-app-sign-in-cancel` with UNKNOWN_OP. No
- *      frame the bridge relays for that sign-in carries an attempt, and the bridge answers the cancel with UNKNOWN_OP. The
- *      control, the same rig answering `cancelled`, is relayed as `cancelled`. COUNT
- *      `sign_in_cancel_older relayed_attempt=0 cancel_code=UNKNOWN_OP control_reply=cancelled`;
+ *  C3: a stand-in service on the routing rig whose sign-in sends one `agent-app-progress` frame with a fixed line and no
+ *      attempt before its result, and that answers `agent-app-sign-in-cancel` with UNKNOWN_OP. The bridge relays that line once,
+ *      with no `attempt` key, and answers the cancel with UNKNOWN_OP. The controls, in the same cell: the same rig's sign-in sends
+ *      the same line with a 22-character attempt, and the bridge relays it with that attempt; the same rig answering
+ *      `cancelled` is relayed as `cancelled`. C3 stays one check, so the file's total stays 241. COUNT
+ *      `sign_in_cancel_older relayed_line=1 relayed_attempt=0 control_relayed_attempt=1 cancel_code=UNKNOWN_OP control_reply=cancelled`;
  *  C5: attempt 1 cancelled (`cancelled`), then attempt 2 started. A second cancel naming attempt 1, sent while attempt 2 runs,
  *      answers `cancelled` with attempt 1, and attempt 2's login is alive. The control in the same cell, a cancel naming
  *      attempt 2, answers `cancelled` with attempt 2, and its login is gone. COUNT
