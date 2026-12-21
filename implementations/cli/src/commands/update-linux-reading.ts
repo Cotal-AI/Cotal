@@ -68,8 +68,8 @@ export const LINUX_UPDATE_PAUSED =
 /**
  * How an administrator installs while installs are paused, by the automatic-install setting. With it off, `cotal update --self`
  * already starts the administrator unit. With it on, the update starts the plain unit, which the worker refuses while paused, so
- * the remedy names the unit the window's Install as administrator starts; the system asks for an administrator to start it. Unread,
- * the update starts nothing, and the same unit is named.
+ * the remedy names the unit the window's Install as administrator starts, which the package's polkit rule lets only an
+ * administrator start. Unread, the update starts nothing, and the same unit is named.
  */
 export const LINUX_UPDATE_ADMINISTRATOR_REMEDIES: Readonly<Record<"on" | "off" | "unknown", string>> = {
   off: "an administrator can install the update with `cotal update --self`",
@@ -157,9 +157,10 @@ export interface LinuxUpdateResult {
 const unconfirmed = (): LinuxUpdateResult => ({ outcome: "unknown", code: "OPERATION_UNKNOWN", message: LINUX_UPDATE_SENTENCES.unconfirmed! });
 const administratorRemedy = (pointers: LinuxUpdatePointers): string => LINUX_UPDATE_ADMINISTRATOR_REMEDIES[pointers.policy ?? "unknown"];
 /**
- * An installed run whose proof could not be read: it may have changed Cotal, so it stays unknown. A broken pointer is the worker's
- * reason to pause, said as the window says it (paused with automatic installs on, unconfirmed otherwise); an unreadable one claims
- * neither. Both name how an administrator installs, the one way the record is written again.
+ * An installed run no last-installed pointer proves (absent, naming another run, broken or unreadable): it may have changed Cotal,
+ * so it stays unknown. A broken pointer is a reason the worker pauses on, said as the window says it (paused with automatic
+ * installs on, unconfirmed otherwise); an unreadable one claims neither. Both, and only they, name how an administrator installs,
+ * which ends the pause if there is one.
  */
 const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => ({
   ...unconfirmed(),
@@ -170,8 +171,8 @@ const withVersion = (sentence: string, version: string | null): string => senten
 
 /**
  * The pointers read with a run: the run last-installed.json names, when one is read; whether that file is broken (present but not
- * one exact pointer, the worker's own reason to pause) or could not be read at all; and the automatic-install setting, which picks
- * the words and the way out while paused.
+ * one exact pointer, a reason the worker pauses on) or could not be read at all; and the automatic-install setting, which picks the
+ * words for a broken pointer and the administrator remedy.
  */
 export interface LinuxUpdatePointers {
   readonly lastInstalled?: string;

@@ -129,7 +129,7 @@ function runText(name: string): string | undefined {
 }
 
 /** The last-installed pointer as resultOf takes it: the run it names, or whether the file is broken or could not be read, with the
- *  automatic-install setting, which picks the words and the way out while installs are paused. */
+ *  automatic-install setting, which picks the words for a broken pointer and the administrator remedy. */
 function pointers(): LinuxUpdatePointers {
   const read = readPointer(join(STATE, "last-installed.json"));
   const policy = installPolicy(STATE);

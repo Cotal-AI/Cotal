@@ -35,13 +35,14 @@
  *      and the same file with a pointer naming it stays installed as a control;
  *  R13 the last-installed pointer read four ways, the window's split (linux_update_record.rs), through
  *      `update-linux-pointer.ts` readPointer(path, io?): real files for a valid pointer (names its run), no file (absent), a
- *      symbolic link to a valid pointer, a valid pointer padded past 4096 bytes and bytes that are not one pointer (each broken),
- *      and a read that fails, given through the read's file operations, never a file mode (unreadable, also as root). Control in
- *      the cell: the same failure given at open with ENOENT is absent, and with ELOOP broken;
+ *      symbolic link to a valid pointer, a valid pointer padded past 4096 bytes, bytes that are not one pointer, and a listening
+ *      socket, which cannot be opened (each broken), and an open or a read that fails on a regular file, given through the read's
+ *      file operations, never a file mode (unreadable, also as root). Controls in the cell: the same failure given at open with
+ *      ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
  *  R14 the result of an installed run whose pointer is broken or unreadable, and of a run refused unresolved: each stays as it
  *      was (unknown exit 3, or refused exit 2) and names how an administrator installs, by the setting: `cotal update --self` with
  *      automatic installs off, the administrator unit with systemctl otherwise. A broken pointer with automatic installs on says
- *      the window's paused sentence; with them off, and an unreadable pointer always, the unconfirmed sentence. Controls in the
+ *      the window's paused sentence; otherwise, and an unreadable pointer always, the unconfirmed sentence. Controls in the
  *      cell: a pointer naming the run is installed with no remedy, an absent one is unconfirmed with no remedy, and a check that
  *      found a newer version is unchanged by a broken pointer;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
@@ -51,6 +52,7 @@
  */
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { exitCode, type ErrorCode, type Outcome } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -80,7 +82,7 @@ interface UnitModule {
 type Reading = { readonly reading: string; readonly run?: string; readonly newest?: string };
 interface RunsModule { parseRunFile(name: string, text: string): Reading }
 type Pointers = { readonly lastInstalled?: string; readonly lastInstalledFile?: "broken" | "unreadable"; readonly policy?: "on" | "off" | "unknown" };
-interface PointerIo { open(path: string): number; isFile(fd: number): boolean; read(fd: number, buffer: Buffer): number; close(fd: number): void }
+interface PointerIo { open(path: string): number; isOther(path: string): boolean; isFile(fd: number): boolean; read(fd: number, buffer: Buffer): number; close(fd: number): void }
 interface PointerModule { readPointer(path: string, io?: PointerIo): { readonly reading: string; readonly run?: string } }
 interface ReadingModule {
   reconcileRun(file: unknown, unit: unknown): Reading;
@@ -103,7 +105,7 @@ const names = {
   r10: "the entry's unit pick equals the shared installMode rows, and only the administrator units may prompt",
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
-  r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes) or unreadable (a failed read)",
+  r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
   r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs, in the window's words",
 };
 
@@ -232,8 +234,12 @@ try {
       symlinkSync(join(dir, "valid.json"), join(dir, "link.json"));
       writeFileSync(join(dir, "oversize.json"), valid + " ".repeat(4097));
       writeFileSync(join(dir, "bytes.json"), '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"not a run id"}\n');
-      const failing = (failAt: "open" | "read", code: string): PointerIo => ({
+      // A socket at the path: open fails with ENXIO, so only what the path itself is tells it apart from a file that cannot be read.
+      const socket = createServer();
+      await new Promise<void>((done, fail) => { socket.once("error", fail); socket.listen(join(dir, "socket.json"), done); });
+      const failing = (failAt: "open" | "read", code: string, other = false): PointerIo => ({
         open: path => { if (failAt === "open") throw Object.assign(new Error(code), { code }); return Number(path.length > 0); },
+        isOther: () => other,
         isFile: () => true,
         read: () => { throw Object.assign(new Error(code), { code }); },
         close: () => undefined,
@@ -249,13 +255,16 @@ try {
         ["bytes", read("bytes.json"), "broken"],
         ["open_fails", read("valid.json", failing("open", "EACCES")), "unreadable"],
         ["read_fails", read("valid.json", failing("read", "EIO")), "unreadable"],
+        ["socket", read("socket.json"), "broken"],
         ["control_open_enoent", read("valid.json", failing("open", "ENOENT")), "absent"],
         ["control_open_eloop", read("valid.json", failing("open", "ELOOP")), "broken"],
+        ["control_open_fails_not_a_file", read("valid.json", failing("open", "ENXIO", true)), "broken"],
       ];
+      await new Promise<void>(done => socket.close(() => done()));
       const wrong = rows.filter(([, got, want]) => got?.reading !== want || (want === "names" && got.run !== run));
       console.log(`  COUNT pointer_reading rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
       if (!pointerModule) notReached(names.r13, "update-linux-pointer.ts does not load");
-      else cell(names.r13, rows.length === 9 && wrong.length === 0);
+      else cell(names.r13, rows.length === 11 && wrong.length === 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
