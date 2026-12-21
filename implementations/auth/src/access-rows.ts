@@ -1,7 +1,6 @@
 /**
  * The channel rows of SPEC 15.4 for one principal and action. Every decision is the evaluator's own:
- * a name is allowed when `decide` says so, a forbid applies through `forbidRules`, and who holds what
- * comes from the supplying selectors `holders` itself reads (access-grants.ts).
+ * a name or a region of names is allowed when `decide` says so, and a forbid applies through `forbidRules`.
  */
 import { channelInAllow, eventChannelPrincipal, patternCovers } from "@cotal-ai/core";
 import type { AccessAction, AccessDecision, AccessObject, AccessPrincipal, AccessQuery, ChannelRowSet } from "./access-evaluator.js";
