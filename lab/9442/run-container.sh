@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # LAB: run lab/9442/last-install.smoke.ts in one disposable node:24-bookworm container.
-# Usage: LAB_EXPECT=main|fix lab/9442/run-container.sh <built worktree> <output directory>
-#   LAB_EXPECT        which prediction table the suite checks: main (the default) or fix
+# Usage: LAB_EXPECT=main|fix|fix2 lab/9442/run-container.sh <built worktree> <output directory>
+#   LAB_EXPECT        which prediction table the suite checks: main (the default), fix or fix2
 #   <built worktree>  absolute host path to a worktree with installed dependencies and a built CLI (bin/dist/cotal.js)
 #   <output directory> host directory that receives the raw per-cell files, tally.txt and run.log
 # The worktree is mounted read-only at the same path. /var/lib/cotal-package-update is an empty tmpfs that root chowns to uid 1000.
 # The suite runs as uid 1000 with a private 0700 TMPDIR. The container has no network and is removed on exit.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { echo "usage: LAB_EXPECT=main|fix $0 <built worktree> <output directory>" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: LAB_EXPECT=main|fix|fix2 $0 <built worktree> <output directory>" >&2; exit 2; }
 expect=${LAB_EXPECT:-main}
-[[ $expect == main || $expect == fix ]] || { echo "LAB_EXPECT must be main or fix" >&2; exit 2; }
+[[ $expect == main || $expect == fix || $expect == fix2 ]] || { echo "LAB_EXPECT must be main, fix or fix2" >&2; exit 2; }
 tree=$(realpath -- "$1")
 mkdir -p -- "$2"
 out=$(realpath -- "$2")

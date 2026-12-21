@@ -1,7 +1,8 @@
 /**
  * LAB, not product and not gated: the repro for how `cotal update` reads the pause that last-install.json sets. Predictions:
- * lab/9442/PREDICTIONS.md (main), and lab/9442/PREDICTIONS-fix.md (the fix head), each committed before the suite that checks it.
- * LAB_EXPECT=main|fix picks the table; main is the default.
+ * lab/9442/PREDICTIONS.md (main), lab/9442/PREDICTIONS-fix.md (the fix head) and lab/9442/PREDICTIONS-fix2.md (the fold head, and
+ * every table's values for L5-L8), each committed before the suite that checks it. LAB_EXPECT=main|fix|fix2 picks the table; main
+ * is the default.
  *
  * The machinery is lab/9436/pointer.smoke.ts's, itself from bin/smoke/update-linux-package.smoke.ts: the real `cotal.js` of the
  * built CLI in a process of its own over a scratch package layout, with `systemctl` and npm stand-ins found first on PATH; the
@@ -20,7 +21,11 @@
  *  B2  last-install broken, last-installed P; `--check`, R ended none;
  *  B3  last-install broken, last-installed R; R ended installed;
  *  C1  control: both name R; R ended installed;
- *  C2  control: both name P; `--check`, R ended none.
+ *  C2  control: both name P; `--check`, R ended none;
+ *  L5  last-install U, last-installed P, and U's run file ended (failed at its install command); `--check`, R ended none;
+ *  L6  the same; `--check`, R ended newer-available;
+ *  L7  last-install U, last-installed P, and U's run file still running at install; `--check`, R ended none;
+ *  L8  the same; `--self`, R ended installed.
  * Each cell records the exit and nine booleans, each one exact text: unconfirmed, the worker's pause sentence, the app's paused
  * sentence, each administrator remedy in either of its two forms (a failure's, or the UPDATES_PAUSED warning's), the current, ready
  * and available sentences, and the warning's note. It checks them against the chosen table, and writes one raw file `<cell>.txt` to
@@ -42,9 +47,9 @@ if (!out) { console.log("  ✗ FAIL: LAB_OUT is not set"); process.exit(1); }
 mkdirSync(out, { recursive: true });
 if (!existsSync(join(repo, "bin/dist/cotal.js"))) { console.log("  ✗ FAIL: the CLI is not built"); process.exit(1); }
 
-const EXPECTED_CELLS = 9;
+const EXPECTED_CELLS = 13;
 const EXPECT = process.env.LAB_EXPECT ?? "main";
-if (EXPECT !== "main" && EXPECT !== "fix") { console.log("  ✗ FAIL: LAB_EXPECT is neither main nor fix"); process.exit(1); }
+if (EXPECT !== "main" && EXPECT !== "fix" && EXPECT !== "fix2") { console.log("  ✗ FAIL: LAB_EXPECT is neither main, fix nor fix2"); process.exit(1); }
 const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
@@ -166,11 +171,22 @@ const REFUSED = ended({ stage: "check", outcome: "refused", code: "unresolved", 
 const CHECK_NONE = ended({ mode: "check", stage: "check", outcome: "none", changed: "no", candidate: null, installedAfter: null });
 const CHECK_NEWER = ended({ mode: "check", stage: "check", outcome: "newer-available", changed: "no", installedAfter: null });
 const BROKEN = '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"not a run id"}\n';
+// U's own run file: ended after failing at its install command, or still running there. Both are valid run files.
+const U_ENDED = JSON.stringify({
+  kind: "cotal-linux-package-update-run", schema: 1, run: UNRESOLVED, mode: "install", started: 500, state: "ended", stage: "install",
+  outcome: "failed", code: "install", changed: "maybe", installedBefore: "0.206.0", candidate: "0.207.0", installedAfter: null, resolvedBy: null, ended: 600,
+});
+const U_RUNNING = JSON.stringify({
+  kind: "cotal-linux-package-update-run", schema: 1, run: UNRESOLVED, mode: "install", started: 500, state: "running", stage: "install",
+  outcome: null, code: null, changed: "maybe", installedBefore: "0.206.0", candidate: "0.207.0", installedAfter: null, resolvedBy: null, ended: null,
+});
 
 interface Cell {
   readonly key: string; readonly flag: "--self" | "--check"; readonly runFile: string;
   readonly lastInstall: string; readonly lastInstalled: string;
-  readonly expect: Readonly<Record<"main" | "fix", Flags & { readonly exit: number }>>;
+  /** U's own run file, written into runs/ before the start, when the cell has one. */
+  readonly unresolvedRun?: string;
+  readonly expect: Readonly<Record<"main" | "fix" | "fix2", Flags & { readonly exit: number }>>;
 }
 /** One row of a prediction table: exit, then unconfirmed, pause, paused, remedy_on, remedy_off, current, ready, available, note as
  *  0 or 1. */
@@ -178,26 +194,34 @@ const row = (exit: number, ...bits: readonly [number, number, number, number, nu
   exit, unconfirmed: bits[0] === 1, pause: bits[1] === 1, paused: bits[2] === 1, remedyOn: bits[3] === 1, remedyOff: bits[4] === 1,
   current: bits[5] === 1, ready: bits[6] === 1, available: bits[7] === 1, note: bits[8] === 1,
 });
-// PREDICTIONS.md (main, with note 0) and PREDICTIONS-fix.md (fix), row for row.
+// PREDICTIONS.md (main, with note 0), PREDICTIONS-fix.md (fix) and PREDICTIONS-fix2.md (fix2, and every table's L5-L8), row for row.
 const cells: readonly Cell[] = [
   { key: "L1", flag: "--self", runFile: INSTALLED, lastInstall: pointer(RUN), lastInstalled: pointer(PROVEN),
-    expect: { main: row(3, 1, 0, 0, 0, 0, 0, 0, 0, 0), fix: row(3, 0, 0, 1, 1, 0, 0, 0, 0, 0) } },
+    expect: { main: row(3, 1, 0, 0, 0, 0, 0, 0, 0, 0), fix: row(3, 0, 0, 1, 1, 0, 0, 0, 0, 0), fix2: row(3, 0, 0, 1, 1, 0, 0, 0, 0, 0) } },
   { key: "L2", flag: "--self", runFile: REFUSED, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN),
-    expect: { main: row(2, 0, 1, 0, 0, 0, 0, 0, 0, 0), fix: row(2, 0, 1, 0, 1, 0, 0, 0, 0, 0) } },
+    expect: { main: row(2, 0, 1, 0, 0, 0, 0, 0, 0, 0), fix: row(2, 0, 1, 0, 1, 0, 0, 0, 0, 0), fix2: row(2, 0, 1, 0, 1, 0, 0, 0, 0, 0) } },
   { key: "L3", flag: "--check", runFile: CHECK_NONE, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN),
-    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1) } },
+    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1), fix2: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0) } },
   { key: "L4", flag: "--check", runFile: CHECK_NEWER, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN),
-    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 0, 1, 0), fix: row(0, 0, 0, 0, 1, 0, 0, 0, 1, 1) } },
+    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 0, 1, 0), fix: row(0, 0, 0, 0, 1, 0, 0, 0, 1, 1), fix2: row(0, 0, 0, 0, 0, 0, 0, 0, 1, 0) } },
   { key: "B1", flag: "--self", runFile: REFUSED, lastInstall: BROKEN, lastInstalled: pointer(PROVEN),
-    expect: { main: row(2, 0, 1, 0, 0, 0, 0, 0, 0, 0), fix: row(2, 0, 1, 0, 1, 0, 0, 0, 0, 0) } },
+    expect: { main: row(2, 0, 1, 0, 0, 0, 0, 0, 0, 0), fix: row(2, 0, 1, 0, 1, 0, 0, 0, 0, 0), fix2: row(2, 0, 1, 0, 1, 0, 0, 0, 0, 0) } },
   { key: "B2", flag: "--check", runFile: CHECK_NONE, lastInstall: BROKEN, lastInstalled: pointer(PROVEN),
-    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1) } },
+    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1), fix2: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1) } },
   { key: "B3", flag: "--self", runFile: INSTALLED, lastInstall: BROKEN, lastInstalled: pointer(RUN),
-    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 0, 1, 0, 1) } },
+    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 0, 1, 0, 1), fix2: row(0, 0, 0, 0, 1, 0, 0, 1, 0, 1) } },
   { key: "C1", flag: "--self", runFile: INSTALLED, lastInstall: pointer(RUN), lastInstalled: pointer(RUN),
-    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0), fix: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0) } },
+    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0), fix: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0), fix2: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0) } },
   { key: "C2", flag: "--check", runFile: CHECK_NONE, lastInstall: pointer(PROVEN), lastInstalled: pointer(PROVEN),
-    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0) } },
+    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix2: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0) } },
+  { key: "L5", flag: "--check", runFile: CHECK_NONE, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN), unresolvedRun: U_ENDED,
+    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1), fix2: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1) } },
+  { key: "L6", flag: "--check", runFile: CHECK_NEWER, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN), unresolvedRun: U_ENDED,
+    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 0, 1, 0), fix: row(0, 0, 0, 0, 1, 0, 0, 0, 1, 1), fix2: row(0, 0, 0, 0, 1, 0, 0, 0, 1, 1) } },
+  { key: "L7", flag: "--check", runFile: CHECK_NONE, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN), unresolvedRun: U_RUNNING,
+    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1), fix2: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0) } },
+  { key: "L8", flag: "--self", runFile: INSTALLED, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN), unresolvedRun: U_RUNNING,
+    expect: { main: row(3, 1, 0, 0, 0, 0, 0, 0, 0, 0), fix: row(3, 0, 0, 1, 1, 0, 0, 0, 0, 0), fix2: row(3, 1, 0, 0, 0, 0, 0, 0, 0, 0) } },
 ];
 const KEYS = ["unconfirmed", "pause", "paused", "remedyOn", "remedyOff", "current", "ready", "available", "note"] as const;
 const LABELS: Readonly<Record<(typeof KEYS)[number], string>> = {
@@ -214,6 +238,7 @@ try {
     if (!owned) { notReached(c.key, "no empty, test-owned system updater state folder on this host"); raw(c.key, ["not-reached"]); tally.push(`${c.key} not-reached`); continue; }
     removeWritten();
     writeFileSync(own(LAST_INSTALL), c.lastInstall, { flag: "wx" });
+    if (c.unresolvedRun) writeFileSync(own(join(RUNS_DIRECTORY, `${UNRESOLVED}.json`)), c.unresolvedRun, { flag: "wx" });
     writeFileSync(own(LAST_INSTALLED), c.lastInstalled, { flag: "wx" });
     const got = run(c.flag, c.runFile, c.key);
     const lines = [`exit=${got.exit ?? "none"}`, ...KEYS.map(key => `${LABELS[key]}=${bit(got[key])}`)];
