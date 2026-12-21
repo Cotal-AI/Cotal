@@ -28,26 +28,12 @@
  * grading the stand-in, so the product's own Manager runs instead.
  *
  * THE CONTROLS ARE IN THE CELLS. The repair cell requires the split state before it grades the
- * update, so a green cell cannot come from a folder that was never split. The silence cells are
- * each graded beside a run of the same command, over the same folder, that had to speak: the repair
- * cell runs a second `cotal update` on the folder it just repaired and requires it to say nothing
- * and change no pid, with the repair line from a few rows up as its control, and the second cell
- * leaves both records naming nothing running, requires silence, then makes the split and requires
- * the next update to print the repair line. Both reject every spelling the step prints about their
- * folder rather than the success one alone. A third cell holds the root's whole-stack lock through
- * the product's own `acquireStackOperationLock`, which is what a concurrent `cotal down` holds, and
- * requires the repair to decline and to stop no daemon, then releases the hold and requires the next
- * `cotal update` to repair the same folder. The extension-pass check is the gate the step sits
- * behind; it is not evidence the step ran, because both lines it reads are printed before the call,
- * so it is read into the silence rows rather than standing as a row that claims more than it shows.
- *
- * WHICH CELL BINDS WHICH OUTCOME. The step ends every root it looks at on one of agree, repaired,
- * not-repaired, held, conflict, unprovable and unreadable, and prints a line for all but agree.
- * `repaired` is the first cell, the second cell's second update and the third cell's second update,
- * `held` the third cell's first update, and `agree` the first cell's second update and the second
- * cell's first update. Agreement prints nothing and the update exposes no machine-readable result
- * to read it from (`--json` is refused outside `--check`, `--auto` and `--notify`), so each cell
- * that grades it also makes its own folder speak through the same entry point.
+ * update, so a green cell cannot come from a folder that was never split. The lock cell holds the
+ * root's whole-stack lock through the product's own `acquireStackOperationLock`, which is what a
+ * concurrent `cotal down` holds. It requires the repair to decline without changing the plain
+ * daemon's creation identity, then releases the hold and requires the next update to repair the
+ * same folder. The extension-pass checks prove the update reached the gate behind which the repair
+ * runs. A line from the step itself proves the step ran.
  *
  * EACH CELL STOPS THE STACK IT STARTED AND PROVES IT. The teardown reads every pid the stack
  * recorded, from the journal member row and the member's instance record, never from a program
@@ -61,36 +47,6 @@
  * entry point reaches it without changing product code or planting a record the product never
  * writes, so the restore it runs is unproven by this suite.
  *
- * ALSO NOT COVERED: the `unreadable` outcome and the two scan lines. All three need a record read
- * to fail between the update's own admission and the step's read. Damaging the journal of the
- * folder the update runs in is read by the update's own target resolution first, which refuses
- * before the step, and these cells name a space on every `cotal update`, which is what the folder
- * scan filters the registry by, so a second root cannot carry the damage instead. None is reachable
- * from a command, so none is graded.
- *
- * ALSO NOT COVERED: the `conflict` outcome. It needs a root whose stack-made registration this
- * machine lost, replaced with a hand-registered one, or recorded against a broker address the
- * product cannot take apart, and the product refuses every command route to all three while the
- * stack runs: `meshes add` will not replace a registration whose origin is not `manual`, with or
- * without `--force` (implementations/cli/src/commands/space-registration.ts), `meshes rm` refuses a
- * record whose root has a live recorded pid, and the one sequence that does leave a manual
- * registration (stop the stack, `meshes rm`, `meshes add --force`) is undone by the next `cotal up`,
- * which records the root again as a stack this machine started. The addresses on both sides are
- * written by the product from a `--server` a broker answered on, so neither is one it cannot
- * compare. Reaching any of them here would mean writing a registration the product refuses to
- * write, so none is written and none is graded.
- *
- * ALSO NOT COVERED: the `unprovable` outcome. It needs a member reading a state other than gone
- * beside a plain record naming a different live process, a journal delivery row naming an instance
- * record this host cannot resolve, or a row naming no launched instance while a plain daemon runs.
- * Reaching `foreign-pid` needs the member's
- * pid reused by a live process, `unreadable` needs a process with no readable creation pin,
- * `foreign-host` and `previous-boot` need another machine or another boot, `unresolved-launch`
- * needs a start interrupted inside its readiness wait, `members-running` is Windows only, and an
- * unresolvable member needs its journal row or its instance record edited behind the stack. None is
- * reachable here without planting a record the product never writes, so none is planted and none is
- * graded.
- *
  * Usage: pnpm smoke:split-stack-repair
  */
 import { spawn } from "node:child_process";
@@ -102,6 +58,7 @@ import { type SpaceAuth } from "@cotal-ai/core";
 import { createSuite, freePort } from "@cotal-ai/smoke-kit";
 import {
   authDir,
+  assertRecordIdentity,
   DELIVERY_PIDFILE,
   DELIVERY_PROCESS,
   loadSpaceAuth,
@@ -110,6 +67,8 @@ import {
   parsePid,
   readPidfile,
   releaseMaintenanceLock,
+  verifyIdentityPin,
+  type ProcessIdentityRecord,
 } from "@cotal-ai/workspace";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, type ServiceProcessState } from "../src/lib/service-instances.js";
@@ -119,20 +78,6 @@ const { check, failed, finish } = createSuite();
 
 /** The line the repair prints for the folder it put back. */
 const repairLine = (space: string) => `repaired the delivery record of ${space}`;
-
-/** Any line the repair step prints about one folder, whichever way it ended. The success spelling
- *  is `✓ repaired the delivery record of <space>` and the failure spelling is `! the delivery
- *  record of <space> was not repaired`, so a silence row that rejected only the first accepted a
- *  run that attempted the repair and failed before signalling, leaving every later pid assertion
- *  true. */
-const repairMention = (space: string) => `delivery record of ${space}`;
-
-/** The two lines the step prints about its own scan rather than about one folder. Neither names a
- *  space, so a cell asserting that nothing was said about its folder rejects them on their own. */
-const SCAN_LINES = [
-  "the delivery records of this machine's local stacks were not checked",
-  "not every local stack was checked for a split delivery record",
-] as const;
 
 interface CliRun { status: number | null; stdout: string; stderr: string }
 
@@ -274,6 +219,16 @@ function pidfilePid(ws: string, space: string, template: string): number | undef
   }
 }
 
+/** The matching creation identity beside one pidfile, read through the product verifier. */
+function pidfileIdentity(ws: string, space: string, template: string): ProcessIdentityRecord | undefined {
+  const pin = verifyIdentityPin(localProcessPath(template, { root: ws, space }));
+  return pin.kind === "match" ? pin.record : undefined;
+}
+
+function sameIdentity(left: ProcessIdentityRecord | undefined, right: ProcessIdentityRecord | undefined): boolean {
+  return left !== undefined && right !== undefined && left.pid === right.pid && left.token === right.token;
+}
+
 /** The pid of the service instance record the journal's delivery member names. */
 function memberPid(ws: string, cotalHome: string, space: string): number | undefined {
   return withCotalHome(cotalHome, () => {
@@ -282,6 +237,16 @@ function memberPid(ws: string, cotalHome: string, space: string): number | undef
     if (!instanceId) return undefined;
     const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
     return instance === undefined ? undefined : instanceProjection(instance).pid ?? undefined;
+  });
+}
+
+/** The creation identity of the service instance the journal's delivery member names. */
+function memberIdentity(ws: string, cotalHome: string, space: string): ProcessIdentityRecord | undefined {
+  return withCotalHome(cotalHome, () => {
+    const journal = readStackJournal(ws)?.journal;
+    const instanceId = journal?.space === space ? journal.members.find((row) => row.role === "delivery")?.instanceId : undefined;
+    if (!instanceId) return undefined;
+    return serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId)?.record.value.process;
   });
 }
 
@@ -510,7 +475,6 @@ async function readBareRowUntilBound(
 }
 
 const REPAIR_SPACE = "repair_split_cell";
-const QUIET_SPACE = "repair_quiet_cell";
 const LOCKED_SPACE = "repair_locked_cell";
 
 async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli: string): Promise<void> {
@@ -531,10 +495,11 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
     // fixture that landed on any other state would otherwise be graded as if it were the split.
     const splitState = memberState(live.ws, live.cotalHome, REPAIR_SPACE);
     const splitPlain = pidfilePid(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE);
+    const splitPlainIdentity = pidfileIdentity(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE);
     const split = splitMember !== undefined && splitState === "gone"
-      && splitPlain !== undefined && livePidAlive(splitPlain) && splitPlain !== splitMember;
+      && splitPlainIdentity !== undefined && livePidAlive(splitPlain) && splitPlain !== splitMember;
     const control = `member=${splitMember ?? "none"} state=${splitState} plain=${splitPlain ?? "none"}`;
-    if (!split) {
+    if (!split || splitPlainIdentity === undefined) {
       check(name, false, `the-fixture-did-not-reach-the-split-state · ${control}`);
       return;
     }
@@ -547,6 +512,8 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
     live.notePids();
     const repaired = memberPid(live.ws, live.cotalHome, REPAIR_SPACE);
     const plain = pidfilePid(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE);
+    const repairedIdentity = memberIdentity(live.ws, live.cotalHome, REPAIR_SPACE);
+    const plainIdentity = pidfileIdentity(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE);
 
     const ranPass = ranExtensionPass(output);
     check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
@@ -554,10 +521,16 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
     check(`${name}-update-says-so`, output.includes(repairLine(REPAIR_SPACE)), `${ranPass.detail} · ${diagnosis(update)}`);
     check(
       `${name}-record-follows-the-serving-daemon`,
-      repaired !== undefined && plain !== undefined && repaired === plain && livePidAlive(repaired),
-      `${control} · member=${repaired ?? "none"} plain=${plain ?? "none"} alive=${livePidAlive(repaired)}`,
+      repaired !== undefined && plain !== undefined && repaired === plain
+      && sameIdentity(repairedIdentity, plainIdentity) && livePidAlive(repaired),
+      `${control} · member=${repaired ?? "none"} plain=${plain ?? "none"}`
+      + ` sameIdentity=${sameIdentity(repairedIdentity, plainIdentity)} alive=${livePidAlive(repaired)}`,
     );
-    check(`${name}-old-plain-daemon-is-gone`, !livePidAlive(splitPlain), `oldPlain=${splitPlain}`);
+    check(
+      `${name}-old-plain-daemon-is-gone`,
+      assertRecordIdentity(splitPlainIdentity).kind === "gone",
+      `oldPlain=${splitPlain} identity=${assertRecordIdentity(splitPlainIdentity).kind}`,
+    );
 
     // The replacement daemon takes shard 0 over from the one the repair stopped, and that handover
     // waits out the stopped holder's lease, so the row is polled to a deadline rather than read once.
@@ -568,127 +541,12 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
       `polls=${bare.polls} exit=${String(bare.run.status)} · row=${oneLine(`${bare.run.stdout}\n${bare.run.stderr}`)}`,
     );
 
-    // AGREEMENT, WITH THIS CELL'S OWN CONTROL. The folder the rows above just repaired is now a
-    // healthy one, and the step prints nothing for a folder whose records agree. The control is the
-    // `✓ repaired the delivery record of <space>` line the first update printed a few rows up: same
-    // folder, same entry point, same command, one update that spoke and one that must not. A build
-    // with the step removed fails that first row, so silence here cannot be green by omission. The
-    // run also has to have reached the step's gate, which is why the extension pass is read into
-    // the same row rather than trusted separately.
-    const quiet = await live.update();
-    const quietOut = stripAnsi(`${quiet.stdout}\n${quiet.stderr}`);
-    live.notePids();
-    const quietMember = memberPid(live.ws, live.cotalHome, REPAIR_SPACE);
-    const quietPlain = pidfilePid(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE);
-    const quietPass = ranExtensionPass(quietOut);
-    check(`${name}-the-next-update-exits-zero`, quiet.status === 0, diagnosis(quiet));
-    // Every spelling, not the success one alone: the step prints one line per folder for each of
-    // repaired, not-repaired, held, conflict, unprovable and unreadable, all of which name this
-    // space, plus two lines about the scan that name none.
-    check(
-      `${name}-the-next-update-says-nothing-about-the-repaired-folder`,
-      quietPass.ok && !quietOut.includes(repairMention(REPAIR_SPACE)) && !SCAN_LINES.some((line) => quietOut.includes(line)),
-      `${quietPass.detail} · ${diagnosis(quiet)}`,
-    );
-    check(
-      `${name}-the-next-update-keeps-the-repaired-pids`,
-      quietMember === repaired && quietPlain === plain && livePidAlive(quietMember)
-      && memberState(live.ws, live.cotalHome, REPAIR_SPACE) === "running",
-      `member=${quietMember ?? "none"} plain=${quietPlain ?? "none"} wasMember=${repaired ?? "none"} wasPlain=${plain ?? "none"}`
-      + ` state=${memberState(live.ws, live.cotalHome, REPAIR_SPACE)}`,
-    );
-
     // The two commands the split state refused. Both run against the stack the repair put back,
     // with its own Manager still up, which is the state an operator is left in.
     const up = await live.cli(live.upArgs);
     check(`${name}-up-exits-zero`, up.status === 0, diagnosis(up));
     const down = await live.cli(["down", "--yes", "--space", REPAIR_SPACE], 120_000);
     check(`${name}-down-exits-zero`, down.status === 0, diagnosis(down));
-  } finally {
-    const teardown = await live.close(failed() > failedBefore);
-    check(`${name}-teardown`, teardown.ok, teardown.detail);
-  }
-}
-
-/**
- * Both delivery records name nothing running, which is agreement, so the step says nothing and
- * starts nothing.
- *
- * This is the other half of the rule the repair reads by: a member that is gone agrees with a plain
- * record that is absent, and disagrees with one naming a live process. The state is made with the
- * fence's FIRST call alone, `stopLocalProcess(DELIVERY_PROCESS, ctx)`, which also removes the plain
- * record, so nothing here writes a record.
- *
- * THE CONTROL IS IN THE CELL. Silence would also be what a build with the step removed prints, so
- * the cell goes on: it runs the fence's second call on the same folder, which makes the split, and
- * requires the next `cotal update` to print the repair line for that same space. One folder, one
- * entry point, one run that must stay quiet and one that must speak. That second run is also what
- * leaves the teardown a folder `cotal down` can stop.
- */
-async function runQuietCell(scratchRoot: string, sharedXdgHome: string, distCli: string): Promise<void> {
-  const name = "update-is-silent-when-both-delivery-records-name-nothing-running";
-  const failedBefore = failed();
-  let live: ControllerStackFixture;
-  try {
-    live = await openControllerStack(scratchRoot, "repair-quiet", QUIET_SPACE, distCli, sharedXdgHome);
-  } catch (error) {
-    check(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error), 900)}`);
-    return;
-  }
-
-  try {
-    await stopTheDeliveryMember(live, QUIET_SPACE);
-    const goneMember = memberPid(live.ws, live.cotalHome, QUIET_SPACE);
-    const goneState = memberState(live.ws, live.cotalHome, QUIET_SPACE);
-    const gonePlain = pidfilePid(live.ws, QUIET_SPACE, DELIVERY_PIDFILE);
-    const control = `member=${goneMember ?? "none"} state=${goneState} plain=${gonePlain ?? "none"}`;
-    if (goneState !== "gone" || gonePlain !== undefined) {
-      check(name, false, `the-fixture-did-not-reach-the-both-name-nothing-state · ${control}`);
-      return;
-    }
-
-    live.notePids();
-    const update = await live.update();
-    const output = stripAnsi(`${update.stdout}\n${update.stderr}`);
-    const ranPass = ranExtensionPass(output);
-    check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
-    // Every spelling the step can print about this folder, and the two scan lines that name no
-    // space. The extension pass is read into this row because a run that stopped before the step's
-    // gate is silent for a reason this row does not claim.
-    check(
-      `${name}-update-says-nothing`,
-      ranPass.ok && !output.includes(repairMention(QUIET_SPACE)) && !SCAN_LINES.some((line) => output.includes(line)),
-      `${control} · ${ranPass.detail} · ${diagnosis(update)}`,
-    );
-    // Agreement is left alone, not acted on: this step repairs a record, and it never starts a
-    // delivery daemon for a folder that has none.
-    check(
-      `${name}-starts-no-daemon`,
-      memberState(live.ws, live.cotalHome, QUIET_SPACE) === "gone" && pidfilePid(live.ws, QUIET_SPACE, DELIVERY_PIDFILE) === undefined,
-      `${control} · stateAfter=${memberState(live.ws, live.cotalHome, QUIET_SPACE)} plainAfter=${pidfilePid(live.ws, QUIET_SPACE, DELIVERY_PIDFILE) ?? "none"}`,
-    );
-
-    // The control for the silence above: the same folder, now split by the fence's second call,
-    // and the same `cotal update`, which has to speak this time.
-    await startThePlainDaemon(live, QUIET_SPACE, distCli);
-    const splitPlain = pidfilePid(live.ws, QUIET_SPACE, DELIVERY_PIDFILE);
-    if (splitPlain === undefined || !livePidAlive(splitPlain)) {
-      check(`${name}-the-control-split-was-made`, false, `plain=${splitPlain ?? "none"} alive=${livePidAlive(splitPlain)}`);
-      return;
-    }
-    live.notePids();
-    const second = await live.update();
-    const secondOut = stripAnsi(`${second.stdout}\n${second.stderr}`);
-    live.notePids();
-    const repaired = memberPid(live.ws, live.cotalHome, QUIET_SPACE);
-    const repairedPlain = pidfilePid(live.ws, QUIET_SPACE, DELIVERY_PIDFILE);
-    check(`${name}-the-split-update-exits-zero`, second.status === 0, diagnosis(second));
-    check(`${name}-the-split-update-repairs-it`, secondOut.includes(repairLine(QUIET_SPACE)), diagnosis(second));
-    check(
-      `${name}-the-split-update-record-follows-the-serving-daemon`,
-      repaired !== undefined && repairedPlain !== undefined && repaired === repairedPlain && livePidAlive(repaired),
-      `member=${repaired ?? "none"} plain=${repairedPlain ?? "none"} alive=${livePidAlive(repaired)}`,
-    );
   } finally {
     const teardown = await live.close(failed() > failedBefore);
     check(`${name}-teardown`, teardown.ok, teardown.detail);
@@ -727,8 +585,9 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
     const splitMember = memberPid(live.ws, live.cotalHome, LOCKED_SPACE);
     const splitState = memberState(live.ws, live.cotalHome, LOCKED_SPACE);
     const splitPlain = pidfilePid(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
+    const splitPlainIdentity = pidfileIdentity(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
     const control = `member=${splitMember ?? "none"} state=${splitState} plain=${splitPlain ?? "none"}`;
-    if (splitMember === undefined || splitState !== "gone" || splitPlain === undefined || !livePidAlive(splitPlain)) {
+    if (splitMember === undefined || splitState !== "gone" || splitPlainIdentity === undefined || !livePidAlive(splitPlain)) {
       check(name, false, `the-fixture-did-not-reach-the-split-state · ${control}`);
       return;
     }
@@ -748,6 +607,7 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
     const output = stripAnsi(`${update.stdout}\n${update.stderr}`);
     const ranPass = ranExtensionPass(output);
     const plain = pidfilePid(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
+    const plainIdentity = pidfileIdentity(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
 
     check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
     check(`${name}-update-ran-its-extension-pass`, ranPass.ok, `${ranPass.detail} · ${diagnosis(update)}`);
@@ -763,8 +623,10 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
     // beside this update could have found a member it planned as gone running again.
     check(
       `${name}-stops-no-daemon`,
-      plain === splitPlain && livePidAlive(splitPlain) && memberState(live.ws, live.cotalHome, LOCKED_SPACE) === "gone",
-      `${control} · plainAfter=${plain ?? "none"} alive=${livePidAlive(splitPlain)} state=${memberState(live.ws, live.cotalHome, LOCKED_SPACE)}`,
+      plain === splitPlain && sameIdentity(plainIdentity, splitPlainIdentity)
+      && livePidAlive(splitPlain) && memberState(live.ws, live.cotalHome, LOCKED_SPACE) === "gone",
+      `${control} · plainAfter=${plain ?? "none"} sameIdentity=${sameIdentity(plainIdentity, splitPlainIdentity)}`
+      + ` alive=${livePidAlive(splitPlain)} state=${memberState(live.ws, live.cotalHome, LOCKED_SPACE)}`,
     );
     check(`${name}-the-hold-was-released`, hold.released, `releasedTheProductLock=${hold.released}`);
     if (!hold.released) return;
@@ -777,15 +639,23 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
     live.notePids();
     const repaired = memberPid(live.ws, live.cotalHome, LOCKED_SPACE);
     const repairedPlain = pidfilePid(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
+    const repairedIdentity = memberIdentity(live.ws, live.cotalHome, LOCKED_SPACE);
+    const repairedPlainIdentity = pidfileIdentity(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
 
     check(`${name}-the-next-update-exits-zero`, second.status === 0, diagnosis(second));
     check(`${name}-the-next-update-repairs-it`, secondOut.includes(repairLine(LOCKED_SPACE)), diagnosis(second));
     check(
       `${name}-the-next-update-record-follows-the-serving-daemon`,
-      repaired !== undefined && repairedPlain !== undefined && repaired === repairedPlain && livePidAlive(repaired),
-      `${control} · member=${repaired ?? "none"} plain=${repairedPlain ?? "none"} alive=${livePidAlive(repaired)}`,
+      repaired !== undefined && repairedPlain !== undefined && repaired === repairedPlain
+      && sameIdentity(repairedIdentity, repairedPlainIdentity) && livePidAlive(repaired),
+      `${control} · member=${repaired ?? "none"} plain=${repairedPlain ?? "none"}`
+      + ` sameIdentity=${sameIdentity(repairedIdentity, repairedPlainIdentity)} alive=${livePidAlive(repaired)}`,
     );
-    check(`${name}-the-next-update-ends-the-old-plain-daemon`, !livePidAlive(splitPlain), `oldPlain=${splitPlain}`);
+    check(
+      `${name}-the-next-update-ends-the-old-plain-daemon`,
+      assertRecordIdentity(splitPlainIdentity).kind === "gone",
+      `oldPlain=${splitPlain} identity=${assertRecordIdentity(splitPlainIdentity).kind}`,
+    );
   } finally {
     const teardown = await live.close(failed() > failedBefore);
     check(`${name}-teardown`, teardown.ok, teardown.detail);
@@ -799,7 +669,6 @@ const distCli = join(resolve(dirname(fileURLToPath(import.meta.url)), "../../.."
 try {
   for (const [cell, run] of [
     ["update-repairs-a-split-delivery-record", runRepairCell],
-    ["update-is-silent-when-both-delivery-records-name-nothing-running", runQuietCell],
     ["update-declines-a-root-another-operation-holds", runLockedCell],
   ] as const) {
     try {

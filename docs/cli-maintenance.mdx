@@ -82,13 +82,10 @@ If the wait expires, `cotal update --check` reports a waiting restore. The next 
 attempt or daemon start continues the restore. A damaged installation that cannot be restored still
 reports that repair is needed.
 
-On Linux and macOS, a `cotal update` that runs its reconcile pass also repairs a folder whose two
-delivery records disagree. An earlier release could leave the stack's delivery member naming a
-process that is gone while a plain delivery daemon under the same folder served, and in that state
-`cotal up` and `cotal down` both refuse. The update stops that plain daemon, starts the stack's own
-delivery member again through the service controller, and prints `repaired the delivery record of
-<space>`, with the new PID when the start recorded one. A folder whose records agree is left alone
-and the update says nothing about it. The repair never changes the update's outcome or its exit code.
+On Linux and macOS, a `cotal update` that runs its reconcile pass can repair a folder an earlier
+release left split. In that state, the stack's delivery member names a process that is gone while a
+plain delivery daemon under the same folder serves. `cotal up` and `cotal down` both refuse. The
+update stops the plain daemon and starts the stack's delivery member through the service controller.
 
 Two paths through `cotal update` return before the reconcile pass, so they run no repair. Windows
 returns before it, and the release that made this state never ran on Windows, so no folder there
@@ -98,35 +95,31 @@ off that path so a background timer never stops or starts a delivery daemon. A r
 `No connector reconciliation was run.` ran no repair either. Running `cotal update` in the folder
 reaches the reconcile pass.
 
-Every folder the update looks at ends on one of seven results, and it prints a line for all of them
-but the first:
+The step can print three lines:
 
-- the two records agree, which is the only silent one
-- the record was repaired, with the new PID
-- it was not repaired, with the reason and whether a delivery daemon runs for that folder now
-- another whole-stack operation holds that folder, so nothing there was stopped
-- the records disagree in a way the update cannot resolve, so nothing there was stopped: one of
-  them names a process this machine cannot account for, the stack journal names a delivery member
-  whose record is not there, or it records a member that was never launched while a plain delivery
-  daemon runs
-- nothing authorizes a repair there, so nothing there was stopped: the folder holds a controller
-  stack this machine has no stack registration for, or that registration names a different broker,
-  or one of the two broker addresses is not one the update can compare
-- the folder's records could not be read
+- `✓ repaired the delivery record of <space> (pid <pid>)`. The PID is omitted when the start did
+  not record one.
+- ``! the delivery record of <space> was not repaired: <reason>. <delivery-state> To repair it
+  yourself, stop the delivery daemon and run `cotal up`.`` after it tried the repair. The delivery
+  state says `The delivery daemon runs as a plain process.` or `No delivery daemon runs.`
+- ``! the delivery record of <space> was not repaired: <reason>. No delivery daemon was stopped. To
+  repair it yourself, stop the delivery daemon and run `cotal up`.`` when another whole-stack
+  operation holds the root's lock.
 
-The update reports its own scan too, when it could not read every local stack. So when an update ran
-its reconcile pass, silence from this step means the folder's two delivery records agree, and
-nothing else.
+Any other state is left as it was and this step says nothing about it. Run `cotal up` or `cotal
+down` in that folder to report what is wrong there. The repair never changes the update's outcome
+or exit code.
 
 The repair holds the root's whole-stack lock while it stops the daemon and starts the member, so it
 never runs beside `cotal up`, `cotal down` or a restore on the same folder. It repairs a folder only
 where this machine's own registration for it is the one the stack made and names the same broker the
 folder's stack journal saved. A hand-registered or discovered registration never authorizes a stop.
-Both the records and that registration are read
-again under the lock, and only what that read returns is acted on, so a registration withdrawn while
-the update waited for the lock leaves the folder alone. A broker address the update cannot take
-apart matches nothing. A `cotal update` given `--creds` names one mesh by its credential file and
-repairs no registered local folder.
+The stack member must resolve to a process that is gone, and the plain record's creation pin must
+match its live process. A mismatched, torn or unreadable pin is left alone. Both records and the
+registration are read again under the lock. Only a second split and authorized reading is acted on,
+so a registration withdrawn while the update waited leaves the folder alone. A broker address the
+update cannot take apart matches nothing. A `cotal update` given `--creds` names one mesh by its
+credential file and repairs no registered local folder.
 
 ## Updating the installation
 

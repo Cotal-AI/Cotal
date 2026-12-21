@@ -60,8 +60,7 @@ function isOwnManager(manager: UpdateManager): manager is OwnUpdateManager {
 }
 
 /** What one local-root selection observed. `unreadable` means the census did not complete, so the
- *  empty list is not evidence that this installation runs no local Manager, and a caller that acts
- *  on local roots says so rather than reporting the silence of a folder whose records agree. */
+ *  empty list is not evidence that this installation runs no local Manager. */
 export interface OwnManagerSelection {
   readonly managers: OwnUpdateManager[];
   readonly census: "read" | "unreadable";
