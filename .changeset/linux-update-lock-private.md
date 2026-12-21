@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-On Linux, other users on the computer can no longer stall the app's system updater by holding its install lock: only root can open the lock file now, and an existing lock file is narrowed the next time the updater runs.
+On Linux, only root can open the app's system updater install lock now, so other users on the computer can no longer hold it to stall updates. An existing lock file is narrowed the next time the updater runs. Someone who already had it open before then can keep holding it until they close it or the computer restarts.
