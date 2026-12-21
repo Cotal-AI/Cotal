@@ -102,6 +102,13 @@ fn phase_view(phase: &'static str, version: Option<String>, reason: Option<&str>
 /// the proven one is unconfirmed, whatever ran after it; otherwise the single newest run says what was last seen. Nothing
 /// unknown reads as installed, ready, current or available, and the legacy files are not read.
 fn record_view(state: &Path, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
+    // The worker pauses when either pointer file does not read as one pointer, trusting neither, and only the administrator's
+    // install passes, so the window says paused and offers it. A pointer that reads but names a run that does not is unreadable.
+    if ["last-install.json", "last-installed.json"].iter().any(|name| matches!(read_pointer(&state.join(name)), Pointer::Unreadable)) {
+        let mut view = phase_view("unconfirmed", None, None);
+        view.unresolved = Some(true);
+        return view;
+    }
     let Ok(proven) = last_installed(state) else { return unreadable() };
     let pending = match read_pointer(&state.join("last-install.json")) {
         Pointer::Absent => None,

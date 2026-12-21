@@ -127,6 +127,10 @@ pub fn apply_request(phase: &str, policy: Policy) -> Option<&'static str> {
     match apply_action(phase) { ApplyAction::Install => install_mode(policy), ApplyAction::Nothing => None }
 }
 
+/// Whether Install as administrator starts the administrator install: only while the updater's own view says installs are
+/// paused. Otherwise the command answers that view and starts nothing.
+pub fn resolve_starts(view: &UpdateView) -> bool { view.phase == "unconfirmed" && view.unresolved == Some(true) }
+
 /// Why a request to the system updater did not succeed, closed. The window reads only the word it maps to.
 pub enum RequestError { Unpackaged, Unsupported(&'static str), Spawn, Exit, Lost }
 

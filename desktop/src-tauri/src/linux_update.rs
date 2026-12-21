@@ -1,6 +1,6 @@
 use crate::{update_receipt::Receipt, updater::UpdateView};
 use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_reason, support_word, RequestError, ReceiptRevision};
-pub use crate::linux_update_decide::{apply_request, check_result, check_skips};
+pub use crate::linux_update_decide::{apply_request, check_result, check_skips, resolve_starts};
 use crate::linux_update_decide::{Policy, Schedule};
 use crate::linux_update_read::{read_applied, read_policy, read_view};
 use crate::linux_update_record::UnitAnswer;

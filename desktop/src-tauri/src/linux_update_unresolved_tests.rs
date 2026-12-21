@@ -135,6 +135,18 @@ fn a_pointer_file_that_does_not_read_is_unresolved_whichever_pointer_it_is() {
     assert_eq!((live.phase, unresolved(&live)), ("installing", None), "control: a pending install whose unit is running");
 }
 
+/// Install as administrator starts the administrator install only while the updater's own view says installs are paused.
+#[test]
+fn the_resolve_command_starts_the_administrator_install_only_while_installs_are_paused() {
+    let paused = { let mut view = UpdateView::disabled(); view.phase = "unconfirmed"; view.unresolved = Some(true); view };
+    assert!(crate::linux_update_decide::resolve_starts(&paused), "control: paused");
+    for phase in ["idle", "current", "available", "installing", "failed", "unconfirmed", "unconfigured"] {
+        let mut view = UpdateView::disabled();
+        view.phase = phase;
+        assert!(!crate::linux_update_decide::resolve_starts(&view), "{phase} starts nothing");
+    }
+}
+
 /// The window's way out of the pause asks the system updater for one thing only: the administrator install, which always
 /// asks for an administrator. The command is compiled only into the Linux desktop build, which tests do not build, so its
 /// declaration is read from the source: it takes nothing from the window but the app handle, and names no mode but
