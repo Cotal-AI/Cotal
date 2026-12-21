@@ -187,7 +187,8 @@ const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
  * under its lock, so while B is still running that mismatch is an install in progress, not a pause: with B running, or its file
  * absent or not a run, nothing is said. pointers() reads last-installed after it has seen B ended, so a pair read across one
  * install's two writes cannot be taken for a pause, except in the moment after the worker records B ended and before it writes
- * last-installed. A pointer the command could not read says nothing either way.
+ * last-installed. pointers() then reads last-install again and, when a later run wrote it between the reads, gives B's run as
+ * "none", so a pair from two different moments says nothing either. A pointer the command could not read says nothing either way.
  */
 export function pausedBy(pointers: LinuxUpdatePointers): boolean {
   const install = pointers.lastInstall ?? { reading: "absent" }, installed = pointers.lastInstalled;
