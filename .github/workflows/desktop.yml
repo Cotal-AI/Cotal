@@ -1579,6 +1579,7 @@ jobs:
           sudo podman run -d --name proof --systemd=always \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" -v "$(dirname "$node_bin"):$(dirname "$node_bin"):ro" \
             cotal-proof-fedora
+          sudo timeout 60 podman exec proof sh -c 'until [ -S /run/systemd/private ]; do sleep 0.1; done' || { echo "the container's systemd did not start" >&2; exit 1; }
           state=$(sudo timeout 180 podman exec proof systemctl is-system-running --wait || true)
           [[ $state == running || $state == degraded ]] || { echo "the container's systemd did not start" >&2; exit 1; }
           sudo podman exec proof loginctl enable-linger "$USER"
