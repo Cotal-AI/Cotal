@@ -76,6 +76,18 @@ class FakeClient extends EventEmitter {
   infoModel = "claude-haiku-5-5";
   infoBusy = false;
   readonly infoAsked: string[] = [];
+  /** `info` gets no answer: the request rejects with this error. */
+  infoFails?: Error;
+  /** `info` answers this instead, as another error Jcode or the bridge could send. */
+  infoReply?: Record<string, unknown>;
+  /** Holds the next `info` until `releaseInfo` answers it. */
+  holdNextInfo = false;
+  private heldInfo?: (reply: Record<string, unknown>) => void;
+  releaseInfo(reply: Record<string, unknown>): void {
+    const answer = this.heldInfo;
+    this.heldInfo = undefined;
+    answer?.(reply);
+  }
   /** The request-id observer `registerSteerReplies` keeps for this client, as `connectSteerClient`'s
    *  transport fills it: each written request reports its id here. */
   readonly replies: { capture?: (id: number) => void; late: Map<number, (reply: unknown) => void> } = { late: new Map() };
@@ -115,6 +127,12 @@ class FakeClient extends EventEmitter {
     }
     if (req.req === "runtime_command") {
       this.infoAsked.push(`${req.session_id}:${req.command}`);
+      if (this.infoFails) throw this.infoFails;
+      if (this.holdNextInfo) {
+        this.holdNextInfo = false;
+        return new Promise<Record<string, unknown>>((resolve) => { this.heldInfo = resolve; });
+      }
+      if (this.infoReply) return this.infoReply;
       if (this.infoBusy) return { v: 1, ev: "error", code: "internal", message: "Session is busy. Retry this runtime command after the current turn." };
       // As Jcode 0.99.0 answered it (out/R2-jcode-native.jsonl), trimmed to the fields read.
       return { v: 1, ev: "runtime_command_result", session_id: req.session_id, command: req.command, data: { context_window: this.contextWindow, model: this.infoModel, provider: "cliproxy" }, message: "{}" };
@@ -2114,6 +2132,170 @@ console.log("a busy state that rests only on a late echo, and a native turn that
   s.client.sent.at(-1)?.finish();
   await tick();
   s.stop();
+}
+
+console.log("only Jcode's own refusal keeps an inferred busy state, no answer frees nothing, and a newer echo starts a fresh wait");
+// Waits on the probe's schedule: the first `info` 1.5 s after the echo, then 3 s after that.
+const probes = (s: ReturnType<typeof seat>) => s.client.infoAsked.filter((x) => x === `${SESSION}:info`).length;
+const waitProbes = async (s: ReturnType<typeof seat>, n: number) => {
+  for (let waited = 0; waited < 6_000 && probes(s) < n; waited += 50) await tick(50);
+  await tick(60);
+};
+{
+  // An `info` that times out is no answer: the owner prompt stays queued, and the connection is
+  // retired as a lost reply. Control, in the same seat: Jcode's next answer that no turn holds the
+  // session frees it.
+  const s = seat();
+  try {
+    s.hostState.briefed = true;
+    const lost: unknown[] = [];
+    s.hostState.replyLost = (client) => { lost.push(client); };
+    s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
+    s.frame("session_status", { status: "busy" });
+    s.frame("turn_done", { success: true });
+    s.frame("peer_user_message", { content: "native prompt" });
+    s.queue({ text: "owner words", images: [] });
+    void s.drive();
+    await waitProbes(s, 1);
+    check("an `info` that times out keeps the owner prompt queued: nothing sent, the seat still busy",
+      probes(s) === 1 && s.client.sent.length === 0 && s.outcomes.length === 0 && s.hostState.turnActive,
+      { probes: probes(s), sent: s.client.sent.map((x) => x.content), outcomes: s.outcomes });
+    check("and the timed-out `info` is a reply lost on this connection", lost.length === 1 && lost[0] === s.client, lost.length);
+    s.client.infoFails = undefined;
+    await waitProbes(s, 2);
+    check("control: the next `info`, answered with no turn holding the session, sends the owner prompt once, then started",
+      s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]',
+      { probes: probes(s), outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+    s.client.sent[0]?.finish();
+    await tick();
+  } finally {
+    s.stop();
+  }
+}
+{
+  // Control first: Jcode's refusal of the session lock keeps the state. Then another error, which is
+  // an answer that no turn holds the session, frees it.
+  const s = seat();
+  try {
+    s.hostState.briefed = true;
+    s.client.infoBusy = true;
+    s.frame("session_status", { status: "busy" });
+    s.frame("turn_done", { success: true });
+    s.frame("peer_user_message", { content: "native prompt" });
+    s.queue({ text: "owner words", images: [] });
+    void s.drive();
+    await waitProbes(s, 1);
+    check("control: Jcode's refusal of the session lock keeps the owner prompt queued",
+      probes(s) === 1 && s.client.sent.length === 0 && s.hostState.turnActive, { probes: probes(s), sent: s.client.sent.map((x) => x.content) });
+    s.client.infoReply = { v: 1, ev: "error", code: "internal", message: "session is not busy" };
+    await waitProbes(s, 2);
+    check("another error from `info`, though its text says busy, frees the seat: the owner prompt is sent once, then started",
+      s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]',
+      { probes: probes(s), outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+    s.client.sent[0]?.finish();
+    await tick();
+  } finally {
+    s.stop();
+  }
+}
+{
+  // Echo A's `info` is out when echo B arrives; then A's answer says no turn holds the session. It
+  // answers A's wait, not B's, so the owner prompt still waits.
+  const s = seat();
+  try {
+    s.hostState.briefed = true;
+    s.client.holdNextInfo = true;
+    s.frame("session_status", { status: "busy" });
+    s.frame("turn_done", { success: true });
+    s.frame("peer_user_message", { content: "native prompt A" });
+    s.queue({ text: "owner words", images: [] });
+    void s.drive();
+    await waitProbes(s, 1);
+    s.frame("peer_user_message", { content: "native prompt B" });
+    s.client.infoBusy = true;
+    s.client.releaseInfo({ v: 1, ev: "runtime_command_result", session_id: SESSION, command: "info", data: {}, message: "{}" });
+    await tick(60);
+    check("an answer to an earlier echo's `info` does not free a newer echo's wait: the owner prompt waits, unsent",
+      s.client.sent.length === 0 && s.outcomes.length === 0 && s.hostState.turnActive, { sent: s.client.sent.map((x) => x.content), outcomes: s.outcomes });
+    s.frame("turn_done", { success: true });
+    await tick(60);
+    s.client.sent[0]?.finish();
+    await tick();
+  } finally {
+    s.stop();
+  }
+}
+{
+  // Control: with no newer echo, the same answer frees the seat.
+  const s = seat();
+  try {
+    s.hostState.briefed = true;
+    s.client.holdNextInfo = true;
+    s.frame("session_status", { status: "busy" });
+    s.frame("turn_done", { success: true });
+    s.frame("peer_user_message", { content: "native prompt A" });
+    s.queue({ text: "owner words", images: [] });
+    void s.drive();
+    await waitProbes(s, 1);
+    s.client.releaseInfo({ v: 1, ev: "runtime_command_result", session_id: SESSION, command: "info", data: {}, message: "{}" });
+    await tick(60);
+    check("control: with no newer echo, that answer sends the owner prompt once, then started",
+      s.client.sent.length === 1 && s.client.sent[0]!.content.endsWith("owner words") && JSON.stringify(s.outcomes) === '["started"]',
+      { outcomes: s.outcomes, sent: s.client.sent.map((x) => x.content) });
+    s.client.sent[0]?.finish();
+    await tick();
+  } finally {
+    s.stop();
+  }
+}
+
+console.log("a native turn whose end Jcode's bridge dropped after a refused `info` is settled as an end of unknown outcome");
+{
+  // Jcode refuses the probe while the native turn holding P runs, which clears the bridge's record of
+  // that turn; the turn then ends with no turn_done. Jcode's later answer that no turn holds the
+  // session is that turn's end: P goes back unacked, and the run closes as unknown.
+  const s = seat();
+  try {
+    s.hostState.briefed = true;
+    s.dm("P");
+    s.frame("peer_user_message", { content: "native prompt" });
+    s.accept("P");
+    s.client.infoBusy = true;
+    await waitProbes(s, 1);
+    s.client.infoBusy = false;
+    await waitProbes(s, 2);
+    check("the turn's later 'no turn holds the session' releases P unacked and closes its run as an unseen end",
+      s.releasedKeys.includes("P") && !s.acked.includes("P") && s.hostState.native.ids.length === 0 &&
+        s.closes.includes("error: Jcode's terminal turn ended without a turn end this seat could see."),
+      { released: s.releasedKeys, acked: s.acked, closes: s.closes, probes: probes(s) });
+    for (const x of s.client.sent) x.finish();
+    await tick();
+  } finally {
+    s.stop();
+  }
+}
+{
+  // Control: the same refusal, then the turn's own turn_done: P is acked at that clean end, and no
+  // unseen end follows.
+  const s = seat();
+  try {
+    s.hostState.briefed = true;
+    s.dm("P");
+    s.frame("peer_user_message", { content: "native prompt" });
+    s.accept("P");
+    s.client.infoBusy = true;
+    await waitProbes(s, 1);
+    s.client.infoBusy = false;
+    s.frame("turn_done", { success: true });
+    await tick(3_200);
+    check("control: with its turn_done, P is acked once at that clean end, and no unseen end is recorded",
+      s.acked.filter((k) => k === "P").length === 1 && !s.closes.some((c) => c.includes("without a turn end")),
+      { released: s.releasedKeys, acked: s.acked, closes: s.closes, probes: probes(s) });
+    for (const x of s.client.sent) x.finish();
+    await tick();
+  } finally {
+    s.stop();
+  }
 }
 
 console.log(`\n${failed === 0 ? "JCODE-ENDPOINT SMOKE OK" : "JCODE-ENDPOINT SMOKE FAILED"}  (${passed} passed, ${failed} failed)`);

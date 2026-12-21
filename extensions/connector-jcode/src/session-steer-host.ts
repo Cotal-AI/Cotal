@@ -130,9 +130,9 @@ export function steerGate(host: GateHost, agent: Pick<MeshAgent, "releaseInFligh
   };
 }
 
-/** A session steer released with no reply retires its connection, as a lapsed acknowledgement does:
- *  the API connection is replaced over the same owned bridge and native session, and stays suspect
- *  until then, so the late reply cannot reach a later run. */
+/** A session steer released with no reply, or a busy probe's `info` that timed out, retires its
+ *  connection, as a lapsed acknowledgement does: the API connection is replaced over the same owned
+ *  bridge and native session, and stays suspect until then, so the late reply cannot reach a later run. */
 export function retireOnLostReply(
   host: ReplyHost,
   recover: (lost: JcodeClient, preserveInstance: boolean) => Promise<void>,
@@ -145,7 +145,7 @@ export function retireOnLostReply(
     // After the one recovery is spent, that client is not trusted for `run()`: the seat
     // ends, as a second bridge close does, and its private tree stops like every other seat exit.
     if (host.bridgeRecoveryUsed) {
-      writeJcodeDiagnostic("[cotal-jcode] a session steer's reply was lost after the one connection recovery; ending the seat as a second bridge close does\n");
+      writeJcodeDiagnostic("[cotal-jcode] a request's reply was lost after the one connection recovery; ending the seat as a second bridge close does\n");
       void end();
       return;
     }

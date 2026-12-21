@@ -12,22 +12,52 @@ import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
  *  `success` and `stop_reason`. */
 type TurnDone = { session_id: string; success?: boolean; stop_reason?: unknown };
 
+/** The phases Jcode's bridge counts as active. */
+function isActivePhase(phase: unknown): boolean {
+  return phase === "authenticating" || phase === "connecting" || phase === "sending request" ||
+    phase === "waiting for response" || phase === "streaming" ||
+    (typeof phase === "string" && phase.startsWith("retrying ("));
+}
+
+/** A native turn's error at its end: an error or a stop Jcode reported for it, or `success` false. */
+function nativeTurnError(
+  event: TurnDone,
+  tuiTurnError: { sessionId: string; error: Error } | undefined,
+  nativeStop: { sessionId: string; reason: string } | undefined,
+): Error | undefined {
+  const failure = tuiTurnError?.sessionId === event.session_id ? tuiTurnError.error : undefined;
+  const stop = nativeStop?.sessionId === event.session_id ? nativeStop.reason : event.success === false ? String(event.stop_reason ?? "unknown") : undefined;
+  return failure ?? (stop === undefined ? undefined : new Error(`Jcode reported that the terminal turn stopped: ${stop}.`));
+}
+
+/** The native turn that held the session ended after Jcode's bridge had dropped its record of that
+ *  turn, so no turn_done came: its deliveries go back, and its run closes as an end of unknown outcome. */
+function endUnseenNativeTurn(hostState: HostTurnState, deps: Pick<HostTurnDeps, "agent" | "closeEventRun" | "releaseUnansweredSteers" | "handovers">): void {
+  deps.closeEventRun(new Error("Jcode's terminal turn ended without a turn end this seat could see."));
+  settleNative(hostState, deps.agent, "release");
+  deps.handovers.terminal();
+  deps.releaseUnansweredSteers();
+}
+
 export function watchTurnEvents(
   connected: JcodeClient,
   hostState: HostTurnState,
   deps: Pick<HostTurnDeps, "agent" | "closeEventRun" | "relayTurnCondition" | "finishHostIdleTurn" | "publishInboundHealth" | "releaseUnansweredSteers" | "handovers">,
 ): void {
   const { agent, closeEventRun, relayTurnCondition, finishHostIdleTurn, publishInboundHealth, releaseUnansweredSteers, handovers } = deps;
-  const inference = followInferredBusy(connected, hostState, deps);
+  const inference = followInferredBusy(connected, hostState, deps, () => {
+    endUnseenNativeTurn(hostState, deps);
+    tuiTurnError = nativeStop = undefined;
+  });
   let tuiTurnError: { sessionId: string; error: Error } | undefined;
   // Any stop Jcode reported for the native turn, whatever its reason: such a turn did not end cleanly.
   let nativeStop: { sessionId: string; reason: string } | undefined;
   // A host send Jcode refused as busy: the turn that holds the session outlives that send's turn_done.
   let busyRefused = false;
-  // A native turn known only from a frame with no turn identity, which Jcode must confirm or end.
+  // A native turn known only from a frame with no turn identity, which Jcode must confirm or end. Each
+  // such frame is newer activity, so it starts a fresh wait even when a native turn is already known.
   const inferBusy = (): void => {
-    if (hostState.nativeTurn === true) return;
-    busy();
+    if (hostState.nativeTurn !== true) busy();
     inference.inferred();
   };
   const busy = (): void => {
@@ -55,8 +85,9 @@ export function watchTurnEvents(
     // Jcode's bridge turns the daemon's subscribe notice into `attached`, apart from the attach
     // reply and in either order with it. It says nothing about a turn.
     if (event.status === "attached") return;
-    if (event.status === "idle") idle();
-    else busy();
+    if (event.status === "idle") return idle();
+    inference.restored();
+    busy();
   });
   // The terminal can start a provider request without a session_status. Use the phases
   // Jcode's bridge counts as active so an owner's run cannot take the terminal's turn_done. The
@@ -67,10 +98,8 @@ export function watchTurnEvents(
   connected.on("connection_phase", (event: AnyApiEvent) => {
     if (event.ev !== "connection_phase" || !hostState.sessionId || event.session_id !== hostState.sessionId ||
         connected !== hostState.client || hostState.hostTurnOpen === true) return;
-    const phase = event.phase;
-    if (!(phase === "authenticating" || phase === "connecting" || phase === "sending request" ||
-        phase === "waiting for response" || phase === "streaming" ||
-        (typeof phase === "string" && phase.startsWith("retrying (")))) return;
+    if (!isActivePhase(event.phase)) return;
+    inference.restored();
     if (hostState.nativeTurn === true) inference.confirmed();
     else busy();
   });
@@ -109,6 +138,7 @@ export function watchTurnEvents(
     // (server/client_processing.rs:220-227 at the tag), as one a steer started on its receipt can.
     else if (isJcodeBusyRefusal(error)) {
       busyRefused = true;
+      inference.refused();
       inferBusy();
     }
     if (hostState.driving) return;
@@ -120,9 +150,8 @@ export function watchTurnEvents(
   /** A native turn's end settles its own deliveries now, before any later turn's frame. Acked only
    *  on a clean end: no stop or error seen, and `success` true where Jcode sends it. */
   const endNativeTurn = (event: TurnDone): void => {
-    const failure = tuiTurnError?.sessionId === event.session_id ? tuiTurnError.error : undefined;
-    const stop = nativeStop?.sessionId === event.session_id ? nativeStop.reason : event.success === false ? String(event.stop_reason ?? "unknown") : undefined;
-    const error = failure ?? (stop === undefined ? undefined : new Error(`Jcode reported that the terminal turn stopped: ${stop}.`));
+    inference.ended();
+    const error = nativeTurnError(event, tuiTurnError, nativeStop);
     closeEventRun(error);
     settleNative(hostState, agent, error ? "release" : "ack");
   };

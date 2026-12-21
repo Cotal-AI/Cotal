@@ -384,9 +384,14 @@ sends no busy status. The owner's next turn stays queued and cancellable while t
 This holds after the seat's own turn ends, while the seat still waits on a steer's reply. Jcode can
 forward a terminal prompt after that prompt's turn has already ended, and the forwarded prompt names
 no turn. If no provider request, status or turn end follows within 1.5 s, the seat asks Jcode's
-`info`, which Jcode refuses as busy while a turn holds the session. A busy answer keeps the seat
-`working` and asks again later; any other answer frees it, and so does a bridge that runs no runtime
-commands.
+`info`, which Jcode refuses as busy while a turn holds the session. That refusal keeps the seat
+`working` and asks again later, and so does a request that gets no answer. A request that times out
+also retires the connection, as a lost steer reply does. Any other answer frees the seat, and so does
+a bridge that runs no runtime commands. A later forwarded prompt starts the wait again, so an answer
+about an earlier one cannot free the seat. A refused `info` also makes Jcode's bridge forget the
+running turn, so that turn's end may never reach the seat. The seat keeps asking, and takes the later
+answer that no turn holds the session as that turn's end: it returns the deliveries the turn took and
+records the turn's outcome as unknown.
 
 `usage` reports the context Jcode's last provider call used, against the size of the model's
 context. The count follows Jcode's own context meter: the input alone where the provider counts
