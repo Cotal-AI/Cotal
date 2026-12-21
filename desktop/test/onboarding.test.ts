@@ -1162,6 +1162,44 @@ test("a Linux package with its system updater offers Update and starts nothing u
 //    updates will stay off.", with 0 checks and 1 view read;
 //  - control: off to on, not confirmed: the summary stays "Cotal 0.214.1 is available. Updating now requires administrator
 //    approval. Automatic updates will stay off.", with 0 checks and 0 view reads.
+const LINUX_AVAILABLE = "Cotal 0.214.1 is available.";
+const LINUX_AVAILABLE_OFF = "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic updates will stay off.";
+for (const [label, from, to, confirmed, summary, reads] of [
+  ["off to on", "off", "on", true, LINUX_AVAILABLE, 1],
+  ["on to off", "on", "off", true, LINUX_AVAILABLE_OFF, 1],
+  ["off to on, not confirmed (control)", "off", "on", false, LINUX_AVAILABLE_OFF, 0],
+] as const) {
+  test(`the Linux update summary follows the automatic-updates switch: ${label}`, async () => {
+    // The stand-in updater keeps one policy: the view it returns and the policy answer both carry it, as the native side does.
+    let policy: "on" | "off" = from;
+    const options: NonNullable<Parameters<typeof app>[0]> = {
+      installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.214.1", policy },
+      serviceControl: (r: Request) => {
+        if (r.op !== "update-policy") return undefined;
+        if (r.auto !== undefined) {
+          if (!confirmed) return {};
+          policy = r.auto ? "on" : "off";
+          options.appUpdate = { phase: "available", version: "0.214.1", policy };
+        }
+        return { v: 1, policy, schedule: "scheduled", notify: true };
+      },
+    };
+    const a = await app(options);
+    try {
+      await a.emit("desktop-open-settings"); await settle();
+      assert.equal(a.node("settings-update-summary").textContent, from === "off" ? LINUX_AVAILABLE_OFF : LINUX_AVAILABLE, "the summary before the switch");
+      const checks = a.checkArgs.filter(call => call.manual === true).length, viewReads = a.checkArgs.filter(call => call.manual === false).length;
+      const applies = a.applyArgs.length;
+      a.node<HTMLInputElement>("update-preference").checked = to === "on";
+      a.node("update-preference").dispatchEvent(new a.dom.window.Event("change")); await settle();
+      assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-policy" && call.auto !== undefined).at(-1))), { op: "update-policy", auto: to === "on" });
+      assert.equal(a.node("settings-update-summary").textContent, summary);
+      assert.equal(a.checkArgs.filter(call => call.manual === true).length - checks, 0, "no check is started");
+      assert.equal(a.checkArgs.filter(call => call.manual === false).length - viewReads, reads, "view reads after the switch");
+      assert.equal(a.applyArgs.length - applies, 0, "nothing is installed");
+    } finally { a.dom.window.close(); }
+  });
+}
 
 test("desktop auto off reports the manifest version and does not download", async () => {
   const a = await app({ installed: true, connected: true, autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0" } });

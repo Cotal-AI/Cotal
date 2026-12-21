@@ -2693,6 +2693,10 @@ async function settingsAction(body: Request): Promise<void> {
         autoUpdates = parsed.policy === "on" ? true : parsed.policy === "off" ? false : "unreadable";
         notifyUpdates = parsed.notify;
         linuxRequestUnconfirmed = false;
+        // The update view carries its own copy of the policy, which the summary reads. Read the view again; without manual,
+        // app_update_check only reads it and starts no check.
+        const view = await invoke<unknown>("app_update_check", { manual: false }).catch(() => undefined);
+        if (view !== undefined) acceptAppUpdate(view);
       } else if (body.notify !== undefined) {
         if (typeof result.notify !== "boolean") throw new Error("The update notification preference is unavailable.");
         notifyUpdates = result.notify;
