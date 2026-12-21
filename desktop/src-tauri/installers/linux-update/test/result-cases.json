@@ -2905,7 +2905,7 @@
    }
   },
   {
-   "name": "rule busy-refused: breach",
+   "name": "rule busy-at-check: breach as a refusal",
    "kind": "parse",
    "input": {
     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
