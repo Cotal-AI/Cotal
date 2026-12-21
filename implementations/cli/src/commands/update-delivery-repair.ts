@@ -14,10 +14,10 @@
  * Every other state is left as it was and prints nothing. The step never changes the update's
  * outcome or exit code.
  */
-import { CommandFailure } from "@cotal-ai/core";
 import {
   authDir,
   brokerAddressKey,
+  CommandFailure,
   DELIVERY_PROCESS,
   loadSpaceAuth,
   localMeshesForRoot,
