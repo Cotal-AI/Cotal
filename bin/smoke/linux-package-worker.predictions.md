@@ -100,8 +100,8 @@ The two shapes most rows use:
 | W116 | after P, apt exits 0 without running the hook | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
 
 What each row shows:
-- W108 and W109: a lock still held when the wait ends starts no install, leaves both records as they were, and the run says
-  `busy`.
+- W108 and W109: a lock still held when the wait ends starts no install, leaves both install pointers as they were, and the
+  run says `busy`.
 - W110: a busy run doesn't pause later installs. Its control shows that an unresolved install does pause them.
 - W111 and W112: a hook that can't publish the pointer stops apt before dpkg. The run says `install` with changed no.
 - W113: once the hook has published, a failure is today's failed install, with changed maybe. It pauses.
@@ -178,5 +178,61 @@ line with both outcomes:
 
 and fails unless the real path reads `root:root 644` and the symlink reads `refused`. Any other real reading prints `other`.
 The line replaces `hook file: root:root 644` above.
+
+Predicted: the worker suite at 112 passed, 0 failed, 0 not reached, unchanged.
+
+## After the third review: what a busy run writes, the hook's folders, and the receipt's reason
+
+Written after the review and before the change, and before any run. The base is 901cad78ea58fcdec70fbd65a2523ead21833757.
+
+### What a busy run writes
+
+A busy run writes its receipt and its run record before it exits (package-update unchanged(), `receipt failed` then `record
+ended failed`). Only the two install pointers stay as they were. The section above quotes the second review's docs sentence,
+"leaves its records as they were", as it was. The docs now say:
+
+"On a `.deb` package, the updater installs through `apt-get`, which waits up to five minutes for another software update to
+release the package lock. If the lock is still held, the run starts no install, writes its receipt and its run record, and
+leaves the install pointers (last-install.json and last-installed.json) as they were. It is recorded as `busy`, which adds no
+pause. The process holding the lock can still change the installed version afterwards."
+
+The changeset doesn't make the claim and is unchanged. No cell line changes.
+
+### The proof's hook check walks the hook's folders
+
+The hook file alone being root's own 0644 does not keep another user from replacing it: a folder above it that the user can
+write lets them rename the file away and put another in its place. So hookReading reads the hook with lstat (a regular file,
+uid 0, gid 0, mode 0644), then lstats each folder from the hook's parent up to `/`. Each must be a real folder, not a symlink,
+owned by uid 0, with no group or other write bit. Any failure reads `refused`.
+
+Its controls, in the same run:
+- a symlink to the real hook in the proof's own temp folder reads `refused`, as before;
+- a root-owned 0644 copy of the hook in a folder that is root's own but mode 0777 reads `refused`. The folder is
+  /var/lib/cotal-proof-hook-control, made with `sudo mkdir` (not -p): a path that already exists makes the proof refuse, rather
+  than reuse it. It is removed by that exact path in a `finally`, so a failed assertion still cleans up. It can't sit in the
+  temp folder: /tmp is writable by every user, so the copy would be refused because of /tmp, not because of the folder.
+
+The line, replacing `hook file: real=root:root 644 symlink=refused`:
+
+`hook file: real=root:root 644 parents=root-only symlink=refused writable_parent=refused`
+
+The proof fails unless all four read so. A real path whose folder chain fails reads `real=refused` and fails.
+
+### The receipt's reason
+
+The proof's receipt line reads the reason through a new pure function in linux-package-update-grade.mjs,
+receiptReasonWord(text), which takes the receipt file's text. It gives one of '', available, signature, locked, network,
+metadata, install, unsupported and busy, or `none` for anything else. busy is new to that list. The proof calls it at the
+receipt line.
+
+New test in scripts/linux-package-update-grade.test.mjs, "the receipt's reason reads busy, and an unknown reason reads none".
+It has 2 rows, and asserts that count:
+
+| row | receipt text | reads |
+| --- | --- | --- |
+| busy | `{"reason":"busy"}` | `busy` |
+| control | `{"reason":"bogus"}` | `none` |
+
+It runs in `smoke:desktop-linux-split`, which gains this one test. Every other test there keeps its result.
 
 Predicted: the worker suite at 112 passed, 0 failed, 0 not reached, unchanged.
