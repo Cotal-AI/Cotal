@@ -25,6 +25,7 @@ import {
   NATS_PIDFILE,
   readMaintenanceJournal,
   readNatsInfoGreeting,
+  readPidfile,
   resolveControlTarget,
   verifyIdentityPin,
   localProcessPath,
@@ -40,8 +41,8 @@ import { cliControl } from "../lib/control.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
 import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js";
 import { clearManagerArtifacts, MANAGER_PROCESS, startManagerDetached } from "../lib/manager-proc.js";
-import { serviceDefinitionStore } from "../lib/service-definitions.js";
-import { serviceInstances, serviceInstanceStore } from "../lib/service-instances.js";
+import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
+import { observeServiceProcess, serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { prepareNativeServiceStop, startProcessService, stopProcessService } from "../lib/service-process.js";
 import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { localUpdateManagers, type OwnUpdateManager, type UpdateManager } from "../lib/update-managers.js";
@@ -306,6 +307,27 @@ async function waitForCandidateManagerReady(
   }
 }
 
+/** The stack's delivery member, when this folder is in the one state the controller stop and start
+ *  handle: the journal names a delivery member, its instance record and its definition are
+ *  readable, its process is observed running, and the plain delivery record is absent or names that
+ *  same process. Undefined in every other state, which keeps the local-process path unchanged. It
+ *  throws nothing of its own. */
+function healthyDeliveryMember(
+  root: string,
+  space: string,
+): { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot } | undefined {
+  const journal = readStackJournal(root)?.journal;
+  const instanceId = journal?.space === space ? journal.members.find((row) => row.role === "delivery")?.instanceId : undefined;
+  if (!instanceId) return undefined;
+  const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
+  if (!instance || observeServiceProcess(instance.record.value) !== "running") return undefined;
+  const definition = serviceDefinitionStore(space).read(instance.record.value.definition);
+  if (!definition) return undefined;
+  const recorded = readPidfile(localProcessPath(DELIVERY_PROCESS.pidFile, { root, space }));
+  if (recorded !== undefined && recorded !== String(instance.record.value.process?.pid)) return undefined;
+  return { definition, instance };
+}
+
 /** Build live cutover collaborators for one local legacy Manager instance. */
 export function buildLiveCutoverDeps(
   manager: OwnUpdateManager,
@@ -351,6 +373,13 @@ export function buildLiveCutoverDeps(
       return state === "idle" || state === "ready" || state === "exited";
     },
     fenceDelivery: async () => {
+      // The stack's delivery member is stopped and started through the service controller, so its
+      // record keeps naming the process that serves. Every other state takes the path below.
+      const member = healthyDeliveryMember(manager.root, manager.space);
+      if (member) {
+        await stopProcessService(member.definition, member.instance);
+        return async () => { await startProcessService(member.definition, { instance: member.instance.name }); };
+      }
       const ctx = { root: manager.root, space: manager.space };
       if (!processRecorded(DELIVERY_PROCESS, ctx)) return async () => {};
       await stopLocalProcess(DELIVERY_PROCESS, ctx);
