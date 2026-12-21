@@ -257,3 +257,65 @@ The earlier text named the app, which this change does not touch. It becomes, na
 
 "On Linux, `cotal update` no longer says an update may have changed the installed version when the update never got past the
 system updater's lock. It now says the update didn't start, with exit 5."
+
+## A run stopped before the install stage
+
+Written after the repro and before the change, and before any run. The base is 412aaf12b71f96c0ebe6da5433ac728881a8db11.
+
+The repro, on the same test package: `cotal update --self` as root, then SIGKILL to the install unit while its run said running
+at stage check. The unit failed by signal 9. The run file read running, stage check, changed no, outcome null, ended null, and
+the package was unchanged. The command said "Cotal couldn’t confirm whether the update finished. It may have changed the
+installed Cotal.", OPERATION_UNKNOWN, exit 3.
+
+A running record is written at each stage (check, download, verify) and changed is maybe only from stage install, when the
+install command is next. So a run whose file still says running before stage install, with its unit not running it, stopped
+before it installed anything.
+
+### The change
+
+- update-linux-reading.ts gains LINUX_UPDATE_STOPPED_BEFORE_INSTALL, "The update stopped before installing. It didn’t change the
+  installed Cotal.". resultOf gives the reading `stopped-before-install` the outcome failed, OPERATION_FAILED, exit 5, with that
+  sentence and no remedy. It is the command line's own sentence; the shared cases and the window are unchanged.
+- The update entry's re-read after an unproven start (waitingRun, renamed unstartedRun) returns `stopped-before-install` as well
+  as `did-not-run`. Every other reading keeps the old path, unknown, exit 3.
+
+### R4
+
+The row stopped_before_install changes from unknown/OPERATION_UNKNOWN/3 to failed/OPERATION_FAILED/5. R4 stays at 16 rows:
+
+| row | reading | outcome | code | exit |
+| --- | --- | --- | --- | --- |
+| did_not_run | did-not-run | failed | OPERATION_FAILED | 5 |
+| in_progress (control) | in-progress | unknown | OPERATION_UNKNOWN | 3 |
+| stopped_before_install | stopped-before-install | failed | OPERATION_FAILED | 5 |
+| unconfirmed (control, unchanged) | unconfirmed | unknown | OPERATION_UNKNOWN | 3 |
+
+Predicted: `COUNT results rows=16 wrong=0`, and the suite stays at 12 cells, 12 passed.
+
+### The cells (bin/smoke/update-linux-package.smoke.ts)
+
+As W1 to W3: a plain install with automatic installs on and the test-owned state folder, whose stand-in start copies one
+install-mode run file into runs/ and exits 1, with the unit then read as `failed` with no invocation id:
+
+| cell | the run file the start leaves | exit | output |
+| --- | --- | --- | --- |
+| W4 | running, stage check, changed no, outcome null, ended null | 5 | "The update stopped before installing. It didn’t change the installed Cotal.", and not the unconfirmed sentence |
+| W5 (control: changed maybe before install) | running, stage check, changed maybe, outcome null, ended null | 3 | the unconfirmed sentence |
+
+W5's file breaks the record's rule (a running run is changed maybe only at stage install), so it reads as unreadable. W2, a run
+running at stage install with changed maybe, is the control for a stage past check, and stays exit 3 and the unconfirmed
+sentence. W1 and W3 are unchanged.
+
+Each makes exactly one start, calls no npm and writes no update record. EXPECTED_CELLS goes from 32 to 34. Predicted, on a host
+with the test-owned state folder: every W cell as in the tables, and every other cell's COUNT line as at 412aaf12.
+
+### Docs and changeset
+
+docs/cli-installation.mdx gains, after the did-not-run sentence:
+
+"A run that stopped before it reached the install, as one killed while checking or downloading does, is reported as "The update
+stopped before installing. It didn’t change the installed Cotal." (exit 5)."
+
+The changeset, still naming only "cotal-ai" as a patch, gains a second sentence:
+
+"An update stopped before it installed anything now says so, with exit 5."
