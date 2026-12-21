@@ -59,6 +59,16 @@ async function attachWithin(client: JcodeClient, hostState: HostTurnState, hando
   }
 }
 
+/** A same-session attach whose snapshot is idle, with no newer frame, is a terminal boundary the lost
+ *  connection could not show: a native turn still open at the loss ended unseen, and an id answered
+ *  `not_queued` that no injection named is in no turn. Both are settled before any work is redriven,
+ *  as the turn watcher settles an unseen end. A busy snapshot keeps them: the bridge tracks that turn
+ *  again from the snapshot (translate.rs:1730-1735), so its turn_done reaches the new connection. */
+function settleIdleReattach(hostState: HostTurnState, deps: Pick<BridgeRecoveryDeps, "agent" | "closeEventRun" | "handovers">, nativeOpen: boolean): void {
+  if (nativeOpen) closeUnseenNativeTurn(hostState, deps);
+  deps.handovers.terminal();
+}
+
 /** Create the bridge recovery of one host session over its shared state. */
 export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecoveryDeps) {
   const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, handovers, releaseUnansweredSteers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
@@ -160,10 +170,7 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           // Do not redrive into a TUI turn that is still running. The snapshot is the session's state as
           // of the reply; a native change the watcher read after the reply is newer and stands.
           if (preserveInstance && !attached.newer) hostState.turnActive = hostState.nativeTurn = attached.status !== "idle";
-          // An idle snapshot with no newer frame says that turn ended unseen, so it is settled before
-          // any work is redriven. A busy one keeps it: the bridge tracks it again from the snapshot
-          // (translate.rs:1730-1735), so its turn_done reaches this connection.
-          if (preserveInstance && nativeOpen && !attached.newer && attached.status === "idle") closeUnseenNativeTurn(hostState, deps);
+          if (preserveInstance && !attached.newer && attached.status === "idle") settleIdleReattach(hostState, deps, nativeOpen);
           if (handovers.pending) { handovers.cancelLost(); releaseUnansweredSteers(); }
           writeJcodeDiagnostic(`[cotal-jcode] recovered private Harness connection for session ${hostState.sessionId}\n`);
           void agent.setStatus(hostState.turnActive ? "working" : "idle").catch(() => {});

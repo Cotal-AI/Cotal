@@ -385,16 +385,17 @@ This holds after the seat's own turn ends, while the seat still waits on a steer
 forward a terminal prompt after that prompt's turn has already ended, and the forwarded prompt names
 no turn. If no provider request, status or turn end follows within 1.5 s, the seat asks Jcode's
 `info`, which Jcode refuses as busy while a turn holds the session. That refusal keeps the seat
-`working` and asks again later, and so does a request that gets no answer. Jcode's result for the
-session's `info` frees the seat, and so does a bridge that runs no runtime commands. No other reply
-frees it, because it says nothing about the session. Such a reply, or a request that times out,
-keeps the seat `working` and retires the connection, as a lost steer reply does. The new
-connection's attach then shows whether a turn holds the session. A later forwarded prompt starts the wait again, so an answer about
-an earlier one cannot free the seat. A refused `info` also makes Jcode's bridge forget the running
-turn, so that turn's end may never reach the seat. The seat keeps asking, and takes the later answer
-that no turn holds the session, or an idle status, as that turn's end: it returns the deliveries the
-turn took and records the turn's outcome as unknown. A new connection whose attach finds the session
-idle ends a turn still open on the old connection the same way.
+`working` and asks again later, and so does a request that fails without timing out. Jcode's result
+for the session's `info` frees the seat, and so does a bridge that runs no runtime commands. No other
+reply frees it, because it says nothing about the session. Such a reply, or a request that times
+out, retires the connection, as a lost steer reply does. The seat shows `waiting` while the
+connection is replaced, and the new connection's attach then shows whether a turn holds the session.
+A later forwarded prompt starts the wait again, so an answer about an earlier one cannot free the
+seat. A refused `info` also makes Jcode's bridge forget the running turn, so that turn's end may
+never reach the seat. The seat keeps asking, and takes the later answer that no turn holds the
+session, or an idle status, as that turn's end: it returns the deliveries the turn took and records
+the turn's outcome as unknown. A new connection whose attach finds the session idle ends a turn
+still open on the old connection the same way.
 
 `usage` reports the context Jcode's last provider call used, against the size of the model's
 context. The count follows Jcode's own context meter: the input alone where the provider counts
@@ -684,10 +685,11 @@ host run's tool rounds cancels nothing. A cancel with no answer releases nothing
 for an injection to name it, a connection replacement or the seat's stop. A soft interrupt whose
 request timed out stays held too, and a refusal that arrives later for that request releases it.
 When the host reconnects to the same daemon, the daemon's queue survives, so held messages stay held
-and are cancelled by id on the new connection. The host watches the new connection before it
-attaches the session, so an injection that arrives with the attach reply is not missed. A message an
-injection names before the attach reply is released at that reply without acknowledgement and sent
-again, whatever the snapshot, because the bridge reports neither that turn's stop nor its end before
+and are cancelled by id on the new connection. An attach that finds the session idle is a turn end
+the old connection could not show, so a message held after `not_queued` is released then. The host
+watches the new connection before it attaches the session, so an injection that arrives with the
+attach reply is not missed. A message an injection names before the attach reply is released at that
+reply without acknowledgement and sent again, whatever the snapshot, because the bridge reports neither that turn's stop nor its end before
 the attach, so it can arrive twice. Other held messages are released at once only when the daemon
 itself is replaced.
 

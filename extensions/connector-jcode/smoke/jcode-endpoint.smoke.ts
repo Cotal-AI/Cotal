@@ -2173,12 +2173,13 @@ const waitProbes = async (s: ReturnType<typeof seat>, n: number) => {
   }
 }
 for (const c of [
-  // Replies that say nothing about the session: none frees the seat, and each retires the connection.
+  // Replies that say nothing about the session: none frees the seat, and each is reported as a reply
+  // lost on this connection. The reattach cells below follow that report through a real retirement.
   { reply: { v: 1, ev: "error", code: "internal", message: "session is not busy" }, name: "another error from `info`, though its text says busy" },
   { reply: { v: 1, ev: "ok" }, name: "a bare `ok` to `info`" },
   { reply: { v: 1, ev: "runtime_command_result", session_id: "session_other", command: "info", data: {}, message: "{}" }, name: "an `info` result for another session" },
   { reply: { v: 1, ev: "runtime_command_result", session_id: SESSION, command: "fast", data: {}, message: "{}" }, name: "a result for another command" },
-  // Control: Jcode's refusal of the session lock keeps the seat busy and retires nothing.
+  // Control: Jcode's refusal of the session lock keeps the seat busy and reports no lost reply.
   { reply: { v: 1, ev: "error", code: "internal", message: "Session is busy. Retry this runtime command after the current turn." }, name: "control: Jcode's refusal of the session lock", control: true },
 ]) {
   const s = seat();
@@ -2196,7 +2197,7 @@ for (const c of [
     check(`${c.name}: the owner prompt stays queued, nothing sent, the seat still busy`,
       probes(s) === 1 && s.client.sent.length === 0 && s.outcomes.length === 0 && s.hostState.turnActive,
       { probes: probes(s), sent: s.client.sent.map((x) => x.content), outcomes: s.outcomes });
-    check(c.control ? `${c.name}: no connection is retired` : `${c.name}: the connection is retired, as a lost reply's is`,
+    check(c.control ? `${c.name}: no lost reply is reported` : `${c.name}: it is reported as a reply lost on this connection`,
       c.control ? lost.length === 0 : lost.length === 1 && lost[0] === s.client, lost.length);
     s.frame("turn_done", { success: true });
     await tick(60);
@@ -2355,10 +2356,16 @@ console.log("a native turn whose end Jcode's bridge dropped after a refused `inf
   }
 }
 
-console.log("a native turn still open when a timed-out `info` retires the connection");
-for (const status of ["idle", "processing"]) {
-  // The native turn holding P is known only from its echo; `info` times out, which retires the
+console.log("a native turn still open when an `info` that timed out or got an unreadable reply retires the connection");
+for (const c of [
+  { status: "idle", trigger: "timed-out `info`", suffix: "" },
+  { status: "processing", trigger: "timed-out `info`", suffix: "" },
+  { status: "idle", trigger: "unreadable `info` reply", suffix: ", after an unreadable `info` reply" },
+]) {
+  // The native turn holding P is known only from its echo. The `info` asked about it times out, or
+  // gets a reply that says nothing about the session, and the shipped lost-reply path retires the
   // connection. The same-session reattach's snapshot says whether that turn is still running.
+  const { status } = c;
   const s = seat();
   const bridge = await fakeBridge(undefined, undefined, status);
   let replacement: JcodeClient | undefined;
@@ -2368,15 +2375,16 @@ for (const status of ["idle", "processing"]) {
     s.dm("P");
     s.frame("peer_user_message", { content: "native prompt" });
     s.accept("P");
-    s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
+    if (c.suffix) s.client.infoReply = { v: 1, ev: "error", code: "internal", message: "session is not busy" };
+    else s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
     await waitProbes(s, 1);
     await tick(150);
     replacement = s.hostState.client as unknown as JcodeClient;
-    check(`control: the timed-out \`info\` retired the connection, and a replacement attached (${status} snapshot)`,
+    check(`control: the ${c.trigger} retired the connection, and a replacement attached (${status} snapshot)`,
       replacement !== (s.client as unknown) && !s.hostState.reconnecting, { reconnecting: s.hostState.reconnecting });
     const unseen = s.closes.includes("error: Jcode's terminal turn ended without a turn end this seat could see.");
     if (status === "idle") {
-      check("a reattach that finds the session idle releases P unacked and closes its run as an unseen end",
+      check(`a reattach that finds the session idle releases P unacked and closes its run as an unseen end${c.suffix}`,
         s.releasedKeys.includes("P") && !s.acked.includes("P") && !s.hostState.native.ids.includes("P") && unseen,
         { released: s.releasedKeys, acked: s.acked, native: s.hostState.native.ids, closes: s.closes });
     } else {
@@ -2387,6 +2395,46 @@ for (const status of ["idle", "processing"]) {
       await tick(20);
       check("control: that turn's clean turn_done on the new connection acks P once",
         s.acked.filter((k) => k === "P").length === 1 && !s.hostState.native.ids.includes("P"), { released: s.releasedKeys, acked: s.acked });
+    }
+  } finally {
+    s.stop();
+    await replacement?.close();
+    bridge.close();
+  }
+}
+
+console.log("a handover held after not_queued when a timed-out `info` retires the connection");
+for (const status of ["idle", "processing"]) {
+  // The cancel at a turn's end answers not_queued, so P's handover is held to the next terminal. The
+  // native turn after it is known only from its echo, and its `info` times out, which retires the
+  // connection before that terminal can show. An idle reattach is that terminal; a busy one is not.
+  const s = await handedSeat();
+  const bridge = await fakeBridge(undefined, undefined, status);
+  let replacement: JcodeClient | undefined;
+  try {
+    const id = [...s.client.queuedSteers.keys()][0]!;
+    s.client.queuedSteers.clear();
+    s.frame("turn_done", { success: true });
+    await tick();
+    check(`control: the cancel answered not_queued, so P is held (${status} snapshot)`,
+      s.client.cancels.some((ids) => ids.includes(id)) && !s.named("P") && !s.releasedKeys.includes("P"), { released: s.releasedKeys, cancels: s.client.cancels });
+    s.hostState.instance = { socketPath: bridge.path } as never;
+    s.client.infoFails = new HarnessError("timeout", "no reply to runtime_command within 30000ms");
+    s.frame("peer_user_message", { content: "native prompt" });
+    await waitProbes(s, probes(s) + 1);
+    await tick(150);
+    replacement = s.hostState.client as unknown as JcodeClient;
+    check(`control: the timed-out \`info\` retired the connection, and a replacement attached (held P, ${status} snapshot)`,
+      replacement !== (s.client as unknown) && !s.hostState.reconnecting, { reconnecting: s.hostState.reconnecting });
+    if (status === "idle") {
+      check("an idle reattach is the terminal P was held for: P is released unacked",
+        s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), { released: s.releasedKeys, acked: s.acked });
+    } else {
+      check("control: a busy reattach keeps P held", !s.named("P") && !s.releasedKeys.includes("P"), { released: s.releasedKeys });
+      bridge.send({ ev: "turn_done", session_id: SESSION, success: true });
+      await tick(20);
+      check("control: and the turn_done the new connection sees releases P unacked",
+        s.named("P") && s.releasedKeys.includes("P") && !s.acked.includes("P"), { released: s.releasedKeys, acked: s.acked });
     }
   } finally {
     s.stop();
