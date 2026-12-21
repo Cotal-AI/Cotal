@@ -27,12 +27,15 @@ journal's retention, from the start its entry recorded. Aged ids go before that 
 and what the bound drops is the earliest start, so an id whose call is still inside its retention
 is never dropped for one past it. When more than maxEntries removals fall inside one retention
 window, the journal refuses new recordings until the oldest dropped fence would have expired; it
-never reopens a removed call. A refusal for that reason is counted as a `recording-saturated` drop,
-and an entry the journal still holds answers as it did. A read of any of these answers `missing`, to
-the revoked consent and to an outsider alike. Past the retention bound a repeated start opens a
-fresh entry. Nothing reads an entry back, and no component serves private tool results. Acceptance
-does not enable it: every owner in section 9 must land and qualify their part, and section 11's
-activation gates remain binding.
+never reopens a removed call. A call refused under the floor is fenced like a removed call, as is one
+no consent was eligible for, so every call the journal has seen a start for and holds no entry for is
+refused the same way inside that call's own retention. The cost of that is liveness: recording stays
+refused while more than maxEntries calls without an entry start inside one retention window. A
+refusal for that reason is counted as a `recording-saturated` drop, and an entry the journal still
+holds answers as it did. A read of any of these answers `missing`, to the revoked consent and to an
+outsider alike. Past the retention bound a repeated start opens a fresh entry. Nothing reads an entry
+back, and no component serves private tool results. Acceptance does not enable it: every owner in
+section 9 must land and qualify their part, and section 11's activation gates remain binding.
 [Embedding](../embedding-reference.mdx#private-tool-results) lists the shipped exports.
 
 Source references are to `c28c9ab16532d72f5b53521b808e8a0a93dddb2e`. Line numbers have moved since.

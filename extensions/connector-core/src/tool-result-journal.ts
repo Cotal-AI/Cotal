@@ -129,6 +129,16 @@ export class ToolResultJournal {
    * call it holds neither an entry nor a shadow for. It never reopens a removed call, and it takes
    * nothing away from a call whose entry it still holds, which keeps answering as before.
    *
+   * Every call this journal has seen a START for and holds no entry for is fenced the same way,
+   * whether an entry was removed, the floor refused it, or no consent was eligible for it at all. So
+   * the invariant reads once: a later START of such a call, inside that call's own retention, is
+   * refused, by its own fence or by the floor. The fence rather than a direct extension of the floor
+   * is what keeps a quiet period short: with room in the fence store the refused call takes its own
+   * place and the floor lifts when it was going to, and the floor only moves when the count has to
+   * drop a fence that is still refusing. The cost of that is liveness, and it is intended: recording
+   * stays refused while more than `maxEntries` calls without an entry start inside one retention
+   * window.
+   *
    * One number, kept at the latest such START, because the latest is the last to be let go. Nothing
    * reads it: it is not an entry, it answers no lookup, and it carries no call's content.
    */
@@ -175,14 +185,30 @@ export class ToolResultJournal {
    */
   start(o: ToolResultStart): ToolResultStartOutcome {
     this.#purge();
-    const ids = new Set(o.consentIds);
-    // An empty eligible set is the deleted state (§13.19.3), so it is never the created state.
-    if (ids.size === 0) return "refused";
     const k = key(o.threadId, o.toolCallId);
+    // Asked FIRST, before the eligible set and before the floor, for two reasons: a call this journal
+    // already answers for is refused for being that call, and a repeat cannot re-date the fence a
+    // refusal left. Re-dating it would let a fence outlive the retention of the START that made it.
     if (this.#entries.has(k) || this.#retired.has(k)) return "refused";
-    // Checked after those two, so a call this journal still answers for is refused for what it is
-    // rather than for the floor, and before the entry is made, so the floor admits nothing.
-    if (this.#saturated()) return "saturated";
+    const ids = new Set(o.consentIds);
+    // An empty eligible set is the deleted state (§13.19.3), so it is never the created state. The
+    // call is still one this journal has seen and holds no entry for, so it is fenced like any other:
+    // a consent placed after it must not admit a repeat of its START inside that call's retention.
+    if (ids.size === 0) {
+      this.#shadow(k, this.#now());
+      return "refused";
+    }
+    // Checked after those, so a call this journal still answers for is refused for what it is rather
+    // than for the floor, and before the entry is made, so the floor admits nothing.
+    if (this.#saturated()) {
+      // This journal has now seen the call's START and holds no entry for it, which is the same
+      // position a removed call is in, so it is fenced the same way and under the clock at this
+      // refusal. Without it the floor's own refusals would be the one thing the journal forgets, and
+      // a repeat of such a START the moment the floor lifted would open the call under whatever
+      // audience the frontier answered by then (§13.19.3).
+      this.#shadow(k, this.#now());
+      return "saturated";
+    }
     this.#entries.set(k, { threadId: o.threadId, toolCallId: o.toolCallId, consentIds: ids, startedAt: this.#now(), abandoned: false });
     // Oldest-first eviction. Map preserves insertion order, and entries are inserted at START, so
     // the first key is the oldest START. Bounding by START rather than by capture keeps a long-
