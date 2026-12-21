@@ -38,10 +38,10 @@
  *      pointer, a valid pointer padded past 4096 bytes, bytes that are not one pointer, and a listening socket, which cannot be
  *      opened (each broken), and an open or a read that fails on a regular file, given through the read's file operations, never a
  *      file mode (unreadable, also as root). Through the same operations: a valid pointer given in two parts names its run, and a
- *      read that never ends is broken, both when one read fills the buffer and when every read gives at most 100 bytes, which must
- *      take exactly 41 reads (4097 bytes) to pass the bound. Controls in the cell: the same failure given at open with ENOENT is
- *      absent, with ELOOP broken, and on a path that is not a regular file broken; two parts whose second makes it other bytes are
- *      broken;
+ *      read that never ends is broken, both when one read fills the buffer and when every read gives at most 100 bytes, which a
+ *      reader must add up past the 4096-byte bound, in more than one read, stopping within one part of it. Controls in the cell:
+ *      the same failure given at open with ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
+ *      two parts whose second makes it other bytes are broken;
  *  R14 the result of an installed run whose pointer is broken or unreadable, and of a run refused unresolved: each stays as it
  *      was (unknown exit 3, or refused exit 2) and names how an administrator installs, by the setting: `cotal update --self` with
  *      automatic installs off, the administrator unit with systemctl otherwise. A broken pointer with automatic installs on says
@@ -250,25 +250,28 @@ try {
         read: () => { throw Object.assign(new Error(code), { code }); },
         close: () => undefined,
       });
-      // A file given through the read's operations in parts, as a read that returns fewer bytes than asked for would give it.
+      // A file given through the read's operations in parts, as a read that returns fewer bytes than asked for would give it. A part
+      // larger than the buffer offered is given over as many reads as it takes, so no part is lost whatever the reader asks for.
       const inParts = (chunks: readonly Buffer[]): PointerIo => {
-        let next = 0;
+        const left = chunks.map(chunk => Buffer.from(chunk));
         return {
           open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined,
           read: (_fd, buffer) => {
-            const chunk = chunks[next++];
-            if (chunk === undefined) return 0;
+            while (left.length > 0 && left[0]!.length === 0) left.shift();
+            const chunk = left[0];
+            if (chunk === undefined || buffer.length === 0) return 0;
             const got = Math.min(chunk.length, buffer.length);
             chunk.copy(buffer, 0, 0, got);
+            left[0] = chunk.subarray(got);
             return got;
           },
         };
       };
       // A read that never ends: every call fills the buffer it is given.
       const endless: PointerIo = { open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined, read: (_fd, buffer) => buffer.fill(0x20).length };
-      // A read that never ends and gives at most 100 bytes a call, fewer than the buffer the reader offers until its last call. Only a
-      // reader that adds the parts up stops: past 4096 bytes after 41 calls (40 x 100, then the 97 bytes of room left, 4097 in all).
-      // One read stops after 1 call, and a reader that does not stop at the bound never stops.
+      // A read that never ends and gives at most 100 bytes a call. Whatever buffers the reader offers, it must add the parts up, go past
+      // the 4096-byte bound and stop within one part of it: more than one read (one read fails this), more than 4096 bytes (a reader
+      // that stops at 4096 fails this), and at most one part past the bound. A reader with no bound never returns.
       const trickle = { calls: 0, bytes: 0 };
       const trickling: PointerIo = {
         open: () => 3, isOther: () => false, isFile: () => true, close: () => undefined,
@@ -306,7 +309,7 @@ try {
       console.log(`  COUNT pointer_reading rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
       console.log(`  COUNT pointer_trickle reads=${trickle.calls} bytes=${trickle.bytes}`);
       if (!pointerModule) notReached(names.r13, "update-linux-pointer.ts does not load");
-      else cell(names.r13, rows.length === 15 && wrong.length === 0 && trickle.calls === 41 && trickle.bytes === 4097);
+      else cell(names.r13, rows.length === 15 && wrong.length === 0 && trickle.calls > 1 && trickle.bytes > 4096 && trickle.bytes <= 4096 + 100);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
