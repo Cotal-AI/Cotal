@@ -1,6 +1,6 @@
 # Predictions for bin/smoke/linux-package-worker.smoke.ts
 
-## The deb install through apt-get, its lock wait and its Pre-Invoke hook (W104-W113)
+## The deb install through apt-get, its lock wait and its Pre-Invoke hook (W107-W116)
 
 Written before the change and before any run. The base is main 9177c76c76eddfe105503a3edfd41fb01359099f.
 
@@ -77,27 +77,27 @@ The two shapes most rows use:
 
 | cell | case | case line(s) | control | control line |
 | --- | --- | --- | --- | --- |
-| W104 | after P, no lock | installed, and /run/standin.apt is the one line `apt-install timeout=300 hook=exact` | (the cell is the control for the rows below) | - |
-| W105 | after P, the frontend lock held 400 s | busy, with the receipt's reason `busy` | the frontend lock held 5 s | installed |
-| W106 | after P, the inner lock held 400 s | busy, with the receipt's reason `busy` | the inner lock held 5 s | installed |
-| W107 | after P, a busy run (frontend, 400 s), then a plain install with no lock | busy, then installed | after U, a plain install | `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` |
-| W108 | after P, the hook file missing | `exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
-| W109 | after P, last-install.new missing when the hook runs | the same line as W108 | after P, no fault | installed |
-| W110 | after P, the hook publishes and dpkg fails (STANDIN_INSTALL_EXIT=1), then a plain install | `exit=1 outcome=failed code=install stage=install changed=maybe installs=1 hooks=1 last_install=R last_installed=P pending=absent`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=F last_installed=P pending=absent` | after P, no fault | installed |
-| W111 | after P, the frontend lock held 400 s while another package manager installs 0.207.5 | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | the same lock with no other install | busy |
-| W112 | after U, the administrator install with the frontend lock held 400 s, then a plain install | `exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` | after U, the administrator install with no lock | installed |
-| W113 | after P, apt exits 0 without running the hook | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
+| W107 | after P, no lock | installed, and /run/standin.apt is the one line `apt-install timeout=300 hook=exact` | (the cell is the control for the rows below) | - |
+| W108 | after P, the frontend lock held 400 s | busy, with the receipt's reason `busy` | the frontend lock held 5 s | installed |
+| W109 | after P, the inner lock held 400 s | busy, with the receipt's reason `busy` | the inner lock held 5 s | installed |
+| W110 | after P, a busy run (frontend, 400 s), then a plain install with no lock | busy, then installed | after U, a plain install | `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` |
+| W111 | after P, the hook file missing | `exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
+| W112 | after P, last-install.new missing when the hook runs | the same line as W111 | after P, no fault | installed |
+| W113 | after P, the hook publishes and dpkg fails (STANDIN_INSTALL_EXIT=1), then a plain install | `exit=1 outcome=failed code=install stage=install changed=maybe installs=1 hooks=1 last_install=R last_installed=P pending=absent`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=F last_installed=P pending=absent` | after P, no fault | installed |
+| W114 | after P, the frontend lock held 400 s while another package manager installs 0.207.5 | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | the same lock with no other install | busy |
+| W115 | after U, the administrator install with the frontend lock held 400 s, then a plain install | `exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` | after U, the administrator install with no lock | installed |
+| W116 | after P, apt exits 0 without running the hook | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
 
 What each row shows:
-- W105 and W106: a lock still held when the wait ends leaves the installed version and both records as they were, and the
+- W108 and W109: a lock still held when the wait ends leaves the installed version and both records as they were, and the
   run says `busy`.
-- W107: a busy run doesn't pause later installs. Its control shows that an unresolved install does pause them.
-- W108 and W109: a hook that can't publish the pointer stops apt before dpkg. The run says `install` with changed no.
-- W110: once the hook has published, a failure is today's failed install, with changed maybe. It pauses.
-- W111: a lock line alone isn't proof. When the installed version moved, the run says `install` with changed maybe. Its
+- W110: a busy run doesn't pause later installs. Its control shows that an unresolved install does pause them.
+- W111 and W112: a hook that can't publish the pointer stops apt before dpkg. The run says `install` with changed no.
+- W113: once the hook has published, a failure is today's failed install, with changed maybe. It pauses.
+- W114: a lock line alone isn't proof. When the installed version moved, the run says `install` with changed maybe. Its
   pointer was never published, so it doesn't pause.
-- W112: a busy administrator install leaves an existing pause exactly as it was.
-- W113: apt's exit 0 without the hook is never read as an install.
+- W115: a busy administrator install leaves an existing pause exactly as it was.
+- W116: apt's exit 0 without the hook is never read as an install.
 
 ### The rest of the suite
 
@@ -106,7 +106,8 @@ What each row shows:
 - Every other cell keeps its name and its expectation. The deb installs now reach the stand-in through apt-get, which runs
   the hook first and then writes the same `install` event and version. W9, W36 and W37's stop happens after the hook, so
   last-install names the run, as on main. W76, W83 and W84's failed or stopped installs are the same.
-- EXPECTED_CELLS goes from 102 to 112.
+- EXPECTED_CELLS goes from 102 to 112. That counts against main 9177c76c, which has 102 cells. The cells are numbered from
+  W107 because another change to this file adds W98 to W106. Whichever of the two merges second adds the other's count.
 - Predicted: `linux-package-worker.smoke: 112 passed, 0 failed, 0 not reached`.
 
 ### Not in this suite
