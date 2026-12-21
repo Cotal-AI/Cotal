@@ -128,18 +128,18 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl FnOnce(&s
         Pointer::Invalid | Pointer::Unknown => return unreadable(),
     };
     let Ok(runs) = read_runs(state) else { return unreadable() };
+    // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one, even
+    // when its run ended installed), so installs pause until an administrator's verified install.
+    let paused = |mut view: UpdateView| { if view.phase == "unconfirmed" { view.unresolved = Some(true); } view };
+    // A run that ended installed is found by the pointer's id, so another run with the same start cannot hide it.
+    let ended_installed = pending.as_ref().and_then(|run| runs.iter().find(|file| &file.run == run && file.ended.is_some() && file.installed()));
+    if let Some(installed) = ended_installed { return paused(installed_unpointed_view(installed, unit)); }
     let Ok(latest) = latest(&runs) else { return unreadable() };
     if let Some(run) = pending {
-        let ended_installed = runs.iter().find(|file| file.run == run && file.ended.is_some() && file.installed());
-        let mut view = match (latest.filter(|latest| latest.run == run && latest.ended.is_none()), ended_installed) {
-            (Some(latest), _) => unended_view(latest, unit),
-            (None, Some(installed)) => installed_unpointed_view(installed, unit),
-            (None, None) => phase_view("unconfirmed", None, None),
-        };
-        // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one,
-        // even when its run ended installed), so installs pause until an administrator's verified install.
-        if view.phase == "unconfirmed" { view.unresolved = Some(true); }
-        return view;
+        return paused(match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
+            Some(latest) => unended_view(latest, unit),
+            None => phase_view("unconfirmed", None, None),
+        });
     }
     let Some(latest) = latest else { return phase_view("idle", None, None) };
     let mut view = latest_view(latest, current, unit);

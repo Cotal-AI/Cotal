@@ -112,6 +112,39 @@ fn an_installed_run_whose_unit_is_still_running_reads_installing_until_its_point
     assert_eq!(rows.len(), 4);
 }
 
+/// The worker stamps a run's start before it takes its lock, so a check can share the pending install's start. The install that
+/// ended installed is found by last-install's id, so the tie does not hide it; a pending run that has not ended still goes
+/// through the newest run, where the tie reads unreadable.
+#[test]
+fn an_installed_run_is_found_by_its_pointer_when_another_run_shares_its_start() {
+    const C: &str = "cccccccccccccccccccccccccccccccc";
+    const V: &str = "dddddddddddddddddddddddddddddddd";
+    let check_none = format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{C}\",\"mode\":\"check\",\"started\":2000,\
+\"state\":\"ended\",\"stage\":\"check\",\"outcome\":\"none\",\"code\":null,\"changed\":\"no\",\"installedBefore\":\"{WINDOW}\",\
+\"candidate\":\"{WINDOW}\",\"installedAfter\":null,\"resolvedBy\":null,\"ended\":2001}}");
+    let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
+    let unit = ["cotal-package-update@scheduled.service"];
+    let rows: [(&str, &str, UnitAnswer, (&str, Option<&str>, Option<bool>, Option<&str>), &[&str]); 3] = [
+        ("T1", U, answer("activating", U), ("installing", Some(WINDOW), None, None), &unit),
+        ("T2", U, answer("inactive", ""), ("unconfirmed", None, Some(true), None), &unit),
+        ("T3", V, answer("activating", V), ("failed", None, None, Some("unreadable-result")), &[]),
+    ];
+    for (name, pending, given, expected, asked_about) in &rows {
+        let state = state();
+        put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+        put(&state, &format!("runs/{C}.json"), &check_none);
+        if *pending == U { put(&state, &format!("runs/{U}.json"), &proven(U, 2000)); } else { put(&state, &format!("runs/{V}.json"), &running(V, 2000, "install")); }
+        put(&state, "last-install.json", &pointer(pending));
+        put(&state, "last-installed.json", &pointer(P));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let view = read_view(&state.0, WINDOW, || true, || false, |unit| { asked.borrow_mut().push(unit.to_owned()); given.clone() });
+        assert_eq!((view.phase, view.version.as_deref(), unresolved(&view), view.reason.as_deref()), *expected, "{name}");
+        assert_eq!(asked.into_inner(), *asked_about, "{name}: the units asked");
+    }
+    println!("{} rows read", rows.len());
+    assert_eq!(rows.len(), 3);
+}
+
 #[test]
 fn control_a_proven_install_is_not_unresolved() {
     let state = state();
