@@ -291,7 +291,7 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 112;
+const EXPECTED_CELLS = 114;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -535,6 +535,22 @@ after=$(stat -c %a -- "$lock" 2>/dev/null || echo none)
 printf '%s:%s>%s\n' "$open" "$before" "$after" >> /run/chmod.log
 exit "$status"
 `;
+/** /usr/sbin/chown for W118 and W119, found before the real /usr/bin/chown on the worker's PATH. For a call on the lock it logs
+ *  `<open>:<status>`: yes or no for whether the calling worker then holds a descriptor on the lock, and the status it returns.
+ *  When /run/chown.fail names that call (`before` with no descriptor open, `after` with one open) it fails with status 1 and
+ *  changes nothing; otherwise it runs the real chown and returns its status. */
+const CHOWN_STAND_IN = String.raw`#!/bin/bash
+lock=/var/lib/cotal-package-update/lock
+if [[ ${"$"}{@: -1} != "$lock" ]]; then exec /usr/bin/chown "$@"; fi
+open=no
+for fd in /proc/$PPID/fd/*; do [[ $(readlink "$fd" 2>/dev/null) == "$lock" ]] && open=yes; done
+when=before; [[ $open == yes ]] && when=after
+if [[ $(cat /run/chown.fail 2>/dev/null) == "$when" ]]; then status=1; else /usr/bin/chown "$@"; status=$?; fi
+printf '%s:%s\n' "$open" "$status" >> /run/chown.log
+exit "$status"
+`;
+const chownStandInFile = join(scratch, "chown-stand-in");
+writeFileSync(chownStandInFile, CHOWN_STAND_IN, { mode: 0o755 });
 const chmodStandInFile = join(scratch, "chmod-stand-in");
 writeFileSync(chmodStandInFile, CHMOD_STAND_IN, { mode: 0o755 });
 /** /usr/sbin/flock for W100 and W101, found before the real /usr/bin/flock on the worker's PATH. A call on fd 9 first tries the lock
@@ -719,6 +735,8 @@ const names = {
   w105: "a symlink at the install lock's path is refused before the worker changes the entry or its target, and no package tool runs",
   w106: "a FIFO at the install lock's path is refused before the worker changes it, and no package tool runs",
   w117: "a dangling symlink at the install lock's path is refused, its target is not created, and no package tool runs",
+  w118: "a chown of the install lock that fails before the open stops the run, leaves the lock as it was, and no package tool runs",
+  w119: "a chown of the install lock that fails after the open stops the run, and no package tool runs",
   w103: "with no install lock before the run, the one narrowing comes after the open",
   w101: "a descriptor a non-root user opened before the narrowing makes a check wait, and it takes the lock only after that holder ends",
 };
@@ -1691,19 +1709,56 @@ try {
     console.log(`  COUNT lock_dangling_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target_absent=${absent ? 1 : 0} link_kept=${link === "/srv/nobody/absent" ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
     return refused && calls === 0 && absent && link === "/srv/nobody/absent" && control > 0;
   });
+  // W118 and W119: a chown of the lock that fails, read by the chown stand-in.
+  const withChownStandIn = (box: Box, fail: "before" | "after"): boolean =>
+    docker(["cp", chownStandInFile, `${box.id}:/run/chown-stand-in`]).status === 0 &&
+    shell(box, `install -m 755 /run/chown-stand-in /usr/sbin/chown && : > /run/chown.log && printf '%s\\n' ${fail} > /run/chown.fail`).status === 0;
+  const chownLog = (box: Box): string => (raw(box, "/run/chown.log") ?? "").trim().split("\n").filter(line => line !== "").join(",");
+  /** The control for both: every chown passes, and a second check makes the lock root's own and ends newer-available. */
+  const chownControl = (box: Box): { exit: number | null; log: string; lock: string; ended: boolean } => {
+    shell(box, "rm -f /run/chown.fail && : > /run/chown.log");
+    const id = runId();
+    const r = work(box, "check", id);
+    return { exit: r.status, log: chownLog(box), lock: lockStat(box), ended: ended(runFile(box, id), "newer-available", null, "check", "no") };
+  };
+  inBoxWhy(names.w118, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (!witness(box)) return "the witness link could not be made";
+    if (!withChownStandIn(box, "before")) return "the chown stand-in could not be installed";
+    const { id, r, calls } = countedCheck(box);
+    if (r.status === null) return "the worker run did not end";
+    const refused = refusedLock(box, id, r), log = chownLog(box), lock = lockStat(box), same = sameFile(box);
+    const c = chownControl(box);
+    if (c.exit === null) return "the control check did not end";
+    console.log(`  COUNT lock_chown_before_refused exit=${r.status} refused=${refused ? 1 : 0} chown_calls=${log} lock=${lock.replace(" ", "_")} same_file=${same ? 1 : 0} calls=${calls} control_exit=${c.exit} control_chown_calls=${c.log} control_lock=${c.lock.replace(" ", "_")}`);
+    return refused && log === "no:1" && lock === "644 root:root" && same && calls === 0 &&
+      c.exit === 0 && c.ended && c.log === "no:0,yes:0" && c.lock === "600 root:root";
+  });
+  inBoxWhy(names.w119, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (!withChownStandIn(box, "after")) return "the chown stand-in could not be installed";
+    const { id, r, calls } = countedCheck(box);
+    if (r.status === null) return "the worker run did not end";
+    const refused = refusedLock(box, id, r), log = chownLog(box);
+    console.log(`  COUNT lock_chown_after_refused exit=${r.status} refused=${refused ? 1 : 0} chown_calls=${log} calls=${calls}`);
+    return refused && log === "no:0,yes:1" && calls === 0;
+  });
   inBoxWhy(names.w100, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (!witness(box)) return "the witness link could not be made";
     const control = nobodyOpen(box);
     const first = work(box, "check", runId());
     if (first.status === null) return "the first check did not end";
+    const afterFirst = lockStat(box), same = sameFile(box);
     const refused = nobodyOpen(box);
     if (!withFlockStandIn(box)) return "the flock stand-in could not be installed";
     const id = runId();
     const r = work(box, "check", id);
     if (r.status === null) return "the worker run did not end";
     const log = flockLog(box).join(",");
-    console.log(`  COUNT lock_refused nobody_at_644=${control ?? "none"} nobody_after=${refused ?? "none"} exit=${r.status} wait=${log}`);
-    return control === 0 && first.status === 0 && refused === 66 && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "free";
+    console.log(`  COUNT lock_refused nobody_at_644=${control ?? "none"} after_first=${afterFirst.replace(" ", "_")} same_file=${same ? 1 : 0} nobody_after=${refused ?? "none"} exit=${r.status} wait=${log}`);
+    return control === 0 && first.status === 0 && afterFirst === "600 root:root" && same && refused === 66 && r.status === 0 &&
+      ended(runFile(box, id), "newer-available", null, "check", "no") && log === "free";
   });
   inBoxWhy(names.w101, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
