@@ -29,6 +29,14 @@
  * entry point reaches it without changing product code or planting a record the product never
  * writes, so the restore it runs is unproven by this suite.
  *
+ * ALSO NOT COVERED: the member states between the two cells. The repair fires only on a member the
+ * product observes `gone`, and `running` is the one other state this fixture reaches through a real
+ * entry point, which the healthy cell grades. Reaching `foreign-pid` needs the member's pid reused
+ * by a live process, `unreadable` needs a process with no readable creation pin, `foreign-host` and
+ * `previous-boot` need another machine or another boot, `unresolved-launch` needs a start
+ * interrupted inside its readiness wait, and `members-running` is Windows only. None is reachable
+ * here without planting a record the product never writes, so none is planted and none is graded.
+ *
  * Usage: pnpm smoke:split-stack-repair
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -53,7 +61,7 @@ import {
 } from "@cotal-ai/workspace";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
-import { instanceProjection, serviceInstances } from "../src/lib/service-instances.js";
+import { instanceProjection, observeServiceProcess, serviceInstances, type ServiceProcessState } from "../src/lib/service-instances.js";
 import { readStackJournal, STACK_DEFINITION } from "../src/lib/stack-journal.js";
 
 const { check, finish } = createSuite();
@@ -169,6 +177,18 @@ function memberPid(ws: string, cotalHome: string, space: string): number | undef
     if (!instanceId) return undefined;
     const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
     return instance === undefined ? undefined : instanceProjection(instance).pid ?? undefined;
+  });
+}
+
+/** The process state the product itself observes for the journal's delivery member, which is the
+ *  value the repair's own test reads. `none` means the journal or the record named no member. */
+function memberState(ws: string, cotalHome: string, space: string): ServiceProcessState | "none" {
+  return withCotalHome(cotalHome, () => {
+    const journal = readStackJournal(ws)?.journal;
+    const instanceId = journal?.space === space ? journal.members.find((row) => row.role === "delivery")?.instanceId : undefined;
+    if (!instanceId) return "none";
+    const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
+    return instance === undefined ? "none" : observeServiceProcess(instance.record.value);
   });
 }
 
@@ -383,10 +403,13 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
   try {
     await splitTheStack(live, REPAIR_SPACE, distCli);
     const splitMember = memberPid(live.ws, live.cotalHome, REPAIR_SPACE);
+    // The product's own observation, not a liveness proxy for it: the repair fires on `gone`, and a
+    // fixture that landed on any other state would otherwise be graded as if it were the split.
+    const splitState = memberState(live.ws, live.cotalHome, REPAIR_SPACE);
     const splitPlain = pidfilePid(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE);
-    const split = splitMember !== undefined && !livePidAlive(splitMember)
+    const split = splitMember !== undefined && splitState === "gone"
       && splitPlain !== undefined && livePidAlive(splitPlain) && splitPlain !== splitMember;
-    const control = `member=${splitMember ?? "none"} plain=${splitPlain ?? "none"}`;
+    const control = `member=${splitMember ?? "none"} state=${splitState} plain=${splitPlain ?? "none"}`;
     if (!split) {
       check(name, false, `the-fixture-did-not-reach-the-split-state · ${control}`);
       return;
@@ -444,8 +467,9 @@ async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCl
 
   try {
     const before = memberPid(live.ws, live.cotalHome, HEALTHY_SPACE);
+    const beforeState = memberState(live.ws, live.cotalHome, HEALTHY_SPACE);
     const beforePlain = pidfilePid(live.ws, HEALTHY_SPACE, DELIVERY_PIDFILE);
-    const control = `member=${before ?? "none"} plain=${beforePlain ?? "none"}`;
+    const control = `member=${before ?? "none"} state=${beforeState} plain=${beforePlain ?? "none"}`;
     if (before === undefined || before !== beforePlain || !livePidAlive(before)) {
       check(name, false, `the-control-stack-was-not-healthy · ${control}`);
       return;
@@ -455,9 +479,17 @@ async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCl
     const output = stripAnsi(`${update.stdout}\n${update.stderr}`);
     live.notePids();
     const after = memberPid(live.ws, live.cotalHome, HEALTHY_SPACE);
+    const afterState = memberState(live.ws, live.cotalHome, HEALTHY_SPACE);
     const afterPlain = pidfilePid(live.ws, HEALTHY_SPACE, DELIVERY_PIDFILE);
     check(`${name}-update-exit`, update.status === 0, `${control} · exit=${String(update.status)} · out=${oneLine(output)}`);
     check(`${name}-says-nothing`, !output.includes(repairLine(HEALTHY_SPACE)), `out=${oneLine(output)}`);
+    // The row the narrowed test binds: this member is not gone while a plain record stands beside
+    // it naming its own process, and the update neither stops that daemon nor rewrites the record.
+    check(
+      `${name}-leaves-a-member-that-is-not-gone`,
+      beforeState === "running" && afterState === "running",
+      `${control} · afterState=${afterState}`,
+    );
     check(
       `${name}-keeps-its-delivery-pid`,
       after === before && afterPlain === beforePlain && livePidAlive(after),

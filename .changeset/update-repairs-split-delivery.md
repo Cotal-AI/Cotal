@@ -9,6 +9,6 @@ daemon that served. In that state bare `cotal status` read the responder as gone
 `cotal status --components` read it serving, and both `cotal up` and `cotal down` refused. The
 update now stops that plain daemon and starts the stack's own delivery member again through the
 service controller, and prints the record it put back. A folder whose records agree is left alone
-and says nothing. The repair never changes the update's outcome or its exit code: when the member
-cannot be started the update starts the plain daemon again and says what happened, leaving the
-same repair by hand.
+and says nothing. The repair never changes the update's outcome or its exit code: when it does not
+finish the update reports whether a delivery daemon is running for that folder, leaving the same
+repair by hand.

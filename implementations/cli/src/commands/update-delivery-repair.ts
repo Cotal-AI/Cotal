@@ -60,23 +60,31 @@ export function stackDeliveryMember(
   return { definition, instance };
 }
 
-/** The split member of this folder: a stack delivery member whose process is not running, beside a
- *  plain delivery record whose own process the identity pin proves is the one it names. Undefined
- *  in every other state, a folder with no stack and a folder whose daemon simply stopped included. */
+/** The split member of this folder: a stack delivery member whose process is observed gone, beside
+ *  a plain delivery record whose own process the identity pin proves is the one it names. Undefined
+ *  in every other state, a folder with no stack and a folder whose daemon simply stopped included.
+ *
+ *  Gone is the only state repaired, and it is the state the split was observed in. Every other
+ *  state a member can read is left alone because this step repairs only what it can prove: a member
+ *  reading `foreign-pid`, `unreadable`, `foreign-host`, `previous-boot`, `members-running` or
+ *  `unresolved-launch` has a process this host cannot account for, and the plain record beside it
+ *  can be that member's own daemon, which this step would then stop for nothing. */
 function splitDeliveryMember(
   root: string,
   space: string,
 ): { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot } | undefined {
-  const member = stackDeliveryMember(root, space, (state) => state !== "running");
+  const member = stackDeliveryMember(root, space, (state) => state === "gone");
   if (!member) return undefined;
   const context = { root, space };
   if (!processRecorded(DELIVERY_PROCESS, context)) return undefined;
   return verifyIdentityPin(localProcessPath(DELIVERY_PROCESS.pidFile, context)).kind === "match" ? member : undefined;
 }
 
-/** Start the plain daemon again after a repair stopped it and could not start the member, with the
- *  call the fence that made this state used for its own restore. Delivery is not left down because
- *  the repair tried. */
+/** Start the plain daemon after a repair that could not put the record back, with the call the
+ *  fence that made this state used for its own restore. Delivery is not left down because the
+ *  repair tried. It reports what is there rather than what the repair meant to do: a daemon the
+ *  failed stop left running is adopted and reported running, because `ensureDelivery` reuses a
+ *  record it reads alive instead of starting a second daemon on the same fanout. */
 async function restorePlainDaemon(manager: OwnUpdateManager): Promise<boolean> {
   const previous = process.cwd();
   try {
@@ -96,17 +104,22 @@ async function restorePlainDaemon(manager: OwnUpdateManager): Promise<boolean> {
 async function repairOneFolder(manager: OwnUpdateManager): Promise<string | undefined> {
   const member = splitDeliveryMember(manager.root, manager.space);
   if (!member) return undefined;
-  // The plain record goes first: the delivery adapter refuses to build a launch while a live,
-  // foreign or unresolved plain record stands beside the member it is starting.
-  await stopLocalProcess(DELIVERY_PROCESS, { root: manager.root, space: manager.space });
   try {
+    // The plain record goes first: the delivery adapter refuses to build a launch while a live,
+    // foreign or unresolved plain record stands beside the member it is starting. The stop is
+    // inside this try because two of its throws follow a delivered signal, so neither leaves the
+    // daemon provably up: `stopLocalProcess` throws at local-process-stop.ts:260 when a signalled
+    // process does not confirm its exit, and again from its own `finally` at :273 when the record
+    // of a process that did exit could not be removed. Every other throw of that function happens
+    // before the signal, and the restore below adopts a daemon those leave running.
+    await stopLocalProcess(DELIVERY_PROCESS, { root: manager.root, space: manager.space });
     const started = await startProcessService(member.definition, { instance: member.instance.name });
     const pid = started.instance.record.value.process?.pid;
     return c.green(`✓ repaired the delivery record of ${manager.space}${pid === undefined ? "" : ` (pid ${pid})`}`);
   } catch (error) {
     const restored = await restorePlainDaemon(manager);
     const detail = error instanceof Error ? error.message : String(error);
-    return `! the delivery record of ${manager.space} was not repaired: ${detail}. ${restored ? "The delivery daemon runs again as a plain process." : "No delivery daemon was started in its place."} To repair it yourself, ${MANUAL_REMEDY}.`;
+    return `! the delivery record of ${manager.space} was not repaired: ${detail}. ${restored ? "The delivery daemon runs as a plain process." : "No delivery daemon runs."} To repair it yourself, ${MANUAL_REMEDY}.`;
   }
 }
 
@@ -118,8 +131,9 @@ export async function repairLocalSplitDelivery(target: Record<string, unknown>):
       const line = await repairOneFolder(manager);
       if (line) userLines.push(line);
     } catch (error) {
-      // A record this step could not read, or a plain stop it was refused. Nothing was stopped in
-      // either case, so the folder is as it was and the person is given the repair by hand.
+      // A record this step could not read. The stop and the start both sit inside the try of
+      // `repairOneFolder`, which reaches here only from `splitDeliveryMember`, so nothing was
+      // stopped, the folder is as it was, and the person is given the repair by hand.
       const detail = error instanceof Error ? error.message : String(error);
       userLines.push(`! the delivery record of ${manager.space} was not repaired: ${detail}. To repair it yourself, ${MANUAL_REMEDY}.`);
     }
