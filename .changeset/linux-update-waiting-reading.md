@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-On Linux, `cotal update` no longer says an update may have changed the installed version when an update that answered its own start request never got past the system updater's lock. It now says the update didn't start, with exit 5. An update that answered its own start request and stopped before it installed anything now says so, with exit 5.
+On Linux, when `cotal update` starts an update and the run that answers that start never gets past the system updater's lock, it no longer says the update may have changed the installed version. It now says the update didn't start, with exit 5. When that run stops before it installs anything, it now says so, with exit 5.
