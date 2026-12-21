@@ -219,26 +219,38 @@ export interface PointerSource {
   runText(run: string): string | undefined;
 }
 
-/** How many times collectPointers reads the pointers through before it gives up on them holding still. */
+/** How many times collectPointers compares one pass with the next before it gives up on the records holding still. */
 export const POINTER_ATTEMPTS = 3;
 
 /**
- * Both pointers, read in the order pausedBy relies on: last-install; when it names a run, that run's file through the run-file
- * reader; then last-installed, so it is read after that run was seen ended; then last-install again. When the second last-install
- * read differs from the first, a run wrote it between the reads, and the whole read starts again, up to POINTER_ATTEMPTS times. If it
- * never holds still, last-install is given as unreadable, with no run, as a record the command could not read, which says nothing
- * about a pause; last-installed is the last pass's.
+ * Both pointers and the state of the run last-install names, as the records stood at one moment while the command read them. A
+ * pass reads last-install, that run's file when it names one, and then last-installed. Passes are read until two in a row agree
+ * on all three, and the second is returned. The worker only ever moves each pointer to the run that writes it, a newer run, and a
+ * run's file only forward (waiting, then running, then ended), so a record that differed between two agreeing passes would have
+ * had to change and change back, which the worker never does. Two agreeing passes therefore held all three at once, at the
+ * moment between the end of the first and the start of the second. Comparisons are made up to POINTER_ATTEMPTS times; if no two
+ * passes agree, last-install is given as unreadable, with no run, as a record the command could not read, which says nothing
+ * about a pause, and last-installed is the last pass's.
  */
 export function collectPointers(source: PointerSource): Omit<LinuxUpdatePointers, "policy"> {
-  let last: Omit<LinuxUpdatePointers, "policy"> | undefined;
-  for (let attempt = 0; attempt < POINTER_ATTEMPTS; attempt++) {
+  const pass = (): Omit<LinuxUpdatePointers, "policy"> => {
     const lastInstall = source.pointer("last-install.json");
     const lastInstallRun = lastInstall.reading === "names" ? runState(lastInstall.run, source.runText(lastInstall.run)) : undefined;
-    const lastInstalled = source.pointer("last-installed.json");
-    last = { lastInstalled, lastInstall, ...(lastInstallRun === undefined ? {} : { lastInstallRun }) };
-    if (samePointer(lastInstall, source.pointer("last-install.json"))) return last;
+    return { lastInstall, ...(lastInstallRun === undefined ? {} : { lastInstallRun }), lastInstalled: source.pointer("last-installed.json") };
+  };
+  let previous = pass();
+  for (let attempt = 0; attempt < POINTER_ATTEMPTS; attempt++) {
+    const next = pass();
+    if (samePass(previous, next)) return next;
+    previous = next;
   }
-  return { lastInstalled: last!.lastInstalled, lastInstall: { reading: "unreadable" } };
+  return { lastInstalled: previous.lastInstalled, lastInstall: { reading: "unreadable" } };
+}
+
+/** Whether two passes agree: both pointers the same, and the named run in the same state. */
+function samePass(first: Omit<LinuxUpdatePointers, "policy">, second: Omit<LinuxUpdatePointers, "policy">): boolean {
+  return samePointer(first.lastInstall!, second.lastInstall!) && samePointer(first.lastInstalled, second.lastInstalled)
+    && first.lastInstallRun === second.lastInstallRun;
 }
 
 /** Whether two reads of a pointer gave the same answer: the same word, and the same run when they name one. */

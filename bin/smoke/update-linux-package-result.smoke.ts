@@ -42,22 +42,16 @@
  *      reader must add up in more than one read, stopping at the first part that takes the total past 4096. Controls in the cell:
  *      the same failure given at open with ENOENT is absent, with ELOOP broken, and on a path that is not a regular file broken;
  *      two parts whose second makes it other bytes are broken;
- *  R14 the result by pointer state, as one table: every snapshot class the pointer collector can return (both pointers naming the
- *      run; last-install naming a run still running, one with no run file, or an ended run last-installed does not name; either
- *      pointer broken; either pointer unreadable; last-install never holding still, driven through collectPointers itself; no
- *      last-install with a lagging last-installed) by every run outcome the result reads (installed proven and unproven, up to
- *      date, newer available, refused unresolved, held or opted out, a failed code, changed maybe). Each row's exit, sentence,
- *      remedy and warning is written out in the table. Pairs that cannot occur are listed as such with their reason, and the cell
- *      checks that the rows and those pairs together are the whole product. Paused (a broken pointer, or last-install naming an
- *      ended run last-installed does not name): an unproven install says the paused sentence with the remedy; a proven result keeps
- *      its outcome and exit and gains one warning, the note with the remedy. An unreadable pointer, and a last-install that never
- *      holds still, claim no pause and add the remedy only to an unproven install. The updater's own unresolved refusal names the
- *      remedy in every state; held and opted-out refusals keep their own sentence. Six rows give the remedy and the paused sentence
- *      by setting (`cotal update --self` with automatic installs off, the administrator unit otherwise). The collector's own rows
- *      count every read: a run that wrote last-install between two reads makes the read start again and then sees the pause; a
- *      last-install that never holds still gives up after three passes as unreadable; a run still running claims nothing; and a run
- *      the updater records as ended while last-installed still names the run before is paused, the worker's window before it writes
- *      last-installed;
+ *  R14 the result by pointer state, as one table: every value the pointer collector can return for last-install (naming the
+ *      reported run or another, with that run ended, running or neither; absent; broken; unreadable) by every value for
+ *      last-installed (naming the reported run or another; absent; broken; unreadable), 45 rows, each against 8 run outcomes
+ *      (installed, up to date, newer available, refused unresolved, held or opted out, a failed code, changed maybe). Each of the
+ *      360 cells writes out its exit, sentence, remedy and warning, and the cell checks that the rows are the whole product, each
+ *      once, with every outcome. Six rows give the remedy and the paused sentence by setting (`cotal update --self` with automatic
+ *      installs off, the administrator unit otherwise). The collector's own rows count every read, a pass being last-install, that
+ *      run's file, then last-installed: two agreeing passes end the read; a run that wrote last-install and ended between two
+ *      passes, a run that ended between two passes, and a last-installed that moved each take a third pass; a last-install that
+ *      never holds still gives up after four passes as unreadable; a run still running claims nothing;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -131,7 +125,7 @@ const names = {
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
-  r14: "every pointer state by every run outcome gives its written exit, sentence, remedy and warning, and the table is the whole product",
+  r14: "every pointer value by every run outcome gives its written exit, sentence, remedy and warning, and the collector reads until two passes agree",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -354,18 +348,19 @@ try {
     const other = "c".repeat(32);
     const ready = fixture.sentences.ready!.replace("{version}", String(installed.installedAfter));
     const none = fileOf(fixture, "parse: up to date");
-    // The whole table: every snapshot class the collector can return, by every run outcome the result reads. Each row's exit,
-    // message, remedy and warning is written out; nothing here restates the rule. Policy is "on", so a remedy is the unit.
-    type Klass = "both_name" | "install_running" | "install_no_file" | "install_ended_unrecorded" | "last_install_broken"
-      | "last_installed_broken" | "last_install_unreadable" | "last_installed_unreadable" | "never_still" | "lagging_no_last_install";
-    type Ending = "installed_proven" | "installed_unproven" | "none" | "newer" | "refused_unresolved" | "refused_held"
-      | "refused_opted_out" | "failed_network" | "changed_maybe";
-    const klasses: readonly Klass[] = ["both_name", "install_running", "install_no_file", "install_ended_unrecorded", "last_install_broken",
-      "last_installed_broken", "last_install_unreadable", "last_installed_unreadable", "never_still", "lagging_no_last_install"];
-    const endings: readonly Ending[] = ["installed_proven", "installed_unproven", "none", "newer", "refused_unresolved", "refused_held",
-      "refused_opted_out", "failed_network", "changed_maybe"];
+    // The whole table: every value the pointer collector can return for last-install (9) by every value for last-installed (5),
+    // each against 8 run outcomes from the shared cases. "this" is the run the result reports; last-install's other run is a later
+    // run, last-installed's other run is neither. Each cell is written out: exit, sentence, remedy, warning. Policy is "on", so a
+    // remedy is the administrator unit.
+    type InstallValue = "this_ended" | "this_running" | "this_none" | "other_ended" | "other_running" | "other_none" | "absent" | "broken" | "unreadable";
+    type InstalledValue = "this" | "other" | "absent" | "broken" | "unreadable";
+    type Ending = "installed" | "none" | "newer" | "refused_unresolved" | "refused_held" | "refused_opted_out" | "failed_network" | "changed_maybe";
+    type Expected = readonly [number, string, "unit" | "none", "yes" | "no"];
+    const installValues: readonly InstallValue[] = ["this_ended", "this_running", "this_none", "other_ended", "other_running", "other_none", "absent", "broken", "unreadable"];
+    const installedValues: readonly InstalledValue[] = ["this", "other", "absent", "broken", "unreadable"];
+    const endings: readonly Ending[] = ["installed", "none", "newer", "refused_unresolved", "refused_held", "refused_opted_out", "failed_network", "changed_maybe"];
     const files: Readonly<Record<Ending, Record<string, unknown>>> = {
-      installed_proven: installed, installed_unproven: installed, none, newer, refused_unresolved: refused,
+      installed, none, newer, refused_unresolved: refused,
       refused_held: fileOf(fixture, "parse: refused held"), refused_opted_out: fileOf(fixture, "parse: refused opted-out"),
       failed_network: fileOf(fixture, "parse: failed network before install"), changed_maybe: fileOf(fixture, "parse: failed install at the install stage"),
     };
@@ -376,150 +371,73 @@ try {
       refused_opted_out: fixture.refusalSentences["opted-out"]!, failed_network: fixture.failureSentences.network!,
     };
     const later = "b".repeat(32);
-    const ranFile = (state: "ended" | "running"): string => JSON.stringify({
-      kind: "cotal-linux-package-update-run", schema: 1, run: later, mode: "install", started: 1000, state, stage: "install",
-      outcome: state === "ended" ? "failed" : null, code: state === "ended" ? "install" : null, changed: "maybe", installedBefore: "0.206.0",
-      candidate: "0.207.0", installedAfter: null, resolvedBy: null, ended: state === "ended" ? 2000 : null,
-    });
-    // The pointers each class gives. last-installed names the reported run where the row proves an install, another run otherwise.
-    const snapshot = (klass: Klass, proven: boolean): Pointers | undefined => {
-      const named = namesRun(proven ? run : other);
-      switch (klass) {
-        case "both_name": return { lastInstalled: named, lastInstall: named, lastInstallRun: "ended", policy: "on" };
-        case "install_running": return { lastInstalled: named, lastInstall: namesRun(later), lastInstallRun: "running", policy: "on" };
-        case "install_no_file": return { lastInstalled: named, lastInstall: namesRun(later), lastInstallRun: "none", policy: "on" };
-        case "install_ended_unrecorded": return { lastInstalled: named, lastInstall: namesRun(later), lastInstallRun: "ended", policy: "on" };
-        case "last_install_broken": return { lastInstalled: named, lastInstall: readAs("broken"), policy: "on" };
-        case "last_installed_broken": return { lastInstalled: readAs("broken"), lastInstall: readAs("absent"), policy: "on" };
-        case "last_install_unreadable": return { lastInstalled: named, lastInstall: readAs("unreadable"), policy: "on" };
-        case "last_installed_unreadable": return { lastInstalled: readAs("unreadable"), lastInstall: readAs("absent"), policy: "on" };
-        case "lagging_no_last_install": return { lastInstalled: named, lastInstall: readAs("absent"), policy: "on" };
-        case "never_still": {
-          // collectPointers itself: last-install reads broken, then names a later ended run, on every pass.
-          let reads = 0;
-          const got = reading?.collectPointers?.({
-            pointer: name => name === "last-install.json" ? (reads++ % 2 === 0 ? readAs("broken") : namesRun(later)) : named,
-            runText: id => id === later ? ranFile("ended") : undefined,
-          });
-          return got && { ...got, policy: "on" };
-        }
-      }
+    const lastInstallOf = (value: InstallValue): Pick<Pointers, "lastInstall" | "lastInstallRun"> => {
+      if (value === "absent" || value === "broken" || value === "unreadable") return { lastInstall: readAs(value) };
+      const [who, state] = value.split("_") as ["this" | "other", "ended" | "running" | "none"];
+      return { lastInstall: namesRun(who === "this" ? run : later), lastInstallRun: state };
     };
-    // [class, outcome, exit, message, remedy, warning]
-    const product: readonly (readonly [Klass, Ending, number, string, "unit" | "none", "yes" | "no"])[] = [
-      // both_name
-      ["both_name", "installed_proven", 0, "ready", "none", "no"],
-      ["both_name", "installed_unproven", 3, "unconfirmed", "none", "no"],
-      ["both_name", "none", 0, "current", "none", "no"],
-      ["both_name", "newer", 0, "available", "none", "no"],
-      ["both_name", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["both_name", "refused_held", 2, "refused_held", "none", "no"],
-      ["both_name", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["both_name", "failed_network", 5, "failed_network", "none", "no"],
-      ["both_name", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // install_running
-      ["install_running", "installed_proven", 0, "ready", "none", "no"],
-      ["install_running", "installed_unproven", 3, "unconfirmed", "none", "no"],
-      ["install_running", "none", 0, "current", "none", "no"],
-      ["install_running", "newer", 0, "available", "none", "no"],
-      ["install_running", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["install_running", "refused_held", 2, "refused_held", "none", "no"],
-      ["install_running", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["install_running", "failed_network", 5, "failed_network", "none", "no"],
-      ["install_running", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // install_no_file
-      ["install_no_file", "installed_proven", 0, "ready", "none", "no"],
-      ["install_no_file", "installed_unproven", 3, "unconfirmed", "none", "no"],
-      ["install_no_file", "none", 0, "current", "none", "no"],
-      ["install_no_file", "newer", 0, "available", "none", "no"],
-      ["install_no_file", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["install_no_file", "refused_held", 2, "refused_held", "none", "no"],
-      ["install_no_file", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["install_no_file", "failed_network", 5, "failed_network", "none", "no"],
-      ["install_no_file", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // install_ended_unrecorded
-      ["install_ended_unrecorded", "installed_proven", 0, "ready", "none", "yes"],
-      ["install_ended_unrecorded", "installed_unproven", 3, "paused", "unit", "no"],
-      ["install_ended_unrecorded", "none", 0, "current", "none", "yes"],
-      ["install_ended_unrecorded", "newer", 0, "available", "none", "yes"],
-      ["install_ended_unrecorded", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["install_ended_unrecorded", "refused_held", 2, "refused_held", "none", "no"],
-      ["install_ended_unrecorded", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["install_ended_unrecorded", "failed_network", 5, "failed_network", "none", "no"],
-      ["install_ended_unrecorded", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // last_install_broken
-      ["last_install_broken", "installed_proven", 0, "ready", "none", "yes"],
-      ["last_install_broken", "installed_unproven", 3, "paused", "unit", "no"],
-      ["last_install_broken", "none", 0, "current", "none", "yes"],
-      ["last_install_broken", "newer", 0, "available", "none", "yes"],
-      ["last_install_broken", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["last_install_broken", "refused_held", 2, "refused_held", "none", "no"],
-      ["last_install_broken", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["last_install_broken", "failed_network", 5, "failed_network", "none", "no"],
-      ["last_install_broken", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // last_installed_broken
-      ["last_installed_broken", "installed_unproven", 3, "paused", "unit", "no"],
-      ["last_installed_broken", "none", 0, "current", "none", "yes"],
-      ["last_installed_broken", "newer", 0, "available", "none", "yes"],
-      ["last_installed_broken", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["last_installed_broken", "refused_held", 2, "refused_held", "none", "no"],
-      ["last_installed_broken", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["last_installed_broken", "failed_network", 5, "failed_network", "none", "no"],
-      ["last_installed_broken", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // last_install_unreadable
-      ["last_install_unreadable", "installed_proven", 0, "ready", "none", "no"],
-      ["last_install_unreadable", "installed_unproven", 3, "unconfirmed", "unit", "no"],
-      ["last_install_unreadable", "none", 0, "current", "none", "no"],
-      ["last_install_unreadable", "newer", 0, "available", "none", "no"],
-      ["last_install_unreadable", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["last_install_unreadable", "refused_held", 2, "refused_held", "none", "no"],
-      ["last_install_unreadable", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["last_install_unreadable", "failed_network", 5, "failed_network", "none", "no"],
-      ["last_install_unreadable", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // last_installed_unreadable
-      ["last_installed_unreadable", "installed_unproven", 3, "unconfirmed", "unit", "no"],
-      ["last_installed_unreadable", "none", 0, "current", "none", "no"],
-      ["last_installed_unreadable", "newer", 0, "available", "none", "no"],
-      ["last_installed_unreadable", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["last_installed_unreadable", "refused_held", 2, "refused_held", "none", "no"],
-      ["last_installed_unreadable", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["last_installed_unreadable", "failed_network", 5, "failed_network", "none", "no"],
-      ["last_installed_unreadable", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // never_still
-      ["never_still", "installed_proven", 0, "ready", "none", "no"],
-      ["never_still", "installed_unproven", 3, "unconfirmed", "unit", "no"],
-      ["never_still", "none", 0, "current", "none", "no"],
-      ["never_still", "newer", 0, "available", "none", "no"],
-      ["never_still", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["never_still", "refused_held", 2, "refused_held", "none", "no"],
-      ["never_still", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["never_still", "failed_network", 5, "failed_network", "none", "no"],
-      ["never_still", "changed_maybe", 3, "unconfirmed", "none", "no"],
-      // lagging_no_last_install
-      ["lagging_no_last_install", "installed_unproven", 3, "unconfirmed", "none", "no"],
-      ["lagging_no_last_install", "none", 0, "current", "none", "no"],
-      ["lagging_no_last_install", "newer", 0, "available", "none", "no"],
-      ["lagging_no_last_install", "refused_unresolved", 2, "refused_unresolved", "unit", "no"],
-      ["lagging_no_last_install", "refused_held", 2, "refused_held", "none", "no"],
-      ["lagging_no_last_install", "refused_opted_out", 2, "refused_opted_out", "none", "no"],
-      ["lagging_no_last_install", "failed_network", 5, "failed_network", "none", "no"],
-      ["lagging_no_last_install", "changed_maybe", 3, "unconfirmed", "none", "no"],
+    const lastInstalledOf = (value: InstalledValue): PointerRead =>
+      value === "this" ? namesRun(run) : value === "other" ? namesRun(other) : readAs(value);
+    // [last-install, last-installed, { ending: [exit, sentence, remedy, warning] }]
+    const product: readonly (readonly [InstallValue, InstalledValue, Readonly<Record<Ending, Expected>>])[] = [
+      ["this_ended", "this", { installed: [0, "ready", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_ended", "other", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_ended", "absent", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_ended", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_ended", "unreadable", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_running", "this", { installed: [0, "ready", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_running", "other", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_running", "absent", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_running", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_running", "unreadable", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_none", "this", { installed: [0, "ready", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_none", "other", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_none", "absent", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_none", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["this_none", "unreadable", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_ended", "this", { installed: [0, "ready", "none", "yes"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_ended", "other", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_ended", "absent", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_ended", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_ended", "unreadable", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_running", "this", { installed: [0, "ready", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_running", "other", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_running", "absent", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_running", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_running", "unreadable", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_none", "this", { installed: [0, "ready", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_none", "other", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_none", "absent", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_none", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["other_none", "unreadable", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["absent", "this", { installed: [0, "ready", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["absent", "other", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["absent", "absent", { installed: [3, "unconfirmed", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["absent", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["absent", "unreadable", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["broken", "this", { installed: [0, "ready", "none", "yes"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["broken", "other", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["broken", "absent", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["broken", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["broken", "unreadable", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["unreadable", "this", { installed: [0, "ready", "none", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["unreadable", "other", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["unreadable", "absent", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["unreadable", "broken", { installed: [3, "paused", "unit", "no"], none: [0, "current", "none", "yes"], newer: [0, "available", "none", "yes"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
+      ["unreadable", "unreadable", { installed: [3, "unconfirmed", "unit", "no"], none: [0, "current", "none", "no"], newer: [0, "available", "none", "no"], refused_unresolved: [2, "refused_unresolved", "unit", "no"], refused_held: [2, "refused_held", "none", "no"], refused_opted_out: [2, "refused_opted_out", "none", "no"], failed_network: [5, "failed_network", "none", "no"], changed_maybe: [3, "unconfirmed", "none", "no"] }],
     ];
-    // Cannot occur: a proven install needs last-installed to name the run, which last_installed_broken, last_installed_unreadable
-    // and lagging_no_last_install (last-installed naming another run) each rule out.
-    const cannotOccur: readonly (readonly [Klass, Ending])[] = [
-      ["last_installed_broken", "installed_proven"], ["last_installed_unreadable", "installed_proven"], ["lagging_no_last_install", "installed_proven"],
-    ];
-    const pairs = [...product.map(([klass, ending]) => `${klass}/${ending}`), ...cannotOccur.map(([klass, ending]) => `${klass}/${ending}`)];
-    const full = klasses.flatMap(klass => endings.map(ending => `${klass}/${ending}`));
-    const complete = pairs.length === full.length && new Set(pairs).size === pairs.length && full.every(pair => pairs.includes(pair));
-    const productWrong = product.filter(([klass, ending, exit, message, remedy, warning]) => {
-      const pointers = snapshot(klass, ending === "installed_proven");
-      const got = pointers && of(files[ending], pointers);
+    const keys = product.map(([install, installedValue]) => `${install}/${installedValue}`);
+    const full = installValues.flatMap(install => installedValues.map(installedValue => `${install}/${installedValue}`));
+    const complete = keys.length === full.length && new Set(keys).size === keys.length && full.every(key => keys.includes(key))
+      && product.every(([, , cells]) => endings.every(ending => cells[ending] !== undefined) && Object.keys(cells).length === endings.length);
+    const cells = product.reduce((count, [, , row]) => count + Object.keys(row).length, 0);
+    const productWrong = product.flatMap(([install, installedValue, row]) => endings.filter(ending => {
+      const [exit, message, remedy, warning] = row[ending];
+      const got = of(files[ending], { ...lastInstallOf(install), lastInstalled: lastInstalledOf(installedValue), policy: "on" });
       return got === undefined || exitCode(got.outcome, got.code) !== exit || got.message !== messages[message]
         || got.remedy !== (remedy === "unit" ? unit : undefined) || got.warning !== (warning === "yes" ? noteOn : undefined);
-    }).map(([klass, ending]) => `${klass}/${ending}`);
-    console.log(`  COUNT pointer_product rows=${product.length} cannot=${cannotOccur.length} complete=${complete} wrong=${productWrong.length}${productWrong.map(pair => ` ${pair}`).join("")}`);
+    }).map(ending => `${install}/${installedValue}/${ending}`));
+    console.log(`  COUNT pointer_product rows=${product.length} cells=${cells} complete=${complete} wrong=${productWrong.length}${productWrong.map(key => ` ${key}`).join("")}`);
 
     // The remedy and the paused sentence by setting, which the product holds at "on".
     const rows: readonly [string, Record<string, unknown>, Pointers, Want][] = [
@@ -537,56 +455,66 @@ try {
     });
     console.log(`  COUNT pointer_policy rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
 
-    // The collector itself, driven through scripted reads: each read of a pointer takes the next answer its script has for that file
-    // (the last answer repeats), and a run's file is that run's text. Every pointer read and run-file read is counted.
+    // The collector itself, driven through scripted reads. Each read of a pointer takes the next answer its script has for that file,
+    // and each read of a run's file the next text its script has for that run; the last answer repeats. Every read is counted.
     const runFile = (id: string, state: "ended" | "running"): string => JSON.stringify({
       kind: "cotal-linux-package-update-run", schema: 1, run: id, mode: "install", started: 1000, state, stage: "install",
       outcome: state === "ended" ? "failed" : null, code: state === "ended" ? "install" : null, changed: "maybe", installedBefore: "0.206.0",
       candidate: "0.207.0", installedAfter: null, resolvedBy: null, ended: state === "ended" ? 2000 : null,
     });
     const a = "a".repeat(32), b = "b".repeat(32);
-    type Script = { readonly install: readonly PointerRead[]; readonly installed: readonly PointerRead[]; readonly runs: Readonly<Record<string, string>> };
+    type Script = { readonly install: readonly PointerRead[]; readonly installed: readonly PointerRead[]; readonly runs: Readonly<Record<string, readonly string[]>> };
     const collect = (script: Script) => {
       const calls = { install: 0, installed: 0, runs: 0 };
-      const take = (list: readonly PointerRead[], n: number): PointerRead => list[Math.min(n, list.length - 1)]!;
+      const runReads: Record<string, number> = {};
+      const take = <T,>(list: readonly T[], n: number): T => list[Math.min(n, list.length - 1)]!;
       const got = reading?.collectPointers?.({
         pointer: name => name === "last-install.json" ? take(script.install, calls.install++) : take(script.installed, calls.installed++),
-        runText: run => { calls.runs++; return script.runs[run]; },
+        runText: id => { calls.runs++; const texts = script.runs[id]; if (!texts) return undefined; const n = runReads[id] ?? 0; runReads[id] = n + 1; return take(texts, n); },
       });
       return { got, calls };
     };
-    type Collected = { readonly label: string; readonly script: Script; readonly paused: boolean; readonly lastInstallRun?: string; readonly lastInstall?: string;
-      readonly calls: { readonly install: number; readonly installed: number; readonly runs: number } };
+    type Collected = { readonly label: string; readonly script: Script; readonly paused: boolean; readonly lastInstall: string; readonly lastInstallRun?: string;
+      readonly lastInstalled: string; readonly calls: { readonly install: number; readonly installed: number; readonly runs: number } };
+    const shown = (pointer: PointerRead | undefined): string => pointer === undefined ? "none" : pointer.reading === "names" ? pointer.run.slice(0, 1) : pointer.reading;
     const collected: readonly Collected[] = [
-      // The reader's sequence: last-install A and A's ended file, then a run B writes last-install and ends; last-installed is still A;
-      // the second read sees B. The read starts again and sees B, B ended, A, B: paused.
-      { label: "restart_sees_later_run", script: { install: [namesRun(a), namesRun(b), namesRun(b), namesRun(b)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended"), [b]: runFile(b, "ended") } },
-        paused: true, lastInstallRun: "ended", calls: { install: 4, installed: 2, runs: 2 } },
-      // last-install changes on every read: the read gives up after POINTER_ATTEMPTS, gives last-install as unreadable with no run,
-      // and claims nothing.
-      { label: "never_holds_still", script: { install: [namesRun(a), namesRun(b), namesRun(a), namesRun(b), namesRun(a), namesRun(b), namesRun(a)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended"), [b]: runFile(b, "ended") } },
-        paused: false, lastInstall: "unreadable", calls: { install: 6, installed: 3, runs: 3 } },
-      // Control: A named by both, A ended, holding still: no pause, in one pass.
-      { label: "control_stable_both_a", script: { install: [namesRun(a)], installed: [namesRun(a)], runs: { [a]: runFile(a, "ended") } },
-        paused: false, lastInstallRun: "ended", calls: { install: 2, installed: 1, runs: 1 } },
+      // A run B writes last-install and ends between the first two passes: they differ, the second and third agree on B ended.
+      { label: "restart_sees_later_run", script: { install: [namesRun(a), namesRun(b)], installed: [namesRun(a)], runs: { [a]: [runFile(a, "ended")], [b]: [runFile(b, "ended")] } },
+        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", calls: { install: 3, installed: 3, runs: 3 } },
+      // last-install changes on every pass: three comparisons differ, four passes, and last-install is given as unreadable.
+      { label: "never_holds_still", script: { install: [namesRun(a), namesRun(b), namesRun(a), namesRun(b)], installed: [namesRun(a)], runs: { [a]: [runFile(a, "ended")], [b]: [runFile(b, "ended")] } },
+        paused: false, lastInstall: "unreadable", lastInstalled: "a", calls: { install: 4, installed: 4, runs: 4 } },
+      // Control: A named by both, A ended, holding still: no pause, in two passes.
+      { label: "control_stable_both_a", script: { install: [namesRun(a)], installed: [namesRun(a)], runs: { [a]: [runFile(a, "ended")] } },
+        paused: false, lastInstall: "a", lastInstallRun: "ended", lastInstalled: "a", calls: { install: 2, installed: 2, runs: 2 } },
       // B still running: no claim.
-      { label: "b_running", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: runFile(b, "running") } },
-        paused: false, lastInstallRun: "running", calls: { install: 2, installed: 1, runs: 1 } },
-      // The worker's window between recording B ended and writing last-installed, holding still: paused, as the comment says.
-      { label: "window_b_ended_installed_old", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: runFile(b, "ended") } },
-        paused: true, lastInstallRun: "ended", calls: { install: 2, installed: 1, runs: 1 } },
+      { label: "b_running", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: [runFile(b, "running")] } },
+        paused: false, lastInstall: "b", lastInstallRun: "running", lastInstalled: "a", calls: { install: 2, installed: 2, runs: 2 } },
+      // The worker's window between recording B ended and writing last-installed, holding still: paused, as pausedBy's comment says.
+      { label: "window_b_ended_installed_old", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: [runFile(b, "ended")] } },
+        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", calls: { install: 2, installed: 2, runs: 2 } },
+      // The pointers hold still, and B reads running in the first pass and ended from the second: a third pass agrees on ended.
+      { label: "b_ends_between", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: [runFile(b, "running"), runFile(b, "ended")] } },
+        paused: true, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "a", calls: { install: 3, installed: 3, runs: 3 } },
+      // last-installed moves from A to B between the first two passes: a third pass agrees, with B in both.
+      { label: "installed_moves", script: { install: [namesRun(b)], installed: [namesRun(a), namesRun(b)], runs: { [b]: [runFile(b, "ended")] } },
+        paused: false, lastInstall: "b", lastInstallRun: "ended", lastInstalled: "b", calls: { install: 3, installed: 3, runs: 3 } },
+      // Control: B running in every pass: two passes, running, no pause.
+      { label: "control_b_running_every_pass", script: { install: [namesRun(b)], installed: [namesRun(a)], runs: { [b]: [runFile(b, "running"), runFile(b, "running")] } },
+        paused: false, lastInstall: "b", lastInstallRun: "running", lastInstalled: "a", calls: { install: 2, installed: 2, runs: 2 } },
     ];
     const collectedWrong = collected.filter(row => {
       const { got, calls } = collect(row.script);
       if (!got) return true;
       const pausedNow = reading?.resultOf({ reading: "latest-run-of-mode", run: String(none.run) }, none, { ...got, policy: "on" })?.warning !== undefined;
-      return pausedNow !== row.paused || got.lastInstallRun !== row.lastInstallRun || (row.lastInstall !== undefined && got.lastInstall?.reading !== row.lastInstall)
+      return pausedNow !== row.paused || shown(got.lastInstall) !== row.lastInstall || got.lastInstallRun !== row.lastInstallRun
+        || shown(got.lastInstalled) !== row.lastInstalled
         || calls.install !== row.calls.install || calls.installed !== row.calls.installed || calls.runs !== row.calls.runs;
     });
     console.log(`  COUNT pointer_collect rows=${collected.length} wrong=${collectedWrong.length}${collectedWrong.map(row => ` ${row.label}`).join("")} attempts=${reading?.POINTER_ATTEMPTS ?? "none"}`);
-    cell(names.r14, reading !== undefined && product.length === 87 && cannotOccur.length === 3 && complete && productWrong.length === 0
+    cell(names.r14, reading !== undefined && product.length === 45 && cells === 360 && complete && productWrong.length === 0
       && rows.length === 6 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused && reading.LINUX_UPDATE_PAUSED_NOTE === note
-      && collected.length === 5 && collectedWrong.length === 0 && reading.POINTER_ATTEMPTS === 3);
+      && collected.length === 8 && collectedWrong.length === 0 && reading.POINTER_ATTEMPTS === 3);
   }
 
   const unit = await load<UnitModule>("update-linux-unit.js");
