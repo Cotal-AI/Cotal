@@ -25,7 +25,8 @@ setup_failed() { printf 'SETUP FAILED: %s. No case is reported.\n' "$*" >&2; exi
 (( $# == 2 )) || { printf 'Usage: %s <tree> <out>\n' "$0" >&2; exit 2; }
 fetcher=$1/desktop/scripts/fetch-published-rpms.sh
 [[ -f $fetcher ]] || setup_failed "$1 has no desktop/scripts/fetch-published-rpms.sh"
-grep -Fq 'list-objects-v2' "$fetcher" || setup_failed "$1 is not the fold head"
+# Only the corrected head lists the bucket and matches the key with no tr pipe, which pipefail could turn into an absence.
+grep -Fq 'list-objects-v2' "$fetcher" && ! grep -Fq "tr '\\t'" "$fetcher" || setup_failed "$1 is not the fold head"
 [[ -d $2 && -z $(ls -A -- "$2") ]] || setup_failed "$2 is not an existing empty directory"
 tree=$(cd -- "$1" && pwd -P) out=$(cd -- "$2" && pwd -P)
 

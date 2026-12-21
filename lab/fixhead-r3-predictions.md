@@ -1,7 +1,8 @@
 # Predictions for the third-round fix-head run
 
-Written before any run, for `lab/fixhead-r3.sh` against a read-only export of lane/linux-repo-recover-fold3 at
-95a564f1309d4e244c42670e392aba76e6e10aca (parent b7e05fa74aa0767e9b998ca2e6904b7b0991d9ed).
+Written before any run, for `lab/fixhead-r3.sh` against a read-only export of lane/linux-repo-recover-fold3b at
+e707fdc9974e3929afcd9ee923db8aacbcf3050e (parent b7e05fa74aa0767e9b998ca2e6904b7b0991d9ed). That head matches the key
+without a `tr` pipe. The script's fold check refuses a tree whose fetcher still has `tr '\t'`, so it refuses 95a564f130.
 
 Each `.exit` file holds the bare exit code, so the verdict compares a number with a number. The previous round's lab
 wrote `exit=N` there and read every fetch case as `no`.
