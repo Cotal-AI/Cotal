@@ -47,3 +47,39 @@ Platform `linux`, app version 0.214.1. Rows 1 to 3 and 5 carry the receipt
 | C3 | the same with `{}` | false |
 | C4 | `NOT_RUNNING` with no detail | false |
 | C5 | `NOT_ANSWERING` with `{ installed: false }` | false |
+
+## Revision: the bridge marks only what it has shown (written before the change, not run)
+
+The bridge now says `installed: false` only on Linux, and only when a status read has shown all four of these:
+
+- there is no service receipt;
+- there is no receipt parked by startup recovery (`service-startup-recovery.json`);
+- there is no startup-recovery lock (`service-startup-recovery.lock`), which its release unlinks;
+- an lstat of the unit file at the path install uses gives ENOENT.
+
+Any other answer, a failed read included, leaves the mark out. On macOS and Windows the mark is always left out.
+
+Cell A (`bin/smoke/daemon-desktop-no-service.smoke.ts`) becomes 8 rows. It answers `systemctl --user show-environment` with the
+shared systemd fixture, so the unit folder is the row's own config folder.
+
+| Row | State | Expected |
+| --- | --- | --- |
+| A1 `status_no_receipt` | no receipt, none parked, no lock, no unit file | `NOT_RUNNING`, `detail` exactly `{ installed: false }` |
+| A2 `status_receipt` (unchanged) | a receipt; then the receipt plus the person's stop record | `{ installed: true }`; then `{ installed: true, stopped: "by-you" }` |
+| A3 `target_unresolved` (unchanged) | `resolveTarget` throws | no `detail` |
+| A4 `name_no_receipt` (unchanged) | `name`, no receipt | no `detail` |
+| A5 `unit_present` | no receipt, the unit file present | no `detail` |
+| A6 `parked_receipt` | no receipt, a parked receipt present | no `detail` |
+| A7 `unit_folder_unreadable` | no receipt, the unit folder mode 000 | no `detail` |
+| A8 `recovery_lock_present` | no receipt, the startup-recovery lock present | no `detail` |
+
+`COUNT bridge_no_service rows=8 wrong=0`.
+
+In `bin/smoke/daemon-desktop-install.smoke.ts`:
+
+- The first no-receipt status read (`:523-526`) is a state with nothing set up, so it still expects `{ installed: false }`.
+- That read now asks the user manager for its unit folder, which records one more `directory-read`. So the operations recorded
+  before the second status read (`:551`) become three `directory-read`, then `linger-read`, `daemon-reload`, `enable`, `start`.
+- The stopped-service status read (`:571-577`) has a receipt and still asks the service manager nothing.
+
+Cells B and C are unchanged.
