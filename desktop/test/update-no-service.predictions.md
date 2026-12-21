@@ -340,25 +340,25 @@ The "Lock" column says which lock the path holds across its writes. The "Left" c
 
 | Path | Writes | Lock | Left |
 | --- | --- | --- | --- |
-| `applyInstall` → `applyInstallUnlocked` (install.ts:388-389, :393) | unit file `createSystemdSource` :430, receipt :432, `reload`/`enable`/`start` :441-443; recovered receipt :418 | service-repair.lock, taken at :388 before `applyInstallUnlocked` | unit file and receipt |
+| `applyInstall` → `applyInstallUnlocked` (install.ts:388-389, :393) | unit file `createSystemdSource` :431, receipt :432, `reload`/`enable`/`start` :441-443; recovered receipt :418 | service-repair.lock, taken at :388 before `applyInstallUnlocked` | unit file and receipt |
 | `applyInstall`'s first step, `resumeInterruptedServiceChange` (install.ts:381, :453-457), runs before :388 | its three parts below | each part takes service-repair.lock itself before it writes | as below |
 | ↳ `resumeSourceEdit` → `resumeSourceEditLocked` (install-source-edit.ts:34-41) → `finishSourceEdit` (:60-74), reload via `reloadRecoveredSystemdSource` (install-linux-repair.ts:281-288) | receipt :74, reload :288 | service-repair.lock, install-source-edit.ts:38 | the receipt; observe refuses on the source-edit intent while it remains (install.ts:322) |
 | ↳ `resumeInterruptedRemoval` (install-removal.ts:60-89) | `reload` :81, receipt removed :44 | service-repair.lock, :62 | the removal journal until `discardServiceRemoval`; a removal only takes things away |
 | ↳ `resumeNativeInstall` (install-native-intent.ts:57-62) | macOS and Windows only (`pendingNativeInstall`, :15-16) | service-repair.lock, :59 | not Linux |
 | `planInstalledPathRefresh`'s returned edit (install.ts:609-616) → `publishSourceEdit` (install-source-edit.ts:43-57) | unit file :51, receipt :54, `reload` :55 | service-repair.lock, install.ts:610 | the source-edit intent is written first (:50), so a crash leaves it, and observe refuses on it |
 | `reconcileMissingShellRuntime` (install.ts:731-738) → `reconcileShellRuntime` → `publishSourceEdit` (:754) | as above | service-repair.lock, :735 | as above |
-| `repairMissingInstalledProgram` (install.ts:799-990) | receipt :863, :947; `reload` :951; `start` :960 | service-repair.lock, :822, released at :986 | an existing receipt; the service-repair intent (`readServiceRepair`) until :84 of that block, which observe refuses on |
+| `repairMissingInstalledProgram` (install.ts:799-990) | receipt :863, :947; `reload` :951; `start` :960 | service-repair.lock, :822, released at :986 | an existing receipt; the service-repair intent, written at :918 and removed at :895, :957 or :973, which observe refuses on while it exists (`readServiceRepair`, :322) |
 | `startInstalled` (service-stop.ts:23-) | `enable` :55; `start` through `startSystemdDaemonUnit` :62; `prepareLinuxAccountResume`'s `reload` (install.ts:634) | service-repair.lock through `claimSuspendableServiceRepairLock` :24; it is suspended around `systemctl start` (startup-recovery.ts:806-810) | runs only on a recorded unit: `recordedUnit` :44 needs the receipt (install.ts:541-543), which stays |
 | `restartInstalled` (install.ts:1239-) | `restart`/`start` | service-repair.lock via `claimSuspendableServiceRepairLock` :1240, suspended around start | runs only on a recorded unit (:1243); the receipt stays |
 | `startEnabledInstalled` (install.ts:639-) | `start` | service-repair.lock :640, suspended around start | recorded unit (:643); the receipt stays |
 | `restartDesktopService` → `restartLocked` → `restartNative` (service-manage.ts:432-459, :382-399) | `enable` :260, `restart` :373 | service-repair.lock through `withServiceLock` :413-415 | recorded unit (:388); the receipt stays |
 | `stopInstalled` / uninstall paths (service-stop.ts:163, install.ts:1272-1293, service-manage.ts:475, :505) | `disable`, unit file removed :1291, receipt removed through `finishServiceRemoval` | service-repair.lock (service-stop.ts:163, install.ts:1275, service-manage.ts:415 for :505) | only takes things away; the removal journal is written first (`recordServiceRemoval`, :1290) |
-| `applyMove` (install.ts:1421-1455), and `restoreMovedUnit` (:1473-) inside it | unit file removed :1436, `reload` :1437, a new unit through `applyInstallUnlocked` :1443, restore :1490 | service-repair.lock, :1422, to :1455 | the new unit file and receipt, or the restored ones |
+| `applyMove` (install.ts:1421-1455), and `restoreMovedUnit` (:1473-) inside it | unit file removed :1436, `reload` :1437, a new unit through `applyInstallUnlocked` :1443, restore :1490 | service-repair.lock, :1422, to :1455 | the new unit file and receipt, or the restored ones (unit file :1486, receipt :1487) |
 | `repairLinuxLifetime` (install-linux-repair.ts:48-57) | receipt :55 | service-repair.lock, :50 | the receipt |
 | `restoreDamagedReceipt` (install-receipt.ts:54-61), from `restoreServiceReceipt` (install.ts:534) | receipt :59 | service-repair.lock through `claim`, :55 | the receipt |
-| OOMPolicy: `reconcileInstalledSystemdOomPolicy` (install-linux-repair.ts:419-) and `finishRecordedOomPolicyIntent` (:398-416) → `completeInPlaceOomPolicyIntent` (:369-) | unit file, receipt :387, :494; `reload` :325 | service-repair.lock, :437 and :404 | the policy intent is written first (:489-490); observe refuses on it (install.ts:322) |
+| OOMPolicy: `reconcileInstalledSystemdOomPolicy` (install-linux-repair.ts:419-) and `finishRecordedOomPolicyIntent` (:398-416) → `completeInPlaceOomPolicyIntent` (:369-) | unit file, receipt :387, :494; `reload` :325 | service-repair.lock, :438 and :404 | the policy intent is written first (:489-490); observe refuses on it (install.ts:322) |
 | `update-entry.ts` `repairAmbiguousUpdate` (:467-476) | `stop` only | n/a | only takes things away |
-| Startup recovery: `withNativeStartupRecoveryReconcile` (startup-recovery.ts:506-578) | receipt parked by `renameSync` :546, restored :570 | the startup-recovery lock across both (:526, released :575), and service-repair.lock at each rename (:531, :561) | a parked receipt while the recovery lock is held; the rename is atomic, so the receipt or the parked file always exists |
+| Startup recovery: `withNativeStartupRecoveryReconcile` (startup-recovery.ts:506-578) | receipt parked by `renameSync` :546, restored :570 | the startup-recovery lock across both (:526, released :577), and service-repair.lock at each rename (:533, :560); the restore runs even if that second take fails (:566), still under the recovery lock | a parked receipt while the recovery lock is held; the rename is atomic, so the receipt or the parked file always exists |
 | `finishNativeStartupRollback` (startup-recovery.ts:388-412) | restores the parked receipt :403 | the startup-recovery lock :396 and service-repair.lock :400 | the receipt |
 | `restoreParkedStartupReceipt` (startup-recovery.ts:481-498), from `assertNoServiceRepair` when not observing (install.ts:324) | renames the parked receipt back :473 | none of its own; its callers hold service-repair.lock, and it refuses while another process holds the recovery lock (:490-492) | the receipt; until then the parked file, on which observe refuses (install.ts:323) |
 
@@ -428,3 +428,18 @@ In `bin/smoke/daemon-desktop-install.smoke.ts`, the first no-receipt status read
 `nativeDaemonPresence`'s doc and the bridge changeset state the ordering argument, not a round count. The changeset's "no
 service repair or recovery under way" becomes "it checks the service's locks and files after asking the service manager, so
 nothing set up, or being set up, before those checks is reported missing".
+
+### Corrected after the code was written
+
+Six line numbers in the trace above were off by one to three lines, and one cell was vague. They were checked against 0c3c5433
+and corrected after the code commit. No row's lock or what it leaves changed:
+
+- the unit file at :431, not :430;
+- `repairMissingInstalledProgram`'s intent lines (:918, :895, :957, :973, in place of "until :84 of that block");
+- the OOMPolicy lock at :438, not :437;
+- the recovery reconcile's service-repair.lock takes at :533 and :560, and its recovery-lock release at :577, in place of
+  :531, :561 and :575;
+- `restoreMovedUnit`'s writes, now named (:1486, :1487).
+
+The recovery reconcile's restore also runs when its second service-repair.lock take fails (:566). It still holds the recovery
+lock then, so the row's answer is the same.
