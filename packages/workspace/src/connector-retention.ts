@@ -569,19 +569,26 @@ function previousInstallationConfig(id: { entry: string; path: string }, prepare
     catch (error) { throw new Error(`cannot establish connector retention lineage from ${sets}`, { cause: error }); }
     if (!candidate) continue;
     if (retentionEntryKey(candidate.entry) !== id.entry) continue;
-    if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(candidate.version))
-      throw new Error("invalid previous connector installation lineage");
     const digest = createHash("sha256").update(legacyRetentionEntryKey(candidate.entry)).digest("hex");
     if (key !== (key.length === 24 ? digest.slice(0, 24) : digest))
       throw new Error("invalid previous connector installation lineage");
-    selectedRoot(candidate.root, join(sets, candidate.version), "invalid previous connector installation lineage");
     candidates.push({ sets, record: candidate });
   }
   if (!candidates.length) return;
-  candidates.sort((left, right) => comparePeerVersions(right.record.version, left.record.version));
-  const newest = candidates[0]!;
-  if (candidates[1] && comparePeerVersions(candidates[1].record.version, newest.record.version) === 0)
-    throw new Error(`ambiguous connector retention lineage for ${id.entry}`);
+  let newest = candidates[0]!;
+  let newestAmbiguous = false;
+  for (const candidate of candidates.slice(1)) {
+    const order = comparePeerVersions(candidate.record.version, newest.record.version);
+    if (order === undefined) throw new Error(`ambiguous connector retention lineage for ${id.entry}`);
+    if (order === 0) newestAmbiguous = true;
+    if (order === 1) { newest = candidate; newestAmbiguous = false; }
+  }
+  if (newestAmbiguous) throw new Error(`ambiguous connector retention lineage for ${id.entry}`);
+  for (const candidate of candidates) {
+    if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(candidate.record.version))
+      throw new Error("invalid previous connector installation lineage");
+    selectedRoot(candidate.record.root, join(candidate.sets, candidate.record.version), "invalid previous connector installation lineage");
+  }
   return selectedRoot(newest.record.root, join(newest.sets, newest.record.version), "invalid previous connector installation lineage", prepare);
 }
 

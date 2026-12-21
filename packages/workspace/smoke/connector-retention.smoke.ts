@@ -203,6 +203,12 @@ entry=stageNamed('cotal-ai@0.165.5','0.165.5');
 const targetSet=join(ambiguousConfig,'cotal/installs',workspace.connectorSetKey(entry),'sets/0.165.5');
 assert.throws(()=>retention.retainConnectorConfig(),/ambiguous connector retention lineage/,'ambiguous version-bearing lineage refuses by name');
 assert.equal(existsSync(targetSet),false,'ambiguous lineage writes no target set');
+const incomparableConfig=join(process.env.XDG_CONFIG_HOME,'incomparable');
+process.env.XDG_CONFIG_HOME=incomparableConfig;
+for(const [sourceEntry,version] of sourceEntries.map((sourceEntry,index)=>[sourceEntry,index?'not-semver':'0.165.4'])){const key=createHash('sha256').update(sourceEntry).digest('hex'),sets=join(incomparableConfig,'cotal/installs',key,'sets'),root=join(sets,version,'cotal');mkdirSync(join(root,'seed'),{recursive:true,mode:0o700});mkdirSync(join(root,'extensions'),{mode:0o700});writeFileSync(join(root,'extensions/extensions.json'),'{"extensions":[]}');const record={v:1,entry:sourceEntry,version,root};writeFileSync(join(sets,'current.json'),JSON.stringify(record),{mode:0o600});writeFileSync(join(sets,version,'selection.json'),JSON.stringify(record),{mode:0o600});}
+const incomparableTarget=join(incomparableConfig,'cotal/installs',workspace.connectorSetKey(entry),'sets/0.165.5');
+assert.throws(()=>retention.retainConnectorConfig(),/ambiguous connector retention lineage/,'incomparable version-bearing lineage refuses by name');
+assert.equal(existsSync(incomparableTarget),false,'incomparable lineage writes no target set');
 `], { env: { ...childEnv, XDG_CONFIG_HOME: versionedConfig, COTAL_HOME: join(versionedConfig, "home") }, encoding: "utf8", timeout: 30_000 });
     assert.equal(versioned.status, 0, `${versioned.stdout}${versioned.stderr}`);
     passed++;
