@@ -52,6 +52,7 @@ const SITES: Readonly<Record<string, Site>> = {
   "packages/core/src/endpoint-capability-policy.ts": { kind: "evidence", uses: ["epCallerGrantRows"] },
   "packages/core/src/endpoint-coverage.ts": { kind: "evidence", uses: ["epRequestSubject", "epjSubject"], inline: true },
   "packages/core/src/endpoint-describe-observation.ts": { kind: "contract", uses: [], inline: true },
+  "packages/core/src/endpoint-discovery.ts": { kind: "evidence", uses: ["epRequestGrantRows"], inline: true },
   "packages/core/src/endpoint-grants.ts": {
     kind: "permissionsFor", inline: true,
     uses: [
