@@ -96,6 +96,45 @@ fn control_a_proven_install_is_not_unresolved() {
     assert_eq!(unresolved(&view), None);
 }
 
+/// The worker pauses when either pointer file does not read as one pointer (a symlink, malformed or not a file), and only the
+/// administrator's install passes, so the window offers it. A pointer that reads but names a missing run is the landed reader
+/// tests' unreadable result and is not touched here. Controls: equal readable pointers, and a pending install still running.
+#[test]
+fn a_pointer_file_that_does_not_read_is_unresolved_whichever_pointer_it_is() {
+    for name in ["last-install.json", "last-installed.json"] {
+        let forms: [(&str, fn(&State, &str)); 3] = [
+            ("malformed", |state, name| put(state, name, "{")),
+            ("a folder", |state, name| fs::create_dir(state.0.join(name)).unwrap()),
+            ("a symlink", |state, name| {
+                put(state, "elsewhere.json", &pointer(P));
+                #[cfg(unix)] std::os::unix::fs::symlink(state.0.join("elsewhere.json"), state.0.join(name)).unwrap();
+                #[cfg(not(unix))] fs::create_dir(state.0.join(name)).unwrap();
+            }),
+        ];
+        for (form, seed) in forms {
+            let state = state();
+            put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+            put(&state, "last-install.json", &pointer(P));
+            put(&state, "last-installed.json", &pointer(P));
+            fs::remove_file(state.0.join(name)).unwrap();
+            seed(&state, name);
+            let view = view(&state);
+            assert_eq!((view.phase, unresolved(&view)), ("unconfirmed", Some(true)), "{name} as {form}");
+        }
+    }
+    let state = state();
+    put(&state, &format!("runs/{P}.json"), &proven(P, 1000));
+    put(&state, "last-install.json", &pointer(P));
+    put(&state, "last-installed.json", &pointer(P));
+    let equal = view(&state);
+    assert_eq!(unresolved(&equal), None, "control: equal readable pointers");
+    put(&state, &format!("runs/{U}.json"), &running(U, 2000, "install"));
+    put(&state, "last-install.json", &pointer(U));
+    let live = read_view(&state.0, WINDOW, || true, || false,
+        |_| UnitAnswer::Read { active_state: "activating".into(), invocation_id: U.into() });
+    assert_eq!((live.phase, unresolved(&live)), ("installing", None), "control: a pending install whose unit is running");
+}
+
 /// The window's way out of the pause asks the system updater for one thing only: the administrator install, which always
 /// asks for an administrator. The command is compiled only into the Linux desktop build, which tests do not build, so its
 /// declaration is read from the source: it takes nothing from the window but the app handle, and names no mode but
@@ -110,6 +149,8 @@ fn the_resolve_command_asks_only_for_the_administrator_install_and_takes_no_argu
     let parameters = &signature[signature.find('(').unwrap() + 1..signature.find(')').unwrap()];
     assert_eq!(parameters, "app: tauri::AppHandle", "only the app handle: {signature}");
     assert!(body.contains("request(\"admin-install\")"), "it asks for the administrator install");
+    let gate = body.find("if !crate::linux_update::resolve_starts(&before) { return Ok(before); }").expect("it reads the view and checks it first");
+    assert!(gate < body.find("request(\"admin-install\")").unwrap(), "the check comes before the request");
     for other in ["\"install\"", "\"scheduled\"", "\"check\"", "\"enable\"", "\"disable\"", "apply_request"] {
         assert!(!body.contains(other), "it names nothing else: {other}");
     }
