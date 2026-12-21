@@ -535,18 +535,20 @@ writeFileSync(standInFile, STAND_IN, { mode: 0o755 });
 const mvWrapperFile = join(scratch, "mv-wrapper");
 writeFileSync(mvWrapperFile, MV_WRAPPER, { mode: 0o755 });
 /** /usr/sbin/chmod for W102 and W103, found before the real /usr/bin/chmod on the worker's PATH. For a call on the lock it logs
- *  `<open>:<before>><after>`: yes or no for whether the calling worker then holds a descriptor on the lock, and the lock's octal
- *  mode just before and just after the real chmod. Every call runs the real chmod, and the stand-in exits with its status. */
+ *  `<open>:<before>><after>:<bytes>`: yes or no for whether the calling worker then holds a descriptor on the lock, the lock's
+ *  octal mode just before and just after the real chmod, and the lock's size in bytes at the call. Every call runs the real
+ *  chmod, and the stand-in exits with its status. */
 const CHMOD_STAND_IN = String.raw`#!/bin/bash
 lock=/var/lib/cotal-package-update/lock
 if [[ ${"$"}{@: -1} != "$lock" ]]; then exec /usr/bin/chmod "$@"; fi
 open=no
 for fd in /proc/$PPID/fd/*; do [[ $(readlink "$fd" 2>/dev/null) == "$lock" ]] && open=yes; done
 before=$(stat -c %a -- "$lock" 2>/dev/null || echo none)
+bytes=$(stat -c %s -- "$lock" 2>/dev/null || echo none)
 /usr/bin/chmod "$@"
 status=$?
 after=$(stat -c %a -- "$lock" 2>/dev/null || echo none)
-printf '%s:%s>%s\n' "$open" "$before" "$after" >> /run/chmod.log
+printf '%s:%s>%s:%s\n' "$open" "$before" "$after" "$bytes" >> /run/chmod.log
 exit "$status"
 `;
 /** /usr/sbin/chown for W118 and W119, found before the real /usr/bin/chown on the worker's PATH. For a call on the lock it logs
@@ -744,12 +746,12 @@ const names = {
   w98: "a new install lock is 0600 root:root, and the run folder, the run file and both pointers keep their modes",
   w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 as the same file",
   w100: "a non-root user cannot open the narrowed install lock, and a check's wait then finds it free",
-  w102: "a 0644 install lock is narrowed before the worker opens it, and again after",
+  w102: "the first narrowing of a 0644 install lock comes before the worker's own open, which truncates the lock, and a second after",
   w104: "an install lock owned by another user is made root-owned 0600 as the same file, and that user's open is then refused",
   w105: "a symlink at the install lock's path is refused before the worker changes the entry or its target, and no package tool runs",
   w106: "a FIFO at the install lock's path is refused before the worker changes it, and no package tool runs",
   w117: "a dangling symlink at the install lock's path is refused, its target is not created, and no package tool runs",
-  w118: "a chown of the install lock that fails before the open stops the run, leaves the lock as it was, and no package tool runs",
+  w118: "a chown of the install lock that fails before the worker's own open stops the run, which never opens the lock, and no package tool runs",
   w119: "a chown of the install lock that fails after the open stops the run, and no package tool runs",
   w103: "with no install lock before the run, the one narrowing comes after the open",
   w101: "a descriptor a non-root user opened before the narrowing makes a check wait, and it takes the lock only after that holder ends",
@@ -1612,6 +1614,10 @@ try {
   // W98-W101: the install lock. LOCK_0644 makes the lock file as an earlier worker made it, a truncating open under umask 022.
   const LOCK = `${STATE}/lock`;
   const LOCK_0644 = `(umask 022; : > ${LOCK})`;
+  /** The 0644 lock with 11 known bytes, so a truncating open shows as an emptied lock whether or not it is still held. */
+  const LOCK_SEEDED = `(umask 022; printf 'cotal-seed\\n' > ${LOCK})`;
+  const lockBytes = (box: Box): string => shell(box, `stat -c %s ${LOCK}`).stdout.trim();
+  const seededKept = (box: Box): boolean => shell(box, `[[ $(cat ${LOCK}) == cotal-seed ]] && [[ $(stat -c %s ${LOCK}) == 11 ]]`).status === 0;
   const lockStat = (box: Box): string => shell(box, `stat -c '%a %U:%G' ${LOCK}`).stdout.trim();
   /** A hard link to the lock, made by root before the run in a root-only folder on the lock's own filesystem. sameFile then asks
    *  the kernel whether the lock's path still names that file, so a reused inode number cannot pass for it. */
@@ -1736,26 +1742,27 @@ try {
     return { exit: r.status, log: chownLog(box), lock: lockStat(box), ended: ended(runFile(box, id), "newer-available", null, "check", "no") };
   };
   inBoxWhy(names.w118, box => {
-    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (shell(box, LOCK_SEEDED).status !== 0) return "the seeded 0644 lock could not be made";
     if (!witness(box)) return "the witness link could not be made";
     if (!withChownStandIn(box, "before")) return "the chown stand-in could not be installed";
     const { id, r, calls } = countedCheck(box);
     if (r.status === null) return "the worker run did not end";
-    const refused = refusedLock(box, id, r), log = chownLog(box), lock = lockStat(box), same = sameFile(box);
+    const refused = refusedLock(box, id, r), log = chownLog(box), lock = lockStat(box), same = sameFile(box), kept = seededKept(box);
     const c = chownControl(box);
     if (c.exit === null) return "the control check did not end";
-    console.log(`  COUNT lock_chown_before_refused exit=${r.status} refused=${refused ? 1 : 0} chown_calls=${log} lock=${lock.replace(" ", "_")} same_file=${same ? 1 : 0} calls=${calls} control_exit=${c.exit} control_chown_calls=${c.log} control_lock=${c.lock.replace(" ", "_")}`);
-    return refused && log === "no:1" && lock === "644 root:root" && same && calls === 0 &&
-      c.exit === 0 && c.ended && c.log === "no:0,yes:0" && c.lock === "600 root:root";
+    const controlBytes = lockBytes(box);
+    console.log(`  COUNT lock_chown_before_refused exit=${r.status} refused=${refused ? 1 : 0} chown_calls=${log} lock=${lock.replace(" ", "_")} same_file=${same ? 1 : 0} content_kept=${kept ? 1 : 0} calls=${calls} control_exit=${c.exit} control_chown_calls=${c.log} control_lock=${c.lock.replace(" ", "_")} control_bytes=${controlBytes}`);
+    return refused && log === "no:1" && lock === "644 root:root" && same && kept && calls === 0 &&
+      c.exit === 0 && c.ended && c.log === "no:0,yes:0" && c.lock === "600 root:root" && controlBytes === "0";
   });
   inBoxWhy(names.w119, box => {
-    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (shell(box, LOCK_SEEDED).status !== 0) return "the seeded 0644 lock could not be made";
     if (!withChownStandIn(box, "after")) return "the chown stand-in could not be installed";
     const { id, r, calls } = countedCheck(box);
     if (r.status === null) return "the worker run did not end";
-    const refused = refusedLock(box, id, r), log = chownLog(box);
-    console.log(`  COUNT lock_chown_after_refused exit=${r.status} refused=${refused ? 1 : 0} chown_calls=${log} calls=${calls}`);
-    return refused && log === "no:0,yes:1" && calls === 0;
+    const refused = refusedLock(box, id, r), log = chownLog(box), bytes = lockBytes(box);
+    console.log(`  COUNT lock_chown_after_refused exit=${r.status} refused=${refused ? 1 : 0} chown_calls=${log} lock_bytes=${bytes} calls=${calls}`);
+    return refused && log === "no:0,yes:1" && bytes === "0" && calls === 0;
   });
   inBoxWhy(names.w100, box => {
     if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
@@ -1806,7 +1813,7 @@ try {
     shell(box, "install -m 755 /run/chmod-stand-in /usr/sbin/chmod && : > /run/chmod.log").status === 0;
   const chmodLog = (box: Box): string => (raw(box, "/run/chmod.log") ?? "").trim().split("\n").join(",");
   inBoxWhy(names.w102, box => {
-    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (shell(box, LOCK_SEEDED).status !== 0) return "the seeded 0644 lock could not be made";
     if (!witness(box)) return "the witness link could not be made";
     if (!withChmodStandIn(box)) return "the chmod stand-in could not be installed";
     const id = runId();
@@ -1814,7 +1821,7 @@ try {
     if (r.status === null) return "the worker run did not end";
     const log = chmodLog(box), lock = lockStat(box), same = sameFile(box);
     console.log(`  COUNT lock_narrowed_first exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")} same_file=${same ? 1 : 0}`);
-    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "no:644>600,yes:600>600" && lock === "600 root:root" && same;
+    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "no:644>600:11,yes:600>600:0" && lock === "600 root:root" && same;
   });
   inBoxWhy(names.w103, box => {
     const absent = shell(box, `stat ${LOCK}`).status !== 0;
@@ -1824,7 +1831,7 @@ try {
     if (r.status === null) return "the worker run did not end";
     const log = chmodLog(box), lock = lockStat(box);
     console.log(`  COUNT lock_created absent_before=${absent ? 1 : 0} exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")}`);
-    return absent && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "yes:600>600" && lock === "600 root:root";
+    return absent && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "yes:600>600:0" && lock === "600 root:root";
   });
   for (const [name, late, label] of [[names.w74, "drift", "drift_before_install"], [names.w75, "drift-fails", "drift_read_fails"]] as const) {
     inBoxWhy(name, box => {

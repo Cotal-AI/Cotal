@@ -99,9 +99,11 @@ case $mode in enable|disable) ;; *) can_run || exit 0; install -d -m 755 "$state
 paused_admin=no
 [[ $mode == admin-install ]] && unresolved && paused_admin=yes
 # Only root may open the install lock: any user who could open it could hold it and stall every run. An existing lock, whatever its
-# owner or mode, is made root:root 0600 in place before this worker opens it, so no other user can open it after that point. The
-# second chown and chmod cover a lock a worker from before this change creates 0644 between the first pair and the open. Neither
-# takes the lock, so neither waits on a holder. If either chown or chmod fails, before the open or after it, the run stops there.
+# owner or mode, is made root:root 0600 in place before this worker opens it. The second chown and chmod cover a lock a worker
+# from before this change creates 0644 between the first pair and the open, as the updated worker starts. After the narrowing that
+# applies, no other user can open the lock. An open another user made before it, even after this run started, is not revoked: that
+# user can keep holding the lock until they close it or the computer restarts, and this run waits behind it. Neither chown nor
+# chmod takes the lock, so neither waits on a holder. If either fails, before the open or after it, the run stops there.
 # This holds against users without root, and only while /var/lib and the state folder are root's and not writable by others: then
 # only root can create, replace or relink the entry at the lock's path, and the check below lets the worker go on only when that
 # entry is a regular file or absent, so the chowns, the chmods and the open act on that one file, and an absent entry is opened as a
