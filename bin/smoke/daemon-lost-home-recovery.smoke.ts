@@ -71,7 +71,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -168,6 +168,7 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
   const lockPath = join(home, "service-repair.lock");
   const outside = join(root, "garbled");
   writeFileSync(outside, "not json\n");
+  const missing = join(root, "no-such-lock-target");
   const unreadable = (code: string) => `advisory lock path ${lockPath} is unreadable (${code}) - remove the stray file or directory there and retry`;
   // `lockRefusal`: the real install refuses at taking the lock, before any plan, with the lock's own message.
   const rows: { name: string; make: () => void; recovers: boolean; lockRefusal?: string; after?: () => void }[] = [
@@ -181,6 +182,9 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
     { name: "a .tmp leftover", make: () => writeFileSync(join(home, "service-repair.lock.0123456789abcdef.tmp"), "x"), recovers: false },
     { name: "a .reclaim leftover", make: () => writeFileSync(join(home, "service-repair.lock.reclaim"), "x"), recovers: false },
     { name: "a parked startup receipt", make: () => writeFileSync(join(home, "service-startup-recovery.json"), "{}\n"), recovers: false },
+    { name: "a dangling link at the lock", make: () => symlinkSync(missing, lockPath), recovers: false,
+      lockRefusal: `advisory lock path ${lockPath} is a symbolic link with an unreadable target - remove the stray link there and retry`,
+      after: () => assert.equal(readlinkSync(lockPath), missing, "the link stays a symlink to the same missing target") },
   ];
   const answer = (r: ReturnType<typeof call>) => r.result?.recovered === true ? "recovered" : `${r.error?.code}: ${r.error?.message}`;
   for (const row of rows) {
@@ -201,9 +205,10 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
       assert.equal(real.error?.message, row.lockRefusal ?? conflict, `${row.name}, real install`);
       assert.equal(existsSync(receipt), false, `${row.name}: the receipt stays absent`);
       assert.deepEqual(readdirSync(home).sort(), entries, `${row.name}: the home's entries are unchanged`);
+      row.after?.();
     }
   }
-  // The eighth row, a live holder: the dry run alone, since the real install would wait out acquireLock's 300 s default.
+  // The row outside the table, a live holder: the dry run alone, since the real install would wait out acquireLock's 300 s default.
   {
     empty();
     const holder = await holdLock();
@@ -217,7 +222,7 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
       assert.deepEqual(readdirSync(home).sort(), entries, "a live holder: the home's entries are unchanged");
     } finally { await holder.release(); }
   }
-  assert.equal(rows.length + 1, 8, "eight lock-entry rows");
+  assert.equal(rows.length + 1, 9, "nine lock-entry rows");
   empty();
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
