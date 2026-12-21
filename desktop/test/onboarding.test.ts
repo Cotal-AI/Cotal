@@ -1154,6 +1154,160 @@ test("a Linux package with its system updater offers Update and starts nothing u
   } finally { a.dom.window.close(); }
 });
 
+// The Linux summary follows the switch. The summary reads the policy from the update view's own copy, so once the updater
+// answers a switch with the policy that was asked for, the window writes it into that copy and announces that the preference
+// was saved. Any other answer, a malformed one, one whose policy is unknown, or one with the other policy, is not a saved
+// switch: the window says it couldn't confirm it, announces nothing, and leaves the copy as it was. The window reads nothing
+// more: no check and no view read. Predictions, with 0.214.1 available:
+//  - off to on, answered on: the summary reads "Cotal 0.214.1 is available."; "Update preference saved." is announced;
+//  - on to off, answered off: it reads "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic
+//    updates will stay off."; "Update preference saved." is announced;
+//  - control: off to on, answered with a malformed {}: the summary stays "Cotal 0.214.1 is available. Updating now requires
+//    administrator approval. Automatic updates will stay off."; the settings message reads "Cotal couldn’t confirm whether
+//    automatic updates are on."; "Update preference saved." is not announced;
+//  - off to on, answered with a complete answer whose policy is unknown: the same as the malformed control;
+//  - off to on, answered off: the same as the malformed control;
+//  - every row: 0 checks, 0 view reads and 0 installs.
+const LINUX_AVAILABLE = "Cotal 0.214.1 is available.";
+const LINUX_AVAILABLE_OFF = "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic updates will stay off.";
+const LINUX_SWITCH_UNCONFIRMED = "Cotal couldn’t confirm whether automatic updates are on.";
+for (const [label, from, to, answer, summary, saved, message] of [
+  ["off to on", "off", "on", "known", LINUX_AVAILABLE, true, ""],
+  ["on to off", "on", "off", "known", LINUX_AVAILABLE_OFF, true, ""],
+  ["off to on, answered with a malformed answer (control)", "off", "on", "malformed", LINUX_AVAILABLE_OFF, false, LINUX_SWITCH_UNCONFIRMED],
+  ["off to on, answered with an unknown policy", "off", "on", "unknown", LINUX_AVAILABLE_OFF, false, LINUX_SWITCH_UNCONFIRMED],
+  ["off to on, answered off", "off", "on", "opposite", LINUX_AVAILABLE_OFF, false, LINUX_SWITCH_UNCONFIRMED],
+] as const) {
+  test(`the Linux update summary follows the automatic-updates switch: ${label}`, async () => {
+    // The stand-in updater keeps one policy: the view it returns and the policy answer both carry it, as the native side does.
+    let policy: "on" | "off" = from;
+    const options: NonNullable<Parameters<typeof app>[0]> = {
+      installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.214.1", policy },
+      serviceControl: (r: Request) => {
+        if (r.op !== "update-policy") return undefined;
+        if (r.auto !== undefined) {
+          if (answer === "malformed") return {};
+          if (answer === "unknown") return { v: 1, policy: "unknown", schedule: "scheduled", notify: true };
+          if (answer === "opposite") return { v: 1, policy, schedule: "scheduled", notify: true };
+          policy = r.auto ? "on" : "off";
+          options.appUpdate = { phase: "available", version: "0.214.1", policy };
+        }
+        return { v: 1, policy, schedule: "scheduled", notify: true };
+      },
+    };
+    const a = await app(options);
+    try {
+      await a.emit("desktop-open-settings"); await settle();
+      assert.equal(a.node("settings-update-summary").textContent, from === "off" ? LINUX_AVAILABLE_OFF : LINUX_AVAILABLE, "the summary before the switch");
+      // Every text the announcer is given after the switch, so a later announcement cannot hide this one.
+      const announced: string[] = [];
+      new a.dom.window.MutationObserver(() => announced.push(a.node("announcer").textContent ?? ""))
+        .observe(a.node("announcer"), { childList: true, characterData: true, subtree: true });
+      const checks = a.checkArgs.filter(call => call.manual === true).length, viewReads = a.checkArgs.filter(call => call.manual === false).length;
+      const applies = a.applyArgs.length;
+      a.node<HTMLInputElement>("update-preference").checked = to === "on";
+      a.node("update-preference").dispatchEvent(new a.dom.window.Event("change")); await settle();
+      assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-policy" && call.auto !== undefined).at(-1))), { op: "update-policy", auto: to === "on" });
+      assert.equal(a.node("settings-update-summary").textContent, summary);
+      assert.equal(a.node("settings-message").textContent, message, "the settings message after the switch");
+      assert.equal(announced.includes("Update preference saved."), saved, "whether the preference was announced as saved");
+      assert.equal(a.checkArgs.filter(call => call.manual === true).length - checks, 0, "no check is started");
+      assert.equal(a.checkArgs.filter(call => call.manual === false).length - viewReads, 0, "no view is read after the switch");
+      assert.equal(a.applyArgs.length - applies, 0, "nothing is installed");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+// A read that began before a confirmed switch is older than it. Predictions, with off before the switch and on after it:
+//  - an automatic check held in flight across the switch, then answered with the view it read before (off, and 0.214.2
+//    available): the summary reads "Cotal 0.214.2 is available." and the switch stays on; the view's version is taken and
+//    its policy is not;
+//  - the policy read Settings starts when it opens, held across the switch and answered off: the summary stays "Cotal 0.214.1
+//    is available." and the switch stays on;
+//  - control: an automatic check that starts after the switch and reads off, as after a change made outside the window:
+//    the summary reads "Cotal 0.214.1 is available. Updating now requires administrator approval. Automatic updates will stay
+//    off." and the switch is off;
+//  - every row: 0 checks the person started and 0 installs.
+async function linuxPolicyRig(hold: { read?: boolean } = {}) {
+  // The stand-in updater's own policy, changed by a confirmed switch or from outside the window. A held read answers the word it
+  // read when it started.
+  const updater = { policy: "off" as "on" | "off" };
+  let release: (() => void) | undefined;
+  const answer = () => ({ v: 1, policy: updater.policy, schedule: "scheduled", notify: true });
+  const options: NonNullable<Parameters<typeof app>[0]> = {
+    installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.214.1", policy: "off" },
+    serviceControl: (r: Request) => {
+      if (r.op !== "update-policy") return undefined;
+      if (r.auto !== undefined) { updater.policy = r.auto ? "on" : "off"; return answer(); }
+      if (!hold.read) return answer();
+      hold.read = false;
+      const read = answer();
+      return new Promise<Record<string, unknown>>(resolve => { release = () => resolve(read); });
+    },
+  };
+  const a = await app(options);
+  const flip = async (on: boolean) => {
+    a.node<HTMLInputElement>("update-preference").checked = on;
+    a.node("update-preference").dispatchEvent(new a.dom.window.Event("change")); await settle();
+  };
+  const finishRead = async () => { assert.ok(release, "a policy read is held"); release(); await settle(); };
+  const manualChecks = () => a.checkArgs.filter(call => call.manual === true).length;
+  return { a, options, updater, flip, finishRead, manualChecks };
+}
+
+test("the Linux update summary keeps a confirmed switch when a check that began before it answers after it", async () => {
+  const { a, options, flip, manualChecks } = await linuxPolicyRig();
+  try {
+    await a.emit("desktop-open-settings"); await settle();
+    assert.equal(a.node("settings-update-summary").textContent, LINUX_AVAILABLE_OFF, "the summary before the switch");
+    const checks = manualChecks(), applies = a.applyArgs.length;
+    a.pauseAutomaticCheck();
+    options.appUpdate = { phase: "available", version: "0.214.2", policy: "off" };
+    a.advance(3_600_000); await a.tick();
+    await flip(true);
+    assert.equal(a.node("settings-update-summary").textContent, LINUX_AVAILABLE, "the confirmed switch while the check is in flight");
+    await a.finishAutomaticCheck();
+    assert.equal(a.node("settings-update-summary").textContent, "Cotal 0.214.2 is available.");
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, true, "the switch stays on");
+    assert.equal(manualChecks() - checks, 0, "no check is started by the person");
+    assert.equal(a.applyArgs.length - applies, 0, "nothing is installed");
+  } finally { a.dom.window.close(); }
+});
+
+test("the Linux update summary keeps a confirmed switch when the policy read Settings started before it answers after it", async () => {
+  const hold = { read: false };
+  const { a, flip, finishRead, manualChecks } = await linuxPolicyRig(hold);
+  try {
+    const checks = manualChecks(), applies = a.applyArgs.length;
+    hold.read = true;
+    await a.emit("desktop-open-settings"); await settle();
+    assert.equal(hold.read, false, "the read Settings starts is the one held");
+    await flip(true);
+    await finishRead();
+    assert.equal(a.node("settings-update-summary").textContent, LINUX_AVAILABLE);
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, true, "the switch stays on");
+    assert.equal(manualChecks() - checks, 0, "no check is started by the person");
+    assert.equal(a.applyArgs.length - applies, 0, "nothing is installed");
+  } finally { a.dom.window.close(); }
+});
+
+test("the Linux update summary takes a policy read by a check that starts after the switch (control)", async () => {
+  const { a, options, updater, flip, manualChecks } = await linuxPolicyRig();
+  try {
+    await a.emit("desktop-open-settings"); await settle();
+    const checks = manualChecks(), applies = a.applyArgs.length;
+    await flip(true);
+    assert.equal(a.node("settings-update-summary").textContent, LINUX_AVAILABLE, "the confirmed switch");
+    updater.policy = "off";
+    options.appUpdate = { phase: "available", version: "0.214.1", policy: "off" };
+    a.advance(3_600_000); await a.tick();
+    assert.equal(a.node("settings-update-summary").textContent, LINUX_AVAILABLE_OFF);
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, false, "the switch follows the change made outside the window");
+    assert.equal(manualChecks() - checks, 0, "no check is started by the person");
+    assert.equal(a.applyArgs.length - applies, 0, "nothing is installed");
+  } finally { a.dom.window.close(); }
+});
+
 test("desktop auto off reports the manifest version and does not download", async () => {
   const a = await app({ installed: true, connected: true, autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0" } });
   try {
