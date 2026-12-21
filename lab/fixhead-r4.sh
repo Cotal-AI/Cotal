@@ -13,11 +13,12 @@
 #   N2  an existing empty bucket: exit 0, "The bucket holds no <key>.", no file.
 #   N3  the key present: exit 0, "Fetched the published <key>.", the file's sha256 equals the uploaded one.
 #   N4  only <key>.asc: exit 0, "The bucket holds no <key>.", no file.
-#   N5  only <key><newline>tail: exit 0, "The bucket holds no <key>.", no file.
+#   N5  only <key><tab>tail: exit 0, "The bucket holds no <key>.", no file. moto 5.2.7 refuses a key with a newline,
+#       and a tab took the same false-present path in the text listing, which turned every tab into a newline.
 #   N6  a package named cotal<tab>1.0.0-1.<arch>.rpm, held under exactly its key: exit 0, fetched, the same sha256.
 #   N7  both <key> and <key><tab>x: exit 0, fetched, the sha256 of the object at <key>.
-# Setup checks each premise: the JSON listing under the key returns the longer keys of N4, N5 and N7, and N6's key with
-# its tab intact. A store that refuses or alters such a key stops the run as a setup failure.
+# Setup checks each premise: the JSON listing under the key returns the longer keys of N4, N5 and N7, and N6's key, with
+# their tabs intact. A store that refuses or alters such a key stops the run as a setup failure.
 #
 # Case lines and the tally are printed only when every setup step succeeded; otherwise the script says setup failed and
 # reports no case.
@@ -96,22 +97,22 @@ printf 'not the package\n' > $root/decoy
 
 step 'the buckets'
 if s3 head-bucket --bucket lab-missing > /dev/null 2>&1; then echo 'lab-missing exists' >&2; exit 1; fi
-for bucket in lab-empty lab-present lab-prefix lab-newline lab-tab lab-both; do s3 create-bucket --bucket $bucket > /dev/null; done
+for bucket in lab-empty lab-present lab-prefix lab-tab-tail lab-tab lab-both; do s3 create-bucket --bucket $bucket > /dev/null; done
 s3 put-object --bucket lab-present --key "$key" --body "$package" > /dev/null
 s3 put-object --bucket lab-prefix --key "$key.asc" --body $root/decoy > /dev/null
-s3 put-object --bucket lab-newline --key "$key"$'\n'tail --body $root/decoy > /dev/null
+s3 put-object --bucket lab-tab-tail --key "$key"$'\t'tail --body $root/decoy > /dev/null
 s3 put-object --bucket lab-tab --key "$tab_key" --body "$tabbed" > /dev/null
 s3 put-object --bucket lab-both --key "$key" --body "$package" > /dev/null
 s3 put-object --bucket lab-both --key "$key"$'\t'x --body $root/decoy > /dev/null
 
-step 'premises: each JSON listing under the key returns exactly the keys put there, tabs and newlines intact'
+step 'premises: each JSON listing under the key returns exactly the keys put there, tabs intact'
 premise() { # premise <bucket> <listing prefix> <jq array of the expected keys, built from $a and $b>
   listed "$1" "$2" | jq -e --arg a "$key" --arg b "$tab_key" "sort == ($3 | sort)" > /dev/null \
     || { echo "premise failed for $1" >&2; listed "$1" "$2" >&2; exit 1; }
   echo "premise holds for $1"
 }
 premise lab-prefix "$key" '[$a + ".asc"]'
-premise lab-newline "$key" '[$a + "\n" + "tail"]'
+premise lab-tab-tail "$key" '[$a + "\t" + "tail"]'
 premise lab-tab "$tab_key" '[$b]'
 premise lab-both "$key" '[$a, $a + "\t" + "x"]'
 
@@ -134,7 +135,7 @@ case_run N1 lab-missing "$package"
 case_run N2 lab-empty "$package"
 case_run N3 lab-present "$package"
 case_run N4 lab-prefix "$package"
-case_run N5 lab-newline "$package"
+case_run N5 lab-tab-tail "$package"
 case_run N6 lab-tab "$tabbed"
 case_run N7 lab-both "$package"
 FETCH
