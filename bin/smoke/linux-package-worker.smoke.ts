@@ -178,15 +178,24 @@
  *      unresolved` at check, changed no, nothing downloaded or installed, both pointers and R's run file byte for byte as
  *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
  * The install lock, $STATE/lock, opened by root only. "nobody" is uid 65534; its open is `flock -n -s` on the lock, whose exit is 66
- * when the file cannot be opened. Predictions, as literals:
+ * when the file cannot be opened. "The same file" is read with `-ef` against a hard link root makes to the lock before the run, in
+ * the root-only folder /var/lib/cotal-lock-witness on the same filesystem, never by comparing inode numbers read apart.
+ * Predictions, as literals:
  *  W98: with no lock file before the run (stat fails: the control), a plain install exits 0 and installs once; the lock it
  *      creates reads `600 root:root`; runs/ reads 755, the run file 644, last-install.json 644 and last-installed.json 644;
  *  W99: a lock file made 0644 as an earlier worker made it reads `644 root:root` before a check (the control); after the
- *      check, which exits 0 and ends newer-available, it reads `600 root:root` with the same inode number;
+ *      check, which exits 0 and ends newer-available, it reads `600 root:root` and is the same file. Control for that reading:
+ *      root then moves a new file into the lock's place, and the same reading says it is not the same file;
  *  W104: a lock file owned by nobody at 0644 reads `644 nobody:nogroup` before a check, and nobody's open of it exits 0. Root
  *      makes it inside the container: only root can create a file in the root-owned 0755 state folder, so this models a state
- *      only root can make. After a check, which exits 0 and ends newer-available, it reads `600 root:root` on the same inode,
+ *      only root can make. After a check, which exits 0 and ends newer-available, it reads `600 root:root`, is the same file,
  *      and nobody's open exits 66. W99's root-owned lock is its control;
+ *  W105: the lock path is a symlink to a regular 0644 file owned by nobody, in a folder nobody owns outside the state folder.
+ *      A check exits 1; its run file reads ended, failed, stage check, code unsupported, changed no; the target still reads
+ *      `644 nobody:nogroup` and is the same file; the symlink still points where it did; there is no receipt.json. W104 is its
+ *      control;
+ *  W106: the lock path is a FIFO. A check exits 1 and its run file reads the same as W105's; the path is still a FIFO and
+ *      there is no receipt.json. W98 is its control;
  * In W100 and W101 a flock stand-in at /usr/sbin/flock, ahead of the real /usr/bin/flock on the worker's own PATH, reads the
  * worker's wait. For a call on fd 9 it first tries `/usr/bin/flock -n 9`: if that takes the lock it logs `free`; otherwise it logs
  * `held`, runs the real call with the worker's own arguments, logs `acquired` once it takes the lock and exits with that call's
@@ -203,8 +212,8 @@
  * own PATH, logs each call whose last argument is the lock, with whether the calling worker then holds a descriptor on the lock
  * (from /proc/<worker>/fd), and runs the real chmod. The chown before each chmod is not logged. Predictions, as literals:
  *  W102: with a 0644 lock left by an earlier worker, a check exits 0 and ends newer-available; the stand-in logged 2 calls on
- *      the lock, the first with no descriptor open and the second with one open; the lock reads `600 root:root` on the same
- *      inode as before;
+ *      the lock, the first with no descriptor open and the second with one open; the lock reads `600 root:root` and is the
+ *      same file;
  *  W103 control: with no lock before the run, a check exits 0 and ends newer-available; the stand-in logged 1 call on the lock,
  *      with a descriptor open; the lock reads `600 root:root`.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
