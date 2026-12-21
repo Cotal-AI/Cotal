@@ -173,17 +173,26 @@ export function hittingForbidRules(records: Records, subject: AccessPrincipal, a
   return forbidRules(records, subject, action).filter(forbid => forbidHits(records, forbid, object)).map(({ rule }) => rule);
 }
 
-/** Every concrete channel name the records mention: tagged, or named by an ID. These are the names a tag condition or `same` can match, whether or not a channel exists. */
-export function channelNames(records: Records): string[] {
+function namesIn(records: Records, rules: readonly AccessRule[]): string[] {
   const names = new Set<string>();
   for (const list of records.assignments.values())
     for (const assignment of list) if (assignment.object.kind === "channel") names.add(assignment.object.id);
   const named = (which: AccessSelector): void => {
     if (which.kind === "channel" && "id" in which && typeof which.id === "string") names.add(which.id);
   };
-  for (const rule of records.rules) named(rule.which);
+  for (const rule of rules) named(rule.which);
   for (const grant of records.grants) named(grant.which);
   return [...names].sort();
+}
+
+/** Every concrete channel name the records mention: tagged, or named by an ID, a forbid's included. These are the names a tag condition or `same` can match, whether or not a channel exists. */
+export function channelNames(records: Records): string[] {
+  return namesIn(records, records.rules);
+}
+
+/** The names of `channelNames` without those only a forbid names, so a forbid never adds a name that an allow row can come from. */
+export function allowedChannelNames(records: Records): string[] {
+  return namesIn(records, records.rules.filter(rule => rule.effect === "may"));
 }
 
 /** Does the forbid reach some channel under `pattern`? A pattern with no channel-side condition decides it alone; any other form is read through the names the records mention. */

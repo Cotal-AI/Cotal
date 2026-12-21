@@ -74,7 +74,8 @@ function nameRows(records: Records, decide: Decide, subject: AccessPrincipal, ac
   return { exact: sorted(exact), literals: sorted(literals) };
 }
 
-export function rowsFor(records: Records, decide: Decide, subject: AccessPrincipal, action: AccessAction, names: readonly string[]): ChannelRowSet {
+/** `allowNames` are the names a row may allow, and `denyNames` every name a forbid may need to deny. */
+export function rowsFor(records: Records, decide: Decide, subject: AccessPrincipal, action: AccessAction, allowNames: readonly string[], denyNames: readonly string[]): ChannelRowSet {
   const patterns = patternRows(records, subject, action);
-  return { ...nameRows(records, decide, subject, action, names, patterns), patterns, deny: denyRows(records, subject, action, names) };
+  return { ...nameRows(records, decide, subject, action, allowNames, patterns), patterns, deny: denyRows(records, subject, action, denyNames) };
 }
