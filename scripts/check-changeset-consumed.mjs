@@ -79,9 +79,10 @@ function skipReasons(pkg, config) {
 }
 
 /**
- * How many changesets were read, and the ones `changeset version` would not consume, sorted by
- * file name. The count is returned so a pass can say how many files it covers: "nothing survives"
- * over zero files read and over thirty are different statements.
+ * The changeset files that were read, and the ones `changeset version` would not consume, both
+ * sorted by file name. The files read are returned so a pass can name what it covers: "nothing
+ * survives" over no file, over the wrong file and over the right thirty are different statements,
+ * and a count alone cannot tell the last two apart.
  *
  * Reading is all it does: no git ref is passed to `readChangesets`, so nothing here runs git or
  * writes a byte, and the check is safe inside `pnpm check` and on a pull request.
@@ -97,9 +98,11 @@ export async function survivingChangesets(cwd, modules) {
   const changesets = await readChangesets(packages.rootDir);
   const byName = new Map(packages.packages.map((pkg) => [pkg.packageJson.name, pkg]));
   const options = { ignore: config.ignore, allowPrivatePackages: config.privatePackages.version };
+  const read = [];
   const surviving = [];
   for (const changeset of [...changesets].sort((a, b) => a.id.localeCompare(b.id))) {
     const file = `.changeset/${changeset.id}.md`;
+    read.push(file);
     const skipped = [];
     const released = [];
     for (const { name } of changeset.releases) {
@@ -114,7 +117,7 @@ export async function survivingChangesets(cwd, modules) {
     }
     if (skipped.length > 0) surviving.push({ file, skipped, released });
   }
-  return { read: changesets.length, surviving };
+  return { read, surviving };
 }
 
 /** What to print for one surviving changeset: the file, every package it declares, what the version
@@ -137,9 +140,10 @@ if (isMainEntry(import.meta.url)) {
     const cwd = process.argv[2] ? resolve(process.argv[2]) : ROOT;
     const { read, surviving } = await survivingChangesets(cwd, await versionStepModules());
     if (surviving.length === 0) {
-      console.log(`check:changeset-consumed: read ${read} changeset(s), every one is consumed by the version step`);
+      console.log(`check:changeset-consumed: read ${read.length} changeset(s), every one is consumed by the version step:`);
+      for (const file of read) console.log(`  ${file}`);
     } else {
-      console.error(`check:changeset-consumed: ${surviving.length} of ${read} changeset(s) would survive \`changeset version\`:`);
+      console.error(`check:changeset-consumed: ${surviving.length} of ${read.length} changeset(s) would survive \`changeset version\`:`);
       for (const entry of surviving) for (const line of refusalLines(entry)) console.error(line);
       // `exitCode` rather than `exit`, because stderr is a pipe under a test runner and under CI,
       // writes to a pipe are asynchronous, and `process.exit` can cut the refusal the reader needs.

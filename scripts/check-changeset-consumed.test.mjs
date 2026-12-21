@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -41,6 +41,16 @@ function workspace(files) {
 const frontMatter = (entries) => `---\n${entries.map(([name, bump]) => `"${name}": ${bump}`).join("\n")}\n---\n\nsummary\n`;
 const run = (dir) => spawnSync(process.execPath, [gate, dir], { encoding: "utf8", timeout: 60_000 });
 
+/** A pass is graded on the files it says it read, never on its count: one file read is the same
+ *  count whichever file it was, and no file read is still a pass line. */
+function assertPassOver(result, files) {
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const lines = result.stdout.split("\n").filter((line) => line !== "");
+  assert.equal(lines[0], `check:changeset-consumed: read ${files.length} changeset(s), every one is consumed by the version step:`, result.stdout);
+  // Compared as sets, each side sorted the same way here, so the guard's own ordering is not part of the claim.
+  assert.deepEqual(lines.slice(1).sort(), files.map((file) => `  .changeset/${file}`).sort(), result.stdout);
+}
+
 test("a changeset naming only the private package is refused, and the refusal names the file and the package", () => {
   const result = run(workspace({ "desktop-only.md": frontMatter([[PRIVATE, "patch"]]) }));
   assert.equal(result.status, 1, result.stdout + result.stderr);
@@ -50,17 +60,13 @@ test("a changeset naming only the private package is refused, and the refusal na
 });
 
 test("a changeset naming the released package passes", () => {
-  const result = run(workspace({ "released.md": frontMatter([[RELEASED, "patch"]]) }));
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /read 1 changeset\(s\), every one is consumed by the version step/);
+  assertPassOver(run(workspace({ "released.md": frontMatter([[RELEASED, "patch"]]) })), ["released.md"]);
 });
 
 // Empty front matter names no package, so nothing in it is skipped and the version step deletes the
 // file. The guard accepts it on purpose: it reports what survives, not what a changeset must name.
 test("a changeset with empty front matter passes", () => {
-  const result = run(workspace({ "empty.md": "---\n---\n" }));
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /read 1 changeset\(s\), every one is consumed by the version step/);
+  assertPassOver(run(workspace({ "empty.md": "---\n---\n" })), ["empty.md"]);
 });
 
 // Changesets refuses a mixed changeset outright: assemble-release-plan throws before any file is
@@ -79,9 +85,8 @@ test("README.md in .changeset is not treated as a changeset", () => {
     "README.md": "# Changesets\n\nThis folder has been automatically generated.\n",
     "released.md": frontMatter([[RELEASED, "patch"]]),
   }));
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  // One, not two: the count is what shows README.md was left out rather than read and accepted.
-  assert.match(result.stdout, /read 1 changeset\(s\), every one is consumed by the version step/);
+  // The one file read is released.md by name, so README.md was left out and not read in its place.
+  assertPassOver(result, ["released.md"]);
 });
 
 test("malformed front matter is an error, not a pass", () => {
@@ -97,16 +102,23 @@ test("malformed front matter is an error, not a pass", () => {
 test("a changeset naming a package outside the workspace is an error", () => {
   const result = run(workspace({ "absent.md": frontMatter([["synthetic-absent", "patch"]]) }));
   assert.equal(result.status, 2, result.stdout + result.stderr);
-  assert.match(result.stderr, /synthetic-absent, which is not a package in this workspace/);
+  assert.match(result.stderr, /could not run: \.changeset\/absent\.md names synthetic-absent, which is not a package in this workspace/);
 });
 
 // The repository itself, through the real install. Without it, "refuses a private-only changeset"
 // and "refuses everything" would be the same measurement, and the module resolution the guard
 // depends on would never be exercised against the pinned Changesets generation.
-test("this repository's own .changeset is fully consumed", () => {
-  const result = run(root);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /read \d+ changeset\(s\), every one is consumed by the version step/);
+test("this repository's own .changeset is fully consumed", (t) => {
+  // The expected set is listed here from the folder itself, not taken from the guard's output, so a
+  // guard that resolved another folder or read nothing cannot agree with it. Right after a release
+  // the folder holds no changeset, and then the comparison would say nothing: the cell is reported
+  // as skipped, which is what happened, instead of as a pass.
+  const expected = readdirSync(join(root, ".changeset")).filter((file) => file.endsWith(".md") && file !== "README.md");
+  if (expected.length === 0) {
+    t.skip("this repository has no changeset to read right now");
+    return;
+  }
+  assertPassOver(run(root), expected);
 });
 
 after(() => {
