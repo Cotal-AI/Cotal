@@ -1,6 +1,7 @@
 /**
  * LAB, not product and not gated: the repro for how `cotal update` reads a broken last-installed pointer, at main 844b05d81c.
- * Predictions: lab/9436/PREDICTIONS.md, committed before this file.
+ * Predictions: lab/9436/PREDICTIONS.md (main), and lab/9436/PREDICTIONS-fix.md (the fix head, and main's table extended with R6 and
+ * the new columns), each committed before the suite that checks it. LAB_EXPECT=main|fix picks the table; main is the default.
  *
  * Every claim is made through the real `cotal.js` of the built CLI, in a process of its own, over a scratch tree laid out as the
  * Linux package installs it (the bundled runtime with `desktop-runtime.json`, and beside it `package-format` and `package-update`).
@@ -20,15 +21,17 @@
  *  R4  last-installed.json at mode 000; the cell first opens it itself, as the same account, and must get EACCES, or it reads SETUP
  *      FAILED and fails;
  *  R5  `update --check`, whose run ended newer-available, with R1's bytes;
+ *  R6  last-installed.json is a listening socket, made by this suite as the same account;
  *  C1  control: a valid pointer naming the run;
  *  C2  control: a valid pointer, and the run a plain install that ended refused unresolved.
- * Each cell records the exit and three booleans (the unconfirmed sentence, the pause sentence, any administrator-install wording),
- * checks them against PREDICTIONS.md, and writes one raw file `<cell>.txt` to LAB_OUT: `exit=<n>` and the three booleans. A tally
- * goes to `tally.txt`.
+ * Each cell records the exit and six booleans: the unconfirmed sentence, the worker's pause sentence, any administrator-install
+ * wording, the app's paused sentence, and each of the two administrator remedies, each by its exact text. It checks them against
+ * the chosen table, and writes one raw file `<cell>.txt` to LAB_OUT: `exit=<n>` and the six booleans. A tally goes to `tally.txt`.
  *
  * Needs the CLI built (`bin/dist`). Run: LAB_OUT=<dir> tsx lab/9436/pointer.smoke.ts
  */
 import { spawnSync } from "node:child_process";
+import { createServer, type Server } from "node:net";
 import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -42,7 +45,9 @@ if (!out) { console.log("  ✗ FAIL: LAB_OUT is not set"); process.exit(1); }
 mkdirSync(out, { recursive: true });
 if (!existsSync(join(repo, "bin/dist/cotal.js"))) { console.log("  ✗ FAIL: the CLI is not built"); process.exit(1); }
 
-const EXPECTED_CELLS = 7;
+const EXPECTED_CELLS = 8;
+const EXPECT = process.env.LAB_EXPECT ?? "main";
+if (EXPECT !== "main" && EXPECT !== "fix") { console.log("  ✗ FAIL: LAB_EXPECT is neither main nor fix"); process.exit(1); }
 const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
@@ -50,6 +55,9 @@ const LAST_INSTALLED = join(STATE_DIRECTORY, "last-installed.json");
 const UNCONFIRMED = "Cotal couldn\u2019t confirm whether the update finished. It may have changed the installed Cotal.";
 const PAUSE = "refused: an earlier update\u2019s result is unconfirmed, so installs are paused until an administrator installs the update";
 const ADMINISTRATOR = ["administrator installs the update", "Install as administrator", "admin-install", "an administrator can run"];
+const PAUSED = "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
+const REMEDY_ON = "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`";
+const REMEDY_OFF = "an administrator can install the update with `cotal update --self`";
 const RUN = "a".repeat(32);
 const pointer = (id: string) => `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${id}"}\n`;
 
@@ -115,7 +123,11 @@ function removeWritten(): void {
   written.clear();
 }
 
-interface Result { readonly exit: number | null; readonly unconfirmed: boolean; readonly pause: boolean; readonly administrator: boolean }
+interface Flags {
+  readonly unconfirmed: boolean; readonly pause: boolean; readonly administrator: boolean;
+  readonly paused: boolean; readonly remedyOn: boolean; readonly remedyOff: boolean;
+}
+interface Result extends Flags { readonly exit: number | null }
 /** One `cotal update <flag>` whose start leaves `runFile` in runs/, as the worker would. */
 function run(flag: "--self" | "--check", runFile: string, label: string): Result {
   const dir = join(root, label);
@@ -133,7 +145,10 @@ function run(flag: "--self" | "--check", runFile: string, label: string): Result
   };
   const result = spawnSync(process.execPath, [entry, "update", flag], { cwd: dir, env, encoding: "utf8", timeout: RUN_MS });
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-  return { exit: result.status, unconfirmed: output.includes(UNCONFIRMED), pause: output.includes(PAUSE), administrator: ADMINISTRATOR.some(words => output.includes(words)) };
+  return {
+    exit: result.status, unconfirmed: output.includes(UNCONFIRMED), pause: output.includes(PAUSE), administrator: ADMINISTRATOR.some(words => output.includes(words)),
+    paused: output.includes(PAUSED), remedyOn: output.includes(REMEDY_ON), remedyOff: output.includes(REMEDY_OFF),
+  };
 }
 
 const ended = (fields: Record<string, unknown>): string => JSON.stringify({
@@ -150,30 +165,39 @@ interface Cell {
   readonly key: string; readonly flag: "--self" | "--check"; readonly runFile: string;
   /** Seeds last-installed.json; returns a setup failure, or undefined. */
   readonly seed: () => string | undefined;
-  readonly expect: Omit<Result, "exit"> & { readonly exit: number };
+  readonly expect: Readonly<Record<"main" | "fix", Flags & { readonly exit: number }>>;
 }
 const write = (text: string) => (): undefined => { writeFileSync(own(LAST_INSTALLED), text, { flag: "wx" }); return undefined; };
+/** One row of a prediction table: exit, then unconfirmed, pause, administrator, paused, remedy_on, remedy_off as 0 or 1. */
+const row = (exit: number, ...bits: readonly [number, number, number, number, number, number]): Flags & { readonly exit: number } => ({
+  exit, unconfirmed: bits[0] === 1, pause: bits[1] === 1, administrator: bits[2] === 1, paused: bits[3] === 1, remedyOn: bits[4] === 1, remedyOff: bits[5] === 1,
+});
+// PREDICTIONS.md and PREDICTIONS-fix.md, row for row.
+const MAIN_BROKEN = row(3, 1, 0, 0, 0, 0, 0);
+const FIX_BROKEN = row(3, 0, 0, 1, 1, 1, 0);
+let socket: Server | undefined;
 const cells: readonly Cell[] = [
-  { key: "R1", flag: "--self", runFile: INSTALLED, seed: write(NOT_ONE_POINTER), expect: { exit: 3, unconfirmed: true, pause: false, administrator: false } },
+  { key: "R1", flag: "--self", runFile: INSTALLED, seed: write(NOT_ONE_POINTER), expect: { main: MAIN_BROKEN, fix: FIX_BROKEN } },
   { key: "R2", flag: "--self", runFile: INSTALLED, seed: () => {
     const target = own(join(STATE_DIRECTORY, "pointer-target.json"));
     writeFileSync(target, pointer(RUN), { flag: "wx" });
     symlinkSync(target, own(LAST_INSTALLED));
     return lstatSync(LAST_INSTALLED).isSymbolicLink() ? undefined : "last-installed.json is not a symlink";
-  }, expect: { exit: 3, unconfirmed: true, pause: false, administrator: false } },
+  }, expect: { main: MAIN_BROKEN, fix: FIX_BROKEN } },
   { key: "R3", flag: "--self", runFile: INSTALLED, seed: () => {
     writeFileSync(own(LAST_INSTALLED), pointer(RUN) + " ".repeat(4097), { flag: "wx" });
     return lstatSync(LAST_INSTALLED).size > 4096 ? undefined : "the padded pointer is not past 4096 bytes";
-  }, expect: { exit: 3, unconfirmed: true, pause: false, administrator: false } },
+  }, expect: { main: MAIN_BROKEN, fix: FIX_BROKEN } },
   { key: "R4", flag: "--self", runFile: INSTALLED, seed: () => {
     writeFileSync(own(LAST_INSTALLED), pointer(RUN), { flag: "wx" });
     chmodSync(LAST_INSTALLED, 0o000);
     try { closeSync(openSync(LAST_INSTALLED, "r")); return "the file opened at mode 000"; }
     catch (error) { return (error as NodeJS.ErrnoException).code === "EACCES" ? undefined : "opening it did not fail with EACCES"; }
-  }, expect: { exit: 3, unconfirmed: true, pause: false, administrator: false } },
-  { key: "R5", flag: "--check", runFile: NEWER, seed: write(NOT_ONE_POINTER), expect: { exit: 0, unconfirmed: false, pause: false, administrator: false } },
-  { key: "C1", flag: "--self", runFile: INSTALLED, seed: write(pointer(RUN)), expect: { exit: 0, unconfirmed: false, pause: false, administrator: false } },
-  { key: "C2", flag: "--self", runFile: REFUSED, seed: write(pointer("b".repeat(32))), expect: { exit: 2, unconfirmed: false, pause: true, administrator: true } },
+  }, expect: { main: row(3, 1, 0, 0, 0, 0, 0), fix: row(3, 1, 0, 1, 0, 1, 0) } },
+  { key: "R5", flag: "--check", runFile: NEWER, seed: write(NOT_ONE_POINTER), expect: { main: row(0, 0, 0, 0, 0, 0, 0), fix: row(0, 0, 0, 0, 0, 0, 0) } },
+  { key: "R6", flag: "--self", runFile: INSTALLED, seed: () => undefined, expect: { main: MAIN_BROKEN, fix: FIX_BROKEN } },
+  { key: "C1", flag: "--self", runFile: INSTALLED, seed: write(pointer(RUN)), expect: { main: row(0, 0, 0, 0, 0, 0, 0), fix: row(0, 0, 0, 0, 0, 0, 0) } },
+  { key: "C2", flag: "--self", runFile: REFUSED, seed: write(pointer("b".repeat(32))), expect: { main: row(2, 0, 1, 1, 0, 0, 0), fix: row(2, 0, 1, 1, 0, 1, 0) } },
 ];
 
 const tally: string[] = [];
@@ -184,7 +208,14 @@ try {
   for (const c of cells) {
     if (!owned) { notReached(c.key, "no empty, test-owned system updater state folder on this host"); raw(c.key, ["not-reached"]); tally.push(`${c.key} not-reached`); continue; }
     removeWritten();
-    const setup = c.seed();
+    let setup = c.seed();
+    if (c.key === "R6") {
+      // A listening socket at the path, as the same account: it cannot be opened, and lstat says it is not a regular file.
+      socket = createServer();
+      const listening = socket;
+      await new Promise<void>((done, fail) => { listening.once("error", fail); listening.listen(own(LAST_INSTALLED), done); });
+      setup = lstatSync(LAST_INSTALLED).isSocket() ? undefined : "last-installed.json is not a socket";
+    }
     if (setup !== undefined) {
       console.log(`  SETUP FAILED ${c.key}`);
       raw(c.key, ["setup-failed"]);
@@ -193,18 +224,22 @@ try {
       continue;
     }
     const got = run(c.flag, c.runFile, c.key);
-    const lines = [`exit=${got.exit ?? "none"}`, `unconfirmed=${bit(got.unconfirmed)}`, `pause=${bit(got.pause)}`, `administrator=${bit(got.administrator)}`];
+    if (socket) { const closing = socket; socket = undefined; await new Promise<void>(done => closing.close(() => done())); }
+    const lines = [`exit=${got.exit ?? "none"}`, `unconfirmed=${bit(got.unconfirmed)}`, `pause=${bit(got.pause)}`, `administrator=${bit(got.administrator)}`,
+      `paused=${bit(got.paused)}`, `remedy_on=${bit(got.remedyOn)}`, `remedy_off=${bit(got.remedyOff)}`];
     raw(c.key, lines);
     console.log(`  COUNT ${c.key} ${lines.join(" ")}`);
     if (got.exit === null) { notReached(c.key, "the run did not end"); tally.push(`${c.key} not-reached`); continue; }
-    const asPredicted = got.exit === c.expect.exit && got.unconfirmed === c.expect.unconfirmed && got.pause === c.expect.pause && got.administrator === c.expect.administrator;
+    const want = c.expect[EXPECT];
+    const asPredicted = got.exit === want.exit && (["unconfirmed", "pause", "administrator", "paused", "remedyOn", "remedyOff"] as const).every(key => got[key] === want[key]);
     tally.push(`${c.key} ${lines.join(" ")} predicted=${bit(asPredicted)}`);
-    cell(`${c.key} as predicted`, asPredicted);
+    cell(`${c.key} as predicted (${EXPECT})`, asPredicted);
   }
 } catch {
   failed++;
   console.log("  ✗ FAIL: the suite could not run to its cells");
 } finally {
+  if (socket) socket.close();
   removeWritten();
   if (createdRuns) { try { rmdirSync(RUNS_DIRECTORY); } catch { console.log("  NOTE: the runs folder this suite created was not empty, so it was left"); } }
   rmSync(root, { recursive: true, force: true });
@@ -212,7 +247,7 @@ try {
 
 const ran = passed + failed + unreached;
 if (ran !== EXPECTED_CELLS) { failed++; console.log(`  ✗ FAIL: the suite ran ${ran} of its ${EXPECTED_CELLS} cells`); }
-tally.push(`cells=${ran} expected=${EXPECTED_CELLS} passed=${passed} failed=${failed} not_reached=${unreached}`);
+tally.push(`expect=${EXPECT} cells=${ran} expected=${EXPECTED_CELLS} passed=${passed} failed=${failed} not_reached=${unreached}`);
 writeFileSync(join(out, "tally.txt"), `${tally.join("\n")}\n`);
 console.log(`lab-9436 pointer: ${passed} passed, ${failed} failed, ${unreached} not reached`);
 process.exit(failed > 0 || unreached > 0 ? 1 : 0);
