@@ -348,13 +348,18 @@ const winnerFields = ["v", "space", "agentUid", "operationId", "owner", "actor",
 const winnerWrongTypes: [string, unknown][] = [["v", "1"], ["space", 7], ["agentUid", 7], ["operationId", 7], ["owner", 7],
   ["actor", 7], ["lifecycleUid", 7], ["journalRevision", "1"], ["bindingRevision", "1"], ["pins", []]];
 
+async function committedWinnerRow(f: Fixture, agentUid: string) {
+  const key = `agentlinkwinner.${agentUid}`;
+  const found = await f.json(key);
+  if (typeof found?.value !== "object" || found.value === null) throw new Error("the committed winner row is missing");
+  return { key, row: found.value, revision: found.revision };
+}
+
 async function winnerAuthorityCells(f: Fixture, check: Check, rejects: Rejects) {
   // No shipped path reaches the commit while the link switch is off, so these cells call it directly.
   const accepted = await committedLink(f, "winnerauth");
   const { agentUid } = accepted.target;
-  const key = `agentlinkwinner.${agentUid}`;
-  const real = (await f.json(key))?.value;
-  if (typeof real !== "object" || real === null) throw new Error("the committed winner row is missing");
+  const { key, row: real, revision } = await committedWinnerRow(f, agentUid);
   const reader = registryLinkReader(f.reg);
   const linked = () => reader.linkedAgent(accepted.run);
   const put = (row: unknown) => f.authKv.put(key, utf8(row));
@@ -368,7 +373,6 @@ async function winnerAuthorityCells(f: Fixture, check: Check, rejects: Rejects) 
     check(`the real row restored after ${name} is accepted by both authority entry points`, await accepts(restored));
   };
 
-  const revision = (await f.json(key))!.revision;
   check("a real winner row is accepted by both authority entry points", await accepts(revision));
   for (const field of winnerFields) {
     await damage(`a winner row missing ${field}`,
@@ -407,8 +411,7 @@ async function occupyingWinnerCells(f: Fixture, check: Check, rejects: Rejects) 
   check("a real winner for another operation leaves the successor uncommitted", await committedLinkOf(f.reg, successor.run) === undefined);
   await rejects("a live predecessor winner makes a successor conflict", () => f.commit(successor.run), "conflict");
   check("the conflicting successor leaves the identity revision unchanged", (await f.identity(agentUid))?.revision === identityRevision);
-  const key = `agentlinkwinner.${agentUid}`;
-  const real = (await f.json(key))!.value;
+  const { key, row: real } = await committedWinnerRow(f, agentUid);
   await f.authKv.put(key, utf8({ ...real, note: "x" }));
   await rejects("a damaged predecessor winner makes a successor refuse", () => f.commit(successor.run), "failed-precondition");
   check("the refused successor leaves the identity revision unchanged", (await f.identity(agentUid))?.revision === identityRevision);
@@ -420,8 +423,7 @@ async function occupyingWinnerCells(f: Fixture, check: Check, rejects: Rejects) 
 async function secondRootWinnerCell(f: Fixture, check: Check, rejects: Rejects) {
   const linked = await committedLink(f, "winnerroot");
   const { agentUid } = linked.target;
-  const key = `agentlinkwinner.${agentUid}`;
-  const real = (await f.json(key))!.value;
+  const { key, row: real } = await committedWinnerRow(f, agentUid);
   const from = (await readLifecycleHeadForOperation(f.reg, linked.run.owner, linked.run.actor))!;
   const credentialId = await f.root(linked.run);
   await rotateCurrentRootCredential(f.reg, { ...linked.run, from: from.mapping.currentCredentialId!, credentialId, headRevision: from.revision });
