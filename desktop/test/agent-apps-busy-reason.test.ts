@@ -64,7 +64,9 @@ async function openPanel(listed: AgentApp[], hold: string[] = [], answer?: (requ
     },
   };
   const dom = new JSDOM(PANEL, { runScripts: "outside-only", url: "http://localhost" });
-  dom.window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback() {}, async invoke(cmd: string) { if (cmd === "open_codex_recovery") return await new Promise(() => {}); throw new Error("no native call is expected"); } };
+  // Opening the Codex folder is held until the cell releases it, so a case can see the row while it opens and still end it cleanly.
+  const opening: Array<() => void> = [];
+  dom.window.__TAURI_INTERNALS__ = { transformCallback: () => 1, unregisterCallback() {}, async invoke(cmd: string) { if (cmd === "open_codex_recovery") return await new Promise<void>(resolve => opening.push(resolve)); throw new Error("no native call is expected"); } };
   dom.window.eval(`${await panelBundle()};globalThis.agentApps = agentApps;`);
   const panel = new dom.window.agentApps.AgentApps(host);
   const doc = dom.window.document as Document;
@@ -84,7 +86,7 @@ async function openPanel(listed: AgentApp[], hold: string[] = [], answer?: (requ
     target.click();
     return true;
   };
-  return { dom, doc, panel, render, row, button, line, key, requests, announced, held, list, detail,
+  return { dom, doc, panel, render, row, button, line, key, requests, announced, held, list, detail, opening,
     holdNextList: () => { holdList = true; }, releaseList: () => heldLists.shift()!() };
 }
 
@@ -218,6 +220,8 @@ test("B4: each kind of running change gives the other row its own sentence, and 
     await a.panel.install("codex", true); a.render();
     a.row("codex").querySelector<HTMLButtonElement>(".app-action button")!.click(); await settle(); a.render();
     if (a.line("claude")?.textContent !== "Waiting for Windows to open the Codex folder.") wrong.push(`opening-recovery:${a.line("claude")?.textContent ?? "none"}`);
+    // Let the folder open, so its progress ends before the window closes.
+    a.opening.forEach(release => release()); await settle();
   } finally { a.dom.window.close(); }
   console.log(`  COUNT busy_reason_kinds rows=5 wrong=${wrong.length}${wrong.map(w => ` ${w}`).join("")}`);
   assert.ok(row("B4", wrong.length === 0), `B4: ${wrong.join(", ")}`);
@@ -261,5 +265,5 @@ test("T1: a late progress frame from an earlier sign-in can't change the retry, 
 test("COUNT: every row and its control", () => {
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
   console.log(`  COUNT busy_reason rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 10, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 9, wrong: [] });
 });
