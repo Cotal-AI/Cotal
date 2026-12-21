@@ -1337,7 +1337,7 @@ Content type: `application/json`.
 POST /service-management
 ```
 
-Appoint or withdraw a caller-management delegate for one of the owner's services, or use a current appointment to read its status or run a host operation on the owner's behalf. operation is appoint, withdraw, status or manage; each body carries only the fields its own operation needs, no others. idpToken proves the sender: the owner for appoint and withdraw, the delegate named by owner, delegate and appointment for status and manage. space and accountPublicKey must match the running service's own values. The caller must present the local exchange capability as a bearer token. A request carrying an Origin header is refused. Every response other than the method, capability, content-type and body-size refusals carries Cache-Control: no-store.
+Appoint or withdraw a delegate to manage the owner's services within this space and account; the appointment carries no service selector, and current membership and the appointment are checked on every submission. It grants no invocation or service lifecycle rights. A current appointment lets its delegate read status or run a host operation on the owner's behalf. operation is appoint, withdraw, status or manage; each body carries only the fields its own operation needs, no others. idpToken proves the sender: the owner for appoint and withdraw, the delegate named by owner, delegate and appointment for status and manage. space and accountPublicKey must match the running service's own values. The caller must present the local exchange capability as a bearer token. A request carrying an Origin header is refused. 200, 403, 409 and 503 carry Cache-Control: no-store; 400, 401, 405, 413, 415, 429 and 500 do not.
 
 ### Parameters
 
@@ -1361,7 +1361,7 @@ Content type: `application/json`.
 
 #### HTTP 200
 
-appoint and withdraw answer the written appointment. manage answers the forwarded native host result for the appointment's permitted operations. status answers the forwarded native status read.
+appoint and withdraw answer the written appointment. manage answers the forwarded native host result for the appointment's permitted operations; its own state can itself be a refusal, a held or a pending result, not only a success. status answers the forwarded native status read.
 
 Content type: `application/json`.
 
@@ -1395,26 +1395,19 @@ Content type: `application/json`.
 
 #### HTTP 401
 
-Missing or invalid loopback capability. For status, the forwarded native status read can also answer its own unauthenticated or proof-mismatch refusal here.
+Missing or invalid loopback capability.
 
 Content type: `application/json`.
 
 ```json
 {
-  "oneOf": [
-    {
-      "$ref": "#/components/schemas/Error"
-    },
-    {
-      "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
-    }
-  ]
+  "$ref": "#/components/schemas/Error"
 }
 ```
 
 #### HTTP 403
 
-An Origin header, an invalid or mismatched field, a failed owner or delegate proof, a missing service host or authority door, or a stale appointment is refused with the single body \{ "error": "service management refused" }. For status, the forwarded native status read can also answer its own account or authority refusal here.
+An Origin header, an invalid or mismatched field, a failed owner or delegate proof, a missing service host or authority door, or a stale appointment is refused with the single body \{ "error": "service management refused" }. For status, the forwarded native status read also answers 403 for its own not-found or permission-denied refusal.
 
 Content type: `application/json`.
 
@@ -1428,18 +1421,6 @@ Content type: `application/json`.
       "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
     }
   ]
-}
-```
-
-#### HTTP 404
-
-status only: the forwarded native status read found no matching record.
-
-Content type: `application/json`.
-
-```json
-{
-  "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
 }
 ```
 
@@ -1457,20 +1438,13 @@ Content type: `application/json`.
 
 #### HTTP 409
 
-appoint or withdraw found the appointment already recorded for a different binding. For status, the forwarded native status read can also answer its own conflict here.
+appoint failed to record the decision: causes include an inactive or missing principal or delegate interactive row, an invalid pinned lifecycle, a different stored scope or binding already at that id, or a prior withdrawal (tombstone) there. Either an appoint or a withdraw write can also fail on storage.
 
 Content type: `application/json`.
 
 ```json
 {
-  "oneOf": [
-    {
-      "$ref": "#/components/schemas/Error"
-    },
-    {
-      "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
-    }
-  ]
+  "$ref": "#/components/schemas/Error"
 }
 ```
 
@@ -1498,34 +1472,15 @@ Content type: `application/json`.
 }
 ```
 
-#### HTTP 422
-
-status only: the forwarded native status read refused the request as malformed or unsupported.
-
-Content type: `application/json`.
-
-```json
-{
-  "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
-}
-```
-
 #### HTTP 429
 
-Invalid-capability attempts exceeded the rolling-minute limit. For status, the forwarded native status read can also answer its own rate limit here.
+Invalid-capability attempts exceeded the rolling-minute limit.
 
 Content type: `application/json`.
 
 ```json
 {
-  "oneOf": [
-    {
-      "$ref": "#/components/schemas/Error"
-    },
-    {
-      "$ref": "#/components/schemas/ServiceManagementStatusAnswer"
-    }
-  ]
+  "$ref": "#/components/schemas/Error"
 }
 ```
 
@@ -2919,7 +2874,7 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
 ```json
 {
   "type": "object",
-  "description": "Transport envelope only. Echoes the native service-endpoint-host engine result for one of the appointment's seven permitted operations; nested fields vary by operation and state. See ServiceHostResult in implementations/auth/src/service-host-contract.ts.",
+  "description": "Transport envelope only. Echoes the native service-endpoint-host engine result for one of the appointment's seven permitted operations; its own state can itself be a refusal, a held or a pending result, not only a success, and nested fields vary by operation and state. See ServiceHostResult in implementations/auth/src/service-host-contract.ts.",
   "properties": {
     "v": {
       "const": 1
