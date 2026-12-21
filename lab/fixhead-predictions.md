@@ -1,7 +1,12 @@
 # Predictions for the fix-head run
 
-Written before any run, for `lab/fixhead-1-2-3.sh` against a read-only export of lane/linux-repo-recover at
-601a764663ce71f801ba0dcd43dedc9a49c84233.
+Written before the run, for `lab/fixhead-1-2-3.sh` against a read-only export of lane/linux-repo-recover at
+eb933fe72d6b56a9b48485334354b9bd37fd4306.
+
+The run of b1f9a3b220 on 601a764663 matched these predictions except the rpm check on fedora:44, which failed with 3 PASS
+lines: RPM 6 has no PAYLOADDIGEST and answered with empty output, so a package with other contents was kept.
+eb933fe72d reads the payload digest under PAYLOADSHA256 when this rpm lists it, else PAYLOADDIGEST, and refuses anything
+but two sha256 values. The lab is unchanged except for the Ubuntu keep cells.
 
 ## Counts
 
@@ -12,6 +17,7 @@ Written before any run, for `lab/fixhead-1-2-3.sh` against a read-only export of
   - `item2 C2=yes F2-build=yes F2=yes G2=yes G2b=yes C2b=yes`
   - `check apt: exit=0 PASS lines=5`
   - `check rpm: exit=0 PASS lines=7`
+  - `kept cells ubuntu: exit=0 PASS lines=5 RPM version 4.18.<n>`
 
 ## Each case
 
@@ -43,9 +49,22 @@ Written before any run, for `lab/fixhead-1-2-3.sh` against a read-only export of
   - package key;
   - the final line.
 
+## The keep cells on ubuntu:24.04
+
+On ubuntu:noble-20261214, the publish runner's release, with RPM 4.18 and PAYLOADDIGEST. 5 PASS lines, in order:
+
+1. control: the package's digests read as two sha256 under SHA256HEADER and PAYLOADDIGEST;
+2. control: with no published package the rebuild signs anew and keeps nothing;
+3. a rebuild keeps the published package, and its metadata lists those bytes;
+4. a rebuild refuses a published package with other contents signed by the pinned key;
+5. a rebuild refuses the same package signed by another key.
+
+On fedora:44 the same keep and refuse lines come from check-linux-repository.sh, where the digest control reads under
+PAYLOADSHA256.
+
 ## Risks I can name
 
-- DNF5 caches the refused repomd.xml in `window-cache` and refuses the recovery read too. That would fail the rpm check
-  on the mismatched-pair recovery, not a lab case.
+- Ubuntu's createrepo-c may name the primary index with another compression than zstd, xz, bzip2 or gzip. The cell would
+  then fail line 3 on reading, not on the keep.
 - Fedora 44's `rpmbuild` builds a debuginfo package for the check's fixture. That is unchanged from main, which CI runs
   green.
