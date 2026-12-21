@@ -214,9 +214,9 @@ async function checkDelegationDoors(channel: string, dial: (row: ReturnType<type
     check("off: callout grants ordinary chat for the legacy child", (await jetstream(old.nc).publish(chatSubject(space, OWNER, legacy.actor, channel), enc("legacy"))).stream === chatStream(space));
     await setRoutingRecord(control, { version: 1, epoch: 1, enabled: true });
     routed = true;
-    const issuerRouting = await readPluginChannelState(space).then(state => state, (error: unknown) => error);
+    const issuerRouting = await readPluginChannelState(space);
     check("on: the shipped issuer routing reader returns the enabled record",
-      !(issuerRouting instanceof Error) && issuerRouting.enabled === true, issuerRouting);
+      issuerRouting.enabled === true, issuerRouting);
     for (const { local, row, token } of cached) {
       const denied = await exchange(local);
       check(`on: exchange refuses the ${local.condition} grant under a chat-only spawner`,

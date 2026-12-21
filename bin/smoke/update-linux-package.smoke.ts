@@ -40,7 +40,11 @@
  *  O1  automatic installs off: `update --self` starts `@admin-install` once, without `--no-ask-password`, and the install unit never;
  *  V1-V3  an install unit whose definition names another worker, reads as empty, or cannot be read: no start, a non-zero exit and no
  *      update record;
- *  R7  an install unit already activating, whose run has ended: no start, no installing line, and that run's result (exit 0);
+ *  R7  an install unit already activating, whose run has ended installed, beside a second ended installed run: each run makes exactly
+ *      the unit's definition read and then its state read, and nothing else, so it joins and starts nothing, with no installing line.
+ *      With no last-installed pointer, or with the pointer naming the second run, the joined run is not proven, unknown (exit 3) with
+ *      the unconfirmed sentence; with the worker's own pointer naming the joined run, that run's result (exit 0). The three runs, in
+ *      that order, are one cell;
  *  C1-C4  a new ended check run that found nothing ends no-op (exit 0) and one that found a newer version ends ok (exit 0), each
  *      without the registry check or npm; a check unit already activating is joined with no start and its run reported; a check
  *      start that leaves no run ends unknown (exit 3);
@@ -83,6 +87,9 @@ const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
 const OFF_MARKER = join(STATE_DIRECTORY, "automatic-off");
+const POINTER_FILE = join(STATE_DIRECTORY, "last-installed.json");
+/** The last-installed pointer as the worker writes it after a verified install (installers/linux-update/package-update pointer()). */
+const pointerOf = (id: string): string => `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${id}"}\n`;
 const UNCONFIRMED = "Cotal couldn\u2019t confirm whether the update finished.";
 const ADMINISTRATOR_REFUSED = "the system did not allow this account to start the update";
 const ADMINISTRATOR_REMEDY = "no update was started; an administrator can run `cotal update --self`";
@@ -92,6 +99,9 @@ const REGISTRY_CHECK = "Registry latest";
 const START_INSTALL = "--system --no-ask-password start cotal-package-update@install.service";
 const START_CHECK = "--system --no-ask-password start cotal-package-update@check.service";
 const START_ADMIN = "--system start cotal-package-update@admin-install.service";
+/** The two reads of the install unit a joined run makes, as the stand-in logs them (update-linux-package.ts readUnit). */
+const READ_INSTALL_DEFINITION = "--system --no-pager show --property=ExecStart --value cotal-package-update@install.service";
+const READ_INSTALL_STATE = "--system --no-pager show --property=ActiveState --property=InvocationID cotal-package-update@install.service";
 const RECORDS = ["update-attempt.json", "update-recovery.json", "update-recovery-observed.json"];
 let passed = 0, failed = 0, unreached = 0;
 const allRuns: Run[] = [];
@@ -388,15 +398,40 @@ try {
     else cell(name, starts(answered) === 0 && answered.status !== 0 && answered.recordsAfter === 0);
   }
   if (needState(names.r7)) {
-    const id = "f".repeat(32);
-    setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
+    const id = "f".repeat(32), other = "e".repeat(32);
+    // The same joined run three times, beside a second ended installed run in its own file: with no last-installed pointer, and with
+    // a pointer naming the second run, it is not proven; with the worker's pointer naming it, it is. Only the pointer changes.
+    const joinedState = [{ name: `${id}.json`, text: installRun(id) }, { name: `${other}.json`, text: installRun(other) }];
+    // Each run reads the unit's definition and then its state, and makes no other systemctl call at all, on this unit or any other:
+    // it joined and started nothing.
+    const joinedReads = (r: Run): boolean => r.calls.length === 2 && r.calls[0] === READ_INSTALL_DEFINITION && r.calls[1] === READ_INSTALL_STATE;
+    setState(false, joinedState);
+    const unproven = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
+    allRuns.push(unproven);
+    line("package_owned_unit_activating_no_pointer", unproven);
+    const unprovenInstalling = unproven.output.split(INSTALLING).length - 1;
+    console.log(`  COUNT unit_activating_no_pointer installing_lines=${unprovenInstalling}`);
+    setState(false, joinedState);
+    writeFileSync(own(POINTER_FILE), pointerOf(other), { flag: "wx" });
+    const otherPointer = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
+    allRuns.push(otherPointer);
+    line("package_owned_unit_activating_other_pointer", otherPointer);
+    const otherInstalling = otherPointer.output.split(INSTALLING).length - 1;
+    console.log(`  COUNT unit_activating_other_pointer installing_lines=${otherInstalling}`);
+    setState(false, joinedState);
+    writeFileSync(own(POINTER_FILE), pointerOf(id), { flag: "wx" });
     const alreadyActive = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(alreadyActive);
     line("package_owned_unit_activating", alreadyActive);
     const installingLines = alreadyActive.output.split(INSTALLING).length - 1;
     console.log(`  COUNT unit_activating installing_lines=${installingLines}`);
-    if (alreadyActive.status === null) notReached(names.r7, "the run did not end");
-    else cell(names.r7, starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY));
+    if (unproven.status === null || otherPointer.status === null || alreadyActive.status === null) notReached(names.r7, "the run did not end");
+    else cell(names.r7, joinedReads(unproven) && unprovenInstalling === 0 && unproven.status === 3 && unproven.output.includes(UNCONFIRMED)
+      && !unproven.output.includes(READY)
+      && joinedReads(otherPointer) && otherInstalling === 0 && otherPointer.status === 3 && otherPointer.output.includes(UNCONFIRMED)
+      && !otherPointer.output.includes(READY)
+      && joinedReads(alreadyActive) && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY)
+      && !alreadyActive.output.includes(UNCONFIRMED));
   }
 
   const stateCells: [keyof typeof names, Extra, readonly { readonly name: string; readonly text: string }[], (r: Run) => boolean][] = [

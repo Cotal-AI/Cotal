@@ -829,7 +829,9 @@ the intended real store path as `--store-dir`.
 
 - `history` purges ordinary chat on the **running** broker, plus DMs with `--dms`. It leaves
   plugin channel history in place, whether plugin channels are switched on or off. A missing stream is already clear: the command purges the streams
-  that are there, and a missing one counts as 0 messages. The same operation as [`history clear`](cli-messaging-reference.mdx#history), which stays as an alias.
+  that are there, and a missing one counts as 0 messages. The same operation as [`history clear`](cli-messaging-reference.mdx#history), which stays as an alias. On a user-auth mesh the purge rides the
+  purger view over your login; a refused, signed-out or unanswered exchange ends under the refusal's
+  own code with exit 2 and purges nothing.
 - `store` deletes the **stopped** mesh's JetStream store (`.cotal/nats`): streams, durable
   consumers, and messages. This is the reset for stale on-disk broker state, e.g. durables
   minted by an older, incompatible Cotal generation surviving a `down`/`up` cycle. It removes the
