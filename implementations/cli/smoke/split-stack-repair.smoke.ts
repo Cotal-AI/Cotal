@@ -12,6 +12,11 @@
  * made, in its order: `stopLocalProcess(DELIVERY_PROCESS, ctx)` on a stack `cotal up` started, then
  * `ensureDelivery({ space, server, open: !spaceAuth })`.
  *
+ * WHICH PATH THE CELLS DRIVE. Every `cotal update` here is run with `--space`, so it takes the
+ * command's reconcile pass, which is the one path the repair step runs on. The suite grades no
+ * other path: `cotal update --self` returning with no newer version never reaches the step, and
+ * the Windows return sits above it on a platform the cut that makes this state never ran on.
+ *
  * THE MANAGER IS THE PRODUCT'S OWN. `space create` plus `up -d` starts the broker, the delivery
  * member and a real Manager under the service controller, the route
  * implementations/cli/smoke/spawn-folder-live.smoke.ts uses for the stack it then asks over the
@@ -76,8 +81,9 @@
  * write, so none is written and none is graded.
  *
  * ALSO NOT COVERED: the `unprovable` outcome. It needs a member reading a state other than gone
- * beside a plain record naming a different live process, or a journal delivery row whose member
- * this host cannot resolve beside a live plain daemon. Reaching `foreign-pid` needs the member's
+ * beside a plain record naming a different live process, a journal delivery row naming an instance
+ * record this host cannot resolve, or a row naming no launched instance while a plain daemon runs.
+ * Reaching `foreign-pid` needs the member's
  * pid reused by a live process, `unreadable` needs a process with no readable creation pin,
  * `foreign-host` and `previous-boot` need another machine or another boot, `unresolved-launch`
  * needs a start interrupted inside its readiness wait, `members-running` is Windows only, and an

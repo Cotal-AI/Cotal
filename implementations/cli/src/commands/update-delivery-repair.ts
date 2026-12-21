@@ -4,13 +4,17 @@
  * A release before the controller fence stopped a controller-owned delivery daemon as a plain
  * local process and started a plain one in its place, so the stack's delivery instance record kept
  * naming the process the fence had stopped while the plain record named the daemon that serves.
- * The cut that made that state does not run again, and nothing else repairs it, so `cotal update`
- * carries this step for the local roots it already works over, whether or not a cut ran.
+ * The cut that made that state does not run again, and nothing else repairs it, so the reconcile
+ * pass of `cotal update` carries this step over the local roots it already works over.
+ *
+ * WHERE IT RUNS is decided at its one call site in update.ts, in a comment beside the call: the
+ * reconcile pass, not the `--self` returns that find nothing newer, and not Windows. Nothing in
+ * this file widens that, and the docs and the changeset say the same reach.
  *
  * It is a repair, not a refusal: an update's outcome and exit code do not change because of it. A
  * folder that is not split is left alone and prints nothing. Every other outcome is reported,
  * including a root this step could not census, could not lock, or could not put back, because
- * silence is what a person reads as a folder whose records agree.
+ * silence from a run that reached this step is what a person reads as a folder whose records agree.
  */
 import {
   authDir,
@@ -29,7 +33,7 @@ import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js"
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
 import { observeServiceProcess, serviceInstances, type ServiceInstanceSnapshot, type ServiceProcessState } from "../lib/service-instances.js";
 import { startProcessService } from "../lib/service-process.js";
-import { acquireStackOperationLock, isStackMember, readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
+import { acquireStackOperationLock, isStackMember, readStackJournal, stackRoleApplies, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { skipUpdateStack, type OwnUpdateManager } from "../lib/update-managers.js";
 import { selectUpdateManagers } from "./update-target.js";
 import { c } from "../ui.js";
@@ -102,29 +106,44 @@ type FolderReading =
  *
  * `agree` needs both records read and either naming the same process or both positively naming
  * nothing running. It is the one reading that prints nothing, so nothing a read did not establish
- * may reach it.
+ * may reach it. Two journals say positively that this folder has no stack delivery member: one
+ * that names no delivery row, and an open stack, which has no delivery member by its mode
+ * (stack-journal.ts:69-71 and :52-54) and whose row the journal requires to be empty. Neither is a
+ * second record, so neither can disagree with the plain one.
  *
  * `split` is the one reading this step repairs, and it is the state the defect was observed in:
  * the member's process is gone and the plain record's own process is the one its identity pin
  * names. Everything else is `unprovable`: a member reading `foreign-pid`, `unreadable`,
  * `foreign-host`, `previous-boot`, `members-running` or `unresolved-launch` has a process this
- * host cannot account for, a plain record this host cannot attribute can front that member's own
- * daemon, and a journal that names a delivery member this host cannot resolve beside a live plain
- * daemon is a disagreement with nothing on one side. None of those justifies a stop, and all of
- * them are reported.
+ * host cannot account for, and a plain record this host cannot attribute can front that member's
+ * own daemon.
+ *
+ * A row this host cannot resolve is read by what the row itself says. A row naming an instance
+ * whose record is not there establishes nothing about what serves, so it is `unprovable` whatever
+ * the plain record says. A row naming no instance records a member that was never launched, which
+ * is a reading of its own: it agrees with a plain record that names nothing running, and it is
+ * `unprovable` beside one that names a live process, which is the shape where a daemon serves a
+ * folder whose stack never started one. None of these justifies a stop, and all but agreement are
+ * reported.
  */
 function readFolderRecords(root: string, space: string): FolderReading {
   const journal = readStackJournal(root)?.journal;
-  const deliveryRow = journal?.space === space ? journal.members.find((row) => row.role === "delivery") : undefined;
   // No controller stack claims delivery in this folder, so there is no second record to disagree
-  // with and a plain daemon here is simply a plain daemon.
-  if (!deliveryRow) return { kind: "agree" };
+  // with and a plain daemon here is simply a plain daemon. An open stack has no delivery member at
+  // all (stack-journal.ts:69-71), and its journal row is required to be empty, so the journal says
+  // positively that there is nothing here to disagree with.
+  if (journal?.space !== space) return { kind: "agree" };
+  const deliveryRow = journal.members.find((row) => row.role === "delivery");
+  if (!deliveryRow || !stackRoleApplies(journal.mode, "delivery")) return { kind: "agree" };
   const plain = plainDeliveryRecord(root, space);
   const member = stackDeliveryMember(root, space, () => true);
   if (!member) {
-    return plain.kind === "none"
-      ? { kind: "agree" }
-      : { kind: "unprovable", member: "names a delivery member this host cannot resolve", plain: describePlain(plain) };
+    // A row naming an instance this host cannot resolve establishes nothing about what serves,
+    // whatever the plain record says, so it is reported. A row naming no instance records a member
+    // that was never launched, which is a reading: it agrees with a plain record that names nothing
+    // running, and disagrees with one that names a live process.
+    if (deliveryRow.instanceId !== null) return { kind: "unprovable", member: `names ${deliveryRow.instanceId}, an instance record this host cannot resolve`, plain: describePlain(plain) };
+    return plain.kind === "none" ? { kind: "agree" } : { kind: "unprovable", member: "names no launched instance", plain: describePlain(plain) };
   }
   const state = observeServiceProcess(member.instance.record.value);
   const memberPid = member.instance.record.value.process?.pid;
@@ -226,7 +245,7 @@ function outcomeLine(folder: RepairFolder, outcome: RootOutcome): string | undef
     case "conflict":
       return `${head} was not repaired: ${outcome.detail}. No delivery daemon was stopped, because this update has no registration that authorizes it to stop one in that folder.`;
     case "unprovable":
-      return `${head} disagrees with the delivery daemon recorded beside it and was not repaired: the stack member ${outcome.member} and the plain record ${outcome.plain}. Nothing was stopped, because neither record proves which process serves. To repair it yourself, ${MANUAL_REMEDY}.`;
+      return `${head} disagrees with the delivery daemon recorded beside it and was not repaired: the stack's delivery member ${outcome.member} and the plain record ${outcome.plain}. Nothing was stopped, because neither record proves which process serves. To repair it yourself, ${MANUAL_REMEDY}.`;
     case "unreadable":
       return `${head} was not read: ${outcome.detail}. To repair it yourself, ${MANUAL_REMEDY}.`;
   }

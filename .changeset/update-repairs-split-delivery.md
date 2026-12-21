@@ -2,7 +2,8 @@
 "@cotal-ai/cli": patch
 ---
 
-`cotal update` repairs a folder whose two delivery records disagree. An earlier release could stop
+On Linux and macOS, a `cotal update` that runs its reconcile pass repairs a folder whose two
+delivery records disagree. An earlier release could stop
 a controller-owned delivery daemon as a plain local process and start a plain one in its place, so
 the stack's delivery member kept naming a process that was gone while the plain record named the
 daemon that served. In that state bare `cotal status` read the responder as gone while
@@ -14,9 +15,19 @@ and says nothing.
 Every folder the update looks at ends on one of seven results, and only the first is silent: the
 records agree, the record was repaired, it was not repaired and whether a daemon runs now, another
 whole-stack operation holds the folder, the records disagree in a way the update cannot resolve,
-nothing authorizes a repair there, or its records could not be read. The
-update also reports a scan that could not read every local stack. Silence from this step therefore
-means the folder's two delivery records agree.
+nothing authorizes a repair there, or its records could not be read. A journal naming a delivery
+member whose record is not there is one of the disagreements it reports, because a row pointing at
+a missing record establishes nothing about what serves, and so is a journal that records a member
+it never launched while a plain delivery daemon runs. The update also reports a scan that could
+not read every local stack. So when an update ran its reconcile pass, silence from this step means
+the folder's two delivery records agree.
+
+Two paths return before that pass and therefore run no repair. Windows returns before it, and the
+cut that made this state has always sat below that return, so no version ran the cut on Windows and
+no folder there holds the state. A `cotal update --self` that finds no newer version returns before
+it as well, which is the path a background auto-update takes when there is nothing to install, and
+the repair is kept off it so a background timer never stops or starts a delivery daemon. A run that
+says `No connector reconciliation was run.` ran no repair either.
 
 The repair holds the root's whole-stack lock while it stops the daemon and starts the member, so it
 never interleaves with `cotal up`, `cotal down` or a restore on the same folder. It repairs a folder

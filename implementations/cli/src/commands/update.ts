@@ -909,8 +909,18 @@ async function reconcileCurrent(
       cutoverOk = cutover.ok;
     }
   }
-  // Its own step over the same local roots, because the state it repairs outlives the cut that
-  // made it and the cut does not run again. It never decides the update's outcome.
+  // WHERE THE SPLIT-DELIVERY REPAIR RUNS, decided here and nowhere else. Its own step over the
+  // same local roots, because the state it repairs outlives the cut that made it and the cut does
+  // not run again. It never decides the update's outcome.
+  //
+  // Not on the `--self` returns above that find nothing newer. Those ran no reconciliation and say
+  // so, and they are the path the background auto-update timer takes when there is nothing to
+  // install; a timer must not stop and start a delivery daemon.
+  //
+  // Not on Windows, which returns above this. The state is made by the legacy Manager cutover, and
+  // that call has sat below the Windows return since the cutover was added in 468a21cd, which is
+  // later than the return itself (2a5e1d94), so no version ran the cut on Windows and no folder
+  // there holds the state.
   if (extensionsCurrent && rt.repairSplitDelivery) {
     const repair = await rt.repairSplitDelivery(target);
     for (const line of repair.userLines ?? []) rt.out(line);
