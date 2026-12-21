@@ -10,6 +10,7 @@ import type { AgentInboxHandoffState } from "./agent-handoff.js";
 import { hasPluginRoot as reserved, ROUTING_UNKNOWN } from "./agent-channels.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
 export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice, ReadCommittedEvent } from "./agent-inbox-model.js";
+
 /** Session-local inbox, delivery ownership, attention policy and focus recall. */
 export class AgentInbox {
   constructor(private readonly deps: AgentInboxDeps) {}
@@ -77,6 +78,7 @@ export class AgentInbox {
   clearOmittedChannelPosts(seen: number): void {
     this.omittedChannelCount -= seen;
   }
+
   /** Role requests delivered on an auth mesh whose take is not recorded for the copy held (SPEC §8.1).
    *  They count toward a wake and are never shown: {@link takeChosen} asks the delivery daemon to
    *  record the take of each one a host chose to show, and a recorded one moves to {@link inbox}. */
@@ -99,11 +101,7 @@ export class AgentInbox {
   private handledIdsPrev = new Set<string>();
   /** The acknowledgements of surfaced copies: made, failed, or waiting for the bind. */
   private readonly commits = new InboxCommits({
-    committed: (p) => {
-      this.markHandled(p.item.id, p.pullOnly);
-      this.evictedClassifications.delete(p.item.id);
-      if (p.item.id !== "") this.deps.readCommitted(readCommittedEvent("committed", p.item.id));
-    },
+    deferredCommitted: (p) => this.commitRead([p]),
   });
   /** Receive-time classes for the most recently evicted ambient channel IDs. */
   private evictedClassifications = new Map<string, boolean>();
@@ -187,6 +185,7 @@ export class AgentInbox {
   /** Channels whose incomplete recall has already been SHOWN TO A READER in this focus episode.
    *  Cleared wherever `focusRecallUnsafeChannels` is, so a fresh focus says it again. */
   private droppedShown = new Set<string>();
+
   /** The channels of `droppedChannels` a reader has not been told about yet this focus episode,
    *  marking them told. The warning rendered from this list says the same sentence whatever caused
    *  the gap, so naming a channel twice adds nothing a reader can act on, and a plugin channel now
@@ -1005,7 +1004,8 @@ export class AgentInbox {
     const taken = new Set(selected);
     this.inbox = this.inbox.filter((p) => !taken.has(p));
     const automatic = selected.some((p) => !p.pullOnly);
-    this.commits.commitPending(selected);
+    const committed = this.commits.commitPending(selected).committed;
+    this.commitRead(committed);
     const items = selected.map((p) => p.item);
     if (items.length) this._lastInboxDrainedAt = Date.now();
     // Automatic progress is recorded from the SELECTED entries' own classification, not from the
@@ -1041,10 +1041,12 @@ export class AgentInbox {
     }
     this.inbox = this.inbox.filter((p) => !present.has(p.item.recvKey));
     const automatic = selected.some((p) => !p.pullOnly);
-    const failedAckKeys = this.commits.commitPending(selected);
+    const committed = this.commits.commitPending(selected);
+    const failedAckKeys = committed.failedAckKeys;
     const items = selected.map((p) => p.item);
     if (items.length) this._lastInboxDrainedAt = Date.now();
     if (items.length && automatic) this._lastAutomaticDrainedAt = Date.now();
+    const handedOverIds: string[] = [];
     for (const id of requested) {
       // A MINTED key (an id-less delivery) is never handled-authority: its wire id is "", which
       // markHandled already refuses, so skipping it here is the same at-least-once stance rather
@@ -1056,14 +1058,25 @@ export class AgentInbox {
       } else if (!id.startsWith(`${this.recvKeySecret}.`)) {
         this.markHandled(id, pullOnly.get(id) ?? false);
         this.evictedClassifications.delete(id);
-        this.deps.readCommitted(readCommittedEvent("handed-over", id));
+        handedOverIds.push(id);
       }
     }
+    this.commitRead(committed.committed, handedOverIds);
     return {
       items,
       missingKeys: requested.filter((key) => !present.has(key) && !unshown.has(key) && !this.commits.failed(key) && !this.commits.waiting(key)),
       ...(failedAckKeys.length ? { failedAckKeys } : {}),
     };
+  }
+
+  private commitRead(committed: readonly Pending[], handedOverIds: readonly string[] = []): void {
+    for (const p of committed) {
+      this.markHandled(p.item.id, p.pullOnly);
+      this.evictedClassifications.delete(p.item.id);
+    }
+    const committedIds = committed.flatMap((p) => p.item.id === "" ? [] : [p.item.id]);
+    if (committedIds.length || handedOverIds.length)
+      this.deps.readCommitted(readCommittedEvent(committedIds, handedOverIds));
   }
 
   private inScope(p: Pending, scope: InboxScope): boolean {

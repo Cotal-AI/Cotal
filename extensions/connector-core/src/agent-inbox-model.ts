@@ -89,7 +89,7 @@ export interface InboxSnapshot {
 
 /** Wire message ids whose inbox read disposition committed. Acked ids and confirmed handoffs that
  *  were no longer buffered are separate; neither list contains message bodies, senders or minted
- *  receive keys. One event reports one disposition at the time it commits. */
+ *  receive keys. One event reports one commit batch; a deferred ack forms its own later batch. */
 export interface ReadCommittedEvent {
   readonly committedIds: readonly string[];
   readonly handedOverIds: readonly string[];

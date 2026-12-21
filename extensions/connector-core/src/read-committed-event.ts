@@ -3,12 +3,15 @@ import type { ReadCommittedEvent } from "./agent-inbox-model.js";
 
 const EMPTY_IDS = Object.freeze([]) as readonly string[];
 
-/** Build the immutable payload for one read disposition that just committed. */
-export function readCommittedEvent(kind: "committed" | "handed-over", id: string): ReadCommittedEvent {
-  const ids = Object.freeze([id]);
-  return Object.freeze(kind === "committed"
-    ? { committedIds: ids, handedOverIds: EMPTY_IDS }
-    : { committedIds: EMPTY_IDS, handedOverIds: ids });
+/** Copy and freeze the payload for one read batch that just committed. */
+export function readCommittedEvent(
+  committedIds: readonly string[],
+  handedOverIds: readonly string[],
+): ReadCommittedEvent {
+  return Object.freeze({
+    committedIds: committedIds.length ? Object.freeze([...committedIds]) : EMPTY_IDS,
+    handedOverIds: handedOverIds.length ? Object.freeze([...handedOverIds]) : EMPTY_IDS,
+  });
 }
 
 /** Notify passive observers independently so one throwing listener cannot affect another or its caller. */

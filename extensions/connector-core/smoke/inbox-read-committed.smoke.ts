@@ -61,8 +61,11 @@ console.log("\n1. a plain exact read reports only the wire ids it commits");
   for (const id of ["plain-a", "plain-b", "plain-c", "plain-d"]) h.push(id);
   const result = h.agent.drainInboxDeliveries(["plain-b", "plain-d"]);
   check("the stock exact drain returns the selected two deliveries", result.items.map((item) => item.id).join(",") === "plain-b,plain-d", result);
-  check("the event names exactly the two committed wire ids", named(h.events, "committedIds").join(",") === "plain-b,plain-d", h.events);
+  check("one event names exactly the two committed wire ids", h.events.length === 1 && h.events[0]!.committedIds.join(",") === "plain-b,plain-d", h.events);
   check("the plain read reports no missing handoff", named(h.events, "handedOverIds").length === 0, h.events);
+  let mutationThrew = false;
+  try { (h.events[0]!.committedIds as string[]).push("mutated"); } catch { mutationThrew = true; }
+  check("the payload and both id lists are immutable", mutationThrew && Object.isFrozen(h.events[0]) && Object.isFrozen(h.events[0]!.committedIds) && Object.isFrozen(h.events[0]!.handedOverIds), h.events[0]);
 }
 
 console.log("\n2. overflow emits nothing for eviction and reports the id only after redelivery is read");
@@ -73,7 +76,7 @@ console.log("\n2. overflow emits nothing for eviction and reports the id only af
   check("the oldest directed id was evicted unreported", !h.ids().includes("cap-0") && named(h.events, "committedIds").length === 0 && named(h.events, "handedOverIds").length === 0, h.events);
   const present = h.agent.peekInbox().map((item) => item.recvKey);
   const read = h.agent.drainInboxDeliveries(present);
-  check("reading the capped inbox reports every present wire id", named(h.events, "committedIds").join(",") === read.items.map((item) => item.id).join(","), { events: h.events.length, items: read.items.length });
+  check("reading the capped inbox reports every present wire id in one event", h.events.length === 1 && h.events[0]!.committedIds.join(",") === read.items.map((item) => item.id).join(","), { events: h.events.length, items: read.items.length });
   check("the evicted id was not reported by that read", !named(h.events, "committedIds").includes("cap-0"), h.events);
   h.push("cap-0");
   h.agent.drainInboxDeliveries(["cap-0"]);
@@ -86,10 +89,10 @@ console.log("\n3. confirmed handoff of an item evicted during the turn is report
   h.push("handoff");
   const surfaced = h.agent.peekInbox()[0]!.recvKey;
   for (let i = 0; i < MAX_INBOX; i++) h.push(`handoff-fill-${i}`);
-  const result = h.agent.drainInboxDeliveries([surfaced]);
+  const result = h.agent.drainInboxDeliveries([surfaced, "handoff-fill-199"]);
   check("the surfaced delivery became a confirmed missing key", result.missingKeys.join(",") === "handoff", result);
-  check("the missing handoff is reported once in its own list", named(h.events, "handedOverIds").join(",") === "handoff", h.events);
-  check("the missing handoff is not reported as an ack commit", named(h.events, "committedIds").length === 0, h.events);
+  check("one event separates the missing handoff from the present commit", h.events.length === 1 && h.events[0]!.handedOverIds.join(",") === "handoff" && h.events[0]!.committedIds.join(",") === "handoff-fill-199", h.events);
+  check("the missing handoff is not reported as an ack commit", !named(h.events, "committedIds").includes("handoff"), h.events);
 }
 
 console.log("\n4. a failed acknowledgement is returned but never observed as committed");
