@@ -189,6 +189,14 @@
  *      narrows the file (after it, a new nobody open exits 66: the control) but still waits behind that descriptor: 5 s after it
  *      starts it has not exited and its run file reads waiting, stage lock; it exits 0 and ends newer-available at least 14 s
  *      after it started. The narrowing cannot revoke a descriptor opened before it; the holder's exit ends the wait.
+ * The order of the narrowing and the open. A chmod stand-in at /usr/sbin/chmod, ahead of the real /usr/bin/chmod on the worker's
+ * own PATH, logs each call whose last argument is the lock, with whether the calling worker then holds a descriptor on the lock
+ * (from /proc/<worker>/fd), and runs the real chmod. Predictions, as literals:
+ *  W102: with a 0644 lock left by an earlier worker, a check exits 0 and ends newer-available; the stand-in logged 2 calls on
+ *      the lock, the first with no descriptor open and the second with one open; the lock reads `600 root:root` on the same
+ *      inode as before;
+ *  W103 control: with no lock before the run, a check exits 0 and ends newer-available; the stand-in logged 1 call on the lock,
+ *      with a descriptor open; the lock reads `600 root:root`.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
