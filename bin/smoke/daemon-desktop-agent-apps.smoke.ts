@@ -336,7 +336,8 @@ async function ownExitFirst() {
   rmSync(dir, { recursive: true, force: true });
 }
 
-/** C11 in the header: a running service reads a version whose output is held past the read's limit after an exit 0. */
+/** C11 in the header: a running service reads a version whose output is held past the read's limit after an exit 0. Read A
+ *  has only the held harness; read B, the control, only the one still running at the limit. */
 async function ownExitVersion() {
   const target = isolated("own-exit-version");
   recordService(target);
@@ -348,19 +349,25 @@ async function ownExitVersion() {
     console.log("  NOT REACHED C11: no setsid at /usr/bin/setsid or /bin/setsid, so no process could hold the version's output");
     throw new Error("C11 not reached: setsid is missing");
   }
-  const held = join(target.home, ".held");
-  writeFileSync(join(bin, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) ${setsid} sh -c 'touch "${held}"; sleep 11' &\n    echo "9.8.7 (Claude Code)"; exit 0;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
-  writeFileSync(join(bin, "codex"), `#!/bin/sh\ncase "$1" in\n  --version) echo "codex-cli 0.1.0"; sleep 30;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+  const heldDone = join(target.home, ".held-done");
+  writeFileSync(join(bin, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) ${setsid} sh -c 'sleep 20; touch "${heldDone}"' &\n    echo "9.8.7 (Claude Code)"; exit 0;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
   const running = launchService(target);
   try {
     native.setState("active");
     await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    // Read A: the reply can come only once the holder has closed Claude's output, 20 s in, past the 10 s limit.
+    const started = Date.now();
     const listed = resultOf(await request(target, { op: "agent-apps" }));
-    const apps = (listed.result?.apps ?? []) as App[];
-    const version = apps.find(app => app.name === "claude")?.version;
-    const control = apps.find(app => app.name === "codex")?.version;
-    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} held=${existsSync(held) ? 1 : 0} control_version=${control ?? "none"}`);
-    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && existsSync(held) && control === undefined, `C11: ${JSON.stringify(listed)}`);
+    const heldPastLimit = Date.now() - started >= 20_000 && existsSync(heldDone);
+    const version = ((listed.result?.apps ?? []) as App[]).find(app => app.name === "claude")?.version;
+    // Read B: the control, with only a harness still running at the limit.
+    rmSync(join(bin, "claude"));
+    writeFileSync(join(bin, "codex"), `#!/bin/sh\ncase "$1" in\n  --version) echo "codex-cli 0.1.0"; sleep 30;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+    const fresh = resultOf(await request(target, { op: "agent-apps" }));
+    const control = ((fresh.result?.apps ?? []) as App[]).find(app => app.name === "codex")?.version;
+    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} held_past_limit=${heldPastLimit ? 1 : 0} control_version=${control ?? "none"}`);
+    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && heldPastLimit && fresh.ok && control === undefined,
+      `C11: ${JSON.stringify({ listed, heldPastLimit, fresh })}`);
   } finally { await running.stop(); }
 }
 

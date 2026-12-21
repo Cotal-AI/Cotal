@@ -555,8 +555,8 @@ export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed 
  *  sign-in for `agent-app-sign-in-cancel`. On a cancel the login is killed, as run() kills it, and, unless the login had already
  *  exited by itself or its time limit had already stopped it, the sign-in refuses as cancelled once the login process has
  *  exited and closed its output, or at once if the login had not started. A login its time limit stopped first fails as timed
- *  out. A login that exited by itself first ends on its own exit code, even when a cancel or the time limit comes before its
- *  output closes. */
+ *  out. A login that exited by itself first ends on its own exit code once its output closes, even when a cancel or the time
+ *  limit comes in between. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;
