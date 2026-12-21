@@ -5,7 +5,7 @@ import {
   type AgentChainEntry, type AgentIdentityRecord, type AgentLinkRequest,
 } from "@cotal-ai/core";
 import {
-  assertServiceInstanceSpace, linkCustody, linkPlan, linkTarget, parseLinkJournal, refuseLink, releasePins,
+  assertServiceInstanceSpace, linkCustody, linkPlan, linkTarget, parseLinkJournal, parseLinkWinner, refuseLink, releasePins,
   type LinkCustody, type LinkJournal, type LinkPlan, type LinkTarget, type ReleasePins,
 } from "./agent-link-rows.js";
 import {
@@ -248,11 +248,22 @@ async function boundJournal(reg: LifecycleRegistry, run: Run): Promise<{ target:
   return { target, journal };
 }
 
+/** Undefined only when the row was never written; anything else that is not the closed row is refused. */
+async function readWinner(kv: KV, row: LinkTarget) {
+  const found = await entry(kv, winnerKey(row.agentUid));
+  if (!found) return undefined;
+  try {
+    return { row: parseLinkWinner(readJson(found.value), row), revision: found.revision };
+  } catch {
+    return refuseLink("has an unreadable winner row");
+  }
+}
+
 /** A completed link for this exact operation, read without pinning the release revisions again. */
 async function committedWinner(kv: KV, row: LinkJournal): Promise<number | undefined> {
-  const winner = await entry(kv, winnerKey(row.agentUid));
+  const winner = await readWinner(kv, row);
   if (!winner) return undefined;
-  const saved = readJson(winner.value) as { operationId?: unknown; lifecycleUid?: unknown };
+  const saved = winner.row;
   if (saved.operationId !== row.operationId) return undefined;
   const key = agentIdentityKey(row.agentUid);
   const identity = await entry(kv, key);
@@ -296,14 +307,10 @@ async function predecessorSettlement(reg: LifecycleRegistry, record: AgentIdenti
 }
 
 /** The winner row as the decision reads it. A missing row means a predecessor link never finished. */
-async function occupyingWinner(kv: KV, agentUid: string): Promise<AgentLinkWinner | null> {
-  const found = await entry(kv, winnerKey(agentUid));
+async function occupyingWinner(kv: KV, row: LinkJournal): Promise<AgentLinkWinner | null> {
+  const found = await readWinner(kv, row);
   if (!found) return null;
-  const row = readJson(found.value) as Record<string, unknown>;
-  if (typeof row.operationId !== "string" || typeof row.actor !== "string" || typeof row.lifecycleUid !== "string") {
-    return refuseLink("has an invalid winner row");
-  }
-  return { state: "occupied", operationId: row.operationId, actor: row.actor, lifecycleUid: row.lifecycleUid };
+  return { state: "occupied", operationId: found.row.operationId, actor: found.row.actor, lifecycleUid: found.row.lifecycleUid };
 }
 
 /** The identity record a first link writes at `now`. */
@@ -329,7 +336,7 @@ async function nextIdentity(reg: LifecycleRegistry, row: LinkJournal, observed: 
     // the pending claim, and the identity CAS below at the journal's revision is its fence.
     winner: predecessor === "settled"
       ? { state: "pending", operationId: row.operationId, actor: row.actor, lifecycleUid: row.lifecycleUid }
-      : await occupyingWinner(registryStores(reg).authKv, row.agentUid),
+      : await occupyingWinner(registryStores(reg).authKv, row),
   });
   // The detail names only the caller's own run. Whether the permanent ID is shown is the owner's call.
   const own = { lifecycleUid: row.lifecycleUid };
