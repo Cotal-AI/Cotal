@@ -207,25 +207,30 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
     : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
   const { reading, file } = attributed(mode, { names, unit }, startExit);
   if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
-  const unstarted = reading.reading === "unproven" ? unstartedRun(rt, mode, names) : undefined;
-  if (unstarted) return report(presentation, mode, unstarted, resultOf(unstarted));
+  // Only a start this command spawned can be the one a run answered; a joined run is never read here.
+  const unstarted = reading.reading === "unproven" && unit.activeState !== "activating" ? unstartedRun(rt, mode, names) : undefined;
+  if (unstarted) return report(presentation, mode, unstarted.reading, resultOf(unstarted.reading, unstarted.file));
   report(presentation, mode, reading, resultOf(reading, file, pointers()));
 }
 
 /**
- * A run this command started, the one new run of this mode, that stopped before the install stage: its unit, read now, is not
- * running it, and its file, read again after the unit and still valid under its own name, says waiting (it never got past the
- * updater's own lock) or running before stage install. The worker writes its waiting record before it takes the lock, a running
- * record at each stage, and changed maybe only from stage install, so either changed nothing. A run this command joined was
- * listed before it began and is not read here. Undefined for every other state, which keeps its reading.
+ * After a start this command spawned, the run that answered its start request, if that run stopped before the install stage.
+ * systemd answers a start with a new invocation or by merging it into the start job already in flight; either way the run that
+ * answered is the unit's invocation once the start has returned, and the worker's run id is its invocation id. So the run is
+ * the one new run file of this mode (no other new file and no new unreadable name), the unit read now shows its id as its
+ * InvocationID and is not running it, and its file, read again after the unit through the listing's parser (its run equal to its
+ * file name) and not ended, says waiting (it never got past the updater's own lock) or running before stage install. The worker
+ * writes its waiting record before it takes the lock, a running record at each stage, and changed maybe only from stage install,
+ * so either changed nothing. The reading is marked as answering this command's start and carries the file. Undefined for every
+ * other state, which keeps its reading.
  */
-function unstartedRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: readonly string[]): LinuxUpdateReading | undefined {
+function unstartedRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: readonly string[]): { reading: LinuxUpdateReading; file: RunFile } | undefined {
   const after = runsNow();
   if (after === undefined) return undefined;
   const own = after.files.filter(isRun).filter(file => file.mode === mode && !before.includes(`${file.run}.json`));
   if (own.length !== 1 || (after.unreadableNames ?? []).some(name => !before.includes(name))) return undefined;
   const unit = unitState(rt, mode);
-  if (unit === undefined) return undefined;
+  if (unit === undefined || unit.invocationId !== own[0]!.run) return undefined;
   const name = `${own[0]!.run}.json`;
   const text = runText(name);
   if (text === undefined || parseRunFile(name, text).reading !== "valid") return undefined;
@@ -233,7 +238,8 @@ function unstartedRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: reado
     const file = JSON.parse(text) as RunFile;
     if (file.state === "ended") return undefined;
     const reading = reconcileRun(file, unit);
-    return reading.reading === "did-not-run" || reading.reading === "stopped-before-install" ? reading : undefined;
+    return reading.reading === "did-not-run" || reading.reading === "stopped-before-install"
+      ? { reading: { reading: reading.reading, run: file.run, answeredOwnStart: true }, file } : undefined;
   } catch { return undefined; }
 }
 

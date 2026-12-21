@@ -61,7 +61,14 @@
  *  W6C control: the same replacement keeping the run's own id: the update didn't start, exit 5;
  *  W7  control: W1's run with the unit read after the start as activating with the run's own invocation id: unknown, exit 3.
  *      Before the start every W cell's unit reads inactive, so only the read after the start tells W7 from W1. Each W cell
- *      whose start leaves a valid run reads the unit after the start; W3 and W5 do not;
+ *      whose start leaves a valid run reads the unit after the start; W3 and W5 do not. Every read after the start answers
+ *      with the run's own invocation id, except W9's;
+ *  W9  W1's run with the unit read after the start as failed with another invocation id, so the run did not answer this
+ *      command's start request: unknown, exit 3, unconfirmed, neither new sentence;
+ *  W8  the first unit read answers activating with A while runs/ holds no A file, and A's waiting file is written one second
+ *      later, after the command's reads: no start, unknown, exit 3, unconfirmed, neither new sentence, and A's file present
+ *      afterwards. The stand-in acts only inside a systemctl call and the join path makes none between its listing and its
+ *      re-read, so this cell holds on the code before this change too: it guards the rule, it does not reproduce a failure;
  *  J1  a check unit already activating while the runs folder cannot be listed (the suite's own runs/ made unreadable for this cell
  *      only, and restored before cleanup): no start, unknown (exit 3) with the unconfirmed sentence, never a refusal, no npm;
  * Over every run:
@@ -87,7 +94,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 37;
+const EXPECTED_CELLS = 39;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -142,6 +149,10 @@ writeFileSync(join(tools, "systemctl"), [
   "    exit \"${STAND_IN_START_EXIT:-0}\" ;;",
   "  *ExecStart*) [ \"${STAND_IN_SHOW_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_SHOW_EXIT\"; printf '%s\\n' \"$STAND_IN_EXECSTART\"; exit 0 ;;",
   "  *\"--property=ActiveState --property=InvocationID\"*cotal-package-update*)",
+  "    if [ -n \"$STAND_IN_LATE_SOURCE\" ] && [ ! -e \"$STAND_IN_LATE_SCHEDULED\" ]; then",
+  "      : > \"$STAND_IN_LATE_SCHEDULED\"",
+  "      ( sleep 1; cp \"$STAND_IN_LATE_SOURCE\" \"$STAND_IN_RUN_TARGET\" ) >/dev/null 2>&1 &",
+  "    fi",
   "    [ \"${STAND_IN_STATE_STUCK:-0}\" = 0 ] || exec sleep 60",
   "    [ \"${STAND_IN_STATE_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_STATE_EXIT\"",
   "    if [ -n \"$STAND_IN_AFTER_STATE\" ] && [ -e \"$STAND_IN_STARTED\" ]; then",
@@ -181,6 +192,8 @@ interface Extra {
   /** The unit as read after the start, and the text the run file is replaced by just before that read. */
   readonly afterStart?: { readonly state: string; readonly invocation?: string; readonly replaceWith?: string }; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
   readonly runFile?: { readonly name: string; readonly text: string };
+  /** A run file written one second after the first unit read, at runFile's name, instead of at the start. */
+  readonly late?: boolean;
 }
 function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
   const dir = join(root, `run${++runs}`);
@@ -190,15 +203,17 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
   writeFileSync(log, "");
   writeFileSync(packageLog, "");
   writeFileSync(npmLog, "");
-  const runSource = extra.runFile ? join(dir, "run-file.json") : "";
-  if (extra.runFile) writeFileSync(runSource, extra.runFile.text);
+  const runSource = extra.runFile && !extra.late ? join(dir, "run-file.json") : "";
+  const lateSource = extra.runFile && extra.late ? join(dir, "run-file-late.json") : "";
+  if (extra.runFile && extra.late) writeFileSync(lateSource, extra.runFile.text);
+  if (extra.runFile && !extra.late) writeFileSync(runSource, extra.runFile.text);
   const replaceSource = extra.afterStart?.replaceWith === undefined ? "" : join(dir, "run-file-replaced.json");
   if (extra.afterStart?.replaceWith !== undefined) writeFileSync(replaceSource, extra.afterStart.replaceWith);
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:cotal_|(?:https?_proxy|all_proxy|proxy|no_proxy|npm_config_(?:https?_)?proxy)$)/i.test(key)));
   const env: NodeJS.ProcessEnv = {
     ...clean, HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1",
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
-    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STARTED: join(dir, "started"), STAND_IN_AFTER_STATE: extra.afterStart?.state ?? "",
+    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STARTED: join(dir, "started"), STAND_IN_LATE_SOURCE: lateSource, STAND_IN_LATE_SCHEDULED: join(dir, "late-scheduled"), STAND_IN_AFTER_STATE: extra.afterStart?.state ?? "",
     STAND_IN_AFTER_INVOCATION: extra.afterStart?.invocation ?? "", STAND_IN_REPLACE_SOURCE: replaceSource, STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0),
     STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
@@ -259,6 +274,8 @@ const names = {
   w6: "a plain install whose waiting run's file is replaced, at the unit read after the start, by a record naming another run stays unknown, exit 3",
   w6c: "a plain install whose waiting run's file is replaced, at the unit read after the start, by a record with its own id says the update didn't start, exit 5",
   w7: "a plain install whose waiting run's unit reads after the start as still running it stays unknown, exit 3",
+  w9: "a plain install whose waiting run's unit reads after the start with another invocation id stays unknown, exit 3",
+  w8: "an install unit already activating whose run's waiting file appears after the listing is joined, gets no start and stays unknown, exit 3",
   j1: "a check unit already activating whose runs folder cannot be listed gets no start and ends unknown, not refused",
   a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
@@ -410,17 +427,18 @@ try {
     else cell(name, quiet && failedStart.status === 3 && failedStart.output.includes(UNCONFIRMED));
   }
   // A start whose run is left as the worker leaves it when its wait for the install lock runs out, or killed there: the unit failed.
-  const failed = { state: "failed" };
   const w = (digit: string) => digit.repeat(32);
+  const failed = (id: string) => ({ state: "failed", invocation: id });
   const cases: readonly (readonly [keyof typeof names, string, string, Extra["afterStart"], "didnt-start" | "stopped-before" | "unknown", boolean])[] = [
-    ["w1", w("1"), unendedRun(w("1"), "waiting", "lock", "no"), failed, "didnt-start", true],
-    ["w2", w("2"), unendedRun(w("2"), "running", "install", "maybe"), failed, "unknown", true],
-    ["w3", w("3"), unendedRun(w("3"), "waiting", "lock", "maybe"), failed, "unknown", false],
-    ["w4", w("4"), unendedRun(w("4"), "running", "check", "no"), failed, "stopped-before", true],
-    ["w5", w("5"), unendedRun(w("5"), "running", "check", "maybe"), failed, "unknown", false],
-    ["w6", w("6"), unendedRun(w("6"), "waiting", "lock", "no"), { state: "failed", replaceWith: unendedRun(w("7"), "waiting", "lock", "no") }, "unknown", true],
-    ["w6c", w("8"), unendedRun(w("8"), "waiting", "lock", "no"), { state: "failed", replaceWith: unendedRun(w("8"), "waiting", "lock", "no", 2000) }, "didnt-start", true],
+    ["w1", w("1"), unendedRun(w("1"), "waiting", "lock", "no"), failed(w("1")), "didnt-start", true],
+    ["w2", w("2"), unendedRun(w("2"), "running", "install", "maybe"), failed(w("2")), "unknown", true],
+    ["w3", w("3"), unendedRun(w("3"), "waiting", "lock", "maybe"), failed(w("3")), "unknown", false],
+    ["w4", w("4"), unendedRun(w("4"), "running", "check", "no"), failed(w("4")), "stopped-before", true],
+    ["w5", w("5"), unendedRun(w("5"), "running", "check", "maybe"), failed(w("5")), "unknown", false],
+    ["w6", w("6"), unendedRun(w("6"), "waiting", "lock", "no"), { ...failed(w("6")), replaceWith: unendedRun(w("7"), "waiting", "lock", "no") }, "unknown", true],
+    ["w6c", w("8"), unendedRun(w("8"), "waiting", "lock", "no"), { ...failed(w("8")), replaceWith: unendedRun(w("8"), "waiting", "lock", "no", 2000) }, "didnt-start", true],
     ["w7", w("9"), unendedRun(w("9"), "waiting", "lock", "no"), { state: "activating", invocation: w("9") }, "unknown", true],
+    ["w9", w("a"), unendedRun(w("a"), "waiting", "lock", "no"), failed(w("b")), "unknown", true],
   ];
   for (const [key, id, file, afterStart, expect, readsAfter] of cases) {
     const name = names[key];
@@ -434,6 +452,24 @@ try {
     if (expect === "didnt-start") cell(name, quiet && left.status === 5 && left.output.includes(DIDNT_START) && !left.output.includes(UNCONFIRMED));
     else if (expect === "stopped-before") cell(name, quiet && left.status === 5 && left.output.includes(STOPPED_BEFORE) && !left.output.includes(UNCONFIRMED));
     else cell(name, quiet && left.status === 3 && left.output.includes(UNCONFIRMED) && !left.output.includes(DIDNT_START) && !left.output.includes(STOPPED_BEFORE));
+  }
+  // A run already in progress whose file is not yet listed when the command begins: it is joined, and nothing reads it as this
+  // command's own.
+  if (needState(names.w8)) {
+    setState(false);
+    const a = w("c");
+    const target = join(RUNS_DIRECTORY, `${a}.json`);
+    const joined = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: a, late: true,
+      runFile: { name: `${a}.json`, text: unendedRun(a, "waiting", "lock", "no") } });
+    allRuns.push(joined);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+    const appeared = existsSync(target);
+    line("package_owned_joined_late_file_w8", joined);
+    console.log(`  COUNT joined_late_file_w8 appeared=${appeared ? 1 : 0}`);
+    if (joined.status === null) notReached(names.w8, "the run did not end");
+    else if (!appeared) notReached(names.w8, "the late run file never appeared, so the state under test did not arise");
+    else cell(names.w8, starts(joined) === 0 && joined.recordsAfter === 0 && stayedInPackage(joined) && joined.status === 3
+      && joined.output.includes(UNCONFIRMED) && !joined.output.includes(DIDNT_START) && !joined.output.includes(STOPPED_BEFORE));
   }
   if (needState(names.o1)) {
     setState(true);

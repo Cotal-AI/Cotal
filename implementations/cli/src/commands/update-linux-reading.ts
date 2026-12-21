@@ -7,11 +7,13 @@ import type { ErrorCode, Outcome } from "@cotal-ai/workspace";
 import type { PointerReading } from "./update-linux-pointer.js";
 import { readingOf, type RunFile } from "./update-linux-runs.js";
 
-/** A reading: a fixed word, the run it is about when there is one, and the newest run when several are new. */
+/** A reading: a fixed word, the run it is about when there is one, and the newest run when several are new. `answeredOwnStart` is
+ *  set only by the update entry, on a run whose invocation id the unit showed after this command's own start request returned. */
 export interface LinuxUpdateReading {
   readonly reading: string;
   readonly run?: string;
   readonly newest?: string;
+  readonly answeredOwnStart?: true;
 }
 
 /** What systemd answered for a run's own unit: its state and invocation id, or that the read failed. */
@@ -217,6 +219,12 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
   }
 }
 
+/** Whether a reading is marked as answering this command's own start request, and `file` is that run's own valid unended file. */
+function answeredOwnStart(reading: LinuxUpdateReading, file: unknown): boolean {
+  return reading.answeredOwnStart === true && typeof reading.run === "string" && isFile(file) && file.run === reading.run
+    && readingOf(file, file.run) === "valid" && file.state !== "ended";
+}
+
 /** A reading's outcome, error code and sentence. Every reading that proves nothing is unknown, observe only (v8 §9); only a
  *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. */
 export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = NO_POINTERS): LinuxUpdateResult {
@@ -225,12 +233,13 @@ export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: 
     case "joined":
       return isFile(file) && file.run === reading.run ? resultOfFile(file, pointers) : unconfirmed();
     case "did-not-run":
-      // A run this command started, still waiting at the updater's own lock: it never started an install.
-      return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_FAILURE_SENTENCES.unsupported! };
+      // A run that answered this command's own start request, still waiting at the updater's own lock: it never started an
+      // install. Without that mark and its own file the word proves nothing.
+      return answeredOwnStart(reading, file) ? { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_FAILURE_SENTENCES.unsupported! } : unconfirmed();
     case "stopped-before-install":
-      // A run this command started that stopped while running before stage install: changed is maybe only from there, so it
-      // changed nothing.
-      return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_STOPPED_BEFORE_INSTALL };
+      // A run that answered this command's own start request and stopped while running before stage install: changed is maybe
+      // only from there, so it changed nothing. Without that mark and its own file the word proves nothing.
+      return answeredOwnStart(reading, file) ? { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_STOPPED_BEFORE_INSTALL } : unconfirmed();
     case "administrator-refused":
       return { outcome: "refused", code: "PERMISSION_DENIED", message: LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!,
         remedy: LINUX_UPDATE_REFUSAL_REMEDIES["administrator-refused"]! };

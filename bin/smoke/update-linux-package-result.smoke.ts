@@ -18,9 +18,10 @@
  *  R2  RED: each `reconcile` case reads its expected word through reconcileRun;
  *  R3  RED: each `attribution` case reads its expected word, run and newest run through attributeStart;
  *  R4  RED: each reading gives exactly its outcome, error code and exit: installed 0, up to date 0, newer available on a check 0,
- *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, a run this command started still waiting at the
- *      updater's lock or stopped before stage install 5, anything else unproven 3, an administrator's refusal PERMISSION_DENIED 2;
- *      every row's error code is compared exactly, an absent one included;
+ *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, a run marked as answering this command's own
+ *      start request, with its own file, still waiting at the updater's lock or stopped before stage install 5, the same words
+ *      bare or with another run's file 3, anything else unproven 3, an administrator's refusal PERMISSION_DENIED 2; every row's
+ *      error code is compared exactly, an absent one included;
  *  R5  RED: the entry's sentences for the reading words it uses, its refusal sentences and its refusal remedy equal the shared
  *      cases' `sentences`, `failureSentences`, `refusalSentences` and `refusalRemedies`, word for word;
  *  R6  RED: every well-formed run file with `changed: maybe` is unknown, exit 3, whatever its outcome word;
@@ -86,7 +87,7 @@ interface UnitModule {
   installPolicy(stateDirectory: string): string;
   mayPrompt(mode: string): boolean;
 }
-type Reading = { readonly reading: string; readonly run?: string; readonly newest?: string };
+type Reading = { readonly reading: string; readonly run?: string; readonly newest?: string; readonly answeredOwnStart?: true };
 interface RunsModule { parseRunFile(name: string, text: string): Reading }
 type PointerRead = { readonly reading: "names"; readonly run: string } | { readonly reading: "absent" | "broken" | "unreadable" };
 type Pointers = { readonly lastInstalled: PointerRead; readonly policy?: "on" | "off" | "unknown" };
@@ -159,11 +160,17 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
     { label: "unreadable", reading: { reading: "unreadable" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "unconfirmed", reading: { reading: "unconfirmed" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "administrator_refused", reading: { reading: "administrator-refused" }, outcome: "refused", code: "PERMISSION_DENIED", exit: 2 },
-    // A run still waiting at the updater's own lock, or stopped before stage install, never started an install; the other
-    // readings that prove nothing stay unknown.
-    { label: "did_not_run", reading: { reading: "did-not-run" }, outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    // A bare did-not-run or stopped-before-install word proves nothing. Marked as answering this command's own start request,
+    // with that run's own file, it never started an install; the mark with another run's file proves nothing.
+    { label: "did_not_run", reading: { reading: "did-not-run" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "in_progress", reading: { reading: "in-progress" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
-    { label: "stopped_before_install", reading: { reading: "stopped-before-install" }, outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "stopped_before_install", reading: { reading: "stopped-before-install" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
+    { label: "did_not_run_own_start", reading: { reading: "did-not-run", run, answeredOwnStart: true }, file: fileOf(fixture, "reconcile: a dead waiting file"),
+      outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "stopped_before_install_own_start", reading: { reading: "stopped-before-install", run, answeredOwnStart: true },
+      file: fileOf(fixture, "reconcile: inactive at download"), outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "own_start_other_file", reading: { reading: "did-not-run", run: "b".repeat(32), answeredOwnStart: true },
+      file: fileOf(fixture, "reconcile: a dead waiting file"), outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
   ];
 }
 
