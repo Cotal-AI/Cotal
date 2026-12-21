@@ -19,7 +19,7 @@ export interface UserAuthLaunch {
   managerOwnerMatch?: boolean;
 }
 
-/** Identity + mesh coordinates the manager hands a connector to launch an agent. */
+/** One skill stack a launcher resolved for a launch. */
 export interface LaunchSkillStack {
   /** Closed stack name from the persona. */
   name: string;
@@ -27,6 +27,7 @@ export interface LaunchSkillStack {
   root: string;
 }
 
+/** Identity + mesh coordinates the manager hands a connector to launch an agent. */
 export interface LaunchOpts {
   /** Validate options without creating launch files or changing session state. The returned spec
    * is not executable. Only set when the connector declares {@link Connector.supportsLaunchValidation}. */
