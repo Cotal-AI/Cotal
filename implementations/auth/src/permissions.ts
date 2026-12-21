@@ -26,6 +26,17 @@ export const PLUGIN_CHANNEL_RECHECK = "__cotalPluginChannelRecheck";
 export type EndpointCallerResolver = (t: ValidatedUserToken) => Promise<{ capabilities: NonNullable<MintOpts["endpointCapabilities"]>; expiresAt?: number; recheck?: () => Promise<void> }>;
 type PluginChannelState = PluginChannelSpaceSnapshot["state"];
 
+function pluginChannelRecheck(resolve: (space: string) => Promise<PluginChannelState>, space: string,
+  observed: PluginChannelState): () => Promise<void> {
+  return async () => {
+    let current: PluginChannelState;
+    try { current = await resolve(space); }
+    catch (cause) { throw new Error("could not re-read the space's plugin channel state before release; connect again", { cause }); }
+    if (current.enabled !== observed.enabled || current.epoch !== observed.epoch)
+      throw new Error("the space's plugin channel state changed while this connection was being admitted; connect again");
+  };
+}
+
 /** The callout's issuing seam for an eligible user's `manager-caller` view (SPEC 13.15). `mint`
  *  builds the view's permission set for the given `issued` pair, so the evidence is the set that is signed.
  *  Issues a fresh generation, or renews the generation the connection's accepted row already names. */
@@ -259,13 +270,7 @@ export function calloutPermissions(
       const observed = await resolvePluginChannelState(t.space);
       return {
         ...(await project(t, connId, readerId, observed.enabled)),
-        [PLUGIN_CHANNEL_RECHECK]: async () => {
-          let current: PluginChannelState;
-          try { current = await resolvePluginChannelState(t.space); }
-          catch (cause) { throw new Error("could not re-read the space's plugin channel state before release; connect again", { cause }); }
-          if (current.enabled !== observed.enabled || current.epoch !== observed.epoch)
-            throw new Error("the space's plugin channel state changed while this connection was being admitted; connect again");
-        },
+        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck(resolvePluginChannelState, t.space, observed),
       };
     }
     : (t, connId, readerId) => project(t, connId, readerId);
