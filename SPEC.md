@@ -2560,6 +2560,21 @@ The engine's answer, replay included, is returned as is. Host requestIds share o
 namespace, so a client MUST mint them unpredictably (16 random bytes); a guessable id can be bound
 first by another owner.
 
+On the loopback face only, `POST /service-management` requires the exchange capability and
+an IdP proof of the acting person. The service owner may appoint a distinct interactive delegate
+or withdraw an appointment. An appointment binds its random id to one space, account, owner and
+delegate and both current interactive lifecycles. For each person the host selects `cli` if present
+at appointment, otherwise `web`, and pins that actor and its lifecycle UID. If `cli` is present
+but inactive, the host MUST refuse the appointment even if `web` is active. Adding another actor
+does not change the binding. Loss or replacement of either pinned lifecycle ends authority and
+requires a new appointment id. Withdrawal MUST prevent reuse of the withdrawn id. The
+embedding MUST check current membership and appointment on every submission. The host MUST check
+the current appointment before admission, including replay. A delegated granter records the owner,
+delegate and appointment. It allows only the owner's instance and proposal reads, instance status
+and caller-policy operations for services that owner holds. A grant to the delegate's own principals
+requires explicit self-grant scope. Appointment gives no invocation or service lifecycle authority.
+Withdrawal does not revoke caller grants already issued.
+
 `name-bind` is create-only and needs an operator granter. Its `expectedRevision` MUST be 0; any other
 value answers `unsupported`, and a native control endpoint name is refused. It issues one
 zero-history create of `servicename.<endpointToken>` through its invocation's custody host, whose
@@ -8620,10 +8635,10 @@ the agent at most once, and a lookup never sends them. `session-steer` has its o
 no other command; the slot is taken at dispatch and freed at the answer, at most 10 s later.
 
 A connector serves `session-steer` only on the harness releases it has checked, names them in its
-connector reference, and serves no other. The served harnesses are OpenCode and Jcode. On OpenCode,
-the answer is `queued` at the prompt reply or the enqueue event naming a fresh message id: OpenCode
-admitted the words to the session's pending queue. Whether the running turn or the next one takes
-them is up to OpenCode. There is no `handed-over`. A session not found is unknown: OpenCode can answer it after its prompt hooks ran
+connector reference, and serves no other. The served harness is OpenCode. The answer is `queued` at
+the prompt reply or the enqueue event naming a fresh message id: OpenCode admitted the words to the
+session's pending queue. Whether the running turn or the next one takes them is up to OpenCode. There
+is no `handed-over`. A session not found is unknown: OpenCode can answer it after its prompt hooks ran
 and a staged revert was committed. A seat that is stopping or asleep refuses before it writes. A send
 keeps the seat busy and shows it working until OpenCode answers the write or reports the session
 idle. An idle report ends the hold only; it says nothing about whether the words arrived. The seat
@@ -8631,18 +8646,6 @@ refuses to sleep meanwhile, and a stop waits for it within a short bound. Cotal'
 prompt hook passes the words through, so `changed` reports other hooks only. A send commits a revert
 the person has staged in that session, as any prompt they type does. A person's own connected
 OpenCode chat is not served yet.
-On Jcode, on a daemon the seat launched in this generation: `turn-started` from the idle pickup
-event naming the id, `inserted` from the same event at a history insertion point, and `handed-over`
-on the bridge's reply. Only a bridge reply of kind `error` refuses. Words still waiting when a turn
-ends wait for the next turn; they do not start one. Before every send the connector checks the
-process listening on the daemon socket its bridge uses: it must carry the launch's own environment
-token, and its own executable must report a release the connector has checked. Where the connector
-cannot find that process, `session-steer` is off. Presence follows at the next connect, attach or
-recovery, so a send can be refused while presence still shows it. A stopping seat refuses before it
-writes. A send keeps the seat busy and shows it working until the bridge answers it or Jcode reports
-the session idle; queued work waits meanwhile, and a stop waits for it within a short bound. A
-person's own connected Jcode chat is not served: the Jcode Harness API does not say which daemon
-version is behind it.
 
 Taking back a queued message is a separate native control, not part of this command.
 
@@ -9207,8 +9210,7 @@ consumes the value and never passes it to the harness as an argument.
   marked as also in the transcript. A reader that keeps rows no longer kept bounds them (the
   reference keeps the last 128).
 - A reader offers a session steer only while the pinned process's presence shows `sessionSteer`,
-  and still takes the endpoint's answer. It says the harness decides which turn takes the words, and
-  on Jcode that words still waiting when a turn ends wait for the next turn and do not start one. It
+  and still takes the endpoint's answer. It says the harness decides which turn takes the words. It
   shows "Sent" for `queued`, `inserted` and `turn-started`, "Handed to the agent, not confirmed yet"
   for `handed-over`, and "Not known if it arrived" for any `unknown` outcome, `deadline-exceeded`
   included. It shows "Not sent" only when a first request is refused `not-executed`. A reader gives
@@ -12082,7 +12084,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | Date | Revision |
 | --- | --- |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
-| 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, OpenCode and Jcode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
+| 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |
 | 2026-12-19 | **A serving instance writes its session rows under its own key, and its ledger credential is pinned there (§13.6, §13.9, §13.12).** A manager's redemption writes `session.<instanceId>.<sessionId>`, and its `session-ledger` credential grants `$KV.cotal_sessions_<space>.session.<instanceId>.*` for the instance it was minted for, so no manager CAS-writes a peer's scoped row. The credential REQUIRES that pin, so no unpinned ledger credential exists; the pin is taken from the registration's own instance, never from a request field, so a manager of an earlier release asks for nothing new. The one-token `session.*` stays beside it until the bare key is removed, because such a manager writes that key and this auth service answers its registration too. The session claim the exchange stamps carries the row's own serving instance, never the caller's, so the callout re-checks the row the exchange read. A row written by an earlier release stays at the bare key and is still read there. |
 | 2026-12-19 | **A session row is read under the serving instance's own key (§13.6, §13.12), additive.** The session ledger row has a second key shape, `session.<instanceId>.<sessionId>`, under the instance that serves the session. A reader that knows the serving instance, from the presented grant at the exchange or from the claim at the callout, reads that key first and reads the bare `session.<sessionId>` only where the scoped key has never been written; a deletion marker there is present, so the session is gone. A row read at a scoped key must name that key's instance. The `session-caller` claim gains the optional `instanceId`. A reader of an older release reads the bare key alone, and this release writes only that key, so no session is read or refused differently yet. |

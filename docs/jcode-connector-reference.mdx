@@ -194,11 +194,8 @@ must be added to the explicit classifier and its exact-count regression.
 An unacknowledged queued message does not prove an attached TUI's native turn has stopped.
 If that turn is busy, the connector tries a new API connection to the same private bridge and
 attaches the same session with its reported native busy state. When both steps succeed within the
-60-second recovery window, the server and running tool are preserved. A message an injection names
-before the reattach reply is released without acknowledgement and sent again, whatever the snapshot,
-because the bridge reports neither that turn's stop nor its end before the attach, so it can arrive
-twice. Other messages the native session already accepted stay owned by that session rather than
-being sent again after reattach. A
+60-second recovery window, the server and running tool are preserved. Messages the native session
+already accepted stay owned by that session rather than being sent again after reattach. A
 soft-interrupt timeout keeps those items reserved through the busy turn, including before recovery;
 it does not prove rejection. A late positive reply for that request records native acceptance, and
 the containing turn's successful boundary still owns acknowledgement. Replies are matched by request
@@ -281,10 +278,7 @@ the same way any other startup-prompt failure is: logged and retried, never fata
 startup prompt (or, with no spawn prompt, the notice standing in for it) stays pending while the
 native session is busy or its bridge reconnects. Once the host invokes the request, it consumes
 that prompt and does not retry it after an ambiguous error or close. This prevents a second
-submission; it cannot prove whether the first request executed. A steer's reply proves only that
-Jcode received the words, which can then start a turn of their own. When Jcode refuses the startup
-prompt with `Already processing a message`, nothing of it ran, so it stays pending and runs once
-that turn ends.
+submission; it cannot prove whether the first request executed.
 
 The startup prompt excludes the automatic inbox. Messages buffered before it run in the following
 turn, including ordinary channel traffic held in `dnd`. Quiet-channel traffic remains available only
@@ -323,50 +317,6 @@ one its user stopped, and the host closes that turn on its usual path.
 expected-turn guard, so a steer racing a turn's end can start a new turn in Jcode or enter the next
 one. Presence keeps `steer` false and `steer` calls answer `unimplemented`.
 
-It serves `session-steer` instead, on Jcode 1.0.0 to 1.11.8, once the session is attached. Each send
-is one `soft_interrupt` that carries the request's id as `client_id`. The answer is `turn-started`
-when `soft_interrupt_injected` names that id in the session at `point: "turn_start"`, `inserted` when
-it names it at `B`, `C` or `D`, and `handed-over` when only the bridge's reply came within 10 s. The
-connector waits the full 10 s: the SDK's own request timeout is not an answer. Only a reply of kind
-`error` with code `unknown_session` is a refusal; every other error, and any other reply that is not
-`ok`, is unknown. A seat that is stopping refuses before it writes. The request runs until the
-bridge answers it, even after the 10 s answer, and until then the seat counts as busy and its
-presence does not show `idle`. When the SDK's own request time passes unanswered, the seat stays busy
-until the correlated reply comes, Jcode reports the session idle after the write, or the connection
-closes. An idle report ends the hold only; it says nothing about whether the words arrived, and a
-correlated reply inside the 10 s answer still hands over, and a later one still ends the hold. A
-request the idle report released with no reply retires its API connection: the seat reconnects to the
-same bridge and session before its next send, so that reply cannot reach a later turn. That uses the
-seat's one connection recovery, once however many replies are lost on that connection before its
-replacement attaches; once it is spent, a lost reply ends the seat, as a second bridge close does. A send that waited at the dispatch gate writes nothing while the connection is being replaced or
-a native turn runs, and runs once the seat is free; a first automatic prompt sent back keeps the
-channel briefing owed, and an owner turn sent back keeps the briefing it carries. When the seat stops, an owner turn still waiting there is refused with
-nothing sent. Queued work,
-and inbox messages that would otherwise be steered in, wait while a request is unanswered; only a
-running native turn takes the automatic steer. A send that meets a request at the dispatch gate
-writes nothing and goes back to the queue, its kickoff included, and runs once the seat is free. A stop waits at most 1 s for requests already written, so the
-ordered teardown fits the runtime's grace. A repeat under a key is a lookup and sends nothing. The words show in
-Jcode's record as the owner's own message.
-
-Words still queued when a turn ends wait for the next turn and do not start one. Before 1.9.0, a
-queued message that is not urgent joins after all of a turn's tool calls, just before the next model
-request. From 1.9.0 it can also join between tool calls.
-
-The connector serves it only on a daemon it launched. Before every send it finds the process
-listening on the daemon socket its bridge connects to, from `/proc/net/unix` and the processes' open
-socket descriptors, and checks three things: the bridge it spawned still runs, that process carries
-the launch's own `JCODE_COTAL_LAUNCH_IDENTITY` value, and that process's own executable reports a
-release from 1.0.0 to 1.11.8. The release read is cached for that process. Jcode's bridge can start
-its daemon from a binary in the private home's `builds/` folder rather than the one the seat
-launched, and no Jcode setting is known to prevent that, so the release that counts is the daemon's own. A
-check that fails answers `unimplemented` with the reason. On a platform other than Linux the
-connector cannot find that process, so `session-steer` is off there.
-
-Presence follows the check at the next connect, attach or recovery, so a send can still be refused
-`not-executed` while presence shows `sessionSteer` true. A bridge recovery turns it off until the
-session is attached again. A person's own connected Jcode chat does not serve it: the Harness API
-does not say which daemon version is behind it.
-
 Jcode interactive sessions have no tool approval gate or permission mode: its safety queue serves
 ambient background runs only, and its bridge issues no permission prompts. The connector therefore
 declares neither `prompts` nor `askPermissions`, refuses `askPermissions`, `modes` and
@@ -381,21 +331,6 @@ ends `unknown`, because the turn may still run.
 
 When the attached terminal starts a provider request, the seat reports `working` even if Jcode
 sends no busy status. The owner's next turn stays queued and cancellable while the terminal runs.
-This holds after the seat's own turn ends, while the seat still waits on a steer's reply. Jcode can
-forward a terminal prompt after that prompt's turn has already ended, and the forwarded prompt names
-no turn. If no provider request, status or turn end follows within 1.5 s, the seat asks Jcode's
-`info`, which Jcode refuses as busy while a turn holds the session. That refusal keeps the seat
-`working` and asks again later, and so does a request that fails without timing out. Jcode's result
-for the session's `info` frees the seat, and so does a bridge that runs no runtime commands. No other
-reply frees it, because it says nothing about the session. Such a reply, or a request that times
-out, retires the connection, as a lost steer reply does. The seat shows `waiting` while the
-connection is replaced, and the new connection's attach then shows whether a turn holds the session.
-A later forwarded prompt starts the wait again, so an answer about an earlier one cannot free the
-seat. A refused `info` also makes Jcode's bridge forget the running turn, so that turn's end may
-never reach the seat. The seat keeps asking, and takes the later answer that no turn holds the
-session, or an idle status, as that turn's end: it returns the deliveries the turn took and records
-the turn's outcome as unknown. A new connection whose attach finds the session idle ends a turn
-still open on the old connection the same way.
 
 `usage` reports the context Jcode's last provider call used, against the size of the model's
 context. The count follows Jcode's own context meter: the input alone where the provider counts
@@ -667,31 +602,6 @@ Two changes to that activity were added after 0.192.0:
   `inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z`. It omits the time when unknown.
 - If a Cotal-owned turn fails while work remains queued, the host adds `previous Cotal turn failed`.
   A successful Cotal-owned turn clears the note.
-
-Each soft interrupt carries a `client_id` of its own, and the host makes the handover only on a
-bridge that advertises `soft_interrupt_ids`. Without it, a directed message that arrives during a turn
-waits for that turn's end and goes out as a host run. The turn that `soft_interrupt_injected` names the
-id in takes the message, whether Jcode added it to a running turn or started a turn for it. A host
-run's outcome and the messages Jcode named into it are fixed at that run's own `turn_done`, and every
-later frame belongs to the next turn. A frame that answers a request, such as a late refusal of a soft
-interrupt, never ends or fails a host run. At each turn's `turn_done`, the host cancels by id every
-soft interrupt no injection has named and no cancel has asked for yet. The host applies each cancel
-answer in wire order, before any later frame it read with it, and applies a late answer the same way.
-An id the cancel answers `cancelled` is released at once. An id
-it answers `not_queued` may already be in a turn whose injection is still on its way, so it stays
-held: an injection that names it gives it to that turn, and otherwise the next `turn_done` releases
-it. The next host run sends a released message once as an ordinary prompt. An idle status between a
-host run's tool rounds cancels nothing. A cancel with no answer releases nothing: the message waits
-for an injection to name it, a connection replacement or the seat's stop. A soft interrupt whose
-request timed out stays held too, and a refusal that arrives later for that request releases it.
-When the host reconnects to the same daemon, the daemon's queue survives, so held messages stay held
-and are cancelled by id on the new connection. An attach that finds the session idle is a turn end
-the old connection could not show, so a message held after `not_queued` is released then. The host
-watches the new connection before it attaches the session, so an injection that arrives with the
-attach reply is not missed. A message an injection names before the attach reply is released at that
-reply without acknowledgement and sent again, whatever the snapshot, because the bridge reports neither that turn's stop nor its end before
-the attach, so it can arrive twice. Other held messages are released at once only when the daemon
-itself is replaced.
 
 The host acknowledges each initial or soft-interrupted inbox id only after the turn containing it
 succeeds. It holds the batch in flight and restarts its native JetStream

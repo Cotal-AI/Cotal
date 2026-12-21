@@ -1,7 +1,7 @@
 //! The Linux package updater's reads of its state folder, given the folder. linux_update.rs admits the app and passes
 //! its fixed folder; nothing here chooses a path.
-use crate::linux_update_decide::{decide, policy_word, Policy, StatRead};
-use crate::linux_update_record::{read_pointer, read_run, read_runs, Pointer, Reconciled, Run, UnitAnswer};
+use crate::linux_update_decide::{decide, policy_word, Policy, StatRead, LEGACY_FAILURE_REASONS};
+use crate::linux_update_record::{read_pointer, read_run, read_runs, Pointer, Reconciled, Run, UnitAnswer, FAILED_RUN_CODES};
 use crate::update_receipt::{self, Receipt};
 use crate::update_view::UpdateView;
 use std::{fs, io::ErrorKind, path::Path};
@@ -50,7 +50,7 @@ pub(crate) fn read_view(state: &Path, current: &str, admitted: impl FnOnce() -> 
     };
     let checked_at = fs::metadata(state.join("receipt.json")).and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
-    let mut view = decide(current, receipt, job_running);
+    let mut view = decide(current, receipt, &LEGACY_FAILURE_REASONS, job_running);
     view.checked_at = checked_at;
     view
 }
@@ -128,16 +128,18 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl FnOnce(&s
         Pointer::Invalid | Pointer::Unknown => return unreadable(),
     };
     let Ok(runs) = read_runs(state) else { return unreadable() };
+    // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one, even
+    // when its run ended installed), so installs pause until an administrator's verified install.
+    let paused = |mut view: UpdateView| { if view.phase == "unconfirmed" { view.unresolved = Some(true); } view };
+    // A run that ended installed is found by the pointer's id, so another run with the same start cannot hide it.
+    let ended_installed = pending.as_ref().and_then(|run| runs.iter().find(|file| &file.run == run && file.ended.is_some() && file.installed()));
+    if let Some(installed) = ended_installed { return paused(installed_unpointed_view(installed, unit)); }
     let Ok(latest) = latest(&runs) else { return unreadable() };
     if let Some(run) = pending {
-        let mut view = match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
+        return paused(match latest.filter(|latest| latest.run == run && latest.ended.is_none()) {
             Some(latest) => unended_view(latest, unit),
             None => phase_view("unconfirmed", None, None),
-        };
-        // The worker's own gate: last-install names an install no last-installed pointer proves (only a pointer proves one,
-        // even when its run ended installed), so installs pause until an administrator's verified install.
-        if view.phase == "unconfirmed" { view.unresolved = Some(true); }
-        return view;
+        });
     }
     let Some(latest) = latest else { return phase_view("idle", None, None) };
     let mut view = latest_view(latest, current, unit);
@@ -148,6 +150,17 @@ pub(crate) fn record_view_with(state: &Path, current: &str, unit: impl FnOnce(&s
 /// A run that has not ended, reconciled against its own mode's unit. The display keeps its two words: in progress is installing,
 /// and every other reading, unknown included, is unconfirmed.
 fn unended_view(run: &Run, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
+    match run.reconcile(unit) {
+        Reconciled::InProgress => phase_view("installing", run.candidate.clone(), None),
+        _ => phase_view("unconfirmed", None, None),
+    }
+}
+
+/// A run last-install names that ended installed while last-installed does not name it yet. The worker records the run ended
+/// installed and then writes last-installed, so while its unit is still running this run (reconcile's in-progress rule:
+/// activating, with this run's invocation id) it is between those two writes: installing. Every other answer, a failed read
+/// included, is unconfirmed, which the caller marks unresolved, as the worker's gate reads it.
+fn installed_unpointed_view(run: &Run, unit: impl FnOnce(&str) -> UnitAnswer) -> UpdateView {
     match run.reconcile(unit) {
         Reconciled::InProgress => phase_view("installing", run.candidate.clone(), None),
         _ => phase_view("unconfirmed", None, None),
@@ -170,11 +183,12 @@ fn latest_view(run: &Run, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) 
         (Some("none"), _) => as_receipt("installed", run.installed_before.as_ref(), None),
         (Some("installed"), _) => as_receipt("installed", run.installed_after.as_ref(), None),
         (Some("newer-available"), _) => as_receipt("installing", run.candidate.as_ref(), Some("available")),
-        (Some("refused"), _) => return phase_view("failed", None, Some("The update didn't start.")),
-        (Some("interrupted"), _) => return phase_view("failed", None, Some("The automatic update was interrupted.")),
+        // Every refusal reads the same for now: the window says the update didn't start, whichever policy refused it.
+        (Some("refused"), _) => return phase_view("failed", None, Some("refused")),
+        (Some("interrupted"), _) => return phase_view("failed", None, Some("interrupted")),
         (_, code) => Some(Receipt { phase: "failed".into(), reason: code.map(Into::into), ..proven(run) }),
     };
-    match receipt { Some(receipt) => decide(current, receipt, || false), None => unreadable() }
+    match receipt { Some(receipt) => decide(current, receipt, &FAILED_RUN_CODES, || false), None => unreadable() }
 }
 
 #[cfg(test)]
@@ -550,5 +564,61 @@ mod tests {
         put(&state, &format!("runs/{R}.json"), "{");
         seed_legacy_available(&state);
         assert_unknown_latest(&state);
+    }
+
+    /// A failure at install that the worker proved changed nothing, read as the newest run. Both pointers stay on the earlier
+    /// proven install A because the worker leaves them as they were when it proves the package manager never started: busy
+    /// reads as busy, and install as install. Neither offers the administrator install.
+    #[test]
+    fn a_busy_run_reads_as_busy_with_no_administrator_install() {
+        let rows = [("busy", "busy"), ("install", "install")];
+        for (code, reason) in rows {
+            let state = state();
+            put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, "0.205.0", WINDOW));
+            put(&state, &format!("runs/{B}.json"), &run(B, "install", 2000, "install", "failed", Some(code), "no", WINDOW, "0.207.0", None));
+            put(&state, "last-install.json", &pointer(A));
+            put(&state, "last-installed.json", &pointer(A));
+            let (view, _) = read(&state);
+            assert_eq!((view.phase, view.reason.as_deref()), ("failed", Some(reason)), "{code}");
+            assert!(!crate::linux_update_decide::resolve_starts(&view), "{code}: no administrator install");
+        }
+        println!("{} rows read", rows.len());
+        assert_eq!(rows.len(), 2);
+    }
+
+    /// A is proven (last-installed names it); last-install names B, which ended failed busy (or install) with changed no. The
+    /// worker pauses here: package-update's unresolved() (:79-84) is true whenever last-install names a run last-installed does
+    /// not, whatever that run's file says, and the plain install and the timer's run then refuse unresolved (:361-362, :392-393).
+    /// Showing failed busy would hide that pause, so the view is the pause and offers the administrator install.
+    #[test]
+    fn a_busy_run_named_by_last_install_alone_reads_as_the_pause() {
+        let rows = ["busy", "install"];
+        for code in rows {
+            let state = state();
+            put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, "0.205.0", WINDOW));
+            put(&state, &format!("runs/{B}.json"), &run(B, "install", 2000, "install", "failed", Some(code), "no", WINDOW, "0.207.0", None));
+            put(&state, "last-install.json", &pointer(B));
+            put(&state, "last-installed.json", &pointer(A));
+            let (view, _) = read(&state);
+            assert_eq!((view.phase, view.unresolved), ("unconfirmed", Some(true)), "{code}");
+            assert!(crate::linux_update_decide::resolve_starts(&view), "{code}: the administrator install is offered");
+        }
+        println!("{} rows read", rows.len());
+        assert_eq!(rows.len(), 2);
+    }
+
+    /// A legacy receipt has no changed field, so naming busy proves nothing: it reads with no reason, as an unknown legacy reason
+    /// does. Control: the same receipt naming install keeps it.
+    #[test]
+    fn a_legacy_busy_receipt_is_not_trusted_as_busy() {
+        let rows = [("busy", None), ("install", Some("install"))];
+        for (reason, want) in rows {
+            let state = state();
+            put(&state, "receipt.json", &legacy(WINDOW, "0.207.0", "failed", Some(reason)));
+            let (view, _) = read(&state);
+            assert_eq!((view.phase, view.reason.as_deref()), ("failed", want), "{reason}");
+        }
+        println!("{} rows read", rows.len());
+        assert_eq!(rows.len(), 2);
     }
 }

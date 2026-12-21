@@ -17,8 +17,8 @@ export interface AgentApp {
 }
 /** What the person started on one row, and how it went. */
 export type Activity =
-  | { kind: "installing" | "signing-in" | "setting-up"; line?: string; url?: string }
-  | { kind: "updating"; line?: string }
+  | { kind: "installing" | "signing-in" | "setting-up"; line?: string; url?: string; attempt?: number }
+  | { kind: "updating"; line?: string; attempt?: number }
   | { kind: "replace-required"; folder?: string }
   | { kind: "updated" }
   | { kind: "update-failed"; message: string; folder?: string; recovery?: "folder" | "check-again"; detail?: string }
@@ -99,6 +99,17 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
   if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
   return { tone: "missing", status: `Not installed · ${installsFrom(app)}`, action: { kind: "install", label: "Install" } };
+}
+
+/** Why another app's action waits while `title`'s change of `kind` runs: the line a blocked row shows, and what a press on it says. */
+export function busyReason(title: string, kind: "installing" | "updating" | "signing-in" | "setting-up" | "opening-recovery"): string {
+  switch (kind) {
+    case "installing": return `Waiting for ${title} to finish installing.`;
+    case "signing-in": return `Waiting for ${title}'s sign-in to finish.`;
+    case "setting-up": return `Waiting for ${title}'s chat setup to finish.`;
+    case "updating": return "Waiting for the Codex update to finish.";
+    case "opening-recovery": return "Waiting for Windows to open the Codex folder.";
+  }
 }
 
 export function codexUpdateStatus(line?: string): string {

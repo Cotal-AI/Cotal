@@ -7,7 +7,8 @@
  * started directly with `bash`, with `INVOCATION_ID` set as systemd would set it and no systemd. The worker fixes its own PATH, so
  * the package tools it calls are replaced inside the container: `apt-get`, `apt-cache`, `apt-config`, `dpkg-query`, `dpkg-deb` and
  * `dpkg` are one stand-in that records each call, answers the calls the worker makes for a check and an install, and exits 1 for
- * any other (fail closed). The stand-in `dpkg --install` records the candidate as installed; nothing is fetched or installed.
+ * any other (fail closed). The stand-in `apt-get install ./<file>` runs the worker's Pre-Invoke hook as apt does and then records
+ * the candidate as installed; nothing is fetched or installed.
  *
  * Cells:
  *  C0  control: an unknown mode exits 2 and writes nothing in the state folder;
@@ -16,6 +17,9 @@
  *      the named hold, `cotal<TAB>install` when another package is held, and lists that package as `hold` only when no name is asked;
  *  C3  control of the stand-in itself: each selection form answers as labelled: six tabs held and unheld, exit 2 with nothing on
  *      stdout, empty, another package only, cotal twice, cotal with no state;
+ *  C4  control of the stand-in itself: its apt-cache answers only the worker's two whole argument lists. The exact list under the
+ *      pins and the exact list with the pins left out are answered; a list with a third preferences option, one with an extra
+ *      option, and the second list with its two preferences options swapped are each refused with an E: line and exit 100;
  *  W1  RED: a check writes `runs/<INVOCATION_ID>.json`, ended, newer-available, changed no;
  *  W2  RED: without INVOCATION_ID the worker refuses, installs nothing and writes no run file;
  *  W3  RED: with automatic installs off, the plain install unit ends `refused opted-out` at stage check and fetches nothing;
@@ -36,8 +40,9 @@
  *  W16 control: on an rpm package with automatic installs on, a plain install installs once;
  *  W17 RED: on an rpm package with automatic installs off, the plain install unit ends `refused opted-out` and fetches nothing;
  *  W18 control: an argument after the mode selects nothing: the worker installs only its own newest candidate, once;
- *  W19 NOT REACHED here: an APT preferences pin that keeps cotal at its installed version is a hold (see below);
- *  W20 NOT REACHED here: an APT preferences pin for another package refuses nothing (see below);
+ *  W19 control: an APT preferences pin that keeps cotal at its installed version is a hold: the plain install ends `refused held`
+ *      at check and fetches nothing;
+ *  W20 control: an APT preferences pin for another package refuses nothing: the plain install installs once;
  *  W21 RED: an rpm versionlock entry for cotal is a hold: the plain install ends `refused held`;
  *  W22 RED: an rpm `excludepkgs` naming cotal is a hold: the plain install ends `refused held`;
  *  W23 control: an rpm versionlock entry for another package refuses nothing: the plain install installs once;
@@ -159,6 +164,138 @@
  *      download, the download, and the decision again before the install), counted from the stand-in's own record of each call
  *      it was invoked for. Every one names the run's own folder as its logdir: the folder the call ran in, a fresh one under
  *      /tmp, gone once the run ends. This rig has no real DNF5, so whether DNF5 honours the option is not shown here.
+ * W80's state reached by a real worker rather than seeded. /usr/bin/mv is a wrapper (the worker's PATH is fixed, so it must be
+ * there): it runs the real mv, moved to /usr/bin/mv.real, and logs each call. When the destination is runs/<INVOCATION_ID>.json
+ * and that file now holds "state":"ended" and "outcome":"installed", it logs a match, and with WRAPPER_KILL_WORKER set it sends
+ * SIGKILL to the worker (/run/worker.pid, as STANDIN_KILL_WORKER does) and logs the kill. R is the run installed under the
+ * wrapper, P the prior verified install. Predictions, as literals:
+ *  W96 control: the wrapper with no kill. A plain install of 0.207.0 exits 0, installs once, and R's run file reads ended,
+ *      installed, stage install, changed yes; last-install.json and last-installed.json both name R. The wrapper logged at
+ *      least one call, exactly one match naming R's run file, and no kill;
+ *  W97 control: after P, the wrapper kills the worker after R's record is renamed into place (R installs 0.208.0). The worker
+ *      exits 137, with exactly one install; R's run file reads ended, installed, stage install, changed yes; last-install.json
+ *      names R and last-installed.json still names P. The wrapper logged exactly one match and exactly one kill, both naming
+ *      R's run file, and R's last logged call is that run file. A plain install after it, offering 0.209.0, ends `refused
+ *      unresolved` at check, changed no, nothing downloaded or installed, both pointers and R's run file byte for byte as
+ *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
+ * The install lock, $STATE/lock, opened by root only. "nobody" is uid 65534; its open is `flock -n -s` on the lock, whose exit is 66
+ * when the file cannot be opened. "The same file" is read with `-ef` against a hard link root makes to the lock before the run, in
+ * the root-only folder /var/lib/cotal-lock-witness on the same filesystem, never by comparing inode numbers read apart. "The
+ * same entry" is the entry at the lock's path itself, never followed: before the run root hard-links that entry (`ln -P`, which
+ * links a symlink or a FIFO itself) into the same folder as `entry`, and after it `stat -c %d:%i`, without -L, of the path and of
+ * that link must agree. The link holds the inode, so its number cannot be freed and reused. A link that cannot be made is a
+ * setup failure, never a pass.
+ * Predictions, as literals:
+ *  W98: with no lock file before the run (stat fails: the control), a plain install exits 0 and installs once; the lock it
+ *      creates reads `600 root:root`; runs/ reads 755, the run file 644, last-install.json 644 and last-installed.json 644;
+ *  W99: a lock file made 0644 as an earlier worker made it reads `644 root:root` before a check (the control); after the
+ *      check, which exits 0 and ends newer-available, it reads `600 root:root` and is the same file. Control for that reading:
+ *      root then moves a new file into the lock's place, and the same reading says it is not the same file;
+ *  W104: a lock file owned by nobody at 0644 reads `644 nobody:nogroup` before a check, and nobody's open of it exits 0. Root
+ *      makes it inside the container: only root can create a file in the root-owned 0755 state folder, so this models a state
+ *      only root can make. After a check, which exits 0 and ends newer-available, it reads `600 root:root`, is the same file,
+ *      and nobody's open exits 66. W99's root-owned lock is its control;
+ *  W105, W106 and W117 count the package-tool stand-in's calls during the refused run, from the lines it adds to
+ *      /run/standin.log (one per call). Each then removes the entry and runs one more check, whose count is above 0: the
+ *      control, showing the count sees calls.
+ *  W105, W106 and W117 each read the same entry after the run, then, as W99 does, root replaces the entry with a new one of
+ *      the same kind and target (`ln -sfn` for a symlink, rm and mkfifo for the FIFO), and the same reading must say it is not
+ *      the same entry: `replaced_same_entry=0`, the reading's own control.
+ *  W105: a symlink at the install lock's path is refused and is the same entry afterwards, pointing where it did; its target
+ *      has the same owner, mode and content afterwards; and no package tool runs. The symlink points to a regular 0644 file owned by nobody,
+ *      with known content, in a folder nobody owns outside the state folder. COUNT `lock_symlink_refused exit=1 refused=1
+ *      calls=0 target=644_nobody:nogroup target_same_file=1 target_content_kept=1 link_kept=1 same_entry=1
+ *      replaced_same_entry=0 control_calls_above_0=1`: the run file reads ended, failed, stage check, code unsupported, changed
+ *      no, and there is no receipt.json. W104 is its control for a regular file;
+ *  W106: a FIFO at the install lock's path is refused and is the same FIFO afterwards, and no package tool runs. COUNT
+ *      `lock_fifo_refused exit=1 refused=1 calls=0 still_fifo=1 same_entry=1 replaced_same_entry=0 control_calls_above_0=1`.
+ *      W98 is its control for an absent entry;
+ *  W117: a dangling symlink at the install lock's path is refused and is the same entry afterwards, its target is absent
+ *      afterwards, and no package tool runs. The symlink points to /srv/nobody/absent. COUNT `lock_dangling_refused exit=1
+ *      refused=1 calls=0 target_absent=1 link_kept=1 same_entry=1 replaced_same_entry=0 control_calls_above_0=1`;
+ * In W100 and W101 a flock stand-in at /usr/sbin/flock, ahead of the real /usr/bin/flock on the worker's own PATH, reads the
+ * worker's wait. For a call on fd 9 it first tries `/usr/bin/flock -n 9`: if that takes the lock it logs `free`; otherwise it logs
+ * `held`, runs the real call with the worker's own arguments, logs `acquired` once it takes the lock and exits with that call's
+ * status. The lock stays with the worker's inherited fd 9 either way. Every other call goes straight to /usr/bin/flock.
+ *  W100: on such a 0644 lock nobody's open exits 0 (the control). After one check the lock reads `600 root:root` and is the
+ *      same file, and nobody's open exits 66; a second check exits 0 and ends newer-available, and the stand-in logged `free`
+ *      for it: its wait found the lock free. COUNT `lock_refused nobody_at_644=0 after_first=600_root:root same_file=1
+ *      nobody_after=66 exit=0 wait=free`;
+ *  W101 control, a stated limit: nobody opens the 0644 lock and holds it before a check starts. The check narrows the file
+ *      (afterwards a new nobody open exits 66: the control) but still waits behind that descriptor. The holder's last steps
+ *      before it exits copy the check's run file and append `holder-exit` to the stand-in's log. The copy reads waiting, stage
+ *      lock, and the log reads `held`, `holder-exit`, `acquired` in that order, by line: the check waited (W100's `free` is the
+ *      other answer) and took the lock only after the holder's last step. The check exits 0 and ends newer-available. The
+ *      narrowing cannot revoke a descriptor opened before it; the holder's exit ends the wait.
+ * The order of the narrowing and the open. What the stand-ins see: a descriptor the worker holds, read from /proc/<worker>/fd
+ * at the call, and a truncating open, read by the bytes it empties. /proc cannot see an open the worker made and closed before a
+ * call; the bytes can, because every open of the lock is `exec 9>`, which truncates. So W102, W118 and W119 seed the lock with
+ * the 11 bytes `cotal-seed\n` (LOCK_SEEDED, 0644 under umask 022, as an earlier worker left it but not empty).
+ * A chmod stand-in at /usr/sbin/chmod, ahead of the real /usr/bin/chmod on the worker's own PATH, logs each call whose last
+ * argument is the lock as `<open>:<before>><after>:<bytes>`: whether the calling worker then holds a descriptor on the lock, the
+ * lock's octal mode just before and just after the real chmod, which it runs and whose exit status it returns, and the lock's
+ * size in bytes at the call. The chown before each chmod is not logged. Predictions, as literals:
+ *  W102: the seeded lock; a check exits 0 and ends newer-available. COUNT `lock_narrowed_first exit=0
+ *      chmod_calls=no:644>600:11,yes:600>600:0 lock=600_root:root same_file=1`: the first call narrowed the lock from 644 with
+ *      its 11 seeded bytes still there, so no open came before it; the second came after the worker's own open, which emptied
+ *      it (0, the cell's own control: the reading sees a truncating open);
+ *  W103 control: with no lock before the run, a check exits 0 and ends newer-available. COUNT `lock_created absent_before=1
+ *      exit=0 chmod_calls=yes:600>600:0 lock=600_root:root`: one call, after the open, on the lock the open created 600.
+ * A chown stand-in at /usr/sbin/chown, ahead of the real /usr/bin/chown on the worker's own PATH, logs each call whose last
+ * argument is the lock as `<open>:<status>`: whether the calling worker then holds a descriptor on the lock, and the status it
+ * returns. It runs the real chown, except that the cell can make one call fail with status 1 instead (`/run/chown.fail` names it:
+ * `before` for a call with no descriptor open, `after` for one with it open), and then it changes nothing. A run that cannot
+ * make the lock root's own ends failed unsupported at check, changed no, which the window shows as "The update didn't start."
+ * (app-update.ts LINUX_FAILURE_SENTENCES.unsupported) and the command line as the same sentence
+ * (update-linux-reading.ts LINUX_UPDATE_FAILURE_SENTENCES.unsupported). Predictions, as literals:
+ *  W118: the seeded lock with a witness; the chown before the open fails. COUNT `lock_chown_before_refused exit=1 refused=1
+ *      chown_calls=no:1 lock=644_root:root same_file=1 content_kept=1 calls=0 control_exit=0 control_chown_calls=no:0,yes:0
+ *      control_lock=600_root:root control_bytes=0`: after the refused run the lock's 11 bytes are as seeded, so it was not left
+ *      truncated; the control in the same cell lets every chown pass, a second check ends newer-available, and afterwards the
+ *      lock is empty;
+ *  W119: the seeded lock; the chown after the open fails. COUNT `lock_chown_after_refused exit=1 refused=1 chown_calls=no:0,yes:1
+ *      lock_bytes=0 calls=0`: the open had run when the call failed (the log's `yes:1`), and afterwards the lock is empty. W118's
+ *      control is its control.
+ * A run whose worker exits while its record still reads waiting at stage lock, as one does when its wait for a lock held through
+ * the narrowing runs out, reads unconfirmed in both readers on main 45fd344d: the window through linux_update_record.rs:133
+ * (DidNotRun) and linux_update_read.rs:150-157 (unended_view: anything but InProgress is "unconfirmed"), shown as
+ * LINUX_UNCONFIRMED_FINISH (app-update.ts:94, :500); the command line through update-linux-reading.ts:101 (did-not-run) and
+ * :227-229 to unconfirmed() at :159, OPERATION_UNKNOWN. The sentence both show, "Cotal couldn't confirm whether the update
+ * finished. It may have changed the installed Cotal." (update-linux-reading.ts:39), is false for such a run, whose record says
+ * changed no. That is main's behaviour already, and this change leaves it as it is.
+ * The sweep: what else would make each row's final expression true, and what the row reads to rule it out.
+ *  W98: an install that wrote nothing at the lock path, so `stat` fails: ruled out by `600 root:root` read after the run.
+ *  W99: a lock replaced by a new 0600 file: ruled out by `same_file` and its replaced-file control.
+ *  W100: a first check that deleted the seeded lock, so nobody's open fails: ruled out by `after_first` and `same_file`.
+ *  W101: a check that never waited: ruled out by the log order `held,holder-exit,acquired`.
+ *  W102: a chmod that did nothing: ruled out by the `before>after` modes it logs. An open that truncated and closed the lock
+ *      before the first narrowing, which /proc cannot see: ruled out by the first call's `:11`.
+ *  W103: a chmod that did nothing on a lock created 0644: ruled out by `yes:600>600:0` and `600 root:root`.
+ *  W104: an owner left as nobody, or a new file: ruled out by `600 root:root` and `same_file`.
+ *  W105: a target deleted and remade: ruled out by `target_same_file` and `target_content_kept`; a symlink removed and made
+ *      again to the same target: ruled out by `same_entry`; a run that stopped for another reason: ruled out by code
+ *      unsupported at check and `calls=0`.
+ *  W106: a FIFO replaced by a regular file: ruled out by `still_fifo`; by another FIFO: ruled out by `same_entry`.
+ *  W117: a target created then removed: not ruled out, since `target_absent` (neither -e nor -L) is read only after the run; a
+ *      symlink removed and made again to the same target: ruled out by `same_entry`.
+ *  W118: a lock deleted, which `644 root:root` could not then read: ruled out by `same_file`; a refusal for another reason:
+ *      ruled out by the log `no:1` and `calls=0`; an open that truncated the lock and left it short: ruled out by
+ *      `content_kept`, read after the run.
+ *  W119: a refusal before the open: ruled out by the log `no:0,yes:1`, whose first entry passed and whose second saw the
+ *      descriptor open; `lock_bytes=0` afterwards agrees.
+ * The deb install through apt-get, its lock wait and its Pre-Invoke hook (bin/smoke/linux-package-worker.predictions.md, which
+ * gives each cell's lines as literals). STANDIN_LOCK (frontend or inner) and STANDIN_LOCK_FOR make the stand-in apt-get print the
+ * lines apt prints when the dpkg lock stays held past its wait, or go on when it is released in time; nothing sleeps that long.
+ *  W107 control: after P, an install with no lock installs once through the hook, with the lock wait 300 and the hook exact;
+ *  W108, W109: a frontend or an inner lock held past the wait ends failed busy at install, changed no, both pointers on P;
+ *  W110: after a busy run, a plain install installs; its control, after U, refuses unresolved;
+ *  W111, W112: a hook that is missing, or finds no pending pointer, stops apt before dpkg: failed install, changed no;
+ *  W113: dpkg failing after the hook published ends failed install, changed maybe, and the next install refuses unresolved;
+ *  W114: a lock line with the installed version moved by another package manager ends failed install, changed maybe;
+ *  W115: after U, a busy administrator install leaves the pause as it was;
+ *  W116: apt exiting 0 without running the hook ends failed install, changed maybe.
+ * A pointer reads as a run only in the exact form pointer() writes. W108, W109, W111, W112 and W115 also compare both pointer
+ * files' whole bytes before and after the run, with a control: a copy with the same run and another kind reads as changed.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
@@ -169,8 +306,12 @@
  *    and the stand-in answers that with the words DNF5 5.2.17 printed in the real control (a transaction listing cotal, "only
  *    packages excluded by versionlock", "only excluded packages", or "Nothing to do."). The files' paths and forms are only the
  *    stand-in's inputs; the real policy is proven on real DNF5 by the separate control.
- *  - APT pin (W19, W20): NOT REACHED. apt applies a pin when it chooses the candidate, and this rig's apt-cache is a stand-in with
- *    no repository, so apt's own reading cannot be reached here; that part of the product stays held.
+ *  - APT pin (W19, W20): an inert FIXTURE FILE, /etc/apt/preferences.d/cotal-fixture, that the stand-in apt-cache reads, never the
+ *    worker. The worker reads no preferences file: it asks `apt-cache policy cotal` under the system's preferences and again with
+ *    them left out, and the stand-in answers both with the words real APT 2.6.2 and 2.8.4 printed with a signed local repository
+ *    and a real dpkg install (a pin keeping cotal at the installed version names it the candidate at priority 1001; a pin on
+ *    another package changes nothing). The file's path and form are only the stand-in's input; the real reading is proven on
+ *    real APT by the separate control.
  * A cell whose container could not be prepared, or whose run did not end, is NOT REACHED, counts as neither passed nor failed, and
  * makes the suite exit 1. Every printed line is a fixed label or a count: no file content, no path, no tool output.
  *
@@ -192,8 +333,9 @@ if (spawnSync("docker", ["version"], { stdio: "ignore", timeout: 30_000 }).statu
 
 const repo = resolve(import.meta.dirname, "../..");
 const WORKER = join(repo, "desktop/src-tauri/installers/linux-update/package-update");
+const HOOK = join(repo, "desktop/src-tauri/installers/linux-update/package-update-pre-invoke");
 const STATE = "/var/lib/cotal-package-update";
-const EXPECTED_CELLS = 99;
+const EXPECTED_CELLS = 124;
 // dnf is not among them: it is a link to the dnf5 stand-in, as on Fedora, so the worker resolves it to a binary named dnf5.
 const TOOLS = ["apt-get", "apt-cache", "apt-config", "dpkg-query", "dpkg-deb", "dpkg", "rpm", "rpmkeys", "dnf5", "dnf-3", "systemctl"];
 let passed = 0, failed = 0, unreached = 0;
@@ -209,6 +351,15 @@ candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
 # STANDIN_LATE changes one answer from its second read on: hold or selection-fails (dpkg's selection), pin or policy-fails (APT's
 # policy under the pins), drift or drift-fails (the installed version dpkg-query reports). The first read answers as usual.
 late() { local n; n=$(cat "/run/late-$1" 2>/dev/null || echo 0); echo $((n + 1)) > "/run/late-$1"; (( n >= 1 )); }
+# apt-cache policy cotal as real APT 2.6.2 and 2.8.4 printed it, with cotal <installed> installed and <newest> newer in the
+# updater's repository: pin_policy <candidate> <the installed version's priority> <newest>. The repository line is a stand-in
+# path; the worker reads only the Candidate line. Only the pin fixture answers in this layout; every other cell reads the
+# shorter answer below, as before.
+pin_policy() {
+  printf 'cotal:\n  Installed: %s\n  Candidate: %s\n  Version table:\n' "$installed" "$1"
+  printf '     %s 500\n        500 file:/run/cotal-repo/apt stable/main amd64 Packages\n' "$3"
+  printf ' *** %s %s\n        500 file:/run/cotal-repo/apt stable/main amd64 Packages\n        100 /var/lib/dpkg/status\n' "$installed" "$2"
+}
 case $name in
   dpkg-query)
     if [[ ${"$"}{STANDIN_LATE:-} == drift || ${"$"}{STANDIN_LATE:-} == drift-fails ]] && late query; then
@@ -218,20 +369,57 @@ case $name in
     printf 'installed %s\n' "$installed"; exit 0 ;;
   apt-config) exit "${"$"}{STANDIN_APT_CONFIG_EXIT:-0}" ;;
   apt-cache)
-    [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && exit "${"$"}STANDIN_POLICY_EXIT"
-    if [[ ${"$"}{STANDIN_LATE:-} == pin || ${"$"}{STANDIN_LATE:-} == policy-fails ]] && [[ " $* " == *" policy cotal "* && " $* " != *" Dir::Etc::Preferences=/dev/null "* ]] && late policy; then
+    # The worker sends apt-cache exactly two argument lists (package-update): apt_policy_candidate's read under the pins, its
+    # apt_opts then "policy cotal"; and apt_candidate's read with the pins left out, the same apt_opts, then
+    # "-o Dir::Etc::Preferences=/dev/null -o Dir::Etc::PreferencesParts=/dev/null policy cotal". The one part that varies is the
+    # run's scratch folder W, taken here from the call's own Dir::Cache= argument; Dir::State::lists must then be W/lists. The whole
+    # argument list is compared, element by element, with each of the two: equal to the first is the read under the pins, equal to
+    # the second the read with the pins left out. Every other list is refused with an E: line on stderr and exit 100.
+    w='' read=''
+    for arg in "$@"; do [[ $arg == Dir::Cache=* ]] && w=${"$"}{arg#Dir::Cache=}; done
+    base=(-o Dir::Etc::sourcelist=/usr/lib/Cotal/cotal.sources -o Dir::Etc::sourceparts=- -o "Dir::State::lists=$w/lists" -o "Dir::Cache=$w"
+      -o Acquire::AllowInsecureRepositories=false)
+    pins=("${"$"}{base[@]}" policy cotal)
+    off=("${"$"}{base[@]}" -o Dir::Etc::Preferences=/dev/null -o Dir::Etc::PreferencesParts=/dev/null policy cotal)
+    given=("$@")
+    same() { local -n want=$1; (( ${"$"}{#want[@]} == ${"$"}{#given[@]} )) || return 1; local i; for i in "${"$"}{!want[@]}"; do [[ ${"$"}{want[i]} == "${"$"}{given[i]}" ]] || return 1; done; }
+    if [[ -n $w ]] && same pins; then read=pins
+    elif [[ -n $w ]] && same off; then read=off
+    else echo "E: The stand-in answers only the worker's two apt-cache policy argument lists" >&2; exit 100
+    fi
+    [[ -n ${"$"}{STANDIN_POLICY_EXIT:-} && $read == pins ]] && exit "${"$"}STANDIN_POLICY_EXIT"
+    if [[ ${"$"}{STANDIN_LATE:-} == pin || ${"$"}{STANDIN_LATE:-} == policy-fails ]] && [[ $read == pins ]] && late policy; then
       [[ $STANDIN_LATE == policy-fails ]] && exit 100
       printf 'cotal:
   Installed: %s
   Candidate: %s
 ' "$installed" "$installed"; exit 0
     fi
+    # An inert fixture pin, read here and never by the worker (W19, W20), and only on the read under the pins; the read with the
+    # pins left out never opens it and answers in the branch below. Real APT was measured with both preferences options and
+    # with neither, under three fixtures: the cotal pin, the pin on another package, and a malformed record. On the read under
+    # the pins, only the two files compared here byte for byte are known: "Package: cotal / Pin: version <installed> /
+    # Pin-Priority: 1001" answers the installed version as the candidate at 1001, and "Package: libother / Pin: version
+    # 0.206.0 / Pin-Priority: 1001" answers the newest. Real APT accepted the malformed record without an error, so the
+    # stand-in does not guess an answer for any other content: by its own rule it refuses it, with an E: line on stderr and
+    # exit 100.
+    if [[ $read == pins && -e /etc/apt/preferences.d/cotal-fixture ]]; then
+      fixture=/etc/apt/preferences.d/cotal-fixture
+      if cmp -s "$fixture" <(printf 'Package: cotal\nPin: version %s\nPin-Priority: 1001\n' "$installed"); then
+        pin_policy "$installed" 1001 "$candidate"
+      elif cmp -s "$fixture" <(printf 'Package: libother\nPin: version 0.206.0\nPin-Priority: 1001\n'); then
+        pin_policy "$candidate" 500 "$candidate"
+      else
+        echo "E: Invalid record in the preferences file $fixture" >&2; exit 100
+      fi
+      exit 0
+    fi
     # With preference pins left out, the candidate is the newest signed version: STANDIN_NEWEST, or the pinned candidate when
     # none is set, so a cell that sets no pin reads both alike.
-    if [[ " $* " == *" policy cotal "* && " $* " == *" Dir::Etc::Preferences=/dev/null "* ]]; then
+    if [[ $read == off ]]; then
       printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "${"$"}{STANDIN_NEWEST:-$candidate}"; exit 0
     fi
-    [[ " $* " == *" policy cotal "* ]] && { printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0; } ;;
+    printf 'cotal:\n  Installed: %s\n  Candidate: %s\n' "$installed" "$candidate"; exit 0 ;;
   apt-get)
     case " $* " in
       *" update "*) exit "${"$"}{STANDIN_UPDATE_EXIT:-0}" ;;
@@ -244,6 +432,43 @@ case $name in
         printf 'Inst cotal [%s] (%s Cotal:stable [amd64])\nConf cotal (%s Cotal:stable [amd64])\n' "$installed" "$candidate" "$candidate"
         [[ -n ${"$"}{STANDIN_SIMULATE_EXTRA:-} ]] && printf 'Inst libother [1.0] (1.1 Debian:stable [amd64])\n'
         exit 0 ;;
+      *" install ./"*)
+        # The install, as apt answers it: the dpkg lock, then the Pre-Invoke hook run with sh -c, then dpkg. A lock held past
+        # DPkg::Lock::Timeout prints the lines apt printed in the measured control and exits 100.
+        timeout='' hook=''
+        for arg in "$@"; do
+          case $arg in DPkg::Lock::Timeout=*) timeout=${"$"}{arg#*=} ;; DPkg::Pre-Invoke::=*) hook=${"$"}{arg#DPkg::Pre-Invoke::=} ;; esac
+        done
+        printf 'path %s\n' "${"$"}{@: -1}" >> /run/standin.paths
+        exact=other; [[ $hook == "/bin/sh /usr/lib/Cotal/package-update-pre-invoke ${"$"}{INVOCATION_ID:-}" ]] && exact=exact
+        printf 'apt-install timeout=%s hook=%s\n' "$timeout" "$exact" >> /run/standin.apt
+        if [[ -n ${"$"}{STANDIN_LOCK:-} ]]; then
+          sleep 1
+          if (( ${"$"}{STANDIN_LOCK_FOR:-0} > ${"$"}{timeout:-0} )); then
+            [[ -n ${"$"}{STANDIN_OTHER_INSTALL:-} ]] && printf '%s\n' "$STANDIN_OTHER_INSTALL" > /run/standin-installed
+            if [[ $STANDIN_LOCK == inner ]]; then
+              echo 'E: Could not get lock /var/lib/dpkg/lock. It is held by process 4242 (dpkg)' >&2
+              echo 'E: Unable to lock the administration directory (/var/lib/dpkg/), is another process using it?' >&2
+            else
+              echo 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242 (apt-get)' >&2
+              echo 'E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?' >&2
+            fi
+            exit 100
+          fi
+        fi
+        [[ -n ${"$"}{STANDIN_SKIP_HOOK:-} ]] && exit 0
+        case ${"$"}{STANDIN_HOOK:-} in
+          missing) rm -f /usr/lib/Cotal/package-update-pre-invoke ;;
+          no-new) rm -f /var/lib/cotal-package-update/last-install.new ;;
+        esac
+        if ! sh -c "$hook"; then
+          printf "E: Problem executing scripts DPkg::Pre-Invoke '%s'\nE: Sub-process returned an error code\n" "$hook" >&2; exit 100
+        fi
+        printf 'hook\ninstall\n' >> /run/standin.events
+        [[ -n ${"$"}{STANDIN_INSTALL_WAIT:-} ]] && { : > /run/standin-installing; sleep "$STANDIN_INSTALL_WAIT"; }
+        [[ -n ${"$"}{STANDIN_INSTALL_EXIT:-} ]] && { echo 'E: Sub-process /usr/bin/dpkg returned an error code (1)' >&2; exit 100; }
+        if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
+        printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
     esac ;;
   dpkg-deb)
     printf 'path %s\n' "$2" >> /run/standin.paths
@@ -279,13 +504,6 @@ case $name in
           done
         done
         exit 0 ;;
-      *" --install "*)
-        printf 'path %s\n' "${"$"}{@: -1}" >> /run/standin.paths
-        printf 'install\n' >> /run/standin.events
-        [[ -n ${"$"}{STANDIN_INSTALL_WAIT:-} ]] && { : > /run/standin-installing; sleep "$STANDIN_INSTALL_WAIT"; }
-        [[ -n ${"$"}{STANDIN_INSTALL_EXIT:-} ]] && { echo 'dpkg: error processing archive (--install)' >&2; exit "$STANDIN_INSTALL_EXIT"; }
-        if [[ -n ${"$"}{STANDIN_KILL_WORKER:-} ]]; then kill -KILL "$(cat /run/worker.pid)"; sleep 5; fi
-        printf '%s\n' "$candidate" > /run/standin-installed; exit 0 ;;
     esac ;;
   rpm)
     case " $* " in
@@ -357,9 +575,75 @@ printf 'unrecognized\n' >> /run/standin.events
 exit 1
 `;
 
+/** /usr/bin/mv for W96 and W97: the real mv, then a log line per call, a match line for this run's ended installed record, and
+ *  with WRAPPER_KILL_WORKER the worker's SIGKILL right after that rename. */
+const MV_WRAPPER = String.raw`#!/bin/bash
+/usr/bin/mv.real "$@" || exit
+dest=${"$"}{@: -1}
+printf 'call %s\n' "$dest" >> /run/mv.log
+if [[ -n ${"$"}{INVOCATION_ID:-} && $dest == /var/lib/cotal-package-update/runs/$INVOCATION_ID.json ]] &&
+   grep -qF '"state":"ended"' "$dest" && grep -qF '"outcome":"installed"' "$dest"; then
+  printf 'match %s\n' "$dest" >> /run/mv.log
+  if [[ -n ${"$"}{WRAPPER_KILL_WORKER:-} ]]; then printf 'kill %s\n' "$dest" >> /run/mv.log; kill -KILL "$(cat /run/worker.pid)"; fi
+fi
+exit 0
+`;
+
 const scratch = mkdtempSync(join(tmpdir(), "linux-package-worker-"));
 const standInFile = join(scratch, "stand-in");
 writeFileSync(standInFile, STAND_IN, { mode: 0o755 });
+const mvWrapperFile = join(scratch, "mv-wrapper");
+writeFileSync(mvWrapperFile, MV_WRAPPER, { mode: 0o755 });
+/** /usr/sbin/chmod for W102 and W103, found before the real /usr/bin/chmod on the worker's PATH. For a call on the lock it logs
+ *  `<open>:<before>><after>:<bytes>`: yes or no for whether the calling worker then holds a descriptor on the lock, the lock's
+ *  octal mode just before and just after the real chmod, and the lock's size in bytes at the call. Every call runs the real
+ *  chmod, and the stand-in exits with its status. */
+const CHMOD_STAND_IN = String.raw`#!/bin/bash
+lock=/var/lib/cotal-package-update/lock
+if [[ ${"$"}{@: -1} != "$lock" ]]; then exec /usr/bin/chmod "$@"; fi
+open=no
+for fd in /proc/$PPID/fd/*; do [[ $(readlink "$fd" 2>/dev/null) == "$lock" ]] && open=yes; done
+before=$(stat -c %a -- "$lock" 2>/dev/null || echo none)
+bytes=$(stat -c %s -- "$lock" 2>/dev/null || echo none)
+/usr/bin/chmod "$@"
+status=$?
+after=$(stat -c %a -- "$lock" 2>/dev/null || echo none)
+printf '%s:%s>%s:%s\n' "$open" "$before" "$after" "$bytes" >> /run/chmod.log
+exit "$status"
+`;
+/** /usr/sbin/chown for W118 and W119, found before the real /usr/bin/chown on the worker's PATH. For a call on the lock it logs
+ *  `<open>:<status>`: yes or no for whether the calling worker then holds a descriptor on the lock, and the status it returns.
+ *  When /run/chown.fail names that call (`before` with no descriptor open, `after` with one open) it fails with status 1 and
+ *  changes nothing; otherwise it runs the real chown and returns its status. */
+const CHOWN_STAND_IN = String.raw`#!/bin/bash
+lock=/var/lib/cotal-package-update/lock
+if [[ ${"$"}{@: -1} != "$lock" ]]; then exec /usr/bin/chown "$@"; fi
+open=no
+for fd in /proc/$PPID/fd/*; do [[ $(readlink "$fd" 2>/dev/null) == "$lock" ]] && open=yes; done
+when=before; [[ $open == yes ]] && when=after
+if [[ $(cat /run/chown.fail 2>/dev/null) == "$when" ]]; then status=1; else /usr/bin/chown "$@"; status=$?; fi
+printf '%s:%s\n' "$open" "$status" >> /run/chown.log
+exit "$status"
+`;
+const chownStandInFile = join(scratch, "chown-stand-in");
+writeFileSync(chownStandInFile, CHOWN_STAND_IN, { mode: 0o755 });
+const chmodStandInFile = join(scratch, "chmod-stand-in");
+writeFileSync(chmodStandInFile, CHMOD_STAND_IN, { mode: 0o755 });
+/** /usr/sbin/flock for W100 and W101, found before the real /usr/bin/flock on the worker's PATH. A call on fd 9 first tries the lock
+ *  without waiting and logs `free` when it takes it; otherwise it logs `held`, runs the real call with the worker's own arguments,
+ *  and logs `acquired` when that takes it. Either way the lock is held through the worker's inherited fd 9. */
+const FLOCK_STAND_IN = String.raw`#!/bin/bash
+if [[ ${"$"}{@: -1} == 9 ]]; then
+  if /usr/bin/flock -n 9; then printf 'free\n' >> /run/flock.log; exit 0; fi
+  printf 'held\n' >> /run/flock.log
+  /usr/bin/flock "$@"; status=$?
+  (( status == 0 )) && printf 'acquired\n' >> /run/flock.log
+  exit "$status"
+fi
+exec /usr/bin/flock "$@"
+`;
+const flockStandInFile = join(scratch, "flock-stand-in");
+writeFileSync(flockStandInFile, FLOCK_STAND_IN, { mode: 0o755 });
 
 const docker = (args: readonly string[], timeout = 120_000) => spawnSync("docker", args, { encoding: "utf8", timeout });
 
@@ -374,9 +658,11 @@ function prepare(format: "deb" | "rpm" = "deb"): Box | undefined {
   const steps: (readonly string[])[] = [
     ["exec", id, "install", "-d", "-m", "755", "/usr/lib/Cotal", STATE, "/usr/share/keyrings"],
     ["cp", WORKER, `${id}:/usr/lib/Cotal/package-update`],
+    ["cp", HOOK, `${id}:/usr/lib/Cotal/package-update-pre-invoke`],
     ["cp", standInFile, `${id}:/run/stand-in`],
     ["exec", id, "bash", "-c", [
       `printf '${format}\\n' > /usr/lib/Cotal/package-format`,
+      "chmod 644 /usr/lib/Cotal/package-update-pre-invoke",
       ": > /usr/lib/Cotal/cotal.repo",
       ": > /usr/lib/Cotal/cotal.sources",
       ": > /usr/share/keyrings/cotal-archive.asc",
@@ -421,6 +707,7 @@ const names = {
   c1: "with automatic installs on, a plain install of a newer candidate installs it once",
   c2: "the stand-in dpkg selection answers exactly hold or install, and a query for cotal never reports another package's hold",
   c3: "each stand-in selection form answers exactly as labelled",
+  c4: "the stand-in apt-cache answers only the worker's two whole policy argument lists, and refuses every other list",
   w1: "a check writes its run file, ended, newer-available, changed no",
   w2: "without INVOCATION_ID the worker installs nothing and writes no run file",
   w3: "with automatic installs off, the plain install unit ends refused opted-out at check and fetches nothing",
@@ -486,7 +773,7 @@ const names = {
   w64: "a policy read that fails just before the install ends failed metadata, installing nothing",
   w65: "a pointer that is a FIFO does not hold the run, which ends newer-available and prunes nothing",
   w66: "a pointer that is a symlink is not followed: it reads as unreadable, and nothing is pruned",
-  w67: "a downloaded file name starting with a dash reaches dpkg-deb and dpkg as ./<name>",
+  w67: "a downloaded file name starting with a dash reaches dpkg-deb and apt-get as ./<name>",
   w52: "a dnf5 whose version report is not DNF5's is unsupported before any lookup or decision",
   w68: "with an unresolved earlier install, a plain install ends refused unresolved at check and changes no record",
   w69: "with an unresolved earlier install, the timer's run ends refused unresolved at check and changes no record",
@@ -516,8 +803,33 @@ const names = {
   w93: "with an unresolved earlier install and the newest version installed, the timer's run refuses unresolved",
   w94: "with an unresolved earlier install, the newest version installed and automatic installs off, the timer's run ends none",
   w95: "rpm: every dnf call of an install, the version read included, names the run's own folder as its logdir, and the folder is gone at the end",
+  w96: "with an mv wrapper that kills nothing, a plain install ends installed and both pointers name its run",
+  w97: "a worker killed right after its ended installed record is renamed leaves last-installed on the run before, and a plain install refuses unresolved",
+  w98: "a new install lock is 0600 root:root, and the run folder, the run file and both pointers have their modes afterwards",
+  w99: "an install lock left 0644 by an earlier worker is narrowed to 0600 as the same file",
+  w100: "a non-root user cannot open the narrowed install lock, and a check's wait then finds it free",
+  w102: "the first narrowing of a 0644 install lock comes before the worker's own open, which truncates the lock, and a second after",
+  w104: "an install lock owned by another user is made root-owned 0600 as the same file, and that user's open is then refused",
+  w105: "a symlink at the install lock's path is refused and is the same entry afterwards, pointing where it did; its target has the same owner, mode and content afterwards; and no package tool runs",
+  w106: "a FIFO at the install lock's path is refused and is the same FIFO afterwards, and no package tool runs",
+  w117: "a dangling symlink at the install lock's path is refused and is the same entry afterwards, its target is absent afterwards, and no package tool runs",
+  w118: "a chown of the install lock that fails before the worker's own open stops the run, which leaves the lock's bytes as they were, and no package tool runs",
+  w119: "a chown of the install lock that fails after the open stops the run, and no package tool runs",
+  w103: "with no install lock before the run, the one narrowing comes after the open",
+  w101: "a descriptor a non-root user opened before the narrowing makes a check wait, and it takes the lock only after that holder ends",
+  w107: "a deb install with no dpkg lock goes through apt-get, its lock wait and its hook, and ends installed",
+  w108: "a dpkg frontend lock held past the wait ends failed busy, changed no, with both pointers as they were",
+  w109: "a dpkg administration lock held past the wait ends failed busy, changed no, with both pointers as they were",
+  w110: "a busy run does not pause the next install, as an unresolved one does",
+  w111: "a missing install hook stops apt before dpkg: failed install, changed no, both pointers as they were",
+  w112: "a hook that finds no pending pointer stops apt before dpkg: failed install, changed no, both pointers as they were",
+  w113: "dpkg failing after the hook published the pointer ends failed install, changed maybe, and pauses",
+  w114: "a lock line with the installed version moved by another install ends failed install, changed maybe",
+  w115: "a busy administrator install leaves an earlier unresolved install's pause as it was",
+  w116: "apt exiting 0 without running the hook ends failed install, changed maybe",
 };
 
+const cellNames = names;
 const POINTERS = ["last-install.json", "last-installed.json"] as const;
 /** A file's exact text, or undefined when it cannot be read (absent included). */
 const raw = (box: Box, path: string): string | undefined => {
@@ -558,6 +870,139 @@ function inBox(name: string, body: (box: Box) => boolean | "unreached", format: 
   else cell(name, result);
 }
 
+/** A pointer's text read as a run only in the exact form package-update's pointer() writes, and as other otherwise. */
+const POINTER_FORM = /^\{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"([0-9a-f]{32})"\}\n$/;
+function pointerReading(text: string | undefined, id: string, who: Readonly<Record<string, string>>): string {
+  if (text === undefined) return "absent";
+  const run = POINTER_FORM.exec(text)?.[1];
+  return run === undefined ? "other" : run === id ? "R" : who[run] ?? "other";
+}
+/** Both pointer files' whole bytes, absent read as undefined, to compare one moment with another. */
+const pointerBytes = (box: Box): readonly (string | undefined)[] => POINTERS.map(file => raw(box, `${STATE}/${file}`));
+const sameBytes = (a: readonly (string | undefined)[], b: readonly (string | undefined)[]): boolean => a.every((text, i) => text === b[i]);
+/**
+ * The three fields of a cell that promises both pointers as they were: whether both files' bytes are those from before the run;
+ * the control, a copy of last-install's earlier text with the same run and another kind, written outside the state folder after
+ * the run, which the same comparison must call changed; and how the pointer reading reads that copy, which must be other.
+ */
+function keptFields(box: Box, kept: readonly (string | undefined)[], who: Readonly<Record<string, string>>): string {
+  const now = pointerBytes(box);
+  const earlier = kept[0] ?? "";
+  const copy = earlier.replace('"kind":"cotal-linux-package-update-pointer"', '"kind":"wrong"');
+  const written = shell(box, `printf '%s' '${copy.replace(/'/g, "'\\''")}' > /run/pointer-control.json`).status === 0;
+  const control = written ? raw(box, "/run/pointer-control.json") : undefined;
+  const changed = control !== undefined && copy !== earlier && !sameBytes([control, kept[1]], kept);
+  return ` pointers_kept=${sameBytes(now, kept) ? 1 : 0} compare_control=${changed ? 1 : 0} control_reads=${pointerReading(control, "", who)}`;
+}
+
+/** One run as the predictions write it: exit, the run file's words, the install and hook events it caused, the pointers by who
+ *  they name in the exact form the worker writes, and whether a pending pointer is left. With `kept`, the bytes of both
+ *  pointers before the run, it adds keptFields. */
+function runLine(box: Box, id: string, r: Run, before: readonly string[], who: Readonly<Record<string, string>>,
+  kept?: readonly (string | undefined)[]): string {
+  const file = runFile(box, id);
+  const after = eventsNow(box);
+  const named = (name: string): string => pointerReading(raw(box, `${STATE}/${name}`), id, who);
+  const pending = shell(box, `test -e ${STATE}/last-install.new`).status === 0 ? "present" : "absent";
+  return `exit=${r.status ?? "none"} outcome=${String(file?.outcome ?? "none")} code=${String(file?.code ?? null)} stage=${String(file?.stage ?? "none")} `
+    + `changed=${String(file?.changed ?? "none")} installs=${count(after, "install") - count(before, "install")} hooks=${count(after, "hook") - count(before, "hook")} `
+    + `last_install=${named("last-install.json")} last_installed=${named("last-installed.json")} pending=${pending}`
+    + (kept ? keptFields(box, kept, who) : "");
+}
+const INSTALLED_LINE = "exit=0 outcome=installed code=null stage=install changed=yes installs=1 hooks=1 last_install=R last_installed=R pending=absent";
+const BUSY_LINE = "exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent";
+const KEPT = " pointers_kept=1 compare_control=1 control_reads=other";
+
+/** W107-W116: the deb install through apt-get, its lock wait and its hook. */
+function lockWaitCells(names: typeof cellNames, unresolvedU: (box: Box) => { p: string; u: string } | undefined, NO_U: string): void {
+  const AFTER_P = { STANDIN_CANDIDATE: "0.208.0" };
+  // One run after P in its own container, with its line, or the reason it was not reached. With `keep`, the line carries the
+  // pointers' byte comparison and its control.
+  const afterP = (env: Readonly<Record<string, string>>, then?: (box: Box, p: string, first: string) => string[], keep = false): string[] | string => {
+    const box = prepare();
+    if (!box) return "the container could not be prepared";
+    const p = provenP(box);
+    if (!p) return NO_P;
+    shell(box, ": > /run/standin.apt");
+    const before = eventsNow(box);
+    const kept = pointerBytes(box);
+    const id = runId();
+    const r = work(box, "install", id, { ...AFTER_P, ...env });
+    if (r.status === null) return "the worker run did not end";
+    const first = runLine(box, id, r, before, { [p]: "P" }, keep ? kept : undefined);
+    return [first, ...(then ? then(box, p, id) : [])];
+  };
+  const judge = (name: string, label: string, lines: readonly (string[] | string)[], want: readonly (readonly string[])[]): void => {
+    const missing = lines.find(entry => typeof entry === "string");
+    if (typeof missing === "string") { notReached(name, missing); return; }
+    lines.forEach((entry, i) => (entry as string[]).forEach((text, j) => console.log(`  COUNT ${label}_${i === 0 ? "case" : "control"}${j ? `_${j + 1}` : ""} ${text}`)));
+    cell(name, lines.every((entry, i) => JSON.stringify(entry) === JSON.stringify(want[i])));
+  };
+  const receiptReason = (box: Box): string => String((json(box, `${STATE}/receipt.json`) ?? {}).reason ?? "none");
+  const thenPlain = (box: Box, p: string, first: string): string[] => {
+    const before = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_CANDIDATE: "0.208.0" });
+    return [runLine(box, id, r, before, { [p]: "P", [first]: "F" })];
+  };
+  const withReason = (box: Box): string[] => [`receipt=${receiptReason(box)}`];
+  const apt = (box: Box): string[] => [`apt=${(raw(box, "/run/standin.apt") ?? "").trim()}`];
+
+  judge(names.w107, "lock_none", [afterP({}, apt)], [[INSTALLED_LINE, "apt=apt-install timeout=300 hook=exact"]]);
+  for (const [name, label, lock] of [[names.w108, "lock_frontend", "frontend"], [names.w109, "lock_inner", "inner"]] as const) {
+    judge(name, label, [afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "400" }, withReason, true), afterP({ STANDIN_LOCK: lock, STANDIN_LOCK_FOR: "5" })],
+      [[BUSY_LINE + KEPT, "receipt=busy"], [INSTALLED_LINE]]);
+  }
+  // W110's control: after U, a plain install refuses unresolved.
+  const afterU = (): string[] | string => {
+    const box = prepare();
+    if (!box) return "the control's container could not be prepared";
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const before = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id, { STANDIN_CANDIDATE: "0.209.0" });
+    if (r.status === null) return "the worker run did not end";
+    return [runLine(box, id, r, before, { [prior.p]: "P", [prior.u]: "U" })];
+  };
+  judge(names.w110, "busy_then_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, thenPlain), afterU()],
+    [[BUSY_LINE, INSTALLED_LINE], ["exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent"]]);
+  const HOOK_FAILED = "exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent";
+  judge(names.w111, "hook_missing", [afterP({ STANDIN_HOOK: "missing" }, undefined, true), afterP({})], [[HOOK_FAILED + KEPT], [INSTALLED_LINE]]);
+  judge(names.w112, "hook_no_pending", [afterP({ STANDIN_HOOK: "no-new" }, undefined, true), afterP({})], [[HOOK_FAILED + KEPT], [INSTALLED_LINE]]);
+  judge(names.w113, "dpkg_fails_after_hook", [afterP({ STANDIN_INSTALL_EXIT: "1" }, thenPlain), afterP({})],
+    [["exit=1 outcome=failed code=install stage=install changed=maybe installs=1 hooks=1 last_install=R last_installed=P pending=absent",
+      "exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=F last_installed=P pending=absent"], [INSTALLED_LINE]]);
+  judge(names.w114, "lock_with_other_install", [afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400", STANDIN_OTHER_INSTALL: "0.207.5" }),
+    afterP({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" })],
+  [["exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent"], [BUSY_LINE]]);
+  // W115: after U, the administrator install with the lock held, then a plain install; its control has no lock.
+  const adminAfterU = (env: Readonly<Record<string, string>>, plain: boolean): string[] | string => {
+    const box = prepare();
+    if (!box) return "the container could not be prepared";
+    const prior = unresolvedU(box);
+    if (!prior) return NO_U;
+    const who = { [prior.p]: "P", [prior.u]: "U" };
+    const before = eventsNow(box);
+    const kept = pointerBytes(box);
+    const id = runId();
+    const r = work(box, "admin-install", id, { STANDIN_CANDIDATE: "0.209.0", ...env });
+    if (r.status === null) return "the administrator run did not end";
+    const lines = [runLine(box, id, r, before, who, plain ? kept : undefined)];
+    if (plain) {
+      const next = eventsNow(box);
+      const later = runId();
+      lines.push(runLine(box, later, work(box, "install", later, { STANDIN_CANDIDATE: "0.209.0" }), next, who));
+    }
+    return lines;
+  };
+  judge(names.w115, "busy_admin_after_u", [adminAfterU({ STANDIN_LOCK: "frontend", STANDIN_LOCK_FOR: "400" }, true), adminAfterU({}, false)],
+    [["exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent" + KEPT,
+      "exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent"], [INSTALLED_LINE]]);
+  judge(names.w116, "apt_exit_0_without_hook", [afterP({ STANDIN_SKIP_HOOK: "1" }), afterP({})],
+    [["exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent"], [INSTALLED_LINE]]);
+}
+
 const boxes: Box[] = [];
 try {
   inBox(names.c0, box => {
@@ -593,6 +1038,28 @@ try {
     const exact = answers.filter(([got, status, out]) => got.status === status && got.stdout === out).length;
     console.log(`  COUNT stand_in_selection_forms forms=${answers.length} exact=${exact}`);
     return exact === answers.length;
+  });
+  inBox(names.c4, box => {
+    // The stand-in itself, run in the box as apt-cache, with W a scratch folder of the box's own.
+    const w = "/run/c4-work";
+    const base = ["-o", "Dir::Etc::sourcelist=/usr/lib/Cotal/cotal.sources", "-o", "Dir::Etc::sourceparts=-", "-o", `Dir::State::lists=${w}/lists`,
+      "-o", `Dir::Cache=${w}`, "-o", "Acquire::AllowInsecureRepositories=false"];
+    const pins = [...base, "policy", "cotal"];
+    const off = [...base, "-o", "Dir::Etc::Preferences=/dev/null", "-o", "Dir::Etc::PreferencesParts=/dev/null", "policy", "cotal"];
+    const ask = (args: readonly string[]) => docker(["exec", box.id, "apt-cache", ...args]);
+    const answer = "cotal:\n  Installed: 0.206.0\n  Candidate: 0.207.0\n";
+    const refused = (r: ReturnType<typeof ask>) => r.status === 100 && r.stdout === "" && /^E: /.test(r.stderr) && r.stderr.trim().split("\n").length === 1;
+    const rows = [
+      ["reader_three_preferences", refused(ask([...base, "-o", "Dir::Etc::Preferences=/dev/null", "-o", "Dir::Etc::PreferencesParts=/dev/null",
+        "-o", "Dir::Etc::Preferences=/etc/apt/preferences", "policy", "cotal"]))],
+      ["extra_option", refused(ask([...base, "-o", "Debug::NoLocking=1", "policy", "cotal"]))],
+      ["off_swapped", refused(ask([...base, "-o", "Dir::Etc::PreferencesParts=/dev/null", "-o", "Dir::Etc::Preferences=/dev/null", "policy", "cotal"]))],
+      ["exact_pins", (r => r.status === 0 && r.stdout === answer)(ask(pins))],
+      ["exact_off", (r => r.status === 0 && r.stdout === answer)(ask(off))],
+    ] as const;
+    const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
+    console.log(`  COUNT stand_in_apt_cache_lists rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
+    return rows.length === 5 && wrong.length === 0;
   });
   inBox(names.c1, box => {
     const r = work(box, "install", runId());
@@ -753,9 +1220,21 @@ try {
   const installedOnce = (box: Box, id: string, r: Run): boolean =>
     r.status === 0 && count(r.events, "install") === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
   const versionlock = (pkg: string) => `install -d /etc/dnf/plugins && printf '${pkg}-0:0.206.0-1.*\\n' > /etc/dnf/plugins/versionlock.list`;
-  const pinUnreached = "apt applies a pin when it chooses the candidate; this rig's apt-cache is a stand-in with no repository (no network, no signed index), so apt's own reading of the pin cannot be reached here and the pin part of the product stays held";
-  notReached(names.w19, pinUnreached);
-  notReached(names.w20, pinUnreached);
+  /** An inert APT preferences fixture the stand-in apt-cache reads; the worker reads no preferences file. */
+  const aptPin = (pkg: string) => `install -d /etc/apt/preferences.d && printf 'Package: ${pkg}\\nPin: version 0.206.0\\nPin-Priority: 1001\\n' > /etc/apt/preferences.d/cotal-fixture`;
+  for (const [name, setup, expect, label] of [
+    [names.w19, aptPin("cotal"), "held", "install_apt_pin_cotal"],
+    [names.w20, aptPin("libother"), "installed", "install_apt_pin_other"],
+  ] as const) {
+    inBox(name, box => {
+      if (shell(box, setup).status !== 0) return "unreached";
+      const id = runId();
+      const r = work(box, "install", id);
+      line(label, r);
+      if (r.status === null) return "unreached";
+      return expect === "held" ? r.status === 0 && refusedHeld(box, id, r) : installedOnce(box, id, r);
+    });
+  }
   /** Unsupported at check before any dnf call but the version read: one version read, nothing after it, nothing fetched. */
   /** Unsupported at check with exactly `versionReads` version reads and no other dnf call: no lookup, no decision, nothing
    *  fetched or installed. A dnf that is not named dnf5 is refused before its version is read; a dnf5 is read once. */
@@ -1018,6 +1497,7 @@ try {
   };
   const NO_U = "the unresolved earlier install U could not be set up";
   const AFTER_U = { STANDIN_CANDIDATE: "0.209.0" };
+  lockWaitCells(names, unresolvedU, NO_U);
   const records = (box: Box, u?: string): readonly (string | undefined)[] =>
     [...POINTERS.map(file => raw(box, `${STATE}/${file}`)), ...(u ? [raw(box, `${STATE}/runs/${u}.json`)] : [])];
   const paused = (name: string, label: string, mode: string, outcome: string, code: string | null,
@@ -1276,6 +1756,309 @@ try {
     const installs = count(e1, "install") - count(e0, "install"), downloads = count(e1, "download") - count(e0, "download");
     console.log(`  COUNT stopped_before_install_not_gated exit=${r.status} downloads=${downloads} installs=${installs}`);
     return r.status === 0 && installs === 1 && ended(runFile(box, id), "installed", null, "install", "yes");
+  });
+  // W96 and W97: the mv wrapper in place of /usr/bin/mv, its log emptied, so its counts are this cell's runs only.
+  const withMvWrapper = (box: Box): boolean =>
+    docker(["cp", mvWrapperFile, `${box.id}:/run/mv-wrapper`]).status === 0 &&
+    shell(box, "/usr/bin/mv /usr/bin/mv /usr/bin/mv.real && install -m 755 /run/mv-wrapper /usr/bin/mv && : > /run/mv.log").status === 0;
+  const mvLog = (box: Box): readonly string[] => (raw(box, "/run/mv.log") ?? "").split("\n").filter(entry => entry !== "");
+  const mvCount = (log: readonly string[], kind: string, path?: string): number =>
+    log.filter(entry => path ? entry === `${kind} ${path}` : entry.startsWith(`${kind} `)).length;
+  /** W96's control: with the wrapper and no kill, a plain install of 0.207.0 ends installed and both pointers name its run. */
+  const wrapperControl = (box: Box): boolean | string => {
+    if (!withMvWrapper(box)) return "the mv wrapper could not be installed";
+    const e0 = eventsNow(box);
+    const r = runId();
+    const ran = work(box, "install", r);
+    if (ran.status === null) return "the worker run did not end";
+    const installs = count(eventsNow(box), "install") - count(e0, "install");
+    const log = mvLog(box), file = `${STATE}/runs/${r}.json`;
+    const calls = mvCount(log, "call"), matches = mvCount(log, "match"), matchR = mvCount(log, "match", file), kills = mvCount(log, "kill");
+    const installed = ended(runFile(box, r), "installed", null, "install", "yes");
+    const both = POINTERS.every(name => pointerNames(json(box, `${STATE}/${name}`), r));
+    console.log(`  COUNT mv_wrapper_no_kill exit=${ran.status} installs=${installs} installed=${installed ? 1 : 0} pointers_name_run=${both ? 1 : 0} calls=${calls} matches=${matches} match_run=${matchR} kills=${kills}`);
+    return ran.status === 0 && installs === 1 && installed && both && calls >= 1 && matches === 1 && matchR === 1 && kills === 0;
+  };
+  inBoxWhy(names.w96, wrapperControl);
+  inBoxWhy(names.w97, box => {
+    const p = provenP(box);
+    if (!p) return NO_P;
+    if (!withMvWrapper(box)) return "the mv wrapper could not be installed";
+    const e0 = eventsNow(box);
+    const r = runId();
+    const killed = work(box, "install", r, { STANDIN_CANDIDATE: "0.208.0", WRAPPER_KILL_WORKER: "1" });
+    // The wrapper, a child of the worker, keeps the lock's descriptor until it exits; wait for the lock, as unresolvedU does.
+    if (shell(box, `for i in $(seq 1 100); do flock -n ${STATE}/lock true && exit 0; sleep 0.1; done; exit 1`).status !== 0) return "the install lock was not freed";
+    const rInstalls = count(eventsNow(box), "install") - count(e0, "install");
+    const file = `${STATE}/runs/${r}.json`, log = mvLog(box);
+    const matches = mvCount(log, "match"), matchR = mvCount(log, "match", file), kills = mvCount(log, "kill"), killR = mvCount(log, "kill", file);
+    const lastCall = log.filter(entry => entry.startsWith("call ")).at(-1);
+    const installedR = ended(runFile(box, r), "installed", null, "install", "yes");
+    const lagging = pointerNames(json(box, `${STATE}/last-install.json`), r) && pointerNames(json(box, `${STATE}/last-installed.json`), p);
+    console.log(`  COUNT mv_wrapper_kill exit=${killed.status ?? "none"} installs=${rInstalls} installed=${installedR ? 1 : 0} last_install_names_run=${pointerNames(json(box, `${STATE}/last-install.json`), r) ? 1 : 0} last_installed_names_p=${pointerNames(json(box, `${STATE}/last-installed.json`), p) ? 1 : 0} matches=${matches} match_run=${matchR} kills=${kills} kill_run=${killR} last_call_is_run=${lastCall === `call ${file}` ? 1 : 0}`);
+    const reached = killed.status === 137 && rInstalls === 1 && installedR && lagging && matches === 1 && matchR === 1 && kills === 1 && killR === 1 &&
+      lastCall === `call ${file}`;
+    if (!reached) return false;
+    const before = records(box, r);
+    const e1 = eventsNow(box);
+    const id = runId();
+    const after = work(box, "install", id, AFTER_U);
+    if (after.status === null) return "the worker run did not end";
+    const e2 = eventsNow(box);
+    const installs = count(e2, "install") - count(e1, "install"), downloads = count(e2, "download") - count(e1, "download");
+    const unchanged = records(box, r).every((text, i) => text === before[i]);
+    const terminal = ended(runFile(box, id), "refused", "unresolved", "check", "no");
+    const logAfter = mvLog(box);
+    const stillOnce = mvCount(logAfter, "match") === 1 && mvCount(logAfter, "kill") === 1;
+    console.log(`  COUNT mv_wrapper_kill_then_install exit=${after.status} terminal_outcome=${terminal ? 1 : 0} downloads=${downloads} installs=${installs} records_unchanged=${unchanged ? 1 : 0} match_kill_still_once=${stillOnce ? 1 : 0}`);
+    if (!(terminal && installs === 0 && downloads === 0 && unchanged && stillOnce)) return false;
+    // W96's control, in its own container: the same wrapper without the kill changes nothing.
+    const control = prepare();
+    if (!control) return "the control's container could not be prepared";
+    const controlled = wrapperControl(control);
+    return typeof controlled === "string" ? `the control: ${controlled}` : controlled;
+  });
+  // W98-W101: the install lock. LOCK_0644 makes the lock file as an earlier worker made it, a truncating open under umask 022.
+  const LOCK = `${STATE}/lock`;
+  const LOCK_0644 = `(umask 022; : > ${LOCK})`;
+  /** The 0644 lock with 11 known bytes, so a truncating open shows as an emptied lock whether or not it is still held. */
+  const LOCK_SEEDED = `(umask 022; printf 'cotal-seed\\n' > ${LOCK})`;
+  const lockBytes = (box: Box): string => shell(box, `stat -c %s ${LOCK}`).stdout.trim();
+  const seededKept = (box: Box): boolean => shell(box, `[[ $(cat ${LOCK}) == cotal-seed ]] && [[ $(stat -c %s ${LOCK}) == 11 ]]`).status === 0;
+  const lockStat = (box: Box): string => shell(box, `stat -c '%a %U:%G' ${LOCK}`).stdout.trim();
+  /** A hard link to the lock, made by root before the run in a root-only folder on the lock's own filesystem. sameFile then asks
+   *  the kernel whether the lock's path still names that file, so a reused inode number cannot pass for it. */
+  const WITNESS = "/var/lib/cotal-lock-witness";
+  const witness = (box: Box, path = LOCK): boolean => shell(box, `install -d -m 700 ${WITNESS} && ln -- ${path} ${WITNESS}/lock`).status === 0;
+  const sameFile = (box: Box, path = LOCK): boolean => shell(box, `[[ ${path} -ef ${WITNESS}/lock ]]`).status === 0;
+  /** A hard link to the entry at the lock's path itself, never its target: `ln -P` links a symlink or a FIFO as it is. sameEntry
+   *  then compares device and inode of the path and of that link, read with stat and no -L, so neither is followed. */
+  const entryWitness = (box: Box): boolean => shell(box, `install -d -m 700 ${WITNESS} && ln -P -- ${LOCK} ${WITNESS}/entry`).status === 0;
+  const sameEntry = (box: Box): boolean => {
+    const ids = shell(box, `stat -c %d:%i -- ${LOCK} ${WITNESS}/entry`);
+    const [path, entry] = ids.stdout.trim().split("\n");
+    return ids.status === 0 && path !== undefined && path !== "" && path === entry;
+  };
+  /** nobody's (uid 65534) open and shared lock of the install lock, without waiting: flock exits 66 when it cannot open the file. */
+  const nobodyOpen = (box: Box): number | null => docker(["exec", "-u", "65534", box.id, "flock", "-n", "-s", LOCK, "true"]).status;
+  inBoxWhy(names.w98, box => {
+    const absent = shell(box, `stat ${LOCK}`).status !== 0;
+    const e0 = eventsNow(box);
+    const id = runId();
+    const r = work(box, "install", id);
+    if (r.status === null) return "the worker run did not end";
+    const installs = count(eventsNow(box), "install") - count(e0, "install");
+    const lock = lockStat(box);
+    const modes = shell(box, `stat -c %a ${STATE}/runs ${STATE}/runs/${id}.json ${STATE}/last-install.json ${STATE}/last-installed.json`).stdout.trim().split("\n").join(",");
+    console.log(`  COUNT lock_new absent_before=${absent ? 1 : 0} exit=${r.status} installs=${installs} lock=${lock.replace(" ", "_")} modes=${modes}`);
+    return absent && r.status === 0 && installs === 1 && lock === "600 root:root" && modes === "755,644,644,644";
+  });
+  inBoxWhy(names.w99, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (!witness(box)) return "the witness link could not be made";
+    const before = lockStat(box);
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const after = lockStat(box), same = sameFile(box);
+    // Control for the reading itself: a new file moved into the lock's place is not the same file.
+    if (shell(box, `: > ${STATE}/lock.replacement && mv -f -- ${STATE}/lock.replacement ${LOCK}`).status !== 0) return "the lock could not be replaced";
+    const replaced = sameFile(box);
+    console.log(`  COUNT lock_narrowed before=${before.replace(" ", "_")} exit=${r.status} after=${after.replace(" ", "_")} same_file=${same ? 1 : 0} replaced_same_file=${replaced ? 1 : 0}`);
+    return before === "644 root:root" && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && after === "600 root:root" && same && !replaced;
+  });
+  const withFlockStandIn = (box: Box): boolean =>
+    docker(["cp", flockStandInFile, `${box.id}:/run/flock-stand-in`]).status === 0 &&
+    shell(box, "install -m 755 /run/flock-stand-in /usr/sbin/flock && : > /run/flock.log").status === 0;
+  const flockLog = (box: Box): string[] => (raw(box, "/run/flock.log") ?? "").trim().split("\n").filter(line => line !== "");
+  inBoxWhy(names.w104, box => {
+    // Root makes this lock: only root can create a file in the root-owned 0755 state folder.
+    if (shell(box, `${LOCK_0644} && chown 65534:65534 ${LOCK}`).status !== 0) return "the nobody-owned lock could not be made";
+    if (!witness(box)) return "the witness link could not be made";
+    const before = lockStat(box), control = nobodyOpen(box);
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const after = lockStat(box), same = sameFile(box), refused = nobodyOpen(box);
+    console.log(`  COUNT lock_owner_reset before=${before.replace(" ", "_")} nobody_before=${control ?? "none"} exit=${r.status} after=${after.replace(" ", "_")} same_file=${same ? 1 : 0} nobody_after=${refused ?? "none"}`);
+    return before === "644 nobody:nogroup" && control === 0 && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") &&
+      after === "600 root:root" && same && refused === 66;
+  });
+  /** The refusal W105, W106 and W117 expect: exit 1, the run ended failed unsupported at check with changed no, and no receipt. */
+  const refusedLock = (box: Box, id: string, r: Run): boolean =>
+    r.status === 1 && ended(runFile(box, id), "failed", "unsupported", "check", "no") && shell(box, `[ ! -e ${STATE}/receipt.json ]`).status === 0;
+  /** The package-tool stand-in's calls so far: it adds one line to /run/standin.log per call, and the box keeps the log for its
+   *  life, so a cell counts the lines a run adds. */
+  const toolCalls = (box: Box): number => (raw(box, "/run/standin.log") ?? "").split("\n").filter(line => line !== "").length;
+  /** One check, with the package-tool calls it made. */
+  const countedCheck = (box: Box): { id: string; r: Run; calls: number } => {
+    const id = runId(), start = toolCalls(box);
+    const r = work(box, "check", id);
+    return { id, r, calls: toolCalls(box) - start };
+  };
+  /** The control: with the entry at the lock's path removed, one more check makes package-tool calls. */
+  const controlCalls = (box: Box): number | undefined => {
+    if (shell(box, `rm -f -- ${LOCK}`).status !== 0) return undefined;
+    const { r, calls } = countedCheck(box);
+    return r.status === null ? undefined : calls;
+  };
+  inBoxWhy(names.w105, box => {
+    // nobody's own folder outside the state folder, its 0644 file there with known content, and root's symlink to it at the lock's path.
+    const made = shell(box, `install -d -o 65534 -g 65534 -m 755 /srv/nobody && printf 'nobody content\\n' > /srv/nobody/lock && ` +
+      `chown 65534:65534 /srv/nobody/lock && chmod 644 /srv/nobody/lock && ln -s /srv/nobody/lock ${LOCK}`);
+    if (made.status !== 0) return "the symlinked lock could not be made";
+    if (!witness(box, "/srv/nobody/lock")) return "the witness link could not be made";
+    if (!entryWitness(box)) return "the entry witness link could not be made";
+    const digest = () => shell(box, "sha256sum /srv/nobody/lock").stdout.split(" ")[0] ?? "";
+    const before = digest();
+    const { id, r, calls } = countedCheck(box);
+    if (r.status === null) return "the worker run did not end";
+    const target = shell(box, "stat -c '%a %U:%G' /srv/nobody/lock").stdout.trim(), same = sameFile(box, "/srv/nobody/lock");
+    const kept = before !== "" && digest() === before;
+    const link = shell(box, `readlink ${LOCK}`).stdout.trim(), entry = sameEntry(box);
+    const refused = refusedLock(box, id, r);
+    // Control for the reading itself: a new symlink to the same target in the entry's place is not the same entry.
+    if (shell(box, `ln -sfn /srv/nobody/lock ${LOCK}`).status !== 0) return "the symlink could not be replaced";
+    const replaced = sameEntry(box);
+    const control = controlCalls(box);
+    if (control === undefined) return "the control check could not be run";
+    console.log(`  COUNT lock_symlink_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target=${target.replace(" ", "_")} target_same_file=${same ? 1 : 0} target_content_kept=${kept ? 1 : 0} link_kept=${link === "/srv/nobody/lock" ? 1 : 0} same_entry=${entry ? 1 : 0} replaced_same_entry=${replaced ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && target === "644 nobody:nogroup" && same && kept && link === "/srv/nobody/lock" && entry && !replaced && control > 0;
+  });
+  inBoxWhy(names.w106, box => {
+    if (shell(box, `mkfifo -m 644 ${LOCK}`).status !== 0) return "the FIFO could not be made";
+    if (!entryWitness(box)) return "the entry witness link could not be made";
+    const { id, r, calls } = countedCheck(box);
+    if (r.status === null) return "the worker run did not end";
+    const fifo = shell(box, `[ -p ${LOCK} ]`).status === 0, entry = sameEntry(box);
+    const refused = refusedLock(box, id, r);
+    // Control for the reading itself: a new FIFO in the entry's place is not the same entry.
+    if (shell(box, `rm -f -- ${LOCK} && mkfifo -m 644 ${LOCK}`).status !== 0) return "the FIFO could not be replaced";
+    const replaced = sameEntry(box);
+    const control = controlCalls(box);
+    if (control === undefined) return "the control check could not be run";
+    console.log(`  COUNT lock_fifo_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} still_fifo=${fifo ? 1 : 0} same_entry=${entry ? 1 : 0} replaced_same_entry=${replaced ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && fifo && entry && !replaced && control > 0;
+  });
+  inBoxWhy(names.w117, box => {
+    if (shell(box, `install -d -o 65534 -g 65534 -m 755 /srv/nobody && ln -s /srv/nobody/absent ${LOCK}`).status !== 0) return "the dangling symlink could not be made";
+    if (!entryWitness(box)) return "the entry witness link could not be made";
+    const { id, r, calls } = countedCheck(box);
+    if (r.status === null) return "the worker run did not end";
+    const absent = shell(box, "[ ! -e /srv/nobody/absent ] && [ ! -L /srv/nobody/absent ]").status === 0;
+    const link = shell(box, `readlink ${LOCK}`).stdout.trim(), entry = sameEntry(box);
+    const refused = refusedLock(box, id, r);
+    // Control for the reading itself: a new symlink to the same target in the entry's place is not the same entry.
+    if (shell(box, `ln -sfn /srv/nobody/absent ${LOCK}`).status !== 0) return "the symlink could not be replaced";
+    const replaced = sameEntry(box);
+    const control = controlCalls(box);
+    if (control === undefined) return "the control check could not be run";
+    console.log(`  COUNT lock_dangling_refused exit=${r.status} refused=${refused ? 1 : 0} calls=${calls} target_absent=${absent ? 1 : 0} link_kept=${link === "/srv/nobody/absent" ? 1 : 0} same_entry=${entry ? 1 : 0} replaced_same_entry=${replaced ? 1 : 0} control_calls_above_0=${control > 0 ? 1 : 0}`);
+    return refused && calls === 0 && absent && link === "/srv/nobody/absent" && entry && !replaced && control > 0;
+  });
+  // W118 and W119: a chown of the lock that fails, read by the chown stand-in.
+  const withChownStandIn = (box: Box, fail: "before" | "after"): boolean =>
+    docker(["cp", chownStandInFile, `${box.id}:/run/chown-stand-in`]).status === 0 &&
+    shell(box, `install -m 755 /run/chown-stand-in /usr/sbin/chown && : > /run/chown.log && printf '%s\\n' ${fail} > /run/chown.fail`).status === 0;
+  const chownLog = (box: Box): string => (raw(box, "/run/chown.log") ?? "").trim().split("\n").filter(line => line !== "").join(",");
+  /** The control for both: every chown passes, and a second check makes the lock root's own and ends newer-available. */
+  const chownControl = (box: Box): { exit: number | null; log: string; lock: string; ended: boolean } => {
+    shell(box, "rm -f /run/chown.fail && : > /run/chown.log");
+    const id = runId();
+    const r = work(box, "check", id);
+    return { exit: r.status, log: chownLog(box), lock: lockStat(box), ended: ended(runFile(box, id), "newer-available", null, "check", "no") };
+  };
+  inBoxWhy(names.w118, box => {
+    if (shell(box, LOCK_SEEDED).status !== 0) return "the seeded 0644 lock could not be made";
+    if (!witness(box)) return "the witness link could not be made";
+    if (!withChownStandIn(box, "before")) return "the chown stand-in could not be installed";
+    const { id, r, calls } = countedCheck(box);
+    if (r.status === null) return "the worker run did not end";
+    const refused = refusedLock(box, id, r), log = chownLog(box), lock = lockStat(box), same = sameFile(box), kept = seededKept(box);
+    const c = chownControl(box);
+    if (c.exit === null) return "the control check did not end";
+    const controlBytes = lockBytes(box);
+    console.log(`  COUNT lock_chown_before_refused exit=${r.status} refused=${refused ? 1 : 0} chown_calls=${log} lock=${lock.replace(" ", "_")} same_file=${same ? 1 : 0} content_kept=${kept ? 1 : 0} calls=${calls} control_exit=${c.exit} control_chown_calls=${c.log} control_lock=${c.lock.replace(" ", "_")} control_bytes=${controlBytes}`);
+    return refused && log === "no:1" && lock === "644 root:root" && same && kept && calls === 0 &&
+      c.exit === 0 && c.ended && c.log === "no:0,yes:0" && c.lock === "600 root:root" && controlBytes === "0";
+  });
+  inBoxWhy(names.w119, box => {
+    if (shell(box, LOCK_SEEDED).status !== 0) return "the seeded 0644 lock could not be made";
+    if (!withChownStandIn(box, "after")) return "the chown stand-in could not be installed";
+    const { id, r, calls } = countedCheck(box);
+    if (r.status === null) return "the worker run did not end";
+    const refused = refusedLock(box, id, r), log = chownLog(box), bytes = lockBytes(box);
+    console.log(`  COUNT lock_chown_after_refused exit=${r.status} refused=${refused ? 1 : 0} chown_calls=${log} lock_bytes=${bytes} calls=${calls}`);
+    return refused && log === "no:0,yes:1" && bytes === "0" && calls === 0;
+  });
+  inBoxWhy(names.w100, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (!witness(box)) return "the witness link could not be made";
+    const control = nobodyOpen(box);
+    const first = work(box, "check", runId());
+    if (first.status === null) return "the first check did not end";
+    const afterFirst = lockStat(box), same = sameFile(box);
+    const refused = nobodyOpen(box);
+    if (!withFlockStandIn(box)) return "the flock stand-in could not be installed";
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const log = flockLog(box).join(",");
+    console.log(`  COUNT lock_refused nobody_at_644=${control ?? "none"} after_first=${afterFirst.replace(" ", "_")} same_file=${same ? 1 : 0} nobody_after=${refused ?? "none"} exit=${r.status} wait=${log}`);
+    return control === 0 && first.status === 0 && afterFirst === "600 root:root" && same && refused === 66 && r.status === 0 &&
+      ended(runFile(box, id), "newer-available", null, "check", "no") && log === "free";
+  });
+  inBoxWhy(names.w101, box => {
+    if (shell(box, LOCK_0644).status !== 0) return "the 0644 lock could not be made";
+    if (!withFlockStandIn(box)) return "the flock stand-in could not be installed";
+    // The holder appends its last step to the stand-in's log, so the log is the one order of events.
+    if (shell(box, "chmod 666 /run/flock.log").status !== 0) return "the stand-in's log could not be opened to the holder";
+    const id = runId();
+    // The holder's last steps before it exits: once the check's wait shows in the stand-in's log, copy the check's run file, then
+    // append holder-exit to that log. Its lock goes with its exit.
+    const last = `for i in $(seq 1 300); do grep -qx held /run/flock.log && break; sleep 0.1; done; ` +
+      `cp ${STATE}/runs/${id}.json /tmp/w101.copy; printf 'holder-exit\\n' >> /run/flock.log`;
+    if (docker(["exec", "-d", "-u", "65534", box.id, "flock", "-s", LOCK, "bash", "-c", last]).status !== 0) return "the non-root holder could not be started";
+    if (shell(box, `for i in $(seq 1 50); do flock -n ${LOCK} true || exit 0; sleep 0.1; done; exit 1`).status !== 0) return "the non-root holder did not take the lock";
+    const script = "bash /usr/lib/Cotal/package-update check; printf '%s\\n' $? > /run/w101.new; mv /run/w101.new /run/w101.done";
+    if (docker(["exec", "-d", "-e", `INVOCATION_ID=${id}`, box.id, "bash", "-c", script]).status !== 0) return "the check could not be started";
+    if (shell(box, "for i in $(seq 1 600); do [ -e /run/w101.done ] && exit 0; sleep 0.1; done; exit 1").status !== 0) return "the check did not end within a minute";
+    const exit = Number((raw(box, "/run/w101.done") ?? "").trim());
+    const refused = nobodyOpen(box);
+    let copy: Record<string, unknown> | undefined;
+    try { copy = JSON.parse(raw(box, "/tmp/w101.copy") ?? "") as Record<string, unknown>; } catch { copy = undefined; }
+    const log = flockLog(box);
+    const file = runFile(box, id);
+    const waited = copy?.state === "waiting" && copy.stage === "lock";
+    const order = log.join(",") === "held,holder-exit,acquired";
+    console.log(`  COUNT lock_stale_descriptor copy_waiting=${waited ? 1 : 0} log=${log.join(",")} nobody_new_open=${refused ?? "none"} exit=${exit}`);
+    return waited && order && refused === 66 && exit === 0 && ended(file, "newer-available", null, "check", "no");
+  });
+  // W102 and W103: the order of the narrowing and the open, read by the chmod stand-in.
+  const withChmodStandIn = (box: Box): boolean =>
+    docker(["cp", chmodStandInFile, `${box.id}:/run/chmod-stand-in`]).status === 0 &&
+    shell(box, "install -m 755 /run/chmod-stand-in /usr/sbin/chmod && : > /run/chmod.log").status === 0;
+  const chmodLog = (box: Box): string => (raw(box, "/run/chmod.log") ?? "").trim().split("\n").join(",");
+  inBoxWhy(names.w102, box => {
+    if (shell(box, LOCK_SEEDED).status !== 0) return "the seeded 0644 lock could not be made";
+    if (!witness(box)) return "the witness link could not be made";
+    if (!withChmodStandIn(box)) return "the chmod stand-in could not be installed";
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const log = chmodLog(box), lock = lockStat(box), same = sameFile(box);
+    console.log(`  COUNT lock_narrowed_first exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")} same_file=${same ? 1 : 0}`);
+    return r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "no:644>600:11,yes:600>600:0" && lock === "600 root:root" && same;
+  });
+  inBoxWhy(names.w103, box => {
+    const absent = shell(box, `stat ${LOCK}`).status !== 0;
+    if (!withChmodStandIn(box)) return "the chmod stand-in could not be installed";
+    const id = runId();
+    const r = work(box, "check", id);
+    if (r.status === null) return "the worker run did not end";
+    const log = chmodLog(box), lock = lockStat(box);
+    console.log(`  COUNT lock_created absent_before=${absent ? 1 : 0} exit=${r.status} chmod_calls=${log} lock=${lock.replace(" ", "_")}`);
+    return absent && r.status === 0 && ended(runFile(box, id), "newer-available", null, "check", "no") && log === "yes:600>600:0" && lock === "600 root:root";
   });
   for (const [name, late, label] of [[names.w74, "drift", "drift_before_install"], [names.w75, "drift-fails", "drift_read_fails"]] as const) {
     inBoxWhy(name, box => {

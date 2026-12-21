@@ -6,7 +6,7 @@ import {
   type AttachSession, type CotalEndpoint, type LaunchOpts, type LaunchSpec, type RuntimeReference,
 } from "@cotal-ai/core";
 import type { ControlEndpoint } from "@cotal-ai/core";
-import { decideLaunchConsent, isTrustedProject } from "@cotal-ai/workspace";
+import { decideLaunchConsent, isTrustedProject, resolveSkillStacks } from "@cotal-ai/workspace";
 import type { ForkProvenance, FreeSlotCause, ManagedAgent, ManagerResumeAgent } from "./manager.js";
 import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { writeContinuityAssignment } from "./launch.js";
@@ -404,7 +404,10 @@ export class SessionRecovery {
         // launch, and on the model it runs, which `set-model` may have switched. A seat labels itself
         // at its first launch only.
         // The host fields are this read's, never the ones the record kept: a read that has none removes them.
-        const named = { ...restart.opts, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
+        // The stacks are resolved again from the names the record kept, as a resume and a wake resolve
+        // theirs, so a missing bundle refuses this restart by harness and stack name.
+        const stacks = resolveSkillStacks(connector.name, restart.opts.stacks?.map((stack) => stack.name));
+        const named = { ...restart.opts, stacks, resolvedBinaries: harness.binaries, resolvedPath: harness.path, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
         const opts: LaunchOpts = {
           ...named,
           ...(named.userAuth && { userAuth: attestLaunchOwner(named.userAuth, this.config.remoteAuthority) }),

@@ -67,10 +67,6 @@ const guardLog = join(root, "guard-kickoff.jsonl");
 const guardIdle = join(root, "guard-native-idle");
 const guardSteerAck = join(root, "guard-steer-ack");
 const guardSteerIdle = join(root, "guard-steer-idle");
-const receiptLog = join(root, "receipt-kickoff.jsonl");
-const receiptIdle = join(root, "receipt-native-idle");
-const receiptAck = join(root, "receipt-steer-ack");
-const receiptPickupEnd = join(root, "receipt-pickup-end");
 const ambiguousLog = join(root, "ambiguous-kickoff.jsonl");
 const ambiguousSessionState = join(root, "ambiguous-session.json");
 const ambiguousRequestClosed = join(root, "ambiguous-request-closed");
@@ -82,20 +78,12 @@ let safetyChild: ChildProcess | undefined;
 let kickoffChild: ChildProcess | undefined;
 let ambiguousChild: ChildProcess | undefined;
 let guardChild: ChildProcess | undefined;
-let receiptChild: ChildProcess | undefined;
 let operator: CotalEndpoint | undefined;
 let pass = 0;
 const check = (name: string, condition: boolean, actual?: unknown): void => {
   assert.ok(condition, `${name}${actual === undefined ? "" : `: ${JSON.stringify(actual)}`}`);
   pass++;
   console.log(`  ✓ ${name}`);
-};
-// A cell that records its failure and lets the suite go on, so the cells after it keep their results.
-let softFailed = 0;
-const softCheck = (name: string, condition: boolean, actual?: unknown): void => {
-  if (condition) return check(name, true);
-  softFailed++;
-  console.log(`  FAIL  ${name}${actual === undefined ? "" : `: ${JSON.stringify(actual)}`}`);
 };
 function readJsonLines<T>(path: string): T[] {
   if (!existsSync(path)) return [];
@@ -133,13 +121,11 @@ try {
   let safetyPeerId: string | undefined;
   let ambiguousPeerId: string | undefined;
   let guardPeerId: string | undefined;
-  let receiptPeerId: string | undefined;
   operator.on("presence", (event: { type: string; presence: { card: { id: string; name: string } } }) => {
     if (event.type !== "offline" && event.presence.card.name === "jcodepeer") peerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodesafety") safetyPeerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodeambiguous") ambiguousPeerId = event.presence.card.id;
     if (event.type !== "offline" && event.presence.card.name === "jcodeguard") guardPeerId = event.presence.card.id;
-    if (event.type !== "offline" && event.presence.card.name === "jcodereceipt") receiptPeerId = event.presence.card.id;
   });
   await operator.start();
 
@@ -265,90 +251,6 @@ try {
     guardChild.kill("SIGTERM");
     await Promise.race([once(guardChild, "exit"), sleep(15_000)]);
 
-    // A steer's ok proves only receipt. Jcode can then start a turn for the words with no status or
-    // phase, and the kickoff that ok released is refused as busy. Recorded without throwing, so the
-    // cells after it run as before.
-    receiptChild = spawn(tsx, [host], {
-      cwd: root,
-      env: {
-        ...env,
-        PATH: `${shimDir}:${env.PATH ?? ""}`,
-        FAKE_JCODE_LOG: receiptLog,
-        FAKE_JCODE_BUSY_MODEL: "1",
-        FAKE_JCODE_BUSY_AFTER_READINESS: "1",
-        FAKE_JCODE_BUSY_AFTER_READINESS_STATUS: "1",
-        FAKE_JCODE_BUSY_RELEASE_FILE: receiptIdle,
-        FAKE_JCODE_STEER_RECEIPT_FILE: receiptAck,
-        FAKE_JCODE_PICKUP_END_FILE: receiptPickupEnd,
-        JCODE_HOME: inheritedJcodeHome,
-        COTAL_SPACE: "jcodeclose",
-        COTAL_NAME: "jcodereceipt",
-        COTAL_ID: "jcodereceipt",
-        COTAL_SERVERS: servers,
-        COTAL_SUBSCRIBE: "team",
-        COTAL_ALLOW_SUBSCRIBE: "team",
-        COTAL_ALLOW_PUBLISH: "team",
-        COTAL_JCODE_HOME: root,
-        COTAL_JCODE_TUI: "0",
-        COTAL_JCODE_PROMPT: "KICKOFF-AFTER-STEER-RECEIPT",
-        COTAL_CONTROL_SOCKET: join(sockRoot, "receipt-control.sock"),
-        COTAL_CONTROL_KEY: "receipt-control-token", COTAL_CONTROL_VERSION: "1",
-      },
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-    let receiptStderr = "";
-    receiptChild.stderr?.on("data", (chunk: Buffer) => (receiptStderr += chunk.toString()));
-    const receiptCell = "a startup kickoff refused while a steer's pickup turn runs survives and runs once that turn ends";
-    try {
-      await waitFor("receipt peer joins", () => receiptPeerId);
-      await waitFor("receipt peer has an external busy turn", () =>
-        entriesOf(receiptLog).find((entry) => entry.ev === "busy_after_readiness_status" && entry.status === "working"));
-      await operator.unicast(receiptPeerId!, "STEER-RECEIPT-BEFORE-KICKOFF");
-      await waitFor("the steer's receipt is held", () => entriesOf(receiptLog).find((entry) => entry.ev === "steer_receipt_held"));
-      writeFileSync(receiptIdle, "idle");
-      for (let attempt = 0; attempt < 100 && !receiptStderr.includes("startup kickoff waiting for in-flight steering"); attempt++) {
-        await operator.unicast(receiptPeerId!, "WAKE-KICKOFF-WHILE-RECEIPT-PENDING");
-        await sleep(100);
-      }
-      softCheck("control: startup waits on the steer whose reply is held", receiptStderr.includes("startup kickoff waiting for in-flight steering"), receiptStderr);
-      const kickoffRuns = () => entriesOf(receiptLog).filter((entry) => entry.ev === "turn_run" && String(entry.content).includes("KICKOFF-AFTER-STEER-RECEIPT"));
-      writeFileSync(receiptAck, "ack");
-      await waitFor("the steer's pickup turn starts", () => entriesOf(receiptLog).find((entry) => entry.ev === "steer_injected" && entry.point === "turn_start"));
-      await sleep(500);
-      writeFileSync(receiptPickupEnd, "done");
-      await waitFor("the pickup turn ends", () => entriesOf(receiptLog).find((entry) => entry.ev === "pickup_turn_done"));
-      await waitFor("kickoff runs after the steer's pickup turn", () => kickoffRuns().length ? kickoffRuns() : undefined).catch(() => []);
-      // The cell proves the refusal it names: Jcode refused the kickoff while the pickup turn ran,
-      // no kickoff ran before that turn's end, and exactly one ran after it.
-      const order = entriesOf(receiptLog);
-      const isKickoff = (entry: { ev: string; [key: string]: unknown }) => String(entry.content).includes("KICKOFF-AFTER-STEER-RECEIPT");
-      const pickupEnd = order.findIndex((entry) => entry.ev === "pickup_turn_done");
-      const refused = order.filter((entry, index) => entry.ev === "busy_message_refused" && isKickoff(entry) && index < pickupEnd);
-      const runsBefore = order.filter((entry, index) => entry.ev === "turn_run" && isKickoff(entry) && index < pickupEnd);
-      const runsAfter = order.filter((entry, index) => entry.ev === "turn_run" && isKickoff(entry) && index > pickupEnd);
-      softCheck(receiptCell, pickupEnd >= 0 && refused.length >= 1 && runsBefore.length === 0 && runsAfter.length === 1,
-        { pickupEnd, refused, runsBefore, runsAfter, stderr: receiptStderr });
-    } catch (error) {
-      softCheck(receiptCell, false, { error: (error as Error).message, stderr: receiptStderr });
-    } finally {
-      // Whatever the cell's outcome, nothing it started outlives it: the host, each fake bridge it
-      // launched, its control socket and its knob files. Its log stays for the KEEP archive.
-      if (receiptChild.exitCode === null) {
-        receiptChild.kill("SIGTERM");
-        await Promise.race([once(receiptChild, "exit"), sleep(15_000)]);
-      }
-      if (receiptChild.exitCode === null && receiptChild.signalCode === null) receiptChild.kill("SIGKILL");
-      for (const entry of entriesOf(receiptLog)) {
-        if (entry.ev !== "listening" || typeof entry.pid !== "number") continue;
-        try {
-          process.kill(entry.pid, "SIGKILL");
-        } catch {
-          /* already gone */
-        }
-      }
-      for (const path of [receiptIdle, receiptAck, receiptPickupEnd, join(sockRoot, "receipt-control.sock")]) rmSync(path, { force: true });
-    }
-
     // Once run() has emitted its request, acceptance is unknowable across a close. Recovery may restore
     // the seat, but it must not invent a second kickoff attempt or claim that the first executed.
     ambiguousChild = spawn(tsx, [host], {
@@ -432,11 +334,16 @@ try {
     await waitFor("mesh presence", () => peerId);
     check("Jcode host joins before the provider stall", Boolean(peerId));
 
-    // Presence can precede the post-join kickoff's turn boundary. A DM arriving during that
-    // turn takes the soft-interrupt path, which does not exercise this fixture's send-message
-    // disconnect trigger. Observe the real boundary before starting the provider-stall case.
+    // This fixture's disconnect triggers fire on a `send_message`, so every message that must start
+    // its own turn here is an ambient post on the seat's channel, not a DM. The host steers only
+    // directed traffic into a turn that is still open, and it holds dispatch until its idle write
+    // returns, a moment after the fake logs `turn_done_emitted`. A DM sent in that gap takes the
+    // soft-interrupt path, which these triggers cannot see. An ambient post is never steered. With
+    // the seat's attention open, the default here, it is sent as its own turn: at once if the host
+    // is idle, otherwise when the open turn releases. The waits on the fake's turn ends keep each
+    // case in its own turn.
     await waitFor("post-join kickoff turn boundary", () => entries().find((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("You are now connected to the Cotal mesh as")));
-    await operator.unicast(peerId!, "SIMULATE_PROVIDER_STALL");
+    await operator.multicast("SIMULATE_PROVIDER_STALL", { channel: "team" });
     await waitFor("simulated provider disconnect", () => existsSync(closeOnce) ? closeOnce : undefined);
     await waitFor("synthetic transient recovery attach failure", () => existsSync(failAttachOnce) ? failAttachOnce : undefined, BRIDGE_RECOVERY_WINDOW_MS).catch(() => undefined);
     check("the recovery attempt deterministically loses its first attach race (#971)", entries().some((entry) => entry.ev === "attach_failed_once"), entries());
@@ -481,16 +388,16 @@ try {
     }).catch(() => []);
     check("recovered seat redrives the unacknowledged stalled turn (#781)", retriedTurn.length >= 2, retriedTurn);
 
-    // The redriven turn owns the session until its boundary, so the post-recovery work is only sent
-    // once that turn is done. A directed DM arriving while it is still live is delivered through
-    // Jcode's soft-interrupt queue instead, which is the documented mid-turn path and commits at the
-    // containing turn's boundary — a correct delivery that never opens the new turn this cell reads.
+    // The redriven turn owns the session until its boundary. The post-recovery work is an ambient
+    // post, so it opens the new turn this cell reads once that turn has released. A directed DM
+    // could still be steered into the redriven turn's tail through Jcode's soft-interrupt queue: a
+    // correct delivery, but one that never opens that turn.
     await waitFor("redriven stalled turn boundary", () =>
       entries().find(
         (entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("SIMULATE_PROVIDER_STALL"),
       ),
     );
-    await operator.unicast(peerId!, "RECOVERED_MESH_WORK");
+    await operator.multicast("RECOVERED_MESH_WORK", { channel: "team" });
     const recoveredTurn = await waitFor("post-recovery turn", () =>
       entries().find(
         (entry) =>
@@ -508,7 +415,7 @@ try {
     );
 
     const secondCloseStarted = Date.now();
-    await operator.unicast(peerId!, "SIMULATE_SECOND_PROVIDER_STALL");
+    await operator.multicast("SIMULATE_SECOND_PROVIDER_STALL", { channel: "team" });
     await waitFor("second provider disconnect remains terminal", () =>
       stderr.includes("private Harness connection closed after its one recovery attempt") ? stderr : undefined,
     );
@@ -557,7 +464,8 @@ try {
     await waitFor("safety initial bridge", () => entriesOf(safetyLog).find((entry) => entry.ev === "listening"));
     await waitFor("safety mesh presence", () => safetyPeerId);
     await waitFor("safety post-join kickoff turn boundary", () => entriesOf(safetyLog).find((entry) => entry.ev === "turn_done_emitted" && String(entry.content).includes("You are now connected to the Cotal mesh as")));
-    await operator.unicast(safetyPeerId!, "SIMULATE_UNPROVEN_TEARDOWN");
+    // An ambient post, for the reason given at the first provider stall.
+    await operator.multicast("SIMULATE_UNPROVEN_TEARDOWN", { channel: "team" });
     await waitFor("safety replacement attach failure", () => existsSync(safetyFailAttachOnce) ? true : undefined, BRIDGE_RECOVERY_WINDOW_MS);
     const safetyDeadline = Date.now() + 10_000;
     while (
@@ -584,7 +492,6 @@ try {
       safetyBridges,
     );
   }
-  assert.equal(softFailed, 0, `${softFailed} recorded cell(s) failed`);
   console.log(`\nJCODE PROVIDER-DISCONNECT SMOKE: ${pass} checks passed`);
 } finally {
   if (child && child.exitCode === null) child.kill("SIGKILL");
@@ -592,8 +499,7 @@ try {
   if (kickoffChild && kickoffChild.exitCode === null) kickoffChild.kill("SIGKILL");
   if (ambiguousChild && ambiguousChild.exitCode === null) ambiguousChild.kill("SIGKILL");
   if (guardChild && guardChild.exitCode === null) guardChild.kill("SIGKILL");
-  if (receiptChild && receiptChild.exitCode === null) receiptChild.kill("SIGKILL");
-  for (const entry of [...entriesOf(log), ...entriesOf(safetyLog), ...entriesOf(kickoffLog), ...entriesOf(ambiguousLog), ...entriesOf(guardLog), ...entriesOf(receiptLog)]) {
+  for (const entry of [...entriesOf(log), ...entriesOf(safetyLog), ...entriesOf(kickoffLog), ...entriesOf(ambiguousLog), ...entriesOf(guardLog)]) {
     if (entry.ev !== "listening" || typeof entry.pid !== "number") continue;
     try {
       process.kill(entry.pid, "SIGKILL");

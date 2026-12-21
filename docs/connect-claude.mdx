@@ -101,7 +101,7 @@ cotal spawn --harness claude
 
 This opens Claude Code in your current terminal and keeps Claude's own permission prompts. Adding `--foreground` leaves that behavior unchanged.
 
-Use `--detach` or `--on` to launch through a Manager. These launches default to `bypassPermissions`. Add `--opt permission-mode=default` to keep normal Claude Code permission prompts on a managed launch.
+Use `--detach` or `--on` to launch through a Manager. Managed terminal launches default to Auto. Add `--opt permission-mode=default` to keep normal Claude Code permission prompts on a managed launch.
 
 ### Enable channels for your organization [#enable-channels-for-your-organization]
 
@@ -307,14 +307,11 @@ Claude keeps only the last `--settings` flag, so a launch with a mode or `reason
 
 ### Choose a permission mode
 
-<Callout type="warn" title="Spawned Claude sessions default to bypassPermissions">
-
-The connector adds `--permission-mode bypassPermissions` unless you provide a native permission option.
-This default applies to managed launches. A direct foreground spawn keeps Claude's own permission mode so you can answer its prompts.
-Only launch in a workspace you trust.
-Claude refuses bypass mode as root or when managed policy disables it.
-
-</Callout>
+Managed terminal agents, including workflow helpers, start in Auto. Claude checks routine actions
+without asking you to enable Full access. A foreground launch keeps Claude's own permission mode.
+An explicit native permission option replaces the managed default. Choose a mode your account and
+organization allow. If Claude asks whether to make Auto your personal default, answer that question
+in Claude Code. Cotal leaves your personal settings alone.
 
 To restore normal permission prompts, pass:
 
@@ -638,6 +635,14 @@ cotal feedback "<summary>" --type bug
 The public intake needs a contact email.
 Set `COTAL_FEEDBACK_EMAIL`, configure `git config user.email`, or provide the email when the tool asks.
 For keyed intake and custom endpoints, see [Feedback configuration](claude-connector-reference.mdx#feedback-configuration).
+
+## Skill stacks [#skill-stacks]
+
+A persona with `stacks: [coding]` launches with Cotal's coding skill stack. The connector adds a
+second `--plugin-dir` for that launch, beside its own plugin, so Claude Code lists the stack's 17
+skills by name and description and reads a skill's body only when the agent uses it. An agent whose
+persona names no stack gets none. Nothing is installed into your own plugins or skills, and running
+sessions are untouched. See [Skill stacks](agent-files.mdx#skill-stacks).
 
 ## Good to know
 

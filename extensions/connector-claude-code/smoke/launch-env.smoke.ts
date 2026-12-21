@@ -188,9 +188,7 @@ check(
   opted.CLAUDE_CODE_OAUTH_TOKEN === "smoke-CLAUDE_CODE_OAUTH_TOKEN",
 );
 
-// A managed seat has nobody at its terminal to answer a permission prompt, so the launch bypasses
-// prompts unless the operator's launch options name a permission flag themselves. The manager marks
-// a managed launch with its `cwd`; a foreground launch has none and keeps Claude's own mode.
+// A managed launch (cwd set) must work without accepting Full access. Foreground keeps Claude's own mode.
 const permissionModes = (args: string[]): string[] =>
   args.flatMap((a, i) => (a === "--permission-mode" ? [args[i + 1] ?? ""] : []));
 // A managed launch needs a declared cotal server: this project's .mcp.json names one, so the cells
@@ -208,8 +206,8 @@ if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else pro
 check("a managed launch with no declared cotal server refuses and names the remedy", /server:cotal/.test(refusal) && /cotal setup/.test(refusal), refusal);
 const defaultArgs = claudeConnector.buildLaunch({ space: "smoke", name: "claude-3", events: false, cwd: managedCwd } as never).args;
 check(
-  "a managed launch with no permission option bypasses permission prompts",
-  JSON.stringify(permissionModes(defaultArgs)) === JSON.stringify(["bypassPermissions"]),
+  "a managed launch defaults to Auto without requesting bypass",
+  JSON.stringify(permissionModes(defaultArgs)) === JSON.stringify(["auto"]) && !defaultArgs.includes("--dangerously-skip-permissions"),
   permissionModes(defaultArgs),
 );
 const foregroundArgs = claudeConnector.buildLaunch({ space: "smoke", name: "claude-6", events: false } as never).args;
@@ -218,22 +216,20 @@ check(
   permissionModes(foregroundArgs).length === 0 && !foregroundArgs.includes("--dangerously-skip-permissions"),
   foregroundArgs.filter((a) => a.includes("permission")),
 );
-const promptedArgs = claudeConnector.buildLaunch({
-  space: "smoke",
-  name: "claude-4",
-  events: false,
-  cwd: managedCwd,
-  launchOptions: { "permission-mode": "default" },
-} as never).args;
-check(
-  "an operator permission-mode option replaces the bypass default rather than adding to it",
-  JSON.stringify(permissionModes(promptedArgs)) === JSON.stringify(["default"]),
-  permissionModes(promptedArgs),
-);
+for (const mode of ["default", "acceptEdits", "auto", "plan", "dontAsk", "bypassPermissions"]) {
+  const launch = claudeConnector.buildLaunch({
+    space: "smoke", name: "claude-4", events: false, cwd: managedCwd, launchOptions: { "permission-mode": mode },
+  } as never);
+  try {
+    check(`an explicit ${mode} replaces the managed default exactly once`,
+      JSON.stringify(permissionModes(launch.args)) === JSON.stringify([mode]) && !launch.args.includes("--dangerously-skip-permissions"), permissionModes(launch.args));
+  } finally { discardLaunchArtifacts(launch.artifacts ?? []); }
+}
 const skippedArgs = claudeConnector.buildLaunch({
   space: "smoke",
   name: "claude-5",
   events: false,
+  cwd: managedCwd,
   launchOptions: { "dangerously-skip-permissions": "" },
 } as never).args;
 check(
@@ -272,8 +268,8 @@ check(
   check("reasoningEvents with a settings launch option refuses the launch", /reasoningEvents/.test(why), why);
   check("both fields reach the launch material", material(asking).askPermissions === true && material(asking).reasoningEvents === true, material(asking));
   check(
-    "a launch without the fields keeps bypass, passes no --settings and carries neither field",
-    JSON.stringify(permissionModes(plain.args)) === JSON.stringify(["bypassPermissions"]) && settings(plain.args).length === 0 &&
+    "a launch without the fields uses Auto, passes no --settings and carries neither field",
+    JSON.stringify(permissionModes(plain.args)) === JSON.stringify(["auto"]) && settings(plain.args).length === 0 &&
       material(plain).askPermissions === undefined && material(plain).reasoningEvents === undefined,
     plain.args,
   );

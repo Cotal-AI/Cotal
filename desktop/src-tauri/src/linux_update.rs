@@ -1,5 +1,5 @@
 use crate::{update_receipt::Receipt, updater::UpdateView};
-use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_reason, support_word, RequestError, ReceiptRevision};
+use crate::linux_update_decide::{prompts, request_word, schedule_word, setup_view, support_word, RequestError, ReceiptRevision};
 pub use crate::linux_update_decide::{apply_request, check_result, check_skips, resolve_starts};
 use crate::linux_update_decide::{Policy, Schedule};
 use crate::linux_update_read::{read_applied, read_policy, read_view};
@@ -13,18 +13,10 @@ pub fn packaged() -> bool {
         && fs::read_link("/proc/self/exe").is_ok_and(|p| p == Path::new("/usr/bin/cotal-desktop") || p == Path::new("/usr/bin/cotal-desktop (deleted)"))
 }
 
-fn unsupported_reason() -> Option<&'static str> {
-    let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
-    setup_reason(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir())
-}
-
 pub fn snapshot(current: &str) -> Result<UpdateView, String> {
-    let mut view = UpdateView::disabled();
-    if !packaged() { return Ok(view); }
-    view.reason = None;
-    if let Some(reason) = unsupported_reason() {
-        view.phase = "unsupported";
-        view.reason = Some(reason.into());
+    if !packaged() { return Ok(UpdateView::disabled()); }
+    let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
+    if let Some(view) = setup_view(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir()) {
         return Ok(view);
     }
     Ok(read_view(Path::new(STATE), current, packaged, job_running, unit_answer))

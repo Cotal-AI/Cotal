@@ -48,6 +48,9 @@
  *      the window's paused sentence; otherwise, and an unreadable pointer always, the unconfirmed sentence. Controls in the
  *      cell: a pointer naming the run is installed with no remedy, an absent one is unconfirmed with no remedy, and a check that
  *      found a newer version is unchanged by a broken pointer;
+ *  R15 a run file read through the same bounded read as the pointer (`update-linux-pointer.ts` readText): a valid ended run given
+ *      whole, one byte per read, in two parts split inside the JSON and padded to 4096 bytes in parts of 100 reads whole, and
+ *      parseRunFile reads it valid; padded to 5000 bytes, or with every read failing, it gives no text. Every row counts its reads;
  * A cell whose cases are not in the file in the expected number is NOT REACHED, counts as neither passed nor failed, and makes the
  * suite exit 1. Every printed line is a fixed label or a count: no case content, no path.
  *
@@ -61,8 +64,8 @@ import { exitCode, type ErrorCode, type Outcome } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
-const EXPECTED_CELLS = 11;
-const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 68, reconcile: 9, attribution: 15 };
+const EXPECTED_CELLS = 12;
+const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 75, reconcile: 9, attribution: 15 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -89,7 +92,7 @@ type Pointers = { readonly lastInstalled: PointerRead; readonly policy?: "on" | 
 const namesRun = (run: string): PointerRead => ({ reading: "names", run });
 const readAs = (reading: "absent" | "broken" | "unreadable"): PointerRead => ({ reading });
 interface PointerIo { open(path: string): number; isOther(path: string): boolean; isFile(fd: number): boolean; read(fd: number, buffer: Buffer): number; close(fd: number): void }
-interface PointerModule { readPointer(path: string, io?: PointerIo): { readonly reading: string; readonly run?: string } }
+interface PointerModule { readText?(path: string, io?: PointerIo): string | undefined; readPointer(path: string, io?: PointerIo): { readonly reading: string; readonly run?: string } }
 interface ReadingModule {
   reconcileRun(file: unknown, unit: unknown): Reading;
   attributeStart(input: unknown): Reading;
@@ -113,6 +116,7 @@ const names = {
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
   r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs, in the window's words",
+  r15: "a run file read through the pointer's bounded read, in parts or whole, gives its whole text, and none past 4096 bytes or on a failed read",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -160,7 +164,7 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
 /** The pairs R5 compares: the entry's sentence and the shared cases' sentence, for each reading word the entry uses. */
 function sentencePairs(fixture: Fixture, reading: ReadingModule): readonly [string | null | undefined, string | null | undefined][] {
   const words = ["ready", "current", "available", "unconfirmed"];
-  const failures = ["signature", "network", "metadata", "install", "unsupported"];
+  const failures = ["signature", "network", "metadata", "install", "busy", "unsupported"];
   const refusals = ["opted-out", "held", "unresolved", "administrator-refused"];
   const remedies = ["administrator-refused"];
   return [
@@ -346,6 +350,58 @@ try {
     });
     console.log(`  COUNT pointer_results rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
     cell(names.r14, reading !== undefined && rows.length === 10 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused);
+  }
+
+  {
+    // R15: a run file through the shipped bounded read, with the reads given in parts.
+    const pointerModule = await load<PointerModule>("update-linux-pointer.js");
+    const b = "b".repeat(32);
+    const file = JSON.stringify({
+      kind: "cotal-linux-package-update-run", schema: 1, run: b, mode: "install", started: 1000, state: "ended", stage: "install",
+      outcome: "failed", code: "install", changed: "maybe", installedBefore: "0.206.0", candidate: "0.207.0", installedAfter: null,
+      resolvedBy: null, ended: 2000,
+    });
+    // Each open gives the bytes again, in parts of at most `size` bytes; `fails` makes every read throw.
+    const delivered = (bytes: Buffer, size: number, fails = false) => {
+      const count = { reads: 0 };
+      let left = Buffer.alloc(0);
+      const io: PointerIo = {
+        open: () => { left = Buffer.from(bytes); return 3; }, isOther: () => false, isFile: () => true, close: () => undefined,
+        read: (_fd, buffer) => {
+          count.reads++;
+          if (fails) throw Object.assign(new Error("EIO"), { code: "EIO" });
+          const got = Math.min(size, left.length, buffer.length);
+          left.copy(buffer, 0, 0, got);
+          left = left.subarray(got);
+          return got;
+        },
+      };
+      return { io, count };
+    };
+    const whole = Buffer.from(file);
+    const padded = (to: number) => Buffer.from(file + " ".repeat(to - whole.length));
+    type Row = { readonly label: string; readonly bytes: Buffer; readonly size: number; readonly fails?: boolean; readonly reads: number; readonly text: boolean };
+    const rows: readonly Row[] = [
+      { label: "control_whole", bytes: whole, size: whole.length, reads: 2, text: true },
+      { label: "one_byte", bytes: whole, size: 1, reads: 317, text: true },
+      { label: "mid_json", bytes: whole, size: 158, reads: 3, text: true },
+      { label: "control_padded_4096", bytes: padded(4096), size: 100, reads: 42, text: true },
+      { label: "over_4096", bytes: padded(5000), size: 100, reads: 41, text: false },
+      { label: "read_fails", bytes: whole, size: 1, fails: true, reads: 1, text: false },
+    ];
+    const wrong = rows.filter(row => {
+      const { io, count } = delivered(row.bytes, row.size, row.fails);
+      try {
+        const text = pointerModule?.readText?.(`/run-files/${b}.json`, io);
+        if (count.reads !== row.reads) return true;
+        if (!row.text) return text !== undefined;
+        return text !== row.bytes.toString("utf8") || runs?.parseRunFile(`${b}.json`, text).reading !== "valid";
+      } catch { return true; }
+    });
+    const reads = rows.map(row => ` ${row.label}=${row.reads}`).join("");
+    console.log(`  COUNT run_reading rows=${rows.length} wrong=${wrong.length}${wrong.map(row => ` ${row.label}`).join("")} reads${reads}`);
+    if (!pointerModule?.readText) notReached(names.r15, "update-linux-pointer.ts has no readText");
+    else cell(names.r15, runs !== undefined && rows.length === 6 && wrong.length === 0);
   }
 
   const unit = await load<UnitModule>("update-linux-unit.js");

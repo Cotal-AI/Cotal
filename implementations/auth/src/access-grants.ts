@@ -1,8 +1,7 @@
-import { patternCovers } from "@cotal-ai/core";
 import { actionCovers, actionKey, isCall, isRegistered } from "./access-call.js";
 import type { AccessAction, AccessBaseGrant, AccessObject, AccessPrincipal, AccessRule, AccessSelector } from "./access-evaluator.js";
 import {
-  forbids, forbidsOver, isLive, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
+  forbidReaches, forbidRules, forbids, isLive, meetPattern, objectKey, ownerOf, principalKey, principalObject, readableBy, ruleMatches, selectorMatches, spawnerOf, whoMatches,
   type Eligible, type Records,
 } from "./access-match.js";
 
@@ -13,6 +12,9 @@ export type Holds = (who: AccessPrincipal) => boolean;
 export type Supplier = { readonly rule: AccessRule; readonly eligible: Eligible };
 
 const noTags: Eligible = () => false;
+
+/** The most channel patterns the compile of one principal builds rows from. Provisional. */
+export const CLOSURE_LIMIT = 256;
 
 function everyone(records: Records): AccessPrincipal[] {
   return [
@@ -154,42 +156,77 @@ export function payloadHolders(records: Records, object: AccessObject, owner: st
 }
 
 /** The pattern a selector names, or none. */
-export const selectorPattern = (which: AccessSelector): string | undefined => ("pattern" in which ? which.pattern : undefined);
+const selectorPattern = (which: AccessSelector): string | undefined => ("pattern" in which ? which.pattern : undefined);
 
 /** The pattern a rule supplies as a whole, or none for a rule with a channel-side condition or `same`. */
 export const uniformPattern = (rule: AccessRule): string | undefined => (rule.same === undefined ? selectorPattern(rule.which) : undefined);
 
-function coversPattern(records: Records, action: AccessAction, pattern: string): Supplied {
+/** Holds for everyone, so that a walk that asks `supplyingGrants` and `supplyingRules` finds every grant and rule that could supply a principal, a superset of what `holders` finds. */
+const anyone: Holds = () => true;
+
+type Walked = { readonly patterns: readonly (string | undefined)[]; readonly next: readonly AccessPrincipal[] };
+
+/** The patterns that can supply `who` the action or forbid it, and the principals whose own access those suppliers rest on. A principal nothing supplies gives neither. */
+function walkStep(records: Records, who: AccessPrincipal, action: AccessAction): Walked {
+  const grants = supplyingGrants(records, anyone, who, action);
+  const rules = supplyingRules(records, anyone, who, action);
+  if (grants.length === 0 && rules.length === 0) return { patterns: [], next: [] };
+  const spawner = grants.length > 0 ? spawnerOf(records, who) : undefined;
+  const tagged = records.assignments.get(principalKey(who)) ?? [];
+  const next: AccessPrincipal[] = spawner === undefined ? [] : [spawner];
+  for (const { rule, eligible } of rules) next.push(rule.author, ...tagged.filter(eligible).map(assignment => assignment.addedBy));
+  if (rules.length > 0 && who.kind === "agent") next.push({ kind: "person", id: ownerOf(records, who) });
+  const forbidden = forbidRules(records, who, action).filter(forbid => forbidReaches(records, forbid));
+  return {
+    patterns: [...grants.map(grant => selectorPattern(grant.which)), ...rules.map(({ rule }) => uniformPattern(rule)), ...forbidden.map(({ rule }) => uniformPattern(rule))],
+    next,
+  };
+}
+
+/** The patterns of the grants and rules that can supply `subject` the action, through its authors, owners, spawners and the writers of the tags on it, and of the forbids that reach any of them. Undefined once there are more than `CLOSURE_LIMIT`. */
+function supplyPatterns(records: Records, subject: AccessPrincipal, action: AccessAction): Set<string> | undefined {
+  const named = new Set<string>();
+  const queue: AccessPrincipal[] = [subject];
+  const seen = new Set([principalKey(subject)]);
+  for (const who of queue) {
+    const { patterns, next } = walkStep(records, who, action);
+    for (const pattern of patterns) {
+      if (pattern === undefined) continue;
+      named.add(pattern);
+      if (named.size > CLOSURE_LIMIT) return undefined;
+    }
+    for (const principal of next) if (!seen.has(principalKey(principal))) {
+      seen.add(principalKey(principal));
+      queue.push(principal);
+    }
+  }
+  return named;
+}
+
+/** The closure of one principal's patterns, or the refusal of a list past `CLOSURE_LIMIT`. */
+type Closure = { readonly kind: "closure"; readonly patterns: string[] } | { readonly kind: "over-limit" };
+
+/** The channel patterns that can matter to `subject` for the action, and every pattern that two of them share, so that a region the patterns tell apart is itself a pattern of the list. A region that an exact ID or a tag condition makes is not in the list: the row pass judges those by name. Stops as soon as the list would pass `CLOSURE_LIMIT`. */
+export function relevantClosure(records: Records, subject: AccessPrincipal, action: AccessAction): Closure {
+  const named = supplyPatterns(records, subject, action);
+  if (named === undefined) return { kind: "over-limit" };
   const plugin = records.pluginChannelsEnabled;
-  const covers = (supplied: string | undefined): boolean => supplied !== undefined && patternCovers(supplied, pattern, plugin);
-  return (who, holds) =>
-    supplyingGrants(records, holds, who, action).some(grant => covers(selectorPattern(grant.which)))
-    || supplyingRules(records, holds, who, action).some(({ rule }) => covers(uniformPattern(rule)));
+  const closure = [...named].sort();
+  for (let i = 0; i < closure.length; i++) {
+    for (let j = 0; j < i; j++) {
+      const meet = meetPattern(closure[i], closure[j], plugin);
+      if (meet !== undefined && !closure.includes(meet)) closure.push(meet);
+      if (closure.length > CLOSURE_LIMIT) return { kind: "over-limit" };
+    }
+  }
+  return { kind: "closure", patterns: closure.sort() };
 }
 
-/**
- * The principals that hold `action` on every channel under `pattern`. A principal a forbid reaches
- * anywhere under it holds none of it, except `except`, whose own forbids lower to deny rows and do not
- * narrow its pattern rows.
- */
-export function patternHolders(records: Records, action: AccessAction, pattern: string, except: AccessPrincipal): ReadonlySet<string> {
-  const keep = principalKey(except);
-  const candidates = everyone(records).filter(who => principalKey(who) === keep || !forbidsOver(records, who, action, pattern));
-  return fixpoint(candidates, coversPattern(records, action, pattern));
-}
-
-/** What gives a principal `action` somewhere: its supplying grants and rules, read against everyone who holds any of it. */
-export function sourcesOf(records: Records, action: AccessAction, who: AccessPrincipal): { grants: AccessBaseGrant[]; rules: Supplier[] } {
-  const some = fixpoint(everyone(records), (principal, holds) =>
-    supplyingGrants(records, holds, principal, action).length > 0 || supplyingRules(records, holds, principal, action).length > 0);
-  const holds: Holds = principal => some.has(principalKey(principal));
-  return { grants: supplyingGrants(records, holds, who, action), rules: supplyingRules(records, holds, who, action) };
-}
-
-/** The grants and rules that give `who` the action on this one object, read against the holders `evaluateAccess` finds for it. */
+/** The grants and rules that give `who` the action on this one object, read against the holders `evaluateAccess` finds for it. The read is empty for a principal outside those holders, so a caller that reads it for a refused decision never names a grant or a rule that the evaluator does not honour. */
 export function sourcesAt(records: Records, action: AccessAction, who: AccessPrincipal, object: AccessObject): { grants: AccessBaseGrant[]; rules: AccessRule[] } {
   const held = holders(records, action, object);
   const holds: Holds = principal => held.has(principalKey(principal));
+  if (!holds(who)) return { grants: [], rules: [] };
   return {
     grants: supplyingGrants(records, holds, who, action).filter(grant => selectorMatches(records, grant.which, object, noTags)),
     rules: supplyingRules(records, holds, who, action).filter(({ rule, eligible }) => ruleMatches(records, rule, who, object, eligible)).map(({ rule }) => rule),

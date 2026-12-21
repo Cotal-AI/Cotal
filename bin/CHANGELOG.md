@@ -1,5 +1,150 @@
 # cotal-ai
 
+## 0.217.0
+
+### Patch Changes
+
+- 5e9f997: On Linux, the update summary in Settings now changes as soon as you turn Install updates automatically on or off, instead of keeping the old sentence until the next check. A check that was already running when you turned it on or off no longer puts the old setting back, and an answer from the updater that doesn't match what you chose shows that the change couldn't be confirmed instead of saying it was saved.
+- 45fd344: On Linux, `cotal update` can now report that an update didn't run because another software update was running. It reads the system updater's new run result, busy, as a failure that changed nothing and says "Another software update was running, so Cotal didn’t update.". The updater does not write it yet; a later change makes it wait for the package lock and write it when the lock stays held.
+- 45fd344: On Linux, the app can now show that an update didn't run because another software update was running. It reads a new run result, busy, and says "Another software update was running, so Cotal didn’t update.", with no administrator install offered. The updater does not write it yet; a later change makes it wait for the package lock and write it when the lock stays held.
+- Updated dependencies [22d0396]
+- Updated dependencies [23c821e]
+- Updated dependencies [45fd344]
+- Updated dependencies [6ff131c]
+- Updated dependencies [4bc06aa]
+  - @cotal-ai/core@0.217.0
+  - @cotal-ai/connector-core@0.217.0
+  - @cotal-ai/workspace@0.217.0
+  - @cotal-ai/manager@0.217.0
+  - @cotal-ai/cli@0.217.0
+  - @cotal-ai/auth@0.217.0
+  - @cotal-ai/delivery@0.217.0
+  - @cotal-ai/registry@0.217.0
+  - @cotal-ai/runtime@0.217.0
+  - @cotal-ai/owner-session@0.217.0
+  - @cotal-ai/seat@0.217.0
+
+## 0.216.0
+
+### Patch Changes
+
+- 0814377: On a Linux app package, `cotal update` now reads the updater's run files whole, so a run file the system hands over in parts reads as the whole file. Each run file and the last-installed record go through one read bounded at 4096 bytes. The command says installs are paused only when the reported run was refused for that reason or the last-installed record is damaged.
+- Updated dependencies [0814377]
+- Updated dependencies [e870dff]
+  - @cotal-ai/cli@0.216.0
+  - @cotal-ai/auth@0.216.0
+  - @cotal-ai/connector-core@0.216.0
+  - @cotal-ai/manager@0.216.0
+  - @cotal-ai/delivery@0.216.0
+  - @cotal-ai/registry@0.216.0
+  - @cotal-ai/runtime@0.216.0
+  - @cotal-ai/core@0.216.0
+  - @cotal-ai/owner-session@0.216.0
+  - @cotal-ai/seat@0.216.0
+  - @cotal-ai/workspace@0.216.0
+
+## 0.215.0
+
+### Minor Changes
+
+- de45726: On a signed-in space, only you can read and answer the prompts of a chat you connected yourself, on
+  every harness, and a Claude plan reaches Cloud as a card you can approve or send back when Cotal's
+  command mod is connected at the moment Claude asks (Claude Code 2.1.330 or later). A personally
+  connected conversation's agent refuses `prompts`, `prompt` and `prompt-answer` from a grantee with
+  `permission-denied`; an agent Cotal launched still serves a grantee. The rule is chosen by the code
+  path that builds the agent, never by the wire: the new `promptAnswerers` option of
+  `openAgentEndpoint` and `MeshAgent`, which `personalAgentOptions()` sets for the Codex, OpenCode,
+  Hermes and Pi gateway, the Claude Code `cotal_connect` host and the MCP-only host. The transcript of
+  such a chat still follows the space's event grants, and the docs say so. Owner-only holds where the
+  mesh authenticates callers; on an open mesh the authority word is self-asserted.
+  
+  `ExitPlanMode` opens a `plan` prompt with the plan Claude injected: approve allows the call with
+  Claude's own input as `updatedInput`, and keep planning denies it with the required note as Claude's
+  message. The card opens when the command mod is connected at the moment Claude asks; the command
+  feed and the plan card read the mod's reported version with one parser that accepts only an exact
+  release at or above 2.1.330. A card already open stays answerable while Claude's request is waiting,
+  also if the mod disconnects. When no card opens, Cotal makes no decision on the plan and Claude handles
+  it as it would without Cotal. A handoff receipt proves neither that Claude left plan mode nor that the
+  plan ran.
+  
+  A `PostToolBatch` no longer settles any prompt, because a tool name and input cannot tell one
+  request from another, so the `batch` input of the Claude prompt module is removed: an answered prompt
+  settles `unconfirmed` and is never shown as withdrawn.
+  
+  A reader receives:
+  - `promptOutcomeLabel(state)`, whose words say only what each outcome carries (`withdrawn` reads
+    "Closed with no answer from Cotal.");
+  - `SessionState.promptsUnreachable`: the prompts that were open or sent when the session lost the
+    agent's prompts. Every later valid reply from their own runtime updates them. Their `why` is
+    `unreachable` after a presence gap or an `unavailable` answer, and `replaced` once presence shows
+    another runtime ("Cotal's connection to this agent was replaced."). Neither claims a restart or an
+    exit;
+  - `SessionState.promptsClosed`: the prompts whose outcome the session knows, with their outcome words,
+    so a known outcome is never hidden;
+  - an `answer()` receipt whose `current` is filled only while presence still shows the runtime that
+    answered.
+  
+  A linked Keep planning note is counted in code points, as the desk counts it, so a note the desk
+  accepts is no longer cut off by the hook's own length check.
+  
+  Migration for readers of `@cotal-ai/owner-session` built on an earlier snapshot of this change: the
+  exported `PROMPT_STOPPED_LABEL` is removed, and the kept row's `why: "stopped"` is now `"replaced"`.
+  Use `PROMPT_REPLACED_LABEL` for the label, and test `why === "replaced"`. The field is
+  `promptsUnreachable` (not `promptsStopped`), and `stopped()` on `PromptList` is `unreachable()`.
+- 844b05d: The Linux app's system updater no longer installs again while it cannot confirm whether its last install finished: it pauses until an administrator installs the update. The plain install, and the scheduled run while automatic installs are on, refuse `unresolved` and change nothing. A check, and the scheduled run while automatic installs are off, still report what is available: a newer version, or that the installed one is the newest. The administrator install continues only while no earlier run is active and the install lock is free, and a hold or a pin still stops it; its verified install ends the pause. On RPM, when the installed version is already the newest, the administrator install can't reinstall it, so the update stays paused until a newer version is published. A version that changed, or cannot be read, just before the install now ends the run as failed instead of leaving it running. `cotal update` reads an install as proven only through the updater's last-installed record, as the app does, and its unconfirmed sentence says the install may have changed the installed Cotal. The app says the updates are paused and offers Install as administrator, and offers it too when it can't read the updater's record.
+- ef57b3a: On Windows, an update that keeps your running agents going no longer lets a new agent start in their Manager until the update finishes.
+  
+  The background service asks each hosted Manager to hold new seats, all at once, before it stops. A Manager that cannot is named and the update keeps today's refusal. The next service releases the hold when it adopts the Managers. If setup stops partway, a new agent is refused with a sentence that says the update didn't finish and to run the installer again.
+- 1aac9f0: On Windows, setup can now keep your running agents going while it updates Cotal. It does this when none of your agents' programs run from the Cotal installation. Otherwise it still asks you to stop your agents and choose Retry. Claude Code agents still need to be stopped for now, because their Cotal tools run from the installation.
+
+### Patch Changes
+
+- e43f92c: On a Linux app package, `cotal update` now tells a damaged last-installed record apart from one it could not read. When the run it reports ended installed and the record is damaged with automatic installs on, it says the updates are paused, as the app does; otherwise, and when it cannot read the record at all, it still says it couldn't confirm whether the update finished (exit 3). Either way, and when the updater refuses because installs are paused, it names how an administrator installs: `cotal update --self` while automatic installs are off, otherwise `systemctl start cotal-package-update@admin-install.service`.
+- 615c787: On a Linux desktop package with its system updater, `cotal update --self` and `cotal update --check` now run that updater and report its result.
+  
+  The update starts the install unit the machine's automatic-install setting picks, or none when the setting cannot be read, and joins an update already running. The result comes from the worker's run record, and a run that cannot be confirmed exits 3. A Linux app runtime without the system updater still refuses `--self`.
+- b9eeaaf: On Linux, Settings no longer says automatic updates are paused in the moment after an update installs and before the updater finishes recording it. While the updater is still running that install, Settings shows it as installing.
+- 73a9d89: On Linux, Settings now shows the updater's reason when an update fails, such as "Cotal couldn’t verify the update.", instead of "Cotal couldn’t check the updater.".
+- a8b87b0: On RPM systems, the Linux package updater no longer writes to `/var/log/dnf5.log`. Each DNF5 call it makes, the version check included, logs to the run's own temporary folder, which is removed when the run ends.
+- 564c3a2: `cotal update` run right after a package manager installed a newer Cotal now waits for the background
+  service to finish moving itself to that version, instead of stopping on the service's refusal. The
+  running service activates a newly installed version on its own, and while it switches its worker it
+  answers every request that would change something with `the daemon worker is changing or unavailable;
+  the request was not started`. One shared wait now covers every update-path request to the service: it
+  prints `machine daemon: waiting for the background service to finish switching versions` once, repeats
+  the request, which the refusal says was never started, and after 120 seconds reports that the service
+  is still switching, with what its status says about the pending generation and `cotal daemon status`
+  as the next step. The rollback fence keeps its own thirty-second deadline. Every other refusal,
+  including a held seat and an activation already in progress, behaves as before.
+- Updated dependencies [d751603]
+- Updated dependencies [9c0b435]
+- Updated dependencies [5b65223]
+- Updated dependencies [90bf2de]
+- Updated dependencies [2aa2b3f]
+- Updated dependencies [b9387be]
+- Updated dependencies [de45726]
+- Updated dependencies [34d947c]
+- Updated dependencies [0455e35]
+- Updated dependencies [e43f92c]
+- Updated dependencies [615c787]
+- Updated dependencies [844b05d]
+- Updated dependencies [27823df]
+- Updated dependencies [b03dc27]
+- Updated dependencies [41c1410]
+- Updated dependencies [1166461]
+- Updated dependencies [ef57b3a]
+  - @cotal-ai/core@0.215.0
+  - @cotal-ai/auth@0.215.0
+  - @cotal-ai/workspace@0.215.0
+  - @cotal-ai/manager@0.215.0
+  - @cotal-ai/connector-core@0.215.0
+  - @cotal-ai/cli@0.215.0
+  - @cotal-ai/owner-session@0.215.0
+  - @cotal-ai/delivery@0.215.0
+  - @cotal-ai/registry@0.215.0
+  - @cotal-ai/runtime@0.215.0
+  - @cotal-ai/seat@0.215.0
+
 ## 0.214.0
 
 ### Patch Changes

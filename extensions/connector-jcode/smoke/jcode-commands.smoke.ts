@@ -15,17 +15,15 @@
  * Run: pnpm smoke:jcode-commands
  */
 import { spawn } from "node:child_process";
-import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HarnessError, JcodeClient } from "@1jehuang/jcode-sdk";
 import { CommandRefused, OptionLane, optionFlags, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
+import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-// The built lane, as jcode's own source imports the built package: one SessionSteerUnserved class.
-import { SessionSteerLane } from "../../connector-core/dist/session-steer-lane.js";
 import { jcodeCommands, JCODE_OPTIONS_UNSUPPORTED } from "../src/commands.js";
-import { registerSteerReplies } from "../src/steer-replies.js";
+import { JCODE_STEER_UNSUPPORTED } from "../src/steer.js";
 import type { HostTurnState } from "../src/host-turns.js";
 
 let passed = 0;
@@ -297,7 +295,7 @@ console.log("Jcode set-model");
   host.reconnecting = false;
 }
 
-console.log("Jcode options, agent mode and owner steer");
+console.log("Jcode options, agent mode and owner steer refusals");
 {
   check("presence flags advertise neither options nor setOption", same(optionFlags(commands.options), { options: false, setOption: false }));
   const optLane = new OptionLane({ runtime: { id: "rt-jcode-opts", startedAt: 1 } });
@@ -309,67 +307,17 @@ console.log("Jcode options, agent mode and owner steer");
     !writeOpt.ok && writeOpt.code === "unimplemented" && writeOpt.outcome === "not-executed" && writeOpt.message.includes(JCODE_OPTIONS_UNSUPPORTED),
     { readOpt, writeOpt });
 
-  check("steer is not offered: a Jcode seat serves session-steer instead", commands.steer === undefined && commands.sessionSteer !== undefined);
-  check("control: session-steer is not served while the release is unknown, and names why",
-    commands.sessionSteer?.unsupported()?.includes("1.0.0 to 1.11.8") === true && calls.length === 0, commands.sessionSteer?.unsupported());
-}
-
-console.log("Jcode session-steer through the shipped command adapter");
-{
-  // The real entry point: jcodeCommands' dispatcher on the runtime's session-steer lane.
-  class SteerClient extends EventEmitter {
-    readonly written: Record<string, unknown>[] = [];
-    async request(r: Record<string, unknown>) { this.written.push(r); return { v: 1, ev: "ok" }; }
-  }
-  const steerClient = new SteerClient();
-  // Registered as the shipped client is, through the registration `connectSteerClient` uses.
-  registerSteerReplies(steerClient as unknown as JcodeClient);
-  type Daemon = { reason(): string | undefined; release(): string | undefined };
-  const proved: Daemon = { reason: () => undefined, release: () => "1.11.8" };
-  const foreign: Daemon = { reason: () => "the Jcode daemon 4242 on the bridge's socket was not started by this launch", release: () => undefined };
-  const seat = (ownDaemon: Daemon | undefined) => ({
-    client: steerClient, sessionId: "session_1", turnActive: false, driving: false, reconnecting: false, stopping: false,
-    jcodeRelease: "1.11.8", ...(ownDaemon ? { ownDaemon } : {}),
-  }) as unknown as Parameters<typeof jcodeCommands>[0];
-  let lastSeat: Parameters<typeof jcodeCommands>[0] | undefined;
-  const steer = async (ownDaemon: Daemon | undefined, key: string, client: EventEmitter = steerClient) => {
-    const lane = new SessionSteerLane();
-    lastSeat = { ...seat(ownDaemon), client } as unknown as Parameters<typeof jcodeCommands>[0];
-    const open = lane.attach(jcodeCommands(lastSeat, async () => {}).sessionSteer, true);
-    const served = open.served();
-    const answer = open.send({ text: "look at the tests too", key, caller: "u_alice.web", lifecycle: "l1", runtime: "rt1", self: false, deadlineMs: 20_000, receivedAt: performance.now() });
-    for (let i = 0; i < 20; i++) await Promise.resolve();
-    return { served, answer };
-  };
-
-  const before = steerClient.written.length;
-  const ok = await steer(proved, "key-000000000001");
-  const sent = steerClient.written.slice(before);
-  const id = sent[0]?.client_id;
-  steerClient.emit("event", { v: 1, ev: "soft_interrupt_injected", session_id: "session_1", client_ids: [id], point: "turn_start" });
-  const okAnswer = await ok.answer;
-  check("an attached 1.11.8 session with its daemon proved serves, and writes one soft_interrupt",
-    ok.served && sent.length === 1 && sent[0]?.req === "soft_interrupt" && sent[0]?.session_id === "session_1" && typeof id === "string"
-    && okAnswer.ok && okAnswer.output.state === "turn-started", { served: ok.served, sent, okAnswer });
-  check("its request settled: the seat holds nothing", lastSeat?.sessionSteerHold?.inFlight() === 0);
-
-  // An unregistered client is refused, and no hold is left.
-  const stray = new SteerClient();
-  const strayAnswer = await (await steer(proved, "key-000000000009", stray)).answer;
-  check("a client with no request observer is refused before any write, and no hold is left",
-    !strayAnswer.ok && strayAnswer.code === "unimplemented" && strayAnswer.outcome === "not-executed" && stray.written.length === 0 && lastSeat?.sessionSteerHold?.inFlight() === 0, strayAnswer);
-
-  const mark = steerClient.written.length;
-  const bad = await steer(foreign, "key-000000000002");
-  const badAnswer = await bad.answer;
-  check("control: a foreign daemon refuses unimplemented, not-executed, with no write",
-    !bad.served && !badAnswer.ok && badAnswer.code === "unimplemented" && badAnswer.outcome === "not-executed"
-    && badAnswer.message.includes("not started by this launch") && steerClient.written.length === mark, badAnswer);
-  const none = await steer(undefined, "key-000000000003");
-  const noneAnswer = await none.answer;
-  check("control: a host with no daemon check refuses, naming why, with no write",
-    !none.served && !noneAnswer.ok && noneAnswer.code === "unimplemented" && noneAnswer.message.includes("cannot yet say which daemon")
-    && steerClient.written.length === mark, noneAnswer);
+  const steerLane = new SteerLane();
+  const attachment = steerLane.attach(commands.steer);
+  const steerAns = await attachment.steer(
+    { text: "also check tests", run: { threadId: "session_1", runId: "run_1" }, key: "steer-key-no-guard01", envelopeId: "env-steer-1" },
+    { deadlineMs: 25_000, receivedAt: performance.now() },
+  );
+  check("steer is not advertised in presence and answers unimplemented naming the missing expected-turn guard",
+    !attachment.served() && attachment.reach() === undefined && attachment.as() === undefined &&
+      !steerAns.ok && steerAns.code === "unimplemented" && steerAns.outcome === "not-executed" &&
+      steerAns.message.includes(JCODE_STEER_UNSUPPORTED) && calls.length === 0,
+    { served: attachment.served(), steerAns });
 }
 
 console.log("Jcode set-model and fast over the Harness API");

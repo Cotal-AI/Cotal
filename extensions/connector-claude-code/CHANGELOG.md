@@ -1,5 +1,118 @@
 # @cotal-ai/connector-claude-code
 
+## 0.217.0
+
+### Minor Changes
+
+- 22d0396: A persona can ask its harness to load a bundled stack of agent skills for its own launch.
+  
+  An agent file takes a new `stacks:` list, and the one stack shipped today is `coding`: 17 skills for
+  tracing, designing, building, fixing, reviewing, migrating, releasing and handing over a change. The
+  launcher carries the list from the persona to the connector, and every relaunch path resolves it
+  again, so a seat keeps its stacks across restart, resume, wake and upgrade. An agent whose persona
+  names no stack gets none, whichever harness it runs on.
+  
+  Each harness loads the stack through its own on-demand skill loading, which lists a skill's name and
+  description and reads its body only when the agent uses it: Claude Code takes a second plugin
+  directory, pi a skill directory, OpenCode the inline configuration's skill folders in the shape its
+  resolved line reads, Hermes the managed profile's external skill directories, and Jcode and Codex
+  links in the private home Cotal owns for the seat. Nothing is copied into a person's own skill
+  folders, no configuration of theirs is edited, nothing is installed machine-wide, no skill text
+  enters a prompt, a relaunch leaves no duplicate, and live sessions are not restarted. A harness that
+  cannot load the stack for a launch refuses the launch and names the harness and the stack, as Hermes
+  does for a launch pointed at a person's own profile. A Jcode or Codex seat's private home outlives
+  one launch, so a launch of that seat whose persona has dropped the stack removes the links the
+  earlier launch made.
+  
+  The published binary ships the stack once through its workspace package. The Manager and direct CLI
+  launch resolve each name to that bundle before calling a connector, so built-in and later-installed
+  connectors receive the same absolute bundle root without looking for data beside their own bundle.
+  
+  A manifest launch and an inline persona record carry no stacks: both are closed records with no
+  field for them. A `stacks` list in the prompt frontmatter of a new `cotal_persona` definition is saved
+  to the catalog and reaches a later spawn of that persona by name. A redefinition keeps the stored
+  list whatever its prompt says, as it keeps the stored grants, so a saved persona's stacks change
+  only in its file on the Manager's host.
+- 988ac1a: Managed Claude Code terminal agents now start in Auto instead of requesting Full access. This includes workflow helpers. Explicit permission choices still win, foreground launches keep Claude's own mode, and structured sessions retain their policy. If Claude asks whether to change your personal Auto preference, Cotal leaves the choice to you.
+
+## 0.216.0
+
+No changes in this release.
+
+## 0.215.0
+
+### Minor Changes
+
+- 9c0b435: Claude Code seats that Cotal launches can now keep MCP servers added from Cotal Cloud for their next
+  start. A saved server goes into a file in the seat's private folder, and Claude Code never reads it:
+  each launch checks the file, its folders and every entry again, consent included, and passes Claude
+  Code a private copy of the servers that still pass, before the operator's own configs. Each saved
+  server shows as its own row with whether it was passed and why not. Both seat modes offer saved changes
+  when the computer's user ran `cotal host mcp allow`; a structured seat also offers session changes. A
+  saved server may refer only to variables from the seat's approved `spawn.env` that Claude Code
+  receives, a write past 256 KiB or 256 entries is refused `full`, and a seat launched with exclusive MCP
+  gets no seat file. Saved servers are not offered on Windows.
+  
+  Across connectors, a connector's native-controls lookups now change only when the lane admits the
+  page they came from, and a connector whose page commit is not synchronous loses that kind of native
+  control until the agent restarts.
+- 5b65223: The owner can add and remove MCP servers on a structured Claude Code agent, and add, enable, disable
+  and remove them on a managed OpenCode agent, from Cotal Cloud, for the running session, on a computer
+  whose user allowed it with `cotal host mcp allow`. The `agent` endpoint is revision 17 with three new
+  commands: `mcp-templates` says what the runtime offers, `mcp-change` makes one change, and
+  `mcp-change-state` reads it. Claude Code takes stdio, HTTP and SSE servers; OpenCode takes stdio and
+  streamable HTTP. The consent is off by default, the Manager pins it into each agent at launch, and
+  `mcp-templates` reports it as `consent`. Each hop to the broker must be protected on the live
+  connection, where the transport's own TLS or `wss` socket counts, an `http` server must be on the same
+  computer, and every `mcp-change` refusal carries one fixed detail. On OpenCode the existing MCP actions
+  now wait for OpenCode to answer instead of timing out. OpenCode MCP rows no longer show
+  the server's own title, the Codex connector no longer logs the app-server's raw output, and the
+  OpenCode launcher keeps the server's startup output in its private boot log.
+- de45726: On a signed-in space, only you can read and answer the prompts of a chat you connected yourself, on
+  every harness, and a Claude plan reaches Cloud as a card you can approve or send back when Cotal's
+  command mod is connected at the moment Claude asks (Claude Code 2.1.330 or later). A personally
+  connected conversation's agent refuses `prompts`, `prompt` and `prompt-answer` from a grantee with
+  `permission-denied`; an agent Cotal launched still serves a grantee. The rule is chosen by the code
+  path that builds the agent, never by the wire: the new `promptAnswerers` option of
+  `openAgentEndpoint` and `MeshAgent`, which `personalAgentOptions()` sets for the Codex, OpenCode,
+  Hermes and Pi gateway, the Claude Code `cotal_connect` host and the MCP-only host. The transcript of
+  such a chat still follows the space's event grants, and the docs say so. Owner-only holds where the
+  mesh authenticates callers; on an open mesh the authority word is self-asserted.
+  
+  `ExitPlanMode` opens a `plan` prompt with the plan Claude injected: approve allows the call with
+  Claude's own input as `updatedInput`, and keep planning denies it with the required note as Claude's
+  message. The card opens when the command mod is connected at the moment Claude asks; the command
+  feed and the plan card read the mod's reported version with one parser that accepts only an exact
+  release at or above 2.1.330. A card already open stays answerable while Claude's request is waiting,
+  also if the mod disconnects. When no card opens, Cotal makes no decision on the plan and Claude handles
+  it as it would without Cotal. A handoff receipt proves neither that Claude left plan mode nor that the
+  plan ran.
+  
+  A `PostToolBatch` no longer settles any prompt, because a tool name and input cannot tell one
+  request from another, so the `batch` input of the Claude prompt module is removed: an answered prompt
+  settles `unconfirmed` and is never shown as withdrawn.
+  
+  A reader receives:
+  - `promptOutcomeLabel(state)`, whose words say only what each outcome carries (`withdrawn` reads
+    "Closed with no answer from Cotal.");
+  - `SessionState.promptsUnreachable`: the prompts that were open or sent when the session lost the
+    agent's prompts. Every later valid reply from their own runtime updates them. Their `why` is
+    `unreachable` after a presence gap or an `unavailable` answer, and `replaced` once presence shows
+    another runtime ("Cotal's connection to this agent was replaced."). Neither claims a restart or an
+    exit;
+  - `SessionState.promptsClosed`: the prompts whose outcome the session knows, with their outcome words,
+    so a known outcome is never hidden;
+  - an `answer()` receipt whose `current` is filled only while presence still shows the runtime that
+    answered.
+  
+  A linked Keep planning note is counted in code points, as the desk counts it, so a note the desk
+  accepts is no longer cut off by the hook's own length check.
+  
+  Migration for readers of `@cotal-ai/owner-session` built on an earlier snapshot of this change: the
+  exported `PROMPT_STOPPED_LABEL` is removed, and the kept row's `why: "stopped"` is now `"replaced"`.
+  Use `PROMPT_REPLACED_LABEL` for the label, and test `why === "replaced"`. The field is
+  `promptsUnreachable` (not `promptsStopped`), and `stopped()` on `PromptList` is `unreachable()`.
+
 ## 0.214.0
 
 ### Minor Changes

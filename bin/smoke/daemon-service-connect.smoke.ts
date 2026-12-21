@@ -3055,7 +3055,8 @@ process.stdin.once('data', () => {
       const cli = async (...args: string[]) => {
         if (desktopSetupOnly && args[0] === "setup") {
           const shellPath = env.PATH!.split(":").filter(entry => entry.startsWith("/")).join(":");
-          for (const profile of [".bash_profile", ".zprofile", ".profile"]) writeFileSync(join(home, profile), `export PATH=${JSON.stringify(shellPath)}\n`, { mode: 0o600 });
+          // Setup reads PATH from an interactive login shell: bash reads .bash_profile, sh reads .profile, and zsh reads .zprofile and then .zshrc.
+          for (const profile of [".bash_profile", ".zprofile", ".zshrc", ".profile"]) writeFileSync(join(home, profile), `export PATH=${JSON.stringify(shellPath)}\n`, { mode: 0o600 });
           const child = spawn(process.execPath, [cliEntry, "daemon", "desktop"], { cwd: root, env: { ...env, PATH: "/usr/bin:/bin" }, stdio: ["pipe", "pipe", "pipe"], timeout: 180_000, killSignal: "SIGKILL" });
           let out = "", err = "";
           const progress: string[] = [];

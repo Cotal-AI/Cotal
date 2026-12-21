@@ -41,7 +41,10 @@ pub(crate) struct Run {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal { Unreadable, Unrecognized }
 
-const CODES: [&str; 8] = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install"];
+const CODES: [&str; 9] = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install", "busy"];
+/// The codes a failed run may carry: every code but the refusals opted-out, held and unresolved (rules 4 and 5). The worker's
+/// fail() records locked as install, so locked is never one.
+pub(crate) const FAILED_RUN_CODES: [&str; 6] = ["unsupported", "network", "metadata", "signature", "install", "busy"];
 
 impl Run {
     /// The file's own fields, each in its closed set (v8 §3).
@@ -82,9 +85,15 @@ impl Run {
             None => code.is_none(),
             // 5 and 9.
             Some("refused") => one_of(code.unwrap_or(""), &["opted-out", "held", "unresolved"]) && stage == "check" && changed == "no",
-            // 4, 5 and 7.
-            Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held", "unresolved"]))
-                && changed == (if stage == "install" { "maybe" } else { "no" }),
+            // 4, 5 and 7. busy is a lock refusal proven to have changed nothing, so it is always changed no; install at install
+            // may be changed no too, when the worker proved the package manager never started. A check never reaches the install
+            // command, so neither changed-no claim is a check's.
+            Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held", "unresolved"])) && match code {
+                Some("busy") => changed == "no" && self.mode != "check",
+                Some("install") if stage == "install" && changed == "no" => self.mode != "check",
+                Some("install") if stage == "install" => changed == "maybe",
+                _ => changed == (if stage == "install" { "maybe" } else { "no" }),
+            },
             // 8 and 12: installed at install, changed yes, after equal to the candidate; a check never installs.
             Some("installed") => code.is_none() && stage == "install" && changed == "yes" && self.mode != "check"
                 && self.installed_after.is_some() && self.installed_after == self.candidate,
@@ -113,9 +122,9 @@ impl Run {
         self.outcome.as_deref() == Some("installed") && self.installed_before.is_some() && self.installed_after.is_some()
     }
 
-    /// A run that has not ended, read against its own mode's unit (v8 §9): `query` is asked once, with that unit's name. Only
-    /// `activating` with this run's invocation id is in progress; a failed read is unknown; any other answer is dead, read by how
-    /// far the run got.
+    /// A run read against its own mode's unit (v8 §9): `query` is asked once, with that unit's name. Only `activating` with this
+    /// run's invocation id is in progress, whatever the run's file records; a failed read is unknown; any other answer is dead,
+    /// read by how far the run got.
     pub(crate) fn reconcile(&self, query: impl FnOnce(&str) -> UnitAnswer) -> Reconciled {
         let answer = query(&format!("cotal-package-update@{}.service", self.mode));
         match answer {
@@ -132,7 +141,7 @@ impl Run {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnitAnswer { Read { active_state: String, invocation_id: String }, Failed }
 
-/// A run that has not ended, reconciled against its unit (v8 §9, the shared `reconcile` cases).
+/// What a run's own unit says about it (v8 §9, the shared `reconcile` cases).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reconciled { InProgress, Unconfirmed, StoppedBeforeInstall, DidNotRun, Unknown }
 
@@ -243,7 +252,7 @@ pub(crate) fn read_runs(state: &Path) -> Result<Vec<Run>, Refusal> {
 mod tests {
     //! The shared contract, run through the reader the window uses. Every `parse` case of the fixture the CLI also grades is
     //! written as a run file and read by `read_run`, and its reading is compared with the case's expected one.
-    use super::{read_run, Refusal, UnitAnswer};
+    use super::{read_run, Refusal, UnitAnswer, CODES, FAILED_RUN_CODES};
     use std::{fs, path::PathBuf, sync::atomic::{AtomicUsize, Ordering}};
 
     const RESULT_CASES: &str = include_str!("../installers/linux-update/test/result-cases.json");
@@ -268,6 +277,16 @@ mod tests {
         fs::write(state.0.join("runs").join(name), bytes).unwrap();
         let run = name.strip_suffix(".json").unwrap_or(name);
         match read_run(&state.0, run) { Ok(_) => "valid", Err(Refusal::Unreadable) => "unreadable", Err(Refusal::Unrecognized) => "unrecognized" }
+    }
+
+    /// The codes a failed run may carry are the record's codes less the refusal-only ones, compared as sets.
+    #[test]
+    fn failed_run_codes_are_the_codes_less_the_refusal_only_ones() {
+        let want: std::collections::BTreeSet<&str> = CODES.iter().copied().filter(|code| !["opted-out", "held", "unresolved"].contains(code)).collect();
+        let got: std::collections::BTreeSet<&str> = FAILED_RUN_CODES.iter().copied().collect();
+        println!("{} failed-run codes of {}", got.len(), CODES.len());
+        assert_eq!(got, want);
+        assert_eq!(got.len(), FAILED_RUN_CODES.len(), "no code is listed twice");
     }
 
     #[test]

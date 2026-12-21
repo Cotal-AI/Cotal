@@ -854,6 +854,17 @@ try {
   const packedPkg = execFileSync("tar", ["xzf", cotalTgz, "-O", "package/package.json"], { env: cleanEnv, encoding: "utf8" });
   check("cotal-ai tarball has concrete dep versions (workspace: replaced)", !packedPkg.includes("workspace:"));
 
+  // The skill stacks ship once, in workspace, which both launchers use from the binary's runtime
+  // dependency closure. A `files` entry
+  // that drops the dot-directory would leave the Claude Code plugin path broken in a release that
+  // otherwise looks complete, so the packed tarball is read rather than the working tree.
+  const workspaceTgz = join(tgz, tarballs.find((f) => /^cotal-ai-workspace-\d/.test(f)) ?? "");
+  const workspaceListing = execFileSync("tar", ["tzf", workspaceTgz], { env: cleanEnv, encoding: "utf8" });
+  check("workspace tarball ships the coding stack's Claude Code plugin manifest",
+    workspaceListing.includes("package/stacks/coding/.claude-plugin/plugin.json"), workspaceTgz);
+  const stackSkills = workspaceListing.split("\n").filter((line) => /^package\/stacks\/coding\/skills\/cstack-[a-z-]+\/SKILL\.md$/.test(line));
+  check("workspace tarball ships all 17 coding stack skills", stackSkills.length === 17, stackSkills.length);
+
   // Every bundled payload must carry the umbrella's exact version — the reconcile stamps that version
   // as the generation, so a skewed payload would be installed and treated as current (F1). The prepack
   // asserts this too; the tarball is the last place to catch it before a customer install.
@@ -918,6 +929,9 @@ try {
   check("installed binary present", existsSync(packageBin));
   check("seeded-connectors present in the installed package", existsSync(join(prefix, "node_modules", "cotal-ai", "seeded-connectors")));
   check("single @cotal-ai/core hoisted in the prefix", existsSync(join(prefix, "node_modules", "@cotal-ai", "core")));
+  check("installed binary closure has the single coding stack bundle",
+    existsSync(join(prefix, "node_modules", "@cotal-ai", "workspace", "stacks", "coding", ".claude-plugin", "plugin.json")) &&
+    readdirSync(join(prefix, "node_modules", "@cotal-ai", "workspace", "stacks", "coding", "skills")).length === 17);
 
   console.log("seeding from the published layout …");
   const npmBin = join(prefix, "node_modules", ".bin", "cotal");

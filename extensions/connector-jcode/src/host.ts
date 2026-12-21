@@ -5,7 +5,6 @@ import { JcodeClient, launchInstance, type ApiEvent } from "@1jehuang/jcode-sdk"
 import { loadAgentFile, processRuntime, type PresenceCondition } from "@cotal-ai/core";
 import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type ShortSocketHome } from "./private-state.js";
 import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
-import { armDaemonCheck, beginStop, followSteerHold, seatBusy } from "./session-steer-host.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
 import { jcodeForkSource } from "./fork-source.js";
@@ -67,8 +66,6 @@ import {
   noCotalEnv,
 } from "./host-support.js";
 import { createHostTurns, type HostTurnState } from "./host-turns.js";
-import { acceptedKey, promoteAccepted, settleNative } from "./turn-ledgers.js";
-import { SoftHandovers } from "./soft-handover.js";
 import { jcodeCommands } from "./commands.js";
 export {
   BRIDGE_RECOVERY_WINDOW_MS,
@@ -220,7 +217,6 @@ export async function runJcodeHost(): Promise<void> {
   hostState.sessionId = undefined;
   hostState.driving = false;
   hostState.hostRun = false;
-  hostState.hostTurnOpen = false;
   hostState.turnActive = false;
   hostState.briefed = false;
   hostState.initialized = false;
@@ -232,7 +228,6 @@ export async function runJcodeHost(): Promise<void> {
    *  finishes cleanly. A soft_interrupt `ok` proves the live recipient session queued the text; it
    *  does not prove the model consumed it yet, so the turn boundary remains the sole ack site. */
   hostState.surfacedIds = [];
-  hostState.native = { ids: [] }; // what a native turn took in, settled by that turn's own end
   /** Plain sends written on the host's connection. Jcode reports a busy refusal as a session error
    *  with no request id, and that error also ends the run already in flight. A run can attribute
    *  the refusal to its own send only when no later plain send was written. */
@@ -240,9 +235,11 @@ export async function runJcodeHost(): Promise<void> {
   // A client-only recovery leaves accepted work owned by the same native session.
   // In particular an old run() rejecting on client close must not discard that ledger.
   hostState.nativeTreePreserved = false;
-  const handovers = new SoftHandovers(hostState);
-  // At a turn's end, what Jcode named no turn for is cancelled by id and released.
-  const releaseUnansweredSteers = (): void => handovers.cancelUnnamed(hostState.client, hostState.sessionId);
+  const unansweredSteers = new Set<() => void>();
+  const releaseUnansweredSteers = (): void => {
+    for (const release of unansweredSteers) release();
+    unansweredSteers.clear();
+  };
   /**
    * Serialises everything that can make this session emit `message_accepted`.
    *
@@ -411,7 +408,10 @@ export async function runJcodeHost(): Promise<void> {
    *  the same key again. `drainInboxDeliveries` is what consumes this list at the boundary, so a
    *  duplicate key is a duplicate ack of one delivery. The reservation fix stops the two paths from
    *  both owning an item, and this makes the ledger unable to represent the error regardless. */
-  const promoteToSurfaced = (keys: string[]): void => promoteAccepted(hostState, keys);
+  const promoteToSurfaced = (keys: string[]): void => {
+    const known = new Set(hostState.surfacedIds);
+    for (const key of keys) if (!known.has(key)) hostState.surfacedIds.push(key);
+  };
   /** Reserve a batch for the duration of one handover, returning its release. Idempotent per key:
    *  a key already reserved by another path is not selected, so double reservation cannot arise. */
   const reserveForHandover = (keys: string[]): (() => void) | undefined => {
@@ -429,7 +429,7 @@ export async function runJcodeHost(): Promise<void> {
       if (!heldReservations.delete(batch)) return;
       // Accepted keys transfer this hold to the containing turn's ledger. A failed handover
       // releases its keys without acknowledging them, so the broker can redeliver.
-      agent.releaseInFlight([...batch].filter((key) => !acceptedKey(hostState, key)));
+      agent.releaseInFlight([...batch].filter((key) => !hostState.surfacedIds.includes(key)));
       // Delete only what no OTHER live handover also holds, so releasing one batch cannot unreserve
       // a key another in-flight handover is still relying on.
       const stillHeld = new Set<string>();
@@ -504,7 +504,7 @@ export async function runJcodeHost(): Promise<void> {
     for (const listener of sdkExitListeners) process.removeListener("exit", listener);
     if (sdkExitListeners.length !== 1)
       throw new Error(`jcode connector: expected one SDK instance exit hook, found ${sdkExitListeners.length} — refusing unsafe lifecycle ownership`);
-    launchIdentity = armDaemonCheck(hostState, join(socketHome.jcodeHome, "run", "jcode.sock"), captureProcessIdentity(hostState.instance.process.pid!), launchBound.value);
+    launchIdentity = captureProcessIdentity(hostState.instance.process.pid!);
     bridgeStderr = "";
     hostState.instance.process.stderr?.on("data", (chunk: Buffer | string) => {
       bridgeStderr += String(chunk);
@@ -555,7 +555,7 @@ export async function runJcodeHost(): Promise<void> {
 
   const shutdown = async (code = 0, signal?: "SIGINT" | "SIGTERM" | "SIGHUP"): Promise<void> => {
     if (hostState.stopping) return;
-    await beginStop(hostState);
+    hostState.stopping = true;
     // The private tree goes first for every seat, right after the TUI that would restart it. A
     // runtime stop SIGTERMs the seat and SIGKILLs it after a short grace, and the event drain or the
     // broker close can use that whole grace. What this misses, its manager's retireAfterExit finds.
@@ -569,8 +569,6 @@ export async function runJcodeHost(): Promise<void> {
     }
     agent.releaseInFlight(hostState.surfacedIds);
     hostState.surfacedIds = [];
-    settleNative(hostState, agent, "release");
-    handovers.releaseAll();
     for (const batch of heldReservations) agent.releaseInFlight([...batch]);
     heldReservations.clear();
     eventWaitStop.abort();
@@ -631,10 +629,10 @@ export async function runJcodeHost(): Promise<void> {
   };
   const BRIDGE_RECOVERY_RETRY_MS = 1_000;
   const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-  // pendingKickoff is cleared at its run() and comes back only when Jcode refuses that send as busy,
-  // which also marks the session busy, so that turn's end drives it. The error-retry timer therefore
-  // never owns kickoff liveness; idle and bridge recovery below are the reachable pre-dispatch triggers.
-  const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.parkedPrompt !== undefined || hostState.pendingMentionWake !== undefined || agent.pendingWake() > 0 || hostState.wakeQueued || agent.queuedCommands > 0;
+  // pendingKickoff implies consecutiveFailures === 0: it is cleared before the only run() that can
+  // increment failures and is never re-armed. The error-retry timer therefore never owns kickoff
+  // liveness; idle and bridge recovery below are the reachable pre-dispatch triggers.
+  const hasDriveWork = (): boolean => hostState.pendingKickoff !== undefined || hostState.pendingMentionWake !== undefined || agent.pendingWake() > 0 || hostState.wakeQueued || agent.queuedCommands > 0;
 
   /** Re-drive after a growing delay, at most one timer in flight, never while shutting down. */
   const scheduleErrorRetry = (): void => {
@@ -658,7 +656,7 @@ export async function runJcodeHost(): Promise<void> {
     errorRetryTimer.unref?.();
   };
 
-  const sessionBusy = (): boolean => seatBusy(hostState);
+  const sessionBusy = (): boolean => hostState.driving || hostState.turnActive;
 
   const publishInboundHealth = (): void => {
     // Keys only: a health line shows no body, so it must not ask for a role request's take.
@@ -683,8 +681,8 @@ export async function runJcodeHost(): Promise<void> {
   /** Commit ids the live session already accepted when the host does not own `run()`. A Cotal-owned
    *  `drive()` still commits only in its own try path, so a TUI-owned turn cannot ack that batch. */
   const commitSteeredIfHostIdle = async (): Promise<void> => {
+    if (hostState.driving) return;
     await hostState.steerSettled;
-    // A native turn's own deliveries were settled at its turn_done.
     if (hostState.driving || !hostState.surfacedIds.length) return;
     const committed = hostState.surfacedIds;
     hostState.surfacedIds = [];
@@ -695,17 +693,18 @@ export async function runJcodeHost(): Promise<void> {
 
   const finishHostIdleTurn = async (): Promise<void> => {
     await hostState.steerSettled;
+    if (!sessionBusy()) releaseUnansweredSteers();
     await commitSteeredIfHostIdle();
     if (!sessionBusy() && !hostState.reconnecting && hasDriveWork()) void drive();
   };
 
-  const { drive, runOwnerTurn: ownerTurn, steerPending, armQueueFallback, watchClient, turnBusy } = createHostTurns(hostState, {
+  const { drive, runOwnerTurn: ownerTurn, steerPending, armQueueFallback, watchClient } = createHostTurns(hostState, {
     agent,
     events,
     deltaStream,
     closeEventRun,
     ensureEventsBound,
-    handovers,
+    unansweredSteers,
     releaseUnansweredSteers,
     oweAcceptanceDebt,
     withExclusiveDispatch,
@@ -729,9 +728,9 @@ export async function runJcodeHost(): Promise<void> {
     finishHostIdleTurn,
   });
   runOwnerTurn = ownerTurn;
-  switchReleased = followSteerHold(hostState, publishInboundHealth, () => {
+  switchReleased = () => {
     if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
-  });
+  };
 
   // A run turn arriving on a quiet seat has no "incoming" item to ride — the intake poll asks
   // for a wake instead. drive()'s own head guards re-entry and a busy session.
@@ -773,7 +772,7 @@ export async function runJcodeHost(): Promise<void> {
     armQueueFallback();
     const directed = item.kind !== "channel" || item.mentionsMe;
     if (sessionBusy()) {
-      if (directed && turnBusy()) void steerPending();
+      if (directed) void steerPending();
       publishInboundHealth();
       return;
     }
@@ -790,7 +789,7 @@ export async function runJcodeHost(): Promise<void> {
     directory: realpathSync(cwd),
     home,
     state: () => ({
-      busy: hostState.stopping || hostState.reconnecting || !hostState.initialized || sessionBusy(),
+      busy: hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive,
       viewer: hostState.tui !== undefined,
       sessionId: hostState.sessionId,
     }),

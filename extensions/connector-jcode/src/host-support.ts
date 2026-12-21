@@ -42,9 +42,9 @@ export const RUN_ACCEPT_WINDOW_MS = 10_000;
 export const BRIDGE_RECOVERY_WINDOW_MS = 60_000;
 
 /** The SDK names the bridge crate. Read the selected Jcode release from the launched binary. */
-export function probeJcodeRelease(binary: string, remaining?: number, env: NodeJS.ProcessEnv = {}): Promise<string | undefined> {
+export function probeJcodeRelease(binary: string, remaining?: number): Promise<string | undefined> {
   return new Promise((resolve) => execFile(binary, ["--version"], {
-    env: { ...noCotalEnv(), ...env, JCODE_NO_AUTO_UPDATE: "1" }, timeout: Math.min(2_000, remaining ?? 2_000), maxBuffer: 4096, windowsHide: true,
+    env: { ...noCotalEnv(), JCODE_NO_AUTO_UPDATE: "1" }, timeout: Math.min(2_000, remaining ?? 2_000), maxBuffer: 4096, windowsHide: true,
   }, (error, stdout) => resolve(error ? undefined : /^jcode v(\d+\.\d+\.\d+)(?: \([0-9a-f]+\))?$/.exec(stdout.trim())?.[1])));
 }
 

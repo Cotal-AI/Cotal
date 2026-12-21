@@ -3,23 +3,21 @@
 use crate::{update_receipt::Receipt, update_view::UpdateView};
 use std::time::SystemTime;
 
-pub(crate) const UNSUPPORTED: &str = "Automatic updates aren't available on this Linux system.";
-
-pub(crate) fn setup_reason(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<&'static str> {
-    support_reason(format, exists).or_else(|| {
-        (!state_dir).then_some("Automatic updates aren't available because Cotal's updater setup is incomplete.")
-    })
-}
-
-fn support_reason(format: Option<&str>, exists: impl Fn(&str) -> bool) -> Option<&'static str> {
-    support_word(format, exists).map(|word| match word {
-        "image-based" => "Automatic updates aren't available on this image-based Linux system.",
-        "no-systemd" => "Automatic updates need systemd on this Linux system.",
-        "no-polkit" => "Automatic updates need the system authorization service on this Linux system.",
-        "no-apt" => "Automatic updates need APT on this Linux system.",
-        "no-dnf" => "Automatic updates need DNF on this Linux system.",
-        _ => "Automatic updates aren't available because Cotal couldn't identify its Linux package format.",
-    })
+/// The view `snapshot` returns before reading any record: unsupported, carrying the word of the first check `support_word` fails
+/// (an image-based system, or a missing prerequisite); setup-incomplete when every check passes and `state_dir` is false; None
+/// otherwise.
+pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<UpdateView> {
+    let mut view = UpdateView::disabled();
+    view.reason = None;
+    if let Some(word) = support_word(format, exists) {
+        view.phase = "unsupported";
+        view.reason = Some(word.into());
+    } else if !state_dir {
+        view.phase = "setup-incomplete";
+    } else {
+        return None;
+    }
+    Some(view)
 }
 
 /// What this machine lacks for the updater, as one of the closed unsupported reasons, or None when it has everything.
@@ -35,8 +33,15 @@ pub(crate) fn support_word(format: Option<&str>, exists: impl Fn(&str) -> bool) 
     }
 }
 
-/// What the worker's receipt means for a window running `current`. `job_running` is asked only for a receipt left at installing.
-pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce() -> bool) -> UpdateView {
+/// The reasons the worker writes into a legacy failed receipt: package-update's `fail` passes its word to `receipt failed`, and
+/// these are the words its callers pass. interrupted, unreadable-result and refused are never written there: only the reader
+/// makes them. busy is left out even if the worker writes it there: it claims nothing changed, which only a run file's
+/// changed field can prove.
+pub(crate) const LEGACY_FAILURE_REASONS: [&str; 6] = ["signature", "locked", "metadata", "unsupported", "network", "install"];
+
+/// What the worker's receipt means for a window running `current`. `words` are the failure words this receipt may send.
+/// `job_running` is asked only for a receipt left at installing.
+pub(crate) fn decide(current: &str, receipt: Receipt, words: &[&str], job_running: impl FnOnce() -> bool) -> UpdateView {
     let mut view = UpdateView::disabled();
     view.reason = None;
     view.phase = "idle";
@@ -54,25 +59,23 @@ pub(crate) fn decide(current: &str, receipt: Receipt, job_running: impl FnOnce()
                 view.version = Some(receipt.target);
             } else {
                 view.phase = "failed";
-                view.reason = Some("The automatic update was interrupted.".into());
+                view.reason = Some("interrupted".into());
             }
         }
         _ => {
+            // A reason the worker writes into a receipt is sent as it is, and the window holds the only list of words it shows.
+            // Any other stored reason is sent as none, which the window refuses, so a file cannot assert a reader's own word.
+            // The caller names the words it may send: a legacy receipt's are LEGACY_FAILURE_REASONS, and a run file's are the codes
+            // a failed run may carry.
             view.phase = "failed";
-            view.reason = Some(match reason {
-                "signature" => "The update signature could not be verified. No update was installed.",
-                "locked" => "Another software update is running.",
-                "network" => "Cotal couldn't reach the update repository.",
-                "unsupported" => UNSUPPORTED,
-                _ => "Cotal couldn't install the automatic update.",
-            }.into());
+            view.reason = receipt.reason.as_deref().filter(|reason| words.contains(reason)).map(Into::into);
         }
     }
     view
 }
 
 /// Whether a check the person asked for is skipped, by the phase before it.
-pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsupported") }
+pub fn check_skips(phase: &str) -> bool { matches!(phase, "unconfigured" | "unsupported" | "setup-incomplete") }
 
 pub enum ApplyAction { Nothing, Install }
 
@@ -184,7 +187,7 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, policy_word, prompts, request_word, schedule_word, support_reason, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
+    use super::{apply_action, available_on_disk, check_result, check_skips, apply_request, decide, install_mode, LEGACY_FAILURE_REASONS, policy_word, prompts, request_word, schedule_word, support_word, timer_schedules_updates, Policy, RequestError, Schedule, StatRead, ApplyAction, SystemTime, UpdateView};
     use crate::update_receipt::Receipt;
 
     #[test]
@@ -215,25 +218,24 @@ mod tests {
     fn reports_each_missing_package_updater_prerequisite() {
         let files = ["/run/systemd/system", "/usr/bin/systemctl", "/usr/libexec/polkitd", "/usr/bin/apt-get", "/usr/bin/dnf"];
         for (format, absent, expected) in [
-            (Some("deb"), "/run/systemd/system", "systemd"),
-            (Some("rpm"), "/usr/bin/systemctl", "systemd"),
-            (Some("deb"), "/usr/libexec/polkitd", "authorization service"),
-            (Some("deb"), "/usr/bin/apt-get", "APT"),
-            (Some("rpm"), "/usr/bin/dnf", "DNF"),
-            (None, "", "package format"),
-            (Some("other"), "", "package format"),
+            (Some("deb"), "/run/systemd/system", "no-systemd"),
+            (Some("rpm"), "/usr/bin/systemctl", "no-systemd"),
+            (Some("deb"), "/usr/libexec/polkitd", "no-polkit"),
+            (Some("deb"), "/usr/bin/apt-get", "no-apt"),
+            (Some("rpm"), "/usr/bin/dnf", "no-dnf"),
+            (None, "", "unknown-format"),
+            (Some("other"), "", "unknown-format"),
         ] {
-            let reason = support_reason(format, |p| files.contains(&p) && p != absent).unwrap();
-            assert!(reason.contains(expected), "{reason}");
+            assert_eq!(support_word(format, |p| files.contains(&p) && p != absent), Some(expected), "{absent}");
         }
-        assert!(support_reason(Some("rpm"), |_| true).unwrap().contains("image-based"));
-        assert_eq!(support_reason(Some("deb"), |p| files.contains(&p)), None);
-        assert_eq!(support_reason(Some("rpm"), |p| files.contains(&p)), None);
+        assert_eq!(support_word(Some("rpm"), |_| true), Some("image-based"));
+        assert_eq!(support_word(Some("deb"), |p| files.contains(&p)), None);
+        assert_eq!(support_word(Some("rpm"), |p| files.contains(&p)), None);
     }
 
     #[test]
     fn check_now_checks_when_a_newer_version_is_installed() {
-        assert!(check_skips("unconfigured") && check_skips("unsupported"), "control: nothing to check without the updater");
+        assert!(check_skips("unconfigured") && check_skips("unsupported") && check_skips("setup-incomplete"), "control: nothing to check without the updater");
         assert!(!check_skips("ready"), "a window older than the installed package still checks for a newer release");
     }
 
@@ -280,7 +282,7 @@ mod tests {
         for reason in ["signature", "network"] { cases.push((a, z, z, "failed", Some(reason), "failed", None)); }
         assert_eq!(cases.len(), 20);
         let wrong: Vec<String> = cases.iter().filter_map(|&(window, from, target, phase, reason, want, version)| {
-            let view = decide(window, receipt(from, target, phase, reason), || true);
+            let view = decide(window, receipt(from, target, phase, reason), &LEGACY_FAILURE_REASONS, || true);
             (view.phase != want || view.version.as_deref() != version).then(|| format!(
                 "window {window}, {from}->{target} {phase} {reason:?}: {} {:?}, expected {want} {version:?}", view.phase, view.version))
         }).collect();

@@ -58,6 +58,7 @@ import {
   materializeSecretToFile,
   mergeLaunchOptions,
   parseLaunchModes,
+  resolveSkillStacks,
   parseLaunchOptions,
   preflightOrThrow,
   provenance,
@@ -728,7 +729,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   const launchOpts: LaunchOpts = {
     ...(connector.name === "codex" ? resolvedWindowsCodex() : {}),
     space, name, role, servers: server, configPath: path,
-    model, variant, modes, launchOptions, subscribe, allowSubscribe, allowPublish,
+    model, variant, modes, stacks: resolveSkillStacks(connector.name, def.stacks), launchOptions, subscribe, allowSubscribe, allowPublish,
     endpoints: copyPersonaEndpoints(def.endpoints) ?? [], prompt: values.prompt,
     resume: values.resume, events: launchEvents, eventPayloads, eventsRequired,
     mcpServers, mcpServersExclusive: shareTools !== undefined, envAllow,

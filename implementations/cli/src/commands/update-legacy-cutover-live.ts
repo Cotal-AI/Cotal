@@ -15,7 +15,6 @@ import {
   assertRecordIdentity,
   authDir,
   BOUNDARY_HOLD_LOG,
-  brokerAddressKey,
   createBoundaryHoldLoop,
   DELIVERY_PROCESS,
   findMesh,
@@ -25,6 +24,7 @@ import {
   NATS_PIDFILE,
   readMaintenanceJournal,
   readNatsInfoGreeting,
+  readPidfile,
   resolveControlTarget,
   verifyIdentityPin,
   localProcessPath,
@@ -40,12 +40,14 @@ import { cliControl } from "../lib/control.js";
 import { ensureDelivery } from "../lib/delivery-proc.js";
 import { processRecorded, stopLocalProcess } from "../lib/local-process-stop.js";
 import { clearManagerArtifacts, MANAGER_PROCESS, startManagerDetached } from "../lib/manager-proc.js";
-import { serviceDefinitionStore } from "../lib/service-definitions.js";
-import { serviceInstances, serviceInstanceStore } from "../lib/service-instances.js";
+import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
+import { serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { prepareNativeServiceStop, startProcessService, stopProcessService } from "../lib/service-process.js";
 import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
-import { localUpdateManagers, type OwnUpdateManager, type UpdateManager } from "../lib/update-managers.js";
+import { type OwnUpdateManager } from "../lib/update-managers.js";
+import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
+import { stackDeliveryMember } from "./update-delivery-repair.js";
 import {
   LEGACY_BOUNDARY_CUTOVER_CAP_MS,
   legacyStayLine,
@@ -56,30 +58,10 @@ import {
 } from "./update-legacy-cutover.js";
 import { verifyGlobalEntry } from "./update-process.js";
 
-function isOwnManager(manager: UpdateManager): manager is OwnUpdateManager {
-  return manager.ownership !== "foreign";
-}
-
-function selectOwnManagers(target: Record<string, unknown>): OwnUpdateManager[] {
-  let observed: UpdateManager[];
-  try {
-    observed = localUpdateManagers(target);
-  } catch {
-    return [];
-  }
-  return observed.filter((m): m is OwnUpdateManager => {
-    if (!isOwnManager(m)) return false;
-    if (typeof target.space === "string" && m.space !== target.space) return false;
-    if (typeof target.server === "string" && brokerAddressKey(m.server) !== brokerAddressKey(target.server)) return false;
-    if (typeof target.on === "string" && m.instanceId !== target.on) return false;
-    return true;
-  });
-}
-
 /** Whether at least one same-home local legacy Manager is registered and eligible for CLI cutover. */
 export async function hasEligibleLocalLegacyCutover(target: Record<string, unknown>): Promise<boolean> {
   if (typeof target.creds === "string") return false;
-  const own = selectOwnManagers(target);
+  const own = (await selectUpdateManagers(target)).managers;
   for (const m of own) {
     try {
       if (readMaintenanceJournal(m.root) !== undefined) continue;
@@ -306,6 +288,28 @@ async function waitForCandidateManagerReady(
   }
 }
 
+/** The stack's delivery member, when this folder is in the one state the controller stop and start
+ *  handle: {@link stackDeliveryMember} accepts it with its process observed running, and the plain
+ *  delivery record is absent or names that same process. Undefined in every other state, which
+ *  keeps the local-process path unchanged. It throws nothing of its own.
+ *
+ *  The definition check inside `stackDeliveryMember` is what keeps a definition that merely sits
+ *  under the stack-delivery name from being stopped and started as this stack's daemon.
+ *
+ *  This builds no refusal of its own. It does read records, and a read that cannot be decoded
+ *  throws: the cut's caller already reads this folder's journal before the cut starts, so an
+ *  unreadable one has failed before the fence is reached, and nothing here catches that. */
+function healthyDeliveryMember(
+  root: string,
+  space: string,
+): { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot } | undefined {
+  const member = stackDeliveryMember(root, space, (state) => state === "running");
+  if (!member) return undefined;
+  const recorded = readPidfile(localProcessPath(DELIVERY_PROCESS.pidFile, { root, space }));
+  if (recorded !== undefined && recorded !== String(member.instance.record.value.process?.pid)) return undefined;
+  return member;
+}
+
 /** Build live cutover collaborators for one local legacy Manager instance. */
 export function buildLiveCutoverDeps(
   manager: OwnUpdateManager,
@@ -351,6 +355,13 @@ export function buildLiveCutoverDeps(
       return state === "idle" || state === "ready" || state === "exited";
     },
     fenceDelivery: async () => {
+      // The stack's delivery member is stopped and started through the service controller, so its
+      // record keeps naming the process that serves. Every other state takes the path below.
+      const member = healthyDeliveryMember(manager.root, manager.space);
+      if (member) {
+        await stopProcessService(member.definition, member.instance);
+        return async () => { await startProcessService(member.definition, { instance: member.instance.name }); };
+      }
       const ctx = { root: manager.root, space: manager.space };
       if (!processRecorded(DELIVERY_PROCESS, ctx)) return async () => {};
       await stopLocalProcess(DELIVERY_PROCESS, ctx);
@@ -444,7 +455,7 @@ export async function cutoverLocalLegacyManagers(
   // observe, and why the update is not a success whatever else it did. Every other outcome keeps the
   // result this function had.
   let ok = true;
-  const own = selectOwnManagers(target);
+  const own = (await selectUpdateManagers(target)).managers;
   for (const manager of own) {
     const controlTarget = await resolveControlTarget(
       { space: manager.space, server: manager.server },

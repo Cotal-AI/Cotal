@@ -348,6 +348,16 @@ test("Linux failed renders each reason word's sentence with no retry suffix and 
   }
 });
 
+test("Linux failed busy says another software update was running, with no administrator install and Check now", async () => {
+  const view = renderLinux({ phase: "failed", reason: "busy" });
+  assert.equal(view.text, resultFailureSentence("busy"));
+  assert.equal(view.state, "failed");
+  assert.doesNotMatch(view.text, /`|cotal update/);
+  const state = { phase: "failed", reason: "busy" } as AppUpdate;
+  assert.equal((await resolveAction())(state), undefined, "busy offers no administrator install");
+  assert.equal(linuxNeedsCheckAgain(state, "on", false), false, "the button stays Check now");
+});
+
 test("Linux failed unsupported is the proven pre-start sentence with no retry suffix", () => {
   const view = renderLinux({ phase: "failed", reason: "unsupported" });
   assert.equal(view.text, resultFailureSentence("unsupported"));

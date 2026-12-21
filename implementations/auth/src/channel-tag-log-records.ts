@@ -161,6 +161,7 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
   event: RequestLogEvent, position: number, id: string, previousId: string | undefined, digest: string) {
   if (event.kind === "genesis") return !previous && position === 1 && next.registrations && Object.keys(next.registrations).length === 0
     && (next as RegistrationHead & { policyVersion?: unknown }).policyVersion === 1 && liveFloor(next) !== undefined
+    && !Object.hasOwn(next, "owners") && !Object.hasOwn(next, "cut")
     && next.fence === 0 && next.auditSeq === undefined && Number.isSafeInteger(next.capacity) && next.capacity! >= 0;
   if (!previous || !previousId) return false;
   if (event.kind === "control") return validateControl(previous, next);

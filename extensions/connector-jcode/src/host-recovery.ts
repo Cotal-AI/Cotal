@@ -4,76 +4,30 @@
  */
 import { type JcodeClient } from "@1jehuang/jcode-sdk";
 import { type InboxItem } from "@cotal-ai/connector-core";
-import { connectSteerClient, onAttachReply } from "./steer-replies.js";
+import { connectSteerClient } from "./steer-replies.js";
 import { writeJcodeDiagnostic } from "./startup-diagnostics.js";
 import { BRIDGE_RECOVERY_WINDOW_MS, permanentBridgeRecoveryFailure } from "./host-support.js";
 import type { HostTurnDeps, HostTurnState } from "./host-turns.js";
-import type { SoftHandovers } from "./soft-handover.js";
-import { settleNative } from "./turn-ledgers.js";
-import { closeUnseenNativeTurn } from "./turn-events.js";
 
 /** What bridge recovery reads from createHostTurns: host deps plus three of its sibling closures. */
-export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "closeEventRun" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "handovers" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
+export type BridgeRecoveryDeps = Pick<HostTurnDeps, "agent" | "BRIDGE_RECOVERY_RETRY_MS" | "hasDriveWork" | "heldReservations" | "launchPrivateJcode" | "publishInboundHealth" | "releaseUnansweredSteers" | "shutdown" | "sleep" | "stopPrivateJcode"> & {
   drive: () => Promise<void>;
   unservedAutomatic: () => InboxItem[];
   watchClient: (connected: JcodeClient) => void;
 };
 
-/** A connector line that ends the seat, naming the last turn error while no turn has succeeded
- *  since it. Put that error before the recovery error so it remains visible if the manager cuts
- *  the end of the line. */
-const endingLineOf = (lastTurnError: string | undefined, reason: string, recoveryError?: string): string =>
-  lastTurnError === undefined
-    ? `[cotal-jcode] ${reason}${recoveryError === undefined ? "" : `: ${recoveryError}`}\n`
-    : `[cotal-jcode] ${reason}; last turn error: ${lastTurnError}` +
-      `${recoveryError === undefined ? "" : `; recovery error: ${recoveryError}`}\n`;
-
-/** Attach `client` to the host session within `deadline`. `newer` says whether the turn watcher
- *  applied a native busy or idle change from a frame read after the `attached` reply, which the SDK
- *  can deliver in the same read before this await resumes. The snapshot supersedes what a frame
- *  before the reply set, so that frame's native turn is cleared at the reply: a phase after it then
- *  counts as newer activity. Deliveries an injection named before the reply are released at the
- *  reply, before any later frame, or when the attach fails. */
-async function attachWithin(client: JcodeClient, hostState: HostTurnState, handovers: SoftHandovers, deadline: number): Promise<{ status: string; newer: boolean }> {
-  let atReply: number | undefined;
-  handovers.attaching();
-  const disarm = onAttachReply(client, () => {
-    handovers.attachReplied();
-    atReply = hostState.nativeStateChanges ?? 0;
-    hostState.nativeTurn = false;
-  });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const attached = await Promise.race([
-      client.attachSession(hostState.sessionId!),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("jcode connector: recovery attach exceeded its bounded window")), Math.max(1, deadline - Date.now()));
-      }),
-    ]);
-    handovers.attachReplied();
-    return { status: attached.status, newer: atReply !== undefined && (hostState.nativeStateChanges ?? 0) !== atReply };
-  } finally {
-    disarm();
-    handovers.attachReplied();
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-/** A same-session attach whose snapshot is idle, with no newer frame, is a terminal boundary the lost
- *  connection could not show: a native turn still open at the loss ended unseen, and an id answered
- *  `not_queued` that no injection named is in no turn. Both are settled before any work is redriven,
- *  as the turn watcher settles an unseen end. A busy snapshot keeps them: the bridge tracks that turn
- *  again from the snapshot (translate.rs:1730-1735), so its turn_done reaches the new connection. */
-function settleIdleReattach(hostState: HostTurnState, deps: Pick<BridgeRecoveryDeps, "agent" | "closeEventRun" | "handovers">, nativeOpen: boolean): void {
-  if (nativeOpen) closeUnseenNativeTurn(hostState, deps);
-  deps.handovers.terminal();
-}
-
 /** Create the bridge recovery of one host session over its shared state. */
 export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecoveryDeps) {
-  const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, handovers, releaseUnansweredSteers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
+  const { agent, BRIDGE_RECOVERY_RETRY_MS, hasDriveWork, heldReservations, launchPrivateJcode, publishInboundHealth, releaseUnansweredSteers, shutdown, sleep, stopPrivateJcode, drive, unservedAutomatic, watchClient } = deps;
 
-  const endingLine = (reason: string, recoveryError?: string): string => endingLineOf(hostState.lastTurnError, reason, recoveryError);
+  /** A connector line that ends the seat, naming the last turn error while no turn has succeeded
+   *  since it. Put that error before the recovery error so it remains visible if the manager cuts
+   *  the end of the line. */
+  const endingLine = (reason: string, recoveryError?: string): string =>
+    hostState.lastTurnError === undefined
+      ? `[cotal-jcode] ${reason}${recoveryError === undefined ? "" : `: ${recoveryError}`}\n`
+      : `[cotal-jcode] ${reason}; last turn error: ${hostState.lastTurnError}` +
+        `${recoveryError === undefined ? "" : `; recovery error: ${recoveryError}`}\n`;
 
   /**
    * A provider stall can take down Jcode's bridge while leaving the private session and its inbox
@@ -101,31 +55,25 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
     }
     hostState.bridgeRecoveryUsed = true;
     hostState.reconnecting = true;
-    hostState.sessionSteerChanged?.();
-    // A native turn still open at the loss: its turn_done can only reach the lost connection.
-    const nativeOpen = hostState.nativeTurn === true || hostState.native.ids.length > 0;
-    hostState.turnActive = hostState.nativeTurn = false;
+    hostState.turnActive = false;
     hostState.driving = false;
     hostState.nativeTreePreserved = preserveInstance;
-    // A kept daemon keeps its queue, so its handovers stay open and are cancelled by id on the new
-    // connection. A replaced daemon took its queue with it.
-    if (!preserveInstance) handovers.releaseAll();
-    const kept = handovers.heldKeys();
+    releaseUnansweredSteers();
     if (!preserveInstance) {
       agent.releaseInFlight(hostState.surfacedIds);
       hostState.surfacedIds = []; // a new tree redrives the durable batch, unlike a client-only replacement
-      settleNative(hostState, agent, "release");
     }
-    // The replacement redrives the durable batch, so reservations held against the lost bridge must
-    // not keep those items unselectable on the new one. The exception is a batch an open handover
-    // still holds on a kept daemon: its words may still be in that daemon's queue, so it stays
-    // reserved until an injection names it or the cancel on the new connection releases it.
-    for (const batch of [...heldReservations]) {
-      if ([...batch].every((key) => kept.has(key))) continue;
-      agent.releaseInFlight([...batch]);
-      heldReservations.delete(batch);
-    }
-    hostState.reservedIds = new Set([...heldReservations].flatMap((batch) => [...batch]));
+    // Same reasoning: the replacement redrives the durable batch, so reservations held against the
+    // lost bridge must not keep those items unselectable on the new one.
+    //
+    // This one IS a true wholesale wipe, unlike the new-turn boundary, and the difference is the
+    // point. Here the bridge itself is gone, so every outstanding handover is dead by definition:
+    // each one's own release checks `client !== current` and returns without promoting, so nothing
+    // is in flight that could still land. At the new-turn boundary the bridge is alive and the
+    // handover may still be awaiting acceptance, which is why that site re-derives instead.
+    for (const batch of heldReservations) agent.releaseInFlight([...batch]);
+    heldReservations.clear();
+    hostState.reservedIds = new Set();
     void agent.setStatus("waiting").catch(() => {});
     let lastError: unknown;
     const deadline = Date.now() + BRIDGE_RECOVERY_WINDOW_MS;
@@ -148,12 +96,20 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           replacement = preserveInstance
             ? await connectSteerClient(hostState.instance!.socketPath, Math.max(1, deadline - Date.now()))
             : await launchPrivateJcode(deadline);
-          // Watched before attach_session is sent: Jcode can name a handover's injection in the same
-          // read as the `attached` reply, before the attach's continuation runs. `reconnecting` still
-          // holds every drive off it until the attach succeeds.
+          const attachRemaining = Math.max(1, deadline - Date.now());
+          let attachDeadline: ReturnType<typeof setTimeout> | undefined;
+          let attached: Awaited<ReturnType<JcodeClient["attachSession"]>>;
+          try {
+            attached = await Promise.race([
+              replacement.attachSession(hostState.sessionId),
+              new Promise<never>((_, reject) => {
+                attachDeadline = setTimeout(() => reject(new Error("jcode connector: recovery attach exceeded its bounded window")), attachRemaining);
+              }),
+            ]);
+          } finally {
+            if (attachDeadline !== undefined) clearTimeout(attachDeadline);
+          }
           hostState.client = replacement;
-          watchClient(replacement);
-          const attached = await attachWithin(replacement, hostState, handovers, deadline);
           // A new connection cannot deliver an event for a request made on the old one, so whatever
           // lapsed sends were still outstanding there can no longer emit into this session's
           // listeners. That is the only boundary in this protocol that genuinely restores
@@ -167,17 +123,15 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
           hostState.deferralStartedAt = undefined;
           hostState.deferralAnnounced = false;
           hostState.queuedTurnTierStopped = false;
-          // Do not redrive into a TUI turn that is still running. The snapshot is the session's state as
-          // of the reply; a native change the watcher read after the reply is newer and stands.
-          if (preserveInstance && !attached.newer) hostState.turnActive = hostState.nativeTurn = attached.status !== "idle";
-          if (preserveInstance && !attached.newer && attached.status === "idle") settleIdleReattach(hostState, deps, nativeOpen);
-          if (handovers.pending) { handovers.cancelLost(); releaseUnansweredSteers(); }
+          watchClient(replacement);
+          // The initial native state event can arrive before watchClient is installed.
+          // Do not redrive into a TUI turn that is still running.
+          if (preserveInstance) hostState.turnActive = attached.status !== "idle";
           writeJcodeDiagnostic(`[cotal-jcode] recovered private Harness connection for session ${hostState.sessionId}\n`);
           void agent.setStatus(hostState.turnActive ? "working" : "idle").catch(() => {});
           break;
         } catch (error) {
           lastError = error;
-          if (hostState.client === replacement) hostState.client = undefined;
           await replacement?.close().catch(() => {});
           if (!preserveInstance) await stopPrivateJcode();
           if (hostState.stopping) return;
@@ -205,7 +159,6 @@ export function createBridgeRecovery(hostState: HostTurnState, deps: BridgeRecov
       await shutdown(1);
     } finally {
       hostState.reconnecting = false;
-      hostState.sessionSteerChanged?.();
       if (!hostState.stopping && hasDriveWork()) void drive();
     }
   };

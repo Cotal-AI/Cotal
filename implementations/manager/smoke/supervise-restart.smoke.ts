@@ -23,7 +23,7 @@ import {
   type Connector, type EpCaller, type IssuedCaller, type LaunchOpts, type LaunchSpec,
 } from "@cotal-ai/core";
 import {
-  authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, recordMesh, removeMesh, userAuthStateDir, workspaceSecretStore,
+  authDir, saveSpaceAuth, agentLifecycleSecretFilePaths, recordMesh, removeMesh, resolveSkillStacks, userAuthStateDir, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { childlessRuntime } from "./_childless-runtime.js";
@@ -50,7 +50,7 @@ type ManagedRow = {
   handle: { pid?: number };
   launch: { model?: string; variant?: string };
   issued?: { generation: string; acceptedToken: string };
-  restart?: { recovering: boolean; armed: boolean; policy?: { restarts: number; windowMs: number } };
+  restart?: { opts: LaunchOpts; recovering: boolean; armed: boolean; policy?: { restarts: number; windowMs: number } };
 };
 
 const waitFor = async (predicate: () => boolean, label: string, ms = 20_000): Promise<boolean> => {
@@ -73,7 +73,8 @@ const workspaceRoot = mkdtempSync(join(tmpdir(), "cotal-supervise-restart-"));
 mkdirSync(join(workspaceRoot, ".cotal", "agents"), { recursive: true });
 saveSpaceAuth(authDir(workspaceRoot), auth);
 // No role: the suite's spawner holds no issued evidence, so it hands on no role (SPEC 13.15).
-writeFileSync(join(workspaceRoot, ".cotal", "agents", "seat.md"), "---\nname: seat\n---\n");
+// The seat names a skill stack, so its restart shows what an in-place relaunch does with one.
+writeFileSync(join(workspaceRoot, ".cotal", "agents", "seat.md"), "---\nname: seat\nstacks: [coding]\n---\n");
 writeFileSync(join(workspaceRoot, ".cotal", "agents", "user.md"), "---\nname: user\n---\n");
 writeFileSync(join(workspaceRoot, ".cotal", "agents", "ext.md"), "---\nname: ext\n---\n");
 
@@ -190,6 +191,11 @@ try {
 
   // What the manager keeps once the seat's own presence marks an owner's `set-model` switch.
   if (row) Object.assign(row.launch, { model: "switched-model", variant: "high" });
+  // A recorded bundle root that no longer exists: the restart must resolve the name again, not reuse it.
+  const shippedStacks = resolveSkillStacks("supervise-stub", ["coding"]);
+  const recordedStacks = row?.restart?.opts.stacks;
+  if (row?.restart && recordedStacks)
+    row.restart.opts = { ...row.restart.opts, stacks: recordedStacks.map((stack) => ({ ...stack, root: join(workspaceRoot, "no-such-bundle") })) };
   if (typeof firstPid === "number") {
     try { process.kill(firstPid, "SIGKILL"); } catch (e) { c("SIGKILL the live pid", false, e); }
   }
@@ -204,6 +210,11 @@ try {
   c("the replacement process has a different pid", typeof after?.handle.pid === "number" && after.handle.pid !== firstPid, { firstPid, next: after?.handle.pid });
   c("a restart launches on the model and variant the seat was switched to, not its launch model",
     spawnedOpts[1]?.model === "switched-model" && spawnedOpts[1]?.variant === "high", { model: spawnedOpts[1]?.model, variant: spawnedOpts[1]?.variant });
+  c("the first launch carries the persona's resolved skill stack",
+    JSON.stringify(spawnedOpts[0]?.stacks) === JSON.stringify(shippedStacks) && JSON.stringify(recordedStacks) === JSON.stringify(shippedStacks),
+    { launched: spawnedOpts[0]?.stacks, recorded: recordedStacks });
+  c("a restart resolves the recorded stack name again and does not reuse the recorded root",
+    JSON.stringify(spawnedOpts[1]?.stacks) === JSON.stringify(shippedStacks), spawnedOpts[1]?.stacks);
   c("a restart never replays fork source or initial prompt",
     spawnedOpts.length >= 2 && spawnedOpts[1]?.resume === undefined && spawnedOpts[1]?.prompt === undefined, spawnedOpts[1]);
   c("a pending turn is not stamped dead across a restart", pendingOf(manager) !== undefined && pendingOf(manager)?.seatDiedAt === undefined, pendingOf(manager));
@@ -362,7 +373,7 @@ try {
   else process.env.COTAL_HOME = prevHome;
 }
 
-const EXPECTED = 35;
+const EXPECTED = 37;
 const ran = ok + fail;
 console.log(`supervise restart smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED) {

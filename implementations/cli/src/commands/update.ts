@@ -114,6 +114,7 @@ import {
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
+import { repairLocalSplitDelivery } from "./update-delivery-repair.js";
 import { cutoverLocalLegacyManagers, hasEligibleLocalLegacyCutover } from "./update-legacy-cutover-live.js";
 import { recordUpdateStop, standingUpdateRefusal, takeStandingStop } from "./update-refusal-record.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
@@ -193,6 +194,9 @@ export interface UpdateRuntime {
   hasEligibleLegacyCutover?(target: Record<string, unknown>): Promise<boolean>;
   /** Cut over eligible local legacy Managers after connector seeding has completed. */
   cutoverLegacyManagers?(target: Record<string, unknown>, targetVersion: string): Promise<{ ok: boolean; userLines?: readonly string[] }>;
+  /** Put the delivery record of a local root an earlier release left split back on the daemon that
+   *  serves it. It runs whether or not a cut ran, and its outcome does not change the update's. */
+  repairSplitDelivery?(target: Record<string, unknown>): Promise<{ userLines?: readonly string[] }>;
   /** Authenticate and retain an installed same-version repair before its connector writes. */
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
   /** Wait for the replacement, or return why native daemon activation remains incomplete. */
@@ -283,6 +287,7 @@ export const updateRuntime: UpdateRuntime = {
   reportRunningManager: (target) => reportRunningManagers(target),
   hasEligibleLegacyCutover: hasEligibleLocalLegacyCutover,
   cutoverLegacyManagers: cutoverLocalLegacyManagers,
+  repairSplitDelivery: repairLocalSplitDelivery,
   automaticUpdateAdvice: async () => "Automatic installation requires the machine daemon service. Run `cotal daemon install`, then inspect `cotal daemon status`.",
   extensions: () => loadExtensionsManifest().extensions,
   verifyExtension: verifyCurrentExtension,
@@ -903,6 +908,22 @@ async function reconcileCurrent(
       for (const line of cutover.userLines ?? []) rt.out(line);
       cutoverOk = cutover.ok;
     }
+  }
+  // WHERE THE SPLIT-DELIVERY REPAIR RUNS, decided here and nowhere else. Its own step over the
+  // same local roots, because the state it repairs outlives the cut that made it and the cut does
+  // not run again. It never decides the update's outcome.
+  //
+  // Not on the `--self` returns above that find nothing newer and reconcile nothing. Those say so.
+  // A `--self` run that does reach this pass runs the repair like any other, and that includes the
+  // background updater when it has something to install or reconcile.
+  //
+  // Not on Windows, which returns above this. The state is made by the legacy Manager cutover, and
+  // that call has sat below the Windows return since the cutover was added in 468a21cd, which is
+  // later than the return itself (2a5e1d94), so no version ran the cut on Windows and no folder
+  // there holds the state.
+  if (extensionsCurrent && rt.repairSplitDelivery) {
+    const repair = await rt.repairSplitDelivery(target);
+    for (const line of repair.userLines ?? []) rt.out(line);
   }
   return finish(extensionsCurrent && cutoverOk && await refreshClients(rt), false, latest);
 }

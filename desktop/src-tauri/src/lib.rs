@@ -28,6 +28,8 @@ mod linux_update_read;
 mod linux_update_record;
 #[cfg(test)]
 mod linux_update_unresolved_tests;
+#[cfg(test)]
+mod linux_update_view_cases;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]

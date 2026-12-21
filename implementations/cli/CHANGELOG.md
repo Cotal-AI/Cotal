@@ -1,5 +1,149 @@
 # @cotal-ai/cli
 
+## 0.217.0
+
+### Minor Changes
+
+- 22d0396: A persona can ask its harness to load a bundled stack of agent skills for its own launch.
+  
+  An agent file takes a new `stacks:` list, and the one stack shipped today is `coding`: 17 skills for
+  tracing, designing, building, fixing, reviewing, migrating, releasing and handing over a change. The
+  launcher carries the list from the persona to the connector, and every relaunch path resolves it
+  again, so a seat keeps its stacks across restart, resume, wake and upgrade. An agent whose persona
+  names no stack gets none, whichever harness it runs on.
+  
+  Each harness loads the stack through its own on-demand skill loading, which lists a skill's name and
+  description and reads its body only when the agent uses it: Claude Code takes a second plugin
+  directory, pi a skill directory, OpenCode the inline configuration's skill folders in the shape its
+  resolved line reads, Hermes the managed profile's external skill directories, and Jcode and Codex
+  links in the private home Cotal owns for the seat. Nothing is copied into a person's own skill
+  folders, no configuration of theirs is edited, nothing is installed machine-wide, no skill text
+  enters a prompt, a relaunch leaves no duplicate, and live sessions are not restarted. A harness that
+  cannot load the stack for a launch refuses the launch and names the harness and the stack, as Hermes
+  does for a launch pointed at a person's own profile. A Jcode or Codex seat's private home outlives
+  one launch, so a launch of that seat whose persona has dropped the stack removes the links the
+  earlier launch made.
+  
+  The published binary ships the stack once through its workspace package. The Manager and direct CLI
+  launch resolve each name to that bundle before calling a connector, so built-in and later-installed
+  connectors receive the same absolute bundle root without looking for data beside their own bundle.
+  
+  A manifest launch and an inline persona record carry no stacks: both are closed records with no
+  field for them. A `stacks` list in the prompt frontmatter of a new `cotal_persona` definition is saved
+  to the catalog and reaches a later spawn of that persona by name. A redefinition keeps the stored
+  list whatever its prompt says, as it keeps the stored grants, so a saved persona's stacks change
+  only in its file on the Manager's host.
+
+### Patch Changes
+
+- 45fd344: On Linux, `cotal update` can now report that an update didn't run because another software update was running. It reads the system updater's new run result, busy, as a failure that changed nothing and says "Another software update was running, so Cotal didn’t update.". The updater does not write it yet; a later change makes it wait for the package lock and write it when the lock stays held.
+- 4bc06aa: On Linux and macOS, a `cotal update` that runs its reconcile pass repairs a folder an earlier release
+  left with a gone stack delivery member and a live plain delivery daemon. In that state bare `cotal
+  status` read the responder as gone while `cotal status --components` read it serving, and both
+  `cotal up` and `cotal down` refused. The update stops the plain daemon and starts the stack's own
+  delivery member again through the service controller.
+  
+  The step prints `✓ repaired the delivery record of <space> (pid <pid>)` when the repair succeeds,
+  with the PID omitted when the start recorded none. A failed attempt prints ``! the delivery record
+  of <space> was not repaired: <reason>. <delivery-state> To repair it yourself, stop the delivery
+  daemon and run `cotal up`.`` The delivery state is `A delivery daemon runs.` or `No delivery daemon
+  runs.`, and it does not say whether the running daemon is the plain one or the stack's member. If
+  another whole-stack operation holds the root's lock, it prints ``! the delivery record of <space>
+  was not repaired: <reason>. No delivery daemon was stopped. To repair it yourself, stop the delivery
+  daemon and run `cotal up`.``
+  
+  Any other state is left as it was and this step says nothing about it. `cotal up` or `cotal down` in
+  that folder reports what is wrong there. The repair never changes the update's outcome or exit code.
+  
+  Two paths return before that pass and therefore run no repair. Windows returns before it, and the
+  cut that made this state has always sat below that return, so no version ran the cut on Windows and
+  no folder there holds the state. A `cotal update --self` that finds no newer version and has
+  nothing to reconcile returns before it as well, and a run that says `No connector reconciliation
+  was run.` ran no repair either. An update that reaches the pass and brings its extensions current
+  runs the repair. That includes a `cotal update --self` with something to reconcile and the
+  background auto-update, which can therefore stop a plain delivery daemon and start the stack's
+  delivery member in a split folder.
+  
+  The repair holds the root's whole-stack lock while it stops the daemon and starts the member, so it
+  never interleaves with `cotal up`, `cotal down` or a restore on the same folder. It repairs a folder
+  only where this machine's registration for it is the one the stack made and names the broker the
+  folder's stack journal saved, so a hand-registered or discovered registration never authorizes a
+  stop, and a broker address it cannot take apart matches nothing. The member must resolve to a
+  process that is gone, and the plain record's creation pin must match its live process. A mismatched,
+  torn or unreadable pin is left alone. Both records and the registration are read again under the
+  lock, and only a second split and authorized reading is acted on. A registration withdrawn while
+  the update waited leaves the folder alone. It also repairs a folder whose Manager is no longer
+  running. A `cotal update` given `--creds`
+  repairs no registered local folder, and `--on` takes a manager's name or host the way the continuity
+  read takes it.
+- Updated dependencies [22d0396]
+  - @cotal-ai/core@0.217.0
+  - @cotal-ai/workspace@0.217.0
+  - @cotal-ai/owner-session@0.217.0
+  - @cotal-ai/seat@0.217.0
+
+## 0.216.0
+
+### Patch Changes
+
+- 0814377: On a Linux app package, `cotal update` now reads the updater's run files whole, so a run file the system hands over in parts reads as the whole file. Each run file and the last-installed record go through one read bounded at 4096 bytes. The command says installs are paused only when the reported run was refused for that reason or the last-installed record is damaged.
+- @cotal-ai/core@0.216.0
+  - @cotal-ai/owner-session@0.216.0
+  - @cotal-ai/seat@0.216.0
+  - @cotal-ai/workspace@0.216.0
+
+## 0.215.0
+
+### Minor Changes
+
+- 5b65223: The owner can add and remove MCP servers on a structured Claude Code agent, and add, enable, disable
+  and remove them on a managed OpenCode agent, from Cotal Cloud, for the running session, on a computer
+  whose user allowed it with `cotal host mcp allow`. The `agent` endpoint is revision 17 with three new
+  commands: `mcp-templates` says what the runtime offers, `mcp-change` makes one change, and
+  `mcp-change-state` reads it. Claude Code takes stdio, HTTP and SSE servers; OpenCode takes stdio and
+  streamable HTTP. The consent is off by default, the Manager pins it into each agent at launch, and
+  `mcp-templates` reports it as `consent`. Each hop to the broker must be protected on the live
+  connection, where the transport's own TLS or `wss` socket counts, an `http` server must be on the same
+  computer, and every `mcp-change` refusal carries one fixed detail. On OpenCode the existing MCP actions
+  now wait for OpenCode to answer instead of timing out. OpenCode MCP rows no longer show
+  the server's own title, the Codex connector no longer logs the app-server's raw output, and the
+  OpenCode launcher keeps the server's startup output in its private boot log.
+- 844b05d: The Linux app's system updater no longer installs again while it cannot confirm whether its last install finished: it pauses until an administrator installs the update. The plain install, and the scheduled run while automatic installs are on, refuse `unresolved` and change nothing. A check, and the scheduled run while automatic installs are off, still report what is available: a newer version, or that the installed one is the newest. The administrator install continues only while no earlier run is active and the install lock is free, and a hold or a pin still stops it; its verified install ends the pause. On RPM, when the installed version is already the newest, the administrator install can't reinstall it, so the update stays paused until a newer version is published. A version that changed, or cannot be read, just before the install now ends the run as failed instead of leaving it running. `cotal update` reads an install as proven only through the updater's last-installed record, as the app does, and its unconfirmed sentence says the install may have changed the installed Cotal. The app says the updates are paused and offers Install as administrator, and offers it too when it can't read the updater's record.
+
+### Patch Changes
+
+- 34d947c: After `cotal update` moves a local agent host to the installed release, `cotal status` reports the
+  delivery responder as bound, which is what `cotal status --components` reports at the same moment.
+  When the stack's delivery member is running and the delivery record is that member's own process,
+  the update's Plane-3 fence stops and starts it through the service controller, so the stack's
+  delivery record keeps naming the process that serves. A stack whose delivery member is not running,
+  or whose delivery record names another process, is handled as it was before this change.
+- e43f92c: On a Linux app package, `cotal update` now tells a damaged last-installed record apart from one it could not read. When the run it reports ended installed and the record is damaged with automatic installs on, it says the updates are paused, as the app does; otherwise, and when it cannot read the record at all, it still says it couldn't confirm whether the update finished (exit 3). Either way, and when the updater refuses because installs are paused, it names how an administrator installs: `cotal update --self` while automatic installs are off, otherwise `systemctl start cotal-package-update@admin-install.service`.
+- 615c787: On a Linux desktop package with its system updater, `cotal update --self` and `cotal update --check` now run that updater and report its result.
+  
+  The update starts the install unit the machine's automatic-install setting picks, or none when the setting cannot be read, and joins an update already running. The result comes from the worker's run record, and a run that cannot be confirmed exits 3. A Linux app runtime without the system updater still refuses `--self`.
+- 1166461: When `cotal update` moves a running local Manager to the installed release, it now starts the
+  delivery daemon again before it starts the replacement Manager. The update does not read the
+  daemon's reply and does not confirm its delivery responder; the replacement's own registration is
+  what needs that responder, and what fails when it is not there.
+  
+  A failure from the call that stops the source Manager onward is no longer reported as the Manager
+  staying on its earlier release. The update says the move began and did not finish, points at
+  `cotal status` and `cotal up`, and exits non-zero.
+- Updated dependencies [d751603]
+- Updated dependencies [9c0b435]
+- Updated dependencies [5b65223]
+- Updated dependencies [90bf2de]
+- Updated dependencies [2aa2b3f]
+- Updated dependencies [de45726]
+- Updated dependencies [0455e35]
+- Updated dependencies [b03dc27]
+- Updated dependencies [41c1410]
+  - @cotal-ai/core@0.215.0
+  - @cotal-ai/workspace@0.215.0
+  - @cotal-ai/owner-session@0.215.0
+  - @cotal-ai/seat@0.215.0
+
 ## 0.214.0
 
 ### Minor Changes

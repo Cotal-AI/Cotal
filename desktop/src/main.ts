@@ -17,6 +17,7 @@ import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider,
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, readResult, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
+import { announceIn } from "./announcer";
 import { cancelledWatchRecovery, noServiceSetUp, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { holdSurface, holdDueAt, observeSilence, silenceDueAt, type Held, type Silence } from "./surface-hold";
 import { OPEN_ROW_LABEL, SURFACE_COPY, SURFACE_DOT, removeConfirmationCopy, surfaceOf, type SurfaceCause } from "./surface-copy";
@@ -94,7 +95,7 @@ const daemon = daemonRequests(() => appPlatform);
 const agentApps = new AgentApps({
   platform: () => appPlatform,
   request: daemon.send,
-  announce: message => announce(message),
+  announce: (message, options) => announce(message, options),
   openUrl: url => void openBrowser(url).catch(refusal),
   space: () => selectedSpace() || undefined,
   changed: () => {
@@ -114,6 +115,9 @@ let updateStatus: UpdateStatus | undefined;
 let appUpdate: AppUpdate | undefined;
 let autoUpdates: AutomaticUpdatePreference;
 let linuxPolicy: LinuxUpdatePolicy | undefined;
+// Counts the automatic-updates switches the Linux updater confirmed. A read records it when it starts; a policy word from a read
+// that started before the last confirmed switch is older than that switch and is not taken.
+let linuxPolicySwitches = 0;
 let linuxSchedule: LinuxUpdateSchedule | undefined;
 let linuxRequestUnconfirmed = false;
 let notifyUpdates: boolean | undefined;
@@ -356,13 +360,17 @@ function occupiedUpdateReadyToRetry(): AppUpdateReceipt | string | undefined {
 function linuxManagedUpdater(): boolean {
   return appPlatform === "linux" && appUpdaterConfigured();
 }
-function acceptAppUpdate(raw: unknown): AppUpdate | undefined {
+/** `switches` is linuxPolicySwitches when the request for this view started. A view pushed by the native side, not asked for,
+ *  has none, and its policy is taken as it comes: nothing in it orders it against a switch. */
+function acceptAppUpdate(raw: unknown, switches?: number): AppUpdate | undefined {
   const parsed = parseAppUpdate(raw, appPlatform);
   if (!parsed) {
     // A view the app could not parse says nothing about the updater's record: only the native side reports an unreadable record.
     if (appPlatform === "linux") appUpdate = { phase: "failed", reason: "rejected-view" };
     return undefined;
   }
+  // A view read before the last confirmed switch is taken with the window's own policy in place of its own.
+  if (appPlatform === "linux" && switches !== undefined && switches !== linuxPolicySwitches) parsed.policy = linuxPolicy;
   appUpdate = parsed;
   if (appPlatform === "linux" && parsed.policy) {
     linuxPolicy = parsed.policy;
@@ -405,7 +413,8 @@ async function applyAppUpdate(explicit = false, tick = false, pressed = false): 
     if (earlyRetry && typeof earlyRetry !== "string") retriedOccupiedUpdate = earlyRetry;
     automaticAgentWait = typeof earlyRetry === "string" && automaticAgentWait ? { ...automaticAgentWait, retried: true } : undefined;
     if (requests?.settled) await requests.settled;
-    const applied = acceptAppUpdate(await invoke<unknown>("app_update_apply", { explicit }));
+    const switches = linuxPolicySwitches;
+    const applied = acceptAppUpdate(await invoke<unknown>("app_update_apply", { explicit }), switches);
     if (!applied) return;
     if (linux) linuxRequestUnconfirmed = false;
     if (!explicit && !earlyRetry && appPlatform === "win32" && applied.reasonCode === "agents-running" && applied.version) {
@@ -420,8 +429,9 @@ async function applyAppUpdate(explicit = false, tick = false, pressed = false): 
       if (fromBanner) notice(message, true);
       const rawWord = typeof error === "string" ? error : error instanceof Error ? error.message : "";
       if (!rawWord.startsWith("unsupported:")) {
+        const switches = linuxPolicySwitches;
         const snapshot = await invoke<unknown>("app_update_check", { manual: false }).catch(() => undefined);
-        if (snapshot !== undefined) acceptAppUpdate(snapshot);
+        if (snapshot !== undefined) acceptAppUpdate(snapshot, switches);
       }
     } else {
       const message = error instanceof Error ? error.message : String(error);
@@ -462,7 +472,8 @@ async function resolvePausedUpdate(): Promise<void> {
   text("settings-message", "");
   renderSettings();
   try {
-    const after = acceptAppUpdate(await invoke<unknown>("app_update_resolve"));
+    const switches = linuxPolicySwitches;
+    const after = acceptAppUpdate(await invoke<unknown>("app_update_resolve"), switches);
     if (after) linuxRequestUnconfirmed = false;
   } catch (error) {
     linuxRequestUnconfirmed = true;
@@ -489,7 +500,8 @@ async function chooseAppUpdate(): Promise<void> {
   installerMessage = undefined;
   text("settings-message", "");
   renderSettings();
-  try { acceptAppUpdate(await invoke<unknown>("app_update_download")); }
+  const switches = linuxPolicySwitches;
+  try { acceptAppUpdate(await invoke<unknown>("app_update_download"), switches); }
   catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (activeView === "view-settings") text("settings-message", message); else notice(message, true);
@@ -509,7 +521,8 @@ async function reinstallAfterStop(pressed = false): Promise<void> {
     // After a failure the check runs first; if it fails again or the release is between publications, the held candidate is used.
     const failed = appUpdate?.phase === "failed";
     if (!appUpdate?.version || !["available", "ready"].includes(appUpdate.phase)) {
-      acceptAppUpdate(await invoke<unknown>("app_update_check", { manual: true }));
+      const switches = linuxPolicySwitches;
+      acceptAppUpdate(await invoke<unknown>("app_update_check", { manual: true }), switches);
       showStage(stage);
     }
     if (appUpdate?.version && ["available", "ready", "failed", ...(failed ? ["preparing"] : [])].includes(appUpdate.phase)) {
@@ -525,9 +538,12 @@ async function reinstallAfterStop(pressed = false): Promise<void> {
   finally { endProgress(); reinstallRunning = false; showStage(stage); }
 }
 async function readUpdatePolicy(background = false): Promise<void> {
+  const switches = linuxPolicySwitches;
   try {
     const policy = await request({ op: "update-policy" }, background);
     if (linuxManagedUpdater()) {
+      // A read that started before the last confirmed switch is older than it: its answer is dropped here, its failure below.
+      if (switches !== linuxPolicySwitches) return;
       const parsed = parseLinuxUpdatePolicy(policy);
       if (!parsed) throw new Error("request-unconfirmed");
       linuxPolicy = parsed.policy;
@@ -541,6 +557,7 @@ async function readUpdatePolicy(background = false): Promise<void> {
     notifyUpdates = typeof policy.notify === "boolean" ? policy.notify : undefined;
   } catch {
     if (linuxManagedUpdater()) {
+      if (switches !== linuxPolicySwitches) return;
       linuxPolicy = "unknown";
       linuxSchedule = "unread";
     }
@@ -557,7 +574,8 @@ async function checkAppUpdates(manual = false): Promise<void> {
   renderSettings();
   let interval = APP_CHECK_RETRY;
   try {
-    const checked = acceptAppUpdate(await invoke<unknown>("app_update_check", { manual }));
+    const switches = linuxPolicySwitches;
+    const checked = acceptAppUpdate(await invoke<unknown>("app_update_check", { manual }), switches);
     if (!checked) return;
     // A completed check starts the move over: whatever stopped the last one may be fixed now.
     moveNext = "move"; moveReason = "";
@@ -1110,7 +1128,7 @@ let statusProblem = false;
 let progress: ProgressState[] = progressNames.map(() => "waiting");
 const progressDetails = ["Starting your background service.", "Checking your sign-in.", "Finding your account’s spaces.", "Checking installed agent applications.", "Verifying your connection."];
 let lastView = "";
-function announce(message: string): void { text("announcer", message); }
+function announce(message: string, options?: { again?: boolean }): void { announceIn(el("announcer"), message, options); }
 
 function notice(message: string, error = false): void {
   text("notice", message);
@@ -2705,12 +2723,16 @@ async function settingsAction(body: Request): Promise<void> {
     if (body.op === "update-policy") {
       if (linuxManagedUpdater()) {
         const parsed = parseLinuxUpdatePolicy(result);
-        if (!parsed) throw "request-unconfirmed";
+        // Saved only when the updater answers the policy that was asked for; any other answer is unconfirmed.
+        if (!parsed || parsed.policy !== (body.auto ? "on" : "off")) throw "request-unconfirmed";
+        linuxPolicySwitches++;
         linuxPolicy = parsed.policy;
         linuxSchedule = parsed.schedule;
-        autoUpdates = parsed.policy === "on" ? true : parsed.policy === "off" ? false : "unreadable";
+        autoUpdates = parsed.policy === "on";
         notifyUpdates = parsed.notify;
         linuxRequestUnconfirmed = false;
+        // The summary reads the update view's own copy of the policy, so it is given the policy the updater has just confirmed.
+        if (appUpdate) appUpdate = { ...appUpdate, policy: parsed.policy };
       } else if (body.notify !== undefined) {
         if (typeof result.notify !== "boolean") throw new Error("The update notification preference is unavailable.");
         notifyUpdates = result.notify;
@@ -3105,7 +3127,8 @@ document.addEventListener("click", event => {
   if (previous !== undefined) clearTimeout(previous);
   control.setAttribute("data-click-feedback", "");
   controlFeedback.set(control, setTimeout(() => control.removeAttribute("data-click-feedback"), 180));
-  if (control.getAttribute("aria-disabled") === "true") announce("This action is unavailable right now.");
+  // A control that announces its own reason (a blocked Agent apps action) is not given the generic sentence as well.
+  if (control.getAttribute("aria-disabled") === "true" && !("reasonAnnounced" in control.dataset)) announce("This action is unavailable right now.");
 }, { capture: true });
 document.addEventListener("keydown", event => {
   if (event.key === "," && !event.altKey && !event.shiftKey && (appPlatform === "darwin" ? event.metaKey : event.ctrlKey)) {
