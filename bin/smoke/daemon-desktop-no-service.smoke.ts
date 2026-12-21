@@ -212,6 +212,18 @@ try {
   // Paused at round 2's manager read: an install that takes service-repair.lock then and writes nothing yet.
   const lockOnly = await pausedRow("lock-only-install-during-read", state => ({ lock: join(state, "service-repair.lock") }), { pauseAt: 2 });
   const lockOnlyControl = await pausedRow("lock-only-install-control", () => ({}), { pauseAt: 2 });
+  // A record an unfinished service change leaves, alone: read once with it, then again with only that file removed.
+  const recordAlone = async (name: string, file: string) => {
+    const target = home(name, {});
+    writeFileSync(join(target.paths.state, file), "{}\n", { mode: 0o600 });
+    const withRecord = await ask({ op: "status" }, target);
+    const withReads = loadStates(target);
+    rmSync(join(target.paths.state, file));
+    const without = await ask({ op: "status" }, target);
+    return { withRecord, withReads, without, withoutReads: loadStates(target).slice(withReads.length) };
+  };
+  const removalAlone = await recordAlone("removal-journal-alone", "service-removal.json");
+  const rollbackAlone = await recordAlone("rollback-intent-alone", "service-startup-rollback.json");
   const fixtureHome = home("fixture-separate-property-value", {});
   const fixtureUnit = daemonUnitName(fixtureHome.home);
   const separate = fixtureRun(fixtureHome, ["--user", "show", "--property", "LoadState", "--value", fixtureUnit]);
@@ -239,6 +251,10 @@ try {
     ["manager_unit_during_read", managerDuring.ran && notRunning(managerDuring.reply, undefined) && same(managerDuring.reads, ["not-found", "loaded"])],
     ["lock_only_install_during_read", lockOnly.ran && notRunning(lockOnly.reply, undefined) && same(lockOnly.reads, ["not-found", "not-found"])
       && lockOnlyControl.ran && notRunning(lockOnlyControl.reply, { installed: false }) && same(lockOnlyControl.reads, ["not-found", "not-found"])],
+    ["removal_journal_alone", notRunning(removalAlone.withRecord, undefined) && same(removalAlone.withReads, ["not-found"])
+      && notRunning(removalAlone.without, { installed: false }) && same(removalAlone.withoutReads, ["not-found", "not-found"])],
+    ["rollback_intent_alone", notRunning(rollbackAlone.withRecord, undefined) && same(rollbackAlone.withReads, ["not-found"])
+      && notRunning(rollbackAlone.without, { installed: false }) && same(rollbackAlone.withoutReads, ["not-found", "not-found"])],
     ["fixture_separate_property_value", separate.status === 0 && separate.stdout.trim() === "not-found" && joined.status === 0 && joined.stdout === separate.stdout],
   ] as const;
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
@@ -248,7 +264,9 @@ try {
     ["repair_lock_held", repairHeld], ["load_state_read_fails", readFails], ["recovery_lock_held", recoveryHeld], ["recovery_lock_stale", recoveryStale],
     ["concurrent_install_holding", installHolding.reply], ["concurrent_install_released", installReleased.reply], ["recovery_lock_during_read", recoveryDuring.reply],
     ["paused_read_nothing_changes", quiet], ["state_folder_read_only", readOnly.reply], ["manager_unit_during_read", managerDuring.reply],
-    ["lock_only_install_during_read", lockOnly.reply], ["lock_only_install_control", lockOnlyControl.reply]] as const) {
+    ["lock_only_install_during_read", lockOnly.reply], ["lock_only_install_control", lockOnlyControl.reply],
+    ["removal_journal_alone", removalAlone.withRecord], ["removal_journal_removed", removalAlone.without],
+    ["rollback_intent_alone", rollbackAlone.withRecord], ["rollback_intent_removed", rollbackAlone.without]] as const) {
     console.log(`  ${label}: ${JSON.stringify(reply)}`);
   }
   console.log(`  stale recovery lock file left: ${staleLeft}`);
@@ -260,9 +278,11 @@ try {
     ["load_state_read_fails", loadStates(readFailsHome)], ["recovery_lock_held", recoveryHeldReads], ["recovery_lock_stale", recoveryStaleReads],
     ["concurrent_install_holding", installHolding.reads], ["concurrent_install_released", installReleased.reads], ["recovery_lock_during_read", recoveryDuring.reads],
     ["paused_read_nothing_changes", quietRow.reads], ["state_folder_read_only", readOnly.reads], ["manager_unit_during_read", managerDuring.reads],
-    ["lock_only_install_during_read", lockOnly.reads], ["lock_only_install_control", lockOnlyControl.reads]] as const) {
+    ["lock_only_install_during_read", lockOnly.reads], ["lock_only_install_control", lockOnlyControl.reads],
+    ["removal_journal_alone", removalAlone.withReads], ["removal_journal_removed", removalAlone.withoutReads],
+    ["rollback_intent_alone", rollbackAlone.withReads], ["rollback_intent_removed", rollbackAlone.withoutReads]] as const) {
     console.log(`  LOADSTATE ${label} reads=${reads.length}${reads.map(answer => ` ${answer}`).join("")}`);
   }
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 21, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 23, wrong: [] });
   console.log("daemon-desktop-no-service: passed");
 } finally { rmSync(root, { recursive: true, force: true }); }
