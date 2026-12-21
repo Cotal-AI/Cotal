@@ -2077,10 +2077,11 @@ try {
    *  process first, then its control process, then the rest of its control group. The worker leads its own session, so its pid
    *  is the session id, and it stands in for the main process; this oneshot unit has no control process; every other process in
    *  the session stands in for the rest of the control group. A process group is not enough for the rest: timeout(1) moves
-   *  itself and its command into a group of their own. */
-  const signalGroup = (box: Box, signal: string): boolean => shell(box, `sid=$(cat /run/bg.pgid) && kill -${signal} "$sid" && ` +
+   *  itself and its command into a group of their own. A missing session id, or a worker already gone, fails the call, so the
+   *  cell reads NOT REACHED rather than going on as if the signal had been sent. */
+  const signalGroup = (box: Box, signal: string): boolean => shell(box, `sid=$(cat /run/bg.pgid) && kill -${signal} "$sid" && { ` +
     `for p in /proc/[0-9]*; do pid=\${p#/proc/}; [ "$pid" = "$sid" ] && continue; st=$(cat "$p/stat" 2>/dev/null) || continue; ` +
-    `set -- \${st##*) }; [ "$4" = "$sid" ] && kill -${signal} "$pid" 2>/dev/null; done; true`).status === 0;
+    `set -- \${st##*) }; [ "$4" = "$sid" ] && kill -${signal} "$pid" 2>/dev/null; done; true; }`).status === 0;
   const waitingAt = (id: string): string => `grep -qF '"state":"waiting"' ${STATE}/runs/${id}.json 2>/dev/null`;
   const ownEnd = (label: string, exit: number | undefined, file: Record<string, unknown> | undefined, extra = ""): void =>
     console.log(`  COUNT ${label} exit=${exit ?? "none"} outcome=${file?.outcome ?? "none"} code=${file?.code ?? "none"} stage=${file?.stage ?? "none"} changed=${file?.changed ?? "none"}${extra}`);
