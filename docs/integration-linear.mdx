@@ -95,9 +95,6 @@ Keep the command running in the terminal. Press Ctrl+C to stop serving. An open 
 | Individual user sign-ins | The mesh must have `--service-endpoints` enabled. The first `serve` attempt reports a proposal ID and an approval command. Ask the operator to bind the name with `cotal service-endpoint name-bind` and the space owner to approve with `--caller-ceiling linear.mcp`. Rerun `serve`, then use `cotal service-endpoint grant` to grant each caller the commands it needs. |
 | Local credentials (static auth) | No proposal is needed. For an agent launched with `cotal spawn`, give it access through its persona's `endpoints` settings. |
 
-A standalone Linear caller on a static-auth mesh reads the protected plugin channel state before
-minting its credential. If that read fails, caller provisioning stops before minting.
-
 Once an agent has access, ask it to call `inventory` to find the Linear tools available to the account. See [how to call a service from an agent](endpoints.mdx#call-a-service).
 
 ## Good to know
