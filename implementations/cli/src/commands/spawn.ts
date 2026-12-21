@@ -13,6 +13,7 @@ import {
   modelPolicyEnv, modelPolicyRefusal,
   mintCreds,
   newIdentity,
+  readPluginChannelSpaceState,
   DEV_OWNER,
   parseShareSelection,
   assertLifecycleToken,
@@ -35,11 +36,14 @@ import {
   type LaunchSpec,
   type ParsedArgs,
   attemptCleanup,
+  CotalEndpoint,
   describeCleanupFailures,
   rejectionText,
   removeSeatStore,
   type CleanupFailure,
 } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import {
   CommandFailure,
   isTrustedProject,
@@ -77,7 +81,6 @@ import { resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
-import { withProvisioner } from "../lib/provisioner.js";
 import { checkLaunch, launchModes } from "../lib/launch-modes.js";
 import { displayCmd, displayProjectTrustFailure } from "../lib/self-exec.js";
 import { completedFlagValue, completingFlagValue, hasCompletedFlagValue, positionalsForCompletion } from "../lib/completion.js";
@@ -115,6 +118,24 @@ export { runBearerPreflight } from "./spawn-foreground.js";
 export { launchServedHere, managedLaunchView, launchManagedPersona } from "./spawn-managed-launch.js";
 export type { ManagedLaunchObserver } from "./spawn-managed-launch.js";
 export { spawnFlags } from "./spawn-flags.js";
+
+async function withRoutingProvisioner<T>(target: { space: string; servers: string; auth: Parameters<typeof mintCreds>[0] }, name: string, work: (ep: CotalEndpoint, pluginChannelsEnabled: boolean) => Promise<T>): Promise<T> {
+  let connection: NatsConnection | undefined;
+  const ep = new CotalEndpoint({
+    space: target.space, servers: target.servers, creds: await mintCreds(target.auth, newIdentity(), "provisioner"),
+    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+    onConnection: (nc) => { connection = nc; }, card: { name, role: "provisioner", kind: "endpoint" },
+  });
+  ep.on("error", () => {}); ep.on("warning", () => {});
+  try {
+    await ep.start();
+    if (!connection) throw new Error("plugin-channel-state-unavailable: the spawn provisioner connection is not available");
+    let enabled: boolean;
+    try { enabled = (await readPluginChannelSpaceState(await jetstreamManager(connection), target.space)).state.enabled; }
+    catch (error) { throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error }); }
+    return await work(ep, enabled);
+  } finally { await ep.stop().catch(() => {}); }
+}
 export { enrollmentInput, scrubEnrollmentEnv, applyHandoffManagerInstance, checkEnrollmentBundle, handoffEnrollmentBundle } from "./spawn-enrollment.js";
 export type { EnrollmentBundle } from "./spawn-enrollment.js";
 /** Completion for `cotal spawn` — `--space <TAB>` lists the running meshes, and the first positional
@@ -895,7 +916,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     // daemon the boot join itself reports live-only, ACL row or not. A failed provisioner stop
     // never reaches this catch, so it cannot retire a credential the provisioning already minted.
     try {
-      const creds = await withProvisioner({ space, servers: server, auth }, "spawn-provisioner", async (prov) => {
+      const creds = await withRoutingProvisioner({ space, servers: server, auth }, "spawn-provisioner", async (prov, pluginChannelsEnabled) => {
         // The seat's lifecycle is activated first, so the issuance can name its gate as the source of
         // the evidence a helper's spawn is bounded by.
         const seatTarget = { server, space, tlsRequired: target.tlsRequired, auth };
@@ -916,6 +937,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
             expiresAt: issue.expiresAt,
             issued: issue.issued,
             issuance: issue.issuance,
+            pluginChannelsEnabled,
           });
         });
       });

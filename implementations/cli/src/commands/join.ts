@@ -34,6 +34,7 @@ import {
   importNativeSubjectPermissions,
   issuedPermitsPattern,
   issuedPermitsSubject,
+  readPluginChannelSpaceState,
   type Delivery,
   type EndpointKind,
   type PresenceStatus,
@@ -41,15 +42,34 @@ import {
   type ParsedArgs,
   type SpaceAuth,
 } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { CommandFailure, activateTerminalSeat, issueTerminalSeat, retireTerminalSeat, seatExpiryAt, credsSpace, findMesh, inputDisabledByFlag, isConnectRefusal, preflightOrThrow, reachableOrThrow, readCredsFile, refreshRegistrationPolicy, refuseStaticCredsForKnownUserAuth, resolveTargetOrThrow, connectUserControlOrThrow, endpointAuth, type Connection, type MeshEntry, offlineRecipientNotice } from "@cotal-ai/workspace";
 import { withControlConnection } from "@cotal-ai/workspace/control";
 import { credentialEnded } from "../lib/connect.js";
 import { grantOption, shellWord } from "../lib/endpoint-errors.js";
 import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
 import { joinMessageLine } from "../lib/join-message.js";
-import { withProvisioner } from "../lib/provisioner.js";
 import { resolveSpace } from "../lib/status.js";
 import { activityDetail, c, presenceDetail, statusBadge, stderrLine } from "../ui.js";
+
+async function withRoutingProvisioner<T>(target: { space: string; servers: string; auth: SpaceAuth }, name: string, work: (ep: CotalEndpoint, pluginChannelsEnabled: boolean) => Promise<T>): Promise<T> {
+  let connection: NatsConnection | undefined;
+  const ep = new CotalEndpoint({
+    space: target.space, servers: target.servers, creds: await mintCreds(target.auth, newIdentity(), "provisioner"),
+    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+    onConnection: (nc) => { connection = nc; }, card: { name, role: "provisioner", kind: "endpoint" },
+  });
+  ep.on("error", () => {}); ep.on("warning", () => {});
+  try {
+    await ep.start();
+    if (!connection) throw new Error("plugin-channel-state-unavailable: the join provisioner connection is not available");
+    let enabled: boolean;
+    try { enabled = (await readPluginChannelSpaceState(await jetstreamManager(connection), target.space)).state.enabled; }
+    catch (error) { throw new Error(`plugin-channel-state-unavailable: ${(error as Error).message}`, { cause: error }); }
+    return await work(ep, enabled);
+  } finally { await ep.stop().catch(() => {}); }
+}
 
 /** The name a join line shows for another participant. A blank name is not one, so the line uses the id. */
 export function joinPeerLabel(card: { name: string; id?: string; role?: string }): string {
@@ -347,7 +367,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       const seatTarget = { server, space, tlsRequired: target.tlsRequired, auth: spaceAuth };
       const thisSeat = { actor: identity.id, alias: identity.id, lifecycleUid };
       try {
-        await withProvisioner({ space, servers: server, auth: spaceAuth }, "join-provisioner", async (prov) => {
+        await withRoutingProvisioner({ space, servers: server, auth: spaceAuth }, "join-provisioner", async (prov, pluginChannelsEnabled) => {
           await activateTerminalSeat(seatTarget, thisSeat);
           retireSeat = async () => {
             await retireTerminalSeat(seatTarget, thisSeat);
@@ -378,6 +398,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
               expiresAt: issue.expiresAt,
               issued: issue.issued,
               issuance: issue.issuance,
+              pluginChannelsEnabled,
             });
           });
           mintedFrom = spaceAuth;
