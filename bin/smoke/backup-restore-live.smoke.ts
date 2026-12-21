@@ -2998,7 +2998,10 @@ async function enabledPluginSpaceDeleteCell(): Promise<void> {
   console.log(`enabled plugin space delete: streams deleted never=${never.deleted} enabled=${enabled.deleted} retained=${retained.deleted}; plugin posts deleted enabled=${enabled.plugin} retained=${retained.plugin}`);
 }
 
-/** The cells for storage commands on a space with plugin channels switched on. */
+/** The cells for storage commands on a space with plugin channels switched on. After `pnpm build`,
+ *  run them from the repository root with `pnpm smoke:backup-restore:live --enabled-plugin-only`.
+ *  Each prints one `enabled plugin <command>:` line with its counts, or `SKIP enabled plugin <command>:`
+ *  with the reason. */
 async function enabledPluginCells(): Promise<void> {
   await timed("enabledPluginBackupCell()", () => enabledPluginBackupCell());
   await timed("enabledPluginHistoryLimitCell()", () => enabledPluginHistoryLimitCell());
