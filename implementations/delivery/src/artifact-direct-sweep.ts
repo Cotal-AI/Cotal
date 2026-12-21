@@ -7,7 +7,9 @@
  *
  *  0. Finish every claimed removal, whatever else exists for the digest.
  *  1. Reconcile uploads: resume a stale `publishing` row, fail an `open` or `finalizing` row past its
- *     recovery window, delete a terminal row past the receipt window.
+ *     recovery window, delete a terminal row past the receipt window. An upload in parts follows its own
+ *     rules (`artifact-direct-parts.ts`): an `open` one past its deadline or end is ended and aborted at
+ *     the store, and a `finalizing` one is resumed once its hold is released or lapsed, never aborted.
  *  2. Reclaim: a kept digest with no live attachment, no reservation at its epoch and no pending upload
  *     is claimed, then removed.
  *  3. Stale rows: possession and reservation rows of an epoch that is not the pointer's.
@@ -28,6 +30,7 @@ import { currentGeneration, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCI
 import { ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_STAGE_TTL_MS } from "@cotal-ai/core";
 import type { DirectObjects } from "./artifact-direct-objects.js";
 import type { DigestLocks } from "./artifact-verbs.js";
+import { removePartsObject, sweepPartsRow } from "./artifact-direct-parts.js";
 
 export interface DirectSweepDeps {
   objects: DirectObjects;
@@ -126,6 +129,13 @@ export async function directSweep(deps: DirectSweepDeps): Promise<DirectSweepRep
     const id = directUploadId(u.key);
     if (id === undefined) continue;
     const row = u.value;
+    if (row.parts !== undefined && ((row.state !== "committed" && row.state !== "failed") || row.parts.abortPending === true)) {
+      const parts = { index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never, hold: deps.publishHold };
+      const done = await sweepPartsRow(parts, id, guard, (d, work) => deps.locks.run(d, work), deps.log);
+      if (done === "resumed") report.reconciled++;
+      else if (done === "ended") report.expired++;
+      continue;
+    }
     if (row.state === "publishing" && deps.now - (row.publishingSince ?? 0) >= RECONCILE_AFTER_MS) {
       await deps.locks.run(row.digest, () => publish({ index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never, hold: deps.publishHold }, callerOf(row), id, guard));
       report.reconciled++;
@@ -255,9 +265,11 @@ async function finishRemoval(deps: DirectSweepDeps, digest: string): Promise<boo
     if (!lost) break;
     if (attempt === 7) return false;
   }
-  // Step 4: the exact object this pointer named.
+  // Step 4: the exact object this pointer named, and the part list of an object stored in parts with it.
   await deps.hold?.("before-object-delete", digest);
-  await deps.objects.direct.at(claim.value.generation).removeDurable(digest, claim.value.uploadId, (w) => deps.fence(w));
+  if (claim.value.parts !== undefined)
+    await removePartsObject({ objects: deps.objects as never, index: deps.index }, claim.value.generation, claim.value.uploadId, claim.value.parts, (w) => deps.fence(w));
+  else await deps.objects.direct.at(claim.value.generation).removeDurable(digest, claim.value.uploadId, (w) => deps.fence(w));
   // Step 5: the pointer, at the claim's revision.
   return deleteAt(deps.kv.possess, key, claim.revision, deps.fence, "the kept pointer delete");
 }

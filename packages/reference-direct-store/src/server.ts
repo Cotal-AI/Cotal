@@ -8,6 +8,12 @@
  * an upload only if the body's SHA-256 and length are the signed ones, and only if the key is new
  * (create-only: 412). It computes every stored object's SHA-256 itself and reports it as a full-object
  * checksum. A range link serves exactly its one closed range as 206.
+ *
+ * Uploads in parts live in memory until they complete. A part link is signed with the upload's handle,
+ * its part number, SHA-256 and length; the server takes the part only at a key of uploads in parts, only
+ * for an upload it holds, and only when the body's SHA-256 and length are the signed ones. A part sent
+ * again replaces the earlier one. A completed object records the SHA-256 of each part and reports a
+ * composite checksum, never a whole-object one.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -19,6 +25,8 @@ export interface ObjectMeta {
   sha256: string;
   size: number;
   etag: string;
+  /** The SHA-256 (hex) of each part, in part order, on an object an upload in parts completed. */
+  parts?: string[];
   contentType?: string;
   contentDisposition?: string;
   cacheControl?: string;
@@ -39,15 +47,26 @@ export interface Faults {
   shiftRange: boolean;
   /** Awaited before a stage or kept-copy read answers: a test pauses a request inside the store. */
   gate?: () => Promise<void>;
+  /** A part whose bytes are not the signed ones is taken anyway. */
+  acceptAnyPart: boolean;
+  /** A completion completes the upload, then answers this in place of "completed". */
+  completeAnswer?: "part-changed" | "no-answer";
+  /** The prefix of keys the store's abandon rule ends incomplete uploads under. Default `objects/`. */
+  abandonPrefix?: string;
 }
+
+/** One upload in parts, held in memory until it completes or is aborted. */
+interface PartsUpload { key: string; parts: Map<number, { bytes: Buffer; sha256: string; etag: string }> }
 
 export interface UploadClaims { method: "PUT"; key: string; exp: number; sha256: string; size: number; contentType: string }
 export interface RangeClaims { method: "GET"; key: string; exp: number; offset: number; length: number }
+export interface PartClaims { method: "PUT"; key: string; exp: number; sha256: string; size: number; part: number; handle: string }
 
 const b64u = (b: Buffer | string): string => Buffer.from(b).toString("base64url");
 
 export class ReferenceObjectServer {
-  readonly faults: Faults = { stopped: false, dropUploadReply: false, omitChecksum: false, shiftRange: false };
+  readonly faults: Faults = { stopped: false, dropUploadReply: false, omitChecksum: false, shiftRange: false, acceptAnyPart: false };
+  private readonly uploads = new Map<string, PartsUpload>();
   private readonly key = randomBytes(32);
   private server: Server | undefined;
   private port = 0;
@@ -74,19 +93,19 @@ export class ReferenceObjectServer {
 
   // ---- links ----
 
-  sign(claims: UploadClaims | RangeClaims): string {
+  sign(claims: UploadClaims | RangeClaims | PartClaims): string {
     const body = b64u(JSON.stringify(claims));
     const sig = b64u(createHmac("sha256", this.key).update(body).digest());
     return `${this.origin}/o/${encodeURIComponent(claims.key)}?c=${body}&s=${sig}`;
   }
 
-  private verify(url: URL): UploadClaims | RangeClaims | undefined {
+  private verify(url: URL): UploadClaims | RangeClaims | PartClaims | undefined {
     const body = url.searchParams.get("c"), sig = url.searchParams.get("s");
     if (body === null || sig === null || [...url.searchParams.keys()].some((k) => k !== "c" && k !== "s")) return undefined;
     const want = createHmac("sha256", this.key).update(body).digest();
     const got = Buffer.from(sig, "base64url");
     if (got.length !== want.length || !timingSafeEqual(got, want)) return undefined;
-    const claims = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as UploadClaims | RangeClaims;
+    const claims = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as UploadClaims | RangeClaims | PartClaims;
     return decodeURIComponent(url.pathname.slice(3)) === claims.key ? claims : undefined;
   }
 
@@ -142,6 +161,49 @@ export class ReferenceObjectServer {
     rmSync(p.data, { force: true });
   }
 
+  // ---- uploads in parts ----
+
+  /** Start an upload in parts at `key`. Returns its handle. */
+  startParts(key: string): string {
+    this.paths(key);
+    const handle = randomBytes(16).toString("hex");
+    this.uploads.set(handle, { key, parts: new Map() });
+    return handle;
+  }
+
+  /** The parts an upload holds, in part order, or undefined when the server holds no such upload. */
+  listParts(key: string, handle: string): { number: number; size: number; sha256: string; etag: string }[] | undefined {
+    const u = this.uploads.get(handle);
+    if (u === undefined || u.key !== key) return undefined;
+    return [...u.parts.entries()].sort(([a], [b]) => a - b).map(([number, p]) => ({ number, size: p.bytes.length, sha256: p.sha256, etag: p.etag }));
+  }
+
+  /** Complete an upload from exactly the named parts, each at the named validator and SHA-256. */
+  completeParts(key: string, handle: string, parts: readonly { number: number; etag: string; sha256: string }[]): "completed" | "part-changed" | "absent" {
+    const u = this.uploads.get(handle);
+    if (u === undefined || u.key !== key) return "absent";
+    const chunks: Buffer[] = [];
+    const shas: string[] = [];
+    for (const named of parts) {
+      const p = u.parts.get(named.number);
+      if (p === undefined || p.etag !== named.etag || `sha256:${p.sha256}` !== named.sha256) return "part-changed";
+      chunks.push(p.bytes);
+      shas.push(p.sha256);
+    }
+    if (this.create(key, Buffer.concat(chunks), { contentType: "application/octet-stream", contentDisposition: "attachment", cacheControl: "private, no-store", parts: shas }) === "exists")
+      throw new Error("reference-direct-store: the completed object's key exists");
+    this.uploads.delete(handle);
+    return "completed";
+  }
+
+  /** Abort an upload. "absent" when the server holds no such upload. */
+  abortParts(key: string, handle: string): "aborted" | "absent" {
+    const u = this.uploads.get(handle);
+    if (u === undefined || u.key !== key) return "absent";
+    this.uploads.delete(handle);
+    return "aborted";
+  }
+
   /** Every key under `prefix`, with its modification time. */
   list(prefix: string): { key: string; lastModifiedMs: number }[] {
     const out: { key: string; lastModifiedMs: number }[] = [];
@@ -170,8 +232,8 @@ export class ReferenceObjectServer {
       const claims = this.verify(url);
       if (claims === undefined || claims.method !== req.method) return end(res, 403, "the signature does not match");
       if (Date.now() >= claims.exp) return end(res, 403, "the link has expired");
-      if (claims.method === "PUT") return await this.upload(req, res, claims);
-      return this.range(req, res, claims);
+      if (claims.method === "PUT") return "part" in claims ? await this.uploadPart(req, res, claims) : await this.upload(req, res, claims as UploadClaims);
+      return this.range(req, res, claims as RangeClaims);
     } catch {
       end(res, 500, "internal error");
     }
@@ -197,6 +259,29 @@ export class ReferenceObjectServer {
     const r = this.create(c.key, body, { contentType: c.contentType });
     if (r === "exists") return end(res, 412, "the key exists");
     if (this.faults.dropUploadReply) { req.socket.destroy(); return; }
+    end(res, 200, "");
+  }
+
+  private async uploadPart(req: IncomingMessage, res: ServerResponse, c: PartClaims): Promise<void> {
+    if (!c.key.includes("/=parts/")) return drain(req, res, 403, "a part link writes only keys of uploads in parts");
+    const signed = new Set(["x-content-sha256", "content-length"]);
+    const extra = Object.keys(req.headers).filter((h) => h.startsWith("x-") && !signed.has(h));
+    if (extra.length) return drain(req, res, 403, "an unsigned header was sent");
+    if (req.headers["x-content-sha256"] !== c.sha256) return drain(req, res, 403, "the checksum header is not the signed one");
+    const chunks: Buffer[] = [];
+    let n = 0;
+    for await (const chunk of req) {
+      n += (chunk as Buffer).length;
+      if (n > c.size) return end(res, 400, "the body is longer than the signed length");
+      chunks.push(chunk as Buffer);
+    }
+    const body = Buffer.concat(chunks);
+    if (body.length !== c.size) return end(res, 400, "the body is not the signed length");
+    const sha256 = createHash("sha256").update(body).digest("hex");
+    if (sha256 !== c.sha256 && !this.faults.acceptAnyPart) return end(res, 400, "the body is not the signed checksum");
+    const u = this.uploads.get(c.handle);
+    if (u === undefined || u.key !== c.key) return end(res, 404, "no such upload");
+    u.parts.set(c.part, { bytes: body, sha256, etag: `"${randomBytes(12).toString("hex")}"` });
     end(res, 200, "");
   }
 

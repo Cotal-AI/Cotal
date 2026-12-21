@@ -1,13 +1,15 @@
 /**
- * The direct path's staging charge. One ledger per endpoint, shared by
- * every serving generation's handlers, so generations that overlap while one retires see one map.
+ * The direct path's uploads in flight. One ledger per endpoint, shared by every serving generation's
+ * handlers, so generations that overlap while one retires see one map. A direct store stages nothing in
+ * the daemon's memory, so the ledger bounds how many uploads a lifecycle holds, never their bytes
+ * (SPEC 13.23.5 **Limits that remain**).
  *
  * A begin is charged synchronously with its bound check, before its first await. The charge is
  * `pending` until the begin's row create settles, then `live`. Reconciliation never releases a young
  * pending charge, and releases a live one only when its row is terminal or gone. Deadlines alone
  * release nothing: a `publishing` row stays charged until the commit or the reconciler settles it.
  */
-import { ARTIFACT_MAX_STAGED_BYTES, ARTIFACT_MAX_STAGED_UPLOADS } from "@cotal-ai/core";
+import { ARTIFACT_MAX_STAGED_UPLOADS } from "@cotal-ai/core";
 import type { Caller } from "./artifact-index.js";
 
 interface Charge { caller: Caller; size: number; state: "pending" | "live"; since: number }
@@ -17,12 +19,12 @@ const same = (a: Caller, b: Caller): boolean => a.owner === b.owner && a.actor =
 export class DirectCharges {
   private readonly charges = new Map<string, Charge>();
 
-  /** Why `caller` may not stage `size` more bytes, or undefined after charging them to `uploadId`. */
+  /** Why `caller` may not begin one more upload, or undefined after charging it to `uploadId`. `size` is
+   *  recorded and bounds nothing. */
   charge(uploadId: string, caller: Caller, size: number, now: number): string | undefined {
-    let uploads = 0, bytes = 0;
-    for (const c of this.charges.values()) if (same(c.caller, caller)) { uploads++; bytes += c.size; }
+    let uploads = 0;
+    for (const c of this.charges.values()) if (same(c.caller, caller)) uploads++;
     if (uploads + 1 > ARTIFACT_MAX_STAGED_UPLOADS) return `you already have ${uploads} uploads staged; commit or let one lapse first`;
-    if (bytes + size > ARTIFACT_MAX_STAGED_BYTES) return `staging ${size} more bytes would pass your ${ARTIFACT_MAX_STAGED_BYTES}-byte staging bound`;
     this.charges.set(uploadId, { caller, size, state: "pending", since: now });
     return undefined;
   }

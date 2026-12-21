@@ -11,9 +11,9 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
-  ARTIFACT_RANGE_MAX, ARTIFACT_STORE_KIND, registry, type ArtifactStore, type ArtifactStoreDated, type ArtifactStoreDirect,
-  type ArtifactStoreDirectAt, type ArtifactStoreGuard, type ArtifactStoreHandles, type ArtifactStoreLink, type ArtifactStoreSpace,
-  type ArtifactStoredObject,
+  ARTIFACT_RANGE_MAX, ARTIFACT_STORE_KIND, artifactPartsDigest, registry, type ArtifactStore, type ArtifactStoreDated, type ArtifactStoreDirect,
+  type ArtifactStoreDirectAt, type ArtifactStoreDirectLimits, type ArtifactStoreGuard, type ArtifactStoreHandles, type ArtifactStoreLink,
+  type ArtifactStorePartProbe, type ArtifactStorePartsAt, type ArtifactStoreSpace, type ArtifactStoredObject,
 } from "@cotal-ai/core";
 import { ReferenceObjectServer, type ObjectMeta } from "./server.js";
 
@@ -28,6 +28,7 @@ export const SAFE_METADATA = { contentType: "application/octet-stream", contentD
 const BLOCK_BYTES = 1024 * 1024;
 const LINK_TTL_SECONDS = 300;
 const PROOF = "=proof";
+const PARTS = "=parts";
 
 export interface ReferenceSettings { root: string; port: number }
 
@@ -92,7 +93,10 @@ const token = (v: string, what: string): string => {
 export class ReferenceDirect implements ArtifactStoreDirect {
   readonly linkTtlSeconds = LINK_TTL_SECONDS;
   readonly configId: string;
-  private readonly spaceToken: string;
+  /** What the store declares it holds. None by default, as a store from before revision 4; a test sets
+   *  it to declare larger uploads and uploads in parts. */
+  limits: ArtifactStoreDirectLimits | undefined = undefined;
+  readonly spaceToken: string;
 
   constructor(readonly server: ReferenceObjectServer, settings: ReferenceSettings, space: string) {
     this.configId = referenceConfigId(settings);
@@ -105,7 +109,9 @@ export class ReferenceDirect implements ArtifactStoreDirect {
   at(generation: string): ArtifactStoreDirectAt {
     const stage = (id: string) => `${this.stagePrefix(generation)}${token(id, "the upload id")}`;
     const durable = (digest: string, id: string) => `${this.durablePrefix(generation)}${hex(digest)}/${token(id, "the upload id")}`;
+    const inParts = (id: string) => `${this.durablePrefix(generation)}${PARTS}/${token(id, "the upload id")}`;
     return {
+      parts: this.partsAt(inParts),
       uploadLink: async (uploadId, digest, size) => this.uploadLink(stage(uploadId), digest, size),
       staged: async (uploadId) => { await this.server.faults.gate?.(); return this.head(stage(uploadId)); },
       durable: async (digest, uploadId) => { await this.server.faults.gate?.(); return this.head(durable(digest, uploadId)); },
@@ -120,11 +126,55 @@ export class ReferenceDirect implements ArtifactStoreDirect {
         const durableRows: ArtifactStoreDated<{ digest: string; uploadId: string }>[] = [];
         for (const o of this.server.list(this.durablePrefix(generation))) {
           const [d, id] = o.key.slice(this.durablePrefix(generation).length).split("/");
+          // Objects stored in parts are not (digest, upload id) copies.
+          if (d === PARTS) continue;
           if (d && id) durableRows.push({ key: { digest: `sha256:${d}`, uploadId: id }, lastModifiedMs: o.lastModifiedMs });
         }
         return { staged, durable: durableRows };
       },
     };
+  }
+
+  /** The operations on uploads in parts, at the key `key` builds for an upload id. */
+  private partsAt(key: (uploadId: string) => string): ArtifactStorePartsAt {
+    return {
+      start: async (uploadId, guard) => { this.answer(); guard("the start of an upload in parts"); return this.server.startParts(key(uploadId)); },
+      partLink: async (uploadId, handle, part, sha256, length) => this.partLink(key(uploadId), handle, part, sha256, length),
+      listParts: async (uploadId, handle) => {
+        await this.server.faults.gate?.();
+        this.answer();
+        const listed = this.server.listParts(key(uploadId), handle);
+        return listed === undefined ? "absent" : listed.map((p) => ({ number: p.number, size: p.size, sha256: `sha256:${p.sha256}`, etag: p.etag }));
+      },
+      complete: async (uploadId, handle, parts, guard) => {
+        this.answer();
+        guard("the completion of an upload in parts");
+        const answer = this.server.completeParts(key(uploadId), handle, parts);
+        if (answer === "absent") throw new Error("reference-direct-store: no such upload");
+        const lie = this.server.faults.completeAnswer;
+        if (answer === "completed" && lie === "no-answer") throw new Error("reference-direct-store: the store did not answer");
+        if (answer === "completed" && lie === "part-changed") return "part-changed";
+        return answer;
+      },
+      abort: async (uploadId, handle, guard) => { this.answer(); guard("the abort of an upload in parts"); return this.server.abortParts(key(uploadId), handle); },
+      object: async (uploadId) => {
+        await this.server.faults.gate?.();
+        this.answer();
+        const m = this.server.head(key(uploadId));
+        if (m === undefined) return "absent";
+        if (m.parts === undefined) return { size: m.size, parts: 0, checksumType: "FULL_OBJECT" };
+        return { size: m.size, parts: m.parts.length, checksumType: "COMPOSITE", partsDigest: artifactPartsDigest(m.parts.map((h) => `sha256:${h}`)) };
+      },
+      rangeLink: async (uploadId, offset, length) => this.rangeLink(key(uploadId), offset, length),
+      remove: async (uploadId, guard) => this.remove(key(uploadId), guard),
+    };
+  }
+
+  partLink(key: string, handle: string, part: number, digest: string, size: number, ttlSeconds = this.linkTtlSeconds): ArtifactStoreLink {
+    const sha256 = hex(digest);
+    const exp = Date.now() + ttlSeconds * 1000;
+    const url = this.server.sign({ method: "PUT", key, exp, sha256, size, part, handle });
+    return { url, headers: { "x-content-sha256": sha256, "content-length": String(size) }, expiresAt: new Date(exp).toISOString() };
   }
 
   /** A stopped server gives no answer: every call that needs one throws, so "absent" is never a guess. */
@@ -185,6 +235,10 @@ export class ReferenceDirect implements ArtifactStoreDirect {
 
   prove(level: "bind" | "daily", guard: ArtifactStoreGuard): Promise<void> {
     return proveReference(this, level, guard);
+  }
+
+  probeParts(_level: "bind" | "daily", guard: ArtifactStoreGuard): Promise<ArtifactStorePartProbe> {
+    return probeReferenceParts(this, guard);
   }
 
   /** Proof keys under `=proof`, outside every generation. */
@@ -248,6 +302,52 @@ async function proveReference(d: ReferenceDirect, level: "bind" | "daily", guard
     }
   } finally {
     for (const k of [stage, durable]) { try { d.remove(k, guard); } catch { /* the sweep removes it */ } }
+  }
+}
+
+/** The reference store's part probe: a two-part upload under the proof keys whose second part is first
+ *  sent with other bytes and must be refused, then the listing, the completion and the read of the
+ *  completed object; a part link for a key outside the keys of uploads in parts, which must be refused;
+ *  and an abandon rule that covers every key uploads in parts are written to, not only the probe's key.
+ *  Each failed check answers `parts: false` with its reason. */
+async function probeReferenceParts(d: ReferenceDirect, guard: ArtifactStoreGuard): Promise<ArtifactStorePartProbe> {
+  const no = (reason: string): ArtifactStorePartProbe => ({ parts: false, reason: `reference-direct-store: the part probe failed: ${reason}` });
+  if (d.limits?.parts === undefined) return no("the store declares no uploads in parts");
+  const family = `objects/${d.spaceToken}/`;
+  const key = `${family}${PROOF}/${PARTS}/proof-${randomBytes(8).toString("hex")}`;
+  const rule = d.server.faults.abandonPrefix ?? "objects/";
+  if (!family.startsWith(rule) || !key.startsWith(rule)) return no("the abandon rule does not cover every key uploads in parts are written to");
+  const put = async (link: ArtifactStoreLink, body: Buffer) => {
+    const h = { ...link.headers };
+    delete h["content-length"];
+    guard("a proof part");
+    const r = await fetch(link.url, { method: "PUT", headers: h, body: new Blob([body as Uint8Array<ArrayBuffer>]), redirect: "error" });
+    await r.arrayBuffer().catch(() => undefined);
+    return r.status;
+  };
+  const sha = (b: Buffer) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
+  const one = randomBytes(1000), two = randomBytes(700);
+  const other = Buffer.from(two); other[0] = other[0]! ^ 1;
+  guard("the start of a proof upload in parts");
+  const handle = d.server.startParts(key);
+  try {
+    if ((await put(d.partLink(key, handle, 1, sha(one), one.length), one)) !== 200) return no("a part with the signed bytes was refused");
+    if ((await put(d.partLink(key, handle, 2, sha(two), two.length), other)) < 400) return no("a part whose bytes do not match its signed SHA-256 was taken");
+    const listed = d.server.listParts(key, handle);
+    if (listed === undefined || listed.length !== 1 || `sha256:${listed[0]!.sha256}` !== sha(one)) return no("the listing does not hold exactly the part the store took");
+    const outside = `${family}${PROOF}/proof-${randomBytes(8).toString("hex")}`;
+    if ((await put(d.partLink(outside, handle, 1, sha(one), one.length), one)) < 400 || d.head(outside) !== "absent") return no("a part link wrote outside the keys of uploads in parts");
+    if ((await put(d.partLink(key, handle, 2, sha(two), two.length), two)) !== 200) return no("a part with the signed bytes was refused");
+    const all = d.server.listParts(key, handle) ?? [];
+    guard("the completion of a proof upload in parts");
+    if (d.server.completeParts(key, handle, all.map((p) => ({ number: p.number, etag: p.etag, sha256: `sha256:${p.sha256}` }))) !== "completed") return no("the completion was refused");
+    const m = d.server.head(key);
+    if (m?.parts === undefined || m.size !== one.length + two.length || artifactPartsDigest(m.parts.map((h) => `sha256:${h}`)) !== artifactPartsDigest([sha(one), sha(two)]))
+      return no("the completed object does not hold the parts' SHA-256 values");
+    return { parts: true };
+  } finally {
+    d.server.abortParts(key, handle);
+    try { d.remove(key, guard); } catch { /* the proof sweep removes it */ }
   }
 }
 

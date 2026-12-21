@@ -163,6 +163,18 @@ export function directGenerationKey(): string {
 /** Every pending marker, of every digest. */
 export const DIRECT_PENDING_ALL = "=p.*.*";
 
+const ATTEMPT = /^[0-9a-f]{16}$/;
+
+/** One row of the part list a commit attempt prepared for an upload in parts:
+ *  `=l.<uploadId>_<attempt>.<row>`, in the possession bucket. Three tokens, so no principal-row filter
+ *  matches it, and the attempt scopes the rows so that a later attempt never reads an earlier one's. */
+export function directPartListKey(uploadId: string, attempt: string, row: number): string {
+  if (!UPLOAD.test(uploadId)) throw new Error(`"${uploadId}" is not an upload id`);
+  if (!ATTEMPT.test(attempt)) throw new Error(`"${attempt}" is not a commit attempt id`);
+  if (!Number.isSafeInteger(row) || row < 0) throw new Error(`${row} is not a part list row`);
+  return `=l.${uploadId}_${attempt}.${row}`;
+}
+
 /** The digest and upload id a pending marker key names. */
 export function parsePendingKey(key: string): { digest: string; uploadId: string } | undefined {
   const parts = key.split(".");
