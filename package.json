@@ -1298,6 +1298,7 @@
     "smoke:update-local-managers": "tsx implementations/cli/smoke/update-local-managers.smoke.ts && tsx implementations/cli/smoke/update-manager-pin-live.smoke.ts",
     "smoke:update-local-boundary-caller": "tsx implementations/cli/smoke/local-boundary-hold-caller.smoke.ts",
     "smoke:status-row-after-cutover": "tsx implementations/cli/smoke/status-row-after-cutover.smoke.ts",
+    "smoke:split-stack-repair": "tsx implementations/cli/smoke/split-stack-repair.smoke.ts",
     "smoke:update-remote-custody": "tsx implementations/cli/smoke/update-remote-custody.smoke.ts",
     "smoke:update-refusal": "tsx implementations/cli/smoke/update-refusal.smoke.ts",
     "smoke:update-custody": "tsx packages/workspace/smoke/update-custody.smoke.ts",

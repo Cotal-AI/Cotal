@@ -82,6 +82,47 @@ If the wait expires, `cotal update --check` reports a waiting restore. The next 
 attempt or daemon start continues the restore. A damaged installation that cannot be restored still
 reports that repair is needed.
 
+On Linux and macOS, a `cotal update` that runs its reconcile pass can repair a folder an earlier
+release left split. In that state, the stack's delivery member names a process that is gone while a
+plain delivery daemon under the same folder serves. `cotal up` and `cotal down` both refuse. The
+update stops the plain daemon and starts the stack's delivery member through the service controller.
+
+Two paths through `cotal update` return before the reconcile pass, so they run no repair. Windows
+returns before it, and the release that made this state never ran on Windows, so no folder there
+holds it. A `cotal update --self` that finds no newer version and has nothing to reconcile returns
+before it as well, and a run that says `No connector reconciliation was run.` ran no repair either.
+An update that reaches the pass and brings its extensions current runs the repair. That includes a
+`cotal update --self` with something to reconcile and the background auto-update, which can
+therefore stop a plain delivery daemon and start the stack's delivery member in a split folder.
+Running `cotal update` in the folder reaches the reconcile pass.
+
+The step can print three lines:
+
+- `✓ repaired the delivery record of <space> (pid <pid>)`. The PID is omitted when the start did
+  not record one.
+- ``! the delivery record of <space> was not repaired: <reason>. <delivery-state> To repair it
+  yourself, stop the delivery daemon and run `cotal up`.`` after it tried the repair. The delivery
+  state says `A delivery daemon runs.` or `No delivery daemon runs.` It does not say whether the
+  running daemon is the plain one or the stack's member.
+- ``! the delivery record of <space> was not repaired: <reason>. No delivery daemon was stopped. To
+  repair it yourself, stop the delivery daemon and run `cotal up`.`` when another whole-stack
+  operation holds the root's lock.
+
+Any other state is left as it was and this step says nothing about it. Run `cotal up` or `cotal
+down` in that folder to report what is wrong there. The repair never changes the update's outcome
+or exit code.
+
+The repair holds the root's whole-stack lock while it stops the daemon and starts the member, so it
+never runs beside `cotal up`, `cotal down` or a restore on the same folder. It repairs a folder only
+where this machine's own registration for it is the one the stack made and names the same broker the
+folder's stack journal saved. A hand-registered or discovered registration never authorizes a stop.
+The stack member must resolve to a process that is gone, and the plain record's creation pin must
+match its live process. A mismatched, torn or unreadable pin is left alone. Both records and the
+registration are read again under the lock. Only a second split and authorized reading is acted on,
+so a registration withdrawn while the update waited leaves the folder alone. A broker address the
+update cannot take apart matches nothing. A `cotal update` given `--creds` names one mesh by its
+credential file and repairs no registered local folder.
+
 ## Updating the installation
 
 On Linux, when `cotal update --self` finds no newer CLI version and proves the installed package closure
