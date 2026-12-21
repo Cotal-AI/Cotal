@@ -2324,7 +2324,7 @@ async function pluginStack(space: string) {
     await (await openRecordsBucket(nc, space)).put(PLUGIN_CHANNEL_SPACE_STATE_KEY, JSON.stringify({ version: 1, epoch, enabled }));
     await jetstream(nc).publish(`$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`, JSON.stringify({ enabled, epoch }));
   });
-  return { root, space, history: history!, auth, run, must, backup, seedHistory, switchTo, close };
+  return { root, server, space, history: history!, auth, run, must, backup, seedHistory, switchTo, close };
 }
 
 /** The last sequence of every backed-up stream of a stopped preserved store, read on a private clone. */
@@ -2424,6 +2424,10 @@ async function enabledPluginRestoreCell(): Promise<void> {
       assert.match(envelope.error?.message ?? "", message);
       assert.equal(readMaintenanceJournal(root)?.state, "ready", "the refusal left the preserved cut ready");
     }
+    const up = run("up", "--restore", dir, "--restore-only", "registry", "--detach", "--server", stack.server, "--space", stack.space);
+    assert.equal(up.status, 2, `${up.stdout}\n${up.stderr}`);
+    assert.match(up.stderr, message);
+    assert.equal(readMaintenanceJournal(root)?.state, "ready", "the refusal left the preserved cut ready");
     assert.deepEqual(await preservedSequences(stack), before, "no stream of the destination was written");
     return Object.keys(before).length;
   };

@@ -120,8 +120,8 @@ function assertBackupStream(space: string, stream: string): string {
 }
 
 /** Read the protected plugin routing state on a maintenance connection without a broad API probe.
- *  An enabled record is refused unless the caller passes `acceptEnabled` because it handles the
- *  plugin history stream. */
+ *  An enabled record is refused unless the caller passes `acceptEnabled`, which says it decides for
+ *  itself what an enabled space means. */
 export async function readPluginMaintenanceState(nc: NatsConnection, space: string, options: { acceptEnabled?: boolean } = {}): Promise<PluginChannelSpaceSnapshot> {
   try {
     const snapshot = await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), space);

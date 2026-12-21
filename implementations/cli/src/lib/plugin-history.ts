@@ -27,5 +27,5 @@ export function pluginRestoreRefusal(cause: "backup history" | "backup switched 
     cause === "backup history"
       ? "restore does not support plugin channel history yet, and this backup carries it; nothing was restored"
       : "restore does not support switched-on plugin channels yet, and this backup records them as on; nothing was restored",
-    "keep this backup and the store it was taken from; only a backup without plugin channels can be restored");
+    "keep this backup and the store it was taken from; this release cannot restore it");
 }
