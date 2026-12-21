@@ -12,7 +12,7 @@
  *  cell 88g  a recorded name in the dropped part keeps its literal row, and a name no record names has none
  *  cell 88e  a pattern is judged at a name of its own region, not at a name of a narrower pattern
  *  cell 88f  a principal that nothing supplies is complete with no allow row beside 257 stored patterns, and one that holds 257 is over-limit
- *  cell 88h  n patterns that each fix one position meet in 2^n patterns, and the bound is per principal
+ *  cell 88h  n patterns that each fix one position have a closure of 2^n-1 patterns, and the bound is per principal
  *  cell 88i  the pattern of a rule whose author holds nothing is in the closure and gives no allow row
  *  cell 89   a launch grant keeps its pattern while its spawner is forbidden, and a forbid outside its chain is a deny
  *  cell 90   a forbid names a row for the principals it does not reach, and a forbid on an author removes the pattern it supplies
@@ -528,7 +528,7 @@ export async function compileCells(cell: Cell): Promise<void> {
   await cell("cell 88g a recorded name in the dropped part keeps its literal row and an unrecorded one has none", cell88g);
   await cell("cell 88e a pattern is judged at a name of its own region and not at a name of a narrower pattern", cell88e);
   await cell("cell 88f a principal that nothing supplies compiles complete beside 257 stored patterns, and one that holds 257 is over-limit", cell88f);
-  await cell("cell 88h n patterns that each fix one position meet in 2^n patterns, and a principal they all matter to is over-limit", cell88h);
+  await cell("cell 88h n patterns that each fix one position have a closure of 2^n-1 patterns, and a principal they all matter to is over-limit", cell88h);
   await cell("cell 88i the pattern of a rule whose author holds nothing is in the closure and gives no allow row", cell88i);
   await cell("cell 89 a launch grant keeps its pattern while its spawner is forbidden and a forbid outside its chain is a deny", cell89);
   await cell("cell 90 a forbid on a new exact channel changes no row of the principals it does not reach", cell90);
