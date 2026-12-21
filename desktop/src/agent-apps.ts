@@ -33,10 +33,16 @@ function logo(name: string): HTMLElement {
 
 export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
 
-/** One bridge request; progress lines arrive through `onLine`. */
-async function appRequest(send: AgentAppsHost["request"], request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install"; name: string; replace?: true } | { op: "agent-app-sign-in"; name: string } | { op: "agent-app-setup"; name: string; space?: string }, onLine?: (line: string) => void, origin: RequestOrigin = false): Promise<AppResult> {
-  const events = new Channel<Frame & { name?: string }>();
-  events.onmessage = frame => { if ((frame.event as string) === "agent-app-progress" && typeof frame.line === "string") onLine?.(frame.line); };
+/** The form of the attempt a service names on a sign-in's frames: the only one a cancel may name. */
+const SERVICE_ATTEMPT = /^[A-Za-z0-9_-]{22}$/;
+
+/** One bridge request; progress lines arrive through `onLine`, with the attempt the service names on a sign-in's frames. */
+async function appRequest(send: AgentAppsHost["request"], request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install"; name: string; replace?: true } | { op: "agent-app-sign-in"; name: string } | { op: "agent-app-setup"; name: string; space?: string }, onLine?: (line: string, attempt?: string) => void, origin: RequestOrigin = false): Promise<AppResult> {
+  const events = new Channel<Frame & { name?: string; attempt?: unknown }>();
+  events.onmessage = frame => {
+    if ((frame.event as string) !== "agent-app-progress" || typeof frame.line !== "string") return;
+    onLine?.(frame.line, request.op === "agent-app-sign-in" && typeof frame.attempt === "string" && SERVICE_ATTEMPT.test(frame.attempt) ? frame.attempt : undefined);
+  };
   const result = requireResult(await send(request, events, origin));
   if (request.op === "agent-apps" && result.management !== "local" && result.management !== "service" && (typeof result.management !== "string" || !Object.hasOwn(appManagementMessages, result.management))) {
     throw new Error("Cotal could not confirm how this copy can manage agent apps.");
@@ -45,6 +51,8 @@ async function appRequest(send: AgentAppsHost["request"], request: { op: "agent-
 }
 
 type ActionKind = NonNullable<RowView["action"]>["kind"];
+/** A press the panel answers: a row's action, or Cancel on a waiting service sign-in. */
+type PanelAction = ActionKind | "cancel-sign-in";
 
 function statusNodes(view: RowView): Node[] {
   const mark = view.tone === "warn" || view.tone === "failed" ? "warning" : view.tone === "busy" ? "spinner" : undefined;
@@ -63,6 +71,16 @@ function actionButton(app: AgentApp, action: NonNullable<RowView["action"]>, act
   if (action.kind !== "update") button.setAttribute("aria-label", `${action.label}: ${app.title}`);
   // A blocked action stays a real, enabled button, so Enter and Space reach this listener as the click the browser makes of them.
   button.addEventListener("click", () => act(action.kind));
+  return button;
+}
+
+/** The Cancel a waiting service sign-in offers, beside its other action. It stays one button in one place until the cancel
+ *  answers; a press after the first does nothing for that attempt. */
+function cancelButton(app: AgentApp, act: (kind: PanelAction) => void): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button"; button.className = "button secondary app-cancel";
+  button.textContent = "Cancel"; button.setAttribute("aria-label", `Cancel sign-in: ${app.title}`);
+  button.addEventListener("click", () => act("cancel-sign-in"));
   return button;
 }
 
@@ -104,7 +122,7 @@ function renderExtra(holder: HTMLElement, view: RowView): void {
 /** Render one row into `row`, reusing its nodes so a progress line does not rebuild it. The navigation button holds
  *  the app's visible title, so its name "Open {title} setup" contains what it shows; the maker and status beside it
  *  describe it, and its click area covers them. An action the row offers stays beside it, so one click still installs or signs in. */
-export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (kind: ActionKind) => void, open: () => void): void {
+export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (kind: PanelAction) => void, open: () => void): void {
   row.className = "app-row"; row.dataset.state = view.tone; row.dataset.app = app.name;
   if (!row.firstChild) {
     const main = document.createElement("div"); main.className = "app-main";
@@ -137,18 +155,19 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
   }
   renderExtra(row.children[2] as HTMLElement, view);
   const holder = row.children[1] as HTMLElement;
-  // The button is bound to this app object, so it is rebuilt when the app it names, installs or installs from changes.
-  const key = view.action ? JSON.stringify([view.action.kind, view.action.label, app.title, app.install?.source, app.package]) : "";
+  // The button is bound to this app object, so it is rebuilt when the app it names, installs or installs from changes. Cancel
+  // comes first, so it keeps its place when Open sign-in page joins it.
+  const key = view.action || view.cancel ? JSON.stringify([view.action?.kind, view.action?.label, view.cancel, app.title, app.install?.source, app.package]) : "";
   if (holder.dataset.key === key) return;
   holder.dataset.key = key;
   const focused = holder.contains(document.activeElement);
-  holder.replaceChildren(...(view.action ? [actionButton(app, view.action, act)] : []));
+  holder.replaceChildren(...(view.cancel ? [cancelButton(app, act)] : []), ...(view.action ? [actionButton(app, view.action, act)] : []));
   // A replaced action keeps the keyboard on its row: the new action, or the row's own button.
   if (focused) (holder.querySelector<HTMLElement>("button") ?? nav).focus();
 }
 
 /** One app's detail: what is known about its installation and account, and the action its row offers. */
-function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, view: RowView, active: boolean, act: (kind: ActionKind) => void, disabled: boolean, blocked?: string): void {
+function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, view: RowView, active: boolean, act: (kind: PanelAction) => void, disabled: boolean, blocked?: string): void {
   const installed = app.state !== "missing";
   const version = installed && app.version ? ` · version ${app.version}` : "";
   const installation = `${usesUv(app) ? installed ? "uv installed" : "uv not installed" : installed ? "Installed" : "Not installed"}${version}`;
@@ -160,7 +179,7 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   const chats = chatsState(app);
   const chatsFact = chats === "set-up" ? "Set up" : chats === "not-set-up" ? "Not set up" : chats === "needs-attention" ? "Needs attention" : chats === "unknown" ? "Cotal can't check this" : undefined;
   const chatsRows = (app.chats?.rows ?? []).filter(row => row?.action === "connector");
-  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, disabled, blocked, chatsFact, app.chats?.explain, chatsRows]);
+  const key = JSON.stringify([app.name, app.title, app.maker, app.install?.source, app.package, installation, account, status, view.tone, view.line, view.detail, view.action, view.cancel, disabled, blocked, chatsFact, app.chats?.explain, chatsRows]);
   if (body.dataset.key === key) return;
   body.dataset.key = key; body.dataset.state = view.tone;
   const text = (className: string, value: string) => { const node = document.createElement("p"); node.className = className; node.textContent = value; return node; };
@@ -183,8 +202,10 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
     details.append(summary, pre); parts.push(details);
   }
   if (usesUv(app)) parts.push(text("app-detail-note", "Cotal uses uv to set up Hermes when you start an agent."));
+  if (view.cancel && !view.action) { const holder = document.createElement("div"); holder.className = "app-action"; holder.append(cancelButton(app, act)); parts.push(holder); }
   if (view.action) {
     const holder = document.createElement("div"); holder.className = "app-action";
+    if (view.cancel) holder.append(cancelButton(app, act));
     const button = actionButton(app, view.action, act);
     if (blocked && view.action.kind !== "open-page") {
       const reason = document.createElement("p"); reason.className = "app-line app-reason"; reason.id = `app-detail-reason-${app.name}`; reason.textContent = blocked;
@@ -198,6 +219,14 @@ function renderDetail(body: HTMLElement, heading: HTMLElement, app: AgentApp, vi
   // Focus the person left in the body stays in the detail: on its new action, or on the heading.
   if (focused) (body.querySelector<HTMLElement>(".app-action button:not(:disabled)") ?? heading).focus();
 }
+
+/** What a Cancel press and the cancel's answers say. Only a `cancelled` answer naming the pressed attempt says it was cancelled.
+ *  None names a duration: the sign-in's limit is the service's own. */
+const SIGN_IN_CANCELLING = "Cancelling the sign-in.";
+const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed in.";
+const SIGN_IN_CANCEL_NOT_FOUND = "Cotal couldn't find that sign-in to cancel. It may already have finished.";
+const SIGN_IN_CANCEL_UNSUPPORTED = "This background service can't cancel a sign-in. The sign-in ends when you finish it in your browser, or when it times out.";
+const SIGN_IN_CANCEL_UNCONFIRMED = "Cotal couldn't confirm the cancel. If the sign-in is still waiting, it ends when you finish it in your browser, or when it times out.";
 
 /** A finished sign-in that left the app signed out, as its failure says, so the notice on another detail can tell it from a refusal. */
 const STILL_SIGNED_OUT = "the sign-in finished, but the app still reports it is signed out";
@@ -452,8 +481,8 @@ export class AgentApps {
     return !!activity && "attempt" in activity && activity.attempt === attempt;
   }
 
-  private progress(name: string, kind: "installing" | "updating" | "signing-in" | "setting-up", attempt: number): (line: string) => void {
-    return line => {
+  private progress(name: string, kind: "installing" | "updating" | "signing-in" | "setting-up", attempt: number): (line: string, service?: string) => void {
+    return (line, service) => {
       if (!this.current(name, attempt)) return;
       const current = this.activity.get(name);
       if (kind === "updating" && codexUpdateStatus(current?.kind === "updating" ? current.line : undefined) !== codexUpdateStatus(line)) {
@@ -461,7 +490,13 @@ export class AgentApps {
       }
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
       const displayed = line.length > 200 && url ? `${line.slice(0, 199)}…` : line;
-      this.activity.set(name, { kind, line: displayed, attempt, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
+      const kept = { ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) };
+      if (kind === "signing-in") {
+        // The first attempt the service names stays: a later frame never replaces it.
+        const was = current?.kind === "signing-in" ? current : undefined;
+        const named = was?.service ?? service;
+        this.activity.set(name, { kind, line: displayed, attempt, ...kept, ...(named ? { service: named } : {}), ...(was?.cancelling ? { cancelling: true } : {}) });
+      } else this.activity.set(name, { kind, line: displayed, attempt, ...kept });
       this.host.changed();
     };
   }
@@ -600,11 +635,39 @@ export class AgentApps {
       }
     } catch (error) {
       if (!this.current(name, attempt)) return;
+      // A sign-in this window cancelled ends with no failed state, and the change is free. The cancel's answer says what happened.
+      const pressed = this.activity.get(name);
+      if (pressed?.kind === "signing-in" && pressed.cancelling && error instanceof DaemonRefusal && error.native === "CANCELLED") { this.activity.delete(name); return; }
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
       this.failedElsewhere(name);
       this.host.announce(`${title} sign-in did not finish.`);
     } finally { this.host.changed(); }
+  }
+
+  /** Cancel the waiting service sign-in on `name`. The press reacts at once: the line shows it, the window says so, and Cancel
+   *  does nothing again for this attempt. The sign-in's own request, which settles first, changes the row; the cancel's answer
+   *  only chooses what is said, and only while the attempt it was pressed for is still current. */
+  private cancelSignIn(name: string): void {
+    const activity = this.activity.get(name);
+    if (activity?.kind !== "signing-in" || !activity.service || activity.cancelling || activity.attempt === undefined) return;
+    const { attempt, service } = activity;
+    this.activity.set(name, { ...activity, cancelling: true });
+    this.host.announce(SIGN_IN_CANCELLING, { again: true });
+    this.host.changed();
+    // The sign-in has usually settled by the time a cancel answers, so the attempt may be gone; only a newer one, a retry, drops it.
+    const stale = () => { const now = this.activity.get(name); return !!now && "attempt" in now && now.attempt !== undefined && now.attempt !== attempt; };
+    const request = { op: "agent-app-sign-in-cancel", attempt: service };
+    void this.host.request(request, new Channel<Frame>()).then(frame => {
+      const result = requireResult(frame as Frame);
+      if (stale() || result.attempt !== service) return;
+      if (result.outcome === "cancelled") this.host.announce(SIGN_IN_CANCELLED);
+      else if (result.outcome === "not-found") this.host.announce(SIGN_IN_CANCEL_NOT_FOUND);
+    }).catch((error: unknown) => {
+      if (stale()) return;
+      this.host.announce(error instanceof DaemonRefusal && (error.code === "UNKNOWN_OP" || error.native === "UNKNOWN_OP") ? SIGN_IN_CANCEL_UNSUPPORTED
+        : error instanceof DaemonRefusal && error.code === "OPERATION_UNKNOWN" ? SIGN_IN_CANCEL_UNCONFIRMED : refusalMessage(error));
+    });
   }
 
   /** Run the app's own chat setup once. Only the status read after it says whether it worked. */
@@ -647,7 +710,8 @@ export class AgentApps {
     } finally { this.host.changed(); }
   }
 
-  private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
+  private act(app: AgentApp, kind: PanelAction): void {
+    if (kind === "cancel-sign-in") { this.cancelSignIn(app.name); return; }
     // Another app's change is running: say why, on the row and to a screen reader, and send nothing.
     const reason = kind === "open-page" ? undefined : this.blockedReason(app.name);
     if (reason) { this.pressed = { name: app.name, reason }; this.host.announce(reason, { again: true }); this.host.changed(); return; }
@@ -711,7 +775,9 @@ export class AgentApps {
       const line = row.querySelector<HTMLElement>(".app-extra .app-line");
       if (line) {
         line.id = `app-line-${app.name}`;
-        if (reason && this.pressed?.name === app.name && this.pressed.reason === reason) line.dataset.pressed = ""; else delete line.dataset.pressed;
+        const activity = this.activity.get(app.name);
+        const cancelPressed = activity?.kind === "signing-in" && activity.cancelling === true;
+        if (cancelPressed || reason && this.pressed?.name === app.name && this.pressed.reason === reason) line.dataset.pressed = ""; else delete line.dataset.pressed;
       }
       if (this.pressed?.name === app.name && this.pressed.reason !== reason) this.pressed = undefined;
       row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => setActionState(button, disabled, reason ? line?.id : undefined));
