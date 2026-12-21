@@ -10,6 +10,8 @@ finding: quote it, then read the leg's artifact before changing anything.
 - `format <deb|rpm>`
 - `package before: N`
 - `updater files: present`
+- `hook file: real=root:root 644 parents=root-only symlink=refused copy=root:root 644 writable_parent=refused control_removed=1`
+  (both packages ship the install hook; only the deb install runs it)
 - `package after: N+1`
 - `run record: outcome installed, before N, after N+1, last installed this-run`
 - `receipt: phase installed, reason none, from N, to N+1`
