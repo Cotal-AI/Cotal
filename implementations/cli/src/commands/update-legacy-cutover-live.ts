@@ -330,13 +330,13 @@ function runningDeliveryMember(
  *  starts that same instance again through the call that starts a stack member. The instance record
  *  follows the process across the cut, so every reader of the stack's delivery record sees the
  *  daemon that serves, and the daemon keeps the credential its recorded definition names. A stop
- *  that returns without a receipt of its own stopped nothing this call can account for, so it
- *  throws instead of handing back a release for a fence it did not place. */
+ *  that returns has observed the daemon gone, with or without a signal of its own, so the release
+ *  starts that instance either way; a stop that could not establish the exit throws, and no release
+ *  is handed back. */
 async function fenceControllerDelivery(
   member: { definition: ServiceDefinitionSnapshot; instance: ServiceInstanceSnapshot },
 ): Promise<() => Promise<void>> {
-  const stopped = await stopProcessService(member.definition, member.instance);
-  if (!stopped.instance.record.value.processStop) throw new Error("the delivery fence recorded no exit receipt of its own");
+  await stopProcessService(member.definition, member.instance);
   return async () => { await startProcessService(member.definition, { instance: member.instance.name }); };
 }
 
