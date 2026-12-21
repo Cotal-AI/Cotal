@@ -215,8 +215,9 @@ candidate=${"$"}{STANDIN_CANDIDATE:-0.207.0}
 # policy under the pins), drift or drift-fails (the installed version dpkg-query reports). The first read answers as usual.
 late() { local n; n=$(cat "/run/late-$1" 2>/dev/null || echo 0); echo $((n + 1)) > "/run/late-$1"; (( n >= 1 )); }
 # apt-cache policy cotal as real APT 2.6.2 and 2.8.4 printed it, with cotal <installed> installed and <newest> newer in the
-# updater's repository: pin_policy <candidate> <the installed version's priority> <newest>. The repository line names this rig's
-# own source. Only the pin fixture answers in this layout; every other cell reads the shorter answer below, as before.
+# updater's repository: pin_policy <candidate> <the installed version's priority> <newest>. The repository line is a stand-in
+# path; the worker reads only the Candidate line. Only the pin fixture answers in this layout; every other cell reads the
+# shorter answer below, as before.
 pin_policy() {
   printf 'cotal:\n  Installed: %s\n  Candidate: %s\n  Version table:\n' "$installed" "$1"
   printf '     %s 500\n        500 file:/run/cotal-repo/apt stable/main amd64 Packages\n' "$3"
