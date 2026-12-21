@@ -1,4 +1,15 @@
-/** The shipped install and client against a live daemon, with a recording systemd runner. */
+/**
+ * The shipped install and client against a live daemon, with a recording systemd runner.
+ *
+ * Predictions, as literals:
+ *  - control, the daemon home removed while the service runs: `install --dry-run` answers recovered true, and the real
+ *    install answers recovered true and writes the service receipt again;
+ *  - the same home holding state but missing its retained service Node copy and its receipt: `install --dry-run` and the
+ *    real install each refuse with CONFLICT, "the surviving daemon source does not match this installation's protected
+ *    unit; nothing was changed", and the receipt stays absent;
+ *  - the suite ends exit 0 with its last line "lost-home recovery: stock client verifies the same daemon and refuses an
+ *    unverified native owner".
+ */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
