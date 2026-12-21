@@ -1,0 +1,215 @@
+import { canonicalJson, type AgentChainEntry, type AgentChainRecord, type AgentIdentityRecord } from "@cotal-ai/core";
+import { firstIdentity } from "./agent-link-authority.js";
+import type { LinkJournal, LinkPlan, LinkTarget } from "./agent-link-rows.js";
+import { ownerKey, type Enforcement, type PolicyHeadState } from "./channel-tag-policy-head.js";
+import { readChannelTagPolicy } from "./channel-tag-policy.js";
+import { isAgentId, isPersonId, nonempty, type RegistrationHead } from "./channel-tag-store.js";
+import type { ChatSessionRow } from "./chat-session-row.js";
+
+type Intent = PolicyHeadState["intents"][string];
+type Principal = { kind: "person" | "agent"; id: string };
+
+// Each read takes values and returns a value: no store, clock, file or network. A refused or fenced
+// answer carries a reason that names the failure the refusal prevents.
+
+/** Which key a membership test reads. Endpoint custody is neither a person nor an agent and has no profile. */
+type MembershipProfile =
+  | { kind: "person"; person: string }
+  | { kind: "agent"; record: Pick<AgentIdentityRecord, "owner"> }
+  | { kind: "pending-first-link"; journal: Pick<LinkTarget, "owner"> }
+  | { kind: "chat-session"; row: Pick<ChatSessionRow, "owner"> };
+
+type MembershipRead =
+  | { answer: "not-applicable"; reason: string }
+  | { answer: "admitted"; person: string }
+  | { answer: "refused"; why: "malformed-key" | "ended" | "unrecorded" | "unusable-record"; reason: string };
+
+const NOT_APPLICABLE = "No enablement step has started, so no membership is read: refusing here would lock out a space that never enabled policy.";
+const MALFORMED_KEY = "The key is outside the person-key grammar and is never sanitized (SPEC 10278), so a rewritten key cannot match another person's membership.";
+const ENDED = "The person's membership ended, so a head that was absent or unstamped when it ended cannot mint an active root for the person, its agents or its chat sessions while away.";
+const UNRECORDED = "No membership was ever recorded for this key (SPEC 10231), so a signed-in person who is not a member cannot mint a root.";
+const UNUSABLE = "The stored membership value is neither an ended mark nor a non-empty interval, so the read cannot tell an active membership from a damaged one and admits nothing.";
+
+const enablementStarted = (head: RegistrationHead): boolean => head.cut !== undefined && (head.cut.started === true || head.cut.forbidWrite === true);
+
+function keyOf(profile: MembershipProfile): string {
+  switch (profile.kind) {
+    case "person": return profile.person;
+    case "agent": return profile.record.owner;
+    case "pending-first-link": return profile.journal.owner;
+    case "chat-session": return profile.row.owner;
+  }
+}
+
+const refused = (why: "malformed-key" | "ended" | "unrecorded" | "unusable-record", reason: string): MembershipRead => ({ answer: "refused", why, reason });
+
+/**
+ * Whether the person a profile acts for has an active membership at the head. It applies only to a
+ * head whose cut state has started enablement or set the forbid-write marker; with neither it reads
+ * no membership. A person is keyed by its own key, an agent by the owner of its identity record
+ * (a pending first link, which has no record, by the owner of its link journal), and a chat session
+ * by the owner of its row, which is its parent's key. An ended membership and a key with no recorded
+ * membership are both refused, each with its own reason.
+ */
+export function membershipBeforeBranch(head: RegistrationHead, profile: MembershipProfile): MembershipRead {
+  if (!enablementStarted(head)) return { answer: "not-applicable", reason: NOT_APPLICABLE };
+  const key = keyOf(profile);
+  if (!isPersonId(key)) return refused("malformed-key", MALFORMED_KEY);
+  const slot = ownerKey(key);
+  if (!Object.hasOwn(head.members, slot)) return refused("unrecorded", UNRECORDED);
+  const interval = head.members[slot];
+  if (interval === null) return refused("ended", ENDED);
+  return nonempty(interval) ? { answer: "admitted", person: key } : refused("unusable-record", UNUSABLE);
+}
+
+/**
+ * The principal a release is judged for, taken from its record, journal or row and never from a free
+ * identifier, with the chain its authority recorded. A person and a chat session carry no chain; a
+ * chat session's principal is its parent's person key.
+ */
+type FenceSubject =
+  | { kind: "person"; person: string }
+  | { kind: "chat-session"; row: Pick<ChatSessionRow, "owner"> }
+  | { kind: "agent"; record: Pick<AgentIdentityRecord, "agentUid">; chain: AgentChainRecord }
+  | { kind: "pending-first-link"; journal: Pick<LinkPlan, "agentUid" | "startChain"> }
+  | { kind: "pending-later-link"; journal: Pick<LinkTarget, "agentUid">; chain: AgentChainRecord };
+
+type FenceRead =
+  | { answer: "fenced"; why: "reached" | "unreadable-subject" | "chain-mismatch" | "no-revision"; intents: string[]; enforcements: string[]; reason: string }
+  | { answer: "unfenced-by-reach"; revision: string; open: { key: string; intent: Intent }[]; reason: string }
+  | { answer: "clear" };
+
+const REACHED = "An open intent reaches the principal or an entity in its chain, or an enforcement record of the principal is open, so a release now would hand out access the change is about to remove.";
+const UNREADABLE = "The principal's identifier is outside its grammar, so the read cannot tell which intents and records name it and answers fenced rather than clear.";
+const MISMATCH = "The chain record names another agent than the subject, so a chain that is not the subject's would hide an intent that reaches only a starter: the read answers fenced rather than clear.";
+const NO_REVISION = "The head carries no policy revision, so an open intent's base revision cannot be compared with it and the read answers fenced rather than let a release pass.";
+const BY_REACH = "No open intent reaches the principal or its chain and none of its records is open, but an intent's result at its new revision can still differ from the current one: a release made without that check could outrun the change.";
+
+const sameEntity = (a: Principal, b: Principal): boolean => a.kind === b.kind && a.id === b.id;
+
+function principalOf(subject: FenceSubject): Principal {
+  switch (subject.kind) {
+    case "person": return { kind: "person", id: subject.person };
+    case "chat-session": return { kind: "person", id: subject.row.owner };
+    case "agent": return { kind: "agent", id: subject.record.agentUid };
+    case "pending-first-link":
+    case "pending-later-link": return { kind: "agent", id: subject.journal.agentUid };
+  }
+}
+
+const readablePrincipal = (who: Principal): boolean => who.kind === "person" ? isPersonId(who.id) : isAgentId(who.id);
+
+/** The chain a subject's authority recorded, or undefined when the chain record names another agent. */
+function chainOf(subject: FenceSubject): readonly AgentChainEntry[] | undefined {
+  switch (subject.kind) {
+    case "person":
+    case "chat-session": return [];
+    case "pending-first-link": return subject.journal.startChain ?? [];
+    case "agent": return subject.chain.agentUid === subject.record.agentUid ? subject.chain.startChain : undefined;
+    case "pending-later-link": return subject.chain.agentUid === subject.journal.agentUid ? subject.chain.startChain : undefined;
+  }
+}
+
+const reaches = (intent: Intent, who: Principal, chain: readonly AgentChainEntry[]): boolean =>
+  intent.reach.some(entity => sameEntity(entity, who) || chain.some(starter => sameEntity(entity, starter)));
+
+const opens = (record: Enforcement, who: Principal): boolean => sameEntity(record.principal, who);
+
+function failClosed(why: "unreadable-subject" | "chain-mismatch" | "no-revision", reason: string, intents: string[]): FenceRead {
+  return { answer: "fenced", why, intents, enforcements: [], reason };
+}
+
+/**
+ * Whether the head fences a release for the subject. Every stored intent is open: the read takes no
+ * clock and lifts nothing, so an intent whose base revision is not the head's still fences. Lifting a
+ * fence with no commit after it is recovery's job, not this read's (SPEC 10965-10967).
+ * `fenced` names each matching intent key and enforcement key; an enforcement matches on its stored
+ * principal and its key is only the row's name. `unfenced-by-reach` says intents are open but none
+ * reaches the subject: the caller still owes the result check at each intent's new revision before it
+ * releases, and the answer carries each open intent with its key as the head stores it and the head's
+ * revision. `clear` says the head holds no intent and no open record of the principal. A subject whose
+ * principal is outside its grammar, a subject whose chain record names another agent, and an open
+ * intent under a head with no policy revision, answer `fenced`.
+ */
+export function issuanceFenceRead(head: RegistrationHead, subject: FenceSubject): FenceRead {
+  const who = principalOf(subject), chain = chainOf(subject);
+  const open = Object.entries(head.cut?.intents ?? {});
+  const stored = open.map(([key]) => key);
+  if (!readablePrincipal(who)) return failClosed("unreadable-subject", UNREADABLE, stored);
+  if (chain === undefined) return failClosed("chain-mismatch", MISMATCH, stored);
+  const intents = open.filter(([, intent]) => reaches(intent, who, chain)).map(([key]) => key);
+  const enforcements = Object.entries(head.cut?.enforce ?? {}).filter(([, record]) => opens(record, who)).map(([key]) => key);
+  if (intents.length > 0 || enforcements.length > 0) return { answer: "fenced", why: "reached", intents, enforcements, reason: REACHED };
+  if (open.length === 0) return { answer: "clear" };
+  const { revision } = readChannelTagPolicy(head);
+  if (revision === null) return failClosed("no-revision", NO_REVISION, stored);
+  return { answer: "unfenced-by-reach", revision, open: open.map(([key, intent]) => ({ key, intent })), reason: BY_REACH };
+}
+
+/** What `committedLinkOf` answers for one run's own journal, taken as a value. */
+type CommittedLink = { agentUid: string; linkSeq: number } | undefined;
+
+type PendingLinkRead =
+  | { answer: "pending"; arm: "a" | "b-first-link" | "b-later-link" | "c" }
+  | { answer: "not-pending"; why: "committed" | "committed-elsewhere" | "reserved" | "release-prepared" | "another-agent" | "revoked" | "earlier-link" | "record-refused" | "first-link-refused"; reason: string };
+
+type NotPendingWhy = Extract<PendingLinkRead, { answer: "not-pending" }>["why"];
+
+const NOT_PENDING = {
+  committed: "The link is already the current one, and a replacement root would rotate a live run.",
+  "committed-elsewhere": "The committed link answer is not this journal's, so the read does not take it as this journal's commit and gives no replacement root.",
+  reserved: "The journal has no binding yet, so no head can name a root for it and there is nothing to replace.",
+  "release-prepared": "The journal's pins name the root it prepared, so replacing that root would stop the link from completing.",
+  "another-agent": "The identity record belongs to another permanent ID, and this journal must not adopt or replace a record that is not its agent's.",
+  revoked: "A revoked identity takes no replacement root.",
+  "earlier-link": "A later link has replaced this one, and a root given to it would revive a run that ended.",
+  "first-link-refused": "The record is not the one this journal's first link writes, so the first-link fence refuses it and a replacement root could never be committed.",
+} as const satisfies Partial<Record<NotPendingWhy, string>>;
+
+const NO_RECORD_LATER = "A later link needs the record of its earlier link, so with none the commit refuses it and a replacement root would be stranded.";
+const OTHER_LINK = "The record names this lifecycle at another link sequence, actor or state, so the commit refuses it and a replacement root would be stranded.";
+const OTHER_OWNER = "The record's owner is not the journal's, so the link decision refuses it and a replacement root would be stranded.";
+
+const notPending = (why: Exclude<NotPendingWhy, "record-refused">): PendingLinkRead => ({ answer: "not-pending", why, reason: NOT_PENDING[why] });
+const recordRefused = (reason: string): PendingLinkRead => ({ answer: "not-pending", why: "record-refused", reason });
+
+/** Whether the first link this journal writes would find `record`: the test the first-link fence makes, through the same record builder. */
+const isFirstLinkRecord = (journal: LinkJournal, record: AgentIdentityRecord): boolean =>
+  canonicalJson(record) === canonicalJson(firstIdentity(journal, record.createdAt));
+
+/** The record is the earlier link's, or this lifecycle's own at the journal's link sequence, as the commit reads it. */
+function classifyLater(journal: LinkJournal, record: AgentIdentityRecord): PendingLinkRead {
+  if (record.current.lifecycleUid === journal.lifecycleUid) {
+    const adopted = record.linkSeq === journal.linkSeq && record.current.actor === journal.actor;
+    return adopted ? { answer: "pending", arm: "b-later-link" } : recordRefused(OTHER_LINK);
+  }
+  if (record.owner !== journal.owner) return recordRefused(OTHER_OWNER);
+  return record.linkSeq < journal.linkSeq ? { answer: "pending", arm: "c" } : recordRefused(OTHER_LINK);
+}
+
+function classifyRecorded(journal: LinkJournal, record: AgentIdentityRecord): PendingLinkRead {
+  if (record.agentUid !== journal.agentUid) return notPending("another-agent");
+  if (record.state === "revoked") return notPending("revoked");
+  if (record.linkSeq > journal.linkSeq) return notPending("earlier-link");
+  if (journal.linkSeq !== 1) return classifyLater(journal, record);
+  return isFirstLinkRecord(journal, record) ? { answer: "pending", arm: "b-first-link" } : notPending("first-link-refused");
+}
+
+/**
+ * Whether a link journal is a pending link, and by which arm. A pending link is bound, not committed,
+ * and its identity record is in one of three states: (a) absent on a first link; (b) active, naming
+ * this lifecycle and actor at the journal's link sequence, in its first-link form (the record the
+ * first-link fence accepts) or its later-link form (the record the commit adopts); (c) active, owned
+ * by the journal's owner, on a later link with a link sequence below the journal's. `committed` counts
+ * only when it names this journal's agent and link sequence. The answer reads the values as they
+ * stand: it does not show the identity record's storage revision or whether the predecessor run has
+ * settled, so `pending` says the record state fits the arm, not that the commit will succeed.
+ */
+export function classifyPendingLink(input: { journal: LinkJournal; committed: CommittedLink; record: AgentIdentityRecord | undefined }): PendingLinkRead {
+  const { journal, committed, record } = input;
+  if (committed !== undefined) return notPending(committed.agentUid === journal.agentUid && committed.linkSeq === journal.linkSeq ? "committed" : "committed-elsewhere");
+  if (journal.stage === "reserved") return notPending("reserved");
+  if (journal.stage === "release-prepared") return notPending("release-prepared");
+  if (record !== undefined) return classifyRecorded(journal, record);
+  return journal.linkSeq === 1 ? { answer: "pending", arm: "a" } : recordRefused(NO_RECORD_LATER);
+}
