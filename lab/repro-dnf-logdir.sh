@@ -15,10 +15,16 @@
 # stubbed, and none of them is a dnf call: fail, record, receipt and at_stage (write a line to the case log), app and key
 # (the lab's repository file and key), installed_version (rpm -q, as shipped). run is cut from the worker unchanged.
 #
-#   W   the worker's calls as shipped: repoquery --refresh, the --assumeno upgrade decision, and the download.
-#   C   control: the same calls, after the lab appends --setopt=logdir=<scratch> to the worker's dnf_base.
-# For each, the size and mtime of every file under /var/log whose name starts with dnf are recorded before and after, and,
-# for C, every file in the scratch folder. The worker's answers are recorded too, so a call that failed early is visible.
+# The worker makes four dnf5 calls: rpm_dnf's `dnf5 --version`, rpm_candidate's repoquery --refresh, rpm_decision's
+# --assumeno upgrade, and the download. Only the last three carry dnf_base.
+#   W   as shipped.
+#   C   --setopt=logdir=<scratch> appended to dnf_base, so the last three carry it.
+#   C2  --config=<file> appended to dnf_base instead, the file setting logdir=<scratch2>.
+#   C3  as C, and the same --setopt=logdir=<scratch3> on rpm_dnf's --version call too, so all four carry it.
+# For each case, every /var/log/dnf* file is listed with size, mtime and owner after each of the four calls, and every
+# /var/log/dnf* file and scratch file is copied to <out> as <case>.var-log.<file> and <case>.scratch.<file>. dnf5 starts
+# each run's log with a line naming its arguments ("DNF5 launched with arguments"), so the copies show which call wrote
+# where. The worker's answers are recorded too, so a call that failed early is visible.
 #
 # Case lines and the tally are printed only when every setup step succeeded; otherwise the script says setup failed and
 # reports no case.
@@ -52,7 +58,7 @@ shipped=/worker/package-update
 step 'tools'
 dnf install -y -q rpm-build rpm-sign createrepo_c gnupg2 > /dev/null
 readlink -f "$(command -v dnf)"
-dnf --version | head -n 1
+dnf --version | tee /out/dnf5-version.txt
 (( EUID == 0 ))
 
 step 'a signed local repository holding cotal 1.0.1, and cotal 1.0.0 installed'
@@ -116,9 +122,10 @@ wc -l $root/fn-*.sh $root/download-line.sh
 for name in run rpm_dnf rpm_candidate rpm_decision; do [[ $(tail -n 1 $root/fn-$name.sh) == '}' ]]; done
 grep -Fxq '  dnf_opts=(-qy "${dnf_base[@]}")' $root/fn-rpm_candidate.sh
 
-# drive <case> <extra dnf_base option or nothing>: the worker's rpm path from rpm_dnf to the download, in a new $work.
+# drive <case> <extra dnf_base option or nothing> <extra --version option or nothing>: the worker's rpm path from rpm_dnf to
+# the download, in a new $work, with a /var/log listing after each dnf call.
 drive() {
-  local case=$1 extra=${2:-}
+  local case=$1 extra=${2:-} vextra=${3:-}
   (
     set -euo pipefail
     work=$(mktemp -d)
@@ -131,7 +138,19 @@ drive() {
     receipt() { echo "receipt $*" >> "$log"; }
     at_stage() { echo "stage $1" >> "$log"; }
     installed_version() { rpm -q --queryformat '%{VERSION}' cotal; }
-    for name in run rpm_dnf newer rpm_decision version; do source $root/fn-$name.sh; done
+    for name in run newer rpm_decision version; do source $root/fn-$name.sh; done
+    if [[ -n $vextra ]]; then
+      # C3 only: the one --version line of the cut rpm_dnf carries the option too. The rest of the function is the shipped text.
+      local orig new
+      orig='  report=$(timeout -k 5 30 env -u LANGUAGE -u LANG LC_ALL=C "$resolved" --version 2>/dev/null) || return 1'
+      new='  report=$(timeout -k 5 30 env -u LANGUAGE -u LANG LC_ALL=C "$resolved" '"$vextra"' --version 2>/dev/null) || return 1'
+      grep -Fxq -- "$orig" $root/fn-rpm_dnf.sh || fail version-line-not-found
+      awk -v orig="$orig" -v new="$new" '$0 == orig { print new; next } { print }' $root/fn-rpm_dnf.sh > $root/fn-rpm_dnf.$case.sh
+      [[ $(diff $root/fn-rpm_dnf.sh $root/fn-rpm_dnf.$case.sh | grep -c '^>') == 1 ]] || fail version-control-not-applied
+      source $root/fn-rpm_dnf.$case.sh
+    else
+      source $root/fn-rpm_dnf.sh
+    fi
     if [[ -n $extra ]]; then
       # The control: one line is inserted into the cut rpm_candidate, just before the shipped dnf_opts line, so dnf_base
       # holds the extra option before any dnf call reads it. The rest of the function is the shipped text.
@@ -144,10 +163,14 @@ drive() {
     fi
     rpm_dnf || fail unsupported
     echo "dnf $dnf" >> "$log"
+    snapshot /out/$case.after-1-version
     rpm_candidate
     echo "candidate $candidate_version from $from" >> "$log"
+    snapshot /out/$case.after-2-repoquery
     echo "decision $(rpm_decision)" >> "$log"
+    snapshot /out/$case.after-3-decision
     source $root/download-line.sh
+    snapshot /out/$case.after-4-download
     shopt -s nullglob
     files=(*.rpm)
     echo "downloaded ${#files[@]} ${files[*]}" >> "$log"
@@ -161,25 +184,31 @@ snapshot() {
   find /var/log -maxdepth 2 -name 'dnf*' -type f -printf '%p size=%s mtime=%T@ owner=%u\n' 2> /dev/null | sort > "$1"
 }
 
-step 'case W: the shipped calls'
-# Setup's own dnf install wrote /var/log; every dnf file there is removed, so each case starts from none.
-find /var/log -maxdepth 2 -name 'dnf*' -type f -delete
-snapshot /out/W.before
-code=0; drive W || code=$?
-echo "$code" > /out/W.exit
-snapshot /out/W.after
-cat /out/W.before /out/W.after /out/W.worker.log
+printf '[main]\nlogdir=%s/scratch-C2\n' "$root" > $root/c2.conf
 
-step 'case C: the same calls with logdir in the worker dnf_base'
-find /var/log -maxdepth 2 -name 'dnf*' -type f -delete
-mkdir -m 755 $root/scratch-log
-snapshot /out/C.before
-code=0; drive C "--setopt=logdir=$root/scratch-log" || code=$?
-diff $root/fn-rpm_candidate.sh $root/fn-rpm_candidate.C.sh > /out/C.control-diff || :
-echo "$code" > /out/C.exit
-snapshot /out/C.after
-find $root/scratch-log -type f -printf '%f size=%s\n' | sort > /out/C.scratch
-cat /out/C.before /out/C.after /out/C.scratch /out/C.worker.log
+# run_case <case> <scratch dir or nothing> <dnf_base option or nothing> <--version option or nothing>
+run_case() {
+  local case=$1 scratch=$2 code=0 f
+  step "case $case"
+  # Setup's own dnf calls, and the case before, wrote /var/log; every dnf file there is removed, so each case starts from none.
+  find /var/log -maxdepth 2 -name 'dnf*' -type f -delete
+  [[ -z $scratch ]] || mkdir -m 755 "$scratch"
+  snapshot /out/$case.before
+  drive "$case" "$3" "$4" || code=$?
+  echo "$code" > /out/$case.exit
+  for f in /var/log/dnf*; do if [[ -f $f ]]; then cp -- "$f" "/out/$case.var-log.${f##*/}"; fi; done
+  if [[ -n $scratch ]]; then
+    find "$scratch" -type f -printf '%f size=%s\n' | sort > /out/$case.scratch
+    for f in "$scratch"/*; do if [[ -f $f ]]; then cp -- "$f" "/out/$case.scratch.${f##*/}"; fi; done
+  fi
+  [[ ! -f $root/fn-rpm_candidate.$case.sh ]] || diff $root/fn-rpm_candidate.sh $root/fn-rpm_candidate.$case.sh >> /out/$case.control-diff || :
+  [[ ! -f $root/fn-rpm_dnf.$case.sh ]] || diff $root/fn-rpm_dnf.sh $root/fn-rpm_dnf.$case.sh >> /out/$case.control-diff || :
+  cat /out/$case.before /out/$case.after-* /out/$case.worker.log
+}
+run_case W '' '' ''
+run_case C $root/scratch-C "--setopt=logdir=$root/scratch-C" ''
+run_case C2 $root/scratch-C2 "--config=$root/c2.conf" ''
+run_case C3 $root/scratch-C3 "--setopt=logdir=$root/scratch-C3" "--setopt=logdir=$root/scratch-C3"
 touch /out/ready
 LAB
 
@@ -188,25 +217,28 @@ docker run --name "$prefix-lab" -v "$tree/desktop/src-tauri/installers/linux-upd
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$FEDORA_IMAGE" bash -c "$lab" > "$out/lab.log" 2>&1 < /dev/null || status=$?
 (( status == 0 )) && [[ -f $out/ready ]] || setup_failed "the lab stopped with exit $status; see $out/lab.log"
 
-# A dnf log file is one whose name starts with dnf under /var/log.
-grew() { # grew <before> <after>: the dnf log files that appeared or changed size
-  join -a 2 -e none -o 2.1,1.2,2.2 <(sed 's/ mtime=.*//; s/ size=/ /' "$1" | sort) <(sed 's/ mtime=.*//; s/ size=/ /' "$2" | sort) \
-    | awk '$2 != $3 { print $1 }' | paste -sd' '
+# Per case: the exit, the decision, whether the download happened, the first call after which /var/log held a dnf file,
+# and how many "DNF5 launched with arguments" lines each log copy holds, with how many of them are the --version call.
+launches() { if [[ -f $1 ]]; then grep -c 'DNF5 launched with arguments' "$1" || :; else echo 0; fi; }
+version_launches() { if [[ -f $1 ]]; then grep 'DNF5 launched with arguments' "$1" | grep -c -- '--version' || :; else echo 0; fi; }
+first_write() {
+  local call
+  for call in 1-version 2-repoquery 3-decision 4-download; do
+    [[ -s $out/$1.after-$call ]] && { echo "${call#*-}"; return; }
+  done
+  echo none
 }
-w_grew=$(grew "$out/W.before" "$out/W.after")
-c_grew=$(grew "$out/C.before" "$out/C.after")
-c_scratch=$(awk '{ print $1 }' "$out/C.scratch" | paste -sd' ')
-w_calls=$(grep -c '^downloaded 1 ' "$out/W.worker.log" || :)
-c_calls=$(grep -c '^downloaded 1 ' "$out/C.worker.log" || :)
-{
-  printf 'W exit=%s downloaded=%s decision="%s" /var/log dnf files that appeared or grew: [%s]\n' "$(cat "$out/W.exit")" "$w_calls" \
-    "$(sed -n 's/^decision //p' "$out/W.worker.log")" "$w_grew"
-  printf 'C exit=%s downloaded=%s decision="%s" /var/log dnf files that appeared or grew: [%s] scratch: [%s]\n' "$(cat "$out/C.exit")" "$c_calls" \
-    "$(sed -n 's/^decision //p' "$out/C.worker.log")" "$c_grew" "$c_scratch"
-} > "$out/cases.txt"
-reproduced=no control=fail
-[[ $(cat "$out/W.exit") == 0 && $w_calls == 1 && $w_grew == *dnf5.log* ]] && reproduced=yes
-[[ $(cat "$out/C.exit") == 0 && $c_calls == 1 && -z $c_grew && $c_scratch == *dnf5.log* ]] && control=pass
-echo "reproduced item4=$reproduced control C=$control" > "$out/tally.txt"
-cat "$out/cases.txt" "$out/tally.txt"
-(cd "$out" && sha256sum lab.log W.before W.after W.worker.log C.before C.after C.scratch C.worker.log cases.txt tally.txt)
+: > "$out/cases.txt"
+for case in W C C2 C3; do
+  printf '%s exit=%s decision="%s" downloaded=%s /var/log first written after=%s /var/log/dnf5.log launches=%s (--version %s) scratch dnf5.log launches=%s (--version %s) scratch files=[%s]\n' \
+    "$case" "$(cat "$out/$case.exit")" "$(sed -n 's/^decision //p' "$out/$case.worker.log")" "$(grep -c '^downloaded 1 ' "$out/$case.worker.log" || :)" \
+    "$(first_write $case)" "$(launches "$out/$case.var-log.dnf5.log")" "$(version_launches "$out/$case.var-log.dnf5.log")" \
+    "$(launches "$out/$case.scratch.dnf5.log")" "$(version_launches "$out/$case.scratch.dnf5.log")" \
+    "$( [[ -f $out/$case.scratch ]] && awk '{ print $1 }' "$out/$case.scratch" | paste -sd' ' )" >> "$out/cases.txt"
+done
+writes() { [[ $(first_write "$1") != none ]] && echo yes || echo no; }
+ran() { [[ $(cat "$out/$1.exit") == 0 && $(grep -c '^downloaded 1 ' "$out/$1.worker.log" || :) == 1 ]] && echo yes || echo no; }
+printf 'ran W=%s C=%s C2=%s C3=%s\nwrites /var/log W=%s C=%s C2=%s C3=%s\n' "$(ran W)" "$(ran C)" "$(ran C2)" "$(ran C3)" \
+  "$(writes W)" "$(writes C)" "$(writes C2)" "$(writes C3)" > "$out/tally.txt"
+cat "$out/dnf5-version.txt" "$out/cases.txt" "$out/tally.txt"
+(cd "$out" && sha256sum lab.log dnf5-version.txt cases.txt tally.txt)
