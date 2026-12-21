@@ -46,7 +46,7 @@ import {
   assertFactRetentionFloor, IDEMPOTENCY_HORIZON_MS_DEFAULT, RECEIPT_RETENTION_MS_DEFAULT,
   admissionBucket, admissionKey, acceptedBucket, issuedBucket, issuedEvidenceKey, openIssuedStore,
   revocationKey, readRunRevocation, revokeRunAdmission,
-  readPluginMaintenanceState,
+  PluginChannelMaintenanceUnsupportedError, readPluginMaintenanceState,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -94,12 +94,14 @@ async function checkPluginSpaceState(nc: Awaited<ReturnType<typeof connect>>, js
   const enabled = await read();
   c("Release B authority reader returns enabled state and its exact broker revision", enabled.state.version === 1 &&
     enabled.state.epoch === 4 && enabled.state.enabled && enabled.revision === enabledRevision);
-  await refuse("dark release refuses enabled state on read", () => readPluginChannelSpaceState(jsm, space));
+  const enabledState = await readPluginChannelSpaceState(jsm, space);
+  c("the shipped space-state reader returns enabled state and its exact broker revision", enabledState.state.version === 1 &&
+    enabledState.state.epoch === 4 && enabledState.state.enabled && enabledState.revision === enabledRevision);
   const maintenanceError = await readPluginMaintenanceState(nc, space).then(() => undefined, (error: unknown) => error);
   c("maintenance reads refuse enabled state with the typed unsupported error and stable operator sentence",
-    maintenanceError instanceof Error && maintenanceError.constructor.name === "PluginChannelMaintenanceUnsupportedError" &&
+    maintenanceError instanceof PluginChannelMaintenanceUnsupportedError &&
     maintenanceError.message === "this release does not support enabled plugin channels", maintenanceError);
-  await refuse("dark release initializer refuses to replace enabled state", initialize);
+  c("the off-only initializer returns enabled state without replacing it", (await initialize()).revision === enabledRevision);
   c("the off-only initializer leaves enabled state untouched", (await read()).revision === enabledRevision);
   const h = headers();
   h.set("Nats-Expected-Last-Subject-Sequence", String(enabledRevision));

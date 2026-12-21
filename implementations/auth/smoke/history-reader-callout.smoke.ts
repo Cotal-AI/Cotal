@@ -113,14 +113,7 @@ const endpoints: CotalEndpoint[] = [];
 const raws: NatsConnection[] = [];
 let routed = false;
 let readPluginChannelState: ReturnType<typeof pluginChannelStateResolver>;
-const resolveRouting: ReturnType<typeof pluginChannelStateResolver> = async (requestedSpace) => {
-  try { return await readPluginChannelState(requestedSpace); }
-  catch (error) {
-    // Only this fixture lets the exchange and callout use the enabled record on the broker.
-    if (routed && error instanceof Error && error.message === "this release does not support enabled plugin channels") return { enabled: true };
-    throw error;
-  }
-};
+const resolveRouting: ReturnType<typeof pluginChannelStateResolver> = requestedSpace => readPluginChannelState(requestedSpace);
 const calloutDenials: string[] = [];
 let feed: Awaited<ReturnType<typeof startMembershipFeed>> | undefined;
 
