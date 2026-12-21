@@ -130,7 +130,7 @@ The last column says whether that first check is the rule the case names.
 | rule failed-at-install-changed-maybe: breach | install, ended, install, failed, network, no | at stage | no: renamed "rule network-at-check-or-download: breach at install" |
 | rule busy-changed-maybe: breach | install, ended, install, failed, busy, maybe | by outcome | yes |
 | rule busy-at-verify: breach | install, ended, verify, failed, busy, no | at stage | yes |
-| rule busy-refused: breach | install, ended, check, refused, busy, no | at stage | in part: by outcome, the rule it names, fails too |
+| rule busy-refused: breach | install, ended, check, refused, busy, no | at stage | no: renamed 'rule busy-at-check: breach as a refusal' |
 | rule busy-in-a-check: breach | check, ended, install, failed, busy, no | by outcome | yes |
 | rule install-changed-no-in-a-check: breach | check, ended, install, failed, install, no | by outcome | yes |
 | rule installed-changed-yes: breach | install, ended, install, installed, -, maybe | by outcome | yes |
@@ -145,9 +145,10 @@ The last column says whether that first check is the rule the case names.
 | rule interrupted-at-install-maybe: breach | install, ended, download, interrupted, -, no | by outcome | yes |
 | rule interrupted-is-ended: breach | install, running, install, interrupted, -, maybe | fields (an outcome while running) | yes |
 
-"rule busy-refused: breach" is kept as it is. A refused run must be at stage check, and busy is allowed only at stage
-install, so no input can break the refusal rule alone. The case breaks both, and the rule it names is one of the two. Only
-the renamed case passed on a rule other than the one it names. No case is removed.
+"rule busy-refused: breach" is renamed 'rule busy-at-check: breach as a refusal', with its input unchanged. No case can reach
+"busy is not a refusal code" on its own: busy is valid only at stage install (Rust :82, TS :83) and a refusal only at stage
+check (Rust :87, TS :86), so every refused busy run is refused at the stage rule first. The two renamed cases were the only
+ones that passed on a rule other than the one they named. No case is removed.
 
 Predicted:
 - The parse count stays 75. `EXPECTED_KINDS.parse` stays 75.
