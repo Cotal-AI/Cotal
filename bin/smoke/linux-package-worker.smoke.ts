@@ -285,8 +285,8 @@
  *      descriptor open; `lock_bytes=0` afterwards agrees.
  * The worker records its own end before the install stage (bin/smoke/linux-package-worker.predictions.md gives each cell's lines). A
  * stand-in /usr/sbin/flock shortens the worker's own lock wait (STANDIN_FLOCK_WAIT) or fails it (STANDIN_FLOCK_EXIT); a root holder
- * keeps the lock with `flock -x`; a signal goes to every process in the worker's session, as systemd's stop sends it to every
- * process of the unit, with the worker started under setsid:
+ * keeps the lock with `flock -x`; a signal goes first to the worker, as systemd's stop sends it to the unit's main process, and
+ * then to every other process in the worker's session, with the worker started under setsid:
  *  W120: a lock wait that runs out ends failed lock-wait, stage lock, changed no, exit 1; control: the holder lets go in time;
  *  W121: flock failing otherwise ends failed stopped at lock, exit 2; W120's run is its control;
  *  W122: a command failing at check (package-format removed) ends failed stopped at check; control: the file present;
@@ -2073,10 +2073,14 @@ try {
     const value = Number((raw(box, "/run/bg.done") ?? "").trim());
     return Number.isInteger(value) ? value : undefined;
   };
-  /** The signal to every process in the worker's session, as systemd's stop sends it to every process of the unit. A process
-   *  group is not enough: timeout(1) moves itself and its command into a group of their own. */
-  const signalGroup = (box: Box, signal: string): boolean => shell(box, `sid=$(cat /run/bg.pgid) && for p in /proc/[0-9]*; do ` +
-    `st=$(cat "$p/stat" 2>/dev/null) || continue; set -- \${st##*) }; [ "$4" = "$sid" ] && kill -${signal} "\${p#/proc/}" 2>/dev/null; done; true`).status === 0;
+  /** The signal in the order systemd's stop sends it: unit_kill_context in systemd v256 src/core/unit.c signals the unit's main
+   *  process first, then its control process, then the rest of its control group. The worker leads its own session, so its pid
+   *  is the session id, and it stands in for the main process; this oneshot unit has no control process; every other process in
+   *  the session stands in for the rest of the control group. A process group is not enough for the rest: timeout(1) moves
+   *  itself and its command into a group of their own. */
+  const signalGroup = (box: Box, signal: string): boolean => shell(box, `sid=$(cat /run/bg.pgid) && kill -${signal} "$sid" && ` +
+    `for p in /proc/[0-9]*; do pid=\${p#/proc/}; [ "$pid" = "$sid" ] && continue; st=$(cat "$p/stat" 2>/dev/null) || continue; ` +
+    `set -- \${st##*) }; [ "$4" = "$sid" ] && kill -${signal} "$pid" 2>/dev/null; done; true`).status === 0;
   const waitingAt = (id: string): string => `grep -qF '"state":"waiting"' ${STATE}/runs/${id}.json 2>/dev/null`;
   const ownEnd = (label: string, exit: number | undefined, file: Record<string, unknown> | undefined, extra = ""): void =>
     console.log(`  COUNT ${label} exit=${exit ?? "none"} outcome=${file?.outcome ?? "none"} code=${file?.code ?? "none"} stage=${file?.stage ?? "none"} changed=${file?.changed ?? "none"}${extra}`);
