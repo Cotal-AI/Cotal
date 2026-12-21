@@ -9,13 +9,14 @@ all three runs, `runs/` holds two ended install runs of 0.206.0 to 0.207.0, each
 run `e…`. An installed run is proven only by `last-installed.json` naming it (update-linux-reading.ts `resultOfFile`). Only that
 file changes between the runs:
 
-| run | last-installed.json | exit | sentence | updater calls | installing lines |
+| run | last-installed.json | exit | sentence | systemctl calls | installing lines |
 |---|---|---|---|---|---|
 | no pointer (control) | absent | 3 | the unconfirmed sentence, not the installed one | the two reads below, in order | 0 |
 | other run's pointer (control) | the worker's pointer naming `e…`, whose run file is there | 3 | the unconfirmed sentence, not the installed one | the two reads below, in order | 0 |
 | with pointer | the worker's pointer naming `f…` | 0 | "Cotal 0.207.0 is installed.", not the unconfirmed sentence | the two reads below, in order | 0 |
 
-Each run's calls to the stand-in `systemctl` that name the updater's unit are exactly these two, in this order, and no other:
+Each run's whole list of calls to the stand-in `systemctl` (`r.calls`, every call it logged, whatever unit it names) is exactly these
+two, in this order, and no other:
 
 1. `--system --no-pager show --property=ExecStart --value cotal-package-update@install.service`, the unit's definition read.
 2. `--system --no-pager show --property=ActiveState --property=InvocationID cotal-package-update@install.service`, its state read.
@@ -39,7 +40,10 @@ The second run in the state changes no other term:
 - The cell's own files are written through `own()`, so the next `setState` removes `e…` before C3 writes its own `e…` check run
   with `flag: "wx"`.
 
-Predicted. Every R7 COUNT line is the same as at 5653fe48, and they are now asserted through the two calls above:
+The cell compares the whole call list, not only the calls that name the updater's unit, so a run that also called `systemctl` on
+any other unit, before, between or after the two reads, fails. In all three runs `calls=2` already equals `updater_calls=2`.
+
+Predicted. Every R7 COUNT line is the same as at 2192640f, and they are asserted through the whole call list above:
 
 - `COUNT package_owned_unit_activating_no_pointer exit=3 calls=2 updater_calls=2 starts=0 first_start_is_install=0 first_start_is_check=0 unit_read_before_start=0 home_listed_at_start=none records_in_home_at_start=none records_after=0`
 - `COUNT unit_activating_no_pointer installing_lines=0`
@@ -53,6 +57,9 @@ Predicted. Every R7 COUNT line is the same as at 5653fe48, and they are now asse
   placeholder.
 
 `starts_over_all_runs` does not change: R7 makes no start.
+
+On a host with the test-owned state folder, the suite reads `27 passed, 0 failed, 2 not reached`. The two not reached are U0 and
+C0, which need a host with no state folder.
 
 The suite keeps its 29 cells. Before the change, on main, R7 reads `package_owned_unit_activating exit=3 calls=2 starts=0`
 and fails.
