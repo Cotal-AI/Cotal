@@ -439,6 +439,9 @@ export async function cutoverLocalLegacyManagers(
   targetVersion: string,
 ): Promise<{ ok: boolean; userLines: string[] }> {
   const userLines: string[] = [];
+  // An interrupted cut stopped the source Manager and did not finish the move, so the update is not
+  // a success whatever else it did. Every other outcome keeps the result this function had.
+  let ok = true;
   const own = selectOwnManagers(target);
   for (const manager of own) {
     const controlTarget = await resolveControlTarget(
@@ -491,6 +494,7 @@ export async function cutoverLocalLegacyManagers(
       deps: buildLiveCutoverDeps(manager, controlTarget, stackKind, spaceAuth, sourceEpoch),
     });
     if (outcome.userLine) userLines.push(outcome.userLine);
+    if (outcome.kind === "interrupted") ok = false;
   }
-  return { ok: true, userLines };
+  return { ok, userLines };
 }
