@@ -23,10 +23,14 @@ Each person is bound to their `cli` actor if present at appointment, otherwise t
 An inactive `cli` row blocks appointment even if `web` is active. A later CLI sign-in does not
 replace a web binding. Refreshing a live grant with the same lifecycle UID preserves the appointment.
 Revoking either bound grant ends it, even if the person rejoins with the same UID. A different
-lifecycle also ends it. Make a new appointment with a fresh id in either case. After upgrading,
-replace appointments that predate the grant continuity check. The host refuses them because it
-cannot verify uninterrupted access. Keep the appointment id server-side. Never reuse a host
-request id across appointments or actors.
+lifecycle also ends it. Make a new appointment with a fresh id in either case.
+
+Upgrade all grant writers and the host together. Before appointing against older interactive
+grants, refresh the active rows through the normal ledger writer with their existing UIDs and
+permissions. The owner must withdraw and replace earlier appointments. The host cannot prove
+uninterrupted access for them. It returns 403 for use and 409 for reuse of the id. Neither code
+alone identifies the cause. Keep the appointment id server-side. Never reuse a host request id
+across appointments or actors.
 
 ## Caller policy [#caller-policy]
 
