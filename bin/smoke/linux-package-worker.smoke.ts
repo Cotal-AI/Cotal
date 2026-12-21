@@ -163,6 +163,20 @@
  *      download, the download, and the decision again before the install), counted from the stand-in's own record of each call
  *      it was invoked for. Every one names the run's own folder as its logdir: the folder the call ran in, a fresh one under
  *      /tmp, gone once the run ends. This rig has no real DNF5, so whether DNF5 honours the option is not shown here.
+ * W80's state reached by a real worker rather than seeded. /usr/bin/mv is a wrapper (the worker's PATH is fixed, so it must be
+ * there): it runs the real mv, moved to /usr/bin/mv.real, and logs each call. When the destination is runs/<INVOCATION_ID>.json
+ * and that file now holds "state":"ended" and "outcome":"installed", it logs a match, and with WRAPPER_KILL_WORKER set it sends
+ * SIGKILL to the worker (/run/worker.pid, as STANDIN_KILL_WORKER does) and logs the kill. R is the run installed under the
+ * wrapper, P the prior verified install. Predictions, as literals:
+ *  W96 control (Wx): the wrapper with no kill. A plain install of 0.207.0 exits 0, installs once, and R's run file reads ended,
+ *      installed, stage install, changed yes; last-install.json and last-installed.json both name R. The wrapper logged at
+ *      least one call, exactly one match naming R's run file, and no kill;
+ *  W97 RED (Wy): after P, the wrapper kills the worker after R's record is renamed into place (R installs 0.208.0). The worker
+ *      exits 137, with exactly one install; R's run file reads ended, installed, stage install, changed yes; last-install.json
+ *      names R and last-installed.json still names P. The wrapper logged exactly one match and exactly one kill, both naming
+ *      R's run file, and R's last logged call is that run file. A plain install after it, offering 0.209.0, ends `refused
+ *      unresolved` at check, changed no, nothing downloaded or installed, both pointers and R's run file byte for byte as
+ *      before, and the wrapper's match and kill counts still 1. The same cell runs W96's control in its own container.
  * Where each hold comes from in this rig. Nothing is installed, registered or set in any package database: every hold is an inert,
  * labelled fixture fact, and what the operating system's tools would make of it is not claimed. The effective-policy proof is
  * separate.
