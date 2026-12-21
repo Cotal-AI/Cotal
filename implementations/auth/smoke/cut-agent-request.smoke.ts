@@ -117,9 +117,14 @@ function cell51(ck: Ck) {
 }
 
 function cell53(ck: Ck) {
+  const seeMessage = messageOf(body({ action: "see", which: endpointWhich }), enabled);
   ck.eq("cell 53: a see cut is unimplemented", answer(body({ action: "see", which: endpointWhich }), enabled), "unimplemented 15.1");
-  ck.ok("cell 53: its reason says the evaluator does not decide see and call yet", messageOf(body({ action: "see", which: endpointWhich }), enabled).includes("see and call cuts"));
+  ck.ok("cell 53: the see reason names its missing evaluator decision", seeMessage.includes("the evaluator does not decide see cuts yet"));
+  ck.ok("cell 53 control: the see reason does not name the issuer gap", !seeMessage.includes("the issuer does not yet omit"));
+  const callMessage = messageOf(body({ action: callAction, which: endpointWhich }), enabled);
   ck.eq("cell 53: a call cut is unimplemented", answer(body({ action: callAction, which: endpointWhich }), enabled), "unimplemented 15.1");
+  ck.ok("cell 53: the call reason names its missing class-grant omission", callMessage.includes("the issuer does not yet omit every class grant of the endpoint that can reach instanceId"));
+  ck.ok("cell 53 control: the call reason does not name the see evaluator gap", !callMessage.includes("the evaluator does not decide see cuts yet"));
   const allowed: readonly (readonly [string, unknown])[] = [["read", channelWhich], ["post", channelWhich], ["tags", channelWhich], ["access", agentWhich], ["manage", agentWhich]];
   for (const [action, which] of allowed) ck.eq(`cell 53 control: a ${action} cut passes the same head`, answer(body({ action, which }), enabled), "passes");
 }
@@ -236,7 +241,7 @@ function replyCell(ck: Ck) {
     ["a malformed body", body({ agent: "alias" }), enabled, "bad-request", "15.1", "agent"],
     ["a space not enabled", body(), noCut, "failed-precondition", "15", "not enabled"],
     ["an unset marker", body(), startedOnly, "failed-precondition", "15.3", "marker is unset"],
-    ["a see cut", body({ action: "see", which: endpointWhich }), enabled, "unimplemented", "15.1", "see and call"],
+    ["a see cut", body({ action: "see", which: endpointWhich }), enabled, "unimplemented", "15.1", "does not decide see cuts"],
   ];
   for (const [label, raw, head, code, clause, why] of cases) {
     const result = checkCutAgentRequest(raw, head);
