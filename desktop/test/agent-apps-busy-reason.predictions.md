@@ -130,3 +130,70 @@ B1, B2a, B2k, B5 and T1 keep their expectations. B2k also checks that both of it
 
 This replaces the earlier `rows=9` total, and the earlier "Corrected after the real-window check" note on B2k. A repeated press
 now changes the live region; R1 shows it.
+
+## Revision: presses closer together than one frame are said once (written before the change, not run)
+
+### The rule
+
+Presses closer together than one animation frame are said once. Not every press can be heard: a live region speaks on a change,
+and two presses within one frame leave no time between them for two changes.
+
+`desktop/src/announcer.ts` keeps the pending repeat's message with its frame. A call for the message already waiting returns
+before anything else, so the region stays empty until that frame and then becomes the message once. A different message still
+cancels the waiting repeat and is written at once.
+
+Before this, the second of two close presses cancelled the first's frame and wrote the reason back in the same task, beside the
+emptying, so the change could merge into none. With the rule, the one announcement for both presses is the change after the
+frame.
+
+The `AgentAppsHost.announce` doc line and the changeset say the same. The changeset gains: "Presses closer together than one
+screen refresh are said once."
+
+### B2k drives the real announcer
+
+B2k routes the panel's announcements, from just before its presses, into `announceIn` (imported from `../src/announcer.ts`) on
+a `role="status"` region in a `pretendToBeVisual` jsdom window with `requestAnimationFrame` bound, as R1 does. The region
+already holds the reason, as it does after an earlier press. A MutationObserver counts how often its text becomes the reason.
+
+| Part | Presses | Expected |
+| --- | --- | --- |
+| close | two focused clicks on the blocked Codex Install, with no frame between them | right after both clicks the region is empty; after one frame it is the reason; it became the reason exactly once; requests `[]` |
+| apart (control) | the same two clicks, one frame apart, on a fresh panel and region | it became the reason exactly twice; it ends as the reason; requests `[]` |
+| idle (control) | one focused click with nothing running | the first request is `agent-app-install:codex` |
+
+B2k's name becomes: `B2k: two presses less than a frame apart are said once, a frame apart twice, and neither sends anything`.
+Its assertion message is exactly: `` `B2k and its controls: close=${close.became} emptyBetween=${close.emptyBetween} apart=${apart.became} sent=${close.sent + apart.sent}` ``,
+which reads `B2k and its controls: close=1 emptyBetween=true apart=2 sent=0` when it holds.
+
+It stays one row.
+
+### Names that claimed more than their cell shows
+
+The other click rows record the host's calls; they do not reach a live region. Their names now say what they observe:
+
+- B2a and B2f: `${id}: ${label} on the blocked Codex Install asks the window to say the reason once, in the same frame, and
+  sends nothing`.
+- B3: `B3: Codex's own detail says the same, and each of three focused clicks asks the window to say the reason and sends
+  nothing`.
+- The file header says the clicks ask the window to say the reason, that B2k and R1 drive the real announcer, and that presses
+  closer together than one frame are said once.
+
+### Totals
+
+`COUNT busy_reason rows=10 wrong=0`. `COUNT busy_reason_kinds rows=5 wrong=0`.
+
+The desktop suite at a trial merge on main 988ac1ac: main's own count there plus 11 tests and plus 11 passes, 0 failed, and
+the same skips as main. Revision f1 was +11 over that base, and this revision adds no test.
+
+### Sentence map
+
+| Sentence | Where | The line that makes it true |
+| --- | --- | --- |
+| "presses closer together than one animation frame are said once" | `announcer.ts` doc of `pending` and of `announceIn` | `if (waiting?.message === message) return;` before any write |
+| "a different message still cancels the waiting repeat and is written at once" | `announcer.ts` doc of `announceIn` | `if (waiting) { cancelAnimationFrame(waiting.frame); … }`, then `region.textContent = message` when it differs |
+| "`again` is for a person's press … presses closer together than one animation frame are said once" | `agent-apps.ts` `AgentAppsHost.announce` doc | `act()`'s blocked branch is the only `{ again: true }` caller, and `announceIn` as above |
+| "That action can still be pressed: a click, Enter or Space says why it waits and starts nothing." | changeset (unchanged) | a click: B2a, B2f, B3; Enter and Space: the button stays enabled (`setActionState`) and the real-window check |
+| "Presses closer together than one screen refresh are said once." | changeset | the `waiting?.message === message` return; B2k close |
+| B2k's name | test | the close, apart and idle parts above |
+| B2a, B2f and B3 names: "asks the window to say the reason" | test | they assert the host's recorded `announce` calls |
+| the header | test | B2k and R1 import `announceIn`; the other click rows read the recorded calls |
