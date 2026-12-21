@@ -34,7 +34,9 @@ function ourLink(dir: string, entry: string): boolean {
   return new RegExp(`(^|[\\\\/])stacks[\\\\/][A-Za-z0-9_-]+[\\\\/]skills[\\\\/]${entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`).test(target);
 }
 
-/** Point a Cotal-owned harness home at the requested stack skills as symbolic links. */
+/** Point a Cotal-owned harness home at the requested stack skills as symbolic links, and take away
+ *  the links an earlier launch of that home made for a skill this launch does not name. A launch
+ *  that names no stack makes no folder and removes only those links. */
 export function materializeStackSkills(harness: string, skillsRoot: string, stacks: readonly LaunchSkillStack[]): string[] {
   const wanted = new Map<string, string>();
   for (const stack of stacks) {
@@ -42,7 +44,8 @@ export function materializeStackSkills(harness: string, skillsRoot: string, stac
     for (const skill of readdirSync(sourceRoot, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name))
       wanted.set(skill, join(sourceRoot, skill));
   }
-  mkdirSync(skillsRoot, { recursive: true, mode: 0o700 });
+  if (wanted.size) mkdirSync(skillsRoot, { recursive: true, mode: 0o700 });
+  else if (!lstatSync(skillsRoot, { throwIfNoEntry: false })?.isDirectory()) return [];
   for (const skill of wanted.keys())
     if (lstatSync(join(skillsRoot, skill), { throwIfNoEntry: false }) && !ourLink(skillsRoot, skill))
       refuseStacks(harness, stacks, `${join(skillsRoot, skill)} is already there and this launch did not put it there, so it is left alone`);

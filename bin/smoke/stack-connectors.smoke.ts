@@ -10,7 +10,10 @@
  * Each harness takes the stack through its own documented door: Claude Code a second
  * `--plugin-dir`, pi a `--skill` folder, OpenCode the inline config's `skills`, Hermes the managed
  * profile's `skills.external_dirs`, and Jcode and Codex a `skills` folder of links in the private
- * home Cotal owns for that seat. A name this build does not ship refuses on all six, in one shape.
+ * home Cotal owns for that seat. A connector receives stacks the launcher already resolved, so the
+ * refusal of a name this build does not ship is the resolver's: the last cell of each group asks the
+ * resolver every launcher calls, under that harness's name, and no connector runs in it. A Jcode or
+ * Codex seat that launches again with no stack keeps none of the links its earlier launch made.
  *
  * Pure (no NATS, no broker, no harness binary). It writes under its own temporary root and removes
  * every launch artifact. Needs dist built (imports the packages by name).
@@ -65,17 +68,13 @@ const argPair = (args: readonly string[], flag: string, val: string): boolean =>
   return false;
 };
 
-/** Every connector refuses a stack this build does not ship, in the one shared shape. */
-function refusesUnknown(label: string, connector: Connector, harness: string): void {
-  try {
-    const spec = connector.buildLaunch({ ...base, name: "unknown-stack", stacks: stacksFor(harness, ["cooking"]) } as LaunchOpts);
-    discardLaunchArtifacts(spec.artifacts);
-    check(`${label} refuses a stack this build does not ship`, false, "did not throw");
-  } catch (e) {
-    const message = (e as Error).message;
-    check(`${label} refuses a stack this build does not ship, naming the harness and the stack`,
-      message === `the ${harness} connector cannot load the "cooking" skill stack for this launch: this build ships "coding"`, message);
-  }
+/** The resolver every launcher calls before a connector refuses a stack this build does not ship,
+ *  in one shape for every harness name. No connector runs here. */
+function resolverRefusesUnknown(label: string, harness: string): void {
+  let message = "did not throw";
+  try { stacksFor(harness, ["cooking"]); } catch (e) { message = (e as Error).message; }
+  check(`the resolver refuses a stack this build does not ship for ${label}, naming the harness and the stack`,
+    message === `the ${harness} connector cannot load the "cooking" skill stack for this launch: this build ships "coding"`, message);
 }
 
 try {
@@ -90,7 +89,7 @@ try {
     discardLaunchArtifacts(on.spec.artifacts);
     discardLaunchArtifacts(off.spec.artifacts);
   }
-  refusesUnknown("claude code", claudeConnector, "claude");
+  resolverRefusesUnknown("claude code", "claude");
 
   console.log("\npi — one --skill folder per stack");
   {
@@ -101,7 +100,7 @@ try {
     discardLaunchArtifacts(on.spec.artifacts);
     discardLaunchArtifacts(off.spec.artifacts);
   }
-  refusesUnknown("pi", piConnector, "pi");
+  resolverRefusesUnknown("pi", "pi");
 
   console.log("\nopencode — the inline config's skills");
   {
@@ -120,7 +119,7 @@ try {
     discardLaunchArtifacts(on.spec.artifacts);
     discardLaunchArtifacts(off.spec.artifacts);
   }
-  refusesUnknown("opencode", opencodeConnector, "opencode");
+  resolverRefusesUnknown("opencode", "opencode");
 
   console.log("\nhermes — the managed profile's skills.external_dirs");
   {
@@ -145,7 +144,7 @@ try {
     discardLaunchArtifacts(on.spec.artifacts);
     discardLaunchArtifacts(off.spec.artifacts);
   }
-  refusesUnknown("hermes", hermesConnector, "hermes");
+  resolverRefusesUnknown("hermes", "hermes");
   {
     // The adopted profile is the person's own and this mode does not edit its config.yaml.
     process.env.COTAL_HERMES_ADOPT_HOME = root;
@@ -176,9 +175,17 @@ try {
       (offHome === undefined || !existsSync(join(root, ".cotal", "jcode", offHome, "skills"))) && !off.text.includes("cstack"), off.text);
     discardLaunchArtifacts(off.spec.artifacts);
   }
-  refusesUnknown("jcode", jcodeConnector, "jcode");
+  {
+    // The same seat again, its persona no longer naming the stack: the home outlives the launch.
+    const again = built(jcodeConnector, { name: "jcode-on" });
+    const home = readdirSync(join(root, ".cotal", "jcode")).find((d) => d.startsWith("smoke-jcode-on"))!;
+    const left = readdirSync(join(root, ".cotal", "jcode", home, "skills"));
+    check("the same seat launched again with no stack keeps none of the links", left.length === 0 && !again.text.includes("cstack"), left);
+    discardLaunchArtifacts(again.spec.artifacts);
+  }
+  resolverRefusesUnknown("jcode", "jcode");
 
-  console.log("\ncodex — links in the seat's own CODEX_HOME (unproven against the real binary)");
+  console.log("\ncodex — links in the seat's own CODEX_HOME (pnpm proof:stack-discovery-codex asks the real binary)");
   {
     const on = built(codexConnector, { name: "codex-on", stacks: stacksFor("codex", ["coding"]) });
     const skills = codexStackSkillsRoot({ space: "smoke", name: "codex-on", workspaceRoot: root });
@@ -191,7 +198,13 @@ try {
       !existsSync(codexStackSkillsRoot({ space: "smoke", name: "codex-off", workspaceRoot: root })) && !off.text.includes("cstack"), off.text);
     discardLaunchArtifacts(off.spec.artifacts);
   }
-  refusesUnknown("codex", codexConnector, "codex");
+  {
+    const again = built(codexConnector, { name: "codex-on" });
+    const left = readdirSync(codexStackSkillsRoot({ space: "smoke", name: "codex-on", workspaceRoot: root }));
+    check("the same seat launched again with no stack keeps none of the links", left.length === 0 && !again.text.includes("cstack"), left);
+    discardLaunchArtifacts(again.spec.artifacts);
+  }
+  resolverRefusesUnknown("codex", "codex");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

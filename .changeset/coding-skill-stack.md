@@ -28,7 +28,9 @@ links in the private home Cotal owns for the seat. Nothing is copied into a pers
 folders, no configuration of theirs is edited, nothing is installed machine-wide, no skill text
 enters a prompt, a relaunch leaves no duplicate, and live sessions are not restarted. A harness that
 cannot load the stack for a launch refuses the launch and names the harness and the stack, as Hermes
-does for a launch pointed at a person's own profile.
+does for a launch pointed at a person's own profile. A Jcode or Codex seat's private home outlives
+one launch, so a launch of that seat whose persona has dropped the stack removes the links the
+earlier launch made.
 
 The published binary ships the stack once through its workspace package. The Manager and direct CLI
 launch resolve each name to that bundle before calling a connector, so built-in and later-installed

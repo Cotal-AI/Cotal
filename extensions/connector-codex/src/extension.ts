@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, stackSkillsDirs } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
 import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV } from "./fork-bundle.js";
@@ -336,10 +336,10 @@ export const codexConnector: Connector = {
     if (tier && "service_tier" in overrides) throw new Error(TIER_CONFLICT);
     if (hasOverrides) env.COTAL_CODEX_CONFIG = JSON.stringify(overrides);
 
-    // A stack name this build does not ship refuses before anything is written. Where the stack
-    // then goes, and what would confirm or refute it, is the whole subject of stack-skills.ts.
-    stackSkillsDirs(opts.stacks ?? []);
     if (opts.validateOnly) return { command: "", args: [] };
+    // The launcher resolved the stack names before this call. Where the stack goes, what would
+    // confirm or refute it, and why a launch with no stack still calls this, is the subject of
+    // stack-skills.ts.
     materializeCodexStackSkills(opts);
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
     // signal-less runtime. Minted here, after every refusal, because minting makes its socket

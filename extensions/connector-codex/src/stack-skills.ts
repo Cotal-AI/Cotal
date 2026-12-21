@@ -6,8 +6,9 @@
  * spawn) and the host derives a per-agent `CODEX_HOME` under it (`codexSeatHome` →
  * `<root>/.cotal/codex/<seat>`, made and hardened by `prepareCodexHome` in host.ts). The person's
  * own `~/.codex` is never that directory; the only thing the seat home borrows from it is a link
- * to `auth.json`. So writing into `<CODEX_HOME>/skills` cannot touch a person's skills, and the
- * seat's lifecycle disposes of the home.
+ * to `auth.json`. So writing into `<CODEX_HOME>/skills` cannot touch a person's skills. The home
+ * is keyed by space and seat name and outlives one launch, so every launch of the seat goes through
+ * this function: one that names no stack takes away the links an earlier launch left.
  *
  * WHAT IS NOT PROVEN, and why this function is on its own. Codex documents no flag, env name or
  * config key for an extra skills root, and the vendor documentation does not say that it lists
@@ -22,7 +23,8 @@
  *   - `cstack-fix-bug` in the list confirms the path, and this function stays.
  *   - absent, the path is refuted; the Codex arm becomes a refusal through `refuseStacks`, as the
  *     adopted Hermes profile already is, and nothing is written into the home.
- * `bin/smoke/codex-stack-discovery.proof.ts` runs that observation.
+ * `bin/smoke/stack-discovery-codex.proof.ts` (`pnpm proof:stack-discovery-codex`) runs that
+ * observation and prints the name Codex lists the skill under.
  */
 import { join } from "node:path";
 import { materializeStackSkills } from "@cotal-ai/connector-core";
@@ -34,9 +36,8 @@ export function codexStackSkillsRoot(opts: Pick<LaunchOpts, "space" | "name" | "
   return join(codexSeatHome(opts.workspaceRoot ?? process.cwd(), opts.space, opts.name), "skills");
 }
 
-/** Put the launch's stacks in the seat's own Codex home. Returns the links it left, or none when
- *  the launch named no stack. */
+/** Put the launch's stacks in the seat's own Codex home. Returns the links it left. A launch that
+ *  names no stack leaves none, makes no folder, and removes the links an earlier launch made. */
 export function materializeCodexStackSkills(opts: Pick<LaunchOpts, "space" | "name" | "workspaceRoot" | "stacks">): string[] {
-  if (!opts.stacks?.length) return [];
-  return materializeStackSkills("codex", codexStackSkillsRoot(opts), opts.stacks);
+  return materializeStackSkills("codex", codexStackSkillsRoot(opts), opts.stacks ?? []);
 }

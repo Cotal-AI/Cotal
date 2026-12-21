@@ -15,6 +15,9 @@
  *      working directory with no repo skills of its own
  *   4. prints whether `cstack-fix-bug` was listed under each
  *
+ * Codex may list a skill under its bare name or behind a qualifier and a colon, so a name counts
+ * when it is `cstack-fix-bug` or ends in `:cstack-fix-bug`, and the proof prints the name it saw.
+ *
  * PASS needs both: listed with the stack, and NOT listed without it. A control that also lists it
  * would mean the list came from somewhere else and proves nothing. Anything that could not run is
  * NOT REACHED, never a pass.
@@ -106,16 +109,23 @@ try {
       return answer.data.flatMap((entry) => entry.skills ?? []).map((s) => String(s.name ?? ""));
     };
 
-    let listed: string[] | undefined;
+    const asListed = (all: string[]): string[] => all.filter((name) => name === SKILL || name.endsWith(`:${SKILL}`));
     try {
-      listed = await names(withStack);
-      grade("codex lists a skill from its own CODEX_HOME", listed.includes(SKILL), { skill: SKILL, got: listed });
+      console.log(`OBSERVED codex version: ${execFileSync(bin, ["--version"], { env: closedEnv(withoutStack), encoding: "utf8", timeout: ASK_MS }).trim()}`);
+    } catch (e) {
+      console.log(`OBSERVED codex version: not read (${(e as Error).message.slice(0, 120)})`);
+    }
+    try {
+      const listed = await names(withStack);
+      console.log(`OBSERVED with the stack, ${listed.length} skills listed, ${SKILL} listed as: ${JSON.stringify(asListed(listed))}`);
+      grade("codex lists a skill from its own CODEX_HOME", asListed(listed).length === 1, { skill: SKILL, got: listed });
     } catch (e) {
       grade("codex lists a skill from its own CODEX_HOME", undefined, { reason: (e as Error).message.slice(0, 200) });
     }
     try {
       const control = await names(withoutStack);
-      grade("a home without the stack does not list it", !control.includes(SKILL), { skill: SKILL, got: control });
+      console.log(`OBSERVED without the stack: ${JSON.stringify(control)}`);
+      grade("a home without the stack does not list it", asListed(control).length === 0, { skill: SKILL, got: control });
     } catch (e) {
       grade("a home without the stack does not list it", undefined, { reason: (e as Error).message.slice(0, 200) });
     }

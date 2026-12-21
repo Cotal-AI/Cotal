@@ -78,7 +78,8 @@ stacks: [coding]
 ```
 
 An agent whose persona does not name a stack gets none, whichever harness it runs on. The list is a
-launch profile, so the choice is per agent and never per harness.
+launch profile, so the choice is per agent and never per harness. Taking the name out of the persona
+takes the stack away at the agent's next launch.
 
 The installed Cotal binary ships one copy of each stack. The Manager or direct CLI launch resolves
 the name to that installed bundle before the connector runs. Connectors added with `cotal ext` use
