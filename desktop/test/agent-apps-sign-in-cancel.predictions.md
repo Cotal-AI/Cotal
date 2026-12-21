@@ -5,7 +5,7 @@ Written before the change and before any run. None was run first to see it fail.
 `PANEL` from `agent-apps-panel.ts`, with every request, announcement and progress frame recorded. The native test is in
 `desktop/src-tauri/src/lib.rs`.
 
-The base is a two-parent merge of main `d71a2aa2` into the service change (B1, `3ef848d0`), so slice A's attempt numbers, the
+The base is main `28bca638`, which holds the service change (B1) as one squashed commit, so slice A's attempt numbers, the
 announcer and the blocked-row rule are all present.
 
 ## The rule
@@ -39,7 +39,7 @@ announcer and the blocked-row rule are all present.
   "Cancelled" is said only on a `cancelled` answer naming the pressed attempt. No sentence names a minute count.
 
 - **The native request.** `DesktopRequest` gains `agent-app-sign-in-cancel { attempt }`. Its `validate` accepts only the
-  `[A-Za-z0-9_-]{22}` form. Its timeout is 150 s, not shorter than the bridge's 90 s (`bin/daemon/desktop-app-routing.ts:294`),
+  `[A-Za-z0-9_-]{22}` form. Its timeout is 150 s, not shorter than the bridge's 90 s (`bin/daemon/desktop-app-routing.ts:325`, in `cancelServiceSignIn`),
   so the window never says "couldn't confirm" before the bridge has decided.
 
 ### When every request slot is taken
