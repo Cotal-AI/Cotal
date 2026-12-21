@@ -12,6 +12,9 @@
  *  - `beginPut` and `commitPut` are the two ends of a put for a caller that hashed the bytes itself and
  *    sends them to the upload link `beginPut` returns, such as a browser. Neither hashes anything.
  *  - `listArtifacts`, `confirmAttach`, `pinArtifact`: one call each.
+ *  - `attachBegin`, `attachAccept`, `attachCancel`, `attachState`: one call each, for attachments
+ *    addressed to one peer (revision 4). `fetchAttempt` reads an accepted attempt as `fetchArtifact`
+ *    reads a channel attachment, and verifies the bytes against the digest the daemon names.
  *
  * `fetchArtifact`, `beginPut` and `commitPut` take an optional `signal`. Once it aborts, the call rejects
  * with the signal's reason and sends nothing more; a request already in flight settles unobserved.
@@ -22,6 +25,9 @@ import { createHash } from "node:crypto";
 import {
   ARTIFACT_CHUNK_MAX, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND,
   ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
+  ARTIFACTS_ATTACH_ACCEPT_COMMAND, ARTIFACTS_ATTACH_BEGIN_COMMAND, ARTIFACTS_ATTACH_CANCEL_COMMAND, ARTIFACTS_ATTACH_STATE_COMMAND,
+  type ArtifactAttemptState, type ArtifactsAttachAcceptInput, type ArtifactsAttachBeginInput, type ArtifactsAttachBeginOutput,
+  type ArtifactsAttachStateOutput, type ArtifactsFetchAttemptBeginOutput,
   type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkReply, type ArtifactsListInput, type ArtifactsListOutput,
   type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput,
 } from "./artifacts-contract.js";
@@ -170,22 +176,38 @@ async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: Artifact
 export async function fetchArtifact(ep: ArtifactsCaller, digest: string, channel: string, opts: ArtifactsCallOptions = {}): Promise<{ name: string; mediaType: string; bytes: Uint8Array }> {
   const { signal } = opts;
   const head = await call<ArtifactsFetchBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, channel }, undefined, signal);
+  return { name: head.name, mediaType: head.mediaType, bytes: await fetchBytes(ep, { digest, channel }, digest, head.size, signal) };
+}
+
+/** The bytes an accepted attachment attempt names, verified against the digest `fetch-begin`
+ *  answered. Only the attempt's two ends may read it; every other caller gets one refusal, whether or
+ *  not the attempt exists. */
+export async function fetchAttempt(ep: ArtifactsCaller, attemptId: string, opts: ArtifactsCallOptions = {}): Promise<{ digest: string; name: string; mediaType: string; bytes: Uint8Array }> {
+  const { signal } = opts;
+  const head = await call<ArtifactsFetchAttemptBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { attempt: attemptId }, undefined, signal);
+  if (typeof head.digest !== "string") throw new EpEnvelopeError("internal", "fetch-begin answered an attempt without its digest, so its bytes cannot be checked");
+  return { digest: head.digest, name: head.name, mediaType: head.mediaType, bytes: await fetchBytes(ep, { attempt: attemptId }, head.digest, head.size, signal) };
+}
+
+/** Read chunks for `selector` until the daemon says the artifact is complete, and return the bytes
+ *  only when they hash to `digest`. */
+async function fetchBytes(ep: ArtifactsCaller, selector: Record<string, unknown>, digest: string, size: number, signal?: AbortSignal): Promise<Uint8Array> {
   const parts: Buffer[] = [];
   let offset = 0;
   for (;;) {
-    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, channel, offset, ...accept }, undefined, signal), signal);
-    const chunk = "link" in r ? Buffer.from(await getFromLink(r.link, offset, r.length, head.size, signal)) : Buffer.from(r.data, "base64");
+    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { ...selector, offset, ...accept }, undefined, signal), signal);
+    const chunk = "link" in r ? Buffer.from(await getFromLink(r.link, offset, r.length, size, signal)) : Buffer.from(r.data, "base64");
     if (chunk.byteLength === 0 && !r.complete)
       throw new EpEnvelopeError("internal", `fetch-chunk returned no bytes at offset ${offset} without completing; the transfer cannot make progress`);
     parts.push(chunk);
     offset += chunk.byteLength;
-    if (offset > head.size) throw new EpEnvelopeError("internal", `fetch returned more than the ${head.size} bytes it announced`);
+    if (offset > size) throw new EpEnvelopeError("internal", `fetch returned more than the ${size} bytes it announced`);
     if (r.complete) break;
   }
   const bytes = Buffer.concat(parts);
   const got = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
   if (got !== digest) throw new EpEnvelopeError("internal", `the fetched bytes hash to ${got}, not ${digest}; they were discarded`);
-  return { name: head.name, mediaType: head.mediaType, bytes: new Uint8Array(bytes) };
+  return new Uint8Array(bytes);
 }
 
 /** One page of the artifacts attached in `channel`. */
@@ -201,4 +223,27 @@ export async function confirmAttach(ep: ArtifactsCaller, args: { digest: string;
 /** Clear the expiry of `digest`'s attachment in `channel`. */
 export async function pinArtifact(ep: ArtifactsCaller, args: { digest: string; channel: string }): Promise<void> {
   await call(ep, ARTIFACTS_PIN_COMMAND, { ...args });
+}
+
+/** Open an attachment attempt for a digest the caller holds, addressed to one peer and carried by a
+ *  direct message or a Session turn. It is readable by no one until `attachAccept` presents a
+ *  statement a trusted attester signed. */
+export function attachBegin(ep: ArtifactsCaller, args: ArtifactsAttachBeginInput): Promise<ArtifactsAttachBeginOutput> {
+  return call<ArtifactsAttachBeginOutput>(ep, ARTIFACTS_ATTACH_BEGIN_COMMAND, { ...args });
+}
+
+/** Present the attester's statement for an attempt the caller opened. */
+export async function attachAccept(ep: ArtifactsCaller, args: ArtifactsAttachAcceptInput): Promise<void> {
+  await call(ep, ARTIFACTS_ATTACH_ACCEPT_COMMAND, { ...args });
+}
+
+/** Withdraw an attempt. Idempotent; a cancel only ever removes access. */
+export async function attachCancel(ep: ArtifactsCaller, attemptId: string): Promise<void> {
+  await call(ep, ARTIFACTS_ATTACH_CANCEL_COMMAND, { attemptId });
+}
+
+/** The state of each named attempt, in order: the attempt's state when the caller opened it, and
+ *  `refused` for any other id. */
+export async function attachState(ep: ArtifactsCaller, attemptIds: string[]): Promise<ArtifactAttemptState[]> {
+  return (await call<ArtifactsAttachStateOutput>(ep, ARTIFACTS_ATTACH_STATE_COMMAND, { attemptIds })).states;
 }

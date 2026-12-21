@@ -14,6 +14,13 @@
  * `accept: ["link"]` gets, from such a store, an upload link on `put-begin` and one range link per
  * `fetch-chunk`, and no artifact byte passes through the daemon. On any other store `accept` changes
  * nothing.
+ *
+ * Revision 4 adds attachments addressed to one peer: an attachment attempt, carried by a direct
+ * message or a Session turn. `attach-begin` opens one for a digest the caller holds, `attach-accept`
+ * makes it readable on a statement a trusted attester signed, `attach-cancel` withdraws it and
+ * `attach-state` tells its sender what became of it. `fetch-begin` and `fetch-chunk` take `{attempt}`
+ * in place of `{digest, channel}`, and only the attempt's two ends may read it. Channel attachments
+ * are unchanged.
  */
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
@@ -29,6 +36,10 @@ export const ARTIFACTS_FETCH_BEGIN_COMMAND = "fetch-begin";
 export const ARTIFACTS_FETCH_CHUNK_COMMAND = "fetch-chunk";
 export const ARTIFACTS_CONFIRM_ATTACH_COMMAND = "confirm-attach";
 export const ARTIFACTS_PIN_COMMAND = "pin";
+export const ARTIFACTS_ATTACH_BEGIN_COMMAND = "attach-begin";
+export const ARTIFACTS_ATTACH_ACCEPT_COMMAND = "attach-accept";
+export const ARTIFACTS_ATTACH_CANCEL_COMMAND = "attach-cancel";
+export const ARTIFACTS_ATTACH_STATE_COMMAND = "attach-state";
 
 /** The largest artifact one put may stage (plan section 8; a draft value, open for the owner). A named
  *  constant so A3's admission hook can replace how the limit is decided. */
@@ -50,13 +61,32 @@ export const ARTIFACT_CHUNK_MAX = 128 * 1024;
 export const ARTIFACTS_LIST_PAGE_LIMIT = 100;
 
 /** The contract revision this module publishes. */
-export const ARTIFACTS_CONTRACT_REVISION = 3;
+export const ARTIFACTS_CONTRACT_REVISION = 4;
 /** What a revision 3 caller may say it can do: take a short-lived link instead of inline bytes. */
 export const ARTIFACTS_ACCEPT_LINK = "link";
 /** The largest range one direct `fetch-chunk` link covers. */
 export const ARTIFACT_RANGE_MAX = 8 * 1024 * 1024;
 /** The longest a store link may stay usable for starting a request. */
 export const ARTIFACT_LINK_MAX_TTL_SECONDS = 300;
+
+/** How long an attachment attempt waits for its acceptance before it lapses. */
+export const ARTIFACT_ATTEMPT_PENDING_TTL_MS = 24 * 60 * 60 * 1000;
+/** How long an accepted attempt stays readable to its two ends. */
+export const ARTIFACT_ATTEMPT_ACCEPTED_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+/** The pending attempts one sender lifecycle may hold at once. */
+export const ARTIFACT_ATTEMPT_MAX_PENDING = 64;
+/** The open attempts, pending or accepted and not lapsed, one sender lifecycle may hold at once. */
+export const ARTIFACT_ATTEMPT_MAX_OPEN = 4096;
+/** The most attempt ids one `attach-state` call names. */
+export const ARTIFACT_ATTEMPT_STATE_MAX_IDS = 64;
+/** The part kind a direct message or turn names an attempt by. It carries the attempt id only: no
+ *  name, media type, size, digest, link or preview. */
+export const ARTIFACT_ATTACHMENT_PART_KIND = "ai.cotal.attachment";
+/** The detail kind of an `attach-begin` refused because the space trusts no attester for the scope. */
+export const ARTIFACTS_ATTESTER_ABSENT_DETAIL = "ai.cotal.artifacts.attester-absent";
+/** The one refusal of every attempt read the caller is not entitled to, whether or not the attempt
+ *  exists. */
+export const ARTIFACTS_ATTEMPT_FETCH_REFUSAL = "fetch: not authorized for that attempt";
 
 /** The digest form every artifact reference carries (SPEC section 5). */
 const DIGEST = { type: "string", pattern: "^sha256:[0-9a-f]{64}$" } as const;
@@ -181,6 +211,39 @@ export type ArtifactsFetchChunkReply = ArtifactsFetchChunkOutput | ArtifactsFetc
 export interface ArtifactsConfirmAttachInput { digest: string; channel: string; seq: number }
 export interface ArtifactsPinInput { digest: string; channel: string }
 
+/** One end of an attempt: a principal and the lifecycle the attempt binds. A successor lifecycle of
+ *  the same principal is not this end. */
+export interface ArtifactAttemptEnd { owner: string; actor: string; lifecycleUid: string }
+/** What carries an attempt: a direct message, or a Session turn queued by the process `runtimeId`. */
+export type ArtifactAttemptScope = { dm: Record<string, never> } | { turn: { runtimeId: string } };
+/** The attester role each scope's acceptance needs. */
+export type ArtifactAttesterRole = "dm-send" | "turn-admit";
+export interface ArtifactsAttachBeginInput { digest: string; to: ArtifactAttemptEnd; scope: ArtifactAttemptScope }
+export interface ArtifactsAttachBeginOutput { attemptId: string }
+/** A hosted sender's statement that the broker stored one direct message carrying the attempt. */
+export interface ArtifactDmAcceptStatement {
+  v: 1; type: "dm-accept"; attemptId: string; space: string; from: ArtifactAttemptEnd; to: ArtifactAttemptEnd;
+  addressFence: { lifecycleUid: string; sequence: number }; seq: number; messageId: string; messageDigest: string; ts: number;
+  signer: { keyId: string }; sig: string;
+}
+/** A hosting Manager's statement that the seat's process queued the turn carrying the attempt. */
+export interface ArtifactTurnAdmitStatement {
+  v: 1; type: "turn-admit"; attemptId: string; space: string; from: ArtifactAttemptEnd; to: ArtifactAttemptEnd;
+  runtimeId: string; turnId: string; host: { id: string; instanceId: string; epoch: number }; turnDigest: string; ts: number;
+  signer: { keyId: string }; sig: string;
+}
+export type ArtifactAttemptStatement = ArtifactDmAcceptStatement | ArtifactTurnAdmitStatement;
+export interface ArtifactsAttachAcceptInput { attemptId: string; statement: ArtifactAttemptStatement }
+export interface ArtifactsAttachCancelInput { attemptId: string }
+export interface ArtifactsAttachStateInput { attemptIds: string[] }
+/** An attempt's state as its sender sees it; `refused` for every id the caller did not open. */
+export type ArtifactAttemptState = "pending" | "accepted" | "cancelled" | "lapsed" | "refused";
+export interface ArtifactsAttachStateOutput { states: ArtifactAttemptState[] }
+/** `fetch-begin` and `fetch-chunk` by attempt: only its two ends may read it. */
+export interface ArtifactsFetchAttemptBeginInput { attempt: string }
+export interface ArtifactsFetchAttemptBeginOutput extends ArtifactsFetchBeginOutput { digest: string }
+export interface ArtifactsFetchAttemptChunkInput { attempt: string; offset: number; accept?: ArtifactsAccept }
+
 const closed = (required: string[], properties: Record<string, unknown>) => ({ type: "object", additionalProperties: false, required, properties });
 const PUT_BEGIN_INPUT = closed(["name", "mediaType", "size", "digest"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE, digest: DIGEST, accept: ACCEPT });
 const PUT_BEGIN_OUTPUT = closed(["uploadId"], { uploadId: UPLOAD_ID, upload: LINK });
@@ -188,9 +251,21 @@ const PUT_CHUNK_INPUT = closed(["uploadId", "seq", "data"], { uploadId: UPLOAD_I
 const PUT_CHUNK_OUTPUT = closed(["received"], { received: SIZE });
 const PUT_COMMIT_INPUT = closed(["uploadId"], { uploadId: UPLOAD_ID });
 const PUT_COMMIT_OUTPUT = closed(["digest", "size"], { digest: DIGEST, size: SIZE });
-const FETCH_BEGIN_INPUT = closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL });
-const FETCH_BEGIN_OUTPUT = closed(["name", "mediaType", "size"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE });
-const FETCH_CHUNK_INPUT = closed(["digest", "channel", "offset"], { digest: DIGEST, channel: CHANNEL, offset: OFFSET, accept: ACCEPT });
+/** An attempt id: 128 random bits in unpadded base64url. */
+const ATTEMPT_ID = { type: "string", pattern: "^[A-Za-z0-9_-]{22}$" } as const;
+const FETCH_BEGIN_INPUT = {
+  oneOf: [
+    closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL }),
+    closed(["attempt"], { attempt: ATTEMPT_ID }),
+  ],
+};
+const FETCH_BEGIN_OUTPUT = closed(["name", "mediaType", "size"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE, digest: DIGEST });
+const FETCH_CHUNK_INPUT = {
+  oneOf: [
+    closed(["digest", "channel", "offset"], { digest: DIGEST, channel: CHANNEL, offset: OFFSET, accept: ACCEPT }),
+    closed(["attempt", "offset"], { attempt: ATTEMPT_ID, offset: OFFSET, accept: ACCEPT }),
+  ],
+};
 const FETCH_CHUNK_OUTPUT = {
   oneOf: [
     closed(["data", "complete"], { data: DATA, complete: { type: "boolean" } }),
@@ -201,6 +276,43 @@ const CONFIRM_ATTACH_INPUT = closed(["digest", "channel", "seq"], { digest: DIGE
 const PIN_INPUT = closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL });
 const EMPTY_OUTPUT = closed([], {});
 
+const PRINCIPAL_TOKEN = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_]+$" } as const;
+const LIFECYCLE = { type: "string", pattern: "^[a-z0-9]{26,32}$" } as const;
+const END = closed(["owner", "actor", "lifecycleUid"], { owner: PRINCIPAL_TOKEN, actor: PRINCIPAL_TOKEN, lifecycleUid: LIFECYCLE });
+const TOKEN_TEXT = { type: "string", minLength: 1, maxLength: 256, pattern: "^[A-Za-z0-9_.:-]+$" } as const;
+const SCOPE = {
+  oneOf: [
+    closed(["dm"], { dm: closed([], {}) }),
+    closed(["turn"], { turn: closed(["runtimeId"], { runtimeId: TOKEN_TEXT }) }),
+  ],
+};
+const TS = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
+const SIG = { type: "string", pattern: "^[A-Za-z0-9_-]{86}$" } as const;
+const SIGNER = closed(["keyId"], { keyId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_-]+$" } });
+const STATEMENT_COMMON = { v: { const: 1 }, attemptId: ATTEMPT_ID, space: { type: "string", minLength: 1, maxLength: 256 }, from: END, to: END, ts: TS, signer: SIGNER, sig: SIG };
+const STATEMENT = {
+  oneOf: [
+    closed(["v", "type", "attemptId", "space", "from", "to", "addressFence", "seq", "messageId", "messageDigest", "ts", "signer", "sig"], {
+      ...STATEMENT_COMMON, type: { const: "dm-accept" },
+      addressFence: closed(["lifecycleUid", "sequence"], { lifecycleUid: LIFECYCLE, sequence: SEQ }),
+      seq: SEQ, messageId: TOKEN_TEXT, messageDigest: DIGEST,
+    }),
+    closed(["v", "type", "attemptId", "space", "from", "to", "runtimeId", "turnId", "host", "turnDigest", "ts", "signer", "sig"], {
+      ...STATEMENT_COMMON, type: { const: "turn-admit" },
+      runtimeId: TOKEN_TEXT, turnId: TOKEN_TEXT,
+      host: closed(["id", "instanceId", "epoch"], { id: TOKEN_TEXT, instanceId: TOKEN_TEXT, epoch: SEQ }),
+      turnDigest: DIGEST,
+    }),
+  ],
+};
+const ATTEMPT_STATE = { enum: ["pending", "accepted", "cancelled", "lapsed", "refused"] } as const;
+const ATTACH_BEGIN_INPUT = closed(["digest", "to", "scope"], { digest: DIGEST, to: END, scope: SCOPE });
+const ATTACH_BEGIN_OUTPUT = closed(["attemptId"], { attemptId: ATTEMPT_ID });
+const ATTACH_ACCEPT_INPUT = closed(["attemptId", "statement"], { attemptId: ATTEMPT_ID, statement: STATEMENT });
+const ATTACH_CANCEL_INPUT = closed(["attemptId"], { attemptId: ATTEMPT_ID });
+const ATTACH_STATE_INPUT = closed(["attemptIds"], { attemptIds: { type: "array", minItems: 1, maxItems: ARTIFACT_ATTEMPT_STATE_MAX_IDS, items: ATTEMPT_ID } });
+const ATTACH_STATE_OUTPUT = closed(["states"], { states: { type: "array", maxItems: ARTIFACT_ATTEMPT_STATE_MAX_IDS, items: ATTEMPT_STATE } });
+
 const ROWS = [
   { name: ARTIFACTS_LIST_COMMAND, capability: "artifacts.list", input: LIST_INPUT, output: LIST_OUTPUT, targeted: false },
   { name: ARTIFACTS_PUT_BEGIN_COMMAND, capability: "artifacts.put", input: PUT_BEGIN_INPUT, output: PUT_BEGIN_OUTPUT, targeted: false },
@@ -210,6 +322,10 @@ const ROWS = [
   { name: ARTIFACTS_FETCH_CHUNK_COMMAND, capability: "artifacts.fetch", input: FETCH_CHUNK_INPUT, output: FETCH_CHUNK_OUTPUT, targeted: false },
   { name: ARTIFACTS_CONFIRM_ATTACH_COMMAND, capability: "artifacts.attach", input: CONFIRM_ATTACH_INPUT, output: EMPTY_OUTPUT, targeted: false },
   { name: ARTIFACTS_PIN_COMMAND, capability: "artifacts.pin", input: PIN_INPUT, output: EMPTY_OUTPUT, targeted: false },
+  { name: ARTIFACTS_ATTACH_BEGIN_COMMAND, capability: "artifacts.attach", input: ATTACH_BEGIN_INPUT, output: ATTACH_BEGIN_OUTPUT, targeted: false },
+  { name: ARTIFACTS_ATTACH_ACCEPT_COMMAND, capability: "artifacts.attach", input: ATTACH_ACCEPT_INPUT, output: EMPTY_OUTPUT, targeted: false },
+  { name: ARTIFACTS_ATTACH_CANCEL_COMMAND, capability: "artifacts.attach", input: ATTACH_CANCEL_INPUT, output: EMPTY_OUTPUT, targeted: false },
+  { name: ARTIFACTS_ATTACH_STATE_COMMAND, capability: "artifacts.attach", input: ATTACH_STATE_INPUT, output: ATTACH_STATE_OUTPUT, targeted: false },
 ];
 
 const TABLE = serviceContractTable(ROWS);
@@ -223,7 +339,7 @@ export const artifactsContractArtifactValues = TABLE.artifactValues;
 /** The command names this revision serves: the rows the `artifacts` capability token grants. */
 export const ARTIFACTS_COMMANDS: readonly string[] = Object.freeze(ROWS.map((row) => row.name));
 
-/** The cluster document for the served commands: all eight, at {@link ARTIFACTS_CONTRACT_REVISION}. */
+/** The cluster document for the served commands: all twelve, at {@link ARTIFACTS_CONTRACT_REVISION}. */
 export function artifactsClusterDocument(): ClusterDocument {
   return buildClusterDocument(ARTIFACTS_CLUSTER_URN, ARTIFACTS_CONTRACT_REVISION, ROWS);
 }

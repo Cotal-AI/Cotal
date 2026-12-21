@@ -1500,6 +1500,7 @@
     "smoke:broker-revocation": "tsx implementations/delivery/smoke/broker-revocation.smoke.ts",
     "smoke:broker-revocation-barrier": "tsx implementations/cli/smoke/broker-revocation-barrier.smoke.ts",
     "smoke:artifacts-verbs": "tsx implementations/delivery/smoke/artifacts-verbs.smoke.ts",
+    "smoke:artifacts-attempts": "tsx implementations/delivery/smoke/artifacts-attempts.smoke.ts",
     "smoke:artifact-store-binding": "tsx implementations/delivery/smoke/artifact-store-binding.smoke.ts",
     "smoke:artifacts-lifecycle": "tsx implementations/delivery/smoke/artifacts-lifecycle.smoke.ts",
     "smoke:artifacts-direct": "pnpm --filter @cotal-ai/reference-direct-store build && tsx implementations/delivery/smoke/artifacts-direct.smoke.ts",

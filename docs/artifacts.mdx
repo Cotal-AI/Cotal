@@ -82,6 +82,49 @@ the agent in, usually your project folder. The attachments folder carries its ow
 `git add -A` does not pick up fetched files. An image of up to 2 MiB also comes back as an image in
 hosts that show tool images.
 
+## Sending to one peer
+
+A file can also go to one peer, in a direct message or in a Session turn.
+That file is an *attachment attempt*, and only its two ends can read it: the sender and the
+recipient, each in the lifecycle the attempt names. A successor lifecycle of either one reads
+nothing. The message or turn carries an `ai.cotal.attachment` part with the attempt id only, and the
+recipient reads the file by that id, with `fetchAttempt` or `cotal_artifact_fetch`.
+
+1. **Open.** `attach-begin` names a digest the sender uploaded, the recipient's current lifecycle and
+   the scope: `{dm: {}}` for a direct message, `{turn: {runtimeId}}` for a turn the sender's own seat
+   takes. A turn goes only to a seat of the sender's owner. The attempt is `pending`, and nobody can
+   read it.
+2. **Accept.** A trusted component attests the act that carried the attempt: a hosted sender after
+   the broker stored the direct message, or the Manager hosting the seat after the seat queued the
+   turn. It signs a statement, and the sender presents it with `attach-accept`. The daemon checks the
+   statement against the attempt, its ends and the space, and checks that the signing key is named in
+   the space's `attest.dm-send` or `attest.turn-admit` record and its anchor is not revoked. Only then
+   is the attempt `accepted`.
+3. **Read.** On every read the daemon checks again that the caller is one of the two ends, that both
+   lifecycles are still current, and that the key that accepted the attempt is still trusted. Every
+   other caller gets one refusal, the same whether or not the attempt exists.
+
+A space with no `attest.<role>` record trusts no attester for that role, and `attach-begin` for that
+scope is refused, naming the scope. Only an operator writes the record; registering an anchor does
+not.
+
+The sender can ask what became of its attempts with `attach-state`: `pending`, `accepted`,
+`cancelled` or `lapsed`. Anyone else asking about an attempt, the recipient included, reads
+`refused`.
+
+An attempt ends when:
+
+- the sender cancels it with `attach-cancel`, or the recipient cancels a turn attempt;
+- its pending day or its 14 accepted days run out;
+- either lifecycle retires, or its bytes are removed.
+
+Taking the accepting key out of `attest.<role>` pauses the reads of every attempt it accepted, and
+naming it again resumes them. Revoking the key's anchor stops them while the anchor stays revoked.
+A link already handed out still works until it expires, as for a channel read.
+
+An accepted attempt keeps its bytes from removal, as a channel attachment does. A sender holds at
+most 64 pending and 4096 open attempts. Channel attachments are unchanged.
+
 ## How long it lasts
 
 An attachment lasts 14 days. `pin` keeps it until the space is deleted. The uploader or the agent

@@ -17,18 +17,29 @@
  *     `=d.<digestToken>.>` and the reservation family `<digestToken>.>`. A store that takes bytes
  *     directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *
+ *  0. An attachment attempt past `expiresAt` lapses: its row moves to `lapsed`, then its hold on the
+ *     digest goes (hold row, then index row), then its sender row. An ended attempt row is deleted
+ *     {@link ATTEMPT_ENDED_KEEP_MS} after it ended. Pass 0 runs first, so a lapsed attempt holds nothing
+ *     when the reclaim passes judge its digest.
+ *
  * The sweep reaches the bytes only through the artifact store it is handed: its inventory, and its
  * two removal steps. It reads no object bytes and writes none.
  */
 import type { KV } from "@nats-io/kv";
 import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, liveKvEntries, type ArtifactStoreSpace } from "@cotal-ai/core";
-import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyChannel, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
-import type { AttachmentRow, PossessionRow, ReservationRow } from "./artifact-index.js";
+import {
+  ATTEMPT_ROW_FILTER, attachmentIndexKey, attachmentKey, attemptHolder, attemptSenderKey, digestIndexFilter, digestOfToken,
+  digestPrincipalFilter, indexKeyChannel, isIndexKey, parseAttachmentKey,
+} from "./artifact-keys.js";
+import type { AttachmentRow, AttemptRow, PossessionRow, ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
 /** The audit event a lapsed reservation of a finished commit emits. */
 export const UNCONFIRMED_COMMIT_EVENT = "artifact.unconfirmed-commit";
+
+/** How long an ended attempt row is kept, so its sender can still read `cancelled` or `lapsed`. */
+export const ATTEMPT_ENDED_KEEP_MS = 14 * 24 * 60 * 60 * 1000;
 
 export interface SweepDeps {
   space: string;
@@ -50,6 +61,8 @@ export interface SweepDeps {
 }
 
 export interface SweepReport {
+  attemptsLapsed: number;
+  attemptsDeleted: number;
   tombstoned: number;
   tombstonesDeleted: number;
   reservationsDeleted: number;
@@ -79,7 +92,37 @@ function splitPrincipalKey(key: string): { digest: string; principal: string; li
 /** One sweep, all four passes. */
 export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
-  const report: SweepReport = { tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
+  const report: SweepReport = { attemptsLapsed: 0, attemptsDeleted: 0, tombstoned: 0, tombstonesDeleted: 0, reservationsDeleted: 0, unconfirmedCommits: 0, digestsReclaimed: 0 };
+
+  // Pass 0: lapse attempts past their expiry, and delete old ended ones.
+  for (const e of await liveKvEntries(deps.kv.attach, ATTEMPT_ROW_FILTER)) {
+    const seen = json<AttemptRow>(e);
+    if (seen === undefined || typeof seen.digest !== "string") continue;
+    await deps.locks.run(seen.digest, async () => {
+      const cur = await liveOne(deps.kv.attach, e.key);
+      const row = cur !== undefined ? json<AttemptRow>(cur) : undefined;
+      if (cur === undefined || row === undefined) return;
+      if ((row.state === "pending" || row.state === "accepted") && row.expiresAt <= now) {
+        deps.fence("the attempt's lapse");
+        try { await deps.kv.attach.update(e.key, enc.encode(JSON.stringify({ ...row, state: "lapsed", endedAt: now })), cur.revision); }
+        catch (err) { if (isCasLoss(err)) return; throw err; }
+        if (row.state === "accepted") {
+          const holder = attemptHolder(row.attemptId);
+          deps.fence("the lapsed attempt's hold delete");
+          await deps.kv.attach.delete(attachmentKey(holder, row.digest));
+          deps.fence("the lapsed attempt's hold index delete");
+          await deps.kv.attach.delete(attachmentIndexKey(row.digest, holder));
+        }
+        deps.fence("the lapsed attempt's sender row delete");
+        await deps.kv.attach.delete(attemptSenderKey({ owner: row.from.owner, actor: row.from.actor, uid: row.from.lifecycleUid }, row.attemptId));
+        report.attemptsLapsed++;
+      } else if ((row.state === "cancelled" || row.state === "lapsed") && (row.endedAt ?? row.expiresAt) + ATTEMPT_ENDED_KEEP_MS <= now) {
+        deps.fence("the ended attempt's delete");
+        await deps.kv.attach.delete(e.key);
+        report.attemptsDeleted++;
+      }
+    });
+  }
 
   // Pass 1: lapse attachments, and delete old tombstones.
   for (const e of await liveKvEntries(deps.kv.attach)) {

@@ -19,7 +19,10 @@ import {
   EP_PRINCIPAL_ROUTE, EP_PRINCIPAL_REPLY_ROUTE, epPrincipalCallerReplyFilter,
 } from "./endpoint-subjects.js";
 import { AGENT_CLUSTER, AGENT_ENDPOINT } from "./agent-endpoint.js";
-import { ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_LIST_COMMAND } from "./artifacts-contract.js";
+import {
+  ARTIFACTS_ATTACH_CANCEL_COMMAND, ARTIFACTS_ATTACH_STATE_COMMAND, ARTIFACTS_COMMANDS, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND,
+  ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_LIST_COMMAND,
+} from "./artifacts-contract.js";
 import { REGISTRY_RESERVED_ENDPOINTS, REGISTRY_RESOLVE_GRANT } from "./registry-contract.js";
 
 /** A minted request capability: one endpoint command a caller may invoke, on the named rails.
@@ -306,7 +309,8 @@ const GOAL_BEARING_SET: ReadonlySet<string> = new Set(GOAL_BEARING_COMMANDS);
 export const REPEAT_SAFE_COMMANDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   [BASELINE_LIFECYCLE_ENDPOINT]: Object.freeze(["status", "ps", "slots", "inspect", "list-personas", "show-persona", "run-status", "run-ps", "goal-result"]),
   [BASELINE_DELIVERY_ENDPOINT]: Object.freeze(["list"]),
-  [ARTIFACTS_ENDPOINT]: Object.freeze([ARTIFACTS_LIST_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND]),
+  // `attach-cancel` writes, but on an immutable attempt id: a second run finds it cancelled and changes nothing.
+  [ARTIFACTS_ENDPOINT]: Object.freeze([ARTIFACTS_LIST_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_ATTACH_STATE_COMMAND, ARTIFACTS_ATTACH_CANCEL_COMMAND]),
 });
 /** `describe` is a read on every endpoint by construction, so it is repeat-safe without one: no
  *  handler can be attached to it (`serveEndpoint` throws on any def naming it, and a cluster

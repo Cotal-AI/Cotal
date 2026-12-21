@@ -1,0 +1,328 @@
+/**
+ * Attachment attempts end to end (`artifacts` revision 4), against a real nats-server with real minted
+ * credentials and the real delivery daemon serving `artifacts`.
+ *
+ * An attempt addresses one artifact to one peer, carried by a direct message or a Session turn. It is
+ * readable only by its two ends, and only once a key the space trusts for the scope's role signed a
+ * statement for the act that carried it. The space's trust and the anchors live in the records bucket:
+ * this suite writes `attest.<role>` and `signer.<keyId>` there as an operator would, on a credential
+ * that may write those two key families and nothing else, and signs each statement with that key.
+ *
+ * Every cell carries its own control: the same request that is refused is shown answered for the end
+ * that is entitled to it, or the refusal is compared byte for byte with the one for an attempt that
+ * does not exist.
+ *
+ * The sweep is driven by calling `sweepOnce` on the daemon's own sweeper credential with a clock moved
+ * forward, so lifetimes of days are tested in seconds.
+ */
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import { Kvm, type KV } from "@nats-io/kv";
+import {
+  ARTIFACT_ATTACHMENT_PART_KIND, ARTIFACT_ATTEMPT_ACCEPTED_TTL_MS, ARTIFACTS_ATTESTER_ABSENT_DETAIL, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT,
+  ARTIFACTS_ATTACH_BEGIN_COMMAND, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, attachAccept, attachBegin, attachCancel,
+  attachState, canonicalJson, composeSpaceAuth, confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER,
+  fetchArtifact, fetchAttempt, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
+  mintMembershipObserverCreds, nativeNkeySigner, newIdentity, provisionAgentDurables, putArtifact, recordsBucket, serverConfig,
+  setupSpaceStreams, signArtifact, type ArtifactAttemptEnd, type ArtifactAttemptStatement, type SecretStore,
+} from "@cotal-ai/core";
+import {
+  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey,
+  daemonEndpointKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey,
+} from "@cotal-ai/workspace";
+import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
+import { sweepOnce } from "../src/artifact-sweep.js";
+import { DigestLocks } from "../src/artifact-verbs.js";
+import { ArtifactObjects } from "../src/stores/jetstream-store.js";
+import { pickFreePort } from "./_free-port.js";
+
+const EXPECTED_CELLS = 19;
+const { check, finish, passed, failed } = createSuite();
+
+const requireCore = createRequire(new URL("../../../packages/core/package.json", import.meta.url));
+const { encodeUser, fmtCreds } = requireCore("@nats-io/jwt") as {
+  encodeUser(name: string, user: unknown, account: unknown, perms: object, opts: { signer: unknown }): Promise<string>;
+  fmtCreds(jwt: string, kp: unknown): Uint8Array;
+};
+const { fromPublic, fromSeed } = requireCore("@nats-io/nkeys") as { fromPublic(k: string): unknown; fromSeed(s: Uint8Array): unknown };
+
+class MemoryStore implements SecretStore {
+  readonly values = new Map<string, string>();
+  constructor(readonly identity: { kind: "injected"; coordinate: string }) {}
+  async get(k: string) { return this.values.get(k); }
+  async put(k: string, v: string) { this.values.set(k, v); }
+  async create(k: string, v: string) { if (this.values.has(k)) return false; this.values.set(k, v); return true; }
+  async delete(k: string) { this.values.delete(k); }
+}
+const enc = new TextEncoder();
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sha = (b: Uint8Array | string) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
+const dial = async (servers: string, creds: string): Promise<NatsConnection> =>
+  connect({ servers, authenticator: credsAuthenticator(enc.encode(creds)), inboxPrefix: `_INBOX_${idFromCreds(creds)}`, reconnect: false });
+/** The serialized error of a refused call, or "ok". */
+const refusal = async (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: { code?: string; message?: string; outcome?: string; details?: unknown }) =>
+  JSON.stringify({ code: e.code, message: e.message, outcome: e.outcome, ...(e.details !== undefined ? { details: e.details } : {}) }));
+const FETCH_REFUSED = JSON.stringify({ code: "permission-denied", message: "fetch: not authorized for that attempt", outcome: "not-executed" });
+const freshAttemptId = () => randomBytes(16).toString("base64url");
+
+const port = await pickFreePort();
+const servers = `nats://127.0.0.1:${port}`;
+const broker = await createBrokerAuth("artifacts-attempts");
+const space = `artatt-${Date.now()}`;
+const account = await createSpaceAccountAuth(broker, space);
+const auth = composeSpaceAuth(broker, account);
+const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const confPath = join(brokerDir, "server.conf");
+writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+const nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
+const release = teardownOnSignal(nats, brokerDir);
+let handle: DeliveryServiceHandle | undefined;
+const endpoints: CotalEndpoint[] = [];
+const conns: NatsConnection[] = [];
+
+try {
+  let up = false;
+  for (let i = 0; i < 50 && !up; i++) { up = await isReachable(servers); if (!up) await wait(200); }
+  if (!up) throw new Error(`nats-server did not come up on ${port}`);
+  const provisionerId = newIdentity();
+  const provisioner = await mintCreds(auth, provisionerId, "provisioner");
+  await setupSpaceStreams({ servers, space, creds: provisioner });
+  const provisionerEp = new CotalEndpoint({ space, servers, creds: provisioner, channels: [], consume: false, registerPresence: false, watchPresence: false,
+    card: { id: provisionerId.id, name: "provisioner", role: "provisioner", kind: "agent" } });
+  provisionerEp.on("error", () => {});
+  endpoints.push(provisionerEp);
+  await provisionerEp.start();
+  const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  const composition = { injected: true as const };
+  await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
+  await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
+  await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
+  await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(auth, newIdentity()));
+  handle = await startDeliveryService({
+    context: { accountPublicKey: account.account.pub, lifecycleUid: "artattempts-ctx" },
+    space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  await bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+
+  // The operator's records writer: `attest.*` and `signer.*` in this space's records bucket only.
+  const bucket = recordsBucket(space);
+  const writerId = newIdentity();
+  const writerJwt = await encodeUser("records-writer", fromPublic(writerId.id), fromPublic(auth.account.pub), {
+    pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${bucket}`, `$KV.${bucket}.attest.>`, `$KV.${bucket}.signer.>`] },
+    sub: { allow: ["_INBOX.>"] },
+  }, { signer: nativeNkeySigner(enc.encode(auth.account.signingSeed)) });
+  const writerNc = await connect({ servers, authenticator: credsAuthenticator(fmtCreds(writerJwt, fromSeed(enc.encode(writerId.seed)))), reconnect: false });
+  conns.push(writerNc);
+  const records: KV = await new Kvm(writerNc).open(bucket);
+  const putRecord = async (key: string, value: unknown) => { await records.put(key, enc.encode(JSON.stringify(value))); };
+  const now0 = Date.now();
+  const anchorKey = (role: "dm-send" | "turn-admit", keyId: string) => {
+    const id = newIdentity();
+    return { keyId, publicKey: id.id, signer: nativeNkeySigner(enc.encode(id.seed)), role };
+  };
+  const dmKey = anchorKey("dm-send", "dmsend1"), turnKey = anchorKey("turn-admit", "turnadmit1");
+  const untrusted = anchorKey("dm-send", "dmsend9");
+  const writeAnchor = async (k: ReturnType<typeof anchorKey>) => putRecord(`signer.${k.keyId}.spec`, {
+    keyId: k.keyId, publicKey: k.publicKey, owner: "ai.cotal", roles: [k.role], scope: { [k.role]: [ARTIFACTS_ENDPOINT] },
+    validFrom: now0 - 60_000, validTo: now0 + 30 * 24 * 60 * 60 * 1000,
+  });
+  for (const k of [dmKey, turnKey, untrusted]) await writeAnchor(k);
+  const trust = (role: "dm-send" | "turn-admit", keyIds: string[]) => putRecord(`attest.${role}`, { v: 1, keyIds, by: "operator", at: Date.now() });
+
+  const channel = "work.files";
+  const agentOf = async (actor: string) => {
+    const uid = mintLifecycleUid();
+    const principal = { owner: DEV_OWNER, actor };
+    await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid: uid }, { subscribe: [], allowSubscribe: [channel] });
+    const id = newIdentity();
+    const creds = await mintCreds(auth, id, "agent", { principal, lifecycleUid: uid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
+    const ep = new CotalEndpoint({ space, servers, creds, lifecycleUid: uid, channels: [], allowSubscribe: [channel], watchChannels: false, watchPresence: false, registerPresence: false,
+      card: { id: id.id, owner: DEV_OWNER, actor, name: actor, kind: "agent" } });
+    ep.on("error", () => {});
+    endpoints.push(ep);
+    await ep.start();
+    const end: ArtifactAttemptEnd = { owner: DEV_OWNER, actor, lifecycleUid: uid };
+    return { ep, end };
+  };
+  const alice = await agentOf("alice"), bob = await agentOf("bob"), eve = await agentOf("eve");
+  const seat = await agentOf("seat"), otherSeat = await agentOf("otherseat");
+
+  const bytesOf = (n: number, k: number) => new Uint8Array(n).map((_, i) => (i * k) % 251);
+  const b1 = bytesOf(200_000, 17), d1 = sha(b1);
+  await putArtifact(alice.ep, b1, { name: "plan.pdf", mediaType: "application/pdf" });
+
+  // ---- the space must trust an attester for the scope ----
+  const absent = await refusal(attachBegin(alice.ep, { digest: d1, to: bob.end, scope: { dm: {} } }));
+  await trust("dm-send", [dmKey.keyId]);
+  await trust("turn-admit", [turnKey.keyId]);
+  const opened = await attachBegin(alice.ep, { digest: d1, to: bob.end, scope: { dm: {} } });
+  const absentParsed = JSON.parse(absent) as { code?: string; outcome?: string; details?: { kind: string; scope: string }[] };
+  check("attach-begin refuses a DM attempt while the space trusts no dm-send attester, naming the scope; with the record written it opens one",
+    absentParsed.code === "failed-precondition" && absentParsed.outcome === "not-executed" && absentParsed.details?.[0]?.kind === ARTIFACTS_ATTESTER_ABSENT_DETAIL
+      && absentParsed.details[0].scope === "dm" && /^[A-Za-z0-9_-]{22}$/.test(opened.attemptId), { absent, opened });
+
+  // ---- only a holder of the digest opens an attempt for it ----
+  const eveBegin = await refusal(attachBegin(eve.ep, { digest: d1, to: bob.end, scope: { dm: {} } }));
+  check("attach-begin by a caller that never committed the digest is the collapsed refusal; the holder's own begin opened one",
+    eveBegin === JSON.stringify({ code: "permission-denied", message: "attach-begin: not authorized for that attempt", outcome: "not-executed" }) && opened.attemptId.length === 22, eveBegin);
+
+  // ---- pending: readable by no one ----
+  const pendingRead = await refusal(fetchAttempt(bob.ep, opened.attemptId));
+  const missingRead = await refusal(fetchAttempt(bob.ep, freshAttemptId()));
+  const pendingState = await attachState(alice.ep, [opened.attemptId]);
+  check("a pending DM attempt is unreadable to its recipient, with the refusal of an attempt that does not exist, and its sender reads pending",
+    pendingRead === FETCH_REFUSED && missingRead === FETCH_REFUSED && pendingState[0] === "pending", { pendingRead, missingRead, pendingState });
+
+  // ---- the trusted hosted sender's part: a real DM, then a statement over the bytes it published ----
+  const sent = await alice.ep.unicastAttributed(`${DEV_OWNER}.bob`, "the plan", { parts: [{ kind: "text", text: "the plan" }, { kind: ARTIFACT_ATTACHMENT_PART_KIND, attemptId: opened.attemptId }] });
+  check("unicastAttributed returns the SHA-256 of the bytes it published beside the acknowledgement",
+    sent.payloadDigest === sha(JSON.stringify(sent.msg)) && sent.ack.seq > 0 && sent.ack.duplicate === false, { payloadDigest: sent.payloadDigest, ack: sent.ack });
+  const dmStatement = (attemptId: string, to: ArtifactAttemptEnd, key: ReturnType<typeof anchorKey>) => signArtifact({
+    v: 1 as const, type: "dm-accept" as const, attemptId, space, from: alice.end, to,
+    addressFence: { lifecycleUid: to.lifecycleUid, sequence: 1 }, seq: sent.ack.seq, messageId: sent.msg.id, messageDigest: sent.payloadDigest,
+    ts: Date.now(), signer: { keyId: key.keyId },
+  }, key.signer) as ArtifactAttemptStatement;
+
+  const forged = await refusal(attachAccept(alice.ep, { attemptId: opened.attemptId, statement: dmStatement(opened.attemptId, bob.end, untrusted) }));
+  const stillPending = await attachState(alice.ep, [opened.attemptId]);
+  const good = dmStatement(opened.attemptId, bob.end, dmKey);
+  await attachAccept(alice.ep, { attemptId: opened.attemptId, statement: good });
+  check("a statement signed by a registered key the space does not name in attest.dm-send is refused and changes nothing; the trusted key's statement is accepted",
+    forged === JSON.stringify({ code: "permission-denied", message: "attach-accept: not authorized for that attempt", outcome: "not-executed" })
+      && stillPending[0] === "pending" && (await attachState(alice.ep, [opened.attemptId]))[0] === "accepted", { forged, stillPending });
+
+  await wait(5);
+  const repeat = await refusal(attachAccept(alice.ep, { attemptId: opened.attemptId, statement: good }));
+  const different = await refusal(attachAccept(alice.ep, { attemptId: opened.attemptId, statement: dmStatement(opened.attemptId, bob.end, dmKey) }));
+  check("attach-accept repeated with the accepted statement answers and changes nothing; a different statement for it is refused",
+    repeat === "ok" && /attach-accept: not authorized/.test(different), { repeat, different });
+
+  // ---- the recipient reads; an unrelated account in the same space gets the not-found refusal ----
+  const got = await fetchAttempt(bob.ep, opened.attemptId);
+  check("the DM's recipient reads the accepted attempt and the client verifies the bytes against the digest the daemon names",
+    got.digest === d1 && sha(got.bytes) === d1 && got.name === "plan.pdf" && got.mediaType === "application/pdf", { digest: got.digest, size: got.bytes.byteLength });
+  const eveRead = await refusal(fetchAttempt(eve.ep, opened.attemptId));
+  const eveMissing = await refusal(fetchAttempt(eve.ep, freshAttemptId()));
+  const senderRead = await fetchAttempt(alice.ep, opened.attemptId).then((r) => sha(r.bytes), (e: Error) => `!${e.message}`);
+  const viaChannel = await refusal(fetchArtifact(eve.ep, d1, channel));
+  check("an unrelated account in the same space gets, for the accepted attempt, the refusal it gets for an attempt that does not exist, and no channel read of its digest; the sender reads it",
+    eveRead === FETCH_REFUSED && eveMissing === FETCH_REFUSED && senderRead === d1 && /unknown digest/.test(viaChannel), { eveRead, eveMissing, senderRead, viaChannel });
+
+  // ---- the sender's own view of attempt state ----
+  const states = await attachState(alice.ep, [opened.attemptId, freshAttemptId()]);
+  const recipientView = await attachState(bob.ep, [opened.attemptId]);
+  check("attach-state answers accepted only to the attempt's sender; the recipient and an unknown id read refused",
+    states[0] === "accepted" && states[1] === "refused" && recipientView[0] === "refused", { states, recipientView });
+
+  // ---- revocation: the attester key leaves attest.dm-send, then comes back; then its anchor is revoked ----
+  const before = await refusal(fetchAttempt(bob.ep, opened.attemptId));
+  await trust("dm-send", []);
+  const paused = await refusal(fetchAttempt(bob.ep, opened.attemptId));
+  await trust("dm-send", [dmKey.keyId]);
+  const restored = await refusal(fetchAttempt(bob.ep, opened.attemptId));
+  check("removing the accepting key from attest.dm-send refuses the recipient's next read, and naming it again restores the read",
+    before === "ok" && paused === FETCH_REFUSED && restored === "ok", { before, paused, restored });
+
+  const b2 = bytesOf(4_000, 29), d2 = sha(b2);
+  await putArtifact(alice.ep, b2, { name: "notes.txt", mediaType: "text/plain" });
+  const second = await attachBegin(alice.ep, { digest: d2, to: bob.end, scope: { dm: {} } });
+  await attachAccept(alice.ep, { attemptId: second.attemptId, statement: dmStatement(second.attemptId, bob.end, dmKey) });
+  const beforeCancel = await refusal(fetchAttempt(bob.ep, second.attemptId));
+  const recipientCancel = await refusal(attachCancel(bob.ep, second.attemptId));
+  await attachCancel(alice.ep, second.attemptId);
+  await attachCancel(alice.ep, second.attemptId);
+  const afterCancel = await refusal(fetchAttempt(bob.ep, second.attemptId));
+  const cancelledState = await attachState(alice.ep, [second.attemptId]);
+  check("the sender's cancel, idempotent, refuses the recipient's next read; the recipient of a DM attempt may not cancel it",
+    beforeCancel === "ok" && /attach-cancel: not authorized/.test(recipientCancel) && afterCancel === FETCH_REFUSED && cancelledState[0] === "cancelled",
+    { beforeCancel, recipientCancel, afterCancel, cancelledState });
+
+  const beforeRevoke = await refusal(fetchAttempt(bob.ep, opened.attemptId));
+  await putRecord(`signer.${dmKey.keyId}.status`, { revoked: true });
+  const revoked = await refusal(fetchAttempt(bob.ep, opened.attemptId));
+  check("revoking the accepting key's anchor refuses the recipient's read while attest.dm-send still names the key",
+    beforeRevoke === "ok" && revoked === FETCH_REFUSED, { beforeRevoke, revoked });
+
+  // ---- a Session turn: the owner gives its own seat a turn carrying an attempt ----
+  const b3 = bytesOf(9_000, 37), d3 = sha(b3);
+  await putArtifact(alice.ep, b3, { name: "diagram.png", mediaType: "image/png" });
+  const runtimeId = "rt-seat-1";
+  const turn = await attachBegin(alice.ep, { digest: d3, to: seat.end, scope: { turn: { runtimeId } } });
+  const turnStatement = (attemptId: string, admittedBy: string) => signArtifact({
+    v: 1 as const, type: "turn-admit" as const, attemptId, space, from: alice.end, to: seat.end, runtimeId: admittedBy, turnId: "TURN1",
+    host: { id: "manager1", instanceId: "inst1", epoch: 1 },
+    turnDigest: sha(canonicalJson({ text: "read the diagram", attempts: [attemptId] })), ts: Date.now(), signer: { keyId: turnKey.keyId },
+  }, turnKey.signer) as ArtifactAttemptStatement;
+  const seatEarly = await refusal(fetchAttempt(seat.ep, turn.attemptId));
+  const wrongRuntime = await refusal(attachAccept(alice.ep, { attemptId: turn.attemptId, statement: turnStatement(turn.attemptId, "rt-other") }));
+  await attachAccept(alice.ep, { attemptId: turn.attemptId, statement: turnStatement(turn.attemptId, runtimeId) });
+  const seatRead = await fetchAttempt(seat.ep, turn.attemptId).then((r) => sha(r.bytes), (e: Error) => `!${e.message}`);
+  check("a turn attempt is unreadable to its seat until its admission statement is accepted; a statement for another process is refused",
+    seatEarly === FETCH_REFUSED && /attach-accept: not authorized/.test(wrongRuntime) && seatRead === d3, { seatEarly, wrongRuntime, seatRead });
+  const otherRead = await refusal(fetchAttempt(otherSeat.ep, turn.attemptId));
+  check("the session's agent reads the turn attempt; another agent of the same owner gets the not-found refusal",
+    seatRead === d3 && otherRead === FETCH_REFUSED, { seatRead, otherRead });
+  const seatCancel = await refusal(attachCancel(seat.ep, turn.attemptId));
+  const seatAfter = await refusal(fetchAttempt(seat.ep, turn.attemptId));
+  check("the seat, as a turn attempt's recipient, cancels it, and its next read is refused",
+    seatCancel === "ok" && seatAfter === FETCH_REFUSED, { seatCancel, seatAfter });
+
+  // ---- channel attachments are unchanged ----
+  const b4 = bytesOf(3_000, 41), d4 = sha(b4);
+  await putArtifact(alice.ep, b4, { name: "chan.bin", mediaType: "application/octet-stream" });
+  const post = await alice.ep.multicastWithAck("in the channel", { channel, parts: [{ kind: "artifact", name: "chan.bin", mediaType: "application/octet-stream", digest: d4, size: b4.byteLength }] });
+  await confirmAttach(alice.ep, { digest: d4, channel, seq: post.seq });
+  const chanRead = await fetchArtifact(eve.ep, d4, channel);
+  const listed = await listArtifacts(eve.ep, { channel });
+  check("a channel attachment still confirms and fetches by digest and channel, and the channel lists it alone, never an attempt",
+    sha(chanRead.bytes) === d4 && listed.rows.length === 1 && listed.rows[0]!.digest === d4, listed);
+
+  // ---- the sweep: an accepted attempt holds its bytes, a pending one does not, and an accepted one lapses ----
+  await putRecord(`signer.${dmKey.keyId}.status`, { revoked: false });
+  const b5 = bytesOf(2_000, 43), d5 = sha(b5);
+  await putArtifact(alice.ep, b5, { name: "draft.txt", mediaType: "text/plain" });
+  const pendingOnly = await attachBegin(alice.ep, { digest: d5, to: bob.end, scope: { dm: {} } });
+  const dataNc = await dial(servers, (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_DATA_CREDS_KIND)))!);
+  const sweeperNc = await dial(servers, (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_SWEEPER_CREDS_KIND)))!);
+  conns.push(dataNc, sweeperNc);
+  const kvm = new Kvm(sweeperNc);
+  const sweepKv = { attach: await kvm.open(artifactAttachBucket(space)), possess: await kvm.open(artifactPossessBucket(space)), reserve: await kvm.open(artifactReserveBucket(space)) };
+  const objects = new ArtifactObjects(dataNc, space, sweeperNc);
+  const sweep = (offsetMs: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: () => Date.now() + offsetMs });
+  const twoDays = 2 * 24 * 60 * 60 * 1000;
+  const r1 = await sweep(twoDays);
+  const heldRead = await fetchAttempt(bob.ep, opened.attemptId).then((r) => sha(r.bytes), (e: Error) => `!${e.message}`);
+  const pendingGone = await objects.stat(d5);
+  const pendingLapsed = await attachState(alice.ep, [pendingOnly.attemptId]);
+  check("two days on, the accepted attempt's bytes survive the sweep and still read, while a digest only a pending attempt named is lapsed and reclaimed",
+    heldRead === d1 && pendingGone === undefined && r1.attemptsLapsed >= 1 && pendingLapsed[0] === "lapsed", { r1, heldRead, pendingLapsed });
+  const r2 = await sweep(ARTIFACT_ATTEMPT_ACCEPTED_TTL_MS + twoDays);
+  const lapsedRead = await refusal(fetchAttempt(bob.ep, opened.attemptId));
+  const lapsedState = await attachState(alice.ep, [opened.attemptId]);
+  const d1Gone = await objects.stat(d1);
+  check("past its accepted lifetime the attempt lapses: the recipient's read is refused, the sender reads lapsed, and its bytes are reclaimed",
+    lapsedRead === FETCH_REFUSED && lapsedState[0] === "lapsed" && d1Gone === undefined && r2.attemptsLapsed >= 1, { r2, lapsedRead, lapsedState });
+  await putArtifact(alice.ep, b2, { name: "notes.txt", mediaType: "text/plain" });
+  const stale = await alice.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_ATTACH_BEGIN_COMMAND, { digest: d2, to: { ...bob.end, lifecycleUid: mintLifecycleUid() }, scope: { dm: {} } });
+  const current = await refusal(attachBegin(alice.ep, { digest: d2, to: bob.end, scope: { dm: {} } }));
+  check("attach-begin toward a lifecycle that is not the recipient's current one is the collapsed refusal; toward the current one it opens",
+    !stale.reply.ok && stale.reply.error?.message === "attach-begin: not authorized for that attempt" && current === "ok", { stale: stale.reply, current });
+} catch (e) {
+  check("the cell ran to completion", false, (e as Error).stack ?? String(e));
+} finally {
+  for (const ep of endpoints) await ep.stop().catch(() => {});
+  for (const nc of conns) await nc.close().catch(() => {});
+  await handle?.close().catch(() => {});
+  await release();
+}
+finish();
+if (passed() + failed() !== EXPECTED_CELLS) {
+  console.error(`expected ${EXPECTED_CELLS} cells, ran ${passed() + failed()}`);
+  process.exitCode = 1;
+}

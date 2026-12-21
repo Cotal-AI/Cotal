@@ -3,7 +3,7 @@
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { headers, PermissionViolationError, TimeoutError } from "@nats-io/transport-node";
 import { JetStreamApiCodes } from "@nats-io/jetstream";
@@ -386,12 +386,15 @@ export class EndpointMessaging {
   }
 
   /** Unicast, returning the JetStream publish ack alongside the message: the only truthful proof
-   *  a sender has is that the broker stored the message at a sequence, never that anyone read it. */
+   *  a sender has is that the broker stored the message at a sequence, never that anyone read it.
+   *  `payloadDigest` is `sha256:<lowercase hex>` over the UTF-8 bytes this call published, the same
+   *  bytes for its one retry, so a sender that attests the send never serializes the message again.
+   *  The unconfirmed-DM error names the same digest beside the message id. */
   async unicastAttributed(
     instanceId: string,
     text: string,
     opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
-  ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
+  ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean }; payloadDigest: string }> {
     const js = this.conn.js;
     if (!js) throw new Error(this.notLiveMsg());
     const msg: CotalMessage = {
@@ -418,11 +421,12 @@ export class EndpointMessaging {
     const expect = fence ? { streamName: dmStream(this.identity.space), lastSubjectSequence: fence.sequence,
       lastSubjectSequenceSubject: dmAddressFenceSubject(this.identity.space, recip.owner, recip.actor, fence.lifecycleUid) } : undefined;
     const payload = JSON.stringify(msg);
+    const payloadDigest = `sha256:${createHash("sha256").update(payload, "utf8").digest("hex")}`;
     const publish = (timeout: number) => js.publish(subject, payload, { msgID: msg.id, ...(expect ? { expect } : {}), timeout });
     const deadline = performance.now() + DM_PUBLISH_TIMEOUT_MS;
     try {
       const ack = await publish(DM_PUBLISH_TIMEOUT_MS / 2);
-      return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+      return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true }, payloadDigest };
     } catch (error) {
       if (fence && isCasLoss(error)) throw new Error("the offline recipient address changed or expired; the message was not stored", { cause: error });
       if (!(error instanceof TimeoutError)) throw error;
@@ -430,13 +434,13 @@ export class EndpointMessaging {
       if (remaining > 0) {
         try {
           const ack = await publish(remaining);
-          return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+          return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true }, payloadDigest };
         } catch (retryError) {
           // A refusal of the retry cannot prove that the original attempt failed to store.
-          throw unconfirmedDm(subject, msg.id, new AggregateError([error, retryError], "DM publish and retry were not acknowledged"));
+          throw unconfirmedDm(subject, msg.id, payloadDigest, new AggregateError([error, retryError], "DM publish and retry were not acknowledged"));
         }
       }
-      throw unconfirmedDm(subject, msg.id, error);
+      throw unconfirmedDm(subject, msg.id, payloadDigest, error);
     }
   }
 
@@ -499,9 +503,9 @@ export class EndpointMessaging {
   }
 }
 
-function unconfirmedDm(subject: string, id: string, cause: unknown): Error {
+function unconfirmedDm(subject: string, id: string, payloadDigest: string, cause: unknown): Error {
   return new Error(
-    `Delivery is not confirmed: no storage acknowledgement was received for ${JSON.stringify(subject)}. If the broker stored the message, it remains subject to DM retention and can still be delivered. Check before resending.\nmessage_id: ${id}`,
+    `Delivery is not confirmed: no storage acknowledgement was received for ${JSON.stringify(subject)}. If the broker stored the message, it remains subject to DM retention and can still be delivered. Check before resending.\nmessage_id: ${id}\npayload_digest: ${payloadDigest}`,
     { cause },
   );
 }

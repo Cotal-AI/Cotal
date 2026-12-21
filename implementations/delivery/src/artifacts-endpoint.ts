@@ -1,6 +1,7 @@
 /**
- * The `artifacts` endpoint as the delivery daemon serves it (artifact plane 5.1): `list` here, and the
- * put, fetch, confirm and pin commands from `artifact-verbs.ts`.
+ * The `artifacts` endpoint as the delivery daemon serves it (artifact plane 5.1): `list` here, the
+ * put, fetch, confirm and pin commands from `artifact-verbs.ts`, and the attachment attempts of
+ * revision 4 from `artifact-attempts.ts`.
  *
  * Connections (plan section 1). The serve connection is pure rails (`endpoint-bind.ts`). The handlers
  * use two more, each on its own daemon-only credential the signer holder minted:
@@ -25,6 +26,8 @@ import {
   AmbiguousAclAlias, ARTIFACTS_COMMANDS, ARTIFACTS_CONTRACTS, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_LIST_PAGE_LIMIT,
   ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_PIN_COMMAND,
   ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, type EpCommandDef,
+  ARTIFACTS_ATTACH_ACCEPT_COMMAND, ARTIFACTS_ATTACH_BEGIN_COMMAND, ARTIFACTS_ATTACH_CANCEL_COMMAND, ARTIFACTS_ATTACH_STATE_COMMAND,
+  readRecordLeader,
   artifactAttachBucket, artifactIndexStreamNames, artifactPossessBucket, artifactReserveBucket,
   artifactsClusterArtifacts, assertLifecycleToken, channelInAllow, dialerFor, drainAndClose,
   EpEnvelopeError, liveKvEntries, principalKey, standaloneConnectOpts, watchNativeConnection,
@@ -40,6 +43,7 @@ import { ArtifactIndex } from "./artifact-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
 import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
+import { AttemptVerbs } from "./artifact-attempts.js";
 import { startSweeps, UNCONFIRMED_COMMIT_EVENT } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
 import type { ServedEndpointContext } from "./served-endpoints.js";
@@ -110,14 +114,25 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
   const locks = new DigestLocks();
   /** The direct path's endpoint-wide state: its charges outlive every serving generation. */
   const direct: DirectState = { charges: undefined, proofFailedFor: undefined, restored: false };
+  const fenceCaller = (caller: EpCaller, command: string) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command);
+  const attempts = new AttemptVerbs({
+    space: ctx.space,
+    stores: () => installed === undefined ? undefined : { index: installed.index, objects: installed.objects, scan: installed.attachScan },
+    fenceCaller,
+    currentLifecycle: async (owner, actor) => (await ctx.delivery.aclForAlias(principalKey(owner, actor).key))?.lifecycleUid,
+    readRecord: (key) => readRecordLeader(ctx.deliveryJsm(), ctx.space, key),
+    direct: () => store.direct === true,
+    locks,
+  });
   const verbs = new ArtifactVerbs({
     space: ctx.space,
     stores: () => installed,
-    fenceCaller: (caller, command) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command),
+    fenceCaller,
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
     readChatEntry: (seq) => readChatEntryForConfirm(ctx.deliveryJsm(), ctx.space, seq),
     locks,
     direct: () => directDepsOf(installed, direct),
+    attemptGate: (sctx, command, id) => attempts.fetchGate(sctx, command, id),
   });
   /** The scope of the bound generation the installed set was installed with: the sweep writes under
    *  its fence, so a quiesce or a lost lease ends every sweep write until the next bind. Set only by
@@ -227,7 +242,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     stage,
     holders: () => holdersAnswer(ctx, store, installed?.sweepKv, () => open("artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND)),
     serveExtras: () => proofFailedOf(store, installed?.objects, direct),
-    defs: (scope) => artifactsCommandDefs(scope, verbs, list),
+    defs: (scope) => artifactsCommandDefs(scope, verbs, attempts, list),
     nativeConnections: () => [
       ...(installed ? [{ label: "artifact-data", binding: installed.data.native.binding() }] : []),
       ...(installed ? [{ label: "artifact-sweeper", binding: installed.sweeper.native.binding() }] : []),
@@ -251,8 +266,11 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
 function artifactsCommandDefs(
   scope: ServeScope,
   verbs: ArtifactVerbs,
+  attempts: AttemptVerbs,
   list: ReturnType<typeof listHandler>,
 ): EpCommandDef[] {
+  const fenced = (h: (scope: ServeScope) => (sctx: EpServeContext) => Promise<unknown>): EpCommandDef["handler"] =>
+    (sctx) => fenceRefusals(scope, () => h(scope)(sctx));
   const handlers: Record<string, EpCommandDef["handler"]> = {
     [ARTIFACTS_LIST_COMMAND]: (sctx) => fenceRefusals(scope, () => list(scope)(sctx)),
     [ARTIFACTS_PUT_BEGIN_COMMAND]: verbs.putBegin(scope),
@@ -262,6 +280,10 @@ function artifactsCommandDefs(
     [ARTIFACTS_FETCH_CHUNK_COMMAND]: verbs.fetchChunk(scope),
     [ARTIFACTS_CONFIRM_ATTACH_COMMAND]: verbs.confirmAttach(scope),
     [ARTIFACTS_PIN_COMMAND]: verbs.pin(scope),
+    [ARTIFACTS_ATTACH_BEGIN_COMMAND]: fenced(attempts.begin),
+    [ARTIFACTS_ATTACH_ACCEPT_COMMAND]: fenced(attempts.accept),
+    [ARTIFACTS_ATTACH_CANCEL_COMMAND]: fenced(attempts.cancel),
+    [ARTIFACTS_ATTACH_STATE_COMMAND]: fenced(attempts.state),
   };
   return ARTIFACTS_COMMANDS.map((command) => {
     const handler = handlers[command];

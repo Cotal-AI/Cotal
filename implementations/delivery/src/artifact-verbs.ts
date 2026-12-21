@@ -25,10 +25,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   AmbiguousAclAlias, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS,
   assertLifecycleToken, EpEnvelopeError, principalKey,
-  type ArtifactsConfirmAttachInput, type ArtifactsFetchBeginInput, type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkInput,
+  ARTIFACTS_ATTEMPT_FETCH_REFUSAL,
+  type ArtifactsConfirmAttachInput, type ArtifactsFetchAttemptBeginInput, type ArtifactsFetchAttemptBeginOutput, type ArtifactsFetchAttemptChunkInput,
+  type ArtifactsFetchBeginInput, type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkInput,
   type ArtifactsFetchChunkReply, type ArtifactsPinInput, type ArtifactsPutBeginInput, type ArtifactsPutBeginOutput,
   type ArtifactsPutChunkInput, type ArtifactsPutChunkOutput, type ArtifactsPutCommitInput, type ArtifactsPutCommitOutput,
-  type ArtifactStoreSpace, type EpCaller, type EpServeContext,
+  type ArtifactStoreRecord, type ArtifactStoreSpace, type EpCaller, type EpServeContext,
 } from "@cotal-ai/core";
 import type { ArtifactIndex, Caller, WriteGuard } from "./artifact-index.js";
 import { concreteChannel } from "./artifact-keys.js";
@@ -72,7 +74,7 @@ export class DigestLocks {
 
 /** One request's view of the serve fence: checks before each write, and says `unknown` once any write
  *  of the request has started (E18). */
-function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: string) => void } {
+export function writeFence(scope: ServeScope): { guard: WriteGuard; reply: (what: string) => void } {
   let wrote = false;
   return {
     guard: (what) => { scope.fence.check(scope.generation, what, wrote ? "unknown" : "not-executed"); wrote = true; },
@@ -93,6 +95,8 @@ export interface VerbDeps {
   locks: DigestLocks;
   /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
   direct?: () => DirectDeps | undefined;
+  /** The read gate of a fetch by attempt (revision 4), run in full on every call. */
+  attemptGate?: (sctx: EpServeContext, command: string, attemptId: string) => Promise<{ row: { digest: string; name: string; mediaType: string }; meta: ArtifactStoreRecord; objects: ArtifactStoreSpace }>;
   now?: () => number;
   /** Ordered test barriers: awaited at the named point of a real handler, so a cell holds a verb there
    *  and drives the sweep or a quiesce against it. Absent in a running daemon. */
@@ -253,16 +257,30 @@ export class ArtifactVerbs {
     return { row: row.value, meta, objects };
   }
 
-  fetchBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchBeginOutput> => {
-    const args = sctx.request.args as unknown as ArtifactsFetchBeginInput;
+  /** The gate of a fetch by attempt, or the refusal when this endpoint serves none. */
+  private attemptGate(sctx: EpServeContext, command: string, attemptId: string) {
+    const gate = this.deps.attemptGate;
+    if (gate === undefined) throw notExecuted("permission-denied", ARTIFACTS_ATTEMPT_FETCH_REFUSAL);
+    return gate(sctx, command, attemptId);
+  }
+
+  fetchBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchBeginOutput | ArtifactsFetchAttemptBeginOutput> => {
+    const args = sctx.request.args as unknown as ArtifactsFetchBeginInput | ArtifactsFetchAttemptBeginInput;
+    if ("attempt" in args) {
+      const { row, meta } = await this.attemptGate(sctx, "fetch-begin", args.attempt);
+      scope.fence.check(scope.generation, "the fetch-begin reply");
+      return { name: row.name, mediaType: row.mediaType, size: meta.size, digest: row.digest };
+    }
     const { row, meta } = await this.fetchGate(sctx, "fetch-begin", args.digest, args.channel);
     scope.fence.check(scope.generation, "the fetch-begin reply");
     return { name: row.name, mediaType: row.mediaType, size: meta.size };
   };
 
   fetchChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchChunkReply> => {
-    const args = sctx.request.args as unknown as ArtifactsFetchChunkInput;
-    const { meta, objects } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args.channel);
+    const args = sctx.request.args as unknown as ArtifactsFetchChunkInput | ArtifactsFetchAttemptChunkInput;
+    const { meta, objects } = "attempt" in args
+      ? await this.attemptGate(sctx, "fetch-chunk", args.attempt)
+      : await this.fetchGate(sctx, "fetch-chunk", args.digest, args.channel);
     const direct = this.deps.direct?.();
     if (direct !== undefined)
       return directFetchChunk(direct, meta as DirectRecord, args as { offset: number; accept?: string[] },

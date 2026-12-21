@@ -598,12 +598,13 @@ export class CotalEndpoint extends EventEmitter {
   }
 
   /** Unicast, returning the JetStream publish ack alongside the message: the only truthful proof
-   *  a sender has is that the broker stored the message at a sequence, never that anyone read it. */
+   *  a sender has is that the broker stored the message at a sequence, never that anyone read it.
+   *  `payloadDigest` is the SHA-256 of the exact bytes published. */
   async unicastAttributed(
     instanceId: string,
     text: string,
     opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
-  ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
+  ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean }; payloadDigest: string }> {
     return this.messaging.unicastAttributed(instanceId, text, opts);
   }
 

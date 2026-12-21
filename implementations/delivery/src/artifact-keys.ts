@@ -11,7 +11,14 @@
  *  - attachment, channel first: `<channel>.<digestToken>`, so `<channel>.*` lists exactly one channel;
  *  - the attachment digest index: `=d.<digestToken>.<channel>`; `=` cannot start a channel token, so
  *    the two families never collide and the list filter never matches an index row;
- *  - possession and reservation: `<digestToken>.<owner>.<actor>.<lifecycleUid>`.
+ *  - possession and reservation: `<digestToken>.<owner>.<actor>.<lifecycleUid>`;
+ *  - an attachment attempt (revision 4): `=t.<attemptId>`, in the attachment bucket.
+ *
+ * A digest is held by a channel or by an accepted attempt. An attempt holds its digest the way a
+ * channel does, under the holder name `=a.<attemptId>`: its hold row `=a.<attemptId>.<digestToken>`
+ * and its digest-index row `=d.<digestToken>.=a.<attemptId>`. So every pass that asks the digest index
+ * whether anything still holds a digest sees an accepted attempt as it sees a channel attachment, and
+ * `<channel>.*` never lists a hold: `=` cannot start a channel token.
  *
  * `digestToken` is the 64 lowercase hex digits of the sha256: one subject token, and the digest is
  * `sha256:<digestToken>`.
@@ -41,9 +48,67 @@ export function concreteChannel(channel: string): string {
   return channel;
 }
 
-/** The attachment row of one digest in one channel. */
+/** An attempt id: 128 random bits in unpadded base64url. */
+const ATTEMPT = /^[A-Za-z0-9_-]{22}$/;
+
+/** A validated attempt id. Throws on anything else. */
+export function attemptId(id: string): string {
+  if (typeof id !== "string" || !ATTEMPT.test(id)) throw new Error(`"${id}" is not an attempt id`);
+  return id;
+}
+
+/** The holder name an accepted attempt holds its digest under. */
+export function attemptHolder(id: string): string {
+  return `=a.${attemptId(id)}`;
+}
+
+/** A digest's holder, validated: a concrete channel, or an attempt's holder name. */
+function holder(name: string): string {
+  return name.startsWith("=a.") ? attemptHolder(name.slice(3)) : concreteChannel(name);
+}
+
+/** The attachment row of one digest in one channel, or an attempt's hold row of its digest. */
 export function attachmentKey(channel: string, digest: string): string {
-  return `${concreteChannel(channel)}.${digestToken(digest)}`;
+  return `${holder(channel)}.${digestToken(digest)}`;
+}
+
+/** An attempt row: `=t.<attemptId>`, in the attachment bucket. */
+export function attemptKey(id: string): string {
+  return `=t.${attemptId(id)}`;
+}
+
+/** Every attempt row. */
+export const ATTEMPT_ROW_FILTER = "=t.*";
+
+/** Every attempt hold row. */
+export const ATTEMPT_HOLD_FILTER = "=a.*.*";
+
+/** The attempt id an attempt row key names. */
+export function attemptIdOfKey(key: string): string | undefined {
+  if (!key.startsWith("=t.")) return undefined;
+  const id = key.slice(3);
+  return ATTEMPT.test(id) ? id : undefined;
+}
+
+/** One sender row of an attempt: `=s.<owner>.<actor>.<uid>.<attemptId>`, in the attachment bucket. It
+ *  counts toward the sender's bound on open attempts. */
+export function attemptSenderKey(from: { owner: string; actor: string; uid: string }, id: string): string {
+  return `=s.${principalKey(from.owner, from.actor).key}.${assertLifecycleToken(from.uid, "lifecycleUid")}.${attemptId(id)}`;
+}
+
+/** Every sender row of one sender lifecycle. */
+export function attemptSenderFilter(from: { owner: string; actor: string; uid: string }): string {
+  return `=s.${principalKey(from.owner, from.actor).key}.${assertLifecycleToken(from.uid, "lifecycleUid")}.*`;
+}
+
+/** Every sender row. */
+export const ATTEMPT_SENDER_FILTER = "=s.*.*.*.*";
+
+/** The attempt id and digest an attempt hold row key names. */
+export function parseHoldKey(key: string): { attemptId: string; digest: string } | undefined {
+  const parts = key.split(".");
+  if (parts.length !== 3 || parts[0] !== "=a" || !ATTEMPT.test(parts[1]!)) return undefined;
+  try { return { attemptId: parts[1]!, digest: digestOfToken(parts[2]!) }; } catch { return undefined; }
 }
 
 /** The filter that lists exactly one channel's attachment rows: a row has one token more than its
@@ -60,9 +125,9 @@ export function attachmentKeyDigest(channel: string, key: string): string {
   return digestOfToken(key.slice(prefix.length));
 }
 
-/** The digest-index row of one digest in one channel. */
+/** The digest-index row of one digest in one channel, or under one attempt's holder name. */
 export function attachmentIndexKey(digest: string, channel: string): string {
-  return `=d.${digestToken(digest)}.${concreteChannel(channel)}`;
+  return `=d.${digestToken(digest)}.${holder(channel)}`;
 }
 
 /** The filter that lists every digest-index row of one digest. */
@@ -70,12 +135,12 @@ export function digestIndexFilter(digest: string): string {
   return `=d.${digestToken(digest)}.>`;
 }
 
-/** The channel a digest-index row key found under {@link digestIndexFilter} names. Throws on a key that
- *  is not an index row of `digest`. */
+/** The holder a digest-index row key found under {@link digestIndexFilter} names: a channel, or an
+ *  attempt's holder name. Throws on a key that is not an index row of `digest`. */
 export function indexKeyChannel(digest: string, key: string): string {
   const prefix = `=d.${digestToken(digest)}.`;
   if (!key.startsWith(prefix)) throw new Error(`index key ${key} is not an index row of ${digest}`);
-  return concreteChannel(key.slice(prefix.length));
+  return holder(key.slice(prefix.length));
 }
 
 /** The filter that lists every possession or reservation row of one digest. */

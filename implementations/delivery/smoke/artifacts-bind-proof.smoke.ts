@@ -176,9 +176,9 @@ const code = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, "").rep
 const offenders = sources.map((p) => relative(root, p)).filter((rel) => {
   if (allowed.has(rel)) return false;
   const text = code(readFileSync(join(root, rel), "utf8"));
-  return /[`"']=(?:d|u|p|k|g)\./.test(text);
+  return /[`"']=(?:d|u|p|k|g|t|a|s)\./.test(text);
 });
-check("only artifact-keys.ts spells the index key families in code (=d, and the direct path's =u, =p, =k, =g)", offenders.length === 0, offenders);
+check("only artifact-keys.ts spells the index key families in code (=d, the direct path's =u, =p, =k, =g, and the attempts' =t, =a, =s)", offenders.length === 0, offenders);
 const rawGets = sources.map((p) => relative(root, p)).filter((rel) => {
   if (rel.startsWith("packages/core/src/artifact-")) return false;
   const text = readFileSync(join(root, rel), "utf8");

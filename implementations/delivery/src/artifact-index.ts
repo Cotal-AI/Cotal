@@ -12,7 +12,10 @@
  *    reservationId}`, the commit-time metadata of that lifecycle's latest completed commit;
  *  - reservation, same key shape: `{deadline, reservationId}`, written first by every commit attempt;
  *  - attachment `<channel>.<digestToken>`: `{state, confirmerLifecycleUid, name, mediaType, size,
- *    createdAt, expiresAt, pinned}`, and its digest-index row `=d.<digestToken>.<channel>`.
+ *    createdAt, expiresAt, pinned}`, and its digest-index row `=d.<digestToken>.<channel>`;
+ *  - attempt `=t.<attemptId>`: {@link AttemptRow}, written create-only and moved by CAS. An accepted
+ *    attempt also holds its digest: a hold row shaped as an attachment row under the holder name
+ *    `=a.<attemptId>`, with its digest-index row, written and removed in the same order.
  *
  * Order (S19): an attach writes the index row, then the channel row; a removal deletes the channel row,
  * then the index row. So a LIVE channel row never exists without its index row.
@@ -23,7 +26,8 @@
  */
 import type { KV, KvEntry } from "@nats-io/kv";
 import { isCasLoss } from "@cotal-ai/core";
-import { attachmentIndexKey, attachmentKey, principalDigestKey } from "./artifact-keys.js";
+import type { ArtifactAttemptEnd, ArtifactAttemptScope } from "@cotal-ai/core";
+import { attachmentIndexKey, attachmentKey, attemptHolder, attemptKey, principalDigestKey } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
 
@@ -39,6 +43,31 @@ export interface AttachmentRow {
   /** Epoch ms the attachment lapses unless pinned. For an expired tombstone, when it is deleted. */
   expiresAt: number;
   pinned: boolean;
+}
+
+/** One attachment attempt. `epoch` is the kept object's epoch the sender's possession named on a
+ *  direct store, so a read serves that object and no later one of the same digest. `statementDigest` is
+ *  the SHA-256 of the accepted statement's canonical form, so a repeat of that statement changes
+ *  nothing and a different one is refused. */
+export interface AttemptRow {
+  v: 1;
+  attemptId: string;
+  from: ArtifactAttemptEnd;
+  to: ArtifactAttemptEnd;
+  scope: ArtifactAttemptScope;
+  digest: string;
+  epoch?: string;
+  name: string;
+  mediaType: string;
+  size: number;
+  state: "pending" | "accepted" | "cancelled" | "lapsed";
+  createdAt: number;
+  expiresAt: number;
+  /** The key that signed the accepted statement, and the statement's signing time. */
+  acceptedBy?: { keyId: string; at: number };
+  acceptedAt?: number;
+  statementDigest?: string;
+  endedAt?: number;
 }
 
 const enc = new TextEncoder();
@@ -142,6 +171,58 @@ export class ArtifactIndex {
     await this.kv.attach.delete(attachmentKey(channel, digest));
     guard("rolling back the attachment index row");
     await this.kv.attach.delete(attachmentIndexKey(digest, channel));
+  }
+
+  readAttempt(id: string) {
+    return live<AttemptRow>(this.kv.attach, attemptKey(id));
+  }
+
+  /** Write a new attempt row; `false` when the id is taken (never overwritten). */
+  async createAttempt(row: AttemptRow, guard: WriteGuard): Promise<boolean> {
+    guard("the attempt row");
+    try { await this.kv.attach.create(attemptKey(row.attemptId), json(row)); return true; }
+    catch (err) { if (isCasLoss(err)) return false; throw err; }
+  }
+
+  /** Move an attempt row at the revision read; `false` when another write landed first. */
+  async moveAttempt(row: AttemptRow, revision: number, guard: WriteGuard): Promise<boolean> {
+    guard("the attempt's move");
+    try { await this.kv.attach.update(attemptKey(row.attemptId), json(row), revision); return true; }
+    catch (err) { if (isCasLoss(err)) return false; throw err; }
+  }
+
+  /** A sender row: the time until which the attempt counts as pending and as open. */
+  async writeAttemptSender(key: string, value: { pendingUntil?: number; openUntil: number }, guard: WriteGuard): Promise<void> {
+    guard("the attempt's sender row");
+    await this.kv.attach.put(key, json(value));
+  }
+
+  async deleteAttemptSender(key: string, guard: WriteGuard): Promise<void> {
+    guard("removing the attempt's sender row");
+    await this.kv.attach.delete(key);
+  }
+
+  /** An accepted attempt's hold on its digest, index row first (S19), so every pass that reads the
+   *  digest index sees it as it sees a channel attachment. */
+  async writeHold(row: AttemptRow, expiresAt: number, guard: WriteGuard): Promise<void> {
+    const holder = attemptHolder(row.attemptId);
+    guard("the attempt hold's index row");
+    await this.kv.attach.put(attachmentIndexKey(row.digest, holder), json({ attempt: row.attemptId }));
+    const hold: AttachmentRow = {
+      state: "attached", confirmerLifecycleUid: row.from.lifecycleUid, name: row.name, mediaType: row.mediaType,
+      size: row.size, createdAt: row.acceptedAt ?? row.createdAt, expiresAt, pinned: false,
+    };
+    guard("the attempt hold");
+    await this.kv.attach.put(attachmentKey(holder, row.digest), json(hold));
+  }
+
+  /** Remove an attempt's hold: the hold row, then its index row (S19). */
+  async removeHold(id: string, digest: string, guard: WriteGuard): Promise<void> {
+    const holder = attemptHolder(id);
+    guard("removing the attempt hold");
+    await this.kv.attach.delete(attachmentKey(holder, digest));
+    guard("removing the attempt hold's index row");
+    await this.kv.attach.delete(attachmentIndexKey(digest, holder));
   }
 
   /** Clear an attachment's expiry: the explicit lifetime act (plan section 7). CAS on the row it read. */

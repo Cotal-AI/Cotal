@@ -1,5 +1,7 @@
 /**
- * `cotal_artifact_fetch`: read an artifact attached in a channel and save it in the session's workspace.
+ * `cotal_artifact_fetch`: read an artifact attached in a channel, or addressed to this agent by a direct
+ * message or a Session turn (an `ai.cotal.attachment` part names its attempt), and save it in the
+ * session's workspace.
  *
  * The bytes come through `fetchArtifact`, which verifies them against the digest asked for, so a file
  * is never written for bytes that do not match. The file goes to
@@ -26,7 +28,7 @@ import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import {
   AGENT_TURN_IMAGE_TYPES, ARTIFACT_MAX_BYTES, ARTIFACTS_CAPABILITY, assertValidChannel, channelInAllow,
-  confirmAttach, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, hardenPrivate, isConcreteChannel,
+  confirmAttach, createPrivateRecord, ensureDirNoSymlink, fetchArtifact, fetchAttempt, hardenPrivate, isConcreteChannel,
   putArtifact, writeSecretFile, type ArtifactsCaller, type Part,
 } from "@cotal-ai/core";
 import type { MeshAgent } from "./agent.js";
@@ -37,6 +39,7 @@ import { err, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-share
 export const ARTIFACT_FETCH_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 
 const DIGEST = /^sha256:([0-9a-f]{64})$/;
+const ATTEMPT = /^[A-Za-z0-9_-]{22}$/;
 /** The session's workspace root, read from `env` on each call. Throws when there is none, or when it
  *  is not an absolute path. */
 export function attachmentsRoot(env: { COTAL_WORKSPACE_ROOT?: string | undefined }): string {
@@ -118,23 +121,33 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalTool
     title: "Cotal: fetch an attached artifact",
     description:
       "Fetch an artifact attached in a channel you may read, and save it in your workspace. Give its digest (`sha256:<64 hex>`) and the channel. " +
+      "For a file sent to you in a direct message or a turn, give instead the `attemptId` of its `ai.cotal.attachment` part; only you and its sender may read it. " +
       "The bytes are checked against the digest before anything is written. The file is saved private to you at `.cotal/attachments/<hex>/<name>` " +
       `under your workspace, and the reply gives its path, name, media type and size. An image (PNG, JPEG, GIF or WebP) up to ${ARTIFACT_FETCH_IMAGE_MAX_BYTES / (1024 * 1024)} MiB ` +
       "is also returned as an image where your host shows tool images; otherwise read it from the path.",
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false },
     schema: {
-      digest: z.string().regex(DIGEST).describe("The artifact's digest, `sha256:` and 64 lowercase hex digits."),
-      channel: z.string().min(1).describe("The channel the artifact is attached in; you must be able to read it."),
+      digest: z.string().regex(DIGEST).optional().describe("The artifact's digest, `sha256:` and 64 lowercase hex digits. Give it with `channel`."),
+      channel: z.string().min(1).optional().describe("The channel the artifact is attached in; you must be able to read it."),
+      attemptId: z.string().regex(ATTEMPT).optional().describe("The attempt id of an `ai.cotal.attachment` part in a direct message or turn sent to you. Give it alone."),
     },
-    async run(agent, config, { digest, channel }: { digest: string; channel: string }): Promise<ToolResult> {
+    async run(agent, config, { digest, channel, attemptId }: { digest?: string; channel?: string; attemptId?: string }): Promise<ToolResult> {
+      const byAttempt = attemptId !== undefined;
+      if (byAttempt ? digest !== undefined || channel !== undefined : digest === undefined || channel === undefined)
+        return err("cotal_artifact_fetch: give either `digest` and `channel`, or `attemptId` alone");
       let root: string;
       try { root = attachmentsRoot(env ?? process.env); } catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
       let got: Awaited<ReturnType<typeof fetchArtifact>>;
-      try { got = await fetchArtifact(caller(agent, config.space), digest, channel); }
-      catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
+      try {
+        if (byAttempt) {
+          const read = await fetchAttempt(caller(agent, config.space), attemptId);
+          digest = read.digest;
+          got = read;
+        } else got = await fetchArtifact(caller(agent, config.space), digest!, channel!);
+      } catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
       let path: string;
       try {
-        const target = attachmentPath(root, digest, got.name);
+        const target = attachmentPath(root, digest!, got.name);
         path = target.path;
         target.beforeWrite();
         writeSecretFile(path, Buffer.from(got.bytes));

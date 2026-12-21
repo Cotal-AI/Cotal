@@ -4,7 +4,8 @@
  * `fetchArtifact` beneath it.
  *
  * New surface: on main there is no `cotal_artifact_fetch`, no `attachmentFileName` and no image field on a
- * tool result, so every cell here is new.
+ * tool result, so every cell here is new. The tool also reads a file addressed to the agent alone, by the
+ * attempt id an `ai.cotal.attachment` part names.
  *
  * Run: pnpm smoke:artifact-fetch-tool
  */
@@ -51,7 +52,7 @@ function agentServing(stored: { bytes: Uint8Array; name: string; mediaType: stri
   } as unknown as MeshAgent;
 }
 
-async function fetchWith(env: NodeJS.ProcessEnv, agent: MeshAgent, args: { digest: string; channel: string }, config = holder): Promise<ToolResult> {
+async function fetchWith(env: NodeJS.ProcessEnv, agent: MeshAgent, args: { digest?: string; channel?: string; attemptId?: string }, config = holder): Promise<ToolResult> {
   const tool = cotalToolSpecs(config, "smoke", env).find((s) => s.name === "cotal_artifact_fetch");
   assert.ok(tool, "cotal_artifact_fetch is offered to an agent holding the artifacts capability");
   return tool!.run(agent, config, args);
@@ -227,6 +228,33 @@ if (process.platform !== "win32") {
   const svg = new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'/>");
   const other = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agentServing({ bytes: svg, name: "a.svg", mediaType: "image/svg+xml" }), { digest: digestOf(svg), channel: "general" });
   assert.equal(other.images, undefined, "a type outside png, jpeg, gif and webp is never returned as an image");
+}
+
+// ---- By attempt: a file sent in a direct message or a turn ------------------------------------------
+{
+  const root = freshRoot("attempt");
+  const bytes = new TextEncoder().encode("sent to you alone\n");
+  const digest = digestOf(bytes);
+  const attemptId = "A".repeat(22);
+  const asked: Record<string, unknown>[] = [];
+  const reply = (data: unknown) => ({ reply: { ok: true, data } });
+  const agent = {
+    invokeEndpoint: async (_endpoint: string, command: string, args?: Record<string, unknown>) => {
+      asked.push({ command, ...args });
+      if (command === "fetch-begin") return reply({ name: "for-you.txt", mediaType: "text/plain", size: bytes.byteLength, digest });
+      if (command === "fetch-chunk") return reply({ data: Buffer.from(bytes).toString("base64"), complete: true });
+      throw new Error(`unexpected command ${command}`);
+    },
+  } as unknown as MeshAgent;
+  const r = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agent, { attemptId });
+  const path = join(root, ".cotal", "attachments", hexOf(digest), "for-you.txt");
+  assert.equal(r.isError, undefined, r.text);
+  assert.deepEqual(new Uint8Array(readFileSync(path)), bytes, "a file read by attempt is saved under the digest the daemon named, after the bytes are checked against it");
+  assert.ok(asked.every((a) => a.attempt === attemptId && a.digest === undefined && a.channel === undefined), "every call names the attempt and no channel");
+  const mixed = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agent, { attemptId, digest, channel: "general" });
+  assert.equal(mixed.isError, true, "an attempt given with a digest or a channel refuses");
+  const neither = await fetchWith({ COTAL_WORKSPACE_ROOT: root }, agent, { digest });
+  assert.equal(neither.isError, true, "a digest without its channel refuses");
 }
 
 emitSentinel({ passed: counted.cells(), failed: 0 });

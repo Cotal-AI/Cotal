@@ -10,14 +10,15 @@
  *
  * "Live" is every row that still names bytes, as the sweeps would keep them: an `attached` attachment
  * expired or not (its confirmer can still pin it back), a reservation before its deadline, a direct
- * upload that has not ended and its pending marker, and a kept pointer that a removal has claimed but
- * not finished.
+ * upload that has not ended and its pending marker, a kept pointer that a removal has claimed but
+ * not finished, and an attachment attempt that is `pending` or `accepted` and has not lapsed (an
+ * accepted attempt's hold row counts with it, not apart).
  */
 import type { KV, KvEntry } from "@nats-io/kv";
 import { scanKvEntries } from "@cotal-ai/core";
 import {
-  DIGEST_INDEX_ALL, DIRECT_PENDING_ALL, DIRECT_POINTER_FILTER, DIRECT_UPLOAD_FILTER, PRINCIPAL_ROW_FILTER,
-  directGenerationKey, directPointerDigest, isAttachmentRowKey, parseAttachmentKey,
+  ATTEMPT_HOLD_FILTER, ATTEMPT_ROW_FILTER, ATTEMPT_SENDER_FILTER, DIGEST_INDEX_ALL, DIRECT_PENDING_ALL, DIRECT_POINTER_FILTER,
+  DIRECT_UPLOAD_FILTER, PRINCIPAL_ROW_FILTER, directGenerationKey, directPointerDigest, isAttachmentRowKey, parseAttachmentKey, parseHoldKey,
 } from "./artifact-keys.js";
 
 /** The three index buckets, on a connection that may scan them. */
@@ -62,6 +63,10 @@ export interface IndexSnapshot {
   principals: (Row & { bucket: "possess" | "reserve" })[];
   attachments: Row[];
   digestIndex: Row[];
+  /** Attachment attempts, their holds and their sender rows (revision 4). */
+  attempts: Row[];
+  holds: Row[];
+  senders: Row[];
 }
 
 export async function readIndex(kv: HolderKv): Promise<IndexSnapshot> {
@@ -77,6 +82,9 @@ export async function readIndex(kv: HolderKv): Promise<IndexSnapshot> {
     principals: [...possess.map((r) => ({ ...r, bucket: "possess" as const })), ...reserve.map((r) => ({ ...r, bucket: "reserve" as const }))],
     attachments: attach.filter((r) => isAttachmentRowKey(r.key)),
     digestIndex: await rows(kv.attach, DIGEST_INDEX_ALL),
+    attempts: await rows(kv.attach, ATTEMPT_ROW_FILTER),
+    holds: (await rows(kv.attach, ATTEMPT_HOLD_FILTER)).filter((r) => parseHoldKey(r.key) !== undefined),
+    senders: await rows(kv.attach, ATTEMPT_SENDER_FILTER),
   };
 }
 
@@ -91,6 +99,7 @@ function liveRowsOf(ix: IndexSnapshot, now: number): Row[] {
   for (const u of ix.uploads) if (UPLOAD_LIVE.has(String(u.value.state))) live.push(u);
   live.push(...ix.pending);
   for (const k of ix.pointers) if (k.value.state === "claiming" || k.value.state === "deleting") live.push(k);
+  for (const t of ix.attempts) if ((t.value.state === "pending" || t.value.state === "accepted") && typeof t.value.expiresAt === "number" && t.value.expiresAt > now) live.push(t);
   return live;
 }
 
@@ -107,6 +116,8 @@ function consistentOf(ix: IndexSnapshot): boolean {
     try { digest = parseAttachmentKey(a.key).digest; } catch { return false; }
     if (!pointed.has(digest)) return false;
   }
+  // An accepted attempt reads the kept object of its digest, as an attachment does.
+  for (const h of ix.holds) if (h.value.state === "attached" && !pointed.has(parseHoldKey(h.key)!.digest)) return false;
   return true;
 }
 
@@ -145,6 +156,10 @@ export function leftRows(ix: IndexSnapshot, leaving: { direct: boolean; configId
   }
   for (const r of ix.digestIndex) out.push({ kind: "digestIndex", bucket: "attach", row: r });
   for (const r of ix.attachments) if (r.value.state === "expired") out.push({ kind: "tombstones", bucket: "attach", row: r });
+  // Nothing is live, so every attempt has ended or lapsed: it names the left store's object.
+  for (const r of ix.holds) out.push({ kind: "attemptHolds", bucket: "attach", row: r });
+  for (const r of ix.senders) out.push({ kind: "attemptSenders", bucket: "attach", row: r });
+  for (const r of ix.attempts) out.push({ kind: "attempts", bucket: "attach", row: r });
   if (leaving.direct) {
     for (const r of ix.pointers) out.push({ kind: "pointers", bucket: "possess", row: r });
     const m = ix.marker;

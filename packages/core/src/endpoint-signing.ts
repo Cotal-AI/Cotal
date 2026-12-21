@@ -71,9 +71,11 @@ export function assertArtifactCurrency(
     throw new EpEnvelopeError("permission-denied", `${a.what} remains valid ${t.exp - a.now}ms past now, beyond the clock-anchored ${a.ceilingName} ceiling ${a.ceilingMs}ms; a dated-in-the-future artifact cannot outlive its ceiling (SPEC 13.6)`);
 }
 
-/** The §13.10 anchor roles: which artifact family a registered key may sign. */
+/** The §13.10 anchor roles: which artifact family a registered key may sign. `dm-send` and
+ *  `turn-admit` sign the acceptance statements of attachment attempts (`artifacts` revision 4). */
 export const ANCHOR_ROLES = Object.freeze([
   "handles", "traits", "receipts", "resume", "sessions", "authz-slots", "obligations", "payments", "consents",
+  "dm-send", "turn-admit",
 ] as const);
 export type AnchorRole = (typeof ANCHOR_ROLES)[number];
 
