@@ -38,6 +38,7 @@ export const httpSidebarTitles = {
     'auth-host-verify-enrollment': 'Verify host decision',
     'auth-host-verify-human-proof': 'Verify human proof',
     'auth-host-issue-consent': 'Issue consent',
+    'auth-host-service-management': 'Manage service callers',
   },
   'manager-console': {
     'list-console-agents': 'Agents',
