@@ -42,13 +42,11 @@ export async function readPluginChannelSpaceAuthority(jsm: JetStreamManager, spa
   return parsePluginChannelSpaceState(decodeRecordJson(row.data, PLUGIN_CHANNEL_SPACE_STATE_KEY, true), row.seq);
 }
 
-/** Read the space authority from the leader. This release only supports off state. */
+/** Read the space authority from the leader. */
 export async function readPluginChannelSpaceState(jsm: JetStreamManager, space: string): Promise<PluginChannelSpaceSnapshot> {
   const row = await readRecordLeader(jsm, space, PLUGIN_CHANNEL_SPACE_STATE_KEY);
   if (row === undefined) return { state: { ...initialState }, revision: 0 };
-  const snapshot = parsePluginChannelSpaceState(row.value, row.revision);
-  if (snapshot.state.enabled) throw new Error("this release does not support enabled plugin channels");
-  return snapshot;
+  return parsePluginChannelSpaceState(row.value, row.revision);
 }
 
 /** Trusted provisioner only. Create the off record if absent; never overwrite or enable it. */

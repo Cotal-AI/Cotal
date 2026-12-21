@@ -8,7 +8,7 @@ import { neitherKind, objectKey, type Records } from "./access-match.js";
 
 const ACTIONS = ["read", "post", "tags", "access"] as const;
 const KINDS = ["channel", "person", "agent", "endpoint"] as const;
-const COMPONENT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const COMPONENT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const TAG = /^[a-z0-9][a-z0-9_-]{0,63}(:[a-z0-9][a-z0-9_-]{0,63})?$/;
 const CONDITION = /^[a-z0-9][a-z0-9_-]{0,63}(:([a-z0-9][a-z0-9_-]{0,63}|\*|[a-z0-9][a-z0-9_-]{0,62}\*))?$/;
 const RULE_ID = /^[0-9a-f]{32}$/;
@@ -38,7 +38,7 @@ function personKey(value: unknown, what: string): string {
   return value;
 }
 
-function strings(raw: unknown, min: number, max: number, pattern: RegExp, what: string): readonly string[] {
+export function strings(raw: unknown, min: number, max: number, pattern: RegExp, what: string): readonly string[] {
   if (!Array.isArray(raw) || raw.length < min || raw.length > max) throw new Error(`${what}: expected ${min} to ${max} entries`);
   const out: string[] = [];
   for (const item of raw) {
@@ -88,7 +88,7 @@ function principal(raw: unknown): AccessPrincipal {
   throw new Error("expected a person key or a permanent agent ID");
 }
 
-function selector(raw: unknown, side: "who" | "which"): AccessSelector {
+export function selector(raw: unknown, side: "who" | "which"): AccessSelector {
   if (typeof raw !== "object" || raw === null) throw new Error(`${side}: expected a selector`);
   const keys = Object.keys(raw);
   const form = ["id", "tags", "pattern"].filter(key => keys.includes(key));
@@ -107,7 +107,7 @@ function selector(raw: unknown, side: "who" | "which"): AccessSelector {
 }
 
 /** A call action as the records spell it: 1 to 16 distinct command names, an endpoint ID and one exact instance. */
-function parseCall(raw: object): AccessCall {
+export function parseCall(raw: object): AccessCall {
   const o = exact(raw, ["call", "endpoint", "instanceId"]);
   const call = strings(o.call, 1, 16, COMMAND, "call");
   if (typeof o.instanceId !== "string") throw new Error("instanceId: expected an instance ID");
@@ -122,7 +122,7 @@ function parseAction(raw: unknown): AccessAction {
 
 const actionName = (action: AccessAction): string => (isCall(action) ? "call" : action);
 
-function targetFits(action: AccessAction, which: { readonly kind: AccessObject["kind"] }): boolean {
+export function targetFits(action: AccessAction, which: { readonly kind: AccessObject["kind"] }): boolean {
   if (isCall(action)) return which.kind === "endpoint";
   if (action === "read" || action === "post") return which.kind === "channel";
   if (action === "access") return which.kind === "person" || which.kind === "agent";

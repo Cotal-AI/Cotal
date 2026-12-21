@@ -30,10 +30,6 @@ export async function readLocalSpawnRouting({ space, ...authority }: RoutingObse
   try {
     const read = pluginChannelStateResolver(await jetstreamManager(client.nc, { checkAPI: false }), space);
     return (await read(space)).enabled;
-  } catch (error) {
-    // A validated enabled record is usable for the local bound, but not for issuing credentials.
-    if (error instanceof Error && error.message === "this release does not support enabled plugin channels") return true;
-    throw error;
   } finally {
     await client.close();
   }

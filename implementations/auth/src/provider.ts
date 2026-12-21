@@ -371,6 +371,15 @@ export const cotalAuthProvider: AuthProvider = {
     if (res.status >= 300 && res.status < 400)
       throw credentialFailure("refused", `the auth service's exchange at ${info.url}/exchange answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the login proof cannot be walked onto another host`);
     if (!res.ok) {
+      // A 5xx is the service failing, not it denying this caller: the same outage the remote arm
+      // reports, so a classified view exchange reads as a dependency, never as a permission.
+      if (res.status >= 500) {
+        await res.body?.cancel().catch(() => {});
+        throw credentialFailure(
+          "unavailable",
+          `the user-auth service for space "${space}" answered HTTP ${res.status} at ${info.url}/exchange - restart it with \`cotal up\` (or \`cotal auth-service --space ${space} --server <broker>\`)`,
+        );
+      }
       const body = (await readAuthResponseJson(res, `the auth service's exchange at ${info.url}/exchange`)) as { error?: string };
       const limited = exchangeRateLimit(res.status, body, actor);
       if (limited) throw rateLimitedFailure(limited);

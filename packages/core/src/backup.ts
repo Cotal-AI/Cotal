@@ -58,6 +58,13 @@ export class JetStreamBackupError extends Error {
   }
 }
 
+export class PluginChannelMaintenanceUnsupportedError extends Error {
+  constructor() {
+    super("this release does not support enabled plugin channels");
+    this.name = "PluginChannelMaintenanceUnsupportedError";
+  }
+}
+
 export interface StreamSnapshotMetadata {
   config: Record<string, unknown>;
   state: BackupStreamState;
@@ -115,10 +122,12 @@ function assertBackupStream(space: string, stream: string): string {
 /** Read the protected plugin routing state on a maintenance connection without a broad API probe. */
 export async function readPluginMaintenanceState(nc: NatsConnection, space: string): Promise<PluginChannelSpaceSnapshot> {
   try {
-    return await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), space);
+    const snapshot = await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), space);
+    if (snapshot.state.enabled) throw new PluginChannelMaintenanceUnsupportedError();
+    return snapshot;
   } catch (error) {
     if (isStreamNotFound(error)) return { state: { version: 1, epoch: 0, enabled: false }, revision: 0 };
-    if (error instanceof Error && error.message === "this release does not support enabled plugin channels") throw error;
+    if (error instanceof PluginChannelMaintenanceUnsupportedError) throw error;
     const reason = error instanceof EpEnvelopeError ? "the protected record could not be decoded or was deleted"
       : error instanceof Error ? oneLine(boundedValue(error.message, 200)) : "unknown read failure";
     throw new Error(`could not read plugin channel state in records store ${recordsKvStreamName(space)}: ${reason}`, { cause: error });

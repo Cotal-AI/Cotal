@@ -22,7 +22,7 @@
  *  T6h a crash orphan left by a failed CAS: the next non-widening reissue revokes it, a pure widening leaves it
  *  T5f two non-widening reissues from the head a widening left beside an older row: no older row survives
  *  T5g the mirror of T5f: the held call is the one staged second, the free call the one staged first
- *  T10 T11 an enabled plugin channel state refuses an admit before any write; an interrupted admission resumes against its stored pin
+ *  T10 T11 an enabled plugin channel state admits ordinary chat under the isolated bound; an interrupted admission resumes against its stored pin
  *  F  the chat pin check reads the plugin channel state like the connect path
  *  C  a chat session across a parent rotation
  *  P  the chat parent pin (root-rotation-pin.cells.ts)
@@ -902,14 +902,14 @@ try {
     check("F1 with the space record absent the exchange returns a bearer", await exchangeError() === undefined);
     await setPluginState({ version: 1, epoch: 0, enabled: false });
     check("F2 with the record off the same exchange returns a bearer", await exchangeError() === undefined);
-    const connectPath = await pluginChannelStateResolver(stores.jsm, space)(space).then(() => undefined, (e: unknown) => e);
+    const connectPath = await pluginChannelStateResolver(stores.jsm, space)(space);
     await setPluginState({ version: 1, epoch: 1, enabled: true });
     const before = await snapshot();
-    const refused = await exchangeError();
-    const connectRefused = await pluginChannelStateResolver(stores.jsm, space)(space).then(() => undefined, (e: unknown) => e);
-    check("F3 with the record enabled the exchange refuses with the connect path's error",
-      refused instanceof Error && connectRefused instanceof Error && connectPath === undefined && refused.message === connectRefused.message && /does not support enabled plugin channels/.test(refused.message), { refused: refused instanceof Error ? refused.message : refused });
-    check("F4 the refused exchange wrote nothing: head, cred. rows and holder index are byte-identical", await snapshot() === before);
+    const exchanged = await exchangeError();
+    const connectState = await pluginChannelStateResolver(stores.jsm, space)(space);
+    check("F3 with the record enabled the exchange and connect path accept the same routing state",
+      exchanged === undefined && !connectPath.enabled && connectState.enabled, { exchanged, connectPath, connectState });
+    check("F4 the exchange preserves head, credential rows and holder index", await snapshot() === before);
     await setPluginState({ version: 1, epoch: 2, enabled: false });
     check("F5 near miss: with the record off again the same exchange returns a bearer", await exchangeError() === undefined);
   });
@@ -938,8 +938,8 @@ try {
     await setPluginState({ version: 1, epoch: 4, enabled: true });
     await plugin.rotateParent(true);
     const refused = await failedWith(plugin.exchangeRaw(routedActor ?? ""));
-    const connectRefused = await pluginChannelStateResolver(registryStores(reg).jsm, space)(space).then(() => undefined, (e: unknown) => e);
-    check("C6.2 with the state enabled the exchange refuses with the connect path's error after a pure widening", refused instanceof Error && connectRefused instanceof Error && refused.message === connectRefused.message, { refused: msgOf(refused) });
+    const connectState = await pluginChannelStateResolver(registryStores(reg).jsm, space)(space);
+    check("C6.2 with the state enabled the exchange applies the isolated grant bound after a pure widening", refused instanceof EpEnvelopeError && refused.code === "permission-denied" && connectState.enabled, { refused: msgOf(refused) });
     await setPluginState({ version: 1, epoch: 5, enabled: false });
     const back = await plugin.exchange(routedActor ?? "");
     check("C6.3 near miss, the state off again: the same exchange returns", back === "returned", back);
@@ -961,7 +961,7 @@ try {
     });
   };
 
-  await cell("T10 an enabled plugin channel state refuses an admit before quota, holder, uid or pending row are written", async () => {
+  await cell("T10 an enabled plugin channel state admits ordinary chat under the isolated grant bound", async () => {
     const rig = await chatRig("t10");
     const holders = openChatAuthorityStore(registryStores(reg).authKv, registryStores(reg).jsm, space);
     const admitted = await rig.chat.admit(rig.req(["general"]));
@@ -969,14 +969,14 @@ try {
     const fresh = { ...rig.req(["general"]), holderHash: chatHolderHash(freshProof) };
     await setPluginState({ version: 1, epoch: 6, enabled: true });
     const before = await chatSnapshot(rig, fresh.holderHash);
-    const refused = await failedWith(rig.chat.admit(fresh));
-    check("T10.1 an enabled record refuses a fresh admit with the connect path's reader error", refused instanceof Error && /does not support enabled plugin channels/.test(refused.message), { refused: msgOf(refused) });
-    check("T10.2 no holder index was created for the refused holder", await holders.readHolder(rig.owner, fresh.holderHash) === undefined);
-    check("T10.3 quota, holder index, chat rows and the parent head are byte-identical after the refused admit", await chatSnapshot(rig, fresh.holderHash) === before);
+    const freshAdmitted = await rig.chat.admit(fresh);
+    check("T10.1 an enabled record admits a fresh ordinary-chat session under the isolated grant bound", typeof freshAdmitted.actor === "string" && freshAdmitted.actor.length > 0, freshAdmitted);
+    check("T10.2 the fresh holder index is active at the admitted lifecycle", (await holders.readHolder(rig.owner, fresh.holderHash))?.value.lifecycleUid === freshAdmitted.lifecycleUid);
+    check("T10.3 the admitted session changes the fresh-holder snapshot", await chatSnapshot(rig, fresh.holderHash) !== before);
     const retry = await failedWith(rig.chat.admit(rig.req(["general"])));
-    check("T10.4 a same-holder retry on the active index refuses under the enabled record", retry instanceof Error && /does not support enabled plugin channels/.test(retry.message), { retry: retry instanceof Error ? retry.message : retry });
-    const retryRefused = await failedWith(rig.chat.admit(fresh));
-    check("T10.5 a same-holder retry of the refused admit still refuses and writes nothing", retryRefused instanceof Error && await chatSnapshot(rig, fresh.holderHash) === before, { retry: msgOf(retryRefused) });
+    check("T10.4 a same-holder retry on the active index returns under the enabled record", retry === undefined, { retry });
+    const retryFresh = await rig.chat.admit(fresh);
+    check("T10.5 a same-holder retry of the admitted session converges on its actor", retryFresh.actor === freshAdmitted.actor, { retry: retryFresh.actor, admitted: freshAdmitted.actor });
     await setPluginState({ version: 1, epoch: 7, enabled: false });
     const again = await rig.chat.admit(rig.req(["general"])).then((r) => r.actor, () => undefined);
     check("T10.6 near miss, the record off again: the same-holder retry returns the admitted session", again === admitted.actor, { again, admitted: admitted.actor });
