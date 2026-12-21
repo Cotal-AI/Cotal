@@ -984,7 +984,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     const stoppedService = installation === true;
-    // A status read marks installed false only when it has shown no service receipt, none parked, and no service unit.
+    // A status read marks installed false only when it has shown no service receipt, none parked or being parked by startup
+    // recovery, and no service unit.
     const noService = statusRead && code === "NOT_RUNNING" && target !== undefined && installation === false && noServiceShown(target);
     const stoppedByYou = stoppedService && statusRead && target !== undefined && intentionalStop(target);
     const stoppedAccount = stoppedService && statusRead ? stoppedServiceAccountDetail(target?.home) : undefined;
