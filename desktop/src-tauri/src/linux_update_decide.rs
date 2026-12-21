@@ -5,7 +5,17 @@ use std::time::SystemTime;
 
 pub(crate) const UNSUPPORTED: &str = "Automatic updates aren't available on this Linux system.";
 
-pub(crate) fn setup_reason(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<&'static str> {
+/// The view of a packaged install that this machine cannot update, or None when the updater can run. `snapshot` returns it
+/// before reading any record.
+pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<UpdateView> {
+    let reason = setup_reason(format, exists, state_dir)?;
+    let mut view = UpdateView::disabled();
+    view.phase = "unsupported";
+    view.reason = Some(reason.into());
+    Some(view)
+}
+
+fn setup_reason(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<&'static str> {
     support_reason(format, exists).or_else(|| {
         (!state_dir).then_some("Automatic updates aren't available because Cotal's updater setup is incomplete.")
     })
