@@ -78,3 +78,32 @@ Calls are last-install reads / last-installed reads / run-file reads.
 
 Cell R14: 11 cells in the result smoke, 11 passed. The lab (fix2): no prediction changes, since every lab cell's
 records hold still, so each read agrees on its second pass.
+
+## run_reading (R15): 6 rows, wrong 0
+
+Written before the change and before any run; nothing here was run at 9b99c8f605ad456e1405407f3189bc6f2f443f8a.
+
+A run file is read through the shipped reader, `readText(path, io)` in update-linux-pointer.ts, the same bounded read the two
+pointers use. The real collectPointers drives it: last-install names B, last-installed names A, and runText reads B's file
+through the row's file operations. B's file is the smoke's `runFile(b, "ended")`, a valid ended run of 316 bytes. The result
+is resultOf for a proven check (the shared case "parse: up to date") in the paused state, with policy on.
+
+Every pass reads B's file once. Two passes agree, so each row is 2 passes: 2 last-install reads, 2 last-installed reads, 2 opens
+of B's file. `reads` counts the read calls on B's file over both passes, the last one returning 0 where the file ends. When
+B reads ended, the check keeps its result, "no-op" with the up-to-date sentence, and gets the pause note with the
+administrator unit. When B reads none, it is the same result with no note.
+
+| row | B's bytes as delivered | reads | B reads | result |
+|---|---|---|---|---|
+| control_whole | 316 bytes in one part | 4 (316, 0 per pass) | ended | no-op, current, pause note |
+| one_byte | 316 parts of 1 byte | 634 (316 of 1, then 0, per pass) | ended | no-op, current, pause note |
+| mid_json | two parts of 158 bytes, split inside the JSON | 6 (158, 158, 0 per pass) | ended | no-op, current, pause note |
+| control_padded_4096 | the same file padded with spaces to 4096 bytes, in parts of 100 | 84 (40 of 100, 96, then 0, per pass) | ended | no-op, current, pause note |
+| over_4096 | the same file padded with spaces to 5000 bytes, in parts of 100 | 82 (40 of 100, then 97, past 4096, per pass) | none | no-op, current, no note |
+| read_fails | every read fails with EIO | 2 (1 per pass) | none | no-op, current, no note |
+
+The two controls show the rows are not vacuous: the whole file and the file at exactly 4096 bytes read ended, so a row that
+reads none does so because of its delivery, not because of B's content. On 9b99c8f6, the run file's reader reads once, so
+one_byte and mid_json would read none and lose the note. That is predicted from the code, not run.
+
+Cell R15 makes the result smoke 12 cells, 12 passed.
