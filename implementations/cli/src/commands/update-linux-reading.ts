@@ -184,9 +184,8 @@ const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
  * Whether installs are paused, by the updater's own rule (package-update, `unresolved`). Either pointer broken is paused. Otherwise
  * last-install names a run B, and a pause is claimed only from a run the updater records as ended: B's run file reads as ended, and
  * last-installed does not name B. While the updater records B as running, or B's file is absent or not a run, nothing is said. The
- * worker records a run ended a moment before it writes last-installed, so a read in that moment claims a pause the next write clears;
- * that window closes when the worker writes last-installed first, which is its own change. A pointer the command could not read says
- * nothing either way.
+ * worker records a run ended a moment before it writes last-installed, so a read in that moment claims a pause the next write
+ * clears; closing that window is its own change. A pointer the command could not read says nothing either way.
  */
 export function pausedBy(pointers: LinuxUpdatePointers): boolean {
   const install = pointers.lastInstall ?? { reading: "absent" }, installed = pointers.lastInstalled;
