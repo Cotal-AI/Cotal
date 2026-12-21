@@ -11,18 +11,28 @@
  *    true, and the real install answers recovered true and writes the receipt. Its control, in the same cell: the same empty
  *    home plus one unrelated file, `kept.txt`; the dry run and the real install each refuse with CONFLICT and that same
  *    message, and the receipt stays absent;
- *  - an emptied home at mode 0755, owned by this user. `install --dry-run` answers recovered true, and the real install
- *    answers recovered true and writes the receipt; after the real install the home is mode 0700, the mode the install's own
- *    create sets before its plan (install.ts:387 mkSecretDir, which chmods an existing directory to 0700, secret-fs.ts:413-415
- *    and :72-76). Printed: `ROW an empty home at 0755 | dry run: recovered | real install: recovered | receipt: written | mode
- *    after: 700`. Its control, in the same cell: the same 0755 home plus `kept.txt`. The dry run refuses with CONFLICT and that
- *    message: the home is not lost, so the missing copy's check refuses (install-service-node.ts:45), and recoveredLinuxUnit's
- *    catch turns that into CONFLICT (install.ts:503), which the command reports as that CommandFailure (command.ts:1370). The
- *    real install refuses the same way, with CONFLICT and that message, after its create has set the home to 0700; the
- *    receipt stays absent. Printed: `ROW a 0755 home holding kept.txt | dry run: CONFLICT: the surviving daemon source does
- *    not match this installation's protected unit; nothing was changed | real install: CONFLICT: the surviving daemon source
- *    does not match this installation's protected unit; nothing was changed | receipt: absent`. This cell is its own, two
- *    ROW lines, outside the lock-entry rows below, whose count stays 9;
+ *  - the default daemon home, `<root>/home/.cotal/daemon` (COTAL_HOME is set to `<root>/home/.cotal`; endpoint.ts:197-199),
+ *    with calls that pass no --daemon-home, and the fixture told of the default unit, daemonUnitName(undefined), only for this
+ *    cell. Set up in this order: a default install, which leaves that unit and its retained Node; then the default home
+ *    removed; then recreated empty at mode 0755, owned by this user. `install --dry-run` answers recovered true, and the real
+ *    install answers recovered true and writes the receipt. The dry run leaves the home 0755; the real install leaves it 0700,
+ *    the mode its own create sets before its plan (install.ts:387 mkSecretDir, which chmods an existing directory to 0700,
+ *    secret-fs.ts:413-415 and :72-76). Printed: `ROW an empty default home at 0755 | dry run: recovered | real install:
+ *    recovered | receipt: written | mode after the dry run: 755 | mode after the real install: 700`. Its control, in the same
+ *    cell: the default home removed and recreated at 0755 holding `kept.txt`. The dry run refuses with CONFLICT and that
+ *    message: the home is not lost, so renderRecoveredLinuxUnit's catch (install-service-node.ts) does not tolerate the
+ *    DIR_WRONG_MODE its check raises, and recoveredLinuxUnit's catch turns that into CONFLICT (install.ts:503), which the
+ *    command reports as that CommandFailure (command.ts:1370). The real install refuses the same way, with CONFLICT and that
+ *    message, after its create has set the home to 0700, and the receipt stays absent. Printed: `ROW a default home at 0755
+ *    holding kept.txt | dry run: CONFLICT: the surviving daemon source does not match this installation's protected unit;
+ *    nothing was changed | real install: CONFLICT: the surviving daemon source does not match this installation's protected
+ *    unit; nothing was changed | receipt: absent | mode after the dry run: 755 | mode after the real install: 700`. This
+ *    cell is its own, two ROW lines, outside the lock-entry rows below, whose count stays 9;
+ *  - the same 0755 shape with an explicit --daemon-home, observed at c66723f2 with the uncommitted change, before this
+ *    commit, and not a prediction: an explicit home at 0755 is refused before any plan by unchanged code, target()'s
+ *    checkDir at command.ts:101, mapped to PERMISSION_DENIED (guidance.ts:21). Printed then: `ROW an empty home at 0755 |
+ *    dry run: PERMISSION_DENIED: <root>/daemon has mode 0755, not 0700 | real install: PERMISSION_DENIED: <root>/daemon has
+ *    mode 0755, not 0700 | receipt: absent | mode after: 755`. The suite keeps this row and asserts that line;
  *  - the home's lock entry, each row with the dry run and the real install side by side and the same outcome from each:
  *    recovered in both, with the receipt written, or refused in both, with the receipt absent and the home's entries the
  *    same after both as before. The number of rows is asserted as 9:
