@@ -5,7 +5,7 @@ import { CommandFailure, writeResult, type Presentation } from "@cotal-ai/worksp
 import { cliPackageRoot } from "../seed/paths.js";
 import type { CommandResult } from "./update-process.js";
 import { readPointer, readText } from "./update-linux-pointer.js";
-import { attributeStart, resultOf, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
+import { attributeStart, reconcileRun, resultOf, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
 import { parseRunFile, type RunFile } from "./update-linux-runs.js";
 import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from "./update-linux-unit.js";
 
@@ -207,7 +207,32 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
     : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
   const { reading, file } = attributed(mode, { names, unit }, startExit);
   if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
+  const waiting = reading.reading === "unproven" ? waitingRun(rt, mode, names) : undefined;
+  if (waiting) return report(presentation, mode, waiting, resultOf(waiting));
   report(presentation, mode, reading, resultOf(reading, file, pointers()));
+}
+
+/**
+ * A start whose one new run of this mode never got past the updater's own lock: its unit, read now, is not running it, and its
+ * file, read again after the unit, still says waiting. The worker writes its waiting record before it takes the lock and its
+ * running record as soon as it holds it, so a file still waiting changed nothing. Undefined for every other state, which keeps its
+ * reading.
+ */
+function waitingRun(rt: UpdaterRuntime, mode: PackageUpdateMode, before: readonly string[]): LinuxUpdateReading | undefined {
+  const after = runsNow();
+  if (after === undefined) return undefined;
+  const own = after.files.filter(isRun).filter(file => file.mode === mode && !before.includes(`${file.run}.json`));
+  if (own.length !== 1 || (after.unreadableNames ?? []).some(name => !before.includes(name))) return undefined;
+  const unit = unitState(rt, mode);
+  if (unit === undefined) return undefined;
+  const text = runText(`${own[0]!.run}.json`);
+  if (text === undefined) return undefined;
+  try {
+    const file = JSON.parse(text) as RunFile;
+    if (file.state === "ended") return undefined;
+    const reading = reconcileRun(file, unit);
+    return reading.reading === "did-not-run" ? reading : undefined;
+  } catch { return undefined; }
 }
 
 /**

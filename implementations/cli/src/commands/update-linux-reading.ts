@@ -221,11 +221,14 @@ export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: 
     case "latest-run-of-mode":
     case "joined":
       return isFile(file) && file.run === reading.run ? resultOfFile(file, pointers) : unconfirmed();
+    case "did-not-run":
+      // A run still waiting at the updater's own lock: it never started an install.
+      return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_FAILURE_SENTENCES.unsupported! };
     case "administrator-refused":
       return { outcome: "refused", code: "PERMISSION_DENIED", message: LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!,
         remedy: LINUX_UPDATE_REFUSAL_REMEDIES["administrator-refused"]! };
     default:
-      // unproven, unreadable, unrecognized, unconfirmed, unknown, in-progress, did-not-run, stopped-before-install.
+      // unproven, unreadable, unrecognized, unconfirmed, unknown, in-progress, stopped-before-install.
       return unconfirmed();
   }
 }

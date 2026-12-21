@@ -49,6 +49,10 @@
  *  D2  a plain install whose start fails otherwise (exit 1) and leaves no run, with the unit not running after: not started
  *      (exit 2), naming that no update was started and why one may need an administrator, no npm, no update record;
  *  D3  a plain install whose start is killed by a signal, so no exit status, and leaves no run: unknown (exit 3), as before;
+ *  W1  a plain install whose start leaves its run waiting at the lock (stage lock, changed no, outcome and ended null) and exits 1,
+ *      with the unit then read as failed: the update didn't start, exit 5, not the unconfirmed sentence;
+ *  W2  control: the same with the run past the lock (running at install, changed maybe): unknown, exit 3, the unconfirmed sentence;
+ *  W3  control: the same waiting run but changed maybe, which is not a run the record allows: unknown, exit 3, unconfirmed;
  *  J1  a check unit already activating while the runs folder cannot be listed (the suite's own runs/ made unreadable for this cell
  *      only, and restored before cleanup): no start, unknown (exit 3) with the unconfirmed sentence, never a refusal, no npm;
  * Over every run:
@@ -74,7 +78,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 29;
+const EXPECTED_CELLS = 32;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -131,7 +135,7 @@ writeFileSync(join(tools, "systemctl"), [
   "  *\"--property=ActiveState --property=InvocationID\"*cotal-package-update*)",
   "    [ \"${STAND_IN_STATE_STUCK:-0}\" = 0 ] || exec sleep 60",
   "    [ \"${STAND_IN_STATE_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_STATE_EXIT\"",
-  "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ]; then echo ActiveState=activating; else echo ActiveState=inactive; fi",
+  "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ]; then echo ActiveState=activating; elif [ -n \"$STAND_IN_UNIT_STATE\" ]; then echo \"ActiveState=$STAND_IN_UNIT_STATE\"; else echo ActiveState=inactive; fi",
   "    printf 'InvocationID=%s\\n' \"$STAND_IN_INVOCATION\"; exit 0 ;;",
   "  *\"show --property=ActiveState\"*) echo inactive; exit 0 ;;",
   "esac",
@@ -160,7 +164,7 @@ const execStart = (show: Show): { readonly text: string; readonly exit: number }
 /** What a cell asks of the stand-in beyond the defaults: the invocation it answers, and a run file it writes into the state folder
  *  at the start, as the worker would. */
 interface Extra {
-  readonly active?: boolean; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
+  readonly active?: boolean; readonly unitState?: string; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
   readonly runFile?: { readonly name: string; readonly text: string };
 }
 function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
@@ -177,7 +181,7 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
   const env: NodeJS.ProcessEnv = {
     ...clean, HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1",
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
-    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
+    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_UNIT_STATE: extra.unitState ?? "", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0),
     STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
@@ -229,6 +233,9 @@ const names = {
   d1: "a plain install whose start exits 4 and leaves no run is refused as an administrator's refusal, exit 2",
   d2: "a plain install whose start fails otherwise and leaves no run, the unit not running, says no update was started, exit 2",
   d3: "a plain install whose start ends with no exit status and leaves no run stays unknown, exit 3",
+  w1: "a plain install whose run is left waiting at the lock, its unit failed, says the update didn't start, exit 5",
+  w2: "a plain install whose run is left past the lock, its unit failed, stays unknown, exit 3",
+  w3: "a plain install whose waiting run says changed maybe, its unit failed, stays unknown, exit 3",
   j1: "a check unit already activating whose runs folder cannot be listed gets no start and ends unknown, not refused",
   a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
@@ -248,6 +255,12 @@ const checkRun = (id: string, outcome: "none" | "newer-available"): string => JS
   code: null, changed: "no", installedBefore: "0.206.0", candidate: outcome === "newer-available" ? "0.207.0" : null, installedAfter: null,
   resolvedBy: null, ended: 2000,
 });
+/** An install run file that has not ended, as the worker leaves one it never ended: waiting at the lock, or running at a stage. */
+const unendedRun = (id: string, state: "waiting" | "running", stage: string, changed: string): string => JSON.stringify({
+  kind: "cotal-linux-package-update-run", schema: 1, run: id, mode: "install", started: 1000, state, stage, outcome: null, code: null,
+  changed, installedBefore: "0.206.0", candidate: state === "waiting" ? null : "0.207.0", installedAfter: null, resolvedBy: null, ended: null,
+});
+const DIDNT_START = "The update didn\u2019t start.";
 /** Whether the packaged run stopped short of the CLI's own registry check and of npm. */
 const stayedInPackage = (r: Run): boolean => r.npmCalls === 0 && !r.output.includes(REGISTRY_CHECK);
 /** The state folder is this suite's only when root made it for this account in a disposable container and said so. */
@@ -366,6 +379,24 @@ try {
     if (expect === "administrator") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(ADMINISTRATOR_REFUSED) && failedStart.output.includes(ADMINISTRATOR_REMEDY));
     else if (expect === "not-started") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(NOT_STARTED) && failedStart.output.includes(NO_UPDATE_STARTED));
     else cell(name, quiet && failedStart.status === 3 && failedStart.output.includes(UNCONFIRMED));
+  }
+  // A start whose run is left as the worker leaves it when its wait for the install lock runs out, or killed there: the unit failed.
+  for (const [key, file, expect] of [
+    ["w1", unendedRun("1".repeat(32), "waiting", "lock", "no"), "didnt-start"],
+    ["w2", unendedRun("2".repeat(32), "running", "install", "maybe"), "unknown"],
+    ["w3", unendedRun("3".repeat(32), "waiting", "lock", "maybe"), "unknown"],
+  ] as const) {
+    const name = names[key];
+    if (!needState(name)) continue;
+    setState(false);
+    const id = key === "w1" ? "1".repeat(32) : key === "w2" ? "2".repeat(32) : "3".repeat(32);
+    const left = run(bundleEntry, ["update", "--self"], 1, false, "valid", { unitState: "failed", runFile: { name: `${id}.json`, text: file } });
+    allRuns.push(left);
+    line(`package_owned_run_left_${key}`, left);
+    if (left.status === null) { notReached(name, "the run did not end"); continue; }
+    const quiet = starts(left) === 1 && left.recordsAfter === 0 && stayedInPackage(left);
+    if (expect === "didnt-start") cell(name, quiet && left.status === 5 && left.output.includes(DIDNT_START) && !left.output.includes(UNCONFIRMED));
+    else cell(name, quiet && left.status === 3 && left.output.includes(UNCONFIRMED) && !left.output.includes(DIDNT_START));
   }
   if (needState(names.o1)) {
     setState(true);
