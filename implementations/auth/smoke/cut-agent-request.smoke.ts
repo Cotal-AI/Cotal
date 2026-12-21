@@ -125,7 +125,14 @@ function cell53(ck: Ck) {
   ck.eq("cell 53: a call cut is unimplemented", answer(body({ action: callAction, which: endpointWhich }), enabled), "unimplemented 15.1");
   ck.ok("cell 53: the call reason names its missing class-grant omission", callMessage.includes("the issuer does not yet omit every class grant of the endpoint that can reach instanceId"));
   ck.ok("cell 53 control: the call reason does not name the see evaluator gap", !callMessage.includes("the evaluator does not decide see cuts yet"));
-  const allowed: readonly (readonly [string, unknown])[] = [["read", channelWhich], ["post", channelWhich], ["tags", channelWhich], ["access", agentWhich], ["manage", agentWhich]];
+  const manageMessage = messageOf(body({ action: "manage", which: agentWhich }), enabled);
+  ck.eq("cell 53: a manage cut is unimplemented", answer(body({ action: "manage", which: agentWhich }), enabled), "unimplemented 15.1");
+  ck.ok("cell 53: the manage reason names its missing reader support", manageMessage.includes("the access readers do not parse or decide manage rules yet"));
+  ck.ok("cell 53 control: the see reason does not name the manage reader gap", !seeMessage.includes("the access readers do not parse or decide manage"));
+  ck.ok("cell 53 control: the call reason does not name the manage reader gap", !callMessage.includes("the access readers do not parse or decide manage"));
+  ck.ok("cell 53 control: the manage reason does not name the see evaluator gap", !manageMessage.includes("the evaluator does not decide see cuts yet"));
+  ck.ok("cell 53 control: the manage reason does not name the call issuer gap", !manageMessage.includes("the issuer does not yet omit every class grant"));
+  const allowed: readonly (readonly [string, unknown])[] = [["read", channelWhich], ["post", channelWhich], ["tags", channelWhich], ["access", agentWhich]];
   for (const [action, which] of allowed) ck.eq(`cell 53 control: a ${action} cut passes the same head`, answer(body({ action, which }), enabled), "passes");
 }
 
@@ -303,7 +310,7 @@ function dormancyCell(ck: Ck) {
 for (const [name, run] of [
   ["cell 15: each writer-owned field is bad-request beside the body that passes", cell15],
   ["cell 51 before authority: the marker unset, writes not enabled and an enabled head", cell51],
-  ["cell 53: see and call cuts are unimplemented beside read, post, tags, access and manage", cell53],
+  ["cell 53: see, call and manage cuts are unimplemented beside read, post, tags and access", cell53],
   ["order: the body, then the space state, then the action", orderCell],
   ["grammar: requestId, agent, same and which at their bounds, the kinds each action allows, and the closed body, each beside a body that passes", grammarCell],
   ["head states: a later unswept membership end does not refuse a cut", headStatesCell],
