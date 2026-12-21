@@ -156,6 +156,42 @@ assert.equal(existsSync(before),true);
 `], { env: { ...childEnv, XDG_CONFIG_HOME: freshConfig, COTAL_HOME: join(root, "fresh-home") }, encoding: "utf8", timeout: 30_000 });
   assert.equal(fresh.status, 0, `${fresh.stdout}${fresh.stderr}`);
   passed++;
+  if (process.platform === "linux") {
+    const versionedConfig = join(root, "version-bearing-path");
+    const versioned = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+import assert from 'node:assert/strict';
+import {existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+const prefix=${JSON.stringify(join(root, "version-bearing-prefix"))};
+const install=version=>join(prefix,'node_modules/.pnpm/cotal-ai@'+version+'/node_modules/cotal-ai');
+const stage=version=>{const root=install(version),entry=join(root,'dist/cotal.js');mkdirSync(join(root,'dist'),{recursive:true,mode:0o700});writeFileSync(join(root,'package.json'),JSON.stringify({name:'cotal-ai',version,bin:{cotal:'./dist/cotal.js'}}));writeFileSync(entry,'// installed fixture\\n');return entry;};
+const entryA=stage('0.165.4'),entryB=stage('0.165.5');
+let entry=entryA;
+Object.defineProperty(globalThis,Symbol.for('cotal.execution.identity'),{get(){return Object.freeze({logicalEntry:entry,loadedEntry:entry});}});
+const workspace=await import(${JSON.stringify(module)});
+const selectedA=workspace.retainConnectorConfig();
+mkdirSync(join(selectedA,'seed'),{recursive:true,mode:0o700});
+writeFileSync(join(selectedA,'seed/authority.json'),JSON.stringify({everSeeded:['claude','opencode']}));
+writeFileSync(join(selectedA,'seed/authority.bak.json'),JSON.stringify({everSeeded:['claude','opencode']}));
+workspace.saveExtensionsManifest({extensions:[{pkg:'cotal-ext-added',version:'1.0.0',commands:[],provides:[{kind:'connector',name:'added'}]}]});
+mkdirSync(join(workspace.extensionPackageDir('cotal-ext-added')), {recursive:true,mode:0o700});
+writeFileSync(join(workspace.extensionPackageDir('cotal-ext-added'),'package.json'),JSON.stringify({name:'cotal-ext-added',version:'1.0.0'}));
+entry=entryB;
+const selectedB=workspace.retainConnectorConfig();
+try {
+  assert.deepEqual(JSON.parse(readFileSync(join(selectedB,'seed/authority.json'),'utf8')).everSeeded,['claude','opencode'],'removed built-in authority follows the update');
+  const manifest=workspace.loadExtensionsManifest();
+  assert.deepEqual(manifest.extensions.map(extension=>extension.pkg),['cotal-ext-added'],'added extension follows the update');
+  assert.equal(existsSync(join(selectedB,'extensions/node_modules/cotal-ext-added/package.json')),true,'added extension tree follows the update');
+  console.log('version-bearing lineage: operator state carried');
+} catch (error) {
+  console.error('version-bearing lineage: operator state lost');
+  throw error;
+}
+`], { env: { ...childEnv, XDG_CONFIG_HOME: versionedConfig, COTAL_HOME: join(versionedConfig, "home") }, encoding: "utf8", timeout: 30_000 });
+    assert.equal(versioned.status, 0, `${versioned.stdout}${versioned.stderr}`);
+    passed++;
+  }
   const repair = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
 import assert from 'node:assert/strict';
 import {chmodSync,readFileSync,readdirSync,statSync,writeFileSync} from 'node:fs';
