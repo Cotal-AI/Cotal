@@ -13,15 +13,15 @@
  *    message, and the receipt stays absent;
  *  - the home's lock entry, each row with the dry run and the real install side by side and the same outcome from each:
  *    recovered in both, with the receipt written, or refused in both, with the receipt absent and the home's entries the
- *    same after both as before. The number of rows is asserted as 8:
+ *    same after both as before. The number of rows is asserted as 9:
  *      a directory at service-repair.lock: the dry run refuses with CONFLICT and that message; the real install refuses
- *        before any plan, at acquireLock (install.ts:387), whose owner read refuses a directory there
+ *        before any plan, at acquireLock (install.ts:388), whose owner read refuses a directory there
  *        (packages/core/src/advisory-lock.ts:160-163) with "advisory lock path <home>/service-repair.lock is unreadable
  *        (EISDIR) - remove the stray file or directory there and retry", which the command reports as OPERATION_UNKNOWN
  *        with that message (implementations/cli/src/command.ts:1403, an error that is not a CommandFailure);
  *      a mode-000 regular file at service-repair.lock: the same, with EACCES;
  *      a regular file at service-repair.lock holding `not json`, which inspectLock reads stale because its content does not
- *        parse (advisory-lock.ts:172-174, :190-199): both answer recovered true, and after the real install
+ *        parse (advisory-lock.ts:172-175, :190-199): both answer recovered true, and after the real install
  *        the entry the reclaim removed is gone (the home holds no file with that content);
  *      a symlink at service-repair.lock to such a file outside the home: both answer recovered true, and after the real
  *        install the home holds no symlink there;
@@ -30,27 +30,30 @@
  *      a parked `service-startup-recovery.json` in an otherwise emptied home: both refuse with CONFLICT and that message;
  *      a live holder, a child that takes service-repair.lock through the shipped acquireLock and keeps it: the dry run refuses
  *        with CONFLICT and that message, the receipt stays absent, and the home's entries are unchanged. The real install is
- *        not run in this row: it would wait for the lock and refuse at acquireLock's timeout (advisory-lock.ts:348, the
- *        300 s default, and :359, where it throws), with the home unchanged;
- *    The codes differ in the directory and mode-000 rows because the dry run reads the home without the lock, while the real
- *    install must take the lock first, and the lock refuses an entry it cannot read before the plan runs.
+ *        not run in this row: it would wait for the lock and refuse at acquireLock's timeout (advisory-lock.ts:359, the
+ *        300 s default, and :370, where it throws), with the home unchanged;
+ *      a symlink at service-repair.lock to a path that does not exist: the dry run refuses with CONFLICT and that message,
+ *        because inspectLock reads a dangling link as absent; the real install refuses at acquireLock (install.ts:388), where
+ *        refuseDanglingLink (advisory-lock.ts:340-343, called at :330 when the inspection reads absent) throws "advisory lock
+ *        path <home>/service-repair.lock is a symbolic link with an unreadable target - remove the stray link there and
+ *        retry", which the command reports as OPERATION_UNKNOWN with that message (command.ts:1403); the link stays a
+ *        symlink to the same missing target, and the receipt stays absent;
+ *    The codes differ in the directory, mode-000 and dangling-link rows because the dry run reads the home without the lock,
+ *    while the real install must take the lock first, and the lock refuses an entry it cannot read before the plan runs.
  *  - startup recovery cannot take the repair lock while another process holds it: a child holds service-repair.lock through
  *    the shipped acquireLock while the shipped withNativeStartupRecoveryReconcile runs on the same home with its receipt in
  *    place. It throws the lock's own refusal, a message starting "the daemon service lock is held by a live process (pid
- *    <child>) and did not release within 5s" (its acquire at startup-recovery.ts:533, the label at :534 and the 5 s wait at
- *    :535); service-startup-recovery.json does not exist at any of the polls taken while the call runs, nor after it; and
+ *    <child>) and did not release within 5s" (its acquire at startup-recovery.ts:534, the label at :535 and the 5 s wait at
+ *    :536); service-startup-recovery.json does not exist at any of the polls taken while the call runs, nor after it; and
  *    the receipt is byte for byte as before;
- *  - after the acquireLock fix for a dangling lock link, and not run until then: a symlink at service-repair.lock to a path
- *    that does not exist. The dry run refuses with CONFLICT and that message; the real install refuses at acquireLock,
- *    with a message that names the lock path; the link stays, and the receipt stays absent;
  *  - the suite ends exit 0 with its last line "lost-home recovery: stock client verifies the same daemon and refuses an
  *    unverified native owner".
  *
  * The rule the install's plan follows. A missing retained service Node copy is tolerated when the daemon home is absent, or,
  * for the install's own plan only, when it holds nothing but its lock:
- *  - the real install reads the home at the plan under the lock it holds (install.ts:413), the last read before its own
- *    writes, the Node copy (:415), the lifetime record daemon.lock in the home through restoreLinuxLifetime (:416) and the
- *    receipt (:417). It counts the home lost only if its single entry is the service-repair.lock this command holds:
+ *  - the real install reads the home at the plan under the lock it holds (install.ts:414), the last read before its own
+ *    writes, the Node copy (:416), the lifetime record daemon.lock in the home through restoreLinuxLifetime (:417) and the
+ *    receipt (:418). It counts the home lost only if its single entry is the service-repair.lock this command holds:
  *    inspectLock reads it active with the held lock's nonce. Anything another process adds to the home after that read is
  *    not seen;
  *  - the dry run holds no lock and counts the home lost if it is absent, empty, or its single entry is service-repair.lock
@@ -60,13 +63,11 @@
  *    older rule, tolerating the missing copy only while the home is absent: the receipt repair that Repair plans and
  *    restores, the lifetime repair's receipt read, and a recorded unit read with recovery.
  * A parked receipt and that read, a source reading not exercised here. Startup recovery creates
- * service-startup-recovery.json at one place, startup-recovery.ts:546, `renameSync(receipt, parked)`, under
- * service-repair.lock taken at :533. Its two put-backs, :473 and :570, only rename an existing parked file back to the
- * receipt. The real install holds that lock from before :413 to after :417, so at :413 a parked receipt is either in the
+ * service-startup-recovery.json at one place, startup-recovery.ts:547, `renameSync(receipt, parked)`, under
+ * service-repair.lock taken at :534. Its two put-backs, :474 and :571, only rename an existing parked file back to the
+ * receipt. The real install holds that lock from before :414 to after :418, so at :414 a parked receipt is either in the
  * home, where it is an entry and is refused, or does not exist.
- * Not run here: a FIFO at the lock path; and, until the acquireLock fix above lands, a symlink to nothing there, where the dry
- * run refuses, but acquireLock (advisory-lock.ts:353-357) answers retry every time without charging its wait budget, so the
- * real install would not return.
+ * Not run here: a FIFO at the lock path.
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
