@@ -20,6 +20,10 @@
  * reason: `@changesets/assemble-release-plan@7.0.0/dist/index.mjs:326` throws on a mixed changeset,
  * so the version step fails outright rather than leaving a file behind.
  *
+ * A changeset with EMPTY front matter names no package, so no release of it is skipped: the same
+ * guard deletes it, and it is accepted here. The rule is about skipped packages, not about a
+ * changeset having to name one.
+ *
  * THE RULE IS NOT TRANSCRIBED HERE. The skip decision, the config defaults, workspace membership
  * and the front-matter parse all come from the Changesets modules the version step itself runs. A
  * second copy of `shouldSkipPackage` would be a second thing to keep in step with the one that

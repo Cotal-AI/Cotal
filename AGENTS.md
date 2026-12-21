@@ -395,11 +395,13 @@ The summary's first sentence is the change's headline: the GitHub Release lists 
 `## What changed` and the Discord announcement carries only those sentences, so write it as one
 plain sentence a user understands on its own, and put the mechanism after it.
 Verify the plan with `pnpm changeset status` before committing.
-- **Every changeset must name a released package.** `changeset version` leaves behind a changeset
-whose packages it all skips, which is any private package (`@cotal-ai/desktop`, the examples,
-`@cotal-ai/smoke-kit`) and anything in the config's `ignore` list, and the release then fails in
-the pack job. `changeset status` exits 0 on such a file, so run `pnpm check:changeset-consumed`,
-which refuses it and names the file. For a desktop change, name `cotal-ai`.
+- **A changeset that names packages must name only released ones.** `changeset version` leaves
+behind a changeset whose packages it all skips, which is any private package (`@cotal-ai/desktop`,
+the examples, `@cotal-ai/smoke-kit`) and anything in the config's `ignore` list, and the release
+then fails in the pack job. `changeset status` exits 0 on such a file, so run
+`pnpm check:changeset-consumed`, which refuses it and names the file. For a desktop change, name
+`cotal-ai`. A changeset with empty front matter names no package: the version step consumes it and
+the check accepts it.
 - **PR title** is a plain Conventional Commit subject (`!` marks a breaking change). **PR body**
 states the full scope of the work, not just the headline.
 - **Never cite an internal references from the plan or campaign** in a PR or commit.

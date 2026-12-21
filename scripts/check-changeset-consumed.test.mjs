@@ -55,6 +55,14 @@ test("a changeset naming the released package passes", () => {
   assert.match(result.stdout, /every changeset is consumed by the version step/);
 });
 
+// Empty front matter names no package, so nothing in it is skipped and the version step deletes the
+// file. The guard accepts it on purpose: it reports what survives, not what a changeset must name.
+test("a changeset with empty front matter passes", () => {
+  const result = run(workspace({ "empty.md": "---\n---\n" }));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /every changeset is consumed by the version step/);
+});
+
 // Changesets refuses a mixed changeset outright: assemble-release-plan throws before any file is
 // deleted, so the version step fails rather than leaving the file behind. Both outcomes stop a
 // release, so the guard refuses this shape too and says which of the two happens.
