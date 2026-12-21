@@ -221,9 +221,9 @@ The proof fails unless all four read so. A real path whose folder chain fails re
 ### The receipt's reason
 
 The proof's receipt line reads the reason through a new pure function in linux-package-update-grade.mjs,
-receiptReasonWord(text), which takes the receipt file's text. It gives one of '', available, signature, locked, network,
-metadata, install, unsupported and busy, or `none` for anything else. busy is new to that list. The proof calls it at the
-receipt line.
+receiptReasonWord(text), which takes the receipt file's text. It gives the reason when it is one of available, signature,
+locked, network, metadata, install, unsupported and busy, and `none` otherwise: an empty reason, text that does not parse, or an
+unknown word. That is the proof's reading today, with busy added. The proof calls it at the receipt line.
 
 New test in scripts/linux-package-update-grade.test.mjs, "the receipt's reason reads busy, and an unknown reason reads none".
 It has 2 rows, and asserts that count:
