@@ -33,7 +33,7 @@ hook or setting applies. The command is:
 
 ```
 apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- -o Dir::State::lists=<work>/lists -o Dir::Cache=<work>
-  -o Acquire::AllowInsecureRepositories=false -y -o DPkg::Lock::Timeout=20 -o DPkg::ConfigurePending=false
+  -o Acquire::AllowInsecureRepositories=false -y -o DPkg::Lock::Timeout=20
   -o 'DPkg::Pre-Invoke::=<hook>' --only-upgrade --no-remove --no-install-recommends install <cotal_1.0.1 file>
 ```
 
@@ -54,14 +54,32 @@ because apt's install takes its archives lock under `Dir::Cache`.
 The run has no terminal. Every row runs under `docker exec` without `-t`, with stdin from `/dev/null`. A4 also runs under
 `setsid -w`.
 
+## Run 1
+
+Run 1 used the command with `-o DPkg::ConfigurePending=false` at d3cf614379. It left cotal unpacked and not configured,
+`iU`, on debian rows A0, A1, A4 and A5a, and A0's output says "W: APT had planned for dpkg to do more than it reported back
+(2 vs 5)." The combined sha256 of those facts (`cat debian.*.facts | sha256sum`, in name order) is
+decd16e79938ada77834a673257004cc2ab4a39feab4dc9684c58021ee5e2191. Every other debian column matched, and D0, A2, D1, A5b
+and A5c matched whole. The ubuntu setup stopped on a SIGPIPE from `apt-get --version | head -n 1`, so no ubuntu row ran.
+The option is dropped below, and every install row is predicted again for the command without it.
+
+## How often the hook runs
+
+apt runs `DPkg::Pre-Invoke` once per package-manager run, before the loop that calls dpkg once per group of the same
+operation (apt-pkg/deb/dpkgpm.cc, `pkgDPkgPM::Go`: `if (RunScripts("DPkg::Pre-Invoke") == false)` comes before "this
+loop is runs once per dpkg operation"). Without ConfigurePending=false, the configure step is one more dpkg call in the
+same loop, and it is not one more hook run. So the hook count is predicted as 1 on every row where apt reaches dpkg, and 0
+where it does not. One count therefore cannot show that dpkg ran once, and the table does not claim it. The idempotent
+publish (`[ ! -e new ] || mv`) is what keeps a second hook run harmless, if one happens.
+
 ## The rows
 
 - D0 control: today's install command, `dpkg --refuse-downgrade --install`, with the frontend holder. dpkg does not wait
   (`FILE_LOCK_NOWAIT`). It stops at once with exit 2, having changed nothing. Its message names the frontend lock, and the
   worker's lock pattern matches the output through dpkg's note on lock files. That note is in noble's dpkg. That
   bookworm's dpkg 1.21 prints it is the least certain prediction in this table.
-- A0 control: the apt command with no holder. It installs N+1, the hook runs once, and dpkg.log names no package other
-  than cotal.
+- A0 control: the apt command with no holder. It installs and configures N+1, ending `ii`, the hook runs once, and
+  dpkg.log names no package other than cotal.
 - A1: the frontend holder, released 10 s after the command starts. apt waits, then installs.
 - A2: the frontend holder kept past the 20 s timeout. apt exits 100 after about 20 s. The hook never runs, dpkg never runs
   and cotal is unchanged.
