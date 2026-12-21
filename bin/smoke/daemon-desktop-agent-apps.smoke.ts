@@ -289,11 +289,11 @@ async function signInCancelAfterTimeLimit() {
 }
 
 /** C9 and C10 in the header: the shipped run() keeps the login's own exit as the first thing that stopped it. The stand-in
- *  login starts a grandchild in its own session that holds its output for about a second, writes a marker and exits. */
+ *  login starts a grandchild in its own session that holds its output for about a second, writes its pid and exits. */
 async function ownExitFirst() {
   const dir = mkdtempSync(join(root, "c9-"));
   const login = join(dir, "login"), looping = join(dir, "looping"), marker = join(dir, "marker");
-  writeFileSync(login, `#!/bin/sh\nsetsid sh -c 'sleep 1' &\ntouch "$MARKER"\nexit "$CODE"\n`, { mode: 0o700 });
+  writeFileSync(login, `#!/bin/sh\nsetsid sh -c 'sleep 1' &\necho $$ > "$MARKER"\nexit "$CODE"\n`, { mode: 0o700 });
   writeFileSync(looping, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
   const env = (code: number) => ({ PATH: process.env.PATH ?? "/usr/bin:/bin", MARKER: marker, CODE: String(code) });
   // C9: the login exits 3 by itself, then the abort, before the close.
@@ -301,9 +301,11 @@ async function ownExitFirst() {
     const abort = new AbortController();
     let closed = false;
     const ran = runChild(login, [], { env: env(3), timeoutMs: 60_000, signal: abort.signal }).finally(() => { closed = true; });
-    await waitFor(() => existsSync(marker), "the login's marker");
+    const pid = await waitFor(() => existsSync(marker) ? Number(readFileSync(marker, "utf8")) || undefined : undefined, "the login's pid");
     await delay(200);
-    const markerBeforeAbort = existsSync(marker);
+    // A zombie still answers signal 0, so ESRCH means Node has reaped the login and emitted its exit.
+    let loginGoneBeforeAbort = false;
+    try { process.kill(pid, 0); } catch (error) { loginGoneBeforeAbort = (error as NodeJS.ErrnoException).code === "ESRCH"; }
     const abortBeforeClose = !closed;
     abort.abort();
     const own = await ran;
@@ -312,9 +314,9 @@ async function ownExitFirst() {
     await delay(100);
     early.abort();
     const control = await second;
-    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} marker_before_abort=${markerBeforeAbort ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
-    check(own.code === 3 && !own.cancelled && !own.timedOut && markerBeforeAbort && abortBeforeClose && control.cancelled === true,
-      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, markerBeforeAbort, abortBeforeClose, control: { cancelled: control.cancelled } })}`);
+    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+    check(own.code === 3 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && abortBeforeClose && control.cancelled === true,
+      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, abortBeforeClose, control: { cancelled: control.cancelled } })}`);
   }
   rmSync(marker, { force: true });
   // C10: the login exits 0 by itself, then its 200 ms limit, before the close.
@@ -339,8 +341,13 @@ async function ownExitVersion() {
   const native = fakeSystemd(target);
   const bin = join(target.home, ".local", "bin");
   mkdirSync(bin, { recursive: true, mode: 0o700 });
-  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync)!;
-  writeFileSync(join(bin, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) ${setsid} sh -c 'sleep 11' &\n    echo "9.8.7 (Claude Code)"; exit 0;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  if (!setsid) {
+    console.log("  NOT REACHED C11: no setsid at /usr/bin/setsid or /bin/setsid, so no process could hold the version's output");
+    throw new Error("C11 not reached: setsid is missing");
+  }
+  const held = join(target.home, ".held");
+  writeFileSync(join(bin, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) ${setsid} sh -c 'touch "${held}"; sleep 11' &\n    echo "9.8.7 (Claude Code)"; exit 0;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
   writeFileSync(join(bin, "codex"), `#!/bin/sh\ncase "$1" in\n  --version) echo "codex-cli 0.1.0"; sleep 30;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
   const running = launchService(target);
   try {
@@ -350,8 +357,8 @@ async function ownExitVersion() {
     const apps = (listed.result?.apps ?? []) as App[];
     const version = apps.find(app => app.name === "claude")?.version;
     const control = apps.find(app => app.name === "codex")?.version;
-    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} control_version=${control ?? "none"}`);
-    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && control === undefined, `C11: ${JSON.stringify(listed)}`);
+    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} held=${existsSync(held) ? 1 : 0} control_version=${control ?? "none"}`);
+    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && existsSync(held) && control === undefined, `C11: ${JSON.stringify(listed)}`);
   } finally { await running.stop(); }
 }
 
