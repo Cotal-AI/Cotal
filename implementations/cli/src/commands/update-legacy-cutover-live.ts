@@ -44,7 +44,8 @@ import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/s
 import { serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { prepareNativeServiceStop, startProcessService, stopProcessService } from "../lib/service-process.js";
 import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
-import { selectOwnManagers, type OwnUpdateManager } from "../lib/update-managers.js";
+import { type OwnUpdateManager } from "../lib/update-managers.js";
+import { selectUpdateManagers } from "./update-target.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import { stackDeliveryMember } from "./update-delivery-repair.js";
 import {
@@ -60,7 +61,7 @@ import { verifyGlobalEntry } from "./update-process.js";
 /** Whether at least one same-home local legacy Manager is registered and eligible for CLI cutover. */
 export async function hasEligibleLocalLegacyCutover(target: Record<string, unknown>): Promise<boolean> {
   if (typeof target.creds === "string") return false;
-  const own = (await selectOwnManagers(target)).managers;
+  const own = (await selectUpdateManagers(target)).managers;
   for (const m of own) {
     try {
       if (readMaintenanceJournal(m.root) !== undefined) continue;
@@ -454,7 +455,7 @@ export async function cutoverLocalLegacyManagers(
   // observe, and why the update is not a success whatever else it did. Every other outcome keeps the
   // result this function had.
   let ok = true;
-  const own = (await selectOwnManagers(target)).managers;
+  const own = (await selectUpdateManagers(target)).managers;
   for (const manager of own) {
     const controlTarget = await resolveControlTarget(
       { space: manager.space, server: manager.server },

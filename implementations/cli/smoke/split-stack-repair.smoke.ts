@@ -28,9 +28,17 @@
  * repair that fires on every folder fails here, and it rejects every spelling the step prints about
  * that folder rather than the success one alone. A third cell holds the root's whole-stack lock
  * through the product's own `acquireStackOperationLock`, which is what a concurrent `cotal down`
- * holds, and requires the repair to decline and to stop no daemon. Every cell first requires the
- * update to have reached the step at all, because an update that stops early prints no repair line
- * either, and a silent early exit would otherwise grade as the healthy cell passing.
+ * holds, and requires the repair to decline and to stop no daemon. Every cell also requires the
+ * update to have run its extension pass, which is the gate the step sits behind; that row is named
+ * for what it proves and is not evidence the step ran, because both lines it reads are printed
+ * before the call.
+ *
+ * WHICH CELL BINDS WHICH OUTCOME. The step ends every root it looks at on one of agree, repaired,
+ * not-repaired, held, conflict, unprovable and unreadable, and prints a line for all but agree.
+ * `repaired` is the first cell, `held` the third, and `agree` the second. The first and third read
+ * a line the step itself printed, so they prove it ran; the second cannot, because agreement is
+ * the one outcome that prints nothing and the update exposes no machine-readable result to read it
+ * from (`--json` is refused outside `--check`, `--auto` and `--notify`).
  *
  * EACH CELL STOPS THE STACK IT STARTED AND PROVES IT. The teardown reads every pid the stack
  * recorded, from the journal member row and the member's instance record, never from a program
@@ -42,15 +50,16 @@
  * entry point reaches it without changing product code or planting a record the product never
  * writes, so the restore it runs is unproven by this suite.
  *
- * ALSO NOT COVERED: the two lines the step prints when it could not look. Both need a read to fail
+ * ALSO NOT COVERED: the `unreadable` outcome and the two scan lines. All three need a read to fail
  * between the update's own Manager census and the step's, because a census or mesh registry that
- * fails first stops the update at its admission, well before this step. Neither is reachable from a
- * command, so neither is graded.
+ * fails first stops the update at its admission, well before this step. None is reachable from a
+ * command, so none is graded.
  *
- * ALSO NOT COVERED: the member states between the two cells. The repair fires only on a member the
- * product observes `gone`, and `running` is the one other state this fixture reaches through a real
- * entry point, which the healthy cell grades. Reaching `foreign-pid` needs the member's pid reused
- * by a live process, `unreadable` needs a process with no readable creation pin, `foreign-host` and
+ * ALSO NOT COVERED: the `conflict` and `unprovable` outcomes. A conflict needs a root whose stack
+ * registration this machine lost or replaced with a hand-registered one while a controller stack
+ * stayed behind, and `unprovable` needs a member reading a state other than gone beside a plain
+ * record naming a different live process. Reaching `foreign-pid` needs the member's pid reused by
+ * a live process, `unreadable` needs a process with no readable creation pin, `foreign-host` and
  * `previous-boot` need another machine or another boot, `unresolved-launch` needs a start
  * interrupted inside its readiness wait, and `members-running` is Windows only. None is reachable
  * here without planting a record the product never writes, so none is planted and none is graded.
@@ -91,9 +100,12 @@ const repairLine = (space: string) => `repaired the delivery record of ${space}`
  *  true. */
 const repairMention = (space: string) => `delivery record of ${space}`;
 
-/** The line the repair prints when it could not census the local roots at all. It names no folder,
- *  so a healthy cell rejects it on its own. */
-const CENSUS_LINE = "the delivery records of this machine's local stacks were not checked";
+/** The two lines the step prints about its own scan rather than about one folder. Neither names a
+ *  space, so a cell asserting that nothing was said about its folder rejects them on their own. */
+const SCAN_LINES = [
+  "the delivery records of this machine's local stacks were not checked",
+  "not every local stack was checked for a split delivery record",
+] as const;
 
 interface CliRun { status: number | null; stdout: string; stderr: string }
 
@@ -133,10 +145,17 @@ const PAST_CONTINUITY = "Built-in connectors and extensions";
  *  the one gate the repair step runs behind (update.ts:914). */
 const PAST_EXTENSION_GATE = "Cotal updates the managed pi connector";
 
-/** Whether this `cotal update` ran far enough for the repair step to be reached at all. A run that
- *  stopped earlier prints no repair line either, so without this a cell asserting silence passes
- *  on an update that never looked. */
-function reachedRepairStep(output: string): { ok: boolean; detail: string } {
+/**
+ * Whether this `cotal update` got through its extension pass, which is the gate the repair step
+ * runs behind.
+ *
+ * It does NOT prove the repair step ran. Both lines are printed before the call, so a build with
+ * the hook removed still passes this. What it catches is the failure it was written for: an update
+ * that stopped at its Manager continuity check prints neither, and a cell asserting silence would
+ * otherwise read that as the repair leaving a healthy folder alone. A cell that needs proof the
+ * step ran reads a line the step itself printed.
+ */
+function ranExtensionPass(output: string): { ok: boolean; detail: string } {
   const admitted = output.includes(PAST_CONTINUITY);
   const gate = output.includes(PAST_EXTENSION_GATE);
   return { ok: admitted && gate, detail: `pastContinuity=${admitted} pastExtensionGate=${gate}` };
@@ -487,10 +506,10 @@ async function runRepairCell(scratchRoot: string, sharedXdgHome: string, distCli
     const repaired = memberPid(live.ws, live.cotalHome, REPAIR_SPACE);
     const plain = pidfilePid(live.ws, REPAIR_SPACE, DELIVERY_PIDFILE);
 
-    const reached = reachedRepairStep(output);
+    const ranPass = ranExtensionPass(output);
     check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
-    check(`${name}-update-reached-the-repair-step`, reached.ok, `${reached.detail} · ${diagnosis(update)}`);
-    check(`${name}-update-says-so`, output.includes(repairLine(REPAIR_SPACE)), `${reached.detail} · ${diagnosis(update)}`);
+    check(`${name}-update-ran-its-extension-pass`, ranPass.ok, `${ranPass.detail} · ${diagnosis(update)}`);
+    check(`${name}-update-says-so`, output.includes(repairLine(REPAIR_SPACE)), `${ranPass.detail} · ${diagnosis(update)}`);
     check(
       `${name}-record-follows-the-serving-daemon`,
       repaired !== undefined && plain !== undefined && repaired === plain && livePidAlive(repaired),
@@ -546,17 +565,20 @@ async function runHealthyCell(scratchRoot: string, sharedXdgHome: string, distCl
     const after = memberPid(live.ws, live.cotalHome, HEALTHY_SPACE);
     const afterState = memberState(live.ws, live.cotalHome, HEALTHY_SPACE);
     const afterPlain = pidfilePid(live.ws, HEALTHY_SPACE, DELIVERY_PIDFILE);
-    const reached = reachedRepairStep(output);
+    const ranPass = ranExtensionPass(output);
     check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
-    // Silence is only evidence once the update looked. Without this row an update that stopped at
-    // its continuity check grades as the repair correctly leaving a healthy folder alone.
-    check(`${name}-update-reached-the-repair-step`, reached.ok, `${reached.detail} · ${diagnosis(update)}`);
-    // Every spelling, not only the success one: a repair that was attempted and failed before it
-    // signalled leaves the member and both pid reads unchanged, so the rows below would pass.
+    // Not proof the step ran, and not named as if it were: an update that stopped at its continuity
+    // check prints neither line, and the silence rows below would otherwise read that as agreement.
+    // The step prints nothing for a folder whose records agree, so this cell has no evidence from
+    // the step itself.
+    check(`${name}-update-ran-its-extension-pass`, ranPass.ok, `${ranPass.detail} · ${diagnosis(update)}`);
+    // Every outcome, not the success spelling alone: the step prints one line per folder for each
+    // of repaired, not-repaired, held, conflict, unprovable and unreadable, all of which name this
+    // space, plus two lines about the scan that name none.
     check(
       `${name}-says-nothing`,
-      !output.includes(repairMention(HEALTHY_SPACE)) && !output.includes(CENSUS_LINE),
-      `${reached.detail} · ${diagnosis(update)}`,
+      !output.includes(repairMention(HEALTHY_SPACE)) && !SCAN_LINES.some((line) => output.includes(line)),
+      `${ranPass.detail} · ${diagnosis(update)}`,
     );
     // The row the narrowed test binds: this member is not gone while a plain record stands beside
     // it naming its own process, and the update neither stops that daemon nor rewrites the record.
@@ -619,16 +641,16 @@ async function runLockedCell(scratchRoot: string, sharedXdgHome: string, distCli
       try { releaseMaintenanceLock(lock); } catch { /* the teardown reports what still runs */ }
     }
     const output = stripAnsi(`${update.stdout}\n${update.stderr}`);
-    const reached = reachedRepairStep(output);
+    const ranPass = ranExtensionPass(output);
     const plain = pidfilePid(live.ws, LOCKED_SPACE, DELIVERY_PIDFILE);
 
     check(`${name}-update-exit`, update.status === 0, `${control} · ${diagnosis(update)}`);
-    check(`${name}-update-reached-the-repair-step`, reached.ok, `${reached.detail} · ${diagnosis(update)}`);
+    check(`${name}-update-ran-its-extension-pass`, ranPass.ok, `${ranPass.detail} · ${diagnosis(update)}`);
     check(
       `${name}-says-it-did-not-repair`,
       output.includes(`the delivery record of ${LOCKED_SPACE} was not repaired`)
       && output.includes("No delivery daemon was stopped") && !output.includes(repairLine(LOCKED_SPACE)),
-      `${reached.detail} · ${diagnosis(update)}`,
+      `${ranPass.detail} · ${diagnosis(update)}`,
     );
     // The lock's own refusal, so a reworded refusal fails here and not on the row above.
     check(`${name}-names-the-holder`, output.includes("holds this root"), diagnosis(update));

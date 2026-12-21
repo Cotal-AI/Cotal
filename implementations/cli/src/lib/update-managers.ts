@@ -10,7 +10,6 @@ import {
 import { STACK_ADAPTER, STACK_DEFINITION } from "./stack-journal.js";
 import { entryScript } from "../seed/paths.js";
 import { observeServiceProcess, serviceInstances } from "./service-instances.js";
-import { managerPin } from "./manager-choice.js";
 import { isCliEntry, supervisorInstallScope, supervisorProcessUid } from "./manager-proc.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
@@ -78,23 +77,20 @@ export interface OwnManagerSelection {
  * `localUpdateManagers` reads no such flag, so every locally owned Manager would come back for a
  * target that named none of them.
  *
- * `--on` takes a manager's name or host on a user-auth mesh, so it is resolved to an instance id
- * through the pin the continuity read uses before it is compared, and the resolved id is what the
- * census is asked for. The raw selector matches no `instanceId`, so comparing it directly returned
- * nothing for a selector the command supports.
+ * `on` is the instance id the caller resolved from `--on`, which takes a manager's name or host on
+ * a user-auth mesh. The raw selector matches no `instanceId`, so comparing it directly returned
+ * nothing for a selector the command supports. The resolver lives in the command layer and is
+ * passed in: importing it here closed a module cycle through `manager-choice` to `transient`,
+ * `broker-store-health`, `down` and `service-set-stop`, which imports this file's neighbour
+ * `stack-journal` at its top level.
  */
-export async function selectOwnManagers(target: Record<string, unknown>): Promise<OwnManagerSelection> {
+export function selectOwnManagers(target: Record<string, unknown>, on: string | undefined): OwnManagerSelection {
   if (typeof target.creds === "string") return { managers: [], census: "read" };
-  const unreadable = (error: unknown): OwnManagerSelection =>
-    ({ managers: [], census: "unreadable", reason: error instanceof Error ? error.message : String(error) });
-  let on: string | undefined;
-  try { on = typeof target.on === "string" ? await managerPin(target, "cotal update") : undefined; }
-  catch (error) { return unreadable(error); }
   let observed: UpdateManager[];
   try {
     observed = localUpdateManagers(on === undefined ? target : { ...target, on });
   } catch (error) {
-    return unreadable(error);
+    return { managers: [], census: "unreadable", reason: error instanceof Error ? error.message : String(error) };
   }
   return {
     census: "read",
