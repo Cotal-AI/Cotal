@@ -402,9 +402,9 @@ try {
     // The same joined run three times, beside a second ended installed run in its own file: with no last-installed pointer, and with
     // a pointer naming the second run, it is not proven; with the worker's pointer naming it, it is. Only the pointer changes.
     const joinedState = [{ name: `${id}.json`, text: installRun(id) }, { name: `${other}.json`, text: installRun(other) }];
-    // Each run reads the unit's definition and then its state, and calls nothing else on the unit: it joined and started nothing.
-    const joinedReads = (r: Run): boolean => updaterCalls(r).length === 2 && updaterCalls(r)[0] === READ_INSTALL_DEFINITION
-      && updaterCalls(r)[1] === READ_INSTALL_STATE;
+    // Each run reads the unit's definition and then its state, and makes no other systemctl call at all, on this unit or any other:
+    // it joined and started nothing.
+    const joinedReads = (r: Run): boolean => r.calls.length === 2 && r.calls[0] === READ_INSTALL_DEFINITION && r.calls[1] === READ_INSTALL_STATE;
     setState(false, joinedState);
     const unproven = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(unproven);
