@@ -215,7 +215,7 @@ export interface AgentAppsHost {
   platform(): string;
   request: ReturnType<typeof daemonRequests>["send"];
   /** Say `message` to a screen reader. `again` is for a person's press: it is said again even when it is the last thing said.
-   *  Presses closer together than one animation frame are said once. */
+   *  Presses before the next animation frame are said once, and a press after it says the reason again. */
   announce(message: string, options?: { again?: boolean }): void;
   openUrl(url: string): void;
   /** The space selected on Home, whose sign-in the chat setup is for. */

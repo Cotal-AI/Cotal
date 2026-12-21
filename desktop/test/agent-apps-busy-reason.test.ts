@@ -11,7 +11,7 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom");
 // While one app's change runs, another app's row says why it waits. Its action stays a real, enabled button, and each click on it
 // asks the window to say the reason, by the press path that is heard again, and sends nothing. A progress frame from an earlier
 // attempt can't change a retry. These cells drive the real panel class, bundled for a jsdom window, with every request and
-// announcement recorded. B2k, B2r and R1 drive the real announcer module on a live region, where presses closer together than one
+// announcement recorded. B2k, B2r and R1 drive the real announcer module on a live region, where presses before the next animation
 // frame are said once. jsdom turns no key into a click, so Enter and Space are checked on the real window. The predictions are in
 // agent-apps-busy-reason.predictions.md, written before the change.
 let bundled: Promise<string> | undefined;
@@ -191,7 +191,7 @@ function manualFrames() {
 
 const task = () => new Promise<void>(resolve => setImmediate(resolve));
 
-test("B2k: from another sentence, two presses in separate tasks before one frame are said once, and a press after it again", async () => {
+test("B2k: from another sentence, two presses in separate tasks before the next frame are said once, and a press after it again", async () => {
   const a = await signInHeld();
   const live = liveRegion("Sign in to Claude Code in your browser.");
   const frames = manualFrames();
@@ -242,7 +242,7 @@ async function twoPresses(apart: boolean): Promise<{ became: number; emptyBetwee
   } finally { unbind(); live.close(); a.dom.window.close(); }
 }
 
-test("B2r: from the reason already shown, two presses less than a frame apart are said once, a frame apart twice, and neither sends anything", async () => {
+test("B2r: from the reason already shown, two presses before the next frame are said once, with a frame between them twice, and neither sends anything", async () => {
   const close = await twoPresses(false);
   const apart = await twoPresses(true);
   const c = await idle();
