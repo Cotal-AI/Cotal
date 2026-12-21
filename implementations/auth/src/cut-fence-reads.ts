@@ -63,9 +63,9 @@ export function membershipBeforeBranch(head: RegistrationHead, profile: Membersh
 }
 
 /**
- * The principal a release is judged for, taken from its record, journal or row and never from a free
- * identifier, with the chain its authority recorded. A person and a chat session carry no chain; a
- * chat session's principal is its parent's person key.
+ * The principal a release is judged for, with the chain its authority recorded. An agent's principal
+ * comes from its record or its link journal and a chat session's from its row, where its owner is its
+ * parent's person key; a person subject carries its own key. A person and a chat session carry no chain.
  */
 type FenceSubject =
   | { kind: "person"; person: string }
