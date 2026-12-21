@@ -89,7 +89,8 @@ try {
   await jsm.streams.delete(`KV_${epAuthBucket("keyed-switch-lost")}`);
   const keysOf = async () => { const out: string[] = []; for await (const key of await kv.keys()) out.push(key); return out.sort(); };
   const todaysKeys = ["admittedAt", "caller", "ceiling", "endpoint", "instanceId", "provenance", "runId", "space", "version"];
-  const written = async (runId: string): Promise<Record<string, unknown>> => {
+  const written = async (which: string, runId: string | undefined): Promise<Record<string, unknown>> => {
+    if (runId === undefined) throw new Error(`the ${which} admission view has no runId, so its admission record cannot be read`);
     const found = await kv.get(`admission.v1.manager.${runId}`);
     const parsed: Record<string, unknown> = found ? JSON.parse(new TextDecoder().decode(found.value)) : {};
     return parsed;
@@ -97,8 +98,8 @@ try {
   const control = await forward("run-start-keyed", { id: mintLifecycleUid() });
   const gated = await forward("run-start-keyed", { id: mintLifecycleUid() }, {}, runStarterOf(absentSwitch, ledgerDir));
   assert.equal(control.winner, true); assert.equal(gated.winner, true);
-  assert.deepEqual(Object.keys(await written(control.view.runId)).sort(), todaysKeys);
-  assert.deepEqual(Object.keys(await written(gated.view.runId)).sort(), todaysKeys);
+  assert.deepEqual(Object.keys(await written("control", control.view.runId)).sort(), todaysKeys);
+  assert.deepEqual(Object.keys(await written("gated", gated.view.runId)).sort(), todaysKeys);
   console.log("PASS the absent switch writes no starter on the keyed path, as an admission with no resolver does");
   for (const [name, reg] of Object.entries({ enabled: enabledSwitch, unknown: unknownSwitch, failed: lostSwitch })) {
     const before = await keysOf();
