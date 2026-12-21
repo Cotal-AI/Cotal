@@ -1,6 +1,7 @@
 /**
- * LAB, not product and not gated: the repro for how `cotal update` reads the pause that last-install.json sets, at main. Predictions:
- * lab/9442/PREDICTIONS.md, committed before this file.
+ * LAB, not product and not gated: the repro for how `cotal update` reads the pause that last-install.json sets. Predictions:
+ * lab/9442/PREDICTIONS.md (main), and lab/9442/PREDICTIONS-fix.md (the fix head), each committed before the suite that checks it.
+ * LAB_EXPECT=main|fix picks the table; main is the default.
  *
  * The machinery is lab/9436/pointer.smoke.ts's, itself from bin/smoke/update-linux-package.smoke.ts: the real `cotal.js` of the
  * built CLI in a process of its own over a scratch package layout, with `systemctl` and npm stand-ins found first on PATH; the
@@ -20,9 +21,10 @@
  *  B3  last-install broken, last-installed R; R ended installed;
  *  C1  control: both name R; R ended installed;
  *  C2  control: both name P; `--check`, R ended none.
- * Each cell records the exit and eight booleans, each one exact text: unconfirmed, the worker's pause sentence, the app's paused
- * sentence, both administrator remedies, and the current, ready and available sentences. It checks them against PREDICTIONS.md, and
- * writes one raw file `<cell>.txt` to LAB_OUT, with a tally in `tally.txt`.
+ * Each cell records the exit and nine booleans, each one exact text: unconfirmed, the worker's pause sentence, the app's paused
+ * sentence, each administrator remedy in either of its two forms (a failure's, or the UPDATES_PAUSED warning's), the current, ready
+ * and available sentences, and the warning's note. It checks them against the chosen table, and writes one raw file `<cell>.txt` to
+ * LAB_OUT, with a tally in `tally.txt`.
  *
  * Needs the CLI built (`bin/dist`). Run: LAB_OUT=<dir> tsx lab/9442/last-install.smoke.ts
  */
@@ -41,6 +43,8 @@ mkdirSync(out, { recursive: true });
 if (!existsSync(join(repo, "bin/dist/cotal.js"))) { console.log("  ✗ FAIL: the CLI is not built"); process.exit(1); }
 
 const EXPECTED_CELLS = 9;
+const EXPECT = process.env.LAB_EXPECT ?? "main";
+if (EXPECT !== "main" && EXPECT !== "fix") { console.log("  ✗ FAIL: LAB_EXPECT is neither main nor fix"); process.exit(1); }
 const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
@@ -51,6 +55,10 @@ const PAUSE = "refused: an earlier update\u2019s result is unconfirmed, so insta
 const PAUSED = "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
 const REMEDY_ON = "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`";
 const REMEDY_OFF = "an administrator can install the update with `cotal update --self`";
+// The UPDATES_PAUSED warning's forms of the same two remedies, and its note.
+const REMEDY_ON_WARNING = "An administrator can install the update with `systemctl start cotal-package-update@admin-install.service`.";
+const REMEDY_OFF_WARNING = "An administrator can install the update with `cotal update --self`.";
+const NOTE = "Installs are paused because Cotal couldn\u2019t confirm whether an earlier update finished.";
 const CURRENT = "You are up to date.";
 const READY = "Cotal 0.207.0 is installed.";
 const AVAILABLE = "Cotal 0.207.0 is available.";
@@ -121,7 +129,7 @@ function removeWritten(): void {
 
 interface Flags {
   readonly unconfirmed: boolean; readonly pause: boolean; readonly paused: boolean; readonly remedyOn: boolean; readonly remedyOff: boolean;
-  readonly current: boolean; readonly ready: boolean; readonly available: boolean;
+  readonly current: boolean; readonly ready: boolean; readonly available: boolean; readonly note: boolean;
 }
 interface Result extends Flags { readonly exit: number | null }
 /** One `cotal update <flag>` whose start leaves `runFile` in runs/, as the worker would. */
@@ -143,8 +151,8 @@ function run(flag: "--self" | "--check", runFile: string, label: string): Result
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
   return {
     exit: result.status, unconfirmed: output.includes(UNCONFIRMED), pause: output.includes(PAUSE), paused: output.includes(PAUSED),
-    remedyOn: output.includes(REMEDY_ON), remedyOff: output.includes(REMEDY_OFF), current: output.includes(CURRENT), ready: output.includes(READY),
-    available: output.includes(AVAILABLE),
+    remedyOn: output.includes(REMEDY_ON) || output.includes(REMEDY_ON_WARNING), remedyOff: output.includes(REMEDY_OFF) || output.includes(REMEDY_OFF_WARNING),
+    current: output.includes(CURRENT), ready: output.includes(READY), available: output.includes(AVAILABLE), note: output.includes(NOTE),
   };
 }
 
@@ -162,27 +170,39 @@ const BROKEN = '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"n
 interface Cell {
   readonly key: string; readonly flag: "--self" | "--check"; readonly runFile: string;
   readonly lastInstall: string; readonly lastInstalled: string;
-  readonly expect: Flags & { readonly exit: number };
+  readonly expect: Readonly<Record<"main" | "fix", Flags & { readonly exit: number }>>;
 }
-/** One row of PREDICTIONS.md: exit, then unconfirmed, pause, paused, remedy_on, remedy_off, current, ready, available as 0 or 1. */
-const row = (exit: number, ...bits: readonly [number, number, number, number, number, number, number, number]): Flags & { readonly exit: number } => ({
+/** One row of a prediction table: exit, then unconfirmed, pause, paused, remedy_on, remedy_off, current, ready, available, note as
+ *  0 or 1. */
+const row = (exit: number, ...bits: readonly [number, number, number, number, number, number, number, number, number]): Flags & { readonly exit: number } => ({
   exit, unconfirmed: bits[0] === 1, pause: bits[1] === 1, paused: bits[2] === 1, remedyOn: bits[3] === 1, remedyOff: bits[4] === 1,
-  current: bits[5] === 1, ready: bits[6] === 1, available: bits[7] === 1,
+  current: bits[5] === 1, ready: bits[6] === 1, available: bits[7] === 1, note: bits[8] === 1,
 });
+// PREDICTIONS.md (main, with note 0) and PREDICTIONS-fix.md (fix), row for row.
 const cells: readonly Cell[] = [
-  { key: "L1", flag: "--self", runFile: INSTALLED, lastInstall: pointer(RUN), lastInstalled: pointer(PROVEN), expect: row(3, 1, 0, 0, 0, 0, 0, 0, 0) },
-  { key: "L2", flag: "--self", runFile: REFUSED, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN), expect: row(2, 0, 1, 0, 0, 0, 0, 0, 0) },
-  { key: "L3", flag: "--check", runFile: CHECK_NONE, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN), expect: row(0, 0, 0, 0, 0, 0, 1, 0, 0) },
-  { key: "L4", flag: "--check", runFile: CHECK_NEWER, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN), expect: row(0, 0, 0, 0, 0, 0, 0, 0, 1) },
-  { key: "B1", flag: "--self", runFile: REFUSED, lastInstall: BROKEN, lastInstalled: pointer(PROVEN), expect: row(2, 0, 1, 0, 0, 0, 0, 0, 0) },
-  { key: "B2", flag: "--check", runFile: CHECK_NONE, lastInstall: BROKEN, lastInstalled: pointer(PROVEN), expect: row(0, 0, 0, 0, 0, 0, 1, 0, 0) },
-  { key: "B3", flag: "--self", runFile: INSTALLED, lastInstall: BROKEN, lastInstalled: pointer(RUN), expect: row(0, 0, 0, 0, 0, 0, 0, 1, 0) },
-  { key: "C1", flag: "--self", runFile: INSTALLED, lastInstall: pointer(RUN), lastInstalled: pointer(RUN), expect: row(0, 0, 0, 0, 0, 0, 0, 1, 0) },
-  { key: "C2", flag: "--check", runFile: CHECK_NONE, lastInstall: pointer(PROVEN), lastInstalled: pointer(PROVEN), expect: row(0, 0, 0, 0, 0, 0, 1, 0, 0) },
+  { key: "L1", flag: "--self", runFile: INSTALLED, lastInstall: pointer(RUN), lastInstalled: pointer(PROVEN),
+    expect: { main: row(3, 1, 0, 0, 0, 0, 0, 0, 0, 0), fix: row(3, 0, 0, 1, 1, 0, 0, 0, 0, 0) } },
+  { key: "L2", flag: "--self", runFile: REFUSED, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN),
+    expect: { main: row(2, 0, 1, 0, 0, 0, 0, 0, 0, 0), fix: row(2, 0, 1, 0, 1, 0, 0, 0, 0, 0) } },
+  { key: "L3", flag: "--check", runFile: CHECK_NONE, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN),
+    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1) } },
+  { key: "L4", flag: "--check", runFile: CHECK_NEWER, lastInstall: pointer(UNRESOLVED), lastInstalled: pointer(PROVEN),
+    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 0, 1, 0), fix: row(0, 0, 0, 0, 1, 0, 0, 0, 1, 1) } },
+  { key: "B1", flag: "--self", runFile: REFUSED, lastInstall: BROKEN, lastInstalled: pointer(PROVEN),
+    expect: { main: row(2, 0, 1, 0, 0, 0, 0, 0, 0, 0), fix: row(2, 0, 1, 0, 1, 0, 0, 0, 0, 0) } },
+  { key: "B2", flag: "--check", runFile: CHECK_NONE, lastInstall: BROKEN, lastInstalled: pointer(PROVEN),
+    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 1, 0, 0, 1) } },
+  { key: "B3", flag: "--self", runFile: INSTALLED, lastInstall: BROKEN, lastInstalled: pointer(RUN),
+    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0), fix: row(0, 0, 0, 0, 1, 0, 0, 1, 0, 1) } },
+  { key: "C1", flag: "--self", runFile: INSTALLED, lastInstall: pointer(RUN), lastInstalled: pointer(RUN),
+    expect: { main: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0), fix: row(0, 0, 0, 0, 0, 0, 0, 1, 0, 0) } },
+  { key: "C2", flag: "--check", runFile: CHECK_NONE, lastInstall: pointer(PROVEN), lastInstalled: pointer(PROVEN),
+    expect: { main: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0), fix: row(0, 0, 0, 0, 0, 0, 1, 0, 0, 0) } },
 ];
-const KEYS = ["unconfirmed", "pause", "paused", "remedyOn", "remedyOff", "current", "ready", "available"] as const;
+const KEYS = ["unconfirmed", "pause", "paused", "remedyOn", "remedyOff", "current", "ready", "available", "note"] as const;
 const LABELS: Readonly<Record<(typeof KEYS)[number], string>> = {
   unconfirmed: "unconfirmed", pause: "pause", paused: "paused", remedyOn: "remedy_on", remedyOff: "remedy_off", current: "current", ready: "ready", available: "available",
+  note: "note",
 };
 
 const tally: string[] = [];
@@ -200,9 +220,10 @@ try {
     raw(c.key, lines);
     console.log(`  COUNT ${c.key} ${lines.join(" ")}`);
     if (got.exit === null) { notReached(c.key, "the run did not end"); tally.push(`${c.key} not-reached`); continue; }
-    const asPredicted = got.exit === c.expect.exit && KEYS.every(key => got[key] === c.expect[key]);
+    const want = c.expect[EXPECT];
+    const asPredicted = got.exit === want.exit && KEYS.every(key => got[key] === want[key]);
     tally.push(`${c.key} ${lines.join(" ")} predicted=${bit(asPredicted)}`);
-    cell(`${c.key} as predicted`, asPredicted);
+    cell(`${c.key} as predicted (${EXPECT})`, asPredicted);
   }
 } catch {
   failed++;
@@ -215,7 +236,7 @@ try {
 
 const ran = passed + failed + unreached;
 if (ran !== EXPECTED_CELLS) { failed++; console.log(`  ✗ FAIL: the suite ran ${ran} of its ${EXPECTED_CELLS} cells`); }
-tally.push(`cells=${ran} expected=${EXPECTED_CELLS} passed=${passed} failed=${failed} not_reached=${unreached}`);
+tally.push(`expect=${EXPECT} cells=${ran} expected=${EXPECTED_CELLS} passed=${passed} failed=${failed} not_reached=${unreached}`);
 writeFileSync(join(out, "tally.txt"), `${tally.join("\n")}\n`);
 console.log(`lab-9442 last-install: ${passed} passed, ${failed} failed, ${unreached} not reached`);
 process.exit(failed > 0 || unreached > 0 ? 1 : 0);

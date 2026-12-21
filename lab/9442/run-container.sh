@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # LAB: run lab/9442/last-install.smoke.ts in one disposable node:24-bookworm container.
-# Usage: lab/9442/run-container.sh <built worktree> <output directory>
+# Usage: LAB_EXPECT=main|fix lab/9442/run-container.sh <built worktree> <output directory>
+#   LAB_EXPECT        which prediction table the suite checks: main (the default) or fix
 #   <built worktree>  absolute host path to a worktree with installed dependencies and a built CLI (bin/dist/cotal.js)
 #   <output directory> host directory that receives the raw per-cell files, tally.txt and run.log
 # The worktree is mounted read-only at the same path. /var/lib/cotal-package-update is an empty tmpfs that root chowns to uid 1000.
 # The suite runs as uid 1000 with a private 0700 TMPDIR. The container has no network and is removed on exit.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { echo "usage: $0 <built worktree> <output directory>" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: LAB_EXPECT=main|fix $0 <built worktree> <output directory>" >&2; exit 2; }
+expect=${LAB_EXPECT:-main}
+[[ $expect == main || $expect == fix ]] || { echo "LAB_EXPECT must be main or fix" >&2; exit 2; }
 tree=$(realpath -- "$1")
 mkdir -p -- "$2"
 out=$(realpath -- "$2")
@@ -24,7 +27,7 @@ docker run --rm --network none \
   --workdir "$tree" \
   node:24-bookworm \
   bash -euo pipefail -c '
-    tree=$1
+    tree=$1 expect=$2
     chown 1000:1000 /var/lib/cotal-package-update
     [[ -z $(ls -A /var/lib/cotal-package-update) ]] || { echo "the state folder is not empty" >&2; exit 2; }
     private=$(mktemp -d /tmp/lab-9442.XXXXXX)
@@ -32,8 +35,8 @@ docker run --rm --network none \
     chown 1000:1000 "$private"
     status=0
     setpriv --reuid=1000 --regid=1000 --init-groups --reset-env -- env PATH=/usr/local/bin:/usr/bin:/bin HOME="$private" \
-      TMPDIR="$private" LAB_OUT=/lab-out "$tree/node_modules/.bin/tsx" "$tree/lab/9442/last-install.smoke.ts" > /lab-out/run.log 2>&1 || status=$?
-    echo "suite exit=$status" >> /lab-out/run.log
+      TMPDIR="$private" LAB_OUT=/lab-out LAB_EXPECT="$expect" "$tree/node_modules/.bin/tsx" "$tree/lab/9442/last-install.smoke.ts" > /lab-out/run.log 2>&1 || status=$?
+    echo "suite exit=$status expect=$expect" >> /lab-out/run.log
     rm -rf -- "$private"
     exit "$status"
-  ' run-container "$tree"
+  ' run-container "$tree" "$expect"
