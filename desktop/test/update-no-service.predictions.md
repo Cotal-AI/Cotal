@@ -567,3 +567,36 @@ reads.
 
 The service-node row above cites install.ts:419-420 for "a failed install may leave an unreferenced copy"; that comment is at
 install.ts:422. It was checked and corrected after the code commit. Nothing else changed.
+
+## Revision 9: the promise says what two rounds deliver (written before the change, not run)
+
+### The rule
+
+- **Every Cotal path.** Each one holds service-repair.lock or the startup-recovery lock across its writes, or leaves the unit
+  file, the receipt or a record the round refuses on (the list in revision 8). For all of them, an absent answer holds at the
+  moment the last round read service-repair.lock.
+- **A unit only the user manager knows**, with no unit file, no record and no Cotal lock, is seen only by a LoadState read. For
+  such a unit an absent answer holds only at the last LoadState read: one the manager learns after that read is not seen. A
+  second round still catches one learned during the first (A18).
+
+The mechanism does not change, and no cell is added.
+
+### The four places that say it
+
+- `.changeset/update-no-service-bridge.md`: the first sentence stays. The second becomes: "It takes no lock. It asks the
+  service manager and then checks the service's locks and files, twice, so a service that Cotal sets up, or is setting up,
+  before the last of those checks is not reported missing. A unit that only the service manager knows, added outside Cotal
+  after the last question to it, is not seen."
+- `bin/daemon/install.ts`, the `nativeDaemonPresence` doc: "Every path that writes" becomes "Every Cotal path that writes", and
+  the last sentence becomes: "So for every Cotal path an absent answer holds at the moment the last round read
+  service-repair.lock, and a second round still catches a unit the manager learned during the first. A unit only the manager
+  knows, learned after the last round asked it, is not seen."
+- `bin/daemon/desktop.ts`, the `noServiceShown` doc: "so a service set up, or being set up, before those reads is not missed"
+  becomes "so a service that Cotal sets up, or is setting up, before those reads is not missed; a unit only the user manager
+  knows, learned after its last read, is not seen".
+- `bin/daemon/install-presence-observe.ts`, the `round()` doc: "Why this order is enough is traced in" becomes "What this order
+  covers, and what it does not, is traced in".
+
+### Totals
+
+`COUNT bridge_no_service rows=23 wrong=0`, and every other count as before. No code line changes.
