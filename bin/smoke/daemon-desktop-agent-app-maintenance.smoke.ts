@@ -38,10 +38,11 @@ function fixture(name: string) {
     HOME: join(dir, "home"), COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: runtime,
     XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
     PATH: `${join(dir, "native")}:${sys}`, TMPDIR: tmpdir(), LANG: "C.UTF-8", USER: userInfo().username, LOGNAME: userInfo().username,
-    COTAL_ALLOW_CHECKOUT_SEED: "1", FAKE_INSTALLERS: join(dir, "installers"),
+    COTAL_ALLOW_CHECKOUT_SEED: "1", FAKE_INSTALLERS: join(dir, "installers"), CURL_CALLS: join(dir, "curl.calls"),
   };
   for (const profile of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(dir, "home", profile), `export PATH="${env.PATH}"\n`, { mode: 0o600 });
-  writeFileSync(join(dir, "native", "curl"), `#!/bin/sh\nfor last; do :; done\nhost=\${last#https://}; host=\${host%%/*}\ncat "$FAKE_INSTALLERS/$host"\n`, { mode: 0o700 });
+  writeFileSync(env.CURL_CALLS!, "");
+  writeFileSync(join(dir, "native", "curl"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "$CURL_CALLS"\nfor last; do :; done\nhost=\${last#https://}; host=\${host%%/*}\ncat "$FAKE_INSTALLERS/$host"\n`, { mode: 0o700 });
   writeFileSync(join(dir, "installers", "claude.ai"), `set -e\nmkdir -p "$HOME/.local/bin" "$HOME/.local/share/claude"\ncat > "$HOME/.local/bin/claude" <<'STUB'\n#!/bin/sh\ncase "$1" in\n  --version) cat "$HOME/.claude-version";;\n  update) printf '2.0.0 (Claude Code)\\n' > "$HOME/.claude-version";;\n  auth) [ "$2" = status ] && { echo '{"loggedIn":false,"authMethod":"none"}'; exit 1; };;\nesac\nSTUB\nchmod +x "$HOME/.local/bin/claude"\nprintf '1.0.0 (Claude Code)\\n' > "$HOME/.claude-version"\ntouch "$HOME/.local/share/claude/owned"\n`, { mode: 0o600 });
   const paths = daemonPaths(env, env.COTAL_HOME);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
@@ -111,9 +112,16 @@ async function removalRefusals(): Promise<void> {
     assert.equal(last(noReceipt).error?.code, "UNSUPPORTED", "remove without Cotal's receipt is refused"); checks++;
     assert.equal(readFileSync(join(target.env.HOME!, ".local", "bin", "claude"), "utf8"), "keep\n", "remove without a receipt leaves the app intact"); checks++;
     const unsupported = await request(target, "agent-app-remove", "jcode");
+    assert.equal(last(unsupported).error?.code, "UNSUPPORTED", "an app with no remove declaration is refused as unsupported"); checks++;
     assert.match(last(unsupported).error?.message ?? "", /no declared remove/, "an app with no remove declaration answers unsupported for that reason"); checks++;
-    const injected = await request(target, "agent-app-update", "claude", { argv: ["sh", "-c", "touch /tmp/unreviewed"] });
-    assert.notEqual(last(injected).ok, true, "the closed request parser refuses caller-supplied update commands"); checks++;
+    await request(target, "agent-app-install");
+    const callsBefore = readFileSync(target.env.CURL_CALLS!, "utf8");
+    const marker = join(target.dir, "caller-command-ran");
+    const injected = await request(target, "agent-app-update", "claude", { argv: ["sh", "-c", `touch ${marker}`] });
+    assert.equal(last(injected).error?.code, "BAD_REQUEST", "the closed request parser refuses caller-supplied update commands with its parse code"); checks++;
+    assert.equal(last(injected).error?.message, "The app request was incomplete, oversized or unsupported.", "the caller-supplied command gets the fixed parse-refusal message"); checks++;
+    assert.equal(readFileSync(target.env.CURL_CALLS!, "utf8"), callsBefore, "the rejected caller command starts no additional declared installer"); checks++;
+    assert.equal(existsSync(marker), false, "the rejected caller command creates no marker"); checks++;
   } finally { await target.stop(); }
 }
 
