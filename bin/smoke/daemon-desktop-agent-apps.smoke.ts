@@ -2,7 +2,32 @@
  *  terminal, the PATH line it leaves to the app, a failed installer, a missing prerequisite, browser
  *  sign-in, the stop when the app goes away, and routing without a service restart.
  *  A recording curl stands in for the network, so no real installer is downloaded and the host's own
- *  PATH and startup files are never read. */
+ *  PATH and startup files are never read.
+ *
+ *  Cancelling a service sign-in, `agent-app-sign-in-cancel { appVersion, attempt }` (Linux, through a running service). The
+ *  service names each sign-in by a 22-character attempt it sends on that sign-in's first `agent-app-progress` frame, and the
+ *  bridge relays it to the app. A stand-in `codex login` records its pid and stays until a release file appears; "no process
+ *  remains" means no process whose environment names the cell's HOME, read from /proc as Cell 7 reads it. A cancel's answer is
+ *  `cancelled`, `completed` or `not-found` with the attempt it names, sent only after that attempt has settled, and a cancel
+ *  naming an attempt that isn't running stops nothing. A cancelled sign-in refuses USAGE_INVALID with native code CANCELLED, the
+ *  pair a cancelled `login` uses. Predictions, as literals:
+ *  C1: two sign-ins held open in two HOMEs, A through the service and B a stand-in this cell starts itself. Cancelling A's attempt
+ *      answers `cancelled` with that attempt; afterwards no process from A's HOME remains, A's sign-in refused USAGE_INVALID
+ *      (CANCELLED), and the agent-app admission is free. B's process is still alive (the control). COUNT `sign_in_cancel_only
+ *      reply=cancelled attempt_matches=1 a_left=0 sign_in_reply=USAGE_INVALID:CANCELLED lock_free=1 b_alive=1`;
+ *  C2: attempt 1 cancelled, then sign-in 2 for the same app. Releasing the file attempt 1's stand-in waits for, after attempt 2
+ *      has started, writes nothing, because attempt 1's process is gone, and attempt 2 still reads signing in. Releasing attempt
+ *      2's own file (the control) ends it signed in. COUNT
+ *      `sign_in_late_after_cancel retry_state=signing-in late_wrote=0 control_retry_state=signed-in`;
+ *  C3: a stand-in service on the routing rig that sends no attempt and answers `agent-app-sign-in-cancel` with UNKNOWN_OP. The
+ *      bridge relays no attempt to the app and passes UNKNOWN_OP through, never a cancelled answer. The control, the same rig
+ *      answering `cancelled`, is relayed as `cancelled`. COUNT
+ *      `sign_in_cancel_older relayed_attempt=0 cancel_code=UNKNOWN_OP control_reply=cancelled`;
+ *  C5: attempt 1 cancelled (`cancelled`), then attempt 2 started. A second cancel naming attempt 1, delivered while attempt 2
+ *      runs, answers attempt 1's remembered `cancelled` and attempt 2's process is still alive. The control in the same cell, a
+ *      cancel naming attempt 2, answers `cancelled` with attempt 2, and no process from it remains. COUNT
+ *      `sign_in_cancel_names_attempt late_reply=cancelled late_attempt=1 retry_alive=1 control_reply=cancelled control_left=0`.
+ *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
