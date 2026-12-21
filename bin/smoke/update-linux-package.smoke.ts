@@ -40,9 +40,11 @@
  *  O1  automatic installs off: `update --self` starts `@admin-install` once, without `--no-ask-password`, and the install unit never;
  *  V1-V3  an install unit whose definition names another worker, reads as empty, or cannot be read: no start, a non-zero exit and no
  *      update record;
- *  R7  an install unit already activating, whose run has ended installed: no start and no installing line. With no last-installed
- *      pointer, or with a valid pointer naming another run, the run is not proven, unknown (exit 3) with the unconfirmed sentence;
- *      with the worker's own pointer naming it, that run's result (exit 0). The three runs, in that order, are one cell;
+ *  R7  an install unit already activating, whose run has ended installed, beside a second ended installed run: each run makes exactly
+ *      the unit's definition read and then its state read, and nothing else, so it joins and starts nothing, with no installing line.
+ *      With no last-installed pointer, or with the pointer naming the second run, the joined run is not proven, unknown (exit 3) with
+ *      the unconfirmed sentence; with the worker's own pointer naming the joined run, that run's result (exit 0). The three runs, in
+ *      that order, are one cell;
  *  C1-C4  a new ended check run that found nothing ends no-op (exit 0) and one that found a newer version ends ok (exit 0), each
  *      without the registry check or npm; a check unit already activating is joined with no start and its run reported; a check
  *      start that leaves no run ends unknown (exit 3);
