@@ -460,3 +460,19 @@ this command started":
   command found already running and joined is reported as unconfirmed (exit 3)."
 - changeset: "… when an update that answered its own start request never got past the system updater's lock. … An update that
   answered its own start request and stopped before it installed anything now says so, with exit 5."
+
+### Correction: W8 cannot be red on the base in this harness
+
+Written before the change, correcting the section above. On the join path the entry makes no systemctl call between its
+listing of runs/ (update-linux-package.ts :199) and its re-read (:223 at the base), only a few milliseconds of its own work. The
+stand-in can act only inside a systemctl call, so it cannot place A's file in that window: a file it writes at the first unit
+read is listed, and a file it writes later lands after the re-read. The base then reads no new file and gives exit 3 too.
+
+So W8 is a guard for the rule, not a reproduction of the finding. As built: the first unit read answers activating with A and
+starts a detached job that writes A's waiting file one second later, after the command's reads; the suite waits two seconds and
+checks the file is there, so the state the finding describes did arise. Expected on the base and on this change alike: no
+start, unknown, exit 3, the unconfirmed sentence, neither new sentence, and A's file present afterwards. The finding's ordering
+is ruled out by the code instead: unstartedRun is called only when the unit read before the start was not activating (:210).
+
+The totals above stand: EXPECTED_CELLS 39; in the container 36 passed, 1 failed (R7), 2 not reached; on the host 12 passed, 27
+not reached. W8 takes about 2 s, not 10.
