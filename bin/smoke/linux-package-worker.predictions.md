@@ -64,6 +64,16 @@ Each cell prints one line per run:
 - `who` is R for the run itself and P for the earlier verified install. U is the unresolved earlier install. F is a failed
   install made earlier in the same cell. `absent` means there is no file.
 - `pending` says whether last-install.new exists after the run.
+- A pointer reads as a run only when its whole text is what the worker's pointer() writes:
+  `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"<id>"}` and a newline. Any other text reads `other`.
+- The five cells that promise both pointers as they were (W108, W109, W111, W112 and W115) add three fields to their
+  case's first line:
+  - `pointers_kept` is 1 when the bytes of last-install.json and last-installed.json after the run equal their bytes before
+    it, read whole;
+  - `compare_control` is the control. After the run, the cell writes a copy of last-install.json's earlier text with the
+    same run and kind `wrong` to /run/pointer-control.json, outside the state folder. It sets the field to 1 when the same
+    comparison calls that copy changed;
+  - `control_reads` is how the pointer reading reads that copy, which must be `other`.
 
 Every run after P offers 0.208.0, and every run after U offers 0.209.0. Each cell's control runs in its own container. A
 lock "held N s" is the stand-in's STANDIN_LOCK_FOR=N: nothing sleeps for N s. A cell passes only when every line equals its
@@ -72,20 +82,21 @@ literal below.
 The two shapes most rows use:
 - installed: `exit=0 outcome=installed code=null stage=install changed=yes installs=1 hooks=1 last_install=R last_installed=R pending=absent`
 - busy: `exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent`
+- busy, kept: `exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent pointers_kept=1 compare_control=1 control_reads=other`
 
 ### Cells
 
 | cell | case | case line(s) | control | control line |
 | --- | --- | --- | --- | --- |
 | W107 | after P, no lock | installed, and /run/standin.apt is the one line `apt-install timeout=300 hook=exact` | (the cell is the control for the rows below) | - |
-| W108 | after P, the frontend lock held 400 s | busy, with the receipt's reason `busy` | the frontend lock held 5 s | installed |
-| W109 | after P, the inner lock held 400 s | busy, with the receipt's reason `busy` | the inner lock held 5 s | installed |
+| W108 | after P, the frontend lock held 400 s | busy, kept, with the receipt's reason `busy` | the frontend lock held 5 s | installed |
+| W109 | after P, the inner lock held 400 s | busy, kept, with the receipt's reason `busy` | the inner lock held 5 s | installed |
 | W110 | after P, a busy run (frontend, 400 s), then a plain install with no lock | busy, then installed | after U, a plain install | `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` |
-| W111 | after P, the hook file missing | `exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
+| W111 | after P, the hook file missing | `exit=1 outcome=failed code=install stage=install changed=no installs=0 hooks=0 last_install=P last_installed=P pending=absent pointers_kept=1 compare_control=1 control_reads=other` | after P, no fault | installed |
 | W112 | after P, last-install.new missing when the hook runs | the same line as W111 | after P, no fault | installed |
 | W113 | after P, the hook publishes and dpkg fails (STANDIN_INSTALL_EXIT=1), then a plain install | `exit=1 outcome=failed code=install stage=install changed=maybe installs=1 hooks=1 last_install=R last_installed=P pending=absent`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=F last_installed=P pending=absent` | after P, no fault | installed |
 | W114 | after P, the frontend lock held 400 s while another package manager installs 0.207.5 | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | the same lock with no other install | busy |
-| W115 | after U, the administrator install with the frontend lock held 400 s, then a plain install | `exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` | after U, the administrator install with no lock | installed |
+| W115 | after U, the administrator install with the frontend lock held 400 s, then a plain install | `exit=1 outcome=failed code=busy stage=install changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent pointers_kept=1 compare_control=1 control_reads=other`, then `exit=0 outcome=refused code=unresolved stage=check changed=no installs=0 hooks=0 last_install=U last_installed=P pending=absent` | after U, the administrator install with no lock | installed |
 | W116 | after P, apt exits 0 without running the hook | `exit=1 outcome=failed code=install stage=install changed=maybe installs=0 hooks=0 last_install=P last_installed=P pending=absent` | after P, no fault | installed |
 
 What each row shows:
@@ -98,6 +109,11 @@ What each row shows:
   pointer was never published, so it doesn't pause.
 - W115: a busy administrator install leaves an existing pause exactly as it was.
 - W116: apt's exit 0 without the hook is never read as an install.
+
+After review: the five cells that promise both pointers as they were first compared only the run each pointer names, so a
+pointer rewritten with another kind but the same run read as kept. They now compare both files' whole bytes, read a pointer
+as a run only in the exact form pointer() writes, and carry a control: a copy with the same run and another kind, which the
+comparison calls changed and the reading reads `other`. The other five cells' lines are unchanged. The count stays 112.
 
 ### The rest of the suite
 
