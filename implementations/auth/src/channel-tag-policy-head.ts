@@ -6,8 +6,12 @@ import { isTagPolicyRevision } from "./channel-tag-input.js";
 import type { RegistrationHead } from "./channel-tag-store.js";
 import { positiveInteger } from "./tag-store-records.js";
 
-/** Counts a head may hold. A table past its count is refused whole, so the store never grows past what one record can carry. */
-export const POLICY_HEAD_CAPS = { rules: 32, receipts: 32, intents: 8, enforce: 32, ends: 8, owners: 16, list: 8 } as const;
+/**
+ * Counts a head may hold. A table past its count is refused whole. With every table at its count and every field at its longest legal value,
+ * including 4096-character channels, the cut fields stay within one 262144-byte record; the rest of the head is not bounded here.
+ */
+export const POLICY_HEAD_CAPS = { rules: 8, receipts: 8, intents: 4, enforce: 8, ends: 8, owners: 16, list: 8 } as const;
+const MAX_REVISION_DIGITS = 20;
 
 type Entity = { kind: "person" | "agent"; id: string };
 type Step = "revoke" | "evict" | "purge" | "complete";
@@ -43,7 +47,6 @@ const REQUEST_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const ID32 = /^[0-9a-f]{32}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const CREDENTIAL = /^sha256-[0-9a-f]{64}$/;
-const CUT_RECEIPT_KEY = /^cutreq\.(?:person|agent)\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]{1,64}$/;
 const STEPS: readonly Step[] = ["revoke", "evict", "purge", "complete"];
 
 const fail = (what: string): never => { throw new Error(`policy-head: ${what}`); };
@@ -61,7 +64,8 @@ const matches = (value: unknown, pattern: RegExp, what: string): string => typeo
 const positive = (value: unknown, what: string): number => positiveInteger(value) ? value : fail(`${what}: expected a positive safe integer`);
 const count = (value: unknown, what: string): number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : fail(`${what}: expected a count`);
 const flag = (value: unknown, what: string): boolean => typeof value === "boolean" ? value : fail(`${what}: expected a boolean`);
-const revision = (value: unknown): string => isTagPolicyRevision(value) ? value : fail("a revision is a decimal string without leading zeros");
+const revision = (value: unknown): string => isTagPolicyRevision(value) && value.length <= MAX_REVISION_DIGITS ? value
+  : fail(`a revision is a decimal string without leading zeros of at most ${MAX_REVISION_DIGITS} digits`);
 const below = (earlier: string, later: string): boolean => BigInt(earlier) < BigInt(later);
 
 function personKey(value: unknown): string {
@@ -97,6 +101,16 @@ export const receiptKey = (caller: Entity, requestId: string): string => {
   const { kind, id } = entity(caller);
   return `cutreq.${kind}.${id}.${matches(requestId, REQUEST_ID, "requestId")}`;
 };
+const CUT_KEY = /^cutreq\.(person|agent)\.([^.]+)\.([A-Za-z0-9_-]{1,64})$/;
+
+/** The caller a cut receipt key names, read with the entity grammar that `receiptKey` builds it from. */
+function cutCaller(key: string): Entity {
+  const found = CUT_KEY.exec(key);
+  if (found === null) return fail("a cut receipt key is cutreq.<kind>.<id>.<requestId>");
+  const caller = entity({ kind: found[1], id: found[2] });
+  return receiptKey(caller, matches(found[3], REQUEST_ID, "requestId")) === key ? caller : fail("a cut receipt key is the one its caller and request id build");
+}
+
 export const intentKey = (cutId: string): string => `cutintent.${matches(cutId, ID32, "cutId")}`;
 export const enforceKey = (lifecycleUid: string): string => `enforce.${lifecycle(lifecycleUid)}`;
 export const endKey = (endId: string): string => `memberend.${matches(endId, ID32, "endId")}`;
@@ -143,12 +157,17 @@ function parseChange(raw: unknown): CutIntent["change"] {
   return fail("a change is a cut or a membership end");
 }
 
+function namesChange(change: CutIntent["change"], cutId: string, key: string): boolean {
+  if (change.kind === "end-membership") return key === endKey(cutId);
+  cutCaller(key);
+  return change.rule.id === cutId;
+}
+
 function parseIntent(raw: unknown): CutIntent {
   const o = exact(raw, ["v", "cutId", "attempt", "expiresAt", "receiptKey", "baseRevision", "change", "principals", "reach", "at"]);
   if (o.v !== 1) return fail("an intent is v 1");
   const cutId = matches(o.cutId, ID32, "cutId"), key = matches(o.receiptKey, /^(?:cutreq|memberend)\..+$/, "receiptKey"), change = parseChange(o.change);
-  const named = change.kind === "cut" ? change.rule.id === cutId && CUT_RECEIPT_KEY.test(key) : key === endKey(cutId);
-  if (!named) return fail("the intent's id and receipt key name another change");
+  if (!namesChange(change, cutId, key)) return fail("the intent's id and receipt key name another change");
   return { v: 1, cutId, attempt: matches(o.attempt, REQUEST_ID, "attempt"), expiresAt: positive(o.expiresAt, "expiresAt"), receiptKey: key,
     baseRevision: revision(o.baseRevision), change, principals: list(o.principals, entity), reach: list(o.reach, entity), at: positive(o.at, "at") };
 }
@@ -185,6 +204,11 @@ const keyed = <T>(parse: (value: unknown) => T, keyOf: (item: T) => string) => (
   return keyOf(item) === key ? item : fail(`the key ${key} names another record`);
 };
 
+function oneIntentPerReceiptKey(intents: Record<string, CutIntent>): Record<string, CutIntent> {
+  const keys = Object.values(intents).map(intent => intent.receiptKey);
+  return new Set(keys).size === keys.length ? intents : fail("a receipt key holds at most one intent");
+}
+
 function parseCutState(raw: unknown): PolicyHeadState {
   const o = exact(raw, ["rules", "receipts", "intents", "enforce", "ends"], ["forbidWrite", "started"]);
   for (const name of ["forbidWrite", "started"]) if (name in o && o[name] !== true) return fail(`${name} is true or absent`);
@@ -193,7 +217,7 @@ function parseCutState(raw: unknown): PolicyHeadState {
     ...(o.forbidWrite === true ? { forbidWrite: true as const } : {}), ...(o.started === true ? { started: true as const } : {}),
     rules: table(o.rules, caps.rules, keyed(parseCutRule, item => item.rule.id)),
     receipts: table(o.receipts, caps.receipts, keyed(parseReceipt, item => receiptKey(item.caller, item.requestId))),
-    intents: table(o.intents, caps.intents, keyed(parseIntent, item => intentKey(item.cutId))),
+    intents: oneIntentPerReceiptKey(table(o.intents, caps.intents, keyed(parseIntent, item => intentKey(item.cutId)))),
     enforce: table(o.enforce, caps.enforce, (key, value) => { enforceKeyOf(key); return parseEnforcement(value); }),
     ends: table(o.ends, caps.ends, keyed(parseEnd, item => endKey(item.endId))),
   };
@@ -227,7 +251,7 @@ export function nextPolicyRevision(current: string): string {
 function policyOf(head: RegistrationHead): Record<string, unknown> & { revision: string } {
   const raw: unknown = "policy" in head ? head.policy : undefined;
   const current = isObject(raw) ? raw.revision : undefined;
-  if (isObject(raw) && raw.v === 1 && isTagPolicyRevision(current)) return { ...raw, revision: current };
+  if (isObject(raw) && raw.v === 1 && isTagPolicyRevision(current)) return { ...raw, revision: revision(current) };
   return fail("the head carries no policy revision");
 }
 
@@ -240,7 +264,7 @@ type Patch = Partial<Pick<RegistrationHead, "cut" | "owners" | "members" | "audi
 function advance(head: RegistrationHead, patch: Patch, raise: boolean): Built {
   const policy = policyOf(head);
   const next: RegistrationHead & { policy?: unknown } = { ...head, ...patch };
-  if (raise) next.policy = { ...policy, revision: nextPolicyRevision(policy.revision) };
+  if (raise) next.policy = { ...policy, revision: revision(nextPolicyRevision(policy.revision)) };
   return { status: "next", head: next };
 }
 
@@ -248,13 +272,20 @@ function withState(head: RegistrationHead, state: PolicyHeadState, raise: boolea
   return advance(head, { ...patch, cut: parseCutState(state) }, raise);
 }
 
-/** Records the attempt's intent. A foreign intent at the receipt key, or a stored receipt or end record, sends the caller to replay. */
+/**
+ * Records the attempt's intent. A foreign intent at the receipt key, or a stored receipt or end record, sends the caller to replay.
+ * The attempt's own stored intent, repeated whole, leaves the head unchanged; a changed one replaces it. A receipt key holds one intent,
+ * so the same attempt under a second change id at that key commits nothing.
+ */
 export function openIntent(head: RegistrationHead, raw: unknown): Built {
   const state = stateOf(head), intent = parseIntent(raw), key = intentKey(intent.cutId);
   if (intent.baseRevision !== policyOf(head).revision) return { status: "restart" };
   if (held(state.receipts, intent.receiptKey) !== undefined || held(state.ends, intent.receiptKey) !== undefined) return { status: "replay" };
-  const foreign = Object.entries(state.intents).some(([other, row]) => row.attempt !== intent.attempt && (other === key || row.receiptKey === intent.receiptKey));
-  if (foreign) return { status: "replay" };
+  const rows = Object.entries(state.intents);
+  if (rows.some(([other, row]) => row.attempt !== intent.attempt && (other === key || row.receiptKey === intent.receiptKey))) return { status: "replay" };
+  if (rows.some(([other, row]) => other !== key && row.receiptKey === intent.receiptKey)) return { status: "no-commit" };
+  const stored = held(state.intents, key);
+  if (stored !== undefined && isDeepStrictEqual(stored, intent)) return { status: "unchanged" };
   return withState(head, { ...state, intents: { ...state.intents, [key]: intent } }, false);
 }
 
@@ -264,40 +295,50 @@ function mergeEnforcement(state: PolicyHeadState, updates: Record<string, unknow
   return merged;
 }
 
-/** The checks both commits share: the base revision, then this attempt's own intent. */
+/** The checks both commits make before they read any commit material: the base revision, this attempt's own intent, then the revision that intent was opened at. */
 function admitted(head: RegistrationHead, state: PolicyHeadState, base: string, cutId: string, attempt: string): "restart" | "no-commit" | CutIntent {
   if (policyOf(head).revision !== base) return "restart";
   const intent = held(state.intents, intentKey(cutId));
-  return intent !== undefined && intent.attempt === attempt ? intent : "no-commit";
+  if (intent === undefined || intent.attempt !== attempt) return "no-commit";
+  return intent.baseRevision === base ? intent : "restart";
 }
 
-type CutCommit = { attempt: string; baseRevision: string; rule: unknown; audit: unknown; receipt: unknown; enforcement: Record<string, unknown> };
+const authorOf = (rule: AccessRule): Entity => rule.author.kind === "person" ? { kind: "person", id: rule.author.id } : { kind: "agent", id: rule.author.agentUid };
+
+type CutCommit = {
+  attempt: string; cutId: string; baseRevision: string; rule: unknown; audit: unknown; receipt: unknown; enforcement: Record<string, unknown>;
+};
 
 /** The commit of a cut: one head carrying the rule, its audit entry, the receipt and the enforcement updates, with the intent gone and the revision raised once. */
 export function commitCut(head: RegistrationHead, input: CutCommit): Built {
-  const state = stateOf(head), entry = parseCutRule({ rule: input.rule, audit: input.audit }), receipt = parseReceipt(input.receipt);
-  const intent = admitted(head, state, revision(input.baseRevision), entry.rule.id, input.attempt);
+  const state = stateOf(head), base = revision(input.baseRevision);
+  const intent = admitted(head, state, base, input.cutId, input.attempt);
   if (typeof intent === "string") return { status: intent };
+  if (intent.change.kind !== "cut") return { status: "no-commit" };
+  const entry = parseCutRule({ rule: input.rule, audit: input.audit }), receipt = parseReceipt(input.receipt), caller = cutCaller(intent.receiptKey);
+  if (![receipt.caller, authorOf(entry.rule), entry.audit.writer].every(who => isDeepStrictEqual(who, caller)))
+    return fail("the intent's caller, the receipt's caller, the rule's author and the audit's writer are one identity");
   const key = receiptKey(receipt.caller, receipt.requestId);
-  if (held(state.receipts, key) !== undefined || intent.receiptKey !== key || intent.change.kind !== "cut") return { status: "no-commit" };
+  if (held(state.receipts, key) !== undefined || intent.receiptKey !== key) return { status: "no-commit" };
   const auditSeq = (head.auditSeq ?? 0) + 1;
-  if (!isDeepStrictEqual(intent.change.rule, entry.rule) || receipt.ruleId !== entry.rule.id || receipt.target !== targetOf(entry.rule) || entry.audit.seq !== auditSeq
-    || receipt.revision !== nextPolicyRevision(input.baseRevision)) return fail("the cut does not match its intent, audit sequence or revision");
+  if (entry.rule.id !== input.cutId || !isDeepStrictEqual(intent.change.rule, entry.rule) || receipt.ruleId !== entry.rule.id || receipt.target !== targetOf(entry.rule)
+    || entry.audit.seq !== auditSeq || receipt.revision !== nextPolicyRevision(base)) return fail("the cut does not match its intent, audit sequence or revision");
   const { [intentKey(entry.rule.id)]: _closed, ...intents } = state.intents;
   return withState(head, { ...state, rules: { ...state.rules, [entry.rule.id]: entry }, receipts: { ...state.receipts, [key]: receipt },
     intents, enforce: mergeEnforcement(state, input.enforcement) }, true, { auditSeq });
 }
 
-type EndCommit = { attempt: string; baseRevision: string; end: unknown; enforcement: Record<string, unknown> };
+type EndCommit = { attempt: string; endId: string; baseRevision: string; end: unknown; enforcement: Record<string, unknown> };
 
 /** The commit of a membership end: the person's membership value turns null when one was recorded, and the end record takes the receipt's place. */
 export function commitMembershipEnd(head: RegistrationHead, input: EndCommit): Built {
-  const state = stateOf(head), end = parseEnd(input.end);
-  const intent = admitted(head, state, revision(input.baseRevision), end.endId, input.attempt);
+  const state = stateOf(head), base = revision(input.baseRevision);
+  const intent = admitted(head, state, base, input.endId, input.attempt);
   if (typeof intent === "string") return { status: intent };
-  const key = endKey(end.endId);
+  const end = parseEnd(input.end), key = endKey(end.endId);
+  if (end.endId !== input.endId) return fail("the end record names another change");
   if (held(state.ends, key) !== undefined || intent.receiptKey !== key || intent.change.kind !== "end-membership" || intent.change.person !== end.person) return { status: "no-commit" };
-  if (end.baseRevision !== input.baseRevision || end.revision !== nextPolicyRevision(input.baseRevision)) return fail("the end record does not match its revisions");
+  if (end.baseRevision !== base || end.revision !== nextPolicyRevision(base)) return fail("the end record does not match its revisions");
   const recorded = Object.hasOwn(head.members, ownerKey(end.person)) && head.members[ownerKey(end.person)] !== null;
   const { [intentKey(end.endId)]: _closed, ...intents } = state.intents;
   return withState(head, { ...state, ends: { ...state.ends, [key]: end }, intents, enforce: mergeEnforcement(state, input.enforcement) }, true,
@@ -320,13 +361,19 @@ export function completeEnforcement(head: RegistrationHead, lifecycleUid: string
   return withState(head, { ...state, enforce }, false);
 }
 
-/** A later cut joining an open record: the target rises, holders, targets and superseded union, and the run starts again at its first step. */
+const within = (part: string[], whole: string[]): boolean => part.every(item => whole.includes(item));
+
+/** Whether the union of the two records is the open record: the same target, and nothing the incoming one carries is new. */
+const represented = (before: Enforcement, next: Enforcement): boolean => next.targetRevision === before.targetRevision && within(next.holders, before.holders)
+  && within(next.targets, before.targets) && within(next.superseded, before.superseded) && (!next.readNarrowed || before.readNarrowed) && (!before.replace || next.replace);
+
+/** A later cut joining an open record: the target rises, holders, targets and superseded union, and the run starts again at its first step. An incoming record that adds nothing returns the open one. */
 export function coalesceEnforcement(open: Enforcement | undefined, incoming: Enforcement): Enforcement {
   const next = parseEnforcement(incoming);
   if (open === undefined) return next;
   const before = parseEnforcement(open);
   if (below(next.targetRevision, before.targetRevision) || !isDeepStrictEqual(before.principal, next.principal)) return fail("a record is coalesced upward and for one principal");
-  if (next.targetRevision === before.targetRevision && next.holders.every(holder => before.holders.includes(holder))) return before;
+  if (represented(before, next)) return before;
   const union = (a: string[], b: string[]): string[] => [...new Set([...a, ...b])];
   return parseEnforcement({ ...before, targetRevision: next.targetRevision, holders: union(before.holders, next.holders), targets: union(before.targets, next.targets),
     superseded: union(before.superseded, next.superseded), readNarrowed: before.readNarrowed || next.readNarrowed, replace: before.replace && next.replace,

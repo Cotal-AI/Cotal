@@ -33,6 +33,7 @@ const credential = (n: number): string => `sha256-${hex(n, 64)}`;
 
 const alice = personKey(1), bob = personKey(2), target = agentUid(1);
 const aliceEntity = { kind: "person", id: alice } as const;
+const bobEntity = { kind: "person", id: bob } as const;
 const baseObject = {
   v: 1, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 5,
   members: { [JSON.stringify(alice)]: "interval-1", [JSON.stringify(bob)]: "interval-2" }, agents: {}, registrations: {}, fence: 0,
@@ -58,9 +59,9 @@ const revisionOf = (head: RegistrationHead): string => (head as RegistrationHead
 const refused = (value: unknown): boolean => decode(value) === undefined;
 const status = (built: Built): string => built.status;
 
-function ruleFor(n: number, name = "work.pay"): AccessRule {
+function ruleFor(n: number, name = "work.pay", by = alice): AccessRule {
   return { v: 1, id: hex(n), who: { kind: "agent", id: target }, action: "read", which: { kind: "channel", id: name }, effect: "may-not",
-    author: { kind: "person", id: alice }, authorOwner: alice, reach: "owner",
+    author: { kind: "person", id: by }, authorOwner: by, reach: "owner",
     spaceOwnerTags: false, createdAt: 1_700_000_000_000 };
 }
 const auditFor = (rule: AccessRule, seq: number) => ({ v: 1, seq, op: "write", writer: aliceEntity, at: 1_700_000_000_001, before: null, after: rule });
@@ -72,8 +73,8 @@ function enforcementFor(holder: string, targetRevision = "6", enforcedRevision =
   return { v: 1, principal: { kind: "agent", id: target }, targetRevision, enforcedRevision, holders: [holder], targets: [target],
     superseded: [credential(1)], replace: true, readNarrowed: false, ackAt: null, step: "revoke" };
 }
-function cutIntent(rule: AccessRule, attempt: string, requestId: string, baseRevision = "5") {
-  return { v: 1, cutId: rule.id, attempt, expiresAt: 1_700_000_100_000, receiptKey: receiptKey(aliceEntity, requestId), baseRevision,
+function cutIntent(rule: AccessRule, attempt: string, requestId: string, baseRevision = "5", caller: typeof aliceEntity | typeof bobEntity = aliceEntity) {
+  return { v: 1, cutId: rule.id, attempt, expiresAt: 1_700_000_100_000, receiptKey: receiptKey(caller, requestId), baseRevision,
     change: { kind: "cut", rule }, principals: [], reach: [], at: 1_700_000_000_000 };
 }
 function endIntent(endId: string, attempt: string, baseRevision = "5") {
@@ -85,7 +86,7 @@ const endRecord = (endId: string, baseRevision = "5", revision = "6") => ({
 });
 function cutCommitInput(rule: AccessRule, attempt: string, base: string, requestId: string) {
   const next = nextPolicyRevision(base);
-  return { attempt, baseRevision: base, rule, audit: auditFor(rule, 1), receipt: receiptFor(rule, requestId, next),
+  return { attempt, cutId: rule.id, baseRevision: base, rule, audit: auditFor(rule, 1), receipt: receiptFor(rule, requestId, next),
     enforcement: { [lifecycle(1)]: enforcementFor(rule.id, next, base) } };
 }
 function committedCut(): { head: RegistrationHead; rule: AccessRule } {
@@ -181,6 +182,15 @@ function intentRecord() {
     { ...good, receiptKey: endKey(rule.id) }, { ...good, extra: 1 }, { ...good, expiresAt: 0 }];
   for (const intent of bad) assert.ok(refused(withIntents({ [key]: intent })), `${JSON.stringify(intent).slice(0, 60)} is refused`);
   assert.ok(refused(withIntents({ [intentKey(hex(5))]: { ...end, receiptKey: receiptKey(aliceEntity, "r") } })), "an end names an end record key");
+  for (const named of ["cutreq.person.u_bad.req-1", "cutreq.agent.ag_bad.req-1", `cutreq.person.${target}.req-1`, `cutreq.agent.${alice}.req-1`, `cutreq.person.${alice}.req-1.x`]) {
+    const intent = { ...good, receiptKey: named };
+    assert.ok(refused(withIntents({ [key]: intent })), `the receipt key ${named} is refused by the head parser`);
+    assert.throws(() => openIntent(cutHead(), intent), /policy-head/, `the receipt key ${named} is refused by openIntent`);
+  }
+  assert.ok(!refused(withIntents({ [key]: good })), "control: a key the builder makes is read");
+  assert.equal(status(openIntent(cutHead(), good)), "next", "control: openIntent takes a key the builder makes");
+  const agentCaller = { kind: "agent", id: target } as const;
+  assert.ok(!refused(withIntents({ [key]: { ...good, receiptKey: receiptKey(agentCaller, "req-1") } })), "control: an agent caller's key is read");
   assert.ok(!refused(withIntents({ [key]: good, [intentKey(hex(5))]: end })), "both change kinds are valid");
 }
 
@@ -210,7 +220,12 @@ function intentStep() {
   const first = landed(openIntent(cutHead(), intent));
   assert.deepEqual(Object.keys(cutOf(first).intents), [intentKey(rule.id)]);
   assert.equal(revisionOf(first), "5", "opening an intent raises no revision");
-  assert.equal(status(openIntent(first, intent)), "next", "the attempt replaces its own intent");
+  assert.equal(status(openIntent(first, intent)), "unchanged", "an exact repeat of the attempt's stored intent leaves the head as it is");
+  const changed = landed(openIntent(first, { ...intent, expiresAt: intent.expiresAt + 1 }));
+  assert.equal(cutOf(changed).intents[intentKey(rule.id)]?.expiresAt, intent.expiresAt + 1, "a changed intent from the same attempt replaces the stored one");
+  const reopened = landed(openIntent(landed(setOwner(first, alice)), cutIntent(rule, "attempt-1", "req-1", "6")));
+  assert.equal(cutOf(reopened).intents[intentKey(rule.id)]?.baseRevision, "6", "the reopen at the new revision replaces the stored intent");
+  assert.equal(revisionOf(reopened), "6", "the reopen leaves the revision at 6");
   assert.equal(status(openIntent(first, cutIntent(rule, "attempt-2", "req-1"))), "replay", "another attempt at the receipt key goes to replay");
   assert.equal(status(openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1", "4"))), "restart", "a moved revision restarts");
   const { head: done, rule: done1 } = committedCut();
@@ -239,7 +254,7 @@ function cutCommit() {
 
 function membershipEnd() {
   const id = hex(5), opened = landed(openIntent(cutHead(), endIntent(id, "attempt-1")));
-  const input = { attempt: "attempt-1", baseRevision: "5", end: endRecord(id), enforcement: {} };
+  const input = { attempt: "attempt-1", endId: id, baseRevision: "5", end: endRecord(id), enforcement: {} };
   const done = landed(commitMembershipEnd(opened, input));
   assert.equal(done.members[JSON.stringify(alice)], null, "the person's membership ends");
   assert.equal(done.members[JSON.stringify(bob)], "interval-2", "no other member changes");
@@ -248,6 +263,62 @@ function membershipEnd() {
   assert.deepEqual(cutOf(done).intents, {});
   assert.equal(status(commitMembershipEnd(done, input)), "restart", "a second end at the same revision restarts");
   assert.throws(() => commitMembershipEnd(opened, { ...input, end: endRecord(id, "5", "9") }), /policy-head/);
+}
+
+function staleIntent() {
+  const rule = ruleFor(1), id = hex(5);
+  const opened = landed(openIntent(landed(openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1"))), endIntent(id, "attempt-2")));
+  const endInput = (base: string) => ({ attempt: "attempt-2", endId: id, baseRevision: base, end: endRecord(id, base, nextPolicyRevision(base)), enforcement: {} });
+  for (const [label, raised] of [["an owner added", landed(setOwner(opened, alice))], ["the forbid marker", landed(setForbidMarker(opened))]] as const) {
+    assert.equal(revisionOf(raised), "6", `${label} raises the revision and keeps both intents`);
+    assert.deepEqual(Object.keys(cutOf(raised).intents).sort(), [intentKey(id), intentKey(rule.id)].sort());
+    assert.equal(status(commitCut(raised, cutCommitInput(rule, "attempt-1", "6", "req-1"))), "restart", `a cut opened at 5 restarts after ${label}`);
+    assert.equal(status(commitMembershipEnd(raised, endInput("6"))), "restart", `a membership end opened at 5 restarts after ${label}`);
+    const reopenedCut = landed(openIntent(raised, cutIntent(rule, "attempt-1", "req-1", "6")));
+    assert.equal(revisionOf(landed(commitCut(reopenedCut, cutCommitInput(rule, "attempt-1", "6", "req-1")))), "7", `control: the cut reopened at 6 commits after ${label}`);
+    const reopenedEnd = landed(openIntent(raised, endIntent(id, "attempt-2", "6")));
+    assert.equal(revisionOf(landed(commitMembershipEnd(reopenedEnd, endInput("6")))), "7", `control: the end reopened at 6 commits after ${label}`);
+  }
+}
+
+function identityBinding() {
+  const rule = ruleFor(1), opened = landed(openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1")));
+  const input = cutCommitInput(rule, "attempt-1", "5", "req-1"), bobRule = ruleFor(1, "work.pay", bob);
+  assert.equal(revisionOf(landed(commitCut(opened, input))), "6", "control: the intent, receipt, rule author and audit writer all name Alice");
+  const forged: [string, unknown, unknown, unknown, Built][] = [
+    ["the audit writer", input.rule, { ...input.audit, writer: bobEntity }, input.receipt, openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1"))],
+    ["the receipt caller", input.rule, input.audit, { ...input.receipt, caller: bobEntity }, openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1"))],
+    ["the rule author", bobRule, auditFor(bobRule, 1), input.receipt, openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1"))],
+    ["the intent caller", input.rule, input.audit, input.receipt, openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1", "5", bobEntity))],
+  ];
+  for (const [label, forgedRule, audit, receipt, intentHead] of forged) {
+    assert.throws(() => commitCut(landed(intentHead), { ...input, rule: forgedRule, audit, receipt }), /one identity/, `${label} set to Bob is refused`);
+  }
+}
+
+function baseBeforeBody() {
+  const rule = ruleFor(1), id = hex(5);
+  const opened = landed(openIntent(landed(openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1"))), endIntent(id, "attempt-2")));
+  const raised = landed(setForbidMarker(opened)), input = cutCommitInput(rule, "attempt-1", "5", "req-1");
+  const badEnd = (base: string) => ({ attempt: "attempt-2", endId: id, baseRevision: base, end: { v: 1 }, enforcement: {} });
+  assert.equal(status(commitCut(raised, { ...input, receipt: { extra: 1 } })), "restart", "a malformed receipt at a moved base restarts without a throw");
+  assert.equal(status(commitCut(raised, { ...input, rule: null, audit: null })), "restart", "a malformed rule and audit at a moved base restart without a throw");
+  assert.equal(status(commitMembershipEnd(raised, badEnd("5"))), "restart", "a malformed end record at a moved base restarts without a throw");
+  const reopenedCut = landed(openIntent(raised, cutIntent(rule, "attempt-1", "req-1", "6")));
+  assert.throws(() => commitCut(reopenedCut, { ...cutCommitInput(rule, "attempt-1", "6", "req-1"), receipt: { extra: 1 } }), /policy-head/, "control: the same receipt at the current base is read and refused");
+  const reopenedEnd = landed(openIntent(raised, endIntent(id, "attempt-2", "6")));
+  assert.throws(() => commitMembershipEnd(reopenedEnd, badEnd("6")), /policy-head/, "control: the same end record at the current base is read and refused");
+}
+
+function oneIntentPerKey() {
+  const rule = ruleFor(1), other = ruleFor(2), first = landed(openIntent(cutHead(), cutIntent(rule, "attempt-1", "req-1")));
+  assert.equal(status(openIntent(first, cutIntent(other, "attempt-1", "req-1"))), "no-commit", "the same attempt under a second change id at one receipt key commits nothing");
+  assert.equal(status(openIntent(first, cutIntent(other, "attempt-2", "req-1"))), "replay", "another attempt at the receipt key goes to replay");
+  const both = (second: string) => ({ ...baseObject, cut: { ...emptyCut, intents: { [intentKey(rule.id)]: cutIntent(rule, "attempt-1", "req-1"),
+    [intentKey(other.id)]: cutIntent(other, "attempt-1", second) } } });
+  assert.ok(refused(both("req-1")), "the head parser refuses two intents at one receipt key");
+  assert.ok(!refused(both("req-2")), "control: two intents at two receipt keys are read");
+  assert.equal(status(openIntent(first, { ...cutIntent(rule, "attempt-1", "req-1"), expiresAt: 1_700_000_100_001 })), "next", "control: the same attempt reopening the same change id replaces it");
 }
 
 function enforcementSteps() {
@@ -279,6 +350,21 @@ function coalescing() {
   assert.equal(both.replace, true);
   assert.equal(both.readNarrowed, false);
   assert.deepEqual(coalesceEnforcement(open, open), open, "a repeat of its own cut changes nothing");
+  const same = enforcementFor(hex(1));
+  const additions: [string, Enforcement, (record: Enforcement) => boolean][] = [
+    ["a new target", { ...same, targets: [target, agentUid(2)] }, record => record.targets.join() === [target, agentUid(2)].join()],
+    ["a new superseded credential", { ...same, superseded: [credential(1), credential(2)] }, record => record.superseded.join() === [credential(1), credential(2)].join()],
+    ["a read narrowing", { ...same, readNarrowed: true }, record => record.readNarrowed],
+    ["a replace that is not held", { ...same, replace: false }, record => !record.replace],
+  ];
+  for (const [label, record, carried] of additions) {
+    const result = coalesceEnforcement(open, record);
+    assert.ok(carried(result), `${label} is carried`);
+    assert.deepEqual([result.step, result.ackAt, result.targetRevision, result.holders], ["revoke", null, "6", [hex(1)]], `${label} at an equal target restarts at revoke`);
+  }
+  assert.deepEqual(coalesceEnforcement(open, { ...same, holders: [hex(1)], targets: [target], superseded: [credential(1)] }), open, "control: a fully represented record returns the open one");
+  const bare = { ...open, replace: false };
+  assert.deepEqual(coalesceEnforcement(bare, same), bare, "control: a replace the open record does not hold adds nothing");
   assert.throws(() => coalesceEnforcement(open, enforcementFor(hex(2), "5", "5")), /policy-head/);
   assert.throws(() => coalesceEnforcement(open, { ...incoming, principal: { kind: "agent", id: agentUid(9) } }), /policy-head/);
   assert.deepEqual(coalesceEnforcement(undefined, incoming), incoming);
@@ -412,28 +498,84 @@ function dormancy() {
   assert.ok(/\bhead\.(owners|cut)\b/.test(readFileSync(dir + "channel-tag-policy-head.ts", "utf8")), "control: the builders do read them");
 }
 
+const MAX = Number.MAX_SAFE_INTEGER, WIDE = "9".repeat(20), widest = { kind: "agent", id: agentUid(1) } as const;
+const wideAgents = (n: number) => Array.from({ length: POLICY_HEAD_CAPS.list }, (_, i) => ({ kind: "agent", id: agentUid(100 + n * 8 + i) }) as const);
+const wideLifecycle = (n: number, i: number) => `l${n}x${i}`.padEnd(32, "x");
+const wideLifecycles = (n: number) => Array.from({ length: POLICY_HEAD_CAPS.list }, (_, i) => wideLifecycle(n, i));
+const wideRequest = (n: number) => `${"r".repeat(62)}${String(n).padStart(2, "0")}`;
+const channelOf = (length: number) => `${"a".repeat(length - 2)}.b`;
+
+function wideRule(n: number, nameLength: number): AccessRule {
+  return { ...ruleFor(n, channelOf(nameLength)), same: ["a", "b", "c", "d"].map(c => c.repeat(64)), author: { kind: "agent", agentUid: widest.id }, createdAt: MAX };
+}
+
+const wideEntry = (rule: AccessRule) => ({ rule, audit: { v: 1, seq: MAX, op: "write", writer: widest, at: MAX, before: null, after: rule } });
+
+const wideReceipt = (n: number, revision = WIDE) => ({ v: 1, caller: widest, requestId: wideRequest(n), inputDigest: hex(7, 64), target, ruleId: hex(n), revision,
+  changed: true, affected: MAX, reissued: MAX, lifecycles: wideLifecycles(n), decisionOnly: wideAgents(n), waitsFor: wideLifecycles(n + 50), at: MAX });
+
+function wideCut(nameLength: number) {
+  const caps = POLICY_HEAD_CAPS, count = (n: number) => Array.from({ length: n }, (_, i) => i + 1), each = <T>(n: number, make: (n: number) => [string, T]) => Object.fromEntries(count(n).map(make));
+  return {
+    rules: each(caps.rules, n => { const rule = wideRule(n, nameLength); return [rule.id, wideEntry(rule)]; }),
+    receipts: each(caps.receipts, n => [receiptKey(widest, wideRequest(n)), wideReceipt(n)]),
+    intents: each(caps.intents, n => { const rule = wideRule(100 + n, nameLength);
+      return [intentKey(rule.id), { v: 1, cutId: rule.id, attempt: "a".repeat(64), expiresAt: MAX, receiptKey: receiptKey(widest, wideRequest(20 + n)), baseRevision: WIDE,
+        change: { kind: "cut", rule }, principals: wideAgents(30 + n), reach: wideAgents(40 + n), at: MAX }]; }),
+    enforce: each(caps.enforce, n => [enforceKey(wideLifecycle(n, 0)), { v: 1, principal: widest, targetRevision: WIDE, enforcedRevision: WIDE,
+      holders: count(caps.list).map(i => hex(n * 8 + i)), targets: count(caps.list).map(i => agentUid(n * 8 + i)), superseded: count(caps.list).map(i => credential(n * 8 + i)),
+      replace: false, readNarrowed: false, ackAt: MAX, step: "complete" }]),
+    ends: each(caps.ends, n => [endKey(hex(n)), { v: 1, endId: hex(n), person: alice, baseRevision: "8".repeat(20), revision: WIDE, lifecycles: wideLifecycles(n),
+      decisionOnly: wideAgents(n + 60), waitsFor: wideLifecycles(n + 70), swept: false, at: MAX }]),
+    forbidWrite: true, started: true,
+  };
+}
+
 function fullHead(nameLength: number): RegistrationHead {
-  const caps = POLICY_HEAD_CAPS, name = `${"a".repeat(nameLength - 2)}.b`, count = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
-  const rules = Object.fromEntries(count(caps.rules).map(n => { const rule = ruleFor(n, name); return [rule.id, { rule, audit: auditFor(rule, n) }]; }));
-  const receipts = Object.fromEntries(count(caps.receipts).map(n => [receiptKey(aliceEntity, `req-${n}`), receiptFor(ruleFor(n, name), `req-${n}`, "6", caps.list)]));
-  const intents = Object.fromEntries(count(caps.intents).map(n => { const rule = ruleFor(100 + n, name); return [intentKey(rule.id), cutIntent(rule, `attempt-${n}`, `intent-${n}`)]; }));
-  const enforce = Object.fromEntries(count(caps.enforce).map(n => [enforceKey(lifecycle(n)), { ...enforcementFor(hex(n)), superseded: count(caps.list).map(credential) }]));
-  const ends = Object.fromEntries(count(caps.ends).map(n => [endKey(hex(n)), { ...endRecord(hex(n)), lifecycles: count(caps.list).map(lifecycle) }]));
-  const owners = Object.fromEntries(count(caps.owners).map(n => [ownerKey(personKey(n)), true]));
-  return headOf({ owners, cut: { rules, receipts, intents, enforce, ends } });
+  const owners = Object.fromEntries(Array.from({ length: POLICY_HEAD_CAPS.owners }, (_, i) => [ownerKey(personKey(i + 1)), true]));
+  return headOf({ policy: { v: 1, revision: WIDE, assignments: [] }, owners, cut: wideCut(nameLength) });
 }
 
 function sizeBound() {
-  const limits = { subject: "$KV.cotal_tag_operations_tagspace.entry.v1", maxMessageSize: 262_144, maxPayload: 1_048_576 };
+  const limits = { subject: "$KV.cotal_tag_operations_tagspace.entry.v1", maxMessageSize: 262_144, maxPayload: 1_048_576 }, caps = POLICY_HEAD_CAPS;
   const size = (head: RegistrationHead) => Buffer.byteLength(JSON.stringify(head));
-  const empty = size(headOf()), typical = size(fullHead(256)), widest = size(fullHead(4096));
+  const wide = fullHead(4096), empty = size(headOf()), narrow = size(fullHead(256)), widestSize = size(wide);
   const fits = (n: number) => tagRecordFits(limits, n, 300);
-  console.log(`HEAD-SIZE empty=${empty} full-caps-256-char-names=${typical} full-caps-4096-char-names=${widest} limit=${limits.maxMessageSize} `
-    + `fits(empty)=${fits(empty)} fits(256)=${fits(typical)} fits(4096)=${fits(widest)}`);
+  console.log(`HEAD-SIZE empty=${empty} full-caps-256-char-names=${narrow} full-caps-4096-char-names=${widestSize} limit=${limits.maxMessageSize} `
+    + `fits(empty)=${fits(empty)} fits(256)=${fits(narrow)} fits(4096)=${fits(widestSize)}`);
   assert.ok(fits(empty), "control: the empty head fits");
-  assert.ok(typical > empty);
-  assert.ok(fits(typical), "the head at every cap, with 256-character channel names, fits one record");
-  assert.equal(JSON.stringify(fullHead(256)), JSON.stringify(fullHead(256)), "the encoding is deterministic");
+  const state = cutOf(wide);
+  assert.deepEqual([state.rules, state.receipts, state.intents, state.enforce, state.ends, wide.owners].map(table => Object.keys(table ?? {}).length),
+    [caps.rules, caps.receipts, caps.intents, caps.enforce, caps.ends, caps.owners], "every table of the head under test holds its full count");
+  const copies = JSON.stringify(wide).split(channelOf(4096)).length - 1;
+  assert.equal(copies, 2 * caps.rules + caps.intents, "every rule holds its 4096-character channel in the rule and in the audit entry, and every intent holds one more");
+  assert.ok(widestSize > narrow && narrow > empty);
+  assert.ok(fits(widestSize), "the head at every count cap with 4096-character channels fits one record");
+  const headroom = 100_000;
+  assert.ok(limits.maxMessageSize - widestSize >= headroom, `the cut fields leave at least ${headroom} bytes of the record to the rest of the head`);
+  const extraRule = wideRule(caps.rules + 1, 4096);
+  assert.ok(refused({ ...baseObject, cut: { ...wideCut(4096), rules: { ...wideCut(4096).rules, [extraRule.id]: wideEntry(extraRule) } } }), "one rule past the count is refused");
+  assert.ok(refused({ ...baseObject, cut: { ...wideCut(4096), rules: { [hex(1)]: wideEntry(wideRule(1, 4097)) } } }), "a 4097-character channel is refused");
+  const withReceipt = (revision: string) => ({ ...baseObject, cut: { ...wideCut(4096), receipts: { [receiptKey(widest, wideRequest(1))]: wideReceipt(1, revision) } } });
+  assert.ok(!refused(withReceipt("9".repeat(20))), "control: a 20-digit revision in a record is read");
+  assert.ok(refused(withReceipt("9".repeat(21))), "a 21-digit revision in a record is refused");
+}
+
+function revisionBound() {
+  const rule = ruleFor(1), id = hex(5), edge = `1${"0".repeat(19)}`, over = `1${"0".repeat(20)}`, bound = /policy-head: .*at most 20 digits/;
+  const at = (revision: string, intents: Record<string, unknown> = {}) => cutHead({ ...emptyCut, intents }, { policy: { v: 1, revision, assignments: [] } });
+  const cutIntents = { [intentKey(rule.id)]: cutIntent(rule, "attempt-1", "req-1", edge) }, endIntents = { [intentKey(id)]: endIntent(id, "attempt-2", edge) };
+  const endInput = (base: string) => ({ attempt: "attempt-2", endId: id, baseRevision: base, end: endRecord(id, base, nextPolicyRevision(base)), enforcement: {} });
+  assert.equal(status(openIntent(at(edge), cutIntent(rule, "attempt-1", "req-1", edge))), "next", "control: openIntent at 20 digits");
+  assert.equal(revisionOf(landed(commitCut(at(edge, cutIntents), cutCommitInput(rule, "attempt-1", edge, "req-1")))), nextPolicyRevision(edge), "control: commitCut at 20 digits");
+  assert.equal(revisionOf(landed(commitMembershipEnd(at(edge, endIntents), endInput(edge)))), nextPolicyRevision(edge), "control: commitMembershipEnd at 20 digits");
+  assert.throws(() => openIntent(at(over), cutIntent(rule, "attempt-1", "req-1", edge)), bound, "openIntent at 21 digits");
+  assert.throws(() => commitCut(at(over, cutIntents), cutCommitInput(rule, "attempt-1", edge, "req-1")), bound, "commitCut at 21 digits");
+  assert.throws(() => commitMembershipEnd(at(over, endIntents), endInput(edge)), bound, "commitMembershipEnd at 21 digits");
+  assert.throws(() => commitCut(at(edge, cutIntents), cutCommitInput(rule, "attempt-1", over, "req-1")), bound, "a 21-digit base is refused");
+  const last = "9".repeat(20);
+  assert.throws(() => setOwner(at(last), alice), bound, "an append that would raise the revision to 21 digits is refused");
+  assert.equal(revisionOf(landed(setOwner(at(edge), alice))), nextPolicyRevision(edge), "control: the same append at 20 digits");
 }
 
 function revisionHelper() {
@@ -452,11 +594,15 @@ for (const [name, run] of [
   ["G1 an intent is closed", intentRecord],
   ["G1 an enforcement record is closed", enforcementRecord],
   ["G1 an end record is closed", endRecordCell],
-  ["An intent lands once per attempt and raises no revision", intentStep],
+  ["An intent is stored once per attempt: an exact repeat leaves the head unchanged and a changed one replaces it", intentStep],
   ["A cut commits its rule, audit entry, receipt and records at one revision", cutCommit],
   ["A membership end commits at one revision", membershipEnd],
+  ["A commit refuses an intent opened at an earlier revision", staleIntent],
+  ["A cut commit refuses a caller, receipt, rule author or audit writer that is not one identity", identityBinding],
+  ["A moved base restarts both commits before their bodies are read", baseBeforeBody],
+  ["A receipt key holds one intent", oneIntentPerKey],
   ["Enforcement evidence and completion", enforcementSteps],
-  ["Coalescing unions holders and restarts the run", coalescing],
+  ["Coalescing unions the whole incoming contribution and restarts the run; a fully represented one changes nothing", coalescing],
   ["Which appends raise the policy revision", revisionRules],
   ["G11 the started mark and the forbid marker are set, never cleared", markerFields],
   ["G2 owners is a sibling field keyed like members", ownersField],
@@ -464,10 +610,11 @@ for (const [name, run] of [
   ["G1 the log refuses a transition that changes owners or cut", logTransitions],
   ["G1 a genesis head carrying owners or cut is refused", genesis],
   ["No shipped module imports the builders or reads the new fields", dormancy],
-  ["The head at every count cap fits one record", sizeBound],
+  ["The head at every count cap with 4096-character channels fits one record, and one step past a bound is refused", sizeBound],
+  ["Cut records and builders refuse a policy revision of more than 20 digits", revisionBound],
   ["The one revision helper raises known pairs, beyond 2^53, and refuses a malformed revision", revisionHelper],
 ] as const) await cell(name, run);
 
 const total = suite.passed() + suite.failed();
-if (total !== 22) suite.check(`cell count: ran ${total}, expected 22`, false);
+if (total !== 27) suite.check(`cell count: ran ${total}, expected 27`, false);
 suite.finish();
