@@ -1,0 +1,415 @@
+// The dormant reads of the issuance fence and of pending links: the membership test, the open-intent and
+// enforcement lookup, and the pending-link arms. No broker and no store: every cell builds a head, a link
+// journal or an identity record directly, and each cell asserts its refusal beside the allowed read.
+import assert from "node:assert/strict";
+import type { AgentChainEntry, AgentChainRecord, AgentIdentityRecord } from "@cotal-ai/core";
+import { createSuite } from "@cotal-ai/smoke-kit";
+import type { AccessRule } from "../src/access-evaluator.js";
+import type { LinkJournal, LinkPlan } from "../src/agent-link-rows.js";
+import { decodeRegistrationHead, type RegistrationHead } from "../src/channel-tag-store.js";
+import { endKey, enforceKey, intentKey, ownerKey, receiptKey } from "../src/channel-tag-policy-head.js";
+import { classifyPendingLink, issuanceFenceRead, membershipBeforeBranch } from "../src/cut-fence-reads.js";
+
+type MembershipProfile = Parameters<typeof membershipBeforeBranch>[1];
+type FenceSubject = Parameters<typeof issuanceFenceRead>[1];
+type FenceRead = ReturnType<typeof issuanceFenceRead>;
+type PendingLinkRead = ReturnType<typeof classifyPendingLink>;
+type CommittedLink = Parameters<typeof classifyPendingLink>[0]["committed"];
+
+const suite = createSuite();
+const space = "fencespace";
+const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+
+function token(prefix: string, n: number): string {
+  let body = "", rest = n + 1000;
+  do { body = ALPHABET[rest % 32] + body; rest = Math.floor(rest / 32); } while (rest > 0);
+  return prefix + body.padStart(26, "a");
+}
+const personKey = (n: number): string => token("u_", n);
+const agentUid = (n: number): string => token("ag_", n);
+const hex = (n: number, width = 32): string => n.toString(16).padStart(width, "0");
+const lifecycle = (n: number): string => `lc${n}`.padEnd(26, "x");
+
+const M = personKey(1), N = personKey(2), P = personKey(3), Q = personKey(4), ALICE = personKey(5);
+const D = agentUid(1), T = agentUid(2), B = agentUid(3), A = agentUid(4), U = agentUid(5), X = agentUid(6);
+const X2 = agentUid(7), X4 = agentUid(8), X5 = agentUid(9), OTHER = agentUid(10);
+const agentEntry = (id: string): AgentChainEntry => ({ kind: "agent", id });
+const personEntry = (id: string): AgentChainEntry => ({ kind: "person", id });
+const chainOfD: AgentChainEntry[] = [agentEntry(T), agentEntry(B), agentEntry(A), personEntry(M)];
+
+const bare = { v: 1, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 5, agents: {}, registrations: {}, fence: 0, policyVersion: 1, incarnation: "incarnation" };
+const policy = { v: 1, revision: "5", assignments: [] };
+const emptyCut = { rules: {}, receipts: {}, intents: {}, enforce: {}, ends: {} };
+const bytes = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value));
+
+function decoded(value: unknown): RegistrationHead {
+  const snapshot = decodeRegistrationHead(bytes(value), space, 1);
+  if (snapshot === undefined) throw new Error("the fixture head does not decode");
+  return snapshot.head;
+}
+
+const interval = (person: string, value: string | null): [string, string | null] => [ownerKey(person), value];
+const membersOf = (...entries: [string, string | null][]): Record<string, string | null> => Object.fromEntries(entries);
+const cutOf = (extra: Record<string, unknown> = {}) => ({ ...emptyCut, ...extra });
+const headOf = (members: Record<string, string | null>, cut?: unknown): RegistrationHead =>
+  decoded({ ...bare, policy, members, ...(cut === undefined ? {} : { cut }) });
+const headWithoutRevision = (members: Record<string, string | null>, cut: unknown): RegistrationHead => decoded({ ...bare, members, cut });
+
+const activeMembers = membersOf(interval(M, "interval-m"), interval(N, "interval-n"), interval(P, "interval-p"), interval(Q, "interval-q"));
+const endedN = membersOf(interval(M, "interval-m"), interval(N, null), interval(P, "interval-p"), interval(Q, "interval-q"));
+const readmittedN = membersOf(interval(M, "interval-m"), interval(N, "interval-n2"), interval(P, "interval-p"), interval(Q, "interval-q"));
+const endedP = membersOf(interval(M, "interval-m"), interval(N, "interval-n"), interval(P, null), interval(Q, "interval-q"));
+
+function ruleFor(n: number): AccessRule {
+  return { v: 1, id: hex(n), who: { kind: "agent", id: T }, action: "read", which: { kind: "channel", id: "work.pay" }, effect: "may-not",
+    author: { kind: "person", id: ALICE }, authorOwner: ALICE, reach: "owner", spaceOwnerTags: false, createdAt: 1_700_000_000_000 };
+}
+const aliceEntity = { kind: "person", id: ALICE } as const;
+const agentRef = (id: string) => ({ kind: "agent", id });
+const personRef = (id: string) => ({ kind: "person", id });
+
+function openCut(n: number, reach: unknown[], base = "5"): [string, unknown] {
+  const rule = ruleFor(n);
+  return [intentKey(rule.id), { v: 1, cutId: rule.id, attempt: `attempt-${n}`, expiresAt: 1_700_000_100_000, receiptKey: receiptKey(aliceEntity, `req-${n}`),
+    baseRevision: base, change: { kind: "cut", rule }, principals: [], reach, at: 1_700_000_000_000 }];
+}
+function openEnd(n: number, person: string, reach: unknown[]): [string, unknown] {
+  return [intentKey(hex(n)), { v: 1, cutId: hex(n), attempt: `attempt-${n}`, expiresAt: 1_700_000_100_000, receiptKey: endKey(hex(n)), baseRevision: "5",
+    change: { kind: "end-membership", person }, principals: [], reach, at: 1_700_000_000_000 }];
+}
+const tableOf = (...pairs: [string, unknown][]): Record<string, unknown> => Object.fromEntries(pairs);
+
+function openRecord(n: number, principal: unknown): [string, unknown] {
+  return [enforceKey(lifecycle(n)), { v: 1, principal, targetRevision: "6", enforcedRevision: "5", holders: [hex(n)], targets: [T],
+    superseded: [`sha256-${hex(n, 64)}`], replace: true, readNarrowed: false, ackAt: null, step: "evict" }];
+}
+
+const pins = { rootId: "root1", identityRevision: 1, headRevision: 1, gateRevision: 1, rootRevision: 1 };
+type PlanOptions = { agent: string; owner: string; lifecycle: number; actor?: string; linkSeq?: number; startChain?: AgentChainEntry[] };
+
+function planOf(o: PlanOptions): LinkPlan {
+  const linkSeq = o.linkSeq ?? 1;
+  return {
+    space, agentUid: o.agent, operationId: `operation-${o.lifecycle}`, owner: o.owner, actor: o.actor ?? `alias${o.lifecycle}`, lifecycleUid: lifecycle(o.lifecycle),
+    authorization: { principalRef: "principal", requestDigest: hex(1, 64), proofDigest: hex(2, 64), kind: "owner" },
+    custody: { incarnation: "incarnation", custodianId: "custodian", managerInstance: "manager", originalDelegation: { kind: "independent" } },
+    expectedIdentityRevision: linkSeq === 1 ? 0 : 7, linkSeq, ...(o.startChain === undefined ? {} : { startChain: o.startChain }),
+  };
+}
+const bound = (plan: LinkPlan): LinkJournal => ({ ...plan, v: 1, stage: "bound", bindingRevision: 3 });
+const reserved = (plan: LinkPlan): LinkJournal => ({ ...plan, v: 1, stage: "reserved" });
+const prepared = (plan: LinkPlan): LinkJournal => ({ ...plan, v: 1, stage: "release-prepared", bindingRevision: 3, pins });
+
+type RecordOptions = { agent: string; owner: string; linkSeq: number; lifecycle: number; actor?: string; state?: "active" | "revoked"; linkedAt?: number };
+function recordOf(o: RecordOptions): AgentIdentityRecord {
+  const base = {
+    v: 1 as const, agentUid: o.agent, owner: o.owner, linkSeq: o.linkSeq, createdAt: 1000,
+    current: { lifecycleUid: lifecycle(o.lifecycle), actor: o.actor ?? `alias${o.lifecycle}`, linkedAt: o.linkedAt ?? 1000, via: "owner" as const },
+  };
+  return o.state === "revoked" ? { ...base, state: "revoked", revokedAt: 2000 } : { ...base, state: "active" };
+}
+const chainRecord = (agent: string, startChain: AgentChainEntry[]): AgentChainRecord => ({ v: 1, agentUid: agent, startChain });
+
+const member = (head: RegistrationHead, profile: MembershipProfile): string => {
+  const read = membershipBeforeBranch(head, profile);
+  return read.answer === "refused" ? read.why : read.answer;
+};
+const fence = (head: RegistrationHead, subject: FenceSubject): string => {
+  const read = issuanceFenceRead(head, subject);
+  return read.answer === "fenced" ? `fenced:${read.why}` : read.answer;
+};
+const pending = (input: { journal: LinkJournal; committed?: CommittedLink; record?: AgentIdentityRecord }): string => {
+  const read: PendingLinkRead = classifyPendingLink({ journal: input.journal, committed: input.committed, record: input.record });
+  return read.answer === "pending" ? `pending:${read.arm}` : `not-pending:${read.why}`;
+};
+function fencedRead(head: RegistrationHead, subject: FenceSubject): Extract<FenceRead, { answer: "fenced" }> {
+  const read = issuanceFenceRead(head, subject);
+  if (read.answer !== "fenced") throw new Error(`expected a fenced answer, got ${read.answer}`);
+  return read;
+}
+function byReach(head: RegistrationHead, subject: FenceSubject): Extract<FenceRead, { answer: "unfenced-by-reach" }> {
+  const read = issuanceFenceRead(head, subject);
+  if (read.answer !== "unfenced-by-reach") throw new Error(`expected unfenced-by-reach, got ${read.answer}`);
+  return read;
+}
+
+type Ck = { eq(label: string, actual: unknown, expected: unknown): void; ok(label: string, condition: boolean): void };
+async function cell(name: string, body: (ck: Ck) => void): Promise<void> {
+  let checked = 0;
+  const ck: Ck = {
+    eq(label, actual, expected) { checked++; assert.deepStrictEqual(actual, expected, label); },
+    ok(label, condition) { checked++; assert.ok(condition, label); },
+  };
+  try {
+    body(ck);
+    suite.check(`${name}: ${checked} assertions`, true);
+  } catch (error) {
+    suite.check(`${name}: failed after ${checked} assertions: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`, false);
+  }
+}
+
+const started = { started: true }, forbid = { forbidWrite: true };
+const sessionOf = (owner: string): MembershipProfile => ({ kind: "chat-session", row: { owner } });
+const personOf = (person: string): MembershipProfile => ({ kind: "person", person });
+const firstLinkOf = (owner: string): MembershipProfile => ({ kind: "pending-first-link", journal: { owner } });
+const recordedAgent = (owner: string): MembershipProfile => ({ kind: "agent", record: { owner } });
+
+function gateCell(ck: Ck) {
+  const gated = [["started only", headOf(endedN, cutOf(started))], ["forbidWrite only", headOf(endedN, cutOf(forbid))], ["both marks", headOf(endedN, cutOf({ ...started, ...forbid }))]] as const;
+  for (const [label, head] of gated) {
+    ck.eq(`${label}: an ended member is refused, so a person away cannot mint a root`, member(head, personOf(N)), "ended");
+    ck.eq(`${label}: an active member is admitted`, member(head, personOf(M)), "admitted");
+  }
+  for (const [label, head] of [["a cut with neither mark", headOf(endedN, cutOf())], ["no cut field", headOf(endedN)]] as const) {
+    ck.eq(`${label}: no membership is read for an ended member`, member(head, personOf(N)), "not-applicable");
+    ck.eq(`${label}: no membership is read for an active member`, member(head, personOf(M)), "not-applicable");
+  }
+}
+
+function reasonsCell(ck: Ck) {
+  const head = headOf(membersOf(interval(M, "interval-m"), interval(N, null), interval(P, "")), cutOf(started));
+  const refusals = [
+    ["an ended membership", personOf(N), "ended"], ["a key with no recorded membership", personOf(Q), "unrecorded"],
+    ["an upper-case key, which is never lowered", personOf(M.toUpperCase()), "malformed-key"], ["a padded key, which is never trimmed", personOf(` ${M}`), "malformed-key"],
+    ["an empty interval, which names no active membership", personOf(P), "unusable-record"],
+  ] as const;
+  const reasons = new Set<string>();
+  for (const [label, profile, why] of refusals) {
+    const read = membershipBeforeBranch(head, profile);
+    ck.eq(`${label} is refused with its own reason`, read.answer === "refused" ? read.why : read.answer, why);
+    if (read.answer === "refused") reasons.add(read.reason);
+  }
+  ck.eq("the four refusal kinds carry four different reasons", reasons.size, 4);
+  ck.eq("control: an active member is admitted", member(head, personOf(M)), "admitted");
+  ck.eq("control: the ended member is admitted once readmitted", member(headOf(readmittedN, cutOf(started)), personOf(N)), "admitted");
+}
+
+function agentProfilesCell(ck: Ck) {
+  const head = headOf(endedN, cutOf(started));
+  ck.eq("an agent with no identity record is judged on its journal owner: an ended owner is refused", member(head, firstLinkOf(N)), "ended");
+  ck.eq("control: the same agent under a member owner is admitted", member(head, firstLinkOf(M)), "admitted");
+  ck.eq("an agent with an identity record is judged on the record's owner: an ended owner is refused", member(head, recordedAgent(N)), "ended");
+  ck.eq("control: a member owner on the record is admitted", member(head, recordedAgent(M)), "admitted");
+  ck.eq("a journal owner outside the person grammar is refused, never sanitized", member(head, firstLinkOf(N.toUpperCase())), "malformed-key");
+}
+
+function cell78(ck: Ck) {
+  ck.eq("cell 78: P's membership ended, so P's exchange is refused", member(headOf(endedP, cutOf(started)), personOf(P)), "ended");
+  ck.eq("cell 78: P readmitted under the same key is admitted", member(headOf(activeMembers, cutOf(started)), personOf(P)), "admitted");
+  ck.eq("cell 78 control: Q, whose membership does not end, is admitted while P is ended", member(headOf(endedP, cutOf(started)), personOf(Q)), "admitted");
+}
+
+function cell82run3(ck: Ck) {
+  const away = headOf(endedN, cutOf(started)), back = headOf(readmittedN, cutOf(started));
+  const profiles = [["N", personOf(N)], ["X on its first link with no identity record", firstLinkOf(N)], ["N's chat session", sessionOf(N)]] as const;
+  for (const [label, profile] of profiles) ck.eq(`cell 82 run 3: ${label} is refused by the membership check while N is ended`, member(away, profile), "ended");
+  for (const [label, profile] of profiles) ck.eq(`cell 82 run 3: ${label} is admitted after readmission`, member(back, profile), "admitted");
+  ck.eq("cell 82 run 3 control: member M is admitted in the same space", member(away, personOf(M)), "admitted");
+}
+
+function cell82run7(ck: Ck) {
+  const away = headOf(endedN, cutOf(started));
+  ck.eq("cell 82 run 7: C_N, with a pending row and a reserved uid, is refused after N's end", member(away, sessionOf(N)), "ended");
+  ck.eq("cell 82 run 7 control: a member's session in the same state is admitted", member(away, sessionOf(M)), "admitted");
+  ck.eq("cell 82 run 7: C_N is admitted once N is readmitted", member(headOf(readmittedN, cutOf(started)), sessionOf(N)), "admitted");
+}
+
+function cell82run9(ck: Ck) {
+  const open = headOf(activeMembers, cutOf({ ...started, intents: tableOf(openEnd(70, N, [personRef(N)])) }));
+  const committed = headOf(endedN, cutOf(started));
+  const key = intentKey(hex(70));
+  ck.eq("cell 82 run 9: while the end's intent is open, N's membership still admits", member(open, personOf(N)), "admitted");
+  ck.eq("cell 82 run 9: the open intent fences N's release", fence(open, { kind: "person", person: N }), "fenced:reached");
+  ck.eq("cell 82 run 9: the fence names the end's intent", fencedRead(open, { kind: "person", person: N }).intents, [key]);
+  ck.eq("cell 82 run 9: after the end commits, N's membership is refused", member(committed, personOf(N)), "ended");
+  ck.eq("cell 82 run 9 control: a member's open passes the membership test", member(committed, personOf(M)), "admitted");
+  ck.eq("cell 82 run 9 control: a member's open is clear once the intent is gone", fence(committed, { kind: "person", person: M }), "clear");
+  ck.eq("cell 82 run 9 control: the open intent reaches only N, so a member's release still owes the result check", fence(open, { kind: "person", person: M }), "unfenced-by-reach");
+}
+
+function cell82run14(ck: Ck) {
+  const before = headOf(activeMembers, cutOf(started)), after = headOf(endedN, cutOf(started));
+  const paths = (owner: string) => [
+    ["(a) chat session open", sessionOf(owner)], ["(b) exchange on an unstamped head", personOf(owner)], ["(c) exchange on a revoked-head", personOf(owner)],
+    ["(d) agent on its first link", firstLinkOf(owner)], ["(e) recorded agent on a pending later link", recordedAgent(owner)],
+  ] as const;
+  for (const [label, profile] of paths(N)) ck.eq(`cell 82 run 14 ${label}: passes its membership test before the end`, member(before, profile), "admitted");
+  for (const [label, profile] of paths(N)) ck.eq(`cell 82 run 14 ${label}: is refused after the end, so no active root is minted`, member(after, profile), "ended");
+  const x2 = bound(planOf({ agent: X2, owner: N, lifecycle: 82, linkSeq: 1 }));
+  const x4 = bound(planOf({ agent: X4, owner: N, lifecycle: 84, linkSeq: 2 }));
+  ck.eq("cell 82 run 14 (d): X2, whose identity record is absent, is arm (a)", pending({ journal: x2 }), "pending:a");
+  ck.eq("cell 82 run 14 (e): X4, whose record names its earlier link, is arm (c)", pending({ journal: x4, record: recordOf({ agent: X4, owner: N, linkSeq: 1, lifecycle: 83 }) }), "pending:c");
+  for (const [label, profile] of paths(M)) ck.eq(`cell 82 run 14 control ${label} of member M: admitted after N's end`, member(after, profile), "admitted");
+}
+
+function cell82run22(ck: Ck) {
+  const l2 = bound(planOf({ agent: X, owner: N, lifecycle: 22, actor: "alias2", linkSeq: 2 }));
+  const l1 = bound(planOf({ agent: X, owner: N, lifecycle: 21, actor: "alias1", linkSeq: 1 }));
+  const l1Record = recordOf({ agent: X, owner: N, linkSeq: 1, lifecycle: 21, actor: "alias1" });
+  const subject: FenceSubject = { kind: "pending-later-link", journal: l2, chain: chainRecord(X, [personEntry(N)]) };
+  ck.eq("cell 82 run 22: L2, whose record still names L1, is a pending link by arm (c)", pending({ journal: l2, record: l1Record }), "pending:c");
+  ck.eq("cell 82 run 22: L1, the committed link, is not pending", pending({ journal: l1, committed: { agentUid: X, linkSeq: 1 }, record: l1Record }), "not-pending:committed");
+  ck.eq("cell 82 run 22: the cut's intent fences X on L2", fence(headOf(activeMembers, cutOf({ ...started, intents: tableOf(openCut(22, [agentRef(X)])) })), subject), "fenced:reached");
+  ck.eq("cell 82 run 22 control: without the cut, X is clear", fence(headOf(activeMembers), subject), "clear");
+}
+
+function cell82run24(ck: Ck) {
+  const x5 = bound(planOf({ agent: X5, owner: N, lifecycle: 24, actor: "alias24", linkSeq: 1 }));
+  const written = recordOf({ agent: X5, owner: N, linkSeq: 1, lifecycle: 24, actor: "alias24" });
+  ck.eq("cell 82 run 24: X5 is refused while N is retired", member(headOf(endedN, cutOf(started)), firstLinkOf(N)), "ended");
+  ck.eq("cell 82 run 24: X5 is admitted after N's readmission", member(headOf(readmittedN, cutOf(started)), firstLinkOf(N)), "admitted");
+  ck.eq("cell 82 run 24: the record naming this lifecycle at linkSeq 1 makes X5 a pending link by arm (b)", pending({ journal: x5, record: written }), "pending:b-first-link");
+  ck.eq("cell 82 run 24 control, run 14 (d): with the record absent the same journal is arm (a)", pending({ journal: x5 }), "pending:a");
+}
+
+function cell46run2(ck: Ck) {
+  const d = bound(planOf({ agent: D, owner: M, lifecycle: 46, linkSeq: 1, startChain: chainOfD }));
+  const subject: FenceSubject = { kind: "pending-first-link", journal: d };
+  const open = headOf(activeMembers, cutOf({ ...started, intents: tableOf(openCut(46, [agentRef(T)])) }));
+  ck.eq("cell 46 run 2: T in the open intent's reach fences T's descendant D on its first link", fence(open, subject), "fenced:reached");
+  ck.eq("cell 46 run 2: the fence names the cut's intent", fencedRead(open, subject).intents, [intentKey(ruleFor(46).id)]);
+  ck.eq("cell 46 run 2: D has no identity record, so it is arm (a)", pending({ journal: d }), "pending:a");
+  ck.eq("cell 46 run 2 control: a member's agent with no cut and no seam is clear", fence(headOf(activeMembers), { kind: "pending-first-link", journal: planOf({ agent: U, owner: M, lifecycle: 47 }) }), "clear");
+}
+
+function chainCell(ck: Ck) {
+  const open = headOf(activeMembers, cutOf({ ...started, intents: tableOf(openCut(46, [agentRef(T)])) }));
+  const later = bound(planOf({ agent: D, owner: M, lifecycle: 48, linkSeq: 2 }));
+  const asRecorded = (chain: AgentChainRecord): FenceSubject => ({ kind: "agent", record: { agentUid: D }, chain });
+  const asLater = (chain: AgentChainRecord): FenceSubject => ({ kind: "pending-later-link", journal: later, chain });
+  ck.eq("an intent that reaches only T fences D through D's chain record", fence(open, asRecorded(chainRecord(D, chainOfD))), "fenced:reached");
+  ck.eq("a chain record naming another agent is fenced for the mismatch, not clear", fence(open, asRecorded(chainRecord(U, chainOfD))), "fenced:chain-mismatch");
+  ck.eq("control: a chain record that records no starter leaves the intent unreached, so only the result check is owed", fence(open, asRecorded(chainRecord(D, []))), "unfenced-by-reach");
+  ck.eq("a pending later link fences through its chain record", fence(open, asLater(chainRecord(D, chainOfD))), "fenced:reached");
+  ck.eq("a pending later link with another agent's chain record is fenced for the mismatch", fence(open, asLater(chainRecord(U, chainOfD))), "fenced:chain-mismatch");
+  ck.eq("control: a pending first link that records no chain is not reached by T", fence(open, { kind: "pending-first-link", journal: planOf({ agent: D, owner: M, lifecycle: 49 }) }), "unfenced-by-reach");
+  ck.eq("a mismatched chain record is fenced even where the head holds no intent", fence(headOf(activeMembers), asRecorded(chainRecord(U, chainOfD))), "fenced:chain-mismatch");
+  ck.eq("control: the matching chain record on that head is clear", fence(headOf(activeMembers), asRecorded(chainRecord(D, chainOfD))), "clear");
+}
+
+function cell46run3(ck: Ck) {
+  const l1 = planOf({ agent: D, owner: M, lifecycle: 31, actor: "alias1", linkSeq: 1 });
+  const l2 = bound(planOf({ agent: D, owner: M, lifecycle: 32, actor: "alias2", linkSeq: 2 }));
+  const recordOfL1 = recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 31, actor: "alias1" });
+  ck.eq("cell 46 run 3: D on a later link L2, whose record still names L1, is arm (c)", pending({ journal: l2, record: recordOfL1 }), "pending:c");
+  ck.eq("cell 46 run 3 variant: D on its first link with no identity record is arm (a)", pending({ journal: bound(planOf({ agent: D, owner: M, lifecycle: 33, linkSeq: 1 })) }), "pending:a");
+  ck.eq("cell 46 run 3: the committed earlier link L1 is not pending", pending({ journal: bound(l1), committed: { agentUid: D, linkSeq: 1 }, record: recordOfL1 }), "not-pending:committed");
+  ck.eq("cell 46 run 3 control: a member's agent with no cut is clear", fence(headOf(activeMembers), { kind: "pending-later-link", journal: l2, chain: chainRecord(D, chainOfD) }), "clear");
+}
+
+function committedCell(ck: Ck) {
+  const l2 = bound(planOf({ agent: D, owner: M, lifecycle: 32, linkSeq: 2 }));
+  const record = recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 31 });
+  ck.eq("control: the committed answer for this journal's agent and link counts", pending({ journal: l2, committed: { agentUid: D, linkSeq: 2 }, record }), "not-pending:committed");
+  ck.eq("another agent's committed answer is not this journal's commit", pending({ journal: l2, committed: { agentUid: U, linkSeq: 2 }, record }), "not-pending:committed-elsewhere");
+  ck.eq("another link's committed answer is not this journal's commit", pending({ journal: l2, committed: { agentUid: D, linkSeq: 1 }, record }), "not-pending:committed-elsewhere");
+  ck.eq("control: with no committed answer the same journal is pending by arm (c)", pending({ journal: l2, record }), "pending:c");
+}
+
+function cell46runs4and5(ck: Ck) {
+  const first = planOf({ agent: D, owner: M, lifecycle: 41, linkSeq: 1 });
+  const later = planOf({ agent: D, owner: M, lifecycle: 42, linkSeq: 2 });
+  const recordOfL1 = recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 40 });
+  ck.eq("cell 46 run 4: a first link that wrote release-prepared is not pending", pending({ journal: prepared(first) }), "not-pending:release-prepared");
+  ck.eq("cell 46 run 4 control: the same journal at bound is arm (a)", pending({ journal: bound(first) }), "pending:a");
+  ck.eq("cell 46 run 5: a later link that wrote release-prepared is not pending", pending({ journal: prepared(later), record: recordOfL1 }), "not-pending:release-prepared");
+  ck.eq("cell 46 run 5 control: the same journal at bound is arm (c)", pending({ journal: bound(later), record: recordOfL1 }), "pending:c");
+}
+
+function cell46run6(ck: Ck) {
+  const l1 = bound(planOf({ agent: D, owner: M, lifecycle: 61, actor: "alias1", linkSeq: 1 }));
+  const l2 = bound(planOf({ agent: D, owner: M, lifecycle: 62, actor: "alias2", linkSeq: 2 }));
+  const relinked = recordOf({ agent: D, owner: M, linkSeq: 2, lifecycle: 62, actor: "alias2" });
+  ck.eq("cell 46 run 6: D's earlier link L1, after the relink committed, is not pending", pending({ journal: l1, record: relinked }), "not-pending:earlier-link");
+  ck.eq("cell 46 run 6: a bound lifecycle whose identity record is revoked is not pending",
+    pending({ journal: l2, record: recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 61, state: "revoked" }) }), "not-pending:revoked");
+  ck.eq("cell 46 run 6 control, run 3: L2 over the record of L1 is arm (c)", pending({ journal: l2, record: recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 61 }) }), "pending:c");
+}
+
+function cell80run2(ck: Ck) {
+  const withRecord = headOf(activeMembers, cutOf({ ...started, enforce: tableOf(openRecord(80, personRef(P))) }));
+  const removed = headOf(activeMembers, cutOf(started));
+  const session = (owner: string): FenceSubject => ({ kind: "chat-session", row: { owner } });
+  const read = fencedRead(withRecord, session(P));
+  ck.eq("cell 80 run 2: P's chat session is fenced by P's open record on another lifecycle", fence(withRecord, session(P)), "fenced:reached");
+  ck.eq("cell 80 run 2: the fence names the record's row", read.enforcements, [enforceKey(lifecycle(80))]);
+  ck.eq("cell 80 run 2: no intent is named, for none is open", read.intents, []);
+  ck.eq("cell 80 run 2: P's own exchange is fenced by the same record", fence(withRecord, { kind: "person", person: P }), "fenced:reached");
+  ck.eq("cell 80 run 2: once the record is removed the session is clear", fence(removed, session(P)), "clear");
+  ck.eq("cell 80 run 2 control: Q's session is clear while P's record is open", fence(withRecord, session(Q)), "clear");
+}
+
+function answersCell(ck: Ck) {
+  const d = planOf({ agent: D, owner: M, lifecycle: 46, linkSeq: 1, startChain: chainOfD });
+  const subject: FenceSubject = { kind: "pending-first-link", journal: d };
+  const [key] = openCut(46, [agentRef(T)]);
+  const reached = headOf(activeMembers, cutOf({ ...started, intents: tableOf(openCut(46, [agentRef(T)])) }));
+  const aside = headOf(activeMembers, cutOf({ ...started, intents: tableOf(openCut(46, [agentRef(U)])) }));
+  ck.eq("cell 46 run 2's head fences D", fence(reached, subject), "fenced:reached");
+  const open = byReach(aside, subject);
+  ck.eq("an open intent that reaches neither D nor its chain gives unfenced-by-reach", open.answer, "unfenced-by-reach");
+  ck.eq("unfenced-by-reach carries the head's policy revision, which the caller compares with each intent's base", open.revision, "5");
+  ck.eq("unfenced-by-reach lists the open intent under the key the head stores it by", open.open.map(row => row.key), [key]);
+  ck.eq("unfenced-by-reach carries the intent's base revision, so the caller can form its new revision", open.open.map(row => row.intent.baseRevision), ["5"]);
+  ck.eq("a head with no intent and no record is clear", fence(headOf(activeMembers, cutOf(started)), subject), "clear");
+  ck.eq("an intent opened at an earlier revision still fences, for this read lifts nothing", fence(headOf(activeMembers, cutOf({ ...started, intents: tableOf(openCut(46, [agentRef(T)], "4")) })), subject), "fenced:reached");
+  ck.eq("a principal outside its grammar is fenced, not clear", fence(aside, { kind: "person", person: M.toUpperCase() }), "fenced:unreadable-subject");
+  ck.eq("control: a well-formed person on the same head owes only the result check", fence(aside, { kind: "person", person: M }), "unfenced-by-reach");
+  ck.eq("an open intent under a head with no policy revision is fenced, since no base can be compared", fence(headWithoutRevision(activeMembers, cutOf({ ...started, intents: tableOf(openCut(46, [agentRef(U)])) })), subject), "fenced:no-revision");
+}
+
+function arms(ck: Ck) {
+  const first = planOf({ agent: D, owner: M, lifecycle: 71, actor: "alias71", linkSeq: 1 });
+  const later = planOf({ agent: D, owner: M, lifecycle: 72, actor: "alias72", linkSeq: 2 });
+  const own = (plan: LinkPlan, linkSeq: number) => recordOf({ agent: D, owner: M, linkSeq, lifecycle: plan === first ? 71 : 72, actor: plan === first ? "alias71" : "alias72" });
+  const earlier = recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 70, actor: "alias70" });
+  const cases = [
+    ["a", first, undefined, "pending:a"], ["b first link", first, own(first, 1), "pending:b-first-link"],
+    ["b later link", later, own(later, 2), "pending:b-later-link"], ["c", later, earlier, "pending:c"],
+  ] as const;
+  for (const [name, plan, record, expected] of cases) {
+    ck.eq(`arm ${name}: pending at bound`, pending({ journal: bound(plan), record }), expected);
+    ck.eq(`arm ${name}: the same journal at reserved is not pending`, pending({ journal: reserved(plan), record }), "not-pending:reserved");
+    ck.eq(`arm ${name}: the same journal at release-prepared is not pending`, pending({ journal: prepared(plan), record }), "not-pending:release-prepared");
+  }
+  const third = planOf({ agent: D, owner: M, lifecycle: 73, actor: "alias73", linkSeq: 3 });
+  const refusals = [
+    ["an earlier link: the record is of a later link", first, recordOf({ agent: D, owner: M, linkSeq: 2, lifecycle: 70 }), "earlier-link"],
+    ["a first-link record that is not this journal's: written at another time", first, recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 71, actor: "alias71", linkedAt: 1500 }), "first-link-refused"],
+    ["a first-link record of another lifecycle", first, recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 70 }), "first-link-refused"],
+    ["a record naming this lifecycle at another linkSeq", third, recordOf({ agent: D, owner: M, linkSeq: 2, lifecycle: 73, actor: "alias73" }), "record-refused"],
+    ["a record naming this lifecycle under another actor", later, recordOf({ agent: D, owner: M, linkSeq: 2, lifecycle: 72, actor: "other" }), "record-refused"],
+    ["a record of another permanent ID", later, recordOf({ agent: OTHER, owner: M, linkSeq: 1, lifecycle: 70 }), "another-agent"],
+    ["a later link with no record", later, undefined, "record-refused"],
+    ["a record owned by another person", later, recordOf({ agent: D, owner: N, linkSeq: 1, lifecycle: 70 }), "record-refused"],
+    ["a revoked record", later, recordOf({ agent: D, owner: M, linkSeq: 1, lifecycle: 70, state: "revoked" }), "revoked"],
+    ["a record at the journal's linkSeq under another lifecycle", later, recordOf({ agent: D, owner: M, linkSeq: 2, lifecycle: 70 }), "record-refused"],
+  ] as const;
+  for (const [label, plan, record, why] of refusals) ck.eq(`${label} is not pending`, pending({ journal: bound(plan), record }), `not-pending:${why}`);
+}
+
+for (const [name, run] of [
+  ["membership: the gate applies once a start or forbid mark is set, and reads nothing without one", gateCell],
+  ["membership: each refusal kind names its own failure, beside the admitted reads", reasonsCell],
+  ["membership: an agent is judged on its record's owner, or on its journal owner when it has no record", agentProfilesCell],
+  ["cell 78: an ended member is refused and admitted after readmission", cell78],
+  ["cell 82 run 3: N, its first-link agent and its chat session are refused while ended", cell82run3],
+  ["cell 82 run 7: a chat session with a pending row is refused after the end", cell82run7],
+  ["cell 82 run 9: an open intent fences, then the committed end refuses", cell82run9],
+  ["cell 82 run 14: each of five paths is admitted before the end and refused after", cell82run14],
+  ["cell 82 run 22: a later link under a new alias is pending by arm (c) and fenced by the cut", cell82run22],
+  ["cell 82 run 24: a first link whose record names it is arm (b), refused while its owner is ended", cell82run24],
+  ["cell 46 run 2: a descendant on its first link is fenced through its chain", cell46run2],
+  ["a subject's chain comes from its chain record, and a mismatched record is fenced", chainCell],
+  ["cell 46 run 3: a later link over its earlier record, and a first link with no record", cell46run3],
+  ["a committed answer counts only for the journal it describes", committedCell],
+  ["cell 46 runs 4 and 5: a link that prepared its release is not pending", cell46runs4and5],
+  ["cell 46 run 6: an earlier link and a revoked record are not pending", cell46run6],
+  ["cell 80 run 2: an open enforcement record fences the principal's session", cell80run2],
+  ["the lookup's three answers, and the edges that fail closed", answersCell],
+  ["each pending arm at bound, and each refusal beside them", arms],
+] as const) await cell(name, run);
+
+const total = suite.passed() + suite.failed();
+if (total !== 19) suite.check(`cell count: ran ${total}, expected 19`, false);
+suite.finish();
