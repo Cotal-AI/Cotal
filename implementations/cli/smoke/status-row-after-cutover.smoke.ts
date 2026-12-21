@@ -14,10 +14,15 @@
  * under the service controller, and a stand-in legacy Manager then registers against that broker
  * with the auth `up` wrote. The replacement Manager the cut starts is a real one.
  *
- * THE CONTROLS ARE IN THE CELL. Before the cut it reads both surfaces and the delivery record, so a
- * green cell cannot come from a stack whose responder never bound, and it requires the journal's
- * delivery member to be observed running on the recorded daemon, which is the branch under test: a
- * folder without one takes the plain local-process path and is not what this cell grades.
+ * THE CONTROLS ARE IN EACH CELL. Before the cut the first cell reads both surfaces and the delivery
+ * record, so a green cell cannot come from a stack whose responder never bound, and it requires the
+ * journal's delivery member to be observed running on the recorded daemon, which is the branch under
+ * test: a folder without one takes the plain local-process path and is not what this cell grades.
+ *
+ * THE SECOND CELL covers the one state where that branch refuses: a journal member whose instance
+ * runs and whose definition record is gone. Handling it as plain local state would stop the daemon
+ * and leave an unrecorded one in its place, which is the disagreement the first cell grades, so the
+ * cut stops nothing and the agent host stays on its release.
  *
  * Usage: pnpm exec tsx implementations/cli/smoke/status-row-after-cutover.smoke.ts
  */
@@ -72,13 +77,15 @@ import {
   MANAGER_PIDFILE,
   writePidPair,
 } from "@cotal-ai/workspace";
-import type { LocalLegacyCutoverSeat } from "../src/commands/update-legacy-cutover.js";
+import { legacyStayLine, type LocalLegacyCutoverSeat } from "../src/commands/update-legacy-cutover.js";
 import { stopLocalProcess } from "../src/lib/local-process-stop.js";
 import { MANAGER_PROCESS } from "../src/lib/manager-proc.js";
+import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../src/lib/service-definitions.js";
 import { instanceProjection, serviceInstances } from "../src/lib/service-instances.js";
 import { readStackJournal, STACK_DEFINITION } from "../src/lib/stack-journal.js";
 
 const SPACE = "cut_row_obs";
+const DEF_SPACE = "cut_row_nodef";
 const SOURCE_VERSION = "0.205.1";
 /** The replacement daemon takes shard 0 over from the one the fence stopped, and that handover can
  *  wait out the stopped holder's lease. Three lease lifetimes, polled at five seconds. */
@@ -420,6 +427,18 @@ function rowReadsBound(row: string | null): boolean {
   return row !== null && !row.includes("NOT BOUND") && /\bbound\b/.test(row);
 }
 
+/** The local record stores key off `COTAL_HOME`, so every read of them runs under the fixture's. */
+function withCotalHome<T>(cotalHome: string, read: () => T): T {
+  const prevHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = cotalHome;
+  try {
+    return read();
+  } finally {
+    if (prevHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = prevHome;
+  }
+}
+
 interface DeliveryRecordFacts {
   readonly memberPresent: boolean;
   readonly observedProcess: string;
@@ -430,9 +449,7 @@ interface DeliveryRecordFacts {
 /** What the stack records say about the delivery member, as the bare-status responder reader asks
  *  them. Field names and states only: nothing here reads `lifecycle.json` or `auth.json`. */
 function deliveryRecordFacts(ws: string, cotalHome: string, space: string): DeliveryRecordFacts {
-  const prevHome = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = cotalHome;
-  try {
+  return withCotalHome(cotalHome, () => {
     const journal = readStackJournal(ws)?.journal;
     const instanceId = journal?.space === space ? journal.members.find((row) => row.role === "delivery")?.instanceId : undefined;
     if (!instanceId) return { memberPresent: false, observedProcess: "no-member", recordedState: "no-member", instancePid: null };
@@ -440,10 +457,25 @@ function deliveryRecordFacts(ws: string, cotalHome: string, space: string): Deli
     if (!row) return { memberPresent: true, observedProcess: "no-instance", recordedState: "no-instance", instancePid: null };
     const projection = instanceProjection(row);
     return { memberPresent: true, observedProcess: projection.observedProcess, recordedState: projection.recordedState, instancePid: projection.pid };
-  } finally {
-    if (prevHome === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = prevHome;
-  }
+  });
+}
+
+function servingRow(block: string[] | null): boolean {
+  return block !== null && /^ {2}delivery\s+serving\b/.test(block[0]!);
+}
+
+function makeSeat(label: string): LocalLegacyCutoverSeat {
+  const uid = createHash("sha256").update(`${label}-${randomUUID()}`).digest("hex").slice(0, 26);
+  return { name: "seat_alpha", principal: "local.seat_alpha", lifecycleUid: uid, sessionId: `ses_${uid.slice(0, 16)}`, connector: "codex" };
+}
+
+function distCliPath(): string {
+  return join(resolve(dirname(fileURLToPath(import.meta.url)), "../../.."), "bin", "dist", "cotal.js");
+}
+
+function cliStatusText(distCli: string, cwd: string, env: NodeJS.ProcessEnv, space: string, args: readonly string[]): Promise<string> {
+  return runCliAsync([distCli, "status", ...args, "--space", space], { cwd, env, timeoutMs: 60_000 })
+    .then((r) => `${r.stdout}\n${r.stderr}`);
 }
 
 function factsDetail(label: string, facts: DeliveryRecordFacts): string {
@@ -454,18 +486,10 @@ function oneLine(text: string | null, max: number): string {
   return text === null ? "absent" : text.trim().replace(/\s+/g, " ").slice(0, max);
 }
 
-async function runCell(scratchRoot: string, sharedXdgHome: string): Promise<void> {
+async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promise<void> {
   const name = "cut-keeps-the-delivery-record-on-the-serving-daemon";
-  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-  const distCli = join(repoRoot, "bin", "dist", "cotal.js");
-  const uid = createHash("sha256").update(`row-seat-${randomUUID()}`).digest("hex").slice(0, 26);
-  const seat: LocalLegacyCutoverSeat = {
-    name: "seat_alpha",
-    principal: "local.seat_alpha",
-    lifecycleUid: uid,
-    sessionId: `ses_${uid.slice(0, 16)}`,
-    connector: "codex",
-  };
+  const distCli = distCliPath();
+  const seat = makeSeat("row-seat");
 
   let live: ControllerStackFixture;
   try {
@@ -476,11 +500,7 @@ async function runCell(scratchRoot: string, sharedXdgHome: string): Promise<void
   }
 
   const env = sandboxedCliEnv(live.cotalHome, sharedXdgHome);
-  const statusText = async (args: readonly string[]): Promise<string> => {
-    const r = await runCliAsync([distCli, "status", ...args, "--space", SPACE], { cwd: live.ws, env, timeoutMs: 60_000 });
-    return `${r.stdout}\n${r.stderr}`;
-  };
-  const servingRow = (block: string[] | null): boolean => block !== null && /^ {2}delivery\s+serving\b/.test(block[0]!);
+  const statusText = (args: readonly string[]): Promise<string> => cliStatusText(distCli, live.ws, env, SPACE, args);
 
   try {
     // THE CONTROLS, in the cell: both surfaces agree before the cut, and the branch under test is
@@ -549,13 +569,97 @@ async function runCell(scratchRoot: string, sharedXdgHome: string): Promise<void
   }
 }
 
+/** A running delivery member whose definition record is gone refuses the cut before it stops
+ *  anything, rather than handling a daemon the journal says the controller owns as plain local
+ *  state. The state is built through the definition store's own commit, the call `cotal up` uses to
+ *  retire a definition, and the record goes back before the stack is stopped so the controller can
+ *  stop its own member. */
+async function runMissingDefinitionCell(scratchRoot: string, sharedXdgHome: string): Promise<void> {
+  const name = "cut-refuses-a-running-delivery-member-without-its-definition";
+  const distCli = distCliPath();
+  const seat = makeSeat("nodef-seat");
+
+  let live: ControllerStackFixture;
+  try {
+    live = await openControllerStack(scratchRoot, "nodef-stack", DEF_SPACE, [{ ...seat, status: "idle" }], distCli, sharedXdgHome);
+  } catch (error) {
+    record(name, false, `fixture-stack-did-not-come-up:${oneLine(error instanceof Error ? error.message : String(error), 200)}`);
+    return;
+  }
+
+  const env = sandboxedCliEnv(live.cotalHome, sharedXdgHome);
+  const readDefinition = (): ServiceDefinitionSnapshot | undefined =>
+    withCotalHome(live.cotalHome, () => serviceDefinitionStore(DEF_SPACE).read(STACK_DEFINITION.delivery));
+  let saved: ServiceDefinitionSnapshot | undefined;
+
+  try {
+    // THE CONTROLS: the definition is there and the daemon runs, then the definition is gone and the
+    // daemon still runs. Without both, the cut would refuse for a reason this cell does not name.
+    const present = readDefinition();
+    const runningBefore = livePidAlive(live.deliveryPid);
+    if (!present || !runningBefore) {
+      record(name, false, `control-did-not-hold · definition=${present !== undefined} daemonRunning=${runningBefore} deliveryPid=${live.deliveryPid}`);
+      return;
+    }
+    saved = present;
+    withCotalHome(live.cotalHome, () => serviceDefinitionStore(DEF_SPACE).commit(STACK_DEFINITION.delivery, present, undefined));
+    const removed = readDefinition() === undefined;
+    const stillRunning = livePidAlive(live.deliveryPid);
+    if (!removed || !stillRunning) {
+      record(name, false, `control-did-not-hold · removed=${removed} daemonRunning=${stillRunning} deliveryPid=${live.deliveryPid}`);
+      return;
+    }
+
+    const cliRun = await runCliAsync([distCli, "update", "--space", DEF_SPACE], {
+      cwd: live.ws,
+      env: sandboxedCliEnv(live.cotalHome, sharedXdgHome, { COTAL_ALLOW_CHECKOUT_SEED: "1" }),
+      timeoutMs: 300_000,
+    });
+    const output = `${cliRun.stdout}\n${cliRun.stderr}`;
+    const stayed = output.includes(legacyStayLine(DEF_SPACE, SOURCE_VERSION));
+    const samePid = livePidOf(live.ws, "delivery") === live.deliveryPid && livePidAlive(live.deliveryPid);
+    const components = componentsDeliveryBlock(await cliStatusText(distCli, live.ws, env, DEF_SPACE, ["--components"]));
+    const stillServing = servingRow(components) && (components ?? []).join(" ").includes(`pid ${live.deliveryPid}`);
+    record(
+      name,
+      cliRun.status === 0 && stayed && live.prepareCalls() === 0 && samePid && stillServing,
+      `rc=${String(cliRun.status)} stayLine=${stayed} prepare=${live.prepareCalls()} samePid=${samePid} stillServing=${stillServing} deliveryPid=${live.deliveryPid} · componentRow=${oneLine(components?.join(" ") ?? null, 150)} · out=${oneLine(output, 160)}`,
+    );
+  } finally {
+    // The record goes back first: a stack whose delivery definition is missing cannot be stopped
+    // through its controller, and a broker left running fails the shard.
+    if (saved) {
+      try { withCotalHome(live.cotalHome, () => serviceDefinitionStore(DEF_SPACE).commit(STACK_DEFINITION.delivery, undefined, saved!.record.value)); }
+      catch { /* the stop below still signals the recorded processes */ }
+    }
+    const prevHome = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = live.cotalHome;
+    try {
+      await stopLocalProcess(MANAGER_PROCESS, { root: live.ws, space: DEF_SPACE }).catch(() => {});
+      await stopLocalProcess(DELIVERY_PROCESS, { root: live.ws, space: DEF_SPACE }).catch(() => {});
+    } finally {
+      if (prevHome === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = prevHome;
+    }
+    await live.close();
+  }
+}
+
 const scratchRoot = mkdtempSync(join(tmpdir(), "cotal-status-row-cut-"));
 const sharedXdgHome = join(scratchRoot, "xdg");
 mkdirSync(sharedXdgHome, { recursive: true, mode: 0o700 });
 try {
-  await runCell(scratchRoot, sharedXdgHome);
-} catch (error) {
-  record("cut-keeps-the-delivery-record-on-the-serving-daemon", false, `suite-threw:${oneLine(error instanceof Error ? error.message : String(error), 200)}`);
+  for (const [cellName, run] of [
+    ["cut-keeps-the-delivery-record-on-the-serving-daemon", runRecordCell],
+    ["cut-refuses-a-running-delivery-member-without-its-definition", runMissingDefinitionCell],
+  ] as const) {
+    const before = passed + failed;
+    try {
+      await run(scratchRoot, sharedXdgHome);
+    } catch (error) {
+      if (passed + failed === before) record(cellName, false, `cell-threw:${oneLine(error instanceof Error ? error.message : String(error), 200)}`);
+    }
+  }
 } finally {
   rmSync(scratchRoot, { recursive: true, force: true, maxRetries: 3 });
 }

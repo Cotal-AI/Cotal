@@ -16,6 +16,7 @@ import {
   authDir,
   BOUNDARY_HOLD_LOG,
   brokerAddressKey,
+  CommandFailure,
   createBoundaryHoldLoop,
   DELIVERY_PROCESS,
   findMesh,
@@ -310,7 +311,14 @@ async function waitForCandidateManagerReady(
  *
  *  The branch is read from the delivery record itself rather than from the Manager's stack kind. A
  *  folder can run a controller-owned delivery daemon beside a Manager that is not a controller
- *  instance, and it is the delivery record that says who owns the daemon. */
+ *  instance, and it is the delivery record that says who owns the daemon.
+ *
+ *  A journal member whose instance runs and whose definition cannot be read refuses here, before
+ *  anything is stopped. The controller restart cannot be established without that definition, and
+ *  treating a daemon the journal says the controller owns as plain local state would stop it and
+ *  leave an unrecorded one in its place, which is the disagreement between the two status surfaces
+ *  this branch exists to remove. Every other absence returns undefined: no controller-owned daemon
+ *  is running, so the plain local-process path is the right one. */
 function runningDeliveryMember(
   root: string,
   space: string,
@@ -321,7 +329,12 @@ function runningDeliveryMember(
   const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
   if (!instance || observeServiceProcess(instance.record.value) !== "running") return undefined;
   const definition = serviceDefinitionStore(space).read(instance.record.value.definition);
-  return definition ? { definition, instance } : undefined;
+  if (!definition)
+    throw new CommandFailure("refused", "CONFLICT", `the stack's running delivery member ${instance.name} has no readable definition, so its controller restart could not be established and nothing was stopped`, {
+      target: { space, definition: instance.record.value.definition, instance: instance.name },
+      remedy: "run `cotal up` in this folder, which saves a missing stack definition again, then run `cotal update`",
+    });
+  return { definition, instance };
 }
 
 /** The Plane-3 fence for a delivery member the service controller owns.
