@@ -226,11 +226,13 @@ apt_policy_candidate() {
 # versionlocked package was offered as newer; its lock is a plugin, which the updater's plugins=0 likely turns off. `dnf` must resolve to a
 # binary named dnf5 whose own version report names DNF5; every dnf call then uses that resolved path, never PATH. Anything
 # else is unsupported, before any lookup.
+# DNF5 opens its log file even for --version, in /var/log when run as root, so every call, this one included, names this
+# run's own folder as its logdir; the folder is deleted with the run.
 rpm_dnf() {
   local resolved report
   resolved=$(readlink -f -- "$(command -v dnf)" 2>/dev/null) || return 1
   [[ ${resolved##*/} == dnf5 && -x $resolved ]] || return 1
-  report=$(timeout -k 5 30 env -u LANGUAGE -u LANG LC_ALL=C "$resolved" --version 2>/dev/null) || return 1
+  report=$(timeout -k 5 30 env -u LANGUAGE -u LANG LC_ALL=C "$resolved" --setopt="logdir=$work" --version 2>/dev/null) || return 1
   [[ ${report%%$'\n'*} =~ ^dnf5\ version\ 5\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   dnf=$resolved
 }
@@ -244,7 +246,7 @@ rpm_candidate() {
   mkdir "$work/repos"
   ln -s "$app/cotal.repo" "$work/repos/cotal.repo"
   dnf_base=(--setopt="reposdir=$work/repos" --setopt="cachedir=$work/cache" --setopt="system_cachedir=$work/cache"
-    --setopt=plugins=0 --repo=cotal-desktop)
+    --setopt="logdir=$work" --setopt=plugins=0 --repo=cotal-desktop)
   dnf_opts=(-qy "${dnf_base[@]}")
   failure=network
   # The newest signed version with every exclude lifted, so a held version is still known. It only names the version: whether
