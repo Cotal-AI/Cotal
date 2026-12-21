@@ -168,8 +168,9 @@ const stage=version=>{const root=install(version),entry=join(root,'dist/cotal.js
 const entryA=stage('0.165.4'),entryB=stage('0.165.5');
 let entry=entryA;
 Object.defineProperty(globalThis,Symbol.for('cotal.execution.identity'),{get(){return Object.freeze({logicalEntry:entry,loadedEntry:entry});}});
-const workspace=await import(${JSON.stringify(module)});
-const selectedA=workspace.retainConnectorConfig();
+const retention=await import(${JSON.stringify(module)});
+const workspace=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/index.ts")).href)});
+const selectedA=retention.retainConnectorConfig();
 mkdirSync(join(selectedA,'seed'),{recursive:true,mode:0o700});
 writeFileSync(join(selectedA,'seed/authority.json'),JSON.stringify({everSeeded:['claude','opencode']}));
 writeFileSync(join(selectedA,'seed/authority.bak.json'),JSON.stringify({everSeeded:['claude','opencode']}));
@@ -177,7 +178,7 @@ workspace.saveExtensionsManifest({extensions:[{pkg:'cotal-ext-added',version:'1.
 mkdirSync(join(workspace.extensionPackageDir('cotal-ext-added')), {recursive:true,mode:0o700});
 writeFileSync(join(workspace.extensionPackageDir('cotal-ext-added'),'package.json'),JSON.stringify({name:'cotal-ext-added',version:'1.0.0'}));
 entry=entryB;
-const selectedB=workspace.retainConnectorConfig();
+const selectedB=retention.retainConnectorConfig();
 try {
   assert.deepEqual(JSON.parse(readFileSync(join(selectedB,'seed/authority.json'),'utf8')).everSeeded,['claude','opencode'],'removed built-in authority follows the update');
   const manifest=workspace.loadExtensionsManifest();
