@@ -278,6 +278,8 @@ test("P1: the pressed mark goes when the reason it was pressed for changes", asy
     const after = a.held.length === 1 && a.held[0]!.op === "agent-app-sign-in"
       && a.line("codex")?.textContent === REASON && !a.line("codex")!.hasAttribute("data-pressed");
     assert.ok(row("P1", before && after), `P1 and its control: before=${before} after=${after}`);
+    // Let the held sign-in end, so its progress ends before the window closes.
+    a.held.forEach(h => h.resolve({ v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "it stopped" } })); await settle();
   } finally { a.dom.window.close(); }
 });
 
