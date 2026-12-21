@@ -5944,7 +5944,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Chat-session admission index, owner quota and sweep cursor (§10) | the trusted auth path (§9/§10), admission and its sweep only | `$KV.cotal_auth_<space>.chatholder.<owner>.<holderHash>` (create-only, then revision-pinned CAS, never deleted), `….chatowner.<owner>` (create-only when absent, then revision-pinned CAS), `….chatsweep.cursor` (revision-pinned CAS); exact arity on each, never a `chat…>` wildcard. The chat principal's own leaf holds none of them | mediated |
 | Session ledger (one-use redemption, credential ids, revocation state, authenticated close) | the trusted auth path (§9/§10), and the serving instance's own `session-ledger` credential | `$KV.cotal_sessions_<space>.session.<instanceId>.<sessionId>` or `….session.<sessionId>`, in the DEDICATED sessions store and not the auth store, create-only CAS per `sessionId`, monotonic state (§13.6). A serving instance's credential is PINNED to its own subtree, `$KV.cotal_sessions_<space>.session.<instanceId>.*` for the instance it was minted for, so one manager writes its own sessions' rows and no peer's. Beside it, the one-token `$KV.cotal_sessions_<space>.session.*` remains until the bare key is removed, because a manager of an earlier release writes that key and the same auth service answers its registration; removing the row earlier would stop every such manager creating a session. A one-token `*` matches no `session.<instanceId>.<sessionId>`, so the compatibility row reaches no scoped row and the pin holds for the scoped family while both exist. Its READ stays the store-wide leader-served `STREAM.MSG.GET`, because the key rides that call's payload and cannot be subject-limited, and §13.6 requires an authority that still resolves a row after the endpoint serving it is gone | mediated |
 | Session expiry sweep (§13.6): ends a session the serving instance can no longer collect and revokes both its credentials | the trusted auth path's mint writer, which is the only profile that also writes the credential ledger; a callout replica reads these rows and sweeps none | reads `$JS.API.STREAM.INFO.KV_cotal_sessions_<space>` and the leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_sessions_<space>`, writes `$KV.cotal_sessions_<space>.session.>` (the row's own transition and revocation marks, each revision-pinned to a read the pass took itself). It holds **no `CONSUMER.CREATE` on that stream in any form** and no delete: the walk is `{seq, next_by_subj}` over `session.>`, which preserves the KV operation, so a deletion marker is reported as corruption rather than skipped, and a row is never removed. The walk is bounded per pass and carries its cursor, and the cursor restarts at the stream's first sequence at the end of the filter or on a new stream incarnation | mediated |
-| Credential ledger (issuance gate, descendant enumeration, lineage index, revocation) | the trusted auth path (§9/§10) | writes: `$KV.cotal_auth_<space>.cred.<lifecycleUid>.<credentialId>` + `….gate.<lifecycleUid>` (the issuance gate, revision-pinned CAS is the mint fence, §13.1) + `….epgate.<endpoint>.<instanceId>` + `….epcred.<endpoint>.<instanceId>.<credentialId>` + the exact `….eprepair.<endpoint>.<instanceId>` interrupted-repair cursor (the disjoint endpoint families, §13.1: same protocol, explicit prefixes, never arity; the repair executor is pinned to one exact cursor key) + `….stage.>` (implementation staging/tombstone fences; NEVER under `cred.`/`epcred.`, §13.1) + `….natkey.<userNkey>` (create-only native-key issuance evidence, §13.1) + `….conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` (the create-only connection record of a user-mode admission, §10) + `….srcgate.<issuerKeyId>.<id>` (per-handle source gate, §13.1) + `….bysrc.<issuerKeyId>.<id>.<lifecycleUid>.<credentialId>` (the per-ancestor lineage index) + `….plane` (the ONE plane-ownership claim row, §13.13: create/revision-CAS by the barrier profile only, exact arity, never `plane.>`); reads: **leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>`** (with `allow_direct=false` a KV get is exactly this body-selected `last_by_subj` call against the stream LEADER; read-your-writes, not a follower-served `DIRECT.GET`; the body-selection trades broker confinement for trusted profile custody; the separate tool-result snapshot reader below holds the same leader-read verb without ledger write authority) for gate/session/row state, which is why the mint and session fences are revision-pinned CAS *writes* rather than reads (a read is never a fence, §13.1); and **fence-free prefix enumeration through the SEALED auth-ledger scanner, never a runtime consumer create**: no standing or runtime-reachable auth credential (the takeover/retirement/handle-revocation barrier, the session sweep, any replayable executor) holds `$JS.API.CONSUMER.CREATE` on `cotal_auth_<space>`, because a consumer-create request BODY is not subject-ACL confinable: an extended `CONSUMER.CREATE.<stream>.<name>.<filter>` grant still admits a body with `durable_name` (equal to the subject name token) and a push `deliver_subject`, a DURABLE exporter of every current and future row that SURVIVES the credential's connection close and revocation; a subject ACL cannot constrain that body, so the only safe runtime grant is none. The dynamic-enumeration `CONSUMER.CREATE` lives in exactly ONE profile, a SEALED scanner the trusted auth process opens for itself and NEVER hands out: its credential, connection, and identity seed reach no caller, child, log, or persistence (a process-memory compromise reaches it, the SAME residual class as the account signing seed the process already holds; never broker confinement, never a network-reachable JWT). The scanner is pinned to ONE literal consumer name under a FORCED config: pull (no `deliver_subject`), ephemeral (no `durable_name`), `AckPolicy.None`, `DeliverPolicy.LastPerSubject`, memory storage, bounded inactivity; re-read and bind-verified before use and unconditionally deleted after, with every scan over the stream serialized on that one name, and the injected scanner bonded to its exact space so a hand-assembled or foreign-space scanner never enumerates. The scan is FENCE-FREE by construction: under the history=1 store a same-subject `active→revoked` overwrite EVICTS the pre-scan revision, so a sequence/`STREAM.INFO` cutoff would DROP that subject and leave its holder un-revoked; a LastPerSubject read carries no upper cutoff and, draining to a freshly re-observed zero pending (never a stale local count), returns each subject's CURRENT last, so a concurrent overwrite is SEEN, never dropped. It enumerates exactly `cred.<lifecycleUid>.>`, `bysrc.<issuerKeyId>.<id>.>`, `stage.>` (operation-intent discovery), or `conn.<lifecycleUid>.<credentialId>.>` (the connection records of one credential, §10, §15.5). The barrier's family enumeration is an executable read, not prose. The session expiry sweep is NOT here: its rows are in the dedicated sessions store, and it walks them with the leader-served `STREAM.MSG.GET` and no consumer at all (its own row above). The tool-result profiles below add only their listed auth-store verbs and families; no untrusted profile gains an auth-store grant | mediated |
+| Credential ledger (issuance gate, descendant enumeration, lineage index, revocation) | the trusted auth path (§9/§10) | writes: `$KV.cotal_auth_<space>.cred.<lifecycleUid>.<credentialId>` + `….gate.<lifecycleUid>` (the issuance gate, revision-pinned CAS is the mint fence, §13.1) + `….epgate.<endpoint>.<instanceId>` + `….epcred.<endpoint>.<instanceId>.<credentialId>` + the exact `….eprepair.<endpoint>.<instanceId>` interrupted-repair cursor (the disjoint endpoint families, §13.1: same protocol, explicit prefixes, never arity; the repair executor is pinned to one exact cursor key) + `….stage.>` (implementation staging/tombstone fences; NEVER under `cred.`/`epcred.`, §13.1) + `….natkey.<userNkey>` (create-only native-key issuance evidence, §13.1) + `….conn.<lifecycleUid>.<credentialId>.<serverId>.<cid>` (the create-only connection record of a user-mode admission, §10) + `….srcgate.<issuerKeyId>.<id>` (per-handle source gate, §13.1) + `….bysrc.<issuerKeyId>.<id>.<lifecycleUid>.<credentialId>` (the per-ancestor lineage index) + `….plane` (the ONE plane-ownership claim row, §13.13: create/revision-CAS by the barrier profile only, exact arity, never `plane.>`); reads: **leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>`** (with `allow_direct=false` a KV get is exactly this body-selected `last_by_subj` call against the stream LEADER; read-your-writes, not a follower-served `DIRECT.GET`; the body-selection trades broker confinement for trusted profile custody; the separate tool-result snapshot reader below holds the same leader-read verb without ledger write authority) for gate/session/row state, which is why the mint and session fences are revision-pinned CAS *writes* rather than reads (a read is never a fence, §13.1); and **fence-free prefix enumeration through the SEALED auth-ledger scanner, never a runtime consumer create**: no standing or runtime-reachable auth credential (the takeover/retirement/handle-revocation barrier, the session sweep, any replayable executor) holds `$JS.API.CONSUMER.CREATE` on `cotal_auth_<space>`, because a consumer-create request BODY is not subject-ACL confinable: an extended `CONSUMER.CREATE.<stream>.<name>.<filter>` grant still admits a body with `durable_name` (equal to the subject name token) and a push `deliver_subject`, a DURABLE exporter of every current and future row that SURVIVES the credential's connection close and revocation; a subject ACL cannot constrain that body, so the only safe runtime grant is none. The dynamic-enumeration `CONSUMER.CREATE` lives in exactly ONE profile, a SEALED scanner the trusted auth process opens for itself and NEVER hands out: its credential, connection, and identity seed reach no caller, child, log, or persistence (a process-memory compromise reaches it, the SAME residual class as the account signing seed the process already holds; never broker confinement, never a network-reachable JWT). The scanner is pinned to ONE literal consumer name under a FORCED config: pull (no `deliver_subject`), ephemeral (no `durable_name`), `AckPolicy.None`, `DeliverPolicy.LastPerSubject`, memory storage, bounded inactivity; re-read and bind-verified before use and unconditionally deleted after, with every scan over the stream serialized on that one name, and the injected scanner bonded to its exact space so a hand-assembled or foreign-space scanner never enumerates. The scan is FENCE-FREE by construction: under the history=1 store a same-subject `active→revoked` overwrite EVICTS the pre-scan revision, so a sequence/`STREAM.INFO` cutoff would DROP that subject and leave its holder un-revoked; a LastPerSubject read carries no upper cutoff and, draining to a freshly re-observed zero pending (never a stale local count), returns each subject's CURRENT last, so a concurrent overwrite is SEEN, never dropped. It enumerates exactly `cred.<lifecycleUid>.>`, `bysrc.<issuerKeyId>.<id>.>`, `stage.>` (operation-intent discovery), `conn.<lifecycleUid>.<credentialId>.>` (the connection records of one credential, §10, §15.5), or `servicename.>` (the bound endpoint names §15.9 reads). A deletion marker or a malformed row there makes the read `unavailable`. The barrier's family enumeration is an executable read, not prose. The session expiry sweep is NOT here: its rows are in the dedicated sessions store, and it walks them with the leader-served `STREAM.MSG.GET` and no consumer at all (its own row above). The tool-result profiles below add only their listed auth-store verbs and families; no untrusted profile gains an auth-store grant | mediated |
 | Tool-result consent record (§13.19) | the trusted auth mint writer, never its derived host writers | `$KV.cotal_auth_<space>.consent.*` publish; retained auth leader-read authority checks the recorded consent. The revocation writer has no consent write grant | mediated; consent schema, authenticated holder/target and expiry checks |
 | Tool-result fresh-store creation (§13.19) | a short-lived host-private create-only provisioner | `$JS.API.INFO` and `$JS.API.STREAM.CREATE.KV_cotal_auth_<space>` publish; own `_INBOX_<connId>.>` subscribe; no update/delete/purge, data write, consumer or stream read grant | mediated; only fresh controlled creation after durable private intent, closes after creation |
 | Tool-result revocation append (§13.19) | host-private revocation writer, never handed out | `$KV.cotal_auth_<space>.revocation.*.*` publish and own `_INBOX_<connId>.>` subscribe only. Canonical key is `revocation.<targetDigest>.<consentId>`; raw grants do not constrain operation headers, TTL, target or CAS | mediated; exact recorded-consent binding and expected-last-subject-sequence zero, no operation/TTL inputs, durable receipt, unknown persistence is not a safe retry |
@@ -6653,6 +6653,12 @@ For cuts (§15.8), in a policy-enabled space every credential the user-auth call
 ledger row of either kind also holds the `cut-agent` request row on the `ep` rail, with no
 listing generation, whatever its scope and whether or not the forbid-write marker is set. Views,
 chat sessions and static credentials do not receive it.
+
+A user-auth credential of an interactive ledger row also holds, on its listing generation, the two `auth` request
+rows of `access-outgoing` and `access-incoming` (§15.9), whatever its scope. Its generation binds the exact actor
+grant and the root credential whatever its scope, including when the scope holds neither `tags` nor `admin`. In
+revision 6 of `ai.cotal.auth`, no other credential receives these two rows: static credentials and elevated user-auth
+views, `channel-purger` included, do not.
 
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
 registration material for one ordinary derived owner without that owner's IdP proof. This is an
@@ -9446,7 +9452,7 @@ Display labels are shared metadata for one concrete channel name in one user-aut
 are stored separately from access policy. No access rule reads a display label. Open and static
 credential spaces do not serve display labels.
 
-Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label commands with a reply expected:
+From revision 5, `ai.cotal.auth` serves six untargeted, ephemeral display label commands with a reply expected:
 
 | Command | Input | Success data |
 | --- | --- | --- |
@@ -9457,7 +9463,7 @@ Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label com
 | `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
 | `label-purge` | `{channel}` | `{channel, result}` |
 
-Revision 6 of `ai.cotal.auth` adds `cut-agent` (§15.8) and changes none of these commands.
+Revision 6 of `ai.cotal.auth` adds `cut-agent` (§15.8), `access-outgoing` and `access-incoming` (§15.9), and changes none of these commands.
 
 The shapes are closed. A display label, the `tag` field, is `name` or `name:value`. It is not an
 access tag (§15). Each component matches `[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the
@@ -10450,7 +10456,8 @@ general forbid rules of §15.2: any caller allowed to write a forbid on the subj
 
 Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
 Appendix B). This section does not govern them until a later revision specifies their actions
-and access paths. Apart from `cut-agent` (§15.8), this section does not extend the message envelope or define a
+and access paths. Apart from `cut-agent` (§15.8) and the two access reads of §15.9, which are its only request subjects
+and use the error codes of §13.3, this section does not extend the message envelope or define a
 management endpoint, request subject, error code, or CLI exit status. It specifies the refusal
 shape that every write interface MUST return (§15.2).
 
@@ -11936,6 +11943,130 @@ same lifecycle coalesces through its enforcement record (§15.5).
 
 A later revision defines the commands that read and remove a cut (§15.2).
 
+### 15.9 Access read
+
+Revision 6 of `ai.cotal.auth` serves two untargeted, ephemeral commands with a reply expected, each with capability
+`auth.access-read`. They report effective access (§15.3) at one committed policy revision and write nothing. They
+are not the record interface of §15, do not read the audit trail (§15.6), and do not change the rule-read rules of
+§15.2 or the `see` decision of §15.7.
+
+| Command | Input | Success data |
+| --- | --- | --- |
+| `access-outgoing` | `{subject, cursor?}` | `{revision, subject, rows, patterns, complete, next}` |
+| `access-incoming` | `{object, cursor?}` | `{revision, object, rows, complete, next}` |
+
+Every shape is closed. `subject` is a `person` or `agent` entity (§15.1), and `object` is a `person`, `agent`,
+`channel` or `endpoint` entity with a concrete channel name and, for an endpoint, an owner that is a person key,
+a limit of this command and of the evaluator. An `access-outgoing` row is
+`{object, action, allowed, reason, sources, inherited}` and an `access-incoming` row is
+`{subject, action, allowed, reason, sources, inherited}`. `reason` is `granted` or `forbidden`; an `ungranted`
+decision is never a row. A row source is `{rule, inherited}` or `{grant, which, inherited}`, where `rule` is a rule
+ID, `grant` is `standing` or `launch`, and `which` is the grant's selector. A pattern entry is
+`{action, pattern, effect, sources}`, where `action` is `read`, `post` or `tags`, `effect` is `may` or `may-not`,
+and each source is `{rule}` or `{grant, which}`. `revision` is a decimal string, `complete` a boolean, and `next` a
+cursor string or `null`. Revision 6 reports no `see`, `call` or `manage` decision.
+
+In this revision, only an active member acting as a person from their own signed-in session may call these
+commands. The service checks that the caller's credential belongs to an interactive ledger row that is an
+independent delegation root. A space owner acting as a person may read any recorded person or agent, any channel
+name and any endpoint whose ID owner is a person key. Any other member may read only themselves, an agent whose
+identity record names them as owner, and a bound endpoint whose ID names them as owner, and never a channel. An
+endpoint whose name is reserved (§15.7) is malformed. A refused read gets one reply whether the entity exists, is
+retired, is hidden, is unbound or never existed.
+
+A reply depends only on the candidates the caller can see, the decisions on them, and the sources the caller may
+read. The work of a page depends on the number of candidates and records, never on the cursor's position or on
+where a candidate the caller cannot see sorts. A reply MUST NOT carry the ID, selectors, author, effect or count of
+any rule or grant the caller may not read, any token that identifies one across rows or pages, or any count of
+withheld rows. On a row whose subject the caller does not control, a caller other than a space owner gets the row
+only when the decision is `granted`.
+
+A space owner reads every rule and every grant. Any other caller reads a grant only of a subject it controls, and
+reads a rule only when §15.2 lets it and the following tests hold, which can hide a rule §15.2 would show. A cut
+(§15.2) is read under the cut paragraph, with the owner route requiring the caller's `access` decision on T to be
+allowed. A rule whose `reach` is `space` is owner-wide, and never read, unless its `who` names one agent whose
+identity record's owner is the rule's `authorOwner`. Any other rule is read only when its `authorOwner` is the
+caller, its `who` is an agent selector, and either its `who` names one agent whose `access` decision for the caller
+is allowed, or the caller holds a standing `access` grant over every agent and no stored `access` forbid applies to
+the caller.
+
+For a space owner, `access-outgoing` evaluates every channel name the records mention or that exists, except a
+name that covers nothing where the plugin route is enabled (§7.1); every recorded person and agent; and every
+endpoint not under a reserved name that is bound under a person key or that a record names. For any other member it
+evaluates only these objects: each channel that exists and for which the evaluator's `read` decision for the
+member is allowed, each active member, the member's own agents, active or revoked, and the agents §6 lists to it,
+and the member's bound endpoints. It evaluates no other name, whatever a record or an assignment
+says about it. `access-incoming` evaluates every live person and agent; for a member other than a space owner, only
+live members, its own live agents and the agents §6 lists to it. §6 lists agent X to the member only through a
+presence record under key `<owner>.<actor>` that the §6 reader rules keep, whose card kind is `agent`, and that does
+not read `offline`, when that key's lifecycle head (§13.1, key grammar §13.7) is `active` on a lifecycle that is
+the current committed link of X's active identity record with that owner and actor (§13.1), and the lifecycle's
+gate is open. No card field identifies the agent. A channel exists on its own rail (§7.1): a name the plugin route
+takes exists only through retained messages on `EXT_<space>`, and any other name through a registry entry or
+retained messages on `CHAT_<space>`. Retained messages count only under an owner token that is a person key, a
+limit of this command. A name counts only when it is a concrete channel name (§3) whose every segment is a
+`[A-Za-z0-9_-]` token, as §3 sanitizes it; these are the channel names an access record may name (§15.1).
+Reserved registry keys (§7, §7.1), deletion markers, entries that do not decode, and names or subjects that fail
+these tests name no channel. Each is skipped on its own and never makes the read fail. Each candidate takes
+`read`, `post` and `tags` for a channel; `tags` and `access` for a person or agent; `tags` for an endpoint.
+
+Candidates are ordered by kind and then by ID as JSON text, and the actions of one candidate in the order `read`,
+`post`, `tags`, `access`. `sources` lists, once each, the direct sources of the decision that the caller may read:
+for `granted`, the rules and grants that supply it; for `forbidden`, the `may-not` rules that block it. Rule IDs
+come first in ascending order, then grants in canonical JSON order. A source is listed without the authority behind
+it (§15.3), such as its author's holding or a starter's access. A source is not inherited when it is a rule, `may`
+or `may-not`, whose `who` and `which` name the row's subject and object by exact ID and that has no `same`, or a
+grant whose `which` is an exact ID. Every other source is inherited. A row's `inherited` is `false` when a listed
+source is not inherited, `true` when every listed source is, and `null` when none is listed. `allowed` and `reason`
+state the decision whatever `sources` lists.
+
+Each page builds the caller's whole list of visible candidates, takes those whose key sorts after the cursor's
+`after`, and evaluates at most 50. A page MUST fit the broker limit, and a candidate that does not fit begins the
+next page. A cursor names its command, entity, revision, store, and as `after` the key of the last candidate its
+page evaluated, whether or not that candidate gave a row. A page may therefore hold no rows and still carry a
+cursor. `after` need not be a candidate. `next` is `null` when no visible candidate sorts after the last one the
+page evaluated, and `complete` is `true` only then.
+
+Only a space owner's request without a cursor returns pattern entries (§15.4), even when no candidate fits beside
+them, if there is at least one entry; then its cursor's `after` is `null`. A page whose `patterns` is empty is a
+page without pattern entries. Every other reply has `patterns` empty. For each of `read`, `post` and `tags`, the
+`may` entries are these patterns that the subject holds whole: the pattern of each grant, and of each rule with a
+pattern `which` and no `same`, that gives the subject the action; and, for such a rule whose pattern the subject
+does not hold whole, the widest pattern inside it, among the patterns of each grant, and each rule with a pattern
+`which` and no `same`, that gives the author the action, that the author holds whole, when only one such widest
+pattern exists.
+A `may` entry's sources are the grants and rules that supply its whole pattern to the subject. A `may-not` entry
+stands for one distinct pattern that a forbid with no channel-side condition and no `same` applies to the subject,
+and every such forbid is a source of it. An entry lists its sources once each, rule IDs ascending, then grants in
+canonical JSON order. The subject's own forbids appear as `may-not` entries and forbidden rows and do not remove a
+`may` entry. Coverage follows §7.1. Entries are ordered by action as above, then by pattern in code-unit order,
+then `may` before `may-not`.
+
+On a complete read, a visible candidate with no row for an action is ungranted for it, except a decision withheld
+above. A name or entity that is not a visible candidate is not answered. A client MUST NOT present it as denied or
+ungranted, and MUST NOT derive its decision from pattern entries.
+
+`next` continues the same read at the same committed revision of the same store. The service checks the caller and
+entity on every page and again before the reply. If the committed revision or store at release differs from the
+one the page read or the cursor names, the read is refused. The read is correct only while every writer of rules,
+grants and assignments raises the revision on each commit. A writer that does not is outside this command's
+contract.
+
+| Condition | `error.code` | `error.details` kind |
+| --- | --- | --- |
+| Malformed input, a cursor of another command or entity, an endpoint with a reserved name or an owner that is not a person key, or a channel name that covers nothing | `bad-request` | none |
+| The caller or the entity fails the rules above | `permission-denied` | `ai.cotal.access.read-denied` |
+| The space is not policy-enabled | `failed-precondition` | `ai.cotal.access.policy-not-enabled` |
+| `see` is activated in the space | `failed-precondition` | `ai.cotal.access.see-not-decided` |
+| An input cannot be read and validated | `unavailable` | `ai.cotal.access.read-failed` |
+| The revision or store changed | `conflict` | `ai.cotal.access.read-stale` |
+| The pattern entries alone, or one candidate alone on a page without pattern entries, exceed the broker limit | `resource-exhausted` | `ai.cotal.access.read-row-limit` |
+
+A refusal has `outcome: "not-executed"` and carries no other detail and no row. The service tests the conditions in
+this order: the request shape; the caller; the caller's membership and the entity; a channel name that covers
+nothing; policy enablement; `see` activation; reading the policy; the revision and store. An input that cannot be
+read is never reported as a space without policy.
+
 ---
 
 ## Appendix A: Reference implementation map
@@ -12015,7 +12146,9 @@ narrows the Observer and Admin rows for a governed person.
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
   the listing's own accepted row and no other; with scope `tags` on a user-auth mint, also the five
   `P.ep.v1.one.auth.<label-add|label-remove|label-set|label-list|label-list-many>.<owner>.<actor>.<uid>.<g>.*`
-  rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24)
+  rows, and from an interactive grant with `admin` the sixth, `label-purge` (§13.24) and, on a user-auth
+  mint of an interactive ledger row, the two `P.ep.v1.one.auth.<access-outgoing|access-incoming>.<owner>.<actor>.<uid>.<g>.*`
+  rows (§15.9)
 - in a policy-enabled space, minted by the user-auth callout from a ledger row of either kind
   (§13.15): `P.ep.one.auth.cut-agent.<owner>.<actor>.<uid>.*`, the `cut-agent` request (§15.8). A
   chat session, a view and a static mint hold none
@@ -12447,7 +12580,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| `<date>` | **Cutting an agent (§10, §13.15, §13.24, §15, §15.1, §15.2, §15.3, §15.5, §15.7, §15.8, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `cut-agent`, which writes a cut on one agent and runs the §15.5 boundary, with a receipt, replay and a fixed refusal table; it answers `unimplemented` for `see` and `call`. A cut's ordinary writers are a space owner and T's owner, each acting as a person. T's owner reads every cut on T. An agent's chain is kept in a create-only chain record. The policy boundary gains a durable issuance intent, enforcement records that recovery resumes, and an in-force rule over every record open at the commit. Fenced exchanges and chat session routes answer 503 with `Retry-After`. Ending a membership runs the boundary, revokes the person's, its agents' and its chat sessions' credentials, and admits none of them until readmission; step 1 of enablement does the same for owners without an active membership. |
+| `<date>` | **Cutting an agent and reading access (§10, §13.9, §13.15, §13.24, §15, §15.1, §15.2, §15.3, §15.5, §15.7, §15.8, §15.9, Appendix B), additive.** `ai.cotal.auth` Revision 6 adds `cut-agent`, which writes a cut on one agent and runs the §15.5 boundary, with a receipt, replay and a fixed refusal table; it answers `unimplemented` for `see` and `call`. A cut's ordinary writers are a space owner and T's owner, each acting as a person. T's owner reads every cut on T. An agent's chain is kept in a create-only chain record. The policy boundary gains a durable issuance intent, enforcement records that recovery resumes, and an in-force rule over every record open at the commit. Fenced exchanges and chat session routes answer 503 with `Retry-After`. Ending a membership runs the boundary, revokes the person's, its agents' and its chat sessions' credentials, and admits none of them until readmission; step 1 of enablement does the same for owners without an active membership. `ai.cotal.auth` Revision 6 also adds `access-outgoing` and `access-incoming`. They report effective access (§15.3) at one committed policy revision and write nothing. In this revision, only an active member acting as a person from their own signed-in session may call these commands. A space owner acting as a person may read any recorded person or agent, any channel name and any endpoint whose ID owner is a person key. Any other member may read only themselves, an agent whose identity record names them as owner, and a bound endpoint whose ID names them as owner, and never a channel. A reply MUST NOT carry the ID, selectors, author, effect or count of any rule or grant the caller may not read, any token that identifies one across rows or pages, or any count of withheld rows. If the committed revision or store at release differs from the one the page read or the cursor names, the read is refused. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |
