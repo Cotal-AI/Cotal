@@ -44,7 +44,7 @@ import { clearManagerArtifacts, MANAGER_PROCESS, startManagerDetached } from "..
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
 import { observeServiceProcess, serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { prepareNativeServiceStop, startProcessService, stopProcessService } from "../lib/service-process.js";
-import { readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
+import { isStackMember, readStackJournal, STACK_DEFINITION } from "../lib/stack-journal.js";
 import { localUpdateManagers, type OwnUpdateManager, type UpdateManager } from "../lib/update-managers.js";
 import { seedInstallationCurrent } from "../seed/reconcile.js";
 import {
@@ -308,10 +308,16 @@ async function waitForCandidateManagerReady(
 }
 
 /** The stack's delivery member, when this folder is in the one state the controller stop and start
- *  handle: the journal names a delivery member, its instance record and its definition are
- *  readable, its process is observed running, and the plain delivery record is absent or names that
- *  same process. Undefined in every other state, which keeps the local-process path unchanged. It
- *  throws nothing of its own. */
+ *  handle: the journal names a delivery member, its instance record is readable, its definition is
+ *  readable and is this stack's delivery adapter launching at this root, its process is observed
+ *  running, and the plain delivery record is absent or names that same process. Undefined in every
+ *  other state, which keeps the local-process path unchanged. It throws nothing of its own.
+ *
+ *  The definition check is what keeps a definition that merely sits under the stack-delivery name
+ *  from being stopped and started as this stack's daemon. `isStackMember` reads the saved launch
+ *  and requires an adapter launch of the role's own adapter whose root's journal names it; the
+ *  root comparison here ties that root to the folder being cut, so a definition pointing at
+ *  another stack's folder is not this one's member. */
 function healthyDeliveryMember(
   root: string,
   space: string,
@@ -322,7 +328,9 @@ function healthyDeliveryMember(
   const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
   if (!instance || observeServiceProcess(instance.record.value) !== "running") return undefined;
   const definition = serviceDefinitionStore(space).read(instance.record.value.definition);
-  if (!definition) return undefined;
+  if (!definition || !isStackMember(space, definition.name)) return undefined;
+  const launch = definition.record.value.launch;
+  if (launch.type !== "adapter" || launch.options.root !== root) return undefined;
   const recorded = readPidfile(localProcessPath(DELIVERY_PROCESS.pidFile, { root, space }));
   if (recorded !== undefined && recorded !== String(instance.record.value.process?.pid)) return undefined;
   return { definition, instance };

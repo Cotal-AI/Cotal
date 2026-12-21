@@ -89,10 +89,6 @@ import { readStackJournal, STACK_DEFINITION } from "../src/lib/stack-journal.js"
 
 const SPACE = "cut_row_obs";
 const SOURCE_VERSION = "0.205.1";
-/** The replacement daemon takes shard 0 over from the one the fence stopped, and that handover can
- *  wait out the stopped holder's lease. Three lease lifetimes, polled at five seconds. */
-const SERVING_POLLS = 18;
-const SERVING_POLL_MS = 5_000;
 
 let passed = 0;
 let failed = 0;
@@ -617,17 +613,15 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
       return;
     }
 
+    // THE FIRST OBSERVATION IS THE ONE GRADED, with no wait of any kind between the command's exit
+    // and this read. A finished cut has awaited the restart: the cut awaits the release handle, the
+    // release awaits `startProcessService`, that awaits the delivery adapter's readiness, and the
+    // daemon publishes `delivery-ready` only after it holds the shard-0 lease and has written its
+    // own pid record. A row that only becomes bound some seconds later is a different promise than
+    // the one this suite makes.
     const afterPid = livePidOf(live.ws, "delivery");
-    let afterComponents: string[] | null = null;
-    let serving = false;
-    let polls = 0;
-    for (let i = 0; i < SERVING_POLLS; i++) {
-      polls = i + 1;
-      afterComponents = componentsDeliveryBlock(await statusText(["--components"]));
-      serving = servingRow(afterComponents);
-      if (serving) break;
-      await sleep(SERVING_POLL_MS);
-    }
+    const afterComponents = componentsDeliveryBlock(await statusText(["--components"]));
+    const serving = servingRow(afterComponents);
     const afterBare = bareResponderRow(await statusText([]));
     const afterFacts = deliveryRecordFacts(live.ws, live.cotalHome, SPACE);
 
@@ -639,7 +633,7 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
     record(
       name,
       servingOnNewPid && bound && recordFollows && oldGone,
-      `${control} · after: polls=${polls} serving=${serving} replaced=${replaced} servingOnNewPid=${servingOnNewPid} bound=${bound} recordFollows=${recordFollows} oldGone=${oldGone} deliveryPid=${afterPid ?? "none"} ${factsDetail("rec", afterFacts)} · componentRow=${oneLine(afterComponents?.join(" ") ?? null, 150)} · bareRow=${oneLine(afterBare, 110)}`,
+      `${control} · after: serving=${serving} replaced=${replaced} servingOnNewPid=${servingOnNewPid} bound=${bound} recordFollows=${recordFollows} oldGone=${oldGone} deliveryPid=${afterPid ?? "none"} ${factsDetail("rec", afterFacts)} · componentRow=${oneLine(afterComponents?.join(" ") ?? null, 150)} · bareRow=${oneLine(afterBare, 110)}`,
     );
   } finally {
     const prevHome = process.env.COTAL_HOME;
