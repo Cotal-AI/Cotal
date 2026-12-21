@@ -17,7 +17,7 @@ description: "Turn a repeated Cotal engineering mistake into a durable design, t
 
 ## After finishing, clean up
 
-Finished, failed or cancelled: save your results and unpushed work, then remove your own temporary files, worktrees and processes, and any left by direct reports that have stopped and saved theirs. Leave shared files and live work alone.
+Finished, failed or cancelled: save your results and unpushed work, remove your own temporary files, worktrees and processes, and check nothing is left behind. Make sure your direct reports did the same for themselves and their own reports; once one has stopped and saved its work, remove what it missed. Leave shared files and live work alone.
 
 ## Return
 

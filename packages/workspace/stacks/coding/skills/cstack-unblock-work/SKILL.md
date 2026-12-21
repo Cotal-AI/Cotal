@@ -21,11 +21,11 @@ description: "Handle a stalled Cotal coding lane by identifying the real blocker
 
 Open the owned lane's Linear or Cotalang record. Fetch the original run by its saved ID and compare its latest step, timestamp and receipt against the expected checkpoint. If it progressed, record what changed. If it is waiting on an identified dependency, record who can clear it and when to check again. If its state is not definitive, treat it as an unknown outcome.
 
-Write evidence, state, next action and next due time back to that record. Continue independent work. If another owner must act, send one specific request. Return to Orchestrate Coding to cover the earliest remaining checkpoint with the same wake or rearm it; cancel if nothing remains.
+Write evidence, state, next action and next due time back to that record. Continue independent work. If another owner must act, send one specific request. Return to Orchestrate Coding to cover the earliest remaining checkpoint with the same wake or rearm it, then read the wake back: an expired or disabled one covers nothing. Cancel if nothing remains.
 
 ## After finishing, clean up
 
-Finished, failed or cancelled: save your results and unpushed work, then remove your own temporary files, worktrees and processes, and any left by direct reports that have stopped and saved theirs. Leave shared files and live work alone.
+Finished, failed or cancelled: save your results and unpushed work, remove your own temporary files, worktrees and processes, and check nothing is left behind. Make sure your direct reports did the same for themselves and their own reports; once one has stopped and saved its work, remove what it missed. Leave shared files and live work alone.
 
 ## Return
 
