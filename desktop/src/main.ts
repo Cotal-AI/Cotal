@@ -358,7 +358,7 @@ function acceptAppUpdate(raw: unknown, switches?: number): AppUpdate | undefined
     if (appPlatform === "linux") appUpdate = { phase: "failed", reason: "rejected-view" };
     return undefined;
   }
-  // Every other field of a view read before the last confirmed switch is taken; its policy is the switch's.
+  // A view read before the last confirmed switch is taken with the window's own policy in place of its own.
   if (appPlatform === "linux" && switches !== undefined && switches !== linuxPolicySwitches) parsed.policy = linuxPolicy;
   appUpdate = parsed;
   if (appPlatform === "linux" && parsed.policy) {
@@ -531,7 +531,7 @@ async function readUpdatePolicy(background = false): Promise<void> {
   try {
     const policy = await request({ op: "update-policy" }, background);
     if (linuxManagedUpdater()) {
-      // An answer to a read that started before the last confirmed switch is older than it, read or not.
+      // A read that started before the last confirmed switch is older than it: its answer is dropped here, its failure below.
       if (switches !== linuxPolicySwitches) return;
       const parsed = parseLinuxUpdatePolicy(policy);
       if (!parsed) throw new Error("request-unconfirmed");
