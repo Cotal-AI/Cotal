@@ -26,7 +26,15 @@
  *  C5: attempt 1 cancelled (`cancelled`), then attempt 2 started. A second cancel naming attempt 1, delivered while attempt 2
  *      runs, answers attempt 1's remembered `cancelled` and attempt 2's process is still alive. The control in the same cell, a
  *      cancel naming attempt 2, answers `cancelled` with attempt 2, and no process from it remains. COUNT
- *      `sign_in_cancel_names_attempt late_reply=cancelled late_attempt=1 retry_alive=1 control_reply=cancelled control_left=0`.
+ *      `sign_in_cancel_names_attempt late_reply=cancelled late_attempt=1 retry_alive=1 control_reply=cancelled control_left=0`;
+ *  C6: a sign-in whose own release file is written, so it signs in on its own and settles. A cancel naming that attempt answers
+ *      `completed` with it, the row reads signed in, and the cancel stopped nothing. The control in the same cell, on a fresh
+ *      attempt still held, answers `cancelled` and leaves no process from it, as in C1. COUNT `sign_in_cancel_completed
+ *      reply=completed attempt_matches=1 row=signed-in control_reply=cancelled control_left=0`;
+ *  C7: one sign-in held in the service, and a cancel naming a well-formed 22-character attempt the service never started. It
+ *      answers `not-found` with that attempt, and the held sign-in's process is still alive. The control in the same cell, a
+ *      cancel naming the held sign-in's own attempt, answers `cancelled` and leaves no process from it. COUNT
+ *      `sign_in_cancel_not_found reply=not-found attempt_matches=1 held_alive=1 control_reply=cancelled control_left=0`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
