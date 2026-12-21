@@ -2690,7 +2690,7 @@ async function settingsAction(body: Request): Promise<void> {
         if (!parsed || (parsed.policy !== "on" && parsed.policy !== "off")) throw "request-unconfirmed";
         linuxPolicy = parsed.policy;
         linuxSchedule = parsed.schedule;
-        autoUpdates = parsed.policy === "on" ? true : parsed.policy === "off" ? false : "unreadable";
+        autoUpdates = parsed.policy === "on";
         notifyUpdates = parsed.notify;
         linuxRequestUnconfirmed = false;
         // The summary reads the update view's own copy of the policy, so it is given the policy the updater has just confirmed.
