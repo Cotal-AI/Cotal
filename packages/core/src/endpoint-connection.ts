@@ -1122,7 +1122,7 @@ export class EndpointConnection {
     if (!publishOffline && this.conn.nc && !this.conn.nc.isClosed()) {
       // Flush UNSUBs from closed pull consumers before sending -NAK so nats-server cannot re-deliver to this socket.
       await this.conn.nc.flush().catch(() => {});
-      const naks = [...this.conn.pendingDurableNaks];
+      const naks = [...this.conn.pendingDurableNaks.values()];
       this.conn.pendingDurableNaks.clear();
       for (const nak of naks) {
         try { nak(); } catch { /* closing */ }

@@ -1,6 +1,6 @@
 /** Broker-only auth starts name their missing local renewal owner and the stored expiry windows. */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -18,10 +18,14 @@ type Envelope = { warnings?: { code: string; message: string }[]; result?: { ins
 
 try {
   const noNpm = join(sandbox, "bin");
+  // A symlinked `node` still reports the real binary as process.execPath, so the CLI finds the npm
+  // shipped beside that Node and the start never sees a machine without npm. Give the fixture its
+  // own copy of the binary, whose `<sandbox>/lib/node_modules/npm` does not exist.
+  const nodeWithoutNpm = join(noNpm, "node");
   const nats = resolveOnPath("nats-server");
   if (process.platform !== "win32" && nats) {
     mkdirSync(noNpm);
-    symlinkSync(process.execPath, join(noNpm, "node"));
+    try { linkSync(process.execPath, nodeWithoutNpm); } catch { copyFileSync(process.execPath, nodeWithoutNpm); }
     symlinkSync(nats, join(noNpm, "nats-server"));
     const git = resolveOnPath("git");
     if (git) symlinkSync(git, join(noNpm, "git"));
@@ -37,7 +41,7 @@ try {
     const run = (...args: string[]) => {
       const options = { cwd: root, env: args[0] === "up" ? upEnv : env, encoding: "utf8" as const, timeout: 90_000 };
       assertSmokeSandboxDown(anchor, args, options);
-      const child = spawnSync(process.execPath, [bin, ...args], options);
+      const child = spawnSync(withoutNpm && args[0] === "up" ? nodeWithoutNpm : process.execPath, [bin, ...args], options);
       let envelope: Envelope | undefined;
       try { envelope = JSON.parse(child.stdout) as Envelope; } catch { envelope = undefined; }
       return { status: child.status, text: child.stdout + child.stderr, envelope };

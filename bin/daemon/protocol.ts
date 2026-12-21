@@ -22,7 +22,7 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
-const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-sign-in", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
+const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-sign-in", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 /** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
@@ -42,6 +42,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "update-settings": { required: [], optional: ["auto", "notify"] },
   "update-check": { required: [], optional: [] },
   "daemon-stop": { required: [], optional: ["commit"] },
+  "daemon-retain-stop": { required: [], optional: ["commit"] },
   "service-hold-admission": { required: [], optional: [] },
   "restore-lifetime": { required: [], optional: [] },
   "space-recover": { required: ["space", "candidate", "holder"], optional: [] },
@@ -75,7 +76,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
 /** Whether each op may ask to acknowledge its final result. Every op is named, so a new op is a choice its writer makes. */
 const TAKES_ACK: Record<DaemonOp, boolean> = {
   "agent-app-versions": false, "agent-apps": false, "agent-app-install": true, "agent-app-sign-in": true, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
-  "daemon-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
+  "daemon-stop": false, "daemon-retain-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
   "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
   "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
   "managers-abort-restart": true, "connectors-repair": true, "login-start": true, "login-cancel": false, logout: true,
@@ -111,6 +112,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-stop"; readonly commit?: boolean }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "daemon-retain-stop"; readonly commit?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-hold-admission" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "restore-lifetime" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
@@ -142,7 +144,8 @@ export type DaemonRequest =
 type ProtocolErrorCode =
   | "BAD_JSON" | "NOT_OBJECT" | "BAD_VERSION" | "UNKNOWN_FIELD" | "BAD_ID" | "UNKNOWN_OP" | "LINE_TOO_LONG"
   | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL" | "MANAGER_START_NOT_ADMITTED"
-  | "BAD_FIELD" | "LOGIN_IN_PROGRESS" | "TOO_MANY_REQUESTS" | "DEPENDENCY_UNAVAILABLE" | "SPACES_UNAVAILABLE" | "MANAGER_UNAVAILABLE" | "SEATS_ACTIVE" | "AGENTS_RUNNING" | "GENERATION_PENDING";
+  | "BAD_FIELD" | "LOGIN_IN_PROGRESS" | "TOO_MANY_REQUESTS" | "DEPENDENCY_UNAVAILABLE" | "SPACES_UNAVAILABLE" | "MANAGER_UNAVAILABLE" | "SEATS_ACTIVE" | "AGENTS_RUNNING" | "GENERATION_PENDING"
+  | "HANDOFF_UNAVAILABLE" | "HANDOFF_NOT_HELD" | "HANDOFF_CHANGED";
 
 export interface DaemonUpdateStatus {
   readonly restartEvidence?: { readonly prepared: boolean; readonly managers: readonly { readonly space: string; readonly seats: number; readonly fenced: boolean }[] };
@@ -458,7 +461,7 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     if (obj.refresh !== undefined && typeof obj.refresh !== "boolean") return bad(id, "refresh must be a boolean");
     return { ok: true, request: { v, id, op, ...(obj.refresh !== undefined ? { refresh: obj.refresh } : {}) } };
   }
-  if (op === "daemon-stop") {
+  if (op === "daemon-stop" || op === "daemon-retain-stop") {
     if (obj.commit !== undefined && typeof obj.commit !== "boolean") return bad(id, "commit must be a boolean");
     return { ok: true, request: { v, id, op, ...(obj.commit !== undefined ? { commit: obj.commit } : {}) } };
   }

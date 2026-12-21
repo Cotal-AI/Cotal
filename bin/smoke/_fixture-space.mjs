@@ -110,6 +110,9 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
     const cli = join(runtime, 'dist', 'cotal.js');
     const call = args => new Promise((resolve, reject) => execFile(node, [cli, ...args], { env, cwd: participant, timeout: 120_000, windowsHide: true }, (error, stdout, stderr) => error ? reject(new Error(stderr || stdout || error.message)) : resolve(JSON.parse(stdout))));
     async function openPeer() {
+      // One endpoint per identity: a second one shares the first's inbox, and the replies split between them.
+      await peer?.stop();
+      peer = undefined;
       assert.ok(cliLifecycle);
       const provisioner = new CotalEndpoint({ space, servers,
         creds: await mintCreds(auth, newIdentity(), 'provisioner'),

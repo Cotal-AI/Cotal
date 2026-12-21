@@ -3,7 +3,7 @@ import { probeLiveness } from "@cotal-ai/workspace/liveness";
 import { tryServiceAdmission } from "./agent-app-admission.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
-import { HostedWorkflowsActive, type hostedManagerChildren } from "./manager-children.js";
+import { GenerationRefusalError, HostedWorkflowsActive, type hostedManagerChildren } from "./manager-children.js";
 import type { ManagerChild } from "./manager-unit.js";
 import type { Live } from "./manager.js";
 
@@ -42,6 +42,39 @@ export async function holdHostedServiceAdmission(live: Map<string, Live>, attemp
     await generationCall(child, attemptId, "hold-service");
     if (l.child !== child) throw new Error("the hosted Manager changed during service confirmation");
   }
+}
+
+type HeldCall = (child: ManagerChild, attemptId: string, op: "hold-service" | "abort", reason?: "update") => Promise<unknown>;
+/** The retry loop a Manager's unconfirmed abort is handed to, so its hold is asked to end again until it does. */
+type AbortRetries = { keep(child: ManagerChild, attemptId: string, error?: unknown): void; settle(child: ManagerChild, attemptId: string): void };
+
+/** Holds every hosted Manager's new lifecycle work for an update, all at once, each under its own recorded attempt.
+ *  A hold already recorded for another operation refuses it before anything is sent. If any Manager does not hold,
+ *  every hold that may have landed is given back and the error names that Manager's space. */
+export async function holdRetainedSeats(live: Map<string, Live>, attempts: Map<ManagerChild, string>, call: HeldCall, retries?: AbortRetries): Promise<void> {
+  if (attempts.size) throw new Error("another lifecycle operation holds a hosted Manager");
+  const rows = [...live.values()].flatMap(l => l.child ? [{ space: l.view.space, child: l.child, attemptId: randomUUID() }] : []);
+  for (const row of rows) attempts.set(row.child, row.attemptId);
+  const results = await Promise.allSettled(rows.map(row => call(row.child, row.attemptId, "hold-service", "update")));
+  const failed = results.findIndex(result => result.status === "rejected");
+  if (failed === -1) return;
+  // Only a Manager that answered no holds nothing. A call that timed out or lost its channel may still have landed,
+  // so its attempt is aborted like a placed hold; the Manager runs that abort after the hold it follows.
+  rows.forEach((row, i) => { const result = results[i]!; if (result.status === "rejected" && result.reason instanceof GenerationRefusalError) attempts.delete(row.child); });
+  await releaseRetainedSeats(live, attempts, call, retries);
+  const { reason } = results[failed] as PromiseRejectedResult;
+  throw new Error(`a hosted Manager in ${rows[failed]!.space} could not hold its seats: ${reason instanceof Error ? reason.message : String(reason)}`);
+}
+
+/** Gives back every hold placed for an update, all at once. A confirmed abort forgets its attempt; an unconfirmed one
+ *  stays recorded and goes to the retry loop, which asks again under the same attempt. */
+export async function releaseRetainedSeats(_live: Map<string, Live>, attempts: Map<ManagerChild, string>, call: HeldCall, retries?: AbortRetries): Promise<void> {
+  await Promise.all([...attempts].map(async ([child, attemptId]) => {
+    try { await call(child, attemptId, "abort"); }
+    catch (error) { retries?.keep(child, attemptId, error); return; }
+    if (attempts.get(child) === attemptId) attempts.delete(child);
+    retries?.settle(child, attemptId);
+  }));
 }
 
 export function acquireManagerAdmission(home: string, daemonHome?: string): (() => void) | undefined {

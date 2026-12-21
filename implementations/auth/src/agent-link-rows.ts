@@ -1,6 +1,6 @@
 import {
   EpEnvelopeError, assertDerivedOwnerToken, assertIssuedSpace, assertLifecycleToken, assertValidOwnerToken,
-  isContractDigest, isLinkOperationId, parseAgentUid,
+  isContractDigest, isLinkOperationId, parseAgentStartChain, parseAgentUid, type AgentChainEntry,
 } from "@cotal-ai/core";
 
 export interface LinkTarget {
@@ -48,6 +48,8 @@ export type LinkPlan = LinkTarget & {
   custody: LinkCustody;
   expectedIdentityRevision: number;
   linkSeq: number;
+  /** The chain a first link records beside its identity record. Absent records none. */
+  startChain?: AgentChainEntry[];
 };
 
 export type LinkJournal = LinkPlan & { v: 1 } & (
@@ -172,8 +174,19 @@ export function linkPlan(value: LinkPlan, space: string): LinkPlan {
   }
   revision(value.expectedIdentityRevision, 0);
   revision(value.linkSeq);
-  return { ...linkTarget(value, space), authorization: auth, custody,
+  if ((value.linkSeq === 1) !== (value.expectedIdentityRevision === 0)) {
+    return refuseLink("has a link sequence and an expected identity revision that disagree");
+  }
+  const target = linkTarget(value, space);
+  const plan = { ...target, authorization: auth, custody,
     expectedIdentityRevision: value.expectedIdentityRevision, linkSeq: value.linkSeq };
+  if (!Object.hasOwn(value, "startChain")) return plan;
+  if (value.linkSeq !== 1) return refuseLink("carries a start chain past its first link");
+  try {
+    return { ...plan, startChain: parseAgentStartChain(value.startChain, target.agentUid) };
+  } catch {
+    return refuseLink("has an unreadable start chain");
+  }
 }
 
 // Owner question 2: private rows are closed and versioned from their first write.
@@ -183,7 +196,7 @@ export function parseLinkJournal(value: unknown, target: LinkTarget): LinkJourna
     "authorization", "custody", "expectedIdentityRevision", "linkSeq", "stage"];
   if (stage === "bound" || stage === "release-prepared") fields.push("bindingRevision");
   if (stage === "release-prepared") fields.push("pins");
-  const row = exact(value, fields) as unknown as LinkJournal;
+  const row = exact(value, fields, ["startChain"]) as unknown as LinkJournal;
   if (row.v !== 1 || row.agentUid !== target.agentUid || row.operationId !== target.operationId ||
       row.owner !== target.owner || row.actor !== target.actor || row.lifecycleUid !== target.lifecycleUid ||
       (stage !== "reserved" && stage !== "bound" && stage !== "release-prepared")) return refuseLink("journal does not match the exact target");
@@ -191,4 +204,23 @@ export function parseLinkJournal(value: unknown, target: LinkTarget): LinkJourna
   if (row.stage !== "reserved") revision(row.bindingRevision);
   if (row.stage === "release-prepared") releasePins(row.pins);
   return row;
+}
+
+/** The winner row `recordAgentLinkWinner` writes: the target, the journal and binding revisions it
+ *  committed from, and the release pins. The row is closed: a missing, extra or mistyped field is refused. */
+export function parseLinkWinner(value: unknown, expected: { space: string; agentUid: string }) {
+  const row = exact(value, ["v", "space", "agentUid", "operationId", "owner", "actor", "lifecycleUid",
+    "journalRevision", "bindingRevision", "pins"]);
+  const { v, journalRevision, bindingRevision } = row;
+  if (v !== 1 || typeof journalRevision !== "number" || typeof bindingRevision !== "number") {
+    return refuseLink("has an invalid winner row");
+  }
+  revision(journalRevision);
+  revision(bindingRevision);
+  const target = linkTarget({
+    space: text(row.space), agentUid: text(row.agentUid), operationId: text(row.operationId),
+    owner: text(row.owner), actor: text(row.actor), lifecycleUid: text(row.lifecycleUid),
+  }, expected.space);
+  if (target.agentUid !== expected.agentUid) return refuseLink("has a winner row for another permanent ID");
+  return { v, ...target, journalRevision, bindingRevision, pins: releasePins(row.pins) };
 }

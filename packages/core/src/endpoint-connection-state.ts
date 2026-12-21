@@ -53,9 +53,13 @@ export interface ConnectionState {
    *  cleared with the rest of the connection's state, so a bind that failed or is still running never
    *  has it. */
   bound?: NatsConnection;
-  /** Unsettled durable delivery NAK callbacks on the current connection, drained only after pull
+  /** The NAK that answers each durable copy still waiting on this endpoint, keyed by the consumer
+   *  that delivered it and the message's stream sequence. One entry per message, so a redelivery of
+   *  a message already held replaces its entry instead of adding one, and an entry holds the copy's
+   *  acknowledgement subject rather than its payload. An entry goes when the message is acked through
+   *  any of its delivery handles, and when the handle that owns it naks it. Drained only after pull
    *  consumers have unsubscribed during a handoff stop (`publishOffline: false`). */
-  pendingDurableNaks: Set<() => void>;
+  pendingDurableNaks: Map<string, () => void>;
 }
 
 /** A state with no connection: every handle unset and every collection empty. */
@@ -68,6 +72,6 @@ export function newConnectionState(): ConnectionState {
     pluginChannelsEnabled: false,
     nativeBound: false,
     boundConsumers: new Map(),
-    pendingDurableNaks: new Set(),
+    pendingDurableNaks: new Map(),
   };
 }

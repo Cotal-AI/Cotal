@@ -1,5 +1,6 @@
 import type { Manager } from "./manager.js";
 import { DEFAULT_WORKFLOW_GATE_MS } from "./run-hosting-gate.js";
+import { serviceHoldRefusal } from "./service-hold-reason.js";
 
 /** Closed refusal reasons carried on every ok:false reply to hold-service and release-custody. */
 export type GenerationRefusalReason =
@@ -47,7 +48,7 @@ export function parentGenerationHandler(mgr: GenerationManager, send: (frame: ob
     await mgr.reclaimReleasedSeats().catch(() => {});
   };
 
-  return (frame: { kind?: unknown; attemptId?: unknown; op?: unknown }) => {
+  return (frame: { kind?: unknown; attemptId?: unknown; op?: unknown; reason?: unknown }) => {
     if (frame.kind === "machine-supervisor-changed") return pending = pending.then(async () => {
       await reclaimIfReleased();
       disarmGate();
@@ -87,7 +88,7 @@ export function parentGenerationHandler(mgr: GenerationManager, send: (frame: ob
           if (!mgr.armWorkflowGate(attemptId, DEFAULT_WORKFLOW_GATE_MS, onParked)) { refuseWithReason("another-attempt"); return; }
           workflowGate = attemptId;
         } else if (frame.op === "hold-service") {
-          if (!await mgr.holdServiceAdmission(true, attemptId)) {
+          if (!await mgr.holdServiceAdmission(true, attemptId, serviceHoldRefusal(frame.reason))) {
             refuseWithReason(mgr.hostedWorkflowEffectInFlight() ? "effect-in-flight" : "not-active");
             return;
           }

@@ -1,22 +1,18 @@
-/** Render the shipped console components and drive their real Ink key handlers. */
+/**
+ * Render the shipped console components and drive their real Ink key handlers.
+ * (the one scenario that needs a real broker — SpacePicker's native `listSpaces` refresh — runs
+ * separately as `smoke:console-cursor:live`, `console-cursor-live.smoke.tsx`)
+ */
 import assertBase from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import React, { act, StrictMode } from "react";
 import { render, Text, useInput } from "ink";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
-import { jetstream, jetstreamManager } from "@nats-io/jetstream";
-import { Kvm } from "@nats-io/kv";
-import { chatSubject, chatWildcard, openChannelRegistry, presenceBucket, writeChannelConfig, writeChannelDefaults, type Presence } from "@cotal-ai/core";
-import { awaitBrokerReady, countedAssert, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import type { Presence } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { useListCursor } from "../dist/console/ui/useListCursor.js";
 import { CommandPalette } from "../dist/console/ui/CommandPalette.js";
 import { Roster } from "../dist/console/ui/Roster.js";
 import { NeedsYou } from "../dist/console/ui/NeedsYou.js";
-import { SpacePicker } from "../dist/console/ui/SpacePicker.js";
 import { Sequence } from "../dist/console/ui/topo/Sequence.js";
 import { foldTopo } from "../dist/console/ui/topo/model.js";
 import type { FeedEntry, MeshSnapshot } from "@cotal-ai/workspace/view";
@@ -183,63 +179,8 @@ const feed: FeedEntry[] = Array.from({ length: 5 }, (_, i) => ({
   } finally { await term.close(); }
 }
 
-// SpacePicker gets its rows through the real listSpaces API, not a replaced module or hook.
-const port = await freePort();
-const servers = `nats://127.0.0.1:${port}`;
-const store = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}cursor-`));
-const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", store], { stdio: "ignore" });
-const release = teardownOnSignal(broker, store);
-let nc: NatsConnection | undefined;
-try {
-  await awaitBrokerReady(async () => {
-    try { const probe = await connect({ servers, reconnect: false }); await probe.close(); return true; }
-    catch { return false; }
-  }, { servers, attempts: 50, delayMs: 100 });
-  nc = await connect({ servers, reconnect: false });
-  const jsm = await jetstreamManager(nc);
-  let selected: string | undefined;
-  const term = await terminal(<SpacePicker server={servers} onSelect={(space) => { selected = space; }} />);
-  try {
-    await term.screen(/no spaces found on this server\. For a local mesh, run `(?:pnpm )?cotal up` and connect to the address it reports\. *(?:│)?$/m);
-    await term.key("j"); await term.key("\x1b[B");
-    for (const space of ["alpha", "beta", "gamma"]) {
-      await jsm.streams.add({ name: `CHAT_${space}`, subjects: [chatWildcard(space)] });
-    }
-    const presence = await new Kvm(nc).create(presenceBucket("alpha"));
-    await presence.put("local.manager", JSON.stringify({
-      card: { id: "local.manager", name: "manager", kind: "endpoint" }, status: "idle", ts: Date.now(),
-    } satisfies Presence));
-    await term.key("r"); await term.screen("▸ alpha   0 agents · 0 ch · 0 msgs");
-    await act(async () => { await pause(); });
-    await term.key("\r"); assert.equal(selected, "alpha", "Picker refills with its first space selected");
-    await term.key("j"); await term.key("\r"); assert.equal(selected, "beta");
-    await term.key("\x1b[A"); await term.key("\r"); assert.equal(selected, "alpha");
-    console.log("PASS space picker native listSpaces refresh after empty-list navigation");
-
-    await presence.put(peers[0].card.id, JSON.stringify(peers[0]));
-    await term.key("r"); await term.screen("▸ alpha   1 agents · 0 ch · 0 msgs");
-    console.log("PASS space picker counts agents and excludes endpoints");
-
-    const registry = await openChannelRegistry(nc, "alpha", { create: true });
-    await writeChannelDefaults(registry, { replay: false });
-    for (const channel of ["all", "empty", "quiet", "removed", "events.local.alice"])
-      await writeChannelConfig(registry, channel, { description: channel });
-    await registry.delete("removed");
-    await registry.put("invalid", "null");
-    const js = jetstream(nc);
-    for (const channel of ["all", "traffic-only", "events.local.alice"])
-      await js.publish(chatSubject("alpha", "local", "alice", channel), new Uint8Array());
-    await term.key("r"); await term.screen("▸ alpha   1 agents · 4 ch · 3 msgs");
-    await js.publish(chatSubject("alpha", "local", "alice", "empty"), new Uint8Array());
-    await term.key("r"); await term.screen("▸ alpha   1 agents · 4 ch · 4 msgs");
-    console.log("PASS space picker counts configured and retained channels once, excluding event channels");
-  } finally { await term.close(); }
-} finally {
-  await nc?.close();
-  await killAndAwaitExit(broker);
-  release();
-  assert.ok(broker.exitCode !== null || broker.signalCode !== null, "Owned broker has exited");
-  console.log(`Retained cursor broker evidence: ${store}`);
-}
+// SpacePicker gets its rows through the real listSpaces API, not a replaced module or hook; that
+// one scenario needs a real broker and runs separately as `smoke:console-cursor:live`
+// (`console-cursor-live.smoke.tsx`).
 console.log("CONSOLE CURSOR SMOKE OK");
 emitSentinel({ passed: cells(), failed: 0 });
