@@ -183,12 +183,18 @@
  *      creates reads `600 root:root`; runs/ reads 755, the run file 644, last-install.json 644 and last-installed.json 644;
  *  W99: a lock file made 0644 as an earlier worker made it reads `644 root:root` before a check (the control); after the
  *      check, which exits 0 and ends newer-available, it reads `600 root:root` with the same inode number;
+ * In W100 and W101 a flock stand-in at /usr/sbin/flock, ahead of the real /usr/bin/flock on the worker's own PATH, reads the
+ * worker's wait. For a call on fd 9 it first tries `/usr/bin/flock -n 9`: if that takes the lock it logs `free`; otherwise it logs
+ * `held`, runs the real call with the worker's own arguments, logs `acquired <epoch ms>` and exits with that call's status. The
+ * lock stays with the worker's inherited fd 9 either way. Every other call goes straight to /usr/bin/flock.
  *  W100: on such a 0644 lock nobody's open exits 0 (the control). After one check, nobody's open exits 66, and a second
- *      check exits 0, ends newer-available, and takes under 10 s;
- *  W101 control, a stated limit: nobody opens the 0644 lock and holds it for 20 s before the change reaches it. A check then
- *      narrows the file (after it, a new nobody open exits 66: the control) but still waits behind that descriptor: 5 s after it
- *      starts it has not exited and its run file reads waiting, stage lock; it exits 0 and ends newer-available at least 14 s
- *      after it started. The narrowing cannot revoke a descriptor opened before it; the holder's exit ends the wait.
+ *      check exits 0 and ends newer-available, and the stand-in logged `free` for it: its wait found the lock free;
+ *  W101 control, a stated limit: nobody opens the 0644 lock and holds it before the change reaches it. A check then narrows the
+ *      file (after it, a new nobody open exits 66: the control) but still waits behind that descriptor. The holder's last steps
+ *      before it exits copy the check's run file and write their own time in epoch ms to a marker. The copy reads waiting, stage
+ *      lock; the stand-in logged `held` for the check (W100's `free` is the other answer); and the check's `acquired` time and
+ *      its run's `ended` both come after the marker's time. The check exits 0 and ends newer-available. The narrowing cannot
+ *      revoke a descriptor opened before it; the holder's exit ends the wait.
  * The order of the narrowing and the open. A chmod stand-in at /usr/sbin/chmod, ahead of the real /usr/bin/chmod on the worker's
  * own PATH, logs each call whose last argument is the lock, with whether the calling worker then holds a descriptor on the lock
  * (from /proc/<worker>/fd), and runs the real chmod. Predictions, as literals:
