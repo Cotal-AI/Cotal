@@ -613,16 +613,20 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
       return;
     }
 
-    // THE FIRST OBSERVATION IS THE ONE GRADED, with no wait of any kind between the command's exit
-    // and this read. A finished cut has awaited the restart: the cut awaits the release handle, the
-    // release awaits `startProcessService`, that awaits the delivery adapter's readiness, and the
-    // daemon publishes `delivery-ready` only after it holds the shard-0 lease and has written its
-    // own pid record. A row that only becomes bound some seconds later is a different promise than
-    // the one this suite makes.
+    // THE BARE ROW IS READ FIRST, with no wait of any kind between the command's exit and it. That
+    // row is the surface the defect showed on, and it is the one read this cell can place first: a
+    // `status --components` run takes the responder reading for its own bare report before it takes
+    // the component one, so putting it first would leave the earlier of its two readings ungraded.
+    // A finished cut has awaited the restart: the cut awaits the release handle, the release awaits
+    // `startProcessService`, that awaits the delivery adapter's readiness, and the daemon reports
+    // ready only once it holds the shard-0 lease and has written its own pid record. A row that
+    // only becomes bound some seconds later is a different promise than the one this suite makes.
+    //
+    // `--components` runs after it, so `servingOnNewPid` grades the second read, not the first.
     const afterPid = livePidOf(live.ws, "delivery");
+    const afterBare = bareResponderRow(await statusText([]));
     const afterComponents = componentsDeliveryBlock(await statusText(["--components"]));
     const serving = servingRow(afterComponents);
-    const afterBare = bareResponderRow(await statusText([]));
     const afterFacts = deliveryRecordFacts(live.ws, live.cotalHome, SPACE);
 
     const replaced = afterPid !== undefined && afterPid !== live.deliveryPid;
@@ -633,7 +637,7 @@ async function runRecordCell(scratchRoot: string, sharedXdgHome: string): Promis
     record(
       name,
       servingOnNewPid && bound && recordFollows && oldGone,
-      `${control} · after: serving=${serving} replaced=${replaced} servingOnNewPid=${servingOnNewPid} bound=${bound} recordFollows=${recordFollows} oldGone=${oldGone} deliveryPid=${afterPid ?? "none"} ${factsDetail("rec", afterFacts)} · componentRow=${oneLine(afterComponents?.join(" ") ?? null, 150)} · bareRow=${oneLine(afterBare, 110)}`,
+      `${control} · after: firstRead=bare bound=${bound} serving=${serving} replaced=${replaced} servingOnNewPid=${servingOnNewPid} recordFollows=${recordFollows} oldGone=${oldGone} deliveryPid=${afterPid ?? "none"} ${factsDetail("rec", afterFacts)} · bareRow=${oneLine(afterBare, 110)} · componentRow=${oneLine(afterComponents?.join(" ") ?? null, 150)}`,
     );
   } finally {
     const prevHome = process.env.COTAL_HOME;

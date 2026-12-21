@@ -314,10 +314,16 @@ async function waitForCandidateManagerReady(
  *  other state, which keeps the local-process path unchanged. It throws nothing of its own.
  *
  *  The definition check is what keeps a definition that merely sits under the stack-delivery name
- *  from being stopped and started as this stack's daemon. `isStackMember` reads the saved launch
- *  and requires an adapter launch of the role's own adapter whose root's journal names it; the
- *  root comparison here ties that root to the folder being cut, so a definition pointing at
- *  another stack's folder is not this one's member. */
+ *  from being stopped and started as this stack's daemon. The root comparison comes FIRST, so a
+ *  definition launching at another folder is rejected here without that folder being read at all:
+ *  `isStackMember` reads the journal at the launch's own root, and another root's journal is one
+ *  this folder's cut has no business failing on. Once the roots match, `isStackMember` reads this
+ *  folder's journal, the same one read above, and requires an adapter launch of the role's own
+ *  adapter that the journal names.
+ *
+ *  This builds no refusal of its own. It does read records, and a read that cannot be decoded
+ *  throws: the cut's caller already reads this folder's journal before the cut starts, so an
+ *  unreadable one has failed before the fence is reached, and nothing here catches that. */
 function healthyDeliveryMember(
   root: string,
   space: string,
@@ -328,9 +334,10 @@ function healthyDeliveryMember(
   const instance = serviceInstances(space, STACK_DEFINITION.delivery).find((row) => row.name === instanceId);
   if (!instance || observeServiceProcess(instance.record.value) !== "running") return undefined;
   const definition = serviceDefinitionStore(space).read(instance.record.value.definition);
-  if (!definition || !isStackMember(space, definition.name)) return undefined;
+  if (!definition) return undefined;
   const launch = definition.record.value.launch;
   if (launch.type !== "adapter" || launch.options.root !== root) return undefined;
+  if (!isStackMember(space, definition.name)) return undefined;
   const recorded = readPidfile(localProcessPath(DELIVERY_PROCESS.pidFile, { root, space }));
   if (recorded !== undefined && recorded !== String(instance.record.value.process?.pid)) return undefined;
   return { definition, instance };
