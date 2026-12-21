@@ -147,6 +147,16 @@ published_rpm_kept() {
   shift 2
   mkdir "$root/none" "$root/published" "$root/other" "$root/unsigned"
   kept_build() { COTAL_LINUX_REPOSITORY_PUBLISHED_RPMS=$1 COTAL_LINUX_REPOSITORY_PINNED_KEY=$root/cotal.asc bash "$builder" "$2" "$package"; }
+  # RPM 6 answers an unknown tag with empty output, so two empty answers would compare equal. Each pair must hold two digests.
+  digest_pair() {
+    local payload=PAYLOADDIGEST answer
+    rpm --querytags | grep -qx PAYLOADSHA256 && payload=PAYLOADSHA256
+    answer=$(rpm -qp --nosignature --queryformat "%{SHA256HEADER} %{$payload}" "$1")
+    [[ $answer =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] \
+      || { printf 'FAIL: control: no header and payload digests for %s: "%s"\n' "${1##*/}" "$answer" >&2; exit 1; }
+    printf '%s\n' "$answer"
+  }
+  digest_pair "$package" > /dev/null
   sleep 1
   kept_build "$root/none" "$root/fresh" > /dev/null
   cmp -s "$first" "$root/fresh/rpm/$arch/$name" \
@@ -172,8 +182,10 @@ published_rpm_kept() {
   grep -Fx "The published $name is another package than this one. Nothing was built." "$root/other.log"
   [[ ! -e $root/other-build ]]
   cp "$root/bad/rpm/$arch/$name" "$root/unsigned/$name"
-  local query='%{SHA256HEADER} %{PAYLOADDIGEST}'
-  [[ $(rpm -qp --nosignature --queryformat "$query" "$root/unsigned/$name") == "$(rpm -qp --nosignature --queryformat "$query" "$package")" ]] \
+  local signed_elsewhere fresh
+  signed_elsewhere=$(digest_pair "$root/unsigned/$name")
+  fresh=$(digest_pair "$package")
+  [[ $signed_elsewhere == "$fresh" ]] \
     || { printf '%s\n' 'FAIL: control: the package signed by another key has other contents' >&2; exit 1; }
   if kept_build "$root/unsigned" "$root/unsigned-build" > "$root/unsigned.log" 2>&1; then
     printf '%s\n' 'FAIL: a rebuild kept a published package signed by another key' >&2; exit 1
