@@ -2,8 +2,9 @@ import { writeSync } from "node:fs";
 import { userInfo } from "node:os";
 import { createElement } from "react";
 import { chatWildcard, type ParsedArgs } from "@cotal-ai/core";
-import { colorEnabled, inputDisabledByFlag } from "@cotal-ai/workspace";
-import { connectOrExit, userViewAuthOrExit } from "../lib/connect.js";
+import { colorEnabled, inputDisabledByFlag, isConnectRefusal } from "@cotal-ai/workspace";
+import { connectOrExit, userViewAuthOrThrow, type UserViewAuth } from "../lib/connect.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { runLog } from "../render.js";
 import { openObserver, type ObserverAuth } from "@cotal-ai/workspace/view";
 import type { ControlCtx } from "@cotal-ai/workspace/control";
@@ -35,7 +36,18 @@ export async function console_(args: ParsedArgs): Promise<void> {
   // Resolve WHICH running mesh (server + trust material) from any directory — same as `spawn`/`web`.
   // Admin authentication does not widen the console's chat-only tap.
   const conn = await connectOrExit(values, "admin");
-  const user = conn.bearer ? await userViewAuthOrExit(conn, "admin") : undefined;
+  // A command without structured output: the kernel reports a bare ConnectRefusal as one line with
+  // exit 1, so the refusal becomes its classified failure. Telemetry records the refusal itself,
+  // keeping the service's reason out of it as for the structured commands; the report keeps the
+  // refusal's own words.
+  let user: UserViewAuth | undefined;
+  try { user = conn.bearer ? await userViewAuthOrThrow(conn, "admin") : undefined; }
+  catch (e) {
+    if (!isConnectRefusal(e)) throw e;
+    const failure = e.failure();
+    recordTelemetryFailure(failure.outcome, failure.code, e);
+    throw failure;
+  }
   const { server, space: resolvedSpace, creds, auth } = conn;
   // Auth/user mode pins its one space; open mode keeps --space (undefined → the overview picker).
   const space = auth || user ? resolvedSpace : values.space;

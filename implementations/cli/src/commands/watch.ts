@@ -1,10 +1,10 @@
 import { writeSync } from "node:fs";
 import { chatWildcard, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { colorEnabled, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, isConnectRefusal, jsonFlag, plainFlag, presentationOf, recordOperationSpace, writeStreamRecord, userViewAuth, targetFlags } from "@cotal-ai/workspace";
+import { colorEnabled, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, isConnectRefusal, jsonFlag, plainFlag, presentationOf, recordOperationSpace, writeStreamRecord, targetFlags } from "@cotal-ai/workspace";
 import { MeshView, openObserver } from "@cotal-ai/workspace/view";
 import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { completingFlagValue } from "../lib/completion.js";
-import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrThrow, userViewAuthOrThrow } from "../lib/connect.js";
 import { crossFolderRemedy, displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
 import { watchSetupFailureRecords } from "../lib/stream-setup-failure.js";
 import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
@@ -48,10 +48,10 @@ export async function watch(args: ParsedArgs): Promise<void> {
   } catch (error) {
     if (!args.values.json) throw error;
     // A refusal says why in its own words, as the plain form does. A target that is not running or
-    // will not admit this caller is refused as a ConnectRefusal, which carries the same classified
-    // failure a CommandFailure does, so it is read through `failure()` rather than falling into the
-    // generic sentence below under OPERATION_FAILED. Any other failure keeps that sentence, because
-    // its message is not written for an operator.
+    // will not admit this caller, or a refused view exchange, lands as a ConnectRefusal, which
+    // carries the same classified failure a CommandFailure does, so it is read through `failure()`
+    // rather than falling into the generic sentence below under OPERATION_FAILED. Any other
+    // failure keeps that sentence, because its message is not written for an operator.
     const refusal = isConnectRefusal(error) ? error : undefined;
     const remedy = refusal && spaceChoiceRemedy(refusal.cause, "watch", args, args.raw);
     const failure = isCommandFailure(error) ? error : refusal?.failure(remedy !== undefined ? () => remedy
@@ -76,7 +76,7 @@ async function watchSession(args: ParsedArgs, resolved: { space?: string }): Pro
   resolved.space = connection.space;
   recordOperationSpace(connection.space);
   if (filter === "dms" && (connection.bearer || connection.creds)) throw new CommandFailure("refused", "UNSUPPORTED", "this observer is narrowed to channel traffic in authenticated spaces; no broader credential or private conversation was substituted");
-  const user = connection.bearer ? values.json ? await userViewAuth(connection, "admin") : await userViewAuthOrExit(connection, "admin") : undefined;
+  const user = connection.bearer ? await userViewAuthOrThrow(connection, "admin") : undefined;
   let opened = false;
   const ep = openObserver({
     space: connection.space, server: connection.server, tls: connection.tls, name: "watch", auth: user ? { user } : { creds: connection.creds },

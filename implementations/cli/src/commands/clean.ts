@@ -21,6 +21,7 @@ import {
   deleteSpaceAuth,
   localProcessPath,
   foreignStoreEntries,
+  isConnectRefusal,
   localMeshesForRoot,
   oneLine,
   presentationOf,
@@ -47,7 +48,8 @@ import {
   restoreOnlyCopyClause,
   userAuthSpacesOnDisk,
 } from "@cotal-ai/workspace";
-import { connectOrExit, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrExit, userViewAuthOrThrow, type UserViewAuth } from "../lib/connect.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
 import { c, stderrLine } from "../ui.js";
 import { cotalRoot, linkedCotalRefusal } from "../lib/paths.js";
@@ -398,7 +400,18 @@ function checkCleanStorePath(root: string, requested: string): void {
 export async function purgeHistory(values: { server?: string; space?: string; creds?: string; dms?: boolean }): Promise<void> {
   const conn = await connectOrExit(values, "purger");
   const pluginChannels = await hasLocalPluginHistory(conn);
-  const user = conn.bearer ? await userViewAuthOrExit(conn, "purger") : undefined;
+  // A command without structured output: the kernel reports a bare ConnectRefusal as one line with
+  // exit 1, so the refusal becomes its classified failure. Telemetry records the refusal itself,
+  // keeping the service's reason out of it as for the structured commands; the report keeps the
+  // refusal's own words.
+  let user: UserViewAuth | undefined;
+  try { user = conn.bearer ? await userViewAuthOrThrow(conn, "purger") : undefined; }
+  catch (e) {
+    if (!isConnectRefusal(e)) throw e;
+    const failure = e.failure();
+    recordTelemetryFailure(failure.outcome, failure.code, e);
+    throw failure;
+  }
   const { server, space, creds } = conn;
   const result = await clearSpaceHistory({
     servers: server,
