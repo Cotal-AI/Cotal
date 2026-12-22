@@ -209,13 +209,24 @@ console.log("removed mint option");
     const unread = await outcome(() => call(vanishing));
     ok(`${label}: an own accessor that removes itself is refused by name without being read`,
       unread === removed && reads === 0, { unread, reads });
+    for (const [kind, installs] of [["would install an own value", true], ["would return undefined", false]] as const) {
+      let gets = 0;
+      const prototype = Object.defineProperty({}, "initializePluginChannelState", { get() {
+        gets++;
+        if (installs) Object.defineProperty(this, "initializePluginChannelState", { value: true });
+        return undefined;
+      } });
+      const got = await outcome(() => call(Object.assign(Object.create(prototype) as MintOpts, base)));
+      ok(`${label}: an inherited accessor that ${kind} is refused by name without being read`,
+        got === removed && gets === 0, { got, gets });
+    }
     const reached = provisioned - before;
     const blank = await outcome(() => call(Object.assign(Object.create(unset) as MintOpts, base)));
     ok(`${label}: control: the name inherited with no value is accepted`, blank === "accepted", blank);
     const control = await outcome(() => call({ ...base }));
     ok(`${label}: control: the same call without it is accepted`, control === "accepted", control);
     if (label.startsWith("provisionAgent"))
-      ok(`${label}: the 4 refused calls reach no provisioner method, and the 2 accepted calls reach 4`,
+      ok(`${label}: the 6 refused calls reach no provisioner method, and the 2 accepted calls reach 4`,
         reached === 0 && provisioned - before === 4, { reached, total: provisioned - before });
   }
 }

@@ -232,13 +232,18 @@ export function permissionsFor(
 export type SeeActivation = "not-activated" | "activated";
 
 /** A caller that skips the `MintOpts` type must not take a successful call as this option honored.
- *  An own property is refused without being read, an inherited one when its value is not undefined.
- *  This covers a plain options object, its accessors and inherited values. An object built to defeat
- *  the check, such as a Proxy with lying traps, is outside it. */
+ *  An own property is refused, any accessor is refused without being called, and an inherited value
+ *  is refused when it is not undefined. This covers a plain options object, its accessors and
+ *  inherited values. A Proxy with lying traps, or any object built to defeat the check, is outside it.
+ *  The property is never read, because reading it runs caller code that can change the object. */
 export function refuseRemovedMintOptions(opts: MintOpts): void {
-  if (Object.hasOwn(opts, "initializePluginChannelState")
-    || (opts as { initializePluginChannelState?: unknown }).initializePluginChannelState !== undefined)
-    throw new Error("the mint option initializePluginChannelState was removed and nothing replaces it");
+  for (let holder: object | null = opts; holder !== null; holder = Object.getPrototypeOf(holder) as object | null) {
+    const property = Object.getOwnPropertyDescriptor(holder, "initializePluginChannelState");
+    if (!property) continue;
+    if (holder === opts || !Object.hasOwn(property, "value") || property.value !== undefined)
+      throw new Error("the mint option initializePluginChannelState was removed and nothing replaces it");
+    return;
+  }
 }
 
 function loweredPermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts, seeActivation: SeeActivation): Record<string, unknown> {
