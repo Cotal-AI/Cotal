@@ -29,7 +29,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -46,7 +46,7 @@ import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
-const EXPECTED_CHECKS = 17;
+const EXPECTED_CHECKS = 20;
 let checks = 0;
 function pass(line: string): void { checks++; console.log(line); }
 
@@ -109,8 +109,52 @@ for (const dryRun of [true, false]) {
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-type Race = "R1" | "R2" | "R3";
+for (const flag of ["--dry-run", "--yes"]) {
+  const root = mkdtempSync(join(tmpdir(), "dou-parked-"));
+  try {
+    const account = join(root, "home"), cotal = join(account, ".cotal"), runtime = join(root, "rt");
+    const home = join(cotal, "daemon"), folder = join(root, "linked-daemon");
+    for (const dir of [cotal, runtime]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const native = lostHomeNativeFixture(root, home, account);
+    native.defaultUnit(true);
+    const env = smokeTelemetryEnv({ ...native.env, HOME: account, COTAL_HOME: cotal, XDG_RUNTIME_DIR: runtime,
+      XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"),
+      USER: "probe", LOGNAME: "probe", TMPDIR: root });
+    const call = (...args: string[]) => {
+      const child = spawnSync(process.execPath, [entry, "daemon", ...args, "--json"], { env, cwd: root, encoding: "utf8", timeout: 20_000 });
+      assert.ok(child.stdout, `${args.join(" ")} did not return JSON`);
+      return JSON.parse(child.stdout) as { result?: { state: string }; error?: { code: string; message: string } };
+    };
+    assert.equal(call("install").result?.state, "installed");
+    const unit = join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName), unitBytes = readFileSync(unit);
+    const parked = "service-startup-recovery.json", receipt = "service-unit.json";
+    renameSync(join(home, receipt), join(home, parked));
+    renameSync(home, folder);
+    symlinkSync(folder, home);
+    const contents = () => ({ mode: lstatSync(folder).mode, entries: readdirSync(folder).sort(), parked: readFileSync(join(folder, parked), "utf8") });
+    const before = contents(), calls = readFileSync(native.calls, "utf8");
+    const refused = call("uninstall", flag);
+    assert.equal(refused.error?.code, "CONFLICT");
+    assert.equal(refused.error?.message, `${home} is a symbolic link, not a daemon folder; nothing was changed`);
+    assert.equal(readFileSync(native.calls, "utf8"), calls, "no native call was recorded");
+    assert.deepEqual(contents(), before);
+    assert.equal(readlinkSync(home), folder);
+    assert.deepEqual(readFileSync(unit), unitBytes);
+    unlinkSync(home);
+    renameSync(folder, home);
+    const control = call("uninstall", flag), dryRun = flag === "--dry-run";
+    assert.equal(control.result?.state, dryRun ? "would-remove" : "removed", control.error?.message);
+    assert.equal(existsSync(join(home, parked)), false);
+    if (dryRun) assert.equal(readFileSync(join(home, receipt), "utf8"), before.parked);
+    else assert.equal(existsSync(join(home, receipt)), false);
+    assert.equal(existsSync(unit), dryRun);
+    pass(`ROW parked receipt, ${flag} | linked home: ${refused.error.code}: ${refused.error.message} | native calls: none | linked folder: unchanged | the same folder in place: ${control.result.state} | receipt: ${dryRun ? "restored" : "removed"}`);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+type Race = "R1" | "R2" | "R3" | "R4";
 function recoveryRace(race: Race, swap: boolean) {
+  const absent = race === "R1" || race === "R4";
   const root = mkdtempSync(join(tmpdir(), "dou-race-"));
   try {
     const account = join(root, "home"), cotal = join(account, ".cotal"), runtime = join(root, "rt");
@@ -132,19 +176,19 @@ function recoveryRace(race: Race, swap: boolean) {
     assert.equal(invoke([entry, "daemon", "install", "--json"]).result?.state, "installed");
     const unit = join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName);
     const unitBytes = readFileSync(unit), receipt = join(saved, "service-unit.json");
-    if (race === "R1") renameSync(home, saved);
+    if (absent) renameSync(home, saved);
     else {
       mkdirSync(saved);
       renameSync(join(home, "service-unit.json"), receipt);
     }
     const receiptBytes = readFileSync(receipt);
-    if (race !== "R1") {
+    if (!absent) {
       mkdirSync(destination);
       chmodSync(destination, 0o755);
       writeFileSync(join(destination, "marker"), "untouched\n");
     }
     const recorder = join(native.env.PATH.split(":")[0]!, "systemctl");
-    const trigger = race === "R1" ? "show-environment" : race === "R2" ? "show" : "stop";
+    const trigger = race === "R1" ? "show-environment" : race === "R3" ? "stop" : "show";
     writeFileSync(join(tools, "systemctl"), `#!${process.execPath}
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -153,7 +197,7 @@ const event = ${JSON.stringify(event)};
 const home = ${JSON.stringify(home)};
 if (${swap} && args.includes(${JSON.stringify(trigger)}) && !existsSync(event)
     && (${race !== "R2"} || existsSync(home + '/service-repair.lock'))) {
-  if (${race !== "R1"}) renameSync(home, ${JSON.stringify(join(root, "moved-home"))});
+  if (${!absent}) renameSync(home, ${JSON.stringify(join(root, "moved-home"))});
   symlinkSync(${JSON.stringify(destination)}, home);
   const { dev, ino } = lstatSync(home, { bigint: true });
   writeFileSync(event, String(dev) + ':' + String(ino));
@@ -162,7 +206,7 @@ try { execFileSync(${JSON.stringify(recorder)}, args, { stdio: 'inherit' }); }
 catch (error) { process.exit(error.status ?? 1); }
 `, { mode: 0o700 });
     const before = readFileSync(native.calls, "utf8").length;
-    const reply = invoke([entry, "daemon", "uninstall", race === "R1" ? "--dry-run" : "--yes", "--json"]);
+    const reply = invoke([entry, "daemon", "uninstall", absent ? "--dry-run" : "--yes", "--json"]);
     const writes = readFileSync(native.calls, "utf8").slice(before).trim().split("\n").filter(Boolean)
       .map(line => (JSON.parse(line) as { operation: string }).operation)
       .filter(op => ["enable-linger", "daemon-reload", "enable", "disable", "start", "stop", "restart"].includes(op));
@@ -172,19 +216,20 @@ catch (error) { process.exit(error.status ?? 1); }
       assert.equal(readFileSync(event, "utf8"), `${dev}:${ino}`);
       assert.equal(readlinkSync(home), destination);
       assert.deepEqual(readFileSync(unit), unitBytes);
-      if (race === "R1") assert.equal(existsSync(destination), false);
+      if (absent) assert.equal(existsSync(destination), false);
       else {
         assert.equal(lstatSync(destination).mode & 0o777, 0o755);
+        assert.deepEqual(readdirSync(destination), ["marker"]);
         assert.equal(readFileSync(join(destination, "marker"), "utf8"), "untouched\n");
       }
       assert.equal(reply.error?.code, race === "R3" ? "OPERATION_UNKNOWN" : "CONFLICT");
       assert.equal(reply.error?.message, race === "R3" ? `the service was told to stop, then ${home} changed; uninstall did not continue and the unit file was kept`
         : `${home} is a symbolic link, not a daemon folder; nothing was changed`);
       assert.deepEqual(writes, race === "R3" ? ["stop"] : []);
-      return `${reply.error.code}: ${reply.error.message} | native writes: ${writes.join(", ") || "none"} | link and files: unchanged${race === "R1" ? "" : " | target mode: 0755"}`;
+      return `${reply.error.code}: ${reply.error.message} | native writes: ${writes.join(", ") || "none"} | link and files: unchanged${absent ? "" : " | target mode: 0755"}`;
     }
-    assert.equal(reply.result?.state, race === "R1" ? "would-remove" : "removed", reply.error?.message);
-    if (race === "R1") {
+    assert.equal(reply.result?.state, absent ? "would-remove" : "removed", reply.error?.message);
+    if (absent) {
       assert.deepEqual(writes, []);
       assert.deepEqual(readFileSync(unit), unitBytes);
     } else {
@@ -195,7 +240,7 @@ catch (error) { process.exit(error.status ?? 1); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-for (const race of ["R1", "R2", "R3"] as const)
+for (const race of ["R1", "R2", "R3", "R4"] as const)
   pass(`ROW ${race} recovery race | ${recoveryRace(race, true)} | no-swap control: ${recoveryRace(race, false)}`);
 
 const barrierRoot = mkdtempSync(join(tmpdir(), "dou-lock-"));
