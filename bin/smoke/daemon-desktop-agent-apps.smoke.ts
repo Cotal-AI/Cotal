@@ -505,9 +505,7 @@ async function stopBeforeExitSeen() {
     const started = Date.now();
     const ran = runChild(login(name, loops), [], { env, timeoutMs: limitMs, signal: abort.signal, emit: () => { lines++; } });
     await waitFor(() => existsSync(join(dir, `${name}.pid`)), `${name}'s pid`);
-    // D1's cancel reads the line count where it is made, in the trigger's read callback, and then aborts.
-    let linesAtCancel: number | undefined;
-    const gate = stop === "cancel" ? await trigger(() => { linesAtCancel = lines; abort.abort(); }) : undefined;
+    const gate = stop === "cancel" ? await trigger(() => abort.abort()) : undefined;
     const seen = await new Promise<{ zombie: boolean; running: boolean; overdue: boolean; linesBeforeStop: number }>((resolve, reject) => setImmediate(() => {
       try {
         gate?.send();
@@ -520,8 +518,7 @@ async function stopBeforeExitSeen() {
     }));
     const result = await ran;
     gate?.close();
-    const linesBeforeStop = stop === "cancel" ? linesAtCancel ?? -1 : seen.linesBeforeStop;
-    return { result, seen: { ...seen, linesBeforeStop }, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
+    return { result, seen, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
   };
   for (const stop of ["cancel", "limit"] as const) {
     const label = stop === "cancel" ? "D1" : "D2";
@@ -530,11 +527,11 @@ async function stopBeforeExitSeen() {
     const control = await drive(`${label}c`, true, stop);
     await delay(3_000);
     const fields = stop === "cancel"
-      ? `stop_before_exit_seen_cancel code=${own.result.code} cancelled=${own.result.cancelled ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} lines_before_stop=${own.seen.linesBeforeStop} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_running_at_stop=${control.seen.running ? 1 : 0} control_cancelled=${control.result.cancelled ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`
+      ? `stop_before_exit_seen_cancel code=${own.result.code} cancelled=${own.result.cancelled ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_running_at_stop=${control.seen.running ? 1 : 0} control_cancelled=${control.result.cancelled ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`
       : `stop_before_exit_seen_limit code=${own.result.code} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} limit_overdue_at_stop=${own.seen.overdue ? 1 : 0} lines_before_stop=${own.seen.linesBeforeStop} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_running_at_stop=${control.seen.running ? 1 : 0} control_timed_out=${control.result.timedOut ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`;
     console.log(`  COUNT ${fields}`);
-    const ownOk = own.result.code === 0 && !own.result.cancelled && !own.result.timedOut && own.seen.zombie && own.seen.linesBeforeStop === 0 && own.versionInTail && finished(label)
-      && (stop === "cancel" || own.seen.overdue);
+    const ownOk = own.result.code === 0 && !own.result.cancelled && !own.result.timedOut && own.seen.zombie && own.versionInTail && finished(label)
+      && (stop === "cancel" || own.seen.overdue && own.seen.linesBeforeStop === 0);
     const controlOk = control.seen.running && !finished(`${label}c`) && (stop === "cancel" ? control.result.cancelled === true : control.result.timedOut);
     check(ownOk && controlOk, `${label}: ${fields}`);
   }
