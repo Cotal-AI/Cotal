@@ -27,6 +27,7 @@ import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { makeIssuanceGate } from "../../../packages/core/smoke/_issuance-gate.js";
 import { cotalPty, clean, type Pty } from "./_console-pty.js";
+import { startTlsStaticBroker } from "./_tls-static-broker.js";
 
 const tree = resolve(import.meta.dirname, "../../..");
 const dir = mkdtempSync(join(tmpdir(), "join-creds-grants-"));
@@ -82,6 +83,10 @@ function jsonEnvelope(output: string): JsonEnvelope {
 
 function cellDetail(output: string, facts: Record<string, unknown>): string {
   return `${JSON.stringify({ ...facts, envelope: jsonEnvelope(output) })}\n${output}`;
+}
+function tracedDials(path: string): Array<{ name?: string; tls?: boolean }> {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { name?: string; tls?: boolean });
 }
 async function until(cond: () => boolean, ms = 30_000) {
   const deadline = Date.now() + ms;
@@ -243,6 +248,54 @@ try {
         cellDetail(text, { exit: code, outputExists: existsSync(out), closeDelayAfterPublishMs: Date.now() - publishedAt,
           provisionerClose: envelope.result?.provisionerClose }));
     } finally { await service.close(); }
+  }
+
+  {
+    const tlsAuth = await createSpaceAuth("join-creds-grants-tls");
+    const tlsBroker = await startTlsStaticBroker(tlsAuth, ["general"]);
+    const tlsRoot = join(dir, "tls-project");
+    mkdirSync(tlsRoot);
+    saveSpaceAuth(authDir(tlsRoot), tlsAuth);
+    const trace = join(dir, "join-tls-dials.jsonl");
+    const tlsEnv = { ...env, COTAL_DIAL_TRACE: trace, NODE_EXTRA_CA_CERTS: tlsBroker.caFile };
+    const tlsChildren = new Set<ChildProcess>();
+    const launch = (name: string) => {
+      writeFileSync(trace, "");
+      recordMesh({ space: tlsAuth.space, server: tlsBroker.server, root: tlsRoot, mode: "auth", tlsRequired: true, ts: new Date().toISOString() });
+      const proc = spawn(process.execPath, ["--import", tsxLoader, "--import", join(import.meta.dirname, "fixtures/trace-nats-dials.mjs"), join(tree, "bin/cotal.ts"),
+        "join", "--space", tlsAuth.space, "--name", name, "--channel", "general"], { cwd: tlsRoot, env: tlsEnv, stdio: ["ignore", "pipe", "pipe"] });
+      tlsChildren.add(proc);
+      proc.once("close", () => tlsChildren.delete(proc));
+      let output = "";
+      proc.stdout.on("data", (bytes: Buffer) => { output += bytes.toString(); });
+      proc.stderr.on("data", (bytes: Buffer) => { output += bytes.toString(); });
+      return { proc, output: () => output.replace(/\x1b\[[0-9;]*m/g, "") };
+    };
+    try {
+      const required = launch("tls_required");
+      await until(() => tracedDials(trace).some((dial) => dial.name === "cotal:join-provisioner") || required.proc.exitCode !== null);
+      const requiredDials = tracedDials(trace).filter((dial) => dial.name === "cotal:join-provisioner");
+      check("a TLS-required bare join dials its provisioner over TLS",
+        requiredDials.length === 1 && requiredDials[0]?.tls === true, cellDetail(required.output(), { requiredDials }));
+      await killAndAwaitExit(required.proc, "SIGTERM");
+
+      writeFileSync(trace, "");
+      const controlProc = spawn(process.execPath, ["--import", tsxLoader, "--import", join(import.meta.dirname, "fixtures/trace-nats-dials.mjs"), join(tree, "bin/cotal.ts"),
+        "join", "--space", space, "--name", "tls_control", "--channel", "general"], { cwd: project, env: { ...env, COTAL_DIAL_TRACE: trace }, stdio: ["ignore", "pipe", "pipe"] });
+      tlsChildren.add(controlProc);
+      controlProc.once("close", () => tlsChildren.delete(controlProc));
+      let controlOutput = "";
+      controlProc.stdout.on("data", (bytes: Buffer) => { controlOutput += bytes.toString(); });
+      controlProc.stderr.on("data", (bytes: Buffer) => { controlOutput += bytes.toString(); });
+      await until(() => tracedDials(trace).some((dial) => dial.name === "cotal:join-provisioner") || controlProc.exitCode !== null);
+      const controlDials = tracedDials(trace).filter((dial) => dial.name === "cotal:join-provisioner");
+      check("a bare join without the recorded requirement leaves its provisioner TLS option off",
+        controlDials.length === 1 && controlDials[0]?.tls === false, cellDetail(controlOutput, { controlDials }));
+      await killAndAwaitExit(controlProc, "SIGTERM");
+    } finally {
+      for (const child of tlsChildren) await killAndAwaitExit(child, "SIGTERM");
+      await tlsBroker.close();
+    }
   }
 
   // The endpoint caller writes its local intent before opening the provisioning connection. A

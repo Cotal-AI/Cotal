@@ -39,7 +39,7 @@ if (process.argv[2] === "worker") {
       return {
         command: process.execPath,
         args: ["-e", "console.log('FIXTURE_SEAT '+JSON.stringify({token:process.env.FIXTURE_TOKEN,creds:process.env.FIXTURE_CREDS,uid:process.env.FIXTURE_UID,id:process.env.FIXTURE_ID,endpoints:process.env.FIXTURE_ENDPOINTS,withheld:process.env.FIXTURE_WITHHELD==='true'}));process.stdin.on('data',()=>process.exit(0));process.stdin.resume();"],
-        env: { FIXTURE_TOKEN: options.acceptedToken ?? "", FIXTURE_CREDS: options.creds ?? "", FIXTURE_UID: options.lifecycleUid ?? "", FIXTURE_ID: options.id ?? "", FIXTURE_ENDPOINTS: JSON.stringify(options.endpoints ?? null), FIXTURE_WITHHELD: String(config.eventPayloadsWithheld) },
+        env: { ...(process.env.NODE_EXTRA_CA_CERTS ? { NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } : {}), FIXTURE_TOKEN: options.acceptedToken ?? "", FIXTURE_CREDS: options.creds ?? "", FIXTURE_UID: options.lifecycleUid ?? "", FIXTURE_ID: options.id ?? "", FIXTURE_ENDPOINTS: JSON.stringify(options.endpoints ?? null), FIXTURE_WITHHELD: String(config.eventPayloadsWithheld) },
         artifacts,
       };
     },
@@ -62,6 +62,7 @@ const { openPluginRecordWriter } = await import("../../../packages/core/smoke/fi
 const { pluginChannelSpaceStateSubject } = await import("../../../packages/core/src/plugin-channel-space-state.js");
 const { memorySubjectFrontier } = await import("@cotal-ai/smoke-kit");
 const { AguiEmitter, EventWal, JsonlFileSource, runStarted, toolCallStart, toolCallArgs, toolCallEnd, toolCallResult } = await import("../../../extensions/connector-core/dist/index.js");
+const { startTlsStaticBroker } = await import("./_tls-static-broker.js");
 
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -90,8 +91,9 @@ for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"]
 type Seat = { token: string; creds: string; uid: string; id: string; endpoints: string; withheld: boolean };
 type Worker = { child: ChildProcessWithoutNullStreams; output: string; seat: Promise<Seat | undefined>; closed: Promise<number | null>; exited: boolean };
 const workers: Worker[] = [];
-function launch(extra: string[]): Worker {
-  const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, "worker", "--foreground", "--space", space, ...extra], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+function launch(extra: string[], options: { root?: string; env?: NodeJS.ProcessEnv; preload?: string } = {}): Worker {
+  const child = spawn(process.execPath, [...process.execArgv, ...(options.preload ? ["--import", options.preload] : []), process.argv[1]!, "worker", "--foreground", "--space", space, ...extra],
+    { cwd: options.root ?? root, env: options.env ?? env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   let settle!: (seat: Seat | undefined) => void;
   const worker: Worker = { child, output: "", seat: new Promise((resolve) => { settle = resolve; }), closed: Promise.resolve(null), exited: false };
   const timer = setTimeout(() => settle(undefined), 20_000);
@@ -125,6 +127,8 @@ const resolveRef = (ref: Awaited<ReturnType<typeof refOf>>) =>
 const outcome = async <T>(fn: () => Promise<T>): Promise<{ value?: T; error?: string }> => {
   try { return { value: await fn() }; } catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
 };
+const tracedDials = (path: string): Array<{ name?: string; tls?: boolean }> =>
+  readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { name?: string; tls?: boolean });
 
 /** Synthetic native record, real emitter and broker using the credential the CLI minted.
  * This is not a native connector session. It checks the launch-to-recorder boundary. */
@@ -164,6 +168,45 @@ try {
     tlsRefused.exited && !tlsRefused.output.includes("FIXTURE_SEAT") && tlsRefused.output.includes("does not offer the required TLS")
       && tlsRefused.output.includes("configure TLS on the broker"), tlsRefused.output);
   recordMesh({ space, server: broker.servers, root, mode: "auth", origin: "manual", ts: new Date().toISOString() });
+
+  const tlsAuth = await createSpaceAuth(space);
+  const tlsBroker = await startTlsStaticBroker(tlsAuth, ["review"]);
+  const tlsRoot = mkdtempSync(join(tmpdir(), "cotal-fg-issuance-tls-"));
+  const tlsAgents = join(tlsRoot, ".cotal", "agents");
+  mkdirSync(tlsAgents, { recursive: true });
+  writeFileSync(join(tlsAgents, "default.md"), readFileSync(join(root, ".cotal", "agents", "default.md")));
+  saveSpaceAuth(authDir(tlsRoot), tlsAuth);
+  const trace = join(tlsRoot, "dials.jsonl"), preload = join(import.meta.dirname, "fixtures/trace-nats-dials.mjs");
+  const tlsEnv = { ...env, COTAL_DIAL_TRACE: trace, NODE_EXTRA_CA_CERTS: tlsBroker.caFile };
+  const tlsLaunch = (name: string) => {
+    writeFileSync(trace, "");
+    recordMesh({ space, server: tlsBroker.server, root: tlsRoot, mode: "auth", origin: "manual", tlsRequired: true, ts: new Date().toISOString() });
+    return launch(["--name", name], { root: tlsRoot, env: tlsEnv, preload });
+  };
+  let required: Worker | undefined, control: Worker | undefined;
+  try {
+    required = tlsLaunch("tls-required-spawn");
+    await required.seat;
+    const requiredDials = tracedDials(trace).filter((dial) => dial.name === "cotal:spawn-provisioner");
+    check("a TLS-required foreground spawn dials its provisioner over TLS",
+      requiredDials.length === 1 && requiredDials[0]?.tls === true, JSON.stringify({ requiredDials, output: required.output }));
+    await stop(required);
+
+    writeFileSync(trace, "");
+    recordMesh({ space, server: broker.servers, root, mode: "auth", origin: "manual", ts: new Date().toISOString() });
+    control = launch(["--name", "tls-control-spawn"], { root, env: { ...env, COTAL_DIAL_TRACE: trace }, preload });
+    await control.seat;
+    const controlDials = tracedDials(trace).filter((dial) => dial.name === "cotal:spawn-provisioner");
+    check("a foreground spawn without the recorded requirement leaves its provisioner TLS option off",
+      controlDials.length === 1 && controlDials[0]?.tls === false, JSON.stringify({ controlDials, output: control.output }));
+    await stop(control);
+  } finally {
+    if (required) await stop(required);
+    if (control) await stop(control);
+    await tlsBroker.close();
+    rmSync(tlsRoot, { recursive: true, force: true });
+    recordMesh({ space, server: broker.servers, root, mode: "auth", origin: "manual", ts: new Date().toISOString() });
+  }
 
   const recordWriter = await openPluginRecordWriter(broker.servers, auth, space);
   try { await jetstream(recordWriter).publish(pluginChannelSpaceStateSubject(space), "not-json"); }
