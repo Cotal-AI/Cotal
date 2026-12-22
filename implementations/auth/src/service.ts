@@ -94,6 +94,7 @@ import { SESSION_SWEEP_INTERVAL_MS, startSessionStoreSweep } from "./session-sto
 import { openSessionAuthStore, sessionCredentialRevoker } from "./session-ledger.js";
 import { CorruptNativeIssuanceEvidence, NativeIssuanceWalk, pruneNativeIssuance } from "./native-issuance.js";
 import { interactiveRootCredential } from "./root-renewal.js";
+import { ensureRootCredential } from "./root-credential.js";
 import { readRetainedRootExpiresAt } from "./continuity.js";
 import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, tryReserveUid, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
@@ -418,6 +419,8 @@ function rootCredentialPlane(
     mintConnectCredential: (args) => {
       refuseIfFenced();
       const coordinates = { owner: args.owner, actor: args.actor, lifecycleUid: args.lifecycleUid, managerInstance: `auth-service:${space}` };
+      if (args.interactive !== true)
+        return ensureRootCredential(registry, coordinates, rootRepairCoordinates(dir, space, args));
       return interactiveRootCredential({
         dir,
         mintRegistry: registry,
@@ -1312,7 +1315,7 @@ export interface HandlerCtx {
   dir: string;
   /** The authority plane's root-credential ensure — the agent-exchange arm stamps from it (the
    *  human arm stamps inside the bridge). */
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; renewal?: boolean }) => Promise<string>;
+  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; interactive?: true; renewal?: boolean }) => Promise<string>;
   resolvePluginChannelState: AuthAuthorityPlane["resolvePluginChannelState"];
   selectManagerInstance: AuthAuthorityPlane["selectManagerInstance"];
   listManagerInstances: AuthAuthorityPlane["listManagerInstances"];

@@ -53,12 +53,11 @@ interface RotateArgs {
   /** A pure widening keeps the superseded rows active; any other change revokes them. */
   widening: boolean;
   now?: () => number;
-  /** Renewal revalidates its file grant after staging and before this function moves the head. */
-  beforeHeadMove?: (replacementCredentialId: string) => Promise<void>;
-  /** Renewal writes its durable intent immediately before the head CAS. */
-  beforeHeadCas?: (replacementCredentialId: string) => Promise<void>;
-  /** Renewal records the known committed result before its replacement can be released. */
-  afterHeadCas?: (replacementCredentialId: string) => Promise<void>;
+  /** Renewal-only order around the head CAS. Absent keeps the §15.5 order unchanged. */
+  renewal?: {
+    beforeHeadCas: (replacementCredentialId: string, headRevision: number) => Promise<void>;
+    beforeRelease: (replacementCredentialId: string) => Promise<void>;
+  };
 }
 
 const isRootRow = (row: { sourceChain: readonly string[] }): boolean => row.sourceChain.length === 1 && row.sourceChain[0] === "root";
@@ -161,9 +160,8 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
   let headRevision: number;
   try {
     headRevision = await readHeadNamingFrom(reg, args);
-    await args.beforeHeadCas?.(credentialId);
-    if (!args.widening) await revokeBeforeCas(reg, lifecycleUid, args.from, credentialId);
-    await args.beforeHeadMove?.(credentialId);
+    if (args.renewal) await args.renewal.beforeHeadCas(credentialId, headRevision);
+    else if (!args.widening) await revokeBeforeCas(reg, lifecycleUid, args.from, credentialId);
   } catch (e) {
     // The CAS call was never made, so the stamp provably did not land, whatever the error was.
     await revokeStaged();
@@ -176,8 +174,18 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
     if (e instanceof EpEnvelopeError && (e.code === "conflict" || e.code === "failed-precondition")) await revokeStaged();
     throw e;
   }
-  await args.afterHeadCas?.(credentialId);
   if (!args.widening) await revokeOlderRoots(reg, lifecycleUid, credentialId);
+  await args.renewal?.beforeRelease(credentialId);
   if (linked) await commitAgentLinkAtRootMint(reg, { owner, actor, lifecycleUid }, now());
   return credentialId;
+}
+
+/** Finish the renewal cleanup whose head already names `credentialId`, then release nothing. */
+export async function completeRootRenewalCleanup(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<void> {
+  await revokeOlderRoots(reg, lifecycleUid, credentialId);
+}
+
+/** Close one staged renewal candidate that can no longer win its pinned head revision. */
+export async function closeRootRenewalCandidate(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<void> {
+  await revokeAndVerify(reg, lifecycleUid, [credRowKey(lifecycleUid, credentialId)]);
 }

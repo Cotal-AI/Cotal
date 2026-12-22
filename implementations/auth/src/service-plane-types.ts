@@ -19,7 +19,7 @@ import type { ManagerCaller, ManagerInstanceCatalog } from "./service.js";
 export interface AuthAuthorityPlane extends CalloutAuthority {
   deregisterEndpoint: (request: unknown, granter: EndpointDeregisterGranter) => Promise<import("@cotal-ai/core").RemoteEndpointDeregisterResult>;
   recordToolResultConsent: ToolResultConsentRecorder;
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; renewal?: boolean }) => Promise<string>;
+  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; interactive?: true; renewal?: boolean }) => Promise<string>;
   /** The current root credential expiry for one incarnation, or absent when no root row exists. Reads only. */
   readRetainedRootExpiresAt: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<number | undefined>;
   /** Leader-served lifecycle head read for retained-agent refusal classification. */

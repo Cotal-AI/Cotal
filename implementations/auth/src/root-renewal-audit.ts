@@ -9,8 +9,8 @@ import {
   recordsBucket,
   updateRecordEntry,
 } from "@cotal-ai/core";
-import { credRowKey, markLedgerRowRevoked, parseLedgerRow } from "./credential-ledger.js";
 import { readLifecycleHeadForOperation, registryMaxPayload, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
+import { completeRootRenewalCleanup, closeRootRenewalCandidate } from "./root-rotation.js";
 
 export type RootRenewalReason = "renewal-with-life-remaining" | "recovery-after-expiry";
 export interface RootRenewalAuditEntry {
@@ -25,8 +25,9 @@ export interface RootRenewalAuditEntry {
   oldCredentialId: string;
   newCredentialId: string;
   reason: RootRenewalReason;
+  headRevision: number;
   at: number;
-  outcome?: "committed" | "lost";
+  outcome?: "committed" | "lost" | "superseded-unknown";
 }
 
 interface Target { owner: string; actor: string; lifecycleUid: string }
@@ -52,7 +53,8 @@ function parseOwnIntent(value: unknown, target: Target): RootRenewalAuditEntry |
   if (row.v !== 1 || row.kind !== "root-renewal" || row.phase !== "intent" || typeof row.correlationId !== "string"
       || row.actingPrincipal !== `${target.owner}.${target.actor}` || row.owner !== target.owner || row.actor !== target.actor
       || row.lifecycleUid !== target.lifecycleUid || typeof row.oldCredentialId !== "string" || typeof row.newCredentialId !== "string"
-      || (row.reason !== "renewal-with-life-remaining" && row.reason !== "recovery-after-expiry")
+      || (row.reason !== "renewal-with-life-remaining" && row.reason !== "recovery-after-expiry") || typeof row.headRevision !== "number"
+      || !Number.isSafeInteger(row.headRevision) || row.headRevision <= 0
       || typeof row.at !== "number" || !Number.isSafeInteger(row.at) || row.at < 0 || row.outcome !== undefined) return undefined;
   return row as RootRenewalAuditEntry;
 }
@@ -95,16 +97,16 @@ function registryAuditStore(reg: LifecycleRegistry, target: Target): RenewalAudi
   };
 }
 
-export function renewalIntent(target: Target & { oldCredentialId: string; newCredentialId: string; reason: RootRenewalReason; at: number }): RootRenewalAuditEntry {
+export function renewalIntent(target: Target & { oldCredentialId: string; newCredentialId: string; reason: RootRenewalReason; headRevision: number; at: number }): RootRenewalAuditEntry {
   return {
     v: 1, kind: "root-renewal", phase: "intent", correlationId: randomUUID(),
     actingPrincipal: `${target.owner}.${target.actor}`, owner: target.owner, actor: target.actor,
     lifecycleUid: target.lifecycleUid, oldCredentialId: target.oldCredentialId,
-    newCredentialId: target.newCredentialId, reason: target.reason, at: target.at,
+    newCredentialId: target.newCredentialId, reason: target.reason, headRevision: target.headRevision, at: target.at,
   };
 }
 
-export function renewalOutcome(intent: RootRenewalAuditEntry, outcome: "committed" | "lost", at: number): RootRenewalAuditEntry {
+export function renewalOutcome(intent: RootRenewalAuditEntry, outcome: "committed" | "lost" | "superseded-unknown", at: number): RootRenewalAuditEntry {
   return { ...intent, phase: "outcome", at, outcome };
 }
 
@@ -112,7 +114,7 @@ export async function appendRenewalIntent(reg: LifecycleRegistry, target: Target
   await appendStore(registryAuditStore(reg, target), target, intent, renewalOutcome(intent, "committed", intent.at));
 }
 
-export async function appendRenewalOutcome(reg: LifecycleRegistry, target: Target, intent: RootRenewalAuditEntry, outcome: "committed" | "lost"): Promise<void> {
+export async function appendRenewalOutcome(reg: LifecycleRegistry, target: Target, intent: RootRenewalAuditEntry, outcome: "committed" | "lost" | "superseded-unknown"): Promise<void> {
   await appendStore(registryAuditStore(reg, target), target, renewalOutcome(intent, outcome, Date.now()));
 }
 
@@ -123,7 +125,7 @@ function ownPending(value: unknown, target: Target): RootRenewalAuditEntry[] {
     const row = entry as Partial<RootRenewalAuditEntry>;
     return row.v === 1 && row.kind === "root-renewal" && row.phase === "outcome" && row.owner === target.owner
       && row.actor === target.actor && row.lifecycleUid === target.lifecycleUid && typeof row.correlationId === "string"
-      && (row.outcome === "committed" || row.outcome === "lost") ? [row.correlationId] : [];
+      && (row.outcome === "committed" || row.outcome === "lost" || row.outcome === "superseded-unknown") ? [row.correlationId] : [];
   }));
   return list.flatMap((entry): RootRenewalAuditEntry[] => {
     if (typeof entry !== "object" || entry === null) return [];
@@ -133,18 +135,32 @@ function ownPending(value: unknown, target: Target): RootRenewalAuditEntry[] {
 }
 
 /** Reconcile only this implementation's unfinished intents; unrecognised list entries stay untouched. */
-export async function reconcileRenewalAudit(reg: LifecycleRegistry, target: Target): Promise<void> {
-  const { jsm, space, authKv } = registryStores(reg), key = keyOf(target);
+export async function reconcileRenewalAudit(reg: LifecycleRegistry, target: Target): Promise<"clear" | "undecided"> {
+  const { jsm, space } = registryStores(reg), key = keyOf(target);
   const current = await readRecordLeader(jsm, space, key);
-  if (current === undefined) return;
-  for (const intent of ownPending(current.value, target)) {
+  if (current === undefined) return "clear";
+  const list = parseList(current.value, key), pending = ownPending(list, target);
+  if (pending.length > 1) return "undecided";
+  for (const intent of pending) {
     const head = await readLifecycleHeadForOperation(reg, target.owner, target.actor);
-    const committed = head?.mapping.lifecycleUid === target.lifecycleUid && head.mapping.currentCredentialId === intent.newCredentialId;
-    if (!committed) {
-      const rowKey = credRowKey(target.lifecycleUid, intent.newCredentialId);
-      const entry = await authKv.get(rowKey);
-      if (entry?.operation === "PUT" && parseLedgerRow(entry.value, rowKey).state === "active") await markLedgerRowRevoked(authKv, rowKey);
+    if (head?.mapping.lifecycleUid === target.lifecycleUid && head.mapping.currentCredentialId === intent.newCredentialId) {
+      await completeRootRenewalCleanup(reg, target.lifecycleUid, intent.newCredentialId);
+      await appendRenewalOutcome(reg, target, intent, "committed");
+      continue;
     }
-    await appendRenewalOutcome(reg, target, intent, committed ? "committed" : "lost");
+    if (head?.revision === intent.headRevision && head.mapping.currentCredentialId === intent.oldCredentialId) return "undecided";
+    if (head === undefined || head.revision <= intent.headRevision) return "undecided";
+    await closeRootRenewalCandidate(reg, target.lifecycleUid, intent.newCredentialId);
+    const laterNamesCandidate = list.some((entry) => typeof entry === "object" && entry !== null
+      && (entry as Partial<RootRenewalAuditEntry>).phase === "intent"
+      && (entry as Partial<RootRenewalAuditEntry>).oldCredentialId === intent.newCredentialId);
+    await appendRenewalOutcome(reg, target, intent, laterNamesCandidate ? "committed" : "superseded-unknown");
   }
+  return "clear";
+}
+
+/** Read the audit key before any interactive root is released. Unreadable is never absence. */
+export async function renewalAuditPending(reg: LifecycleRegistry, target: Target): Promise<boolean> {
+  const { jsm, space } = registryStores(reg), current = await readRecordLeader(jsm, space, keyOf(target));
+  return current === undefined ? false : ownPending(current.value, target).length > 0;
 }

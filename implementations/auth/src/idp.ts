@@ -91,7 +91,7 @@ export interface CreateIdpBridgeOpts {
    *  genuinely different connect-authority model gets its own explicit constructor that still
    *  emits a conformant credential id. (`validateUserToken` stays tolerant of an absent claim so
    *  the CONNECT boundary owns the signed deny-new denial for pre-cut/forged tokens.) */
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; renewal?: boolean }) => Promise<string>;
+  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string; interactive?: true; renewal?: boolean }) => Promise<string>;
   /** The dedicated `aud` of `dm-reader` proofs (#4189), from the same pinned IdP issuer and keys.
    *  Explicit operator config: it is never derived from, or defaulted to, `idp.audience`, and
    *  construction refuses it when it equals `idp.audience`, so every exact-audience verifier of
@@ -372,7 +372,7 @@ export function createIdpBridge(opts: CreateIdpBridgeOpts): IdpBridge {
       // Only a general human proof renews. The purpose-bound dm-reader proof remains an ordinary
       // root check, so changing the proof classes that renew is one decision here.
       const credentialId = await opts.mintConnectCredential({
-        owner, actor: req.actor, lifecycleUid: grant.lifecycleUid, renewal: dmProof === undefined,
+        owner, actor: req.actor, lifecycleUid: grant.lifecycleUid, interactive: true, renewal: dmProof === undefined,
       });
       const token = await opts.issuer.issue({
         owner,
