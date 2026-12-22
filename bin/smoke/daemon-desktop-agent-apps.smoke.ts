@@ -179,6 +179,17 @@
  *      2,500 ms after the run starts, since the limit is 100 ms and the second starts only after the kill, timed out, and
  *      the holder's trap file does not yet exist at the settle. The settle times are printed as notes. COUNT
  *      `grace_only_when_held settled_under_grace=1 timed_out=1 code=null last_in_tail=1 control_settled_after_grace=1 control_timed_out=1 control_holder_running_at_settle=1`.
+ *  S1: installedVersion reads a stand-in that prints 9.8.7 and exits 0 while a separate session holds the output open.
+ *      It returns no version about one second after the 15 s limit; the same command without the holder returns 9.8.7 promptly.
+ *      COUNT status_version_exit_held version=none at_grace=1 control_version=9.8.7 control_prompt=1 holder_left=0
+ *  S2: installedVersion reads a stand-in still running at the limit, with a separate session holding the output open.
+ *      It returns no version about one second after the limit; the no-holder control returns no version on close before the grace ends.
+ *      COUNT status_version_running_held version=none at_grace=1 control_version=none control_at_limit=1 holder_left=0
+ *  S3: the running service's Codex row reads auth-unknown about one second after the limit when its status output is held open.
+ *      The same stub without the holder reads signed-in promptly, and a subsequent sign-in change succeeds while the old holder is alive.
+ *      COUNT status_service_held management=service state=auth-unknown at_grace=1 control_state=signed-in control_prompt=1 change_ok=1 holder_left=0
+ *  The three Linux cells run concurrently, each kills its 40 s holder by PID and checks cleanup, and each adds one check,
+ *  taking the Linux total from 257 to 260.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
