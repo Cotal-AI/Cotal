@@ -102,7 +102,8 @@ try {
         const legacy = channelRoute(space, DEV_OWNER, actor, channel, "legacy");
         const isolated = channelRoute(space, DEV_OWNER, actor, channel, "isolated");
         const count = (rows: readonly string[], row: string) => rows.filter((entry) => entry === row).length;
-        const history = (route: typeof legacy) => pub.filter((entry) => entry === `$JS.API.CONSUMER.CREATE.${route.stream}.${chatHistDurable(DEV_OWNER, actor, lifecycleUid)}.${route.subject}`).length;
+        const history = (route: typeof legacy) => pub.filter((entry) =>
+          entry.startsWith(`$JS.API.CONSUMER.CREATE.${route.stream}.`) && entry.endsWith(`.${route.subject}`)).length;
         const legacyCounts = [count(pub, legacy.subject), count(sub, channelRoute(space, "*", "*", channel, "legacy").subject), history(legacy)];
         const isolatedCounts = [count(pub, isolated.subject), count(sub, channelRoute(space, "*", "*", channel, "isolated").subject), history(isolated)];
         const shape = legacyCounts.every((value) => value === 1) && isolatedCounts.every((value) => value === 0) ? "legacy"

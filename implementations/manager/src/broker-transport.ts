@@ -261,7 +261,7 @@ export class BrokerTransport {
       let enabled: boolean;
       try { enabled = (await readPluginChannelSpaceState(await jetstreamManager(connection), this.config.space)).state.enabled; }
       catch (error) { throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error }); }
-      return fn(prov, enabled);
+      return await fn(prov, enabled);
     } finally { await prov.stop().catch(() => {}); }
   }
 
