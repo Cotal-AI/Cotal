@@ -132,16 +132,17 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     child.stdout!.on("data", take); child.stderr!.on("data", take);
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
     // A stop decides one loop turn after it comes. libuv dispatches a child's exit after every other callback of the poll that
-    // reads it, so the check phase that runs `decide` follows that poll for a stop from a timer (the time limit and the lost-caller
-    // check), for the abort of a signal already aborted at start, and for a cancel from an I/O callback in the same batch. Waiting that turn means an exit the process had
-    // already been told of is seen, and that the output the child wrote before it exited is read before the pipes close: up to
-    // 2 MiB per stream, 32 reads of 64 KiB, against a send buffer of 64 KiB as libuv 1.52 sets it, net.core.wmem_default under
-    // libuv 1.48, and at most twice net.core.wmem_max if the child raises it. A child that raised its own send buffer past 2 MiB,
-    // on a host whose wmem_max allows that, can leave output unread. That bound is for Linux; on macOS and Windows the stop waits
-    // the same turn, with no bound stated. An exit that comes after that poll is not seen, and the stop kills the group.
+    // reads it, so the check phase that runs `decide` follows that poll for a stop from a timer (the time limit and the
+    // lost-caller check) and for a cancel from an I/O callback in the same batch. Waiting that turn means an exit the process
+    // had already been told of is seen, and that the output the child wrote before it exited is read before the pipes close: up
+    // to 2 MiB per stream, 32 reads of 64 KiB, against a send buffer of 64 KiB as libuv 1.52 sets it, net.core.wmem_default
+    // under libuv 1.48, and at most twice net.core.wmem_max if the child raises it. A child that raised its own send buffer past
+    // 2 MiB, on a host whose wmem_max allows that, can leave output unread. That bound is for Linux; on macOS and Windows the
+    // stop waits the same turn, with no bound stated. An exit that comes after that poll is not seen, and the stop kills the
+    // group.
     let pending: NonNullable<typeof stoppedBy> | undefined;
     const stop = (cause: NonNullable<typeof stoppedBy>) => {
-      if (pending || (stoppedBy !== undefined && stoppedBy !== "exit")) return;
+      if (pending) return;
       pending = cause;
       setImmediate(decide);
     };
