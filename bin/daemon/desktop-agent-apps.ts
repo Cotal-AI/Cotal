@@ -100,8 +100,9 @@ interface Ran { readonly code: number | null; readonly timedOut: boolean; readon
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so a script that looks for
  *  /dev/tty finds none. The first time limit, cancel or lost caller fixes the stop's cause when it comes. If Cotal has not
  *  seen the child's own exit by then, it kills the child's whole group at once and the run reports that stop; if Cotal has
- *  seen the exit, it sends no signal and the run reports the child's own exit. A command that exits at the same moment as
- *  its time limit or cancel may be reported as stopped. Once a stop has come, the run settles one loop turn after the
+ *  seen the exit, it sends no signal and the run reports the child's own exit. A child whose exit Cotal has not seen yet
+ *  when the stop comes, for example while the event loop is busy, is still stopped and reported as stopped, even if it had
+ *  already exited. Once a stop has come, the run settles one loop turn after the
  *  child's exit, without waiting for its output to close; with no stop, it settles once the child has exited and closed its
  *  output. This side of the child's output is never closed: after the settle, output that arrives is read and dropped, so a
  *  process the child started keeps running and can keep writing. Exported for the smoke only. */
@@ -588,8 +589,9 @@ export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
  *  sign-in for `agent-app-sign-in-cancel`. A cancel that comes before Cotal has seen the login's exit kills the login, as
  *  run() kills it, and the sign-in refuses as cancelled once the login has exited, unless it exited with code 0, or at once if
- *  the login had not started. A login its time limit stopped first fails as timed out. A login that exited before a cancel or
- *  its time limit ends on its own exit code. With neither, the sign-in ends once the login has exited and closed its output. */
+ *  the login had not started. A login its time limit stopped first fails as timed out. A login whose exit Cotal saw before a
+ *  cancel or its time limit ends on its own exit code. With neither, the sign-in ends once the login has exited and closed its
+ *  output. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;

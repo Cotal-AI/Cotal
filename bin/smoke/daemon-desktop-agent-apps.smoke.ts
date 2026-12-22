@@ -48,8 +48,8 @@
  *  signal and the run reports the child's own exit. Once a stop has come, the run settles one loop turn after the child's
  *  exit, without waiting for its output to close; with no stop, it settles once the child has exited and closed its output.
  *  run() never closes its own ends of the child's output: after the settle they are read and dropped, and do not keep the
- *  process alive. A command that exits at the same moment as its stop may be reported as stopped: D1 and D2 are that
- *  boundary. C9, C10 and C11 add one check each, N1, N2, N3, D1 and D2 one more each, and R1 to R6 one more each, so the
+ *  process alive. A command whose exit Cotal has not seen yet when its stop comes is still stopped and reported as stopped,
+ *  even if it had already exited: D1 and D2 show that. C9, C10 and C11 add one check each, N1, N2, N3, D1 and D2 one more each, and R1 to R6 one more each, so the
  *  file's total is 256.
  *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes its pid to a marker file just
  *      before it exits, and exits 3, with a 60 s limit. 200 ms after the marker is seen, `process.kill(pid, 0)` throws ESRCH: a
@@ -90,7 +90,8 @@
  *      output closes, at least 0.9 s and less than 3 s in, with code 0 and not timed out. The cell then stops the 30 s holder by
  *      its pid. COUNT
  *      `own_exit_session_holder code=0 timed_out=0 holder_started=1 pending_before_limit=1 settled_within=1 control_settled_on_close=1 control_timed_out=0`.
- *  D1 and D2 drive a stop that the loop handles before it has read the login's exit and output. The login writes its pid, waits
+ *  D1 and D2 drive a stop that the loop handles before it has read the login's exit and output. Each accepts that the login
+ *  had already exited (it is a zombie at the stop), that Cotal had not seen that exit, and that the run reports the stop. The login writes its pid, waits
  *  for a go file, then `cat`s a 4,111-byte file the cell wrote (64 filler lines of 64 bytes, then `codex-cli 9.8.7` with no
  *  newline), which `cat` writes in one write, well under the socket's send buffer (64 KiB as libuv sets it), so it can't
  *  block, and exits 0. It also starts a holder in its own process group,
