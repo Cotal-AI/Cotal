@@ -11,7 +11,7 @@ import { canonicalBackupStreamConfig, downloadStreamSnapshot, openRecordsBucket,
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { DeliverPolicy, jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { connect, headers as natsHeaders, type NatsConnection } from "@nats-io/transport-node";
 import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 import type { BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
 import {
@@ -44,7 +44,8 @@ import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, SMOKE_BROKER_TOKE
 import { openSigned } from "../../packages/core/smoke/_snapshot-ack.js";
 import { brokerUnavailable } from "../../packages/core/smoke/fixtures/broker-available.js";
 import { startEnabledPluginSpace } from "../../packages/core/smoke/fixtures/enabled-plugin-space.js";
-import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../packages/core/src/plugin-channel-projection.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY, projectionReadSubject } from "../../packages/core/src/plugin-channel-projection.js";
+import { pluginSwitchObjection, pluginSwitchRefusal } from "../../implementations/cli/src/lib/plugin-history.js";
 import { PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelSubject } from "../../packages/core/src/plugin-channel-route.js";
 import { PLUGIN_CHANNEL_SPACE_STATE_KEY, pluginChannelSpaceStateSubject } from "../../packages/core/src/plugin-channel-space-state.js";
 
@@ -2275,7 +2276,7 @@ function pluginSeeder(server: string, auth: SpaceAuth, space: string, subject: s
 }
 
 /** A whole stack on a private root that a cell can seed with plugin channel history and switch. */
-async function pluginStack(space: string) {
+async function pluginStack(space: string, open = false) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-enabled-stack-root-")));
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-enabled-stack-home-")));
   const { env, sandbox } = sandboxRun(root, home);
@@ -2305,13 +2306,13 @@ async function pluginStack(space: string) {
     const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as BackupManifest;
     return { manifest, dir, streams: manifest.streams.map((row) => row.stream).sort() };
   };
-  try { must("up", "--detach", "--server", server, "--space", space); }
+  try { must("up", "--detach", ...(open ? ["--open"] : []), "--server", server, "--space", space); }
   catch (error) { close(); throw error; }
-  const auth = loadSoleSpaceAuth(authDir(root));
-  assert.ok(auth);
+  const auth = open ? undefined : loadSoleSpaceAuth(authDir(root));
+  assert.ok(open || auth);
   const subject = pluginChannelSubject(space, newIdentity().id, newIdentity().id, `${PLUGIN_CHANNEL_ROOT}.alpha.work`);
   const seeded = async (work: (nc: NatsConnection) => Promise<void>) => {
-    const nc = await pluginSeeder(server, auth, space, subject);
+    const nc = auth ? await pluginSeeder(server, auth, space, subject) : await connect({ servers: server, maxReconnectAttempts: 0 });
     try { await work(nc); } finally { await nc.close(); }
   };
   const seedHistory = () => seeded(async (nc) => {
@@ -2320,27 +2321,44 @@ async function pluginStack(space: string) {
     await manager.consumers.add(history!, pluginFanoutDurableConfig(space));
     assert.equal((await jetstream(nc).publish(subject, new Uint8Array([42]))).stream, history);
   });
-  const switchTo = (enabled: boolean, epoch: number) => seeded(async (nc) => {
+  const writeServer = async (nc: NatsConnection, enabled: boolean, epoch: number) => {
     await (await openRecordsBucket(nc, space)).put(PLUGIN_CHANNEL_SPACE_STATE_KEY, JSON.stringify({ version: 1, epoch, enabled }));
+  };
+  const writeClient = async (nc: NatsConnection, enabled: boolean, epoch: number) => {
     await jetstream(nc).publish(`$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`, JSON.stringify({ enabled, epoch }));
+  };
+  const switchTo = (enabled: boolean, epoch: number) => seeded(async (nc) => {
+    await writeServer(nc, enabled, epoch);
+    await writeClient(nc, enabled, epoch);
   });
-  return { root, server, space, history: history!, auth, run, must, backup, seedHistory, switchTo, close };
+  // Written on purpose: the client record says the opposite of the server record.
+  const writeDisagreeingRecords = (serverOn: boolean, epoch: number) => seeded(async (nc) => {
+    await writeServer(nc, serverOn, epoch);
+    await writeClient(nc, !serverOn, epoch);
+  });
+  // A client record no planned writer would leave: any bytes, or a deletion marker.
+  const writeClientBytes = (value: string, operation?: "DEL") => seeded(async (nc) => {
+    const marker = natsHeaders();
+    if (operation) marker.set("KV-Operation", operation);
+    await jetstream(nc).publish(`$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`, value, { headers: marker });
+  });
+  return { root, server, space, history: history!, auth, run, must, backup, seedHistory, switchTo, writeDisagreeingRecords, writeClientBytes, close };
 }
 
 /** The last sequence of each backed-up stream of a stopped preserved store, the display label stream
  *  aside, read on a private clone. */
-async function preservedSequences(stack: Awaited<ReturnType<typeof pluginStack>>): Promise<Record<string, number>> {
+async function preservedSequences(stack: Awaited<ReturnType<typeof pluginStack>>, pluginChannels = true): Promise<Record<string, number>> {
   const { root, space, auth } = stack;
   const clone = createAttemptClone(root, join(root, ".cotal", "nats"), `sequences-${mintLifecycleUid()}`);
   try {
-    const broker = await startIsolatedBroker({ root, storeDir: clone.path, space, mode: "auth", auth, deadline: new Date(Date.now() + 60_000), label: "backup",
-      initialScope: { profile: "backup", scope: { operation: "inspect", selection: "full", pluginChannels: true } } });
+    const broker = await startIsolatedBroker({ root, storeDir: clone.path, space, mode: auth ? "auth" : "open", ...(auth ? { auth } : {}), deadline: new Date(Date.now() + 60_000), label: "backup",
+      initialScope: { profile: "backup", scope: { operation: "inspect", selection: "full", pluginChannels } } });
     try {
       const nc = await connectIsolatedBroker(broker, broker.initialLogin);
       try {
         const manager = await jetstreamManager(nc, { checkAPI: false });
         const sequences: Record<string, number> = {};
-        for (const stream of spaceBackupInventory(space, true).full) sequences[stream] = (await manager.streams.info(stream)).state.last_seq;
+        for (const stream of spaceBackupInventory(space, pluginChannels).full) sequences[stream] = (await manager.streams.info(stream)).state.last_seq;
         return sequences;
       } finally { await nc.close(); }
     } finally { await broker.stop(); }
@@ -2393,7 +2411,7 @@ async function enabledPluginBackupCell(): Promise<void> {
     assert.equal(envelope.outcome, "refused");
     assert.equal(envelope.error?.code, "UNSUPPORTED");
     assert.equal(envelope.target?.reason, "plugin-channels-registry-backup");
-    assert.match(envelope.error?.message ?? "", /--only registry is not supported while plugin channels are switched on/);
+    assert.match(envelope.error?.message ?? "", /--only registry needs both plugin channel switch records to read as off, and the server record says plugin channels are on/);
     assert.equal(existsSync(refusedDir), false, "the refusal published nothing");
     assert.equal(readMaintenanceJournal(root)?.state, "ready", "the refusal left the preserved cut ready");
     console.log(`enabled plugin backup: streams backed up never=${never.streams.length} retained=${retained.streams.length} enabled=${enabled.streams.length}; registry never=${neverRegistry.streams.length} retained=${retainedRegistry.streams.length} enabled=refused`);
@@ -2481,13 +2499,145 @@ async function enabledPluginRestoreCell(): Promise<void> {
     assert.equal(recorded.status, 2, `${recorded.stdout}\n${recorded.stderr}`);
     const envelope = JSON.parse(recorded.stdout) as { target?: { reason?: string }; error?: { message?: string } };
     assert.equal(envelope.target?.reason, "plugin-channels-restore-artifact");
-    assert.match(envelope.error?.message ?? "", /this backup records them as on/);
+    assert.match(envelope.error?.message ?? "", /the server record says plugin channels are on/);
     assert.equal(readMaintenanceJournal(root)?.state, "ready");
     assert.deepEqual(await preservedSequences(stack), before, "no stream of the destination was written");
 
     assert.deepEqual([ontoNever, ontoRetained], [1, 1]);
     assert.deepEqual([retainedCompared, enabledCompared, destinationCompared, offCompared], [13, 13, 13, 13]);
     console.log(`enabled plugin restore: registry-only restores onto never=${ontoNever} retained=${ontoRetained} stream; refused backup with history and switched-on destination, streams compared unchanged=${retainedCompared},${enabledCompared},${destinationCompared},${offCompared}`);
+  } finally { stack.close(); }
+}
+
+/** Needs nats-server 2.12 or newer on PATH.
+ *  The two plugin channel switch records in `backup create --only registry` and `backup restore`, in
+ *  authenticated and open mode: one case per refused state and one for the accepted absent record.
+ *  This test writes the records, because no shipped code switches plugin channels yet. The off and
+ *  client record cases stay at epoch 0, where no plugin history stream is expected. A restored server
+ *  record that is on is refused in {@link enabledPluginRestoreCell}. */
+async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
+  const mode = open ? "open" : "auth";
+  const unavailable = brokerUnavailable();
+  if (unavailable) return console.log(`SKIP plugin switch records ${mode}: ${unavailable}`);
+  const stack = await pluginStack(`plugin_switch_records_${mode}`, open);
+  const { root, space, auth, server, run, must, backup } = stack;
+  const refused = (reason: string, objection: RegExp, ...args: string[]) => {
+    const result = run(...args, "--json");
+    assert.equal(result.status, 2, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
+    const envelope = JSON.parse(result.stdout) as { target?: { reason?: string }; error?: { code?: string; message?: string } };
+    assert.equal(envelope.error?.code, "UNSUPPORTED");
+    assert.equal(envelope.target?.reason, reason);
+    assert.match(envelope.error?.message ?? "", objection);
+    assert.equal(readMaintenanceJournal(root)?.state, "ready", "the refusal left the preserved cut ready");
+  };
+  const registryBackupRefused = (objection: RegExp) => {
+    const dir = join(root, `refused-${mintLifecycleUid()}`);
+    refused("plugin-channels-registry-backup", objection, "backup", "create", dir, "--only", "registry");
+    assert.equal(existsSync(dir), false, "the refusal published nothing");
+  };
+  const restored = (dir: string, ...flags: string[]) => {
+    const { result } = JSON.parse(must("backup", "restore", dir, ...flags, "--json").stdout) as { result: { attemptId: string; restored: string[] } };
+    must("backup", "cleanup-fallback", result.attemptId, "--yes", "--discard-history");
+    must("down", "--preserve-state");
+    return result.restored.length;
+  };
+  const written = async (write: () => Promise<void>) => {
+    must("up", "--detach");
+    await write();
+    must("down", "--preserve-state");
+  };
+  const off = () => written(() => stack.switchTo(false, 0));
+  const clientCase = async (name: string, write: () => Promise<void>, objection: RegExp) => {
+    await off();
+    const control = backup(`${name}-control`, "--only", "registry");
+    await written(write);
+    registryBackupRefused(objection);
+    // A full backup does not read the client record, so it carries the case into a restore.
+    const artifact = backup(name);
+    await off();
+    const preserved = readMaintenanceJournal(root);
+    assert.ok(preserved?.state === "ready");
+    const before = await preservedSequences(stack, false);
+    let refusedRestores = 0;
+    for (const flags of [[], ["--only", "registry"]]) {
+      refused("plugin-channels-restore-artifact", objection, "backup", "restore", artifact.dir, ...flags);
+      const after = readMaintenanceJournal(root);
+      assert.ok(after?.state === "ready");
+      assert.deepEqual(after.source, preserved.source, "the preserved store is back");
+      refusedRestores++;
+    }
+    assert.deepEqual(await preservedSequences(stack, false), before, "no stream of the destination was written");
+    const controlRestored = restored(control.dir, "--only", "registry");
+    assert.deepEqual([control.streams.length, refusedRestores, Object.keys(before).length, controlRestored], [1, 2, 12, 1]);
+    console.log(`plugin switch records ${mode} ${name}: registry backup refused, off control backed up=1; restores refused=2, streams compared unchanged=12, off control restored=1`);
+  };
+  // The check both commands share, on a login that holds the server record read and not the client one.
+  const refusedRead = async (authority: SpaceAuth) => {
+    const reads = async (name: string, extra: readonly string[]) => {
+      const nc = await openSigned(server, authority, name, {
+        pub: { allow: [`$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`, ...extra] }, sub: { allow: [`_INBOX_${name}.>`] },
+      });
+      try { return await pluginSwitchObjection(nc, space); } finally { await nc.close(); }
+    };
+    const objection = await reads("switch_server_record_only", []);
+    assert.deepEqual(objection, { refusedRead: projectionReadSubject(space) });
+    for (const command of ["backup", "restore"] as const) {
+      const refusal = pluginSwitchRefusal(command, space, objection!);
+      assert.equal(refusal.code, "UNSUPPORTED");
+      assert.ok(refusal.message.includes("plugin-state") && refusal.message.includes(projectionReadSubject(space)), refusal.message);
+      assert.doesNotMatch(`${refusal.message} ${refusal.remedy}`, /agent endpoint|\boff\b/);
+    }
+    assert.equal(await reads("switch_both_records", [projectionReadSubject(space)]), undefined);
+    console.log(`plugin switch records ${mode} read-refused: scope and subject named for 2 commands, accepted with the client record read`);
+  };
+  try {
+    must("send", "-c", "general", "a chat post", "--json");
+    must("down", "--preserve-state");
+    // Neither record exists yet.
+    const absentRegistry = backup("absent-registry", "--only", "registry");
+    const absentFull = backup("absent-full");
+    const absentRegistryRestored = restored(absentRegistry.dir, "--only", "registry");
+    const absentFullRestored = restored(absentFull.dir);
+    assert.deepEqual([absentRegistry.streams.length, absentRegistryRestored, absentFullRestored], [1, 1, absentFull.streams.length]);
+    // Control: with the server record still absent, a client record that is on is refused.
+    await written(() => stack.writeClientBytes(JSON.stringify({ enabled: true, epoch: 0 })));
+    registryBackupRefused(/the client record says plugin channels are on/);
+    const onArtifact = backup("absent-control");
+    refused("plugin-channels-restore-artifact", /the client record says plugin channels are on/, "backup", "restore", onArtifact.dir);
+    console.log(`plugin switch records ${mode} absent: registry backed up=1, restored registry=1 full=${absentFullRestored}; control with the client record on: backup and restore refused`);
+
+    if (auth) await written(async () => {
+      await stack.switchTo(false, 0);
+      await refusedRead(auth);
+    });
+
+    await clientCase("client-on", () => stack.writeDisagreeingRecords(false, 0), /the client record says plugin channels are on/);
+    await clientCase("client-malformed", () => stack.writeClientBytes("not json"), /the client record could not be read: malformed plugin channel route projection/);
+    await clientCase("client-deleted", () => stack.writeClientBytes("", "DEL"), /the client record could not be read: invalid plugin channel route projection record/);
+
+    await off();
+    const beforeOn = backup("server-on-control", "--only", "registry");
+    // As after a switch-on, the history stream exists too.
+    await written(async () => {
+      await stack.seedHistory();
+      await stack.writeDisagreeingRecords(true, 1);
+    });
+    registryBackupRefused(/the server record says plugin channels are on/);
+    assert.equal(beforeOn.streams.length, 1);
+    console.log(`plugin switch records ${mode} server-on: registry backup refused, off control backed up=1`);
+
+    // Last, because no command puts the stream back: a preserved store without its channel registry.
+    await off();
+    const stream = `KV_${channelBucket(space)}`;
+    const broker = await startIsolatedBroker({ root, storeDir: join(root, ".cotal", "nats"), space, mode: auth ? "auth" : "open", ...(auth ? { auth } : {}),
+      deadline: new Date(Date.now() + 60_000), label: "backup", initialScope: { profile: "infrastructure", streams: [], removeStreams: [stream] } });
+    try {
+      const nc = await connectIsolatedBroker(broker, broker.initialLogin);
+      try { assert.equal(await (await jetstreamManager(nc, { checkAPI: false })).streams.delete(stream), true); }
+      finally { await nc.close(); }
+    } finally { await broker.stop(); }
+    registryBackupRefused(/the client record could not be read: stream not found/);
+    console.log(`plugin switch records ${mode} missing-registry-stream: registry backup refused by name`);
   } finally { stack.close(); }
 }
 
@@ -2583,7 +2733,7 @@ async function pluginHistoryScenario(): Promise<void> {
     must("down", "--preserve-state");
     const preserved = readMaintenanceJournal(root);
     assert.ok(preserved?.state === "ready");
-    refusesWith(/--only registry is not supported while plugin channels are switched on/, "backup", "create", artifact, "--only", "registry", "--plain");
+    refusesWith(/the server record says plugin channels are on/, "backup", "create", artifact, "--only", "registry", "--plain");
     assert.equal(existsSync(artifact), false);
     for (const args of [[older], [olderRegistry], [older, "--only", "registry"]]) {
       refusesWith(/does not support a space whose preserved store has plugin channels switched on/, "backup", "restore", ...args, "--plain");
@@ -3000,14 +3150,16 @@ async function enabledPluginSpaceDeleteCell(): Promise<void> {
 
 /** The cells for storage commands on a space with plugin channels switched on. After `pnpm build`,
  *  run them from the repository root with `pnpm smoke:backup-restore:live --enabled-plugin-only`.
- *  Each prints one `enabled plugin <command>:` line with its counts, or `SKIP enabled plugin <command>:`
- *  with the reason. */
+ *  Each cell prints an `enabled plugin <command>:` line with its counts, the switch record cell one
+ *  `plugin switch records <mode> <case>:` line per case, or a `SKIP` line with the reason. */
 async function enabledPluginCells(): Promise<void> {
   await timed("enabledPluginBackupCell()", () => enabledPluginBackupCell());
   await timed("enabledPluginHistoryLimitCell()", () => enabledPluginHistoryLimitCell());
   await timed("enabledPluginHistoryClearCell()", () => enabledPluginHistoryClearCell());
   await timed("enabledPluginSpaceDeleteCell()", () => enabledPluginSpaceDeleteCell());
   await timed("enabledPluginRestoreCell()", () => enabledPluginRestoreCell());
+  await timed("pluginSwitchRecordsCell(auth)", () => pluginSwitchRecordsCell(false));
+  await timed("pluginSwitchRecordsCell(open)", () => pluginSwitchRecordsCell(true));
 }
 
 if (process.argv.includes("--enabled-plugin-only")) {
