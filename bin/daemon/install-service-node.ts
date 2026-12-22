@@ -73,10 +73,10 @@ export function unlistableHome(state: string, mode: number): CommandFailure {
 }
 
 /** Refuse, before any change, a home that is a symbolic link, not a directory, owned by another account, or one this account
- *  cannot list. A link refusal tells the person how to put the original folder back or clear a broken link. */
+ *  cannot list. The link remedy also makes sense in the desktop app, which hides the path in the message. */
 export function refuseHome(state: string, snapshot: HomeSnapshot): UsableHome {
   if (snapshot.kind === "symlink") throw new CommandFailure("refused", "CONFLICT", `${state} is a symbolic link, not a daemon folder; nothing was changed`, {
-    remedy: "put the daemon folder itself back at this path, or remove the link if that folder is gone, then rerun",
+    remedy: 'In your Cotal folder, "daemon" is a link. Put the real folder back in its place, or remove the link if that folder is gone, then try again.',
   });
   if (snapshot.kind === "not-directory") throw new CommandFailure("refused", "CONFLICT", `${state} exists and is not a directory; nothing was changed`);
   if (snapshot.kind === "foreign") throw new CommandFailure("refused", "CONFLICT", `${state} is owned by uid ${snapshot.uid}, not this account (uid ${process.geteuid!()}); nothing was changed`);
