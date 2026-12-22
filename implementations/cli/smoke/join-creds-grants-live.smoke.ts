@@ -22,7 +22,7 @@ import { connect } from "@nats-io/transport-node";
 import { agentSecretFilePaths, authDir, recordMesh, replaceSpaceAccountAuth, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
-import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
+import { openPluginRecordWriter, startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin-channel-projection.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { makeIssuanceGate } from "../../../packages/core/smoke/_issuance-gate.js";
@@ -211,7 +211,7 @@ let daemon: CotalEndpoint | undefined;
 try {
   saveSpaceAuth(authDir(project), auth);
   recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
-  const provisioner = await mintCreds(auth, newIdentity(), "provisioner", { initializePluginChannelState: true, pluginChannelsEnabled: true });
+  const provisioner = await mintCreds(auth, newIdentity(), "provisioner", { pluginChannelsEnabled: true });
   await setupSpaceStreams({ servers: broker.servers, space, creds: provisioner, pluginChannels: true });
   await seedChannelRegistry({ servers: broker.servers, space, creds: provisioner, file: { channels: { general: {}, "review.code": {}, "-general": {} } } });
   daemon = new CotalEndpoint({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "delivery"), consume: false, registerPresence: false, card: { name: "delivery", kind: "endpoint" } });
@@ -317,7 +317,7 @@ try {
   // counts classify the complete credential shape; the enabled assertion below requires isolated,
   // while the absent and later-off states are controls and stay legacy.
   {
-    const wire = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+    const wire = await openPluginRecordWriter(broker.servers, auth, space);
     try {
       const jsm = await jetstreamManager(wire);
       const registry = await new Kvm(wire).open(channelBucket(space));
@@ -401,7 +401,7 @@ try {
   {
     const channel = "ext.fixture.carried";
     const setMode = async (enabled: boolean, epoch: number) => {
-      const wire = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+      const wire = await openPluginRecordWriter(broker.servers, auth, space);
       try {
         await (await jetstreamManager(wire)).jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch, enabled }));
         await (await new Kvm(wire).open(channelBucket(space))).put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled, epoch }));
@@ -711,7 +711,7 @@ try {
   // S4 uses the same shipped command with an unreadable protected record. The later-off control
   // above wrote its file. The issuer must stop before publishing a credential or broker footprint.
   {
-    const wire = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+    const wire = await openPluginRecordWriter(broker.servers, auth, space);
     try {
       await (await jetstreamManager(wire)).jetstream().publish(pluginChannelSpaceStateSubject(space), "not-json");
     } finally { await wire.close(); }
@@ -723,7 +723,7 @@ try {
       run.output().includes("plugin-channel-state-unavailable:") && run.output().includes("no credential or broker footprint was minted") ? "stopped" : "wrong";
     check("S4 unreadable protected record: shipped auth mint stops before credential publication", outcome === "stopped", run.output());
     console.log(`  S4 unreadable protected record: ${outcome}; exit ${code}; credential file ${existsSync(file) ? "present" : "absent"}`);
-    const wire2 = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+    const wire2 = await openPluginRecordWriter(broker.servers, auth, space);
     try {
       await (await jetstreamManager(wire2)).jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 3, enabled: false }));
     } finally { await wire2.close(); }
