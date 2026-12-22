@@ -484,6 +484,8 @@ async function stopBeforeExitSeen() {
   const finished = (name: string) => existsSync(join(dir, `${name}.done`));
   const pidOf = (name: string) => Number(readFileSync(join(dir, `${name}.pid`), "utf8"));
   const state = (name: string) => { try { return readFileSync(`/proc/${pidOf(name)}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[0] ?? "?"; } catch { return "gone"; } };
+  /** A login has not exited while its /proc entry exists and its state is not Z; every other state is a live login. */
+  const alive = (seen: string) => seen !== "Z" && seen !== "gone" && seen !== "never stopped";
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   /** Blocks the loop, waking every 5 ms, until `until` holds; after 5 s it throws with what `seen` reads. */
   const blockUntil = (until: () => boolean, seen: () => string, what: string) => {
@@ -513,20 +515,28 @@ async function stopBeforeExitSeen() {
     const started = Date.now();
     const ran = runChild(login(name, loops), [], { env, timeoutMs: limitMs, signal: abort.signal, emit: () => { lines++; } });
     await waitFor(() => existsSync(join(dir, `${name}.pid`)), `${name}'s pid`);
-    const gate = stop === "cancel" ? await trigger(() => abort.abort()) : undefined;
-    const seen = await new Promise<{ zombie: boolean; running: boolean; overdue: boolean; linesBeforeStop: number }>((resolve, reject) => setImmediate(() => {
+    // What each field reads at the stop: D1's in the trigger's read callback just before its abort, D2's at the end of the
+    // blocking callback, the last moment before its timer.
+    let atStop: { state: string; overdue: boolean; linesBeforeStop: number } | undefined;
+    const read = () => ({ state: state(name), overdue: Date.now() >= started + limitMs, linesBeforeStop: lines });
+    const gate = stop === "cancel" ? await trigger(() => { atStop = read(); abort.abort(); }) : undefined;
+    await new Promise<void>((resolve, reject) => setImmediate(() => {
       try {
         gate?.send();
         if (!loops) writeFileSync(join(dir, `${name}.go`), "");
-        if (loops) blockUntil(() => ["S", "R"].includes(state(name)), () => `state ${state(name)}`, `${name} running`);
+        if (loops) blockUntil(() => alive(state(name)), () => `state ${state(name)}`, `${name} alive`);
         else blockUntil(() => state(name) === "Z", () => `state ${state(name)}`, `${name} zombie`);
-        if (stop === "limit") blockUntil(() => Date.now() >= started + limitMs + 50, () => `${Date.now() - started} ms`, `${name} limit overdue`);
-        resolve({ zombie: state(name) === "Z", running: ["S", "R"].includes(state(name)), overdue: Date.now() >= started + limitMs, linesBeforeStop: lines });
+        if (stop === "limit") {
+          blockUntil(() => Date.now() >= started + limitMs + 50, () => `${Date.now() - started} ms`, `${name} limit overdue`);
+          atStop = read();
+        }
+        resolve();
       } catch (error) { reject(error); }
     }));
     const result = await ran;
     gate?.close();
-    return { result, seen, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
+    const seen = atStop ?? { state: "never stopped", overdue: false, linesBeforeStop: -1 };
+    return { result, seen: { ...seen, zombie: seen.state === "Z", alive: alive(seen.state) }, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
   };
   for (const stop of ["cancel", "limit"] as const) {
     const label = stop === "cancel" ? "D1" : "D2";
@@ -535,13 +545,13 @@ async function stopBeforeExitSeen() {
     const control = await drive(`${label}c`, true, stop);
     await delay(3_000);
     const fields = stop === "cancel"
-      ? `stop_before_exit_seen_cancel code=${own.result.code} cancelled=${own.result.cancelled ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_running_at_stop=${control.seen.running ? 1 : 0} control_cancelled=${control.result.cancelled ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`
-      : `stop_before_exit_seen_limit code=${own.result.code} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} limit_overdue_at_stop=${own.seen.overdue ? 1 : 0} lines_before_stop=${own.seen.linesBeforeStop} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_running_at_stop=${control.seen.running ? 1 : 0} control_timed_out=${control.result.timedOut ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`;
+      ? `stop_before_exit_seen_cancel code=${own.result.code} cancelled=${own.result.cancelled ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_alive_at_stop=${control.seen.alive ? 1 : 0} control_cancelled=${control.result.cancelled ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`
+      : `stop_before_exit_seen_limit code=${own.result.code} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} limit_overdue_at_stop=${own.seen.overdue ? 1 : 0} lines_before_stop=${own.seen.linesBeforeStop} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_alive_at_stop=${control.seen.alive ? 1 : 0} control_timed_out=${control.result.timedOut ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`;
     console.log(`  COUNT ${fields}`);
     const ownOk = own.result.code === 0 && !own.result.cancelled && !own.result.timedOut && own.seen.zombie && own.versionInTail && finished(label)
       && (stop === "cancel" || own.seen.overdue && own.seen.linesBeforeStop === 0);
-    const controlOk = control.seen.running && !finished(`${label}c`) && (stop === "cancel" ? control.result.cancelled === true : control.result.timedOut);
-    check(ownOk && controlOk, `${label}: ${fields}`);
+    const controlOk = control.seen.alive && !finished(`${label}c`) && (stop === "cancel" ? control.result.cancelled === true : control.result.timedOut);
+    check(ownOk && controlOk, `${label}: ${fields} (login state at the stop: ${own.seen.state}; control: ${control.seen.state})`);
   }
   rmSync(dir, { recursive: true, force: true });
 }
