@@ -159,7 +159,7 @@ export interface Live {
   statusFlight?: { child: unknown; instanceId: string; request: Promise<unknown> };
   exchangeFailedUntil?: number;
   lastExchangeError?: unknown;
-  accessUnconfirmedChild?: ManagerChild;
+  accessObservation?: { child: ManagerChild; observedAt: string };
   timer?: ReturnType<typeof setTimeout>;
   healthTimer?: ReturnType<typeof setTimeout>;
   healthTask?: Promise<void>;
@@ -206,16 +206,15 @@ function childIsLive(child: ManagerChild | undefined): boolean {
 }
 
 function accessUnconfirmed(local: Live | undefined): boolean {
-  return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessUnconfirmedChild === local.child;
+  return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;
 }
 
 function refreshFailed(l: Live, child: ManagerChild, error: unknown, space: string, beforeAccess: boolean, rateLimited: boolean): void {
   const accessRefused = !rateLimited && childIsLive(child) && isConnectRefusal(error) && error.code === "PERMISSION_DENIED";
-  l.accessUnconfirmedChild = accessRefused ? child : undefined;
-  const reason = accessRefused ? "Cotal couldn't confirm this computer's access to this space. Cotal keeps trying."
-    : plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the hosted Manager did not answer status").slice(0, 1500);
+  const reason = plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the hosted Manager did not answer status").slice(0, 1500);
   if (accessRefused) {
-    l.view = { ...l.view, state: "starting", reason, observedAt: new Date().toISOString(), next: undefined };
+    const observedAt = new Date().toISOString(); l.accessObservation = { child, observedAt };
+    l.view = { ...l.view, state: "starting", reason, observedAt, next: undefined };
     if (!beforeAccess) console.log(`daemon: could not confirm this computer's access for ${space}; retrying`);
   } else if (!rateLimited) {
     l.view = { ...l.view, state: "starting", reason, observedAt: new Date().toISOString(), next: `inspect \`cotal daemon status --space ${space}\`; restore its connection, then run \`cotal daemon setup --space ${space}\`` };
@@ -822,7 +821,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         const reply = await Promise.race([probe(l, selected), new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error("the pinned Manager status observation did not complete within 15000ms")), 15_000); })]);
         if (!reply.ok) throw new Error(reply.error ?? "the hosted Manager did not answer status");
         if (l.child === child && !l.stopping && !closed) {
-          l.startupFailure = undefined; l.exits = undefined; l.accessUnconfirmedChild = undefined;
+          l.startupFailure = undefined; l.exits = undefined;
           l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
         }
       } catch (error) {

@@ -5068,16 +5068,16 @@ process.stdin.once('data', () => {
                 await sleep(5_100);
                 assert.equal((await refresh()).accessObservation, waiting);
                 accessExchange = "timeout";
+                accessLog = "";
                 await sleep(5_100);
                 const silent = await refresh();
                 check("D deadline clears the earlier access observation", silent.state === "starting" && silent.accessObservation === undefined && silent.pid === baseline.pid);
                 const ordinaryLog = `daemon: the Manager for ${ON} is running, but its status could not be confirmed; trying again`;
-                accessLog = "";
                 // Force another reconciliation of the same desired space, without changing its binding.
                 accountRevision++;
                 await waitAccount(s => row(s)?.lastRefusal === "Manager is not answering" && accessLog.includes(ordinaryLog), "L live timeout is logged as an unconfirmed status");
-                const retryPoll = accountPolls + 2;
-                await waitAccount(() => accountPolls >= retryPoll, "L the account continues polling during the timeout");
+                const retryExchanges = exchangeReads.length + 2;
+                await waitAccount(() => exchangeReads.length >= retryExchanges, "L the account and Manager continue retrying during the timeout");
                 check("L repeated timeout logs only once, without a startup failure", accessLog.split(ordinaryLog).length === 2
                   && !accessLog.includes(`the Manager for ${ON} did not start`));
                 accessExchange = undefined;

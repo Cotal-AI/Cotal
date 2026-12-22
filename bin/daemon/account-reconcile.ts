@@ -579,8 +579,10 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         refusals.delete(row.slug); conflicts.delete(row.slug); holds.clear(row.slug);
       } catch (error) {
         const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
+        const previous = refusals.get(row.slug);
         refusals.set(row.slug, safe); holds.set(row.slug, signature);
         if (awaitingManager && !managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));
+        else if (awaitingManager && previous !== safe) log(`daemon: the Manager for ${isDaemonSpaceName(row.slug) ? row.slug : "a space"} is running, but its status could not be confirmed; trying again`);
         if (awaitingManager && !managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
           failures.set(row.id, managerStartupCode(error));
       }
