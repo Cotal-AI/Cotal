@@ -1967,8 +1967,9 @@ service names each such sign-in by an attempt on its first `agent-app-progress` 
 `agent-app-sign-in-cancel` with `appVersion` and that `attempt` cancels it. The answer is
 `cancelled`, `completed` or `not-found`, with the attempt it names. It is sent only after the named
 attempt has settled: its provider's login process, if it started, has exited, and the change it
-held is released. On Linux and macOS a cancel kills the login's whole process group first. On
-Windows the answer does not wait for processes the login started to end. A cancel
+held is released. On Linux and macOS a cancel that comes before Cotal has seen the login exit kills
+the login's whole process group first. On Windows the answer does not wait for processes the login
+started to end. A cancel
 naming an attempt that isn't running stops nothing: it answers that attempt's remembered outcome,
 or `not-found`. The outcome is remembered only by the service process that ran the attempt; once
 that process is replaced, a cancel for an attempt that ended there answers `not-found`. A cancel
