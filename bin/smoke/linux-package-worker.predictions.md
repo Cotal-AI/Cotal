@@ -257,3 +257,86 @@ main's 114 and this change's 10 (W107 to W116), so EXPECTED_CELLS is 124.
 - The worker, package-update, auto-merges: main's lock lines and this change's install lines are apart.
 
 Predicted: `linux-package-worker.smoke: 124 passed, 0 failed, 0 not reached`.
+
+## The worker records its own end before the install stage (W120-W129)
+
+Written before the change and before any run. The base is main 8097574c693d004f63986cac2df1075e86121ca9.
+
+### The change these cells test
+
+Today a run that ends before the install stage without writing an ended record leaves its file waiting or running: a lock wait
+that runs out (`flock -w 600 9` has no handler, so `set -e` ends the run with flock's status 1), a command that fails under
+`set -e`, or a SIGTERM, SIGINT or SIGHUP. The readers cannot tell such a file from a run still going, so they say the update's
+result is unknown. After this change the worker records its own end, while it is still running:
+
+- One EXIT trap, set right after the run's first record (waiting at lock). It replaces the trap that removed the work folder,
+  and removes that folder itself.
+- When the run exits before stage install and nothing has written an ended record, the trap writes one: outcome failed, changed
+  no, at the run's current stage. The code is `lock-wait` when the lock wait ran out (flock exited 1, which flock(1) gives for
+  a -w timeout), and `stopped` for any other exit.
+- SIGTERM, SIGINT and SIGHUP exit 143, 130 and 129, through the same trap.
+- At stage install the trap writes nothing, as today. Once an ended record is written, by any path, it never writes another.
+- Before the run's first record, and for enable and disable, there is no trap, so nothing is written.
+- On rpm, `at_stage install maybe` now comes before last-install.json is written, so a run stopped between the two reads as
+  running at install, changed maybe, not as stopped before install.
+- No receipt.json is written for either code.
+- A SIGKILL ends the run with nothing written, as today.
+
+### Rig additions
+
+- A flock stand-in at /usr/sbin/flock (ahead of /usr/bin/flock on the worker's PATH). For the worker's own call on descriptor 9
+  it runs the real flock with `-w 600` replaced by `-w $STANDIN_FLOCK_WAIT`, or exits `$STANDIN_FLOCK_EXIT` without waiting.
+  Every other call runs the real flock. It writes no log.
+- The stand-in's apt-get download waits while /run/hold-download exists, after writing /run/standin-downloading.
+- A signal is sent to the worker's process group, as systemd's stop sends it to every process of the unit: `kill -<SIG> -- -<pgid>`,
+  with the worker started under `setsid` so its pid is the group id.
+- A root holder of the lock, started before the run with `flock -x`.
+
+### Rows
+
+| cell | setup | expected | control |
+| --- | --- | --- | --- |
+| W120 | a root holder keeps the lock, STANDIN_FLOCK_WAIT=2, check mode | exit 1; the run file ended, failed, code lock-wait, stage lock, changed no; no package tool call | the holder releases after 1 s: the check ends newer-available |
+| W121 | STANDIN_FLOCK_EXIT=2, check mode | exit 2; ended, failed, stopped, stage lock, changed no | W120's own run: lock-wait, not stopped |
+| W122 | /usr/lib/Cotal/package-format removed after the container is prepared, check mode | exit non-zero; ended, failed, stopped, stage check, changed no; no package tool call | the file present: newer-available |
+| W123 | rpm install, a /usr/sbin/mkdir stand-in that fails for a path ending in /keys | exit non-zero; ended, failed, stopped, stage verify, changed no; no rpm install call; last-install.json absent | the same rpm install without the stand-in: installed |
+| W124 | a root holder keeps the lock, check mode, SIGTERM to the group once the run file reads waiting | exit 143; ended, failed, stopped, stage lock, changed no | the same with SIGKILL: no exit status from bash's trap, and the file still reads waiting, stage lock, changed no |
+| W125 | a deb install held in download (/run/hold-download), SIGTERM to the group once /run/standin-downloading exists | exit 143; ended, failed, stopped, stage download, changed no; no install call; last-install.new absent; both pointers as before | the same install with no hold and no signal: installed |
+| W126 | as W124 with SIGINT, and in its own container with SIGHUP | exit 130 and 129; each ended, failed, stopped, stage lock, changed no | W124 |
+| W127 | a deb install whose stand-in install waits (STANDIN_INSTALL_WAIT=25), SIGTERM to the group once /run/standin-installing exists | exit 143; the run file still reads running, stage install, changed maybe, ended null | STANDIN_INSTALL_EXIT=1: ended, failed, install, stage install, changed maybe, as on main |
+| W128 | STANDIN_UPDATE_EXIT set, check mode, under the mv wrapper | exit 1; ended, failed, network, stage check, changed no; the mv log shows exactly one write of the run file with "state":"ended" | the same check with no failure: one ended write, newer-available |
+| W129 | `enable` with a root holder keeping the lock, SIGTERM to the group after 1 s | exit 143; no file under runs/ names its id | W2: without INVOCATION_ID nothing is written |
+
+Predicted: `linux-package-worker.smoke: 134 passed, 0 failed, 0 not reached`, with EXPECTED_CELLS 124 to 134. Every COUNT
+line of W1-W119 as at the base. Each new cell prints one COUNT line naming its exit, its record's outcome, code, stage and
+changed, and its control's.
+
+### W130: a check stopped at stage check, as on the test VM
+
+Written before the change and before any run. The base is e1cc11a43518f26af7151f715254afbf714cdbdd.
+
+Before, on unchanged main: `systemctl stop` on the install unit at stage check → unit failed by signal 15, the record running/check/changed no with no ending, the CLI exit 3 with "Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal."
+
+W130 drives that stop with the check unit, so the record is the one the window reads as check-incomplete (desktop/test/linux-update-own-end.predictions.md row 3). The stand-in's `apt-get update`, which the worker calls at stage check, waits while /run/hold-update exists, after writing /run/standin-updating. Once it does, SIGTERM goes to every process in the worker's session.
+
+| cell | setup | expected | control |
+| --- | --- | --- | --- |
+| W130 | check mode, `apt-get update` held at stage check, SIGTERM to the session | exit 143; the run file ended, failed, stopped, stage check, changed no; no download call | the same check with no hold: newer-available |
+
+No other row stops a run at stage check by a signal: W122 reaches stopped at check by a failing command, and W124 and W126 signal at the lock. EXPECTED_CELLS goes from 134 to 135. Predicted: `linux-package-worker.smoke: 135 passed, 0 failed, 0 not reached`, with every COUNT line of W1-W129 unchanged.
+
+### The signal order of signalGroup
+
+Written before the change and before any run. The base is e516be95e9e32fb9c8e68e7405395a5bde8cf421.
+
+signalGroup now signals the session leader first, then every other process in its session. The session leader is the worker,
+started under setsid, so its pid is the session id; it stands in for the unit's main process, which systemd's stop signals
+first. Before this change it signalled the session's processes in the order of a walk over /proc, so the worker could be
+signalled last. The worker is not changed.
+
+W127's full line:
+
+`COUNT own_end_term_at_install exit=143 outcome=none code=none stage=install changed=maybe state=running control_exit=1 control_failed_install=1`
+
+W124, W125, W126, W129 and W130 are unchanged, as is every other COUNT line. EXPECTED_CELLS stays 135. Predicted:
+`linux-package-worker.smoke: 135 passed, 0 failed, 0 not reached`.

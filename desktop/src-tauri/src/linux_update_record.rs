@@ -41,10 +41,11 @@ pub(crate) struct Run {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal { Unreadable, Unrecognized }
 
-const CODES: [&str; 9] = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install", "busy"];
+const CODES: [&str; 11] = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install", "busy", "lock-wait",
+    "stopped"];
 /// The codes a failed run may carry: every code but the refusals opted-out, held and unresolved (rules 4 and 5). The worker's
 /// fail() records locked as install, so locked is never one.
-pub(crate) const FAILED_RUN_CODES: [&str; 6] = ["unsupported", "network", "metadata", "signature", "install", "busy"];
+pub(crate) const FAILED_RUN_CODES: [&str; 8] = ["unsupported", "network", "metadata", "signature", "install", "busy", "lock-wait", "stopped"];
 
 impl Run {
     /// The file's own fields, each in its closed set (v8 §3).
@@ -79,6 +80,8 @@ impl Run {
             "network" => one_of(stage, &["check", "download"]),
             "metadata" => one_of(stage, &["check", "download", "verify"]),
             "signature" => one_of(stage, &["check", "verify"]),
+            "lock-wait" => stage == "lock",
+            "stopped" => one_of(stage, &["lock", "check", "download", "verify"]),
             _ => stage == "install",
         });
         let by_outcome = match self.outcome.as_deref() {
@@ -89,6 +92,8 @@ impl Run {
             // may be changed no too, when the worker proved the package manager never started. A check never reaches the install
             // command, so neither changed-no claim is a check's.
             Some("failed") => code.is_some_and(|code| !one_of(code, &["opted-out", "held", "unresolved"])) && match code {
+                // The worker records its own end before stage install, so either word changed nothing, in every mode.
+                Some("lock-wait" | "stopped") => changed == "no",
                 Some("busy") => changed == "no" && self.mode != "check",
                 Some("install") if stage == "install" && changed == "no" => self.mode != "check",
                 Some("install") if stage == "install" => changed == "maybe",
@@ -116,6 +121,9 @@ impl Run {
         if self.code.as_deref().is_some_and(|code| !one_of(code, &CODES)) { return Err(Refusal::Unrecognized); }
         if self.rules_hold() { Ok(()) } else { Err(Refusal::Unreadable) }
     }
+
+    /// Whether this run is a check, which never reaches the install command.
+    pub(crate) fn is_check(&self) -> bool { self.mode == "check" }
 
     /// Whether this run ended installed with both versions read: the only run a last-installed pointer may prove.
     pub(crate) fn installed(&self) -> bool {

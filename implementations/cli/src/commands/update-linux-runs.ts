@@ -29,7 +29,7 @@ export interface RunFile {
 const MAX_BYTES = 4096;
 const FIELDS = ["kind", "schema", "run", "mode", "started", "state", "stage", "outcome", "code", "changed", "installedBefore", "candidate",
   "installedAfter", "resolvedBy", "ended"] as const;
-const CODES = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install", "busy"];
+const CODES = ["opted-out", "held", "unresolved", "unsupported", "network", "metadata", "signature", "install", "busy", "lock-wait", "stopped"];
 const ID = /^[0-9a-f]{32}$/;
 
 const oneOf = (word: unknown, words: readonly string[]): boolean => typeof word === "string" && words.includes(word);
@@ -62,6 +62,8 @@ function fieldsClosed(file: RunFile, name: string): boolean {
  *  be no too, when the worker proved the package manager never started; any other code is maybe at install and no before it. A
  *  check never reaches the install command, so neither changed-no claim is a check's. */
 function failedChanged(code: string, stage: string, changed: string, mode: string): boolean {
+  // The worker records its own end before stage install, so either word changed nothing, in every mode.
+  if (code === "lock-wait" || code === "stopped") return changed === "no";
   if (code === "busy") return changed === "no" && mode !== "check";
   if (code === "install" && stage === "install" && changed === "no") return mode !== "check";
   if (code === "install" && stage === "install") return changed === "maybe";
@@ -80,7 +82,9 @@ function rulesHold(file: RunFile): boolean {
       : code === "network" ? oneOf(stage, ["check", "download"])
         : code === "metadata" ? oneOf(stage, ["check", "download", "verify"])
           : code === "signature" ? oneOf(stage, ["check", "verify"])
-            : stage === "install";
+            : code === "lock-wait" ? stage === "lock"
+              : code === "stopped" ? oneOf(stage, ["lock", "check", "download", "verify"])
+                : stage === "install";
   // 4, 5, 7, 8, 9, 11 and 12.
   const byOutcome = outcome === null ? code === null
     : outcome === "refused" ? oneOf(code, ["opted-out", "held", "unresolved"]) && stage === "check" && changed === "no"

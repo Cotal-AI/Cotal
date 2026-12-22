@@ -357,10 +357,15 @@ joins one that is already running, and reports its result. See [update the deskt
 
 On a Linux app package that has its system updater, `update --self` and `update --check` go to that updater and report the run it
 left. With automatic installs on, the update starts the plain install. With them off, it starts the administrator install, which
-asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is already
-running is joined. A run the command cannot confirm exits 3. A run that failed because another software update held the
+asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is
+already running is joined. A run the command cannot confirm exits 3. A run that failed because another software update held the
 package lock, and that changed nothing, is reported as a failure (exit 5) with "Another software update was running, so Cotal
-didn’t update.". A Linux app runtime without that updater still refuses `update --self` and names the package manager.
+didn’t update.". A run that recorded that it gave up waiting for the updater’s lock is reported as "The update didn’t start: the
+updater’s lock stayed held." (exit 5). A run that recorded that it stopped before the install stage is reported as "The update
+stopped before installing. It didn’t change the installed Cotal." (exit 5), and a check that recorded either as "Cotal couldn’t
+check for updates." (exit 5). A run that never recorded its end stays unconfirmed (exit 3), and so does a run read by an app or
+command line older than the updater that wrote it, except that an older app shows that it couldn’t check the updater. A Linux app
+runtime without that updater still refuses `update --self` and names the package manager.
 
 When the updater cannot confirm whether its last install finished, it pauses: the plain install, and the scheduled run while
 automatic installs are on, refuse `unresolved` (exit 2) and change nothing. A check, and the scheduled run while automatic
