@@ -4,6 +4,9 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND,
   CotalEndpoint, createSpaceAuth, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds,
@@ -16,13 +19,17 @@ import {
   membershipObserverCredsKey, membershipRwCredsKey,
 } from "../../../packages/workspace/dist/index.js";
 import { startDeliveryService, type DeliveryServiceHandle } from "../../../implementations/delivery/dist/index.js";
-import { MeshAgent, cotalToolSpecs, type AgentConfig } from "../src/index.js";
+import {
+  GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, MeshAgent, NATIVE_GATEWAY_TOOLS, cotalToolSpecs, registerCotalGatewayTools,
+  type AgentConfig, type AttachmentFolders, type GatewayConnection, type GatewayHost,
+} from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 
 const { check, finish } = createSuite();
 const space = "artifact-send";
 const channel = "work.files.reports";
 const deniedChannel = "work.readonly";
+const chatChannel = "work.files.chat";
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
 const auth = await createSpaceAuth(space);
@@ -66,7 +73,7 @@ async function serveArtifacts(): Promise<DeliveryServiceHandle> {
 async function startAgent(prov: CotalEndpoint, name: string, allowPublish: string[], root: string): Promise<MeshAgent> {
   const identity = newIdentity();
   const grant = {
-    lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: [channel, deniedChannel],
+    lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: [channel, deniedChannel, chatChannel],
     allowPublish, capabilities: [ARTIFACTS_CAPABILITY],
   };
   const creds = await provisionAgent(prov, auth, identity, grant);
@@ -161,6 +168,73 @@ async function checkRefusals(sender: MeshAgent, reader: MeshAgent, workspace: st
     digest: unconfirmed.structured?.digest, size: 4 }], "an omitted text produces only the artifact part and uses the defaults");
 }
 
+/** An app conversation's own route: a real MCP client calls the gateway, which runs the tool on the
+ *  connection it names. The host stands in for the app's, whose folders its own suite checks. */
+async function personalChat(chat: MeshAgent, reader: MeshAgent): Promise<void> {
+  // The person started the chat in their home folder, so its folder contains the Cotal home.
+  const project = join(dir, "person"), home = join(project, ".cotal"), readerHome = join(dir, "reader-home");
+  for (const path of [join(home, "auth"), readerHome]) mkdirSync(path, { recursive: true });
+  const secret = join(home, "auth", "session.json");
+  writeFileSync(secret, "sign-in");
+  const bytes = Buffer.from([7, 0, 255, 10]);
+  writeFileSync(join(project, "notes.bin"), bytes);
+  const connections = new Map<string, GatewayConnection>();
+  const connection = (id: string, agent: MeshAgent, files?: AttachmentFolders) => connections.set(id, {
+    id, agent, config: agent.config, tools: new Set([...GATEWAY_TOOLS, ...GATEWAY_FILE_TOOLS]), ...(files ? { files } : {}) });
+  connection("chat", chat, { save: home, send: project });
+  connection("reader", reader, { save: readerHome, send: readerHome });
+  connection("hosted", chat);
+  const host: GatewayHost = {
+    account: () => "person",
+    open: () => Promise.reject(new Error("no connect in this cell")),
+    find: async (_account, id) => connections.get(id),
+    close: async () => false,
+  };
+  const server = new McpServer({ name: "smoke", version: "0.0.0" }), client = new Client({ name: "smoke", version: "0.0.0" });
+  registerCotalGatewayTools(server, host, "smoke", { tools: NATIVE_GATEWAY_TOOLS });
+  const [near, far] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(far), client.connect(near)]);
+  const call = async (name: string, id: string, args: Record<string, unknown>) => {
+    const r = await client.callTool({ name, arguments: { connection_id: id, channel: chatChannel, ...args } }) as { content: { text?: string }[]; isError?: boolean };
+    return { text: r.content.map((part) => part.text ?? "").join("\n"), isError: r.isError === true };
+  };
+  const posts = async () => {
+    const read = await reader.ep.recallChannel(chatChannel, 0);
+    assert.ok(!read.unanswered, "the channel answered");
+    return read.messages.length;
+  };
+  try {
+    const hosted = await call("cotal_artifact_send", "hosted", { path: "notes.bin" });
+    check("a connection whose host names no folders is not offered the file tools",
+      hosted.isError && hosted.text.includes("cotal_artifact_send is not available on this connection.") && await posts() === 0, hosted);
+
+    const sent = await call("cotal_artifact_send", "chat", { path: "notes.bin", text: "Notes attached." });
+    const attached = (await listArtifacts(reader.ep, { channel: chatChannel })).rows;
+    check("a chat sends a file from the folder it works in", !sent.isError && attached.length === 1 && await posts() === 1, { sent, attached });
+    const digest = attached[0]!.digest;
+    const saved = (root: string) => join(root, ".cotal", "attachments", digest.slice("sha256:".length), "notes.bin");
+    const fetched = await call("cotal_artifact_fetch", "reader", { digest });
+    check("another chat fetches the same bytes into its Cotal home", !fetched.isError && readFileSync(saved(readerHome)).equals(bytes), fetched);
+
+    const signIn = await call("cotal_artifact_send", "chat", { path: ".cotal/auth/session.json" });
+    check("a chat whose folder contains the Cotal home cannot send the sign-in from it",
+      signIn.isError && signIn.text.includes("holds the sign-in for this computer") && await posts() === 1, signIn);
+
+    const own = await call("cotal_artifact_fetch", "chat", { digest });
+    const forwarded = await call("cotal_artifact_send", "chat", { path: saved(home), name: "again.bin" });
+    check("a chat forwards an attachment it fetched", !own.isError && !forwarded.isError && await posts() === 2, { own, forwarded });
+    if (process.platform !== "win32") {
+      symlinkSync(secret, join(home, ".cotal", "attachments", "link.json"));
+      const linked = await call("cotal_artifact_send", "chat", { path: join(home, ".cotal", "attachments", "link.json") });
+      check("a link in the attachments folder does not lead to the sign-in",
+        linked.isError && linked.text.includes("holds the sign-in for this computer") && await posts() === 2, linked);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
+
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
   const identity = newIdentity();
@@ -176,6 +250,7 @@ try {
   mkdirSync(readerRoot);
   const writer = await startAgent(provisioner, "writer", ["work.files.>"], workspace);
   const reader = await startAgent(provisioner, "reader", [], readerRoot);
+  await personalChat(writer, reader);
   await exercise(writer, reader, workspace, readerRoot);
 } catch (error) {
   check("the artifact send flow ran to completion", false, (error as Error).stack ?? String(error));

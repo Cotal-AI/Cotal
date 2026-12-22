@@ -190,7 +190,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(subcommand)) {
     recordMesh({ space, server: servers, root, mode: "user", policy: { events: "required" }, userAuth: assertUserAuthInfo(prepared.publicAuth), ts: new Date().toISOString() });
     saveIdpSession(home, idpUrl, { token: human, sub: subject, expiresAt: Math.floor(Date.now() / 1000) + 600 });
     const owner = await cotalAuthProvider.ownerForLogin({ store, dir: stateDir, space });
-    grantActor(stateDir, { owner, actor: "cli", scope: ["spawn", "run", "role:helper"], allowSubscribe: ["team.>"],
+    grantActor(stateDir, { owner, actor: "cli", scope: ["spawn", "run", "artifacts", "role:helper"], allowSubscribe: ["team.>"],
       allowPublish: ["team.alpha", `events.${owner}.>`], label: "isolated fixture operator" });
     const childEnv: NodeJS.ProcessEnv = { ...process.env, COTAL_HOME: home };
     authService = spawn(process.execPath, [...process.execArgv, import.meta.filename, "auth-service", "--space", space, "--server", servers, "--exchange-public-port", "0"], { cwd: root, env: childEnv, stdio: "ignore" });
@@ -230,7 +230,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(subcommand)) {
       env: childEnv,
       participate: (connection) => connection.agent.participateInTurns(),
     });
-    for (const session of ["native-plain", "native-wide", "native-sel", "native-run"]) {
+    for (const session of ["native-plain", "native-wide", "native-sel", "native-run", "native-files"]) {
       const path = join(home, `${session}.jsonl`);
       writeFileSync(path, "");
       await host.nativeEvent({ hook_event_name: "SessionStart", session_id: session, transcript_path: path, source: "startup", cwd: root });
@@ -284,6 +284,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(subcommand)) {
     const plain = idOf(await personApproves({ name: "plain_conv", context: "native-plain" }));
     const plainSpawn = await tool("cotal_spawn", { connection_id: plain, name: "helper_seat" });
     check("a connection without a selection is not offered spawn", plain !== "" && plainSpawn.isError && /not available on this connection/.test(plainSpawn.text), plainSpawn);
+    const plainFile = await tool("cotal_artifact_send", { connection_id: plain, channel: "team.alpha", path: "server.conf" });
+    check("nor the file tools", plainFile.isError && /not available on this connection/.test(plainFile.text), plainFile);
     await tool("cotal_disconnect", { connection_id: plain });
 
     const issuedIdentities = () => existsSync(join(home, "app-identities")) ? readdirSync(join(home, "app-identities")).filter((n) => existsSync(join(home, "app-identities", n, "actor.token")) || existsSync(join(home, "app-identities", n, "sentinel.creds"))).length : 0;
@@ -360,6 +362,22 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(subcommand)) {
     check("a local user-auth Manager says it hosts no runs; a participant Manager does (smoke:native-conversation-run)",
       started.isError && /hosts no workflow runs yet/.test(started.text), started);
     await tool("cotal_disconnect", { connection_id: runner });
+
+    // This fixture's project is inside its Cotal home, so each refusal names the folder that decided it.
+    const files = idOf(await personApproves({ name: "files_conv", context: "native-files", capabilities: ["artifacts"],
+      channels: [{ channel: "team.alpha", access: "read-post" }] }));
+    const filesConnection = await host.find("local", files);
+    check("a conversation approved for artifacts saves under the Cotal home and sends from its project",
+      filesConnection?.config.capabilities?.join() === "artifacts" && filesConnection.files?.save === home && filesConnection.files.send === root, filesConnection?.files);
+    const elsewhere = join(home, "elsewhere.txt");
+    writeFileSync(elsewhere, "outside the project");
+    const outside = await tool("cotal_artifact_send", { connection_id: files, channel: "team.alpha", path: elsewhere });
+    const inHome = await tool("cotal_artifact_send", { connection_id: files, channel: "team.alpha", path: "server.conf" });
+    check("its send tool runs, bounded by both folders", outside.isError && /must resolve inside your workspace/.test(outside.text) &&
+      inHome.isError && /holds the sign-in for this computer/.test(inHome.text), { outside, inHome });
+    const fetchMissing = await tool("cotal_artifact_fetch", { connection_id: files, channel: "team.alpha", digest: `sha256:${"0".repeat(64)}` });
+    check("its fetch tool reaches the artifacts endpoint, which this mesh does not serve", fetchMissing.isError && !/not available on this connection/.test(fetchMissing.text), fetchMissing);
+    await tool("cotal_disconnect", { connection_id: files });
 
     await checkOrphanRenewal({ owner, actor, connection: sel, observer, call: tool });
     check("disconnect retires the selected identity", await cotalAuthProvider.actorScope({ dir: stateDir, owner, actor }) === undefined && identities() === before);

@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  createCodexPersonalHost, GATEWAY_CONNECTING, GATEWAY_TOOLS, inProcessGatewayTools,
+  createCodexPersonalHost, GATEWAY_CONNECTING, GATEWAY_FILE_TOOLS, GATEWAY_TOOLS, inProcessGatewayTools,
   type CodexPersonalHost, type GatewayConnection, type GatewayWake,
 } from "@cotal-ai/connector-core";
 import type { OpenCode2MessagePage } from "./agui-source2.js";
@@ -45,7 +45,7 @@ const LOCAL =
   "Each OpenCode session is its own conversation with its own connection. Disconnect before choosing another space.";
 
 /** What a personal chat may be offered. Workflow turns are addressed to managed seats only. */
-const TOOLS: ReadonlySet<string> = new Set([...GATEWAY_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run", "cotal_reconnect"]);
+const TOOLS: ReadonlySet<string> = new Set([...GATEWAY_TOOLS, ...GATEWAY_FILE_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run", "cotal_reconnect"]);
 
 const log = (line: string) => process.stderr.write(`[cotal-opencode] ${line}\n`);
 
