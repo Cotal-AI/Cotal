@@ -210,7 +210,7 @@ function accessUnconfirmed(local: Live | undefined): boolean {
 }
 
 function refreshFailed(l: Live, child: ManagerChild, error: unknown, space: string, beforeAccess: boolean, rateLimited: boolean): void {
-  const accessRefused = !rateLimited && childIsLive(child) && isConnectRefusal(error) && error.code === "PERMISSION_DENIED";
+  const accessRefused = !rateLimited && !l.healthFailures && childIsLive(child) && isConnectRefusal(error) && error.code === "PERMISSION_DENIED";
   const reason = plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the hosted Manager did not answer status").slice(0, 1500);
   if (accessRefused) {
     const observedAt = new Date().toISOString(); l.accessObservation = { child, observedAt };
