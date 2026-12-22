@@ -7,9 +7,10 @@ import type { AgentApp } from "../src/agent-apps-model.ts";
 import { PANEL, panelParts } from "./agent-apps-panel.ts";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
-// Once the background service names a sign-in's attempt, its row and its own page offer Cancel, which stays in place until the
-// cancel answers. A press reacts in the same frame and sends one cancel naming that attempt. Only a cancelled answer naming it
-// says the sign-in was cancelled. These cells drive the real panel class, bundled for a jsdom window, with every request and
+// Once the background service names a sign-in's attempt, its row and its own page offer Cancel, which keeps its place while the
+// sign-in is waiting; a second press does nothing. A press reacts in the same frame and sends one cancel naming that attempt. The
+// sign-in's own refusal settles first and removes Cancel with the activity. Only a cancelled answer naming the attempt, while no
+// newer attempt for the app has started, says the sign-in was cancelled. These cells drive the real panel class, bundled for a jsdom window, with every request and
 // announcement recorded. The predictions are in agent-apps-sign-in-cancel.predictions.md, written before the change.
 let bundled: Promise<string> | undefined;
 function panelBundle(): Promise<string> {

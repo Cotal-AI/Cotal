@@ -13,10 +13,13 @@ announcer and the blocked-row rule are all present.
 - **The service attempt.** The window keeps the attempt the service sends on a sign-in's first `agent-app-progress` frame,
   `attempt` in the form `[A-Za-z0-9_-]{22}`, beside slice A's attempt number. It keeps it only while that number is current. A
   later frame never replaces it.
-- **Where Cancel is.** Once the service attempt is known, the row and the app's own page both offer **Cancel**. It stays in the
-  same place until the cancel's answer. Once the sign-in URL is known, **Open sign-in page** sits beside it. No action turns into
+- **Where Cancel is.** Once the service attempt is known, the row and the app's own page both offer **Cancel**. It keeps its
+  place while the sign-in is waiting, and a second press does nothing. Once the sign-in URL is known, **Open sign-in page** sits
+  beside it. No action turns into
   a different action under the pointer, so Cancel is never replaced by Open sign-in page. A sign-in with no service attempt (an
-  older service, or the local path) offers no Cancel.
+  older service, or the local path) offers no Cancel. An attempt is taken only in the form `[A-Za-z0-9_-]{22}` with nothing
+  after it: the pattern has no `m` flag, so `$` matches only at the end of the input, and an attempt followed by `"\n"` is
+  refused.
 - **A press, in the same frame.** Before any await, a press:
   - marks the row's line `data-pressed`;
   - announces "Cancelling the sign-in." through the press path (`{ again: true }`);
@@ -25,8 +28,11 @@ announcer and the blocked-row rule are all present.
   
   Then it sends `{ op: "agent-app-sign-in-cancel", attempt }` once.
 - **What the answers show.** The sign-in's own request settles before the cancel's answer (the service answers a cancel only
-  after the attempt has settled). The sign-in's own result changes the row; the cancel's answer chooses what is said. Both are
-  dropped when a newer attempt has started.
+  after the attempt has settled). The sign-in's own result changes the row: a `CANCELLED` refusal removes the activity, and Cancel
+  with it, so between that refusal and the cancel's answer the row shows Sign in with no Cancel. The cancel's answer chooses what
+  is said. The sign-in's own result is dropped when a newer attempt has started. The cancel's answer is dropped once any newer
+  attempt for that app has started, settled or not: the panel keeps, per app, the newest attempt number started, which settling
+  does not clear, and compares the pressed attempt against it.
 
   | Cancel answer | Row | Said |
   | --- | --- | --- |
@@ -59,16 +65,19 @@ still pending, and nothing is said until the request settles. The slot wait itse
 | Row | State | Press | Expected | Control in the same cell |
 | --- | --- | --- | --- | --- |
 | C1 offered | Claude Code's service sign-in held; its first frame carries attempt `aaaaaaaaaaaaaaaaaaaaaa` and no URL; a second frame carries a URL | none | after the first frame, the row and the app's page each show Cancel; after the second, Cancel is still there, in the same place, and Open sign-in page sits beside it on both | the same sign-in, its frames carrying no attempt: no Cancel on the row or the page |
-| C2 cancelled | as C1 | Cancel; the sign-in answers `USAGE_INVALID`/`CANCELLED`; the cancel answers `cancelled` `aaa…` | the requests end with `agent-app-sign-in-cancel:aaaaaaaaaaaaaaaaaaaaaa`; the row is the app's own state again (Sign in), with no failed state; `busy` is false; the announcements end with "The sign-in was cancelled. Nothing was signed in." | the same sign-in refusal with the cancel answering `not-found`: the announcements never include "The sign-in was cancelled." |
+| C2 cancelled | as C1 | Cancel; the sign-in answers `USAGE_INVALID`/`CANCELLED`; the cancel answers `cancelled` `aaa…` | after the sign-in's refusal settles and before the cancel answers, the row shows Sign in with no Cancel; then the requests end with `agent-app-sign-in-cancel:aaaaaaaaaaaaaaaaaaaaaa`; the row is the app's own state again (Sign in), with no failed state; `busy` is false; the announcements end with "The sign-in was cancelled. Nothing was signed in." | the same sign-in refusal with the cancel answering `not-found`: the announcements never include "The sign-in was cancelled." |
 | C3 completed | as C1 | Cancel; the sign-in answers signed-in; the cancel answers `completed` | the normal signed-in row and sentence; never "cancelled" | (C2 is its cancelled side) |
 | C4 not-found | as C1 | Cancel; the sign-in fails `OPERATION_FAILED`; the cancel answers `not-found` | the failed sign-in row, as today; the announcements end with "Cotal couldn't find that sign-in to cancel. It may already have finished." | C2 |
 | C5 older service | as C1, and the cancel is refused `UNKNOWN_OP` | Cancel | still signing in, with Cancel still shown; the announcements end with the older-service sentence; never "cancelled"; a second press sends nothing | C1's control: an older service sends no attempt, so no Cancel |
 | C6 unconfirmed | as C1, and the cancel is refused `OPERATION_UNKNOWN` | Cancel | still signing in; the announcements end with the unconfirmed sentence; never "cancelled" | C2 |
 | C7 late answer after a retry | sign-in #1 held with `aaa…`; Cancel pressed; #1 refused `OPERATION_FAILED`, its cancel answer held; Sign in pressed again, #2 held with `bbbbbbbbbbbbbbbbbbbbbb`; then #1's cancel answer `cancelled` `aaa…` is released | — | #2 still signing in, its Cancel naming `bbb…` (a press sends `agent-app-sign-in-cancel:bbb…`); nothing announced from #1's answer | the same answer released while #1 is still current: "The sign-in was cancelled. Nothing was signed in." is announced |
+| C7b late answer after a completed retry | sign-in #1 held with `aaa…`; Cancel pressed; #1 refused `USAGE_INVALID`/`CANCELLED` (the activity is gone); Sign in pressed again, #2 with `bbb…`, which answers signed-in; then #1's cancel answer `cancelled` `aaa…` is released | — | the row is signed in; nothing is announced from #1's answer | C7's ordering, in the same cell: #2 still held when #1's answer arrives, and nothing is announced from it either |
 | C8 same frame | as C1 | Cancel, read with no await; then a second press in the same frame | the line has `data-pressed`; the announcements end with exactly one "Cancelling the sign-in."; exactly one `agent-app-sign-in-cancel` request is sent, and it has not resolved | a press on Cancel with the stand-in answering at once: the same frame reaction, then the answer's sentence after it |
 | C9 every slot busy | as C1, and the stand-in holds the cancel request unanswered, as a request waiting for a slot does | Cancel | in the same frame: the line has `data-pressed` and "Cancelling the sign-in." is announced; the request is pending; nothing more is said while it waits; still signing in | the request then released with `cancelled` `aaa…`: the cancelled sentence, said once |
 
-`COUNT sign_in_cancel rows=9 wrong=0`.
+| C10 attempt with a newline | Claude Code's service sign-in held; its first frame carries `aaaaaaaaaaaaaaaaaaaaaa\n` | a press where Cancel would be | no Cancel on the row or the page; no `agent-app-sign-in-cancel` request is sent | the same sign-in, its first frame carrying `aaaaaaaaaaaaaaaaaaaaaa`: Cancel on the row and the page |
+
+`COUNT sign_in_cancel rows=11 wrong=0`.
 
 ### Native (`desktop/src-tauri/src/lib.rs`, beside the existing `validate` test)
 
