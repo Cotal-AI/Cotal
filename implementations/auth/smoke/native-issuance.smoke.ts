@@ -332,16 +332,21 @@ try {
   userTransition = undefined;
   const retry = await attemptMint(mintRaceBearer, retryConnId);
   type MintedClaims = { nats?: { pub?: { allow?: string[]; deny?: string[] }; sub?: { deny?: string[] } } };
-  const retryJwt = retry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
   const retriedAccepted = await readAcceptedRow(setup.nc, space, acceptedToken).then(row => row, (error: unknown) => error);
-  const routedFilters = legacyPluginChannelFilters(space), retryRouted = routedFilters.every(row => retryJwt?.nats?.pub?.deny?.includes(row) && retryJwt.nats?.sub?.deny?.includes(row));
-  console.log(`  C2 accepted row after refusal: ${refusedAccepted instanceof Error ? "absent" : "present"}; same-connId retry: ${retry.status}; full post-transition listing: ${retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true && retryRouted}`);
-  check("C2 same-connId retry: the refusal leaves no accepted row, then the retry is admitted with its complete post-transition listing",
-    refusedAccepted instanceof Error && retry.status === "connected" && retry.handedOut === 1 && !(retriedAccepted instanceof Error)
-      && retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true && retryRouted,
+  const routedFilters = legacyPluginChannelFilters(space);
+  const freshConnId = `fresh${mintLifecycleUid()}`, freshToken = listingAcceptedToken(freshConnId, mintRaceToken.exp);
+  const freshRetry = await attemptMint(mintRaceBearer, freshConnId);
+  const freshJwt = freshRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
+  const freshRouted = routedFilters.every(row => freshJwt?.nats?.pub?.deny?.includes(row) && freshJwt.nats?.sub?.deny?.includes(row));
+  console.log(`  C2 stayed switch: accepted row ${refusedAccepted instanceof Error ? "absent" : "present"}; same name ${retry.status}; fresh name ${freshRetry.status}`);
+  check("C2 a stayed switch refuses the same name with the fresh-name remedy and admits a fresh name with the routed listing",
+    !(refusedAccepted instanceof Error) && retry.status === "denied" && retry.handedOut === 0
+      && retry.reason.includes("reconnect under a fresh connection name") && !(retriedAccepted instanceof Error)
+      && freshRetry.status === "connected" && freshRetry.handedOut === 1
+      && freshJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, freshToken)) === true && freshRouted,
     { refusedAccepted: refusedAccepted instanceof Error ? refusedAccepted.message : refusedAccepted,
       retry, retriedAccepted: retriedAccepted instanceof Error ? retriedAccepted.message : retriedAccepted,
-      hasAcceptedRead: retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)), retryRouted });
+      freshRetry, hasAcceptedRead: freshJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, freshToken)), freshRouted });
 
   await setRouting(2, false);
   const callerRow = grantActor(dir, { owner: OWNER, actor: "mint_caller", scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"] });
@@ -398,10 +403,10 @@ try {
   check("C2 same-connId retry while changed routing holds is refused with no JWT", heldRetry.status === "denied" && heldRetry.handedOut === 0, heldRetry);
   await setRouting(4, false);
   const restoredRetry = await attemptMint(mintRaceBearer, commitConnId);
-  const restoredRow = await readAcceptedRow(setup.nc, space, commitToken);
-  check("C2 same-connId retry after routing is restored releases on the committed generation",
-    restoredRetry.status === "connected" && restoredRetry.handedOut === 1 && !(committedRow instanceof Error) && restoredRow.generation === committedRow.generation,
-    { restoredRetry, committedRow, restoredRow });
+  const restoredRow = await readAcceptedRow(setup.nc, space, commitToken), committedGeneration = committedRow instanceof Error ? undefined : committedRow.generation;
+  check("C2 same-connId retry after a committed refusal stays pinned and names a fresh connection",
+    restoredRetry.status === "denied" && restoredRetry.handedOut === 0 && restoredRetry.reason.includes("reconnect under a fresh connection name")
+      && restoredRow.generation === committedGeneration, { restoredRetry, committedGeneration, restoredRow });
 
   await setRouting(5, false); endpointRevoked = false; endpointRecheckCalls = 0;
   const endpointConnId = `endpoint${mintLifecycleUid()}`;
@@ -455,8 +460,8 @@ try {
     readFailed.status === "denied" && readFailed.handedOut === 0 && readFailed.rows.length === 1 && readFailed.reason.includes(ROUTING_READ_FAILED), readFailed);
   await setRouting(10, false);
   await control("C4 failed second read", mintRaceBearer);
-  check("C5 every refused connect handed its caller no credential and all twenty-three connects were counted",
-    totals.admitted === 9 && totals.refused === 14 && totals.handedOut === 9, totals);
+  check("C5 every refused connect handed its caller no credential and all twenty-two connects were counted",
+    totals.admitted === 7 && totals.refused === 15 && totals.handedOut === 7, totals);
   console.log(JSON.stringify({ mintCheck: totals }));
   hook = undefined; userTransition = undefined; serviceTransition = undefined;
   // ---- N4: refused write and foreign-uid collision both deny ----

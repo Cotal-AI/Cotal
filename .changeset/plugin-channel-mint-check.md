@@ -2,4 +2,4 @@
 "@cotal-ai/auth": minor
 ---
 
-Connections are refused if a plugin channel setting changes during admission. The auth callout re-reads the space setting after recording issuance and tells the client to connect again instead of releasing a credential minted against an earlier state.
+Connections are refused if a plugin channel setting changes during admission. Retry with a fresh connection name after a switch that remains in effect. A connector seat refused on its first connect currently retries the same name until it is restarted; the release that enables switching fixes that loop. Web and Linear serving connections remain refused until their services restart.
