@@ -294,11 +294,10 @@ The object must have the keys of one row as its own keys and no others.
 The `{ servers, tls }` form must not inherit a `recordUnread` either.
 For any other value the call reads nothing from the store, and every returned entry has `ok: false`.
 
-With `{ servers, tls }`, the call mints a `delivery-mode-reader` credential for the delivery credential's own nkey.
-It makes one read on a connection that is closed before the call returns the delivery credential.
-That credential is held in memory, is never written to a store, and lives at most 60 seconds.
-It may publish to `$JS.API.STREAM.MSG.GET.KV_cotal_records_<space>` and subscribe to its own inbox.
-For at most 60 seconds it can read any key of the space's records bucket, because the key travels in the request body.
+With `{ servers, tls }`, the call first mints a copy of the delivery credential for the same nkey, without the plugin channel rows.
+It makes one read with that copy, on a connection that is closed before the call returns the delivery credential.
+The copy is held in memory, is never written to a store, and lives at most 60 seconds.
+For that time it holds the rights of a delivery credential for a space without plugin channels.
 
 A read that fails leaves the stored delivery credential as it was.
 The delivery entry of the returned results then has `ok: false` and the error `delivery credential not issued: the plugin channel record of space "<space>" could not be read (<reason>)`.

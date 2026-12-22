@@ -92,7 +92,6 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   admin: { class: "static-operator-managed", note: "out-of-band elevated dashboard/audit credential from `cotal mint`" },
   supervisor: { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "manager's always-on endpoint; the manager holds the DATA seed and self-remints via the endpoint creds source" },
   delivery: { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "server-side Plane-3 daemon; seed-less - the manager re-signs .cotal/delivery.creds for the SAME nkey, requests delivery-admin reloadCreds for explicit adoption, and the endpoint source re-read is only a backstop" },
-  "delivery-mode-reader": { class: "one-shot", defaultTtlSeconds: 60, note: "one leader read of the plugin channel record before a delivery mint; capped at 60 seconds at mint, held in memory only" },
   "artifact-data": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "the delivery daemon's artifacts request-path store connection; seed-less, re-signed for the SAME nkey by the signer holder and adopted through delivery-admin, like delivery.creds" },
   "artifact-sweeper": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "the delivery daemon's artifacts sweep connection, used only while it holds the lease; seed-less, renewed and adopted like artifact-data" },
   "membership-rw": { class: "standing-renewable", defaultTtlSeconds: STANDING_RENEWABLE_TTL_SEC, renewalOwner: "manager", note: "membership feed writer; seed-less - the manager re-signs the membership-rw.creds store key for the SAME nkey, the feed adopts it on a 75% preflight-proven renewal timer (its active self-heal), and delivery-admin reloadCreds is the explicit adoption on top" },
@@ -700,9 +699,6 @@ function userValidDates(kind: CredentialKind, opts: MintOpts): { exp?: number } 
   }
   if (opts.expiresAt !== undefined && opts.expiresInSeconds !== undefined)
     throw new Error("mintCreds: pass only one of expiresAt or expiresInSeconds");
-  if (kind === "delivery-mode-reader" && ((opts.expiresInSeconds ?? 0) > 60 ||
-      (opts.expiresAt !== undefined && (opts.expiresAt <= 0 || opts.expiresAt > Math.floor(Date.now() / 1000) + 60))))
-    throw new Error("mintCreds: delivery-mode-reader cannot live longer than 60 seconds");
   if (opts.expiresAt !== undefined) {
     if (!Number.isInteger(opts.expiresAt) || opts.expiresAt < 0)
       throw new Error("mintCreds: expiresAt must be a non-negative integer timestamp (seconds)");

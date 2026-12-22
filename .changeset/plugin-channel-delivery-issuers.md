@@ -1,5 +1,4 @@
 ---
-"@cotal-ai/core": minor
 "@cotal-ai/workspace": minor
 "@cotal-ai/manager": minor
 "@cotal-ai/cli": minor
@@ -9,4 +8,4 @@ A delivery credential is now issued in the shape the space's plugin channel reco
 
 Breaking: `remintDaemonCreds(root, space, store, record, opts?)` takes a required `record` argument, either `{ servers, tls }` or `{ recordUnread: true }`. Any other value renews nothing.
 
-The read uses a new `delivery-mode-reader` profile that lives at most 60 seconds and is never stored. For at most 60 seconds this credential can read any key of the space's records bucket.
+The read uses a copy of the delivery credential, without the plugin channel rows, that lives at most 60 seconds and is never stored.

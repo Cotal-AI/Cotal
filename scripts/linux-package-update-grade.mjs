@@ -150,7 +150,6 @@ export const seatFrameFiles = {
     'connection-cleanup.js', 'connector-config.js', 'connector-setup.js', 'connector.js', 'contract-manifest.js',
     'contract-validator.js', 'control-exchange.js', 'conversation-approval.js', 'conversation-selection.js',
     'creds-authenticator.js', 'deadline.js', 'delegated-recovery.js', 'deprovision.js', 'digest-id.js',
-    'provision-delivery-mode-reader.js',
     'display-label-client.js', 'display-label-commands.js', 'display-label-contract.js', 'display-label-kv.js',
     'display-label-record.js', 'display-label-reply.js', 'dm-address-fence.js', 'endpoint-action.js', 'endpoint-anycast.js',
     'endpoint-auth-digest.js', 'endpoint-binding.js', 'endpoint-boot-memberships.js', 'endpoint-call.js', 'endpoint-caller.js',

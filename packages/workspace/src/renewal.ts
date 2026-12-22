@@ -79,13 +79,13 @@ export interface DeliveryBroker {
 }
 
 /** A delivery credential for `identity` in the shape the space's plugin channel record asks for. The
- *  record is read from the leader over a `delivery-mode-reader` credential for the same nkey, held in
- *  memory only, on a connection closed before this returns. A read that fails refuses the mint; it
- *  never assumes the space is off. */
+ *  record is read from the leader over a copy of that credential without the plugin channel rows,
+ *  which lives at most 60 seconds, is held in memory only and is used on a connection closed before
+ *  this returns. A read that fails refuses the mint; it never assumes the space is off. */
 export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, broker: DeliveryBroker): Promise<string> {
   let enabled: boolean;
   try {
-    const creds = await mintCreds(auth, identity, "delivery-mode-reader");
+    const creds = await mintCreds(auth, identity, "delivery", { expiresInSeconds: 60 });
     const nc = await dialerFor(broker.servers)({
       servers: broker.servers, ...standaloneConnectOpts({ creds, tls: broker.tls }), reconnect: false,
     });
