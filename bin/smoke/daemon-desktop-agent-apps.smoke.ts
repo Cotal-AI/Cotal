@@ -453,7 +453,7 @@ async function ownExitFirst() {
   rmSync(dir, { recursive: true, force: true });
 }
 
-/** N1, N2 and N3 in the header: a stop after the login's own exit sends no signal and settles at once with that exit. */
+/** N1, N2 and N3 in the header: a stop after the login's own exit sends no signal, and the run settles when the output closes or one second after the stop. */
 async function stopAfterOwnExit() {
   const dir = mkdtempSync(join(root, "n1-"));
   const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
@@ -485,7 +485,7 @@ async function stopAfterOwnExit() {
     check(own.code === 0 && !own.timedOut && settledBeforeHolder && finished("n1.done") && control.timedOut && !finished("n1c.done"),
       `N1: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, settledBeforeHolder, control: { timedOut: control.timedOut } })}`);
   }
-  // N2: an abort after the login has been reaped settles the run within 500 ms and leaves the group's holder running.
+  // N2: an abort after the login has been reaped settles the run about one second after the abort and leaves the group's holder running.
   {
     const abort = new AbortController();
     const ran = runChild(login("n2", groupHolder("n2.done"), false), [], { env, timeoutMs: 60_000, signal: abort.signal });
@@ -621,8 +621,8 @@ async function stopBeforeExitSeen() {
   rmSync(dir, { recursive: true, force: true });
 }
 
-/** R1 to R6 in the header: a stop's cause is fixed when it comes, and the run settles at the child's exit and leaves the
- *  output open. */
+/** R1 to R6 in the header: a stop's cause is fixed when it comes; the run settles when the output closes, or one second after
+ *  both the stop and the child's exit, and leaves the output open. */
 async function stopDecidedWhenItComes() {
   const dir = mkdtempSync(join(root, "r1-"));
   const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);

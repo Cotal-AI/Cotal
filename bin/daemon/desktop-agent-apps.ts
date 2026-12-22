@@ -104,13 +104,13 @@ interface Ran { readonly code: number | null; readonly timedOut: boolean; readon
  *  /dev/tty finds none. The first time limit, cancel or lost caller fixes the stop's cause when it comes. If Cotal has not seen
  *  the child's own exit by then, it kills the child at once: its whole process group on Linux and macOS, and on Windows as
  *  kill() below does. The run then reports a time limit as timed out and a cancel as cancelled unless the child exited with code
- *  0; a lost caller sets no flag, and the run reports the child's exit code, null if the kill ended the child. If Cotal has seen
- *  the exit, it sends no signal and the run reports the child's own exit. A child whose exit Cotal has not seen yet when the
- *  stop comes, for example while the event loop is busy, is still stopped, even if it had already exited. Once a stop has come
- *  and the child has exited, the run settles when its output closes, or OUTPUT_GRACE_MS later with what it has read, whichever
- *  is first; with no stop, it settles once the child has exited and closed its output. This side of the child's output is never
- *  closed: after the settle, output that arrives is read and dropped, so a process the child started keeps running and can keep
- *  writing. Exported for the smoke only. */
+ *  0; a lost caller sets no flag, and the run reports the code the child exited with, null when a signal ended it, as the kill
+ *  does on Linux and macOS. If Cotal has seen the exit, it sends no signal and the run reports the child's own exit. A child
+ *  whose exit Cotal has not seen yet when the stop comes, for example while the event loop is busy, is still stopped, even if it
+ *  had already exited. Once a stop has come and the child has exited, the run settles when its output closes, or OUTPUT_GRACE_MS
+ *  later with what it has read, whichever is first; with no stop, it settles once the child has exited and closed its output.
+ *  This side of the child's output is never closed: after the settle, output that arrives is read and dropped, so a process the
+ *  child started keeps running and can keep writing. Exported for the smoke only. */
 export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
