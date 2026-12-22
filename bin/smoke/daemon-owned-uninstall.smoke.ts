@@ -9,6 +9,8 @@
  * In-place controls omit foreground serve, which stays running, and real uninstall, which removes the fixture and has its own row.
  * Setup controls have an installed receipt and no answering daemon. CLI setup stops at the missing sign-in; bridge setup stops
  * at the recording supervisor's failed start, before sign-in or a network request.
+ * ROW linked home, bridge repair-plan | CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | remedy: In your Cotal folder, "daemon" is a link. Put the real folder back in its place, or remove the link if that folder is gone, then try again. | native calls: none | linked folder: unchanged | in place: no link refusal
+ * The remedy stands on its own when the desktop app hides the path in the refusal message.
  * ROW parked receipt, --dry-run | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: would-remove | receipt: restored
  * ROW parked receipt, --yes | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: removed | receipt: removed
  * ROW parked receipt, stop --yes | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: stopped | receipt: restored
@@ -31,7 +33,7 @@
  * R2 and R3 each control with the same receipt-less home without the swap: removed, stop and disable recorded.
  * R4 is R1 with the dangling link made at systemctl show instead, after the unit's source was verified. `--dry-run` refuses symlink
  * CONFLICT with no native writes. Control: absent home without a swap, would-remove.
- * Check total: 22 (12 existing PASS lines, 2 existing ROW lines, 1 linked record ROW line, 3 parked receipt ROW lines and 4 race
+ * Check total: 23 (12 existing PASS lines, 2 existing ROW lines, 2 linked record ROW lines, 3 parked receipt ROW lines and 4 race
  * ROW lines).
  */
 import assert from "node:assert/strict";
