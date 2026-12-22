@@ -17,7 +17,8 @@
  *  D2:      the same three space states through `ensureDelivery` and through `cotal up`.
  *  D3:      a record that cannot be read stops each of the three with a named reason and leaves the file's bytes.
  *           The renewal is also driven with no broker to dial and with its connection cut at the read.
- *  D4:      `remintDaemonCreds` takes two exact `record` shapes and refuses any other before it reads the store.
+ *  D4:      `remintDaemonCreds` takes two exact `record` shapes and refuses any other, or one that throws when read,
+ *           before it reads the store. A change to the record after the call has no effect.
  *
  * NOT covered here (3b): the membership feed's conn-B PASSIVE source re-read on an incidental reconnect.
  * This exercises the EXPLICIT reload path for both components + the packaged doctor binary.
@@ -326,14 +327,16 @@ async function readFailureCells(): Promise<void> {
     absent?.ok === true && !readFileSync(path).equals(bytes) && holdsRows(readFileSync(path, "utf8"), b.space, 0), absent);
 }
 
-/** A refused call reads nothing from the store, so it has no signer to mint with. */
-async function recordShapeCells(): Promise<void> {
-  const b = await startBroker("d-shape");
+/** A broker, a root with both daemon credentials, and a `remintDaemonCreds` call that counts what it
+ *  touched. `change` runs while the call is suspended. A rejected call is an outcome a check fails on. */
+async function recordCalls(label: string) {
+  const b = await startBroker(label);
   const relay = await recordingRelay(b.port);
   const root = await stageRoot(b.auth);
   const dir = spaceMaterialDir(root, b.space);
-  writeFileSync(join(dir, DELIVERY_CREDS_KIND), await mintCreds(b.auth, newIdentity(), "delivery"), { mode: 0o600 });
-  writeFileSync(join(dir, "membership-rw.creds"), await mintCreds(b.auth, newIdentity(), "membership-rw"), { mode: 0o600 });
+  const path = join(dir, DELIVERY_CREDS_KIND), membership = join(dir, "membership-rw.creds");
+  writeFileSync(path, await mintCreds(b.auth, newIdentity(), "delivery"), { mode: 0o600 });
+  writeFileSync(membership, await mintCreds(b.auth, newIdentity(), "membership-rw"), { mode: 0o600 });
   const base = workspaceSecretStore(root);
   let gets = 0, puts = 0;
   const store: SecretStore = {
@@ -342,16 +345,28 @@ async function recordShapeCells(): Promise<void> {
     delete: (key) => base.delete(key),
     put: (key, value) => { puts++; return base.put(key, value); },
   };
-  const call = async (record: unknown) => {
+  const call = async (record: unknown, change?: () => void) => {
     gets = 0;
     puts = 0;
     const mark = relay.seen.length;
-    const results = await remintDaemonCreds(root, b.space, store, record as Parameters<typeof remintDaemonCreds>[3]);
+    const pending = remintDaemonCreds(root, b.space, store, record as Parameters<typeof remintDaemonCreds>[3]);
+    change?.();
+    const results = await pending.catch((e: unknown) => [{ file: "rejected", ok: false, error: String(e) }]);
     return { results, gets, puts, connections: relay.seen.length - mark };
   };
-  type Outcome = Awaited<ReturnType<typeof call>>;
-  const refused = (o: Outcome) => o.results.length === 2 && o.gets === 0 && o.puts === 0 && o.connections === 0 &&
+  const refused = (o: Awaited<ReturnType<typeof call>>) =>
+    o.results.length === 2 && o.gets === 0 && o.puts === 0 && o.connections === 0 &&
     o.results.every((r) => !r.ok && /record must be exactly/.test(r.error ?? ""));
+  const renewed = (o: Awaited<ReturnType<typeof call>>, connections: number) =>
+    o.results.length === 2 && o.results.every((r) => r.ok) && o.gets > 0 && o.puts === 2 && o.connections === connections;
+  const bytes = () => readFileSync(path, "utf8") + readFileSync(membership, "utf8");
+  return { b, relay, path, call, refused, renewed, bytes };
+}
+
+/** A refused call reads nothing from the store, so it has no signer to mint with. */
+async function recordShapeCells(): Promise<void> {
+  const { relay, call, refused, renewed } = await recordCalls("d-shape");
+  type Outcome = Awaited<ReturnType<typeof call>>;
   const unread = { recordUnread: true };
   const broker = { servers: relay.servers, tls: false };
   const cases = [
@@ -374,8 +389,44 @@ async function recordShapeCells(): Promise<void> {
       outcomes.every(refused), outcomes);
     const accepted = await call(control);
     check(`D4 record shape, ${name}, control: the exact shape re-signs 2 files over ${connections} connections`,
-      accepted.results.length === 2 && accepted.results.every((r) => r.ok) && accepted.gets > 0 &&
-      accepted.puts === 2 && accepted.connections === connections, accepted);
+      renewed(accepted, connections), accepted);
+  }
+}
+
+/** Records that throw when they are read, and records that change while the call is suspended. */
+async function recordAccessCells(): Promise<void> {
+  const { b, relay, path, call, refused, renewed, bytes } = await recordCalls("d-access");
+  await writeRecord(b.servers, b.auth, { version: 1, enabled: true, epoch: 1 });
+  const broker = { servers: relay.servers, tls: false };
+  const boom = (): never => { throw new Error("the caller's record throws"); };
+  const getter = (base: object, name: string, get: () => unknown) => Object.defineProperty({ ...base }, name, { enumerable: true, get });
+  const throwing = [
+    { name: "a Proxy whose ownKeys throws", bad: new Proxy({ ...broker }, { ownKeys: boom }), control: new Proxy({ ...broker }, {}), connections: 1 },
+    { name: "a throwing getter on recordUnread", bad: getter({}, "recordUnread", boom), control: getter({}, "recordUnread", () => true), connections: 0 },
+    { name: "a throwing getter on servers", bad: getter({ tls: false }, "servers", boom), control: getter({ tls: false }, "servers", () => relay.servers), connections: 1 },
+  ];
+  for (const { name, bad, control, connections } of throwing) {
+    const before = bytes();
+    const outcome = await call(bad);
+    check(`D4 record access, ${name}: refused for both files with 0 store reads, 0 writes, 0 connections and the last-good bytes`,
+      refused(outcome) && bytes() === before, outcome);
+    const accepted = await call(control);
+    check(`D4 record access, ${name}, control: the same record without the throw re-signs 2 files over ${connections} connections`,
+      renewed(accepted, connections), accepted);
+  }
+
+  const changes: { name: string; change: (record: Record<string, unknown>) => void }[] = [
+    { name: "recordUnread added", change: (record) => { record.recordUnread = true; } },
+    { name: "servers replaced", change: (record) => { record.servers = "nats://127.0.0.1:1"; } },
+  ];
+  for (const { name, change } of changes) {
+    const control = await call({ ...broker });
+    check(`D4 record change, ${name}, control: unchanged, the call reads once and writes 8 plugin stream rows`,
+      renewed(control, 1) && holdsRows(readFileSync(path, "utf8"), b.space, 8), control);
+    const record: Record<string, unknown> = { ...broker };
+    const changed = await call(record, () => change(record));
+    check(`D4 record change, ${name} after the call: the value passed is used, with 1 read and 8 plugin stream rows`,
+      renewed(changed, 1) && holdsRows(readFileSync(path, "utf8"), b.space, 8), changed);
   }
 }
 
@@ -576,6 +627,7 @@ try {
   await renewalCells();
   await readFailureCells();
   await recordShapeCells();
+  await recordAccessCells();
   await launcherCells();
   await upCells();
 
