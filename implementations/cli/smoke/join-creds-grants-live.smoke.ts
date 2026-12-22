@@ -397,7 +397,7 @@ try {
   }
 
   // Existing plugin credentials refuse reinterpretation. Fresh persona and flag issuance still
-  // select the current protected rail, while ordinary allow-only credentials remain carryable.
+  // select the current protected rail, while ordinary baseline-only credentials remain carryable.
   {
     const channel = "ext.fixture.carried";
     const setMode = async (enabled: boolean, epoch: number) => {
@@ -487,7 +487,7 @@ try {
     const ordinaryIdentity = cli("auth", "mint", "ordinary_identity_control", "--space", space, "--identity", ordinaryIdentitySource,
       "--out", ordinaryIdentityOut, "--json");
     const ordinaryIdentityCode = await ordinaryIdentity.exited, ordinaryIdentityEnvelope = jsonEnvelope(ordinaryIdentity.output());
-    check("ordinary allow-only file identity carry remains supported",
+    check("ordinary baseline-only file identity carry remains supported",
       ordinaryIdentityCode === 0 && ordinaryIdentityEnvelope.outcome === "ok" && ordinaryIdentityEnvelope.result?.kind === "credential-minted"
         && existsSync(ordinaryIdentityOut) && ordinaryIdentityEnvelope.result.grants?.read?.includes("general") === true,
       cellDetail(ordinaryIdentity.output(), { exit: ordinaryIdentityCode, outcome: ordinaryIdentityEnvelope.outcome,
@@ -496,11 +496,11 @@ try {
     const ordinaryReplaceLabel = "ordinary_replace_control";
     const ordinaryStanding = cli("auth", "mint", ordinaryReplaceLabel, "--space", space, "--no-expiry", "--no-persona",
       "--allow-subscribe", "general", "--allow-publish", "general", "--json");
-    check("ordinary replacement control starts with an allow-only credential", await ordinaryStanding.exited === 0, ordinaryStanding.output());
+    check("ordinary replacement control starts with a baseline-only credential", await ordinaryStanding.exited === 0, ordinaryStanding.output());
     const ordinaryReplace = cli("auth", "mint", ordinaryReplaceLabel, "--space", space, "--replace", "--no-persona",
       "--allow-subscribe", "general", "--allow-publish", "general", "--json");
     const ordinaryReplaceCode = await ordinaryReplace.exited, ordinaryReplaceEnvelope = jsonEnvelope(ordinaryReplace.output());
-    check("ordinary allow-only standing credential still replaces",
+    check("ordinary baseline-only standing credential still replaces",
       ordinaryReplaceCode === 0 && ordinaryReplaceEnvelope.outcome === "ok" && ordinaryReplaceEnvelope.result?.kind === "credential-minted",
       cellDetail(ordinaryReplace.output(), { exit: ordinaryReplaceCode, outcome: ordinaryReplaceEnvelope.outcome, resultKind: ordinaryReplaceEnvelope.result?.kind }));
 
@@ -570,7 +570,7 @@ try {
     const revokedOrdinaryLabel = "revoked_ordinary_inventory";
     const revokedOrdinary = cli("auth", "mint", revokedOrdinaryLabel, "--space", space, "--no-expiry", "--no-persona",
       "--allow-subscribe", "general", "--allow-publish", "general", "--json");
-    check("ordinary inventory revocation fixture mints an allow-only key", await revokedOrdinary.exited === 0, revokedOrdinary.output());
+    check("ordinary inventory revocation fixture mints a baseline-only key", await revokedOrdinary.exited === 0, revokedOrdinary.output());
     const revokedOrdinaryPath = agentSecretFilePaths(project, space, revokedOrdinaryLabel).creds;
     const revokedPluginKey = credsClaims(readFileSync(revokedPluginPath, "utf8")).sub!;
     const revokedOrdinaryKey = credsClaims(readFileSync(revokedOrdinaryPath, "utf8")).sub!;
