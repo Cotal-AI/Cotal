@@ -807,7 +807,7 @@ async function ownExitVersion() {
 }
 
 function statusHolder(setsid: string, marker: string): string {
-  return `${setsid} sh -c 'sleep 40' &\nprintf '%s\\n' "$!" > ${JSON.stringify(marker)}`;
+  return `${setsid} sh -c 'printf "%s\\n" "$$" > "$1"; sleep 40' sh ${JSON.stringify(marker)} &`;
 }
 
 function liveStatusHolderPids(marker: string): number[] {
@@ -856,7 +856,8 @@ async function heldInstalledVersion(setsid: string, running: boolean) {
   const controlOnTime = running ? control.ms >= 14_950 && control.ms < 15_750 : control.ms < 1_000;
   const fields = `status_version_${running ? "running" : "exit"}_held version=${held.value ?? "none"} at_grace=${Number(atStatusGrace(held.ms))} control_version=${control.value ?? "none"} ${running ? "control_at_limit" : "control_prompt"}=${Number(controlOnTime)} holder_left=${left}`;
   console.log(`  COUNT ${fields}`);
-  check(held.value === undefined && atStatusGrace(held.ms) && control.value === (running ? undefined : "9.8.7") && controlOnTime && left === 0,
+  const expected = running ? undefined : "9.8.7";
+  check(held.value === expected && atStatusGrace(held.ms) && control.value === expected && controlOnTime && left === 0,
     `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms`);
 }
 
@@ -904,15 +905,36 @@ esac
   const controlOnTime = control.ms >= 0 && control.ms < 3_000;
   const fields = `status_service_held management=${held.value.result?.management} state=${row(held.value)} at_grace=${Number(heldOnTime)} control_state=${row(control.value)} control_prompt=${Number(controlOnTime)} change_ok=${Number(change.ok === true)} holder_left=${left}`;
   console.log(`  COUNT ${fields}`);
-  check(held.value.ok && held.value.result?.management === "service" && row(held.value) === "auth-unknown" && heldOnTime
+  check(held.value.ok && held.value.result?.management === "service" && row(held.value) === "signed-in" && heldOnTime
     && control.value.ok && control.value.result?.management === "service" && row(control.value) === "signed-in" && controlOnTime
     && change.ok && left === 0, `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms, change ${change.error?.code ?? "ok"}`);
 }
 
+async function heldSignedOutStatus(setsid: string) {
+  const dir = mkdtempSync(join(root, "held-signed-out-status-"));
+  const marker = join(dir, "holder.pid");
+  const read = (name: string, setup: string) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\n[ "$1 $2" = 'login status' ] || exit 2\nprintf 'Not logged in\\n' >&2\n${setup}\nexit 1\n`, { mode: 0o700 });
+    return timedStatusRead(() => statusReading(["codex", "login", "status"], file, sys));
+  };
+  let held, control, left;
+  try {
+    [held, control] = await Promise.all([read("held", statusHolder(setsid, marker)), read("control", "")]);
+    assert(liveStatusHolderPids(marker).length, "signed-out status holder did not survive until the read returned");
+  } finally { left = await stopStatusHolder(marker); }
+  const atGrace = atStatusGrace(held.ms);
+  const controlPrompt = control.ms < 1_000;
+  const fields = `status_signed_out_held reading=${held.value.reading} at_grace=${Number(atGrace)} control_reading=${control.value.reading} control_prompt=${Number(controlPrompt)} holder_left=${left}`;
+  console.log(`  COUNT ${fields}`);
+  check(held.value.reading === "out" && atGrace && control.value.reading === "out" && controlPrompt && left === 0,
+    `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms`);
+}
+
 async function heldStatusCells() {
   const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
-  assert(setsid, "S1–S3 require setsid");
-  const results = await Promise.allSettled([heldInstalledVersion(setsid, false), heldInstalledVersion(setsid, true), heldServiceStatus(setsid)]);
+  assert(setsid, "S1–S4 require setsid");
+  const results = await Promise.allSettled([heldInstalledVersion(setsid, false), heldInstalledVersion(setsid, true), heldServiceStatus(setsid), heldSignedOutStatus(setsid)]);
   for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
