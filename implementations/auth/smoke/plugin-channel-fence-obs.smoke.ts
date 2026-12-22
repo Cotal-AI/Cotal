@@ -20,6 +20,8 @@ import {
   mintLifecycleUid,
   mintMembershipObserverCreds,
   newIdentity,
+  pluginChannelStream,
+  pluginChannelSubject,
   pushAccountClaim,
   serverConfig,
   setupSpaceStreams,
@@ -127,6 +129,15 @@ async function streamMessages(nc: NatsConnection, space: string): Promise<number
   return (await (await jetstreamManager(nc)).streams.info(chatStream(space))).state.messages;
 }
 
+async function requestOutcome(nc: NatsConnection, subject: string, body: unknown): Promise<string> {
+  try {
+    const reply = await nc.request(subject, enc(JSON.stringify(body)), { timeout: 1500 });
+    return reply.string();
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 async function publishObservation(args: {
   publisher: NatsConnection;
   observer: ConnectionObservation;
@@ -192,8 +203,8 @@ async function runResolver(kind: ResolverKind): Promise<void> {
       requiredFloor: "2.12", floorSource: "packages/core/src/broker-floor.ts:13" });
 
     const provisioner = newIdentity();
-    const provisionerCreds = await mintCreds(auth, provisioner, "provisioner");
-    await setupSpaceStreams({ servers, space, creds: provisionerCreds });
+    const provisionerCreds = await mintCreds(auth, provisioner, "provisioner", { pluginChannelsEnabled: true });
+    await setupSpaceStreams({ servers, space, creds: provisionerCreds, pluginChannels: true });
     const chatReader = await dial(servers, provisionerCreds, provisioner.id);
     clients.push(chatReader);
 
@@ -313,6 +324,53 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const restored = await publishObservation({ publisher: a, observer: aEvents, subject: aPluginSubject,
       chatReader, space, received: pluginAtB, waitMs: 300 });
     obs(`${kind}.mapping_removed`, { push: removed, ...restored });
+
+    const isolatedId = newIdentity(), isolatedUid = mintLifecycleUid();
+    const isolatedCreds = await mintCreds(auth, isolatedId, "agent", {
+      lifecycleUid: isolatedUid, allowPublish: [channel], allowSubscribe: [channel], pluginChannelsEnabled: true,
+    });
+    const isolated = await dial(servers, isolatedCreds, isolatedId.id);
+    clients.push(isolated);
+    const isolatedEvents = watchConnection(isolated), isolatedLive: string[] = [];
+    const isolatedFilter = pluginChannelSubject(space, "*", "*", channel);
+    const isolatedSubject = pluginChannelSubject(space, "local", isolatedId.id, channel);
+    isolated.subscribe(isolatedFilter, { callback: (_error, message) => isolatedLive.push(message.string()) });
+    await isolated.flush();
+    const pluginStream = pluginChannelStream(space);
+    const publishRows = credsClaims(isolatedCreds).nats?.pub?.allow ?? [];
+    const pluginApiRows = publishRows.filter(row => row.includes(`.${pluginStream}`));
+    const createPrefix = `$JS.API.CONSUMER.CREATE.${pluginStream}.`;
+    const createSubject = pluginApiRows.find(row => row.startsWith(createPrefix));
+    if (!createSubject) throw new Error("enabled agent credential carries no plugin history create row");
+    const readerAndFilter = createSubject.slice(createPrefix.length);
+    const split = readerAndFilter.indexOf(".");
+    if (split < 1) throw new Error("plugin history create row carries no reader/filter split");
+    const reader = readerAndFilter.slice(0, split), historyFilter = readerAndFilter.slice(split + 1);
+    const directGet = publishRows.find(row => row.includes(`DIRECT.GET.${pluginStream}`));
+    const closedMappings: Mapping = Object.fromEntries(
+      [isolatedSubject, ...pluginApiRows].map((source, index) => [source, [{ subject: `fence_map.${space}.plugin_closed.${index}` }]]),
+    );
+    await nextSecond();
+    const closedPush = await pushAccountClaim(systemNc, {
+      accountJwt: await mappedClaim(broker, auth, closedMappings), expectedServerIds: [serverId], maxWaitMs: 3000,
+    });
+    setup(closedPush.acknowledgedServerIds.includes(serverId), `${kind} isolated mapping claim was not acknowledged`);
+    const pluginPublish = await publishObservation({ publisher: isolated, observer: isolatedEvents, subject: isolatedSubject,
+      chatReader, space, received: isolatedLive, waitMs: 2000 });
+    const historyCreate = await requestOutcome(isolated, createSubject, {
+      stream_name: pluginStream,
+      config: { name: reader, filter_subject: historyFilter, ack_policy: "none", deliver_policy: "all", inactive_threshold: 1_000_000_000 },
+      action: "create",
+    });
+    const directGetOutcome = directGet
+      ? await requestOutcome(isolated, directGet, { seq: 1 })
+      : "not held by enabled agent credential";
+    obs(`${kind}.isolated_off_direction`, {
+      mappedSources: Object.keys(closedMappings), publish: pluginPublish.publish,
+      liveMessages: pluginPublish.messages, historyCreate, directGet: directGetOutcome,
+      existingSubscriptionClosure: "publish mapping prevents new delivery; it does not revoke the already-bound subscription row",
+      permissionSource: "packages/core/src/provision-permissions.ts:510-514; packages/core/src/provision-permission-builders.ts:39-50",
+    });
   } finally {
     for (const client of clients.reverse()) await client.close().catch(() => {});
     if (brokerProcess) await killAndAwaitExit(brokerProcess, "SIGTERM");
