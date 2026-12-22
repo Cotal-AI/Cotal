@@ -30,7 +30,7 @@ import { createUser } from "@nats-io/nkeys";
 import {
   contractDigest, createEndpointStreams, createSpaceAuth, endpointRegistrationBarrier, epAuthBucket, isReachable,
   acceptedReadGrant, connectionAcceptedToken, listingAcceptedToken, readAcceptedRow, registerServiceInstance, serverConfig, serviceEndpointActor,
-  standaloneConnectOpts, legacyPluginChannelFilters, mintLifecycleUid,
+  standaloneConnectOpts, legacyPluginChannelFilters, listingGrantRows, mintLifecycleUid,
   type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import {
@@ -48,7 +48,7 @@ import { createNativeServiceCalloutAuthority } from "../src/native-service-callo
 import { openConnectReader } from "../src/connect-reader.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const PORT = await pickFreePort();
 const SERVERS = `nats://127.0.0.1:${PORT}`;
@@ -63,8 +63,9 @@ const callout = await createCalloutAuth({ space, operatorSeed: auth.operator.see
 const tmp = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const dir = join(tmp, "state");
 writeFileSync(join(tmp, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: PORT, storeDir: join(tmp, "js"), extraAccounts: [{ pub: callout.account.pub, jwt: callout.account.jwt }] }));
-const srv = spawn("nats-server", ["-c", join(tmp, "server.conf")], { stdio: "ignore" });
-const releaseBroker = teardownOnSignal(srv, tmp);
+const brokerConfig = join(tmp, "server.conf");
+let srv = spawn("nats-server", ["-c", brokerConfig], { stdio: "ignore" });
+let releaseBroker = teardownOnSignal(srv, tmp);
 
 const ISS = "https://auth.cotal.test";
 const OWNER = deriveOwnerToken("s".repeat(32), "better-auth|human-1");
@@ -128,9 +129,9 @@ try {
     listingEntered?.();
     await holdListing;
     cleanupDroppedListing = () => finalize(false);
-    return { permissions: answer.permissions, finalize: async (release) => {
+    return { permissions: answer.permissions, finalize: async (release, beforeCommit) => {
       listingFinalized++;
-      await finalize(release);
+      await finalize(release, beforeCommit);
       if (release) await afterListingFinalize?.();
     } };
   };
@@ -287,6 +288,7 @@ try {
   const setRouting = async (epoch: number, enabled: boolean) => { await routing.publish(pluginChannelSpaceStateSubject(space), json({ version: 1, epoch, enabled })); };
   await setRouting(0, false);
   type MintAttempt = { status: "connected" | "denied"; handedOut: number; reason: string; rows: string[] };
+  type MintedClaims = { nats?: { pub?: { allow?: string[]; deny?: string[] }; sub?: { allow?: string[]; deny?: string[] } } };
   const totals = { admitted: 0, refused: 0, handedOut: 0 }, raceUnreleased: string[] = [];
   const attemptMint = async (bearer: string, connId?: string): Promise<MintAttempt> => {
     const beforeRows = await natkeys(kv), beforeMints = minted.length, beforeLogs = logs.length;
@@ -314,6 +316,44 @@ try {
   check("C0 a synchronous resolver returns a permission record while an asynchronous resolver returns a promise",
     !(syncAnswer instanceof Promise) && asyncAnswer instanceof Promise);
   await asyncAnswer;
+
+  const reconnect = await grant("mint_reconnect");
+  const reconnectBearer = await issuer.issue({ owner: OWNER, space, actor: "mint_reconnect", scope: ["spawn"], lifecycleUid: reconnect.uid, credentialId: reconnect.credid });
+  const reconnectConnId = `reconnect${mintLifecycleUid()}`;
+  const reconnectToken = listingAcceptedToken(reconnectConnId, (await validateUserToken(reconnectBearer,
+    { key: issuer.localKeySet(), issuer: ISS, audience: space })).exp);
+  const reconnectDefaults = standaloneConnectOpts({ bearer: reconnectBearer, sentinelCreds: callout.sentinelCreds, tls: false }) as Partial<ConnectionOptions>;
+  const resident = await connect({ servers: SERVERS, ...reconnectDefaults, name: reconnectConnId, inboxPrefix: `_INBOX_${reconnectConnId}`,
+    reconnect: true, reconnectTimeWait: 3000, reconnectJitter: 0, maxReconnectAttempts: 5 });
+  const firstReconnectJwt = decode(minted[minted.length - 1]!) as MintedClaims;
+  const reconnectRow = await readAcceptedRow(setup.nc, space, reconnectToken);
+  const listingRows = listingGrantRows(space, { owner: OWNER, actor: "mint_reconnect", uid: reconnect.uid },
+    { acceptedToken: reconnectToken, generation: reconnectRow.generation });
+  const hasRows = (jwt: MintedClaims | undefined) => listingRows.pub.every(row => jwt?.nats?.pub?.allow?.includes(row))
+    && listingRows.sub.every(row => jwt?.nats?.sub?.allow?.includes(row));
+  const reconnectEvents: string[] = [];
+  const residentStatus = (async () => { for await (const status of resident.status()) reconnectEvents.push(status.type); })();
+  const beforeReconnectRows = await natkeys(kv), beforeReconnectMints = minted.length;
+  await killAndAwaitExit(srv, "SIGTERM");
+  releaseBroker();
+  srv = spawn("nats-server", ["-c", brokerConfig], { stdio: "ignore" });
+  releaseBroker = teardownOnSignal(srv, tmp);
+  for (let i = 0; i < 50 && !(await isReachable(SERVERS)); i++) await wait(100);
+  for (let i = 0; i < 100 && !reconnectEvents.includes("reconnect") && !resident.isClosed(); i++) await wait(100);
+  const reconnectRows = (await natkeys(kv)).filter(key => !beforeReconnectRows.includes(key));
+  const reconnectHandedOut = minted.length - beforeReconnectMints;
+  const reconnectedJwt = reconnectHandedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
+  if (reconnectHandedOut === 0) raceUnreleased.push(...reconnectRows);
+  const listingRowsAfter = [...listingRows.pub.filter(row => reconnectedJwt?.nats?.pub?.allow?.includes(row)),
+    ...listingRows.sub.filter(row => reconnectedJwt?.nats?.sub?.allow?.includes(row))];
+  const reconnectStatus = reconnectEvents.includes("reconnect") && !resident.isClosed() ? "admitted" : "denied";
+  console.log(`  C2 live same-name nats.js reconnect after broker restart: ${reconnectStatus}; listing rows: ${listingRowsAfter.length}`);
+  check("C2 a live nats.js reconnect keeps its admitted name and bearer but drops the stale listing generation",
+    hasRows(firstReconnectJwt) && reconnectStatus === "admitted" && reconnectHandedOut === 1 && reconnectRows.length === 1 && listingRowsAfter.length === 0,
+    { reconnectStatus, reconnectHandedOut, reconnectRows: reconnectRows.length, reconnectEvents, listingRowsAfter });
+  await resident.close();
+  await residentStatus;
+
   userTransition = () => setRouting(1, false);
   const epochRaised = await attemptMint(mintRaceBearer);
   check("C1 user arm, epoch raised: the connect is refused after writing one unreleased issuance row, and names the changed state",
@@ -331,7 +371,6 @@ try {
     { ...enabledFlipped, refusedAccepted: refusedAccepted instanceof Error ? refusedAccepted.message : refusedAccepted });
   userTransition = undefined;
   const retry = await attemptMint(mintRaceBearer, retryConnId);
-  type MintedClaims = { nats?: { pub?: { allow?: string[]; deny?: string[] }; sub?: { deny?: string[] } } };
   const retriedAccepted = await readAcceptedRow(setup.nc, space, acceptedToken).then(row => row, (error: unknown) => error);
   const routedFilters = legacyPluginChannelFilters(space);
   const freshConnId = `fresh${mintLifecycleUid()}`, freshToken = listingAcceptedToken(freshConnId, mintRaceToken.exp);
