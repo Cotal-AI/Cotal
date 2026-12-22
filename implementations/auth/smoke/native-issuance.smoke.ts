@@ -29,7 +29,8 @@ import { decode } from "@nats-io/jwt";
 import { createUser } from "@nats-io/nkeys";
 import {
   contractDigest, createEndpointStreams, createSpaceAuth, endpointRegistrationBarrier, epAuthBucket, isReachable,
-  registerServiceInstance, serverConfig, serviceEndpointActor, standaloneConnectOpts, mintLifecycleUid,
+  acceptedReadGrant, listingAcceptedToken, readAcceptedRow, registerServiceInstance, serverConfig, serviceEndpointActor,
+  standaloneConnectOpts, mintLifecycleUid,
   type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import {
@@ -76,8 +77,13 @@ const ROUTING_READ_FAILED = "could not re-read the space's plugin channel state 
 const minted: string[] = [];
 const logs: string[] = [];
 async function tryConnect(bearer: string): Promise<"connected" | "denied"> {
+  return tryConnectAs(bearer);
+}
+async function tryConnectAs(bearer: string, connId?: string): Promise<"connected" | "denied"> {
   try {
-    const nc = await connect({ servers: SERVERS, reconnect: false, ...(standaloneConnectOpts({ bearer, sentinelCreds: callout.sentinelCreds, tls: false }) as Partial<ConnectionOptions>) });
+    const defaults = standaloneConnectOpts({ bearer, sentinelCreds: callout.sentinelCreds, tls: false }) as Partial<ConnectionOptions>;
+    const nc = await connect({ servers: SERVERS, reconnect: false, ...defaults,
+      ...(connId === undefined ? {} : { name: connId, inboxPrefix: `_INBOX_${connId}` }) });
     await nc.close();
     return "connected";
   } catch (e) {
@@ -117,8 +123,8 @@ try {
     authAccount: { pub: callout.account.pub, signingSeed: callout.account.signingSeed },
     dataAccount, space, token: { key: issuer.localKeySet(), issuer: ISS },
     authorizeActor: plane.authorizeConnect,
-    permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), undefined, undefined, undefined, undefined, undefined,
-      plane.resolvePluginChannelState),
+    permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), plane.authorizeManagerCaller, plane.verifySession,
+      plane.issueUserCaller, plane.resolveEndpointCaller, plane.issueListing, plane.resolvePluginChannelState),
     log: (line: string) => { logs.push(line); },
   };
   let threw = "";
@@ -257,9 +263,9 @@ try {
   await setRouting(0, false);
   type MintAttempt = { status: "connected" | "denied"; handedOut: number; reason: string; rows: string[] };
   const totals = { admitted: 0, refused: 0, handedOut: 0 }, raceUnreleased: string[] = [];
-  const attemptMint = async (bearer: string): Promise<MintAttempt> => {
+  const attemptMint = async (bearer: string, connId?: string): Promise<MintAttempt> => {
     const beforeRows = await natkeys(kv), beforeMints = minted.length, beforeLogs = logs.length;
-    const status = await tryConnect(bearer), handedOut = minted.length - beforeMints;
+    const status = await tryConnectAs(bearer, connId), handedOut = minted.length - beforeMints;
     const rows = (await natkeys(kv)).filter((key) => !beforeRows.includes(key));
     totals[status === "connected" ? "admitted" : "refused"]++;
     totals.handedOut += handedOut;
@@ -280,11 +286,26 @@ try {
     epochRaised.status === "denied" && epochRaised.handedOut === 0 && epochRaised.rows.length === 1 && epochRaised.reason.includes(ROUTING_CHANGED), epochRaised);
   await control("C1 user arm, epoch raised", mintRaceBearer);
 
-  userTransition = () => setRouting(2, true);
-  const enabledFlipped = await attemptMint(mintRaceBearer);
+  const retryConnId = `retry${mintLifecycleUid()}`;
+  userTransition = () => setRouting(1, true);
+  const enabledFlipped = await attemptMint(mintRaceBearer, retryConnId);
+  const acceptedToken = listingAcceptedToken(retryConnId, (await validateUserToken(mintRaceBearer,
+    { key: issuer.localKeySet(), issuer: ISS, audience: space })).exp);
+  const refusedAccepted = await readAcceptedRow(setup.nc, space, acceptedToken).then(row => row, (error: unknown) => error);
   check("C2 user arm, enabled flipped: the connect is refused after writing one unreleased issuance row, and names the changed state",
-    enabledFlipped.status === "denied" && enabledFlipped.handedOut === 0 && enabledFlipped.rows.length === 1 && enabledFlipped.reason.includes(ROUTING_CHANGED), enabledFlipped);
-  await control("C2 user arm, enabled flipped", mintRaceBearer);
+    enabledFlipped.status === "denied" && enabledFlipped.handedOut === 0 && enabledFlipped.rows.length === 1 && enabledFlipped.reason.includes(ROUTING_CHANGED),
+    { ...enabledFlipped, refusedAccepted: refusedAccepted instanceof Error ? refusedAccepted.message : refusedAccepted });
+  userTransition = undefined;
+  const retry = await attemptMint(mintRaceBearer, retryConnId);
+  const retryJwt = retry.handedOut === 1 ? decode(minted[minted.length - 1]!) as { nats?: { pub?: { allow?: string[] } } } : undefined;
+  const retriedAccepted = await readAcceptedRow(setup.nc, space, acceptedToken).then(row => row, (error: unknown) => error);
+  console.log(`  C2 accepted row after refusal: ${refusedAccepted instanceof Error ? "absent" : "present"}; same-connId retry: ${retry.status}; full listing: ${retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true}`);
+  check("C2 same-connId retry: the refusal leaves no accepted row, then the retry is admitted with its complete post-transition listing",
+    refusedAccepted instanceof Error && retry.status === "connected" && retry.handedOut === 1 && !(retriedAccepted instanceof Error)
+      && retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true,
+    { refusedAccepted: refusedAccepted instanceof Error ? refusedAccepted.message : refusedAccepted,
+      retry, retriedAccepted: retriedAccepted instanceof Error ? retriedAccepted.message : retriedAccepted,
+      hasAcceptedRead: retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) });
 
   const serviceBearer = () => issuer.issueServiceAccess({ witness: serviceWitness, expiresAt: Math.floor(Date.now() / 1000) + 45 });
   serviceTransition = () => setRouting(3, true); assignmentReads = 0;
@@ -293,7 +314,7 @@ try {
     serviceEpoch.status === "denied" && serviceEpoch.handedOut === 0 && serviceEpoch.rows.length === 1 && serviceEpoch.reason.includes(ROUTING_CHANGED), serviceEpoch);
   await control("C3 service arm, epoch raised", await serviceBearer());
   await setRouting(4, true);
-  serviceTransition = () => setRouting(5, false); assignmentReads = 0;
+  serviceTransition = () => setRouting(4, false); assignmentReads = 0;
   const serviceEnabled = await attemptMint(await serviceBearer());
   check("C3 service arm, enabled flipped: the connect is refused after writing one unreleased issuance row, and names the changed state",
     serviceEnabled.status === "denied" && serviceEnabled.handedOut === 0 && serviceEnabled.rows.length === 1 && serviceEnabled.reason.includes(ROUTING_CHANGED), serviceEnabled);
