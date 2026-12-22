@@ -517,12 +517,12 @@ async function stopAfterOwnExit() {
     const pendingBeforeLimit = !closed;
     const own = await ran;
     const elapsed = Date.now() - started;
-    const settledOneSecondAfterLimit = elapsed >= 1_000 && elapsed < 2_500;
+    const settledOneSecondAfterLimit = elapsed >= 1_300 && elapsed < 2_500;
     const holderStarted = existsSync(holderPid);
     const controlStarted = Date.now();
-    const control = await runChild(login("n3c", `${setsid} sh -c 'sleep 1'`, false), [], { env, timeoutMs: 5_000 });
+    const control = await runChild(login("n3c", `${setsid} sh -c 'sleep 2'`, false), [], { env, timeoutMs: 5_000 });
     const controlElapsed = Date.now() - controlStarted;
-    const controlSettledOnClose = controlElapsed >= 900 && controlElapsed < 3_000;
+    const controlSettledOnClose = controlElapsed >= 1_900 && controlElapsed < 4_000;
     // The holder leads its own session and group, so its pid names the group, and its sleep goes with it.
     if (holderStarted) { try { process.kill(-Number(readFileSync(holderPid, "utf8")), "SIGKILL"); } catch { /* already ended */ } }
     console.log(`  COUNT own_exit_session_holder code=${own.code} timed_out=${own.timedOut ? 1 : 0} holder_started=${holderStarted ? 1 : 0} pending_before_limit=${pendingBeforeLimit ? 1 : 0} settled_one_second_after_limit=${settledOneSecondAfterLimit ? 1 : 0} control_settled_on_close=${controlSettledOnClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
