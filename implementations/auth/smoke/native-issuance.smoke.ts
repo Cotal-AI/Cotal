@@ -341,6 +341,7 @@ try {
   console.log(`  C2 stayed switch: accepted row ${refusedAccepted instanceof Error ? "absent" : "present"}; same name ${retry.status}; fresh name ${freshRetry.status}`);
   check("C2 a stayed switch refuses the same name with the fresh-name remedy and admits a fresh name with the routed listing",
     !(refusedAccepted instanceof Error) && retry.status === "denied" && retry.handedOut === 0
+      && retry.reason.includes("listing issuance: this connection name is bound to an earlier issuance that no longer matches")
       && retry.reason.includes("reconnect under a fresh connection name") && !(retriedAccepted instanceof Error)
       && freshRetry.status === "connected" && freshRetry.handedOut === 1
       && freshJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, freshToken)) === true && freshRouted,
@@ -405,7 +406,9 @@ try {
   const restoredRetry = await attemptMint(mintRaceBearer, commitConnId);
   const restoredRow = await readAcceptedRow(setup.nc, space, commitToken), committedGeneration = committedRow instanceof Error ? undefined : committedRow.generation;
   check("C2 same-connId retry after a committed refusal stays pinned and names a fresh connection",
-    restoredRetry.status === "denied" && restoredRetry.handedOut === 0 && restoredRetry.reason.includes("reconnect under a fresh connection name")
+    restoredRetry.status === "denied" && restoredRetry.handedOut === 0
+      && restoredRetry.reason.includes("listing issuance: this connection name is bound to an earlier issuance that no longer matches")
+      && restoredRetry.reason.includes("reconnect under a fresh connection name")
       && restoredRow.generation === committedGeneration, { restoredRetry, committedGeneration, restoredRow });
 
   await setRouting(5, false); endpointRevoked = false; endpointRecheckCalls = 0;

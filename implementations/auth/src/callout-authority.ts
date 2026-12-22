@@ -336,7 +336,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
           const required = acceptedReadGrant(space, listingAcceptedToken(connId, t.exp));
           const rows = importNativeSubjectPermissions(prepared.permissions);
           if (rows.publish.allow.mode !== "patterns" || !rows.publish.allow.patterns.includes(required))
-            throw new EpEnvelopeError("permission-denied", "listing issuance: the connection's accepted row names a different permission ceiling; reconnect under a fresh connection name");
+            throw new EpEnvelopeError("permission-denied", "listing issuance: this connection name is bound to an earlier issuance that no longer matches; reconnect under a fresh connection name");
         }
         return prepared;
       };
