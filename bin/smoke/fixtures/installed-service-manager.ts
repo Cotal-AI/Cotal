@@ -6,6 +6,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, setupSpaceStreams, writeSecretFileAtomic } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, saveIdpSession, startAuthService } from "@cotal-ai/auth";
 import { recordMesh, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import { bootDeliveryDaemon } from "../../../implementations/manager/smoke/_boot-delivery.js";
 
@@ -14,8 +15,10 @@ export async function withInstalledServiceSpace(label: string, home: string, roo
   assert.ok(registryHome, "the fixture requires a private CLI registry home");
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = registryHome;
+  const userHome = privateUserHome();
   try { await runInstalledServiceSpaces(label, home, root, scope, 1, spaces => run(spaces[0]!), seatCliHome); }
   finally {
+    userHome.restore();
     if (previousHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = previousHome;
   }
@@ -27,8 +30,10 @@ export async function withInstalledServiceSpaces(label: string, home: string, ro
   assert.ok(registryHome, "the fixture requires a private CLI registry home");
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = registryHome;
+  const userHome = privateUserHome();
   try { await runInstalledServiceSpaces(label, home, root, scope, count, run); }
   finally {
+    userHome.restore();
     if (previousHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = previousHome;
   }

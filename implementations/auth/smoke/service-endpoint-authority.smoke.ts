@@ -38,6 +38,8 @@ import { startAuthService, type AuthServiceHandle } from "../src/service-host.js
 import { CLOCK_TOLERANCE_SEC } from "../src/token.js";
 import { checks } from "./_service-custody-fixture.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const c = checks();
 const rid = () => randomBytes(16).toString("hex");

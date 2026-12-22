@@ -50,11 +50,12 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
-import { emitSentinel, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+import { emitSentinel, skipSuite, smokeTelemetryEnv, privateUserHome } from "@cotal-ai/smoke-kit";
 import { loadIdpSession } from "@cotal-ai/auth";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { createLoginCoordinator } from "../daemon/login.js";
+privateUserHome();
 
 if (process.platform !== "linux") skipSuite(`daemon-login smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();

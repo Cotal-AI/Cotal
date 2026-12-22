@@ -26,6 +26,8 @@ import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
 import { establishIdpSession } from "../src/index.js";
 import { approveDevice } from "./_device-approval.js";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const CLIENT_ID = "cotal-cli";
 const PREFIX = "COTAL_LIVE_USER_AUTH_";

@@ -26,11 +26,12 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, privateUserHome } from "@cotal-ai/smoke-kit";
 import { approveDevice } from "../../implementations/auth/smoke/_device-approval.js";
 import { jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
 import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
+privateUserHome();
 
 const worktree = resolve(import.meta.dirname, "..", "..");
 

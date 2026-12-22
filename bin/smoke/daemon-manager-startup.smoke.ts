@@ -13,6 +13,8 @@ import { saveIdpSession } from "@cotal-ai/auth";
 import { createHostedManagers } from "../daemon/manager.js";
 import { daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
 import { createServer, type AddressInfo } from "node:net";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), "manager-startup-")));
 const oldConfig = process.env.XDG_CONFIG_HOME;

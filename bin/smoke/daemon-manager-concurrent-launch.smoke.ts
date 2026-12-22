@@ -17,8 +17,9 @@ import { setTimeout as pause } from "node:timers/promises";
 import { globalConfigDir } from "@cotal-ai/core";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { recordMesh } from "@cotal-ai/workspace";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { createHostedManagers } from "../daemon/manager.js";
+privateUserHome();
 
 const { check, finish } = createSuite();
 const home = mkdtempSync(join(tmpdir(), "manager-concurrent-"));

@@ -31,6 +31,10 @@
  * as an empty chain; the runner parses a cell-count sentinel from the suite's own output and refuses
  * a missing sentinel or a zero-cell run, naming the suite and the reason. A suite that declares a
  * platform skip is listed as skipped and adds no cell to the total.
+ *
+ * A suite that writes the real OS user's Cotal folder fails by name, whatever its own result. This
+ * runtime guard is the acceptance and `smoke:user-home-census` the early warning; see
+ * user-folder-guard.mjs.
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -42,6 +46,7 @@ import { reapRunCustodians, reportCustodians } from "./reap-seat-custodians.mjs"
 import { neverRanBlock } from "./shard-never-ran.mjs";
 import { hasPostTallyAssertions, parseSentinel } from "./sentinel.mjs";
 import { poolSelection, runPool } from "./shard-pool.mjs";
+import { realUserCotalDir, snapshotUserFolder, userFolderChanges } from "./user-folder-guard.mjs";
 import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 const REPO = process.cwd();
@@ -104,6 +109,10 @@ process.env.COTAL_RUN = RUN_MARKER;
 // count the run as a new install. DO_NOT_TRACK is not a COTAL_ variable, so it also reaches the
 // children of suites that drop every COTAL_ variable.
 process.env.DO_NOT_TRACK = "1";
+
+// The real OS user's Cotal folder, read once before any suite can move HOME. Each suite is hashed
+// against it before and after, and fails by name if it wrote there (user-folder-guard.mjs).
+const userFolder = realUserCotalDir();
 
 if (mutationExcluded.length > 0) {
   console.log(`Mutation execution disabled: ${mutationExcluded.length} infrastructure suite(s) skipped by policy:`);
@@ -273,6 +282,7 @@ async function main() {
     const scope = randomUUID();
     // Keep the runner's existing inherited test configuration, including caller-supplied pins.
     process.env.SMOKE_BROKER_SCOPE = scope;
+    const userFolderBefore = snapshotUserFolder(userFolder);
     // Suppress pnpm's own progress rows, which the legacy sentinel reader could count as cells.
     const r = await runSuite(bin, ["--silent", ...args]);
     // Reap before deciding the exit status, but claim only this suite's brokers. Another run's owner
@@ -286,6 +296,12 @@ async function main() {
     const seats = reapRunCustodians(RUN_MARKER);
     reportCustodians(cmd, seats);
     if (seats.reaped.length > 0) leakedSeats.push({ cmd, count: seats.reaped.length });
+    // Checked first, so a suite that also failed cannot hide a write behind its exit status.
+    const wrote = userFolderChanges(userFolderBefore, snapshotUserFolder(userFolder));
+    if (wrote.length > 0) {
+      failAt(cmd, i, `wrote the real user folder: ${wrote.join(", ")}${r.status !== 0 ? `; exit ${r.status}` : ""}`, r.status || 1);
+      continue;
+    }
     if (r.status !== 0) {
       failAt(cmd, i, `exit ${r.status}`, r.status || 1);
       continue;

@@ -83,6 +83,7 @@
     "smoke:doc-binding": "node scripts/doc-binding.mjs --self-test",
     "smoke:sandbox-guard": "tsx packages/smoke-kit/smoke/sandbox-guard.smoke.ts",
     "smoke:broker-migration": "tsx packages/smoke-kit/smoke/broker-migration.smoke.ts",
+    "smoke:user-home-census": "tsx packages/smoke-kit/smoke/user-home-census.smoke.ts",
     "smoke:attribution-seat-names": "node scripts/check-attribution.seatnames.smoke.mjs",
     "smoke:ci-policy": "node --test --test-reporter=tap scripts/ci-no-mutations.test.mjs",
     "smoke:mutation-proof": "node scripts/mutation-proof.selftest.mjs",

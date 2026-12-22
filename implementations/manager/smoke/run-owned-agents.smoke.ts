@@ -311,7 +311,8 @@ import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 import "@cotal-ai/runtime";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { hostTimerWriter } from "./_timer-writer.js";
-import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, killAndAwaitExit, privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const here = import.meta.dirname;
 const self = resolve(here, "run-owned-agents.smoke.ts");
