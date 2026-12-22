@@ -815,8 +815,6 @@ const REVIEWED: Record<string, string> = {
     "the in-process sibling of this census: its ambient spreads occur only in fixture strings it feeds to a parser, and it spawns nothing",
   "bin/smoke/suite-own-process-material.smoke.ts":
     "the connection-material census: same shape, its ambient spreads are fixture strings handed to a parser and it spawns nothing",
-  "packages/smoke-kit/smoke/user-home-census.smoke.ts":
-    "the user-home census: its one ambient spread (:83) is a fixture string that write() saves into a scratch git repository for census() to read as text (:39), and the planted file is never run; its only children are git (:35, :71, :76), which reads no Cotal connection material",
   "implementations/cli/smoke/update-concurrency.smoke.ts":
     "same ext-update shape: self-reentered node helpers reading COTAL_UPDATE_* / XDG_CONFIG_HOME, no connection material read",
   "bin/smoke/herdr-e2e-live.smoke.ts":
