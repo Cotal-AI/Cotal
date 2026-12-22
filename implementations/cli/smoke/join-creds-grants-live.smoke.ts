@@ -226,7 +226,8 @@ try {
         void (async () => { for await (const status of nc.status()) {
           if (!listening) break;
           const rendered = JSON.stringify(status);
-          if (/permission|authorization/i.test(rendered) && rendered.includes(filter)) denied = text(status);
+          if (/permission|authorization/i.test(rendered) && rendered.includes(filter))
+            denied = text((status as { error?: unknown }).error ?? status);
         } })().catch(() => {});
         const sub = nc.subscribe(filter, { callback: (error) => { if (error) denied = text(error); else received++; } });
         await nc.flush();
@@ -258,7 +259,7 @@ try {
           await staleJsm.consumers.add(chat, { name: history, filter_subject: chatRead, deliver_policy: DeliverPolicy.All,
             ack_policy: AckPolicy.None, inactive_threshold: 10_000_000_000 });
           const reader = await jetstream(staleNc).consumers.get(chat, history);
-          for await (const _ of await reader.fetch({ max_messages: 20, expires: 800 })) historyFetched++;
+          for await (const _ of await reader.fetch({ max_messages: 20, expires: 5_000 })) historyFetched++;
         } catch (error) { historyCreate = `refused: ${text(error)}`; }
         console.log(`OBS stale_cred chat_history=${historyCreate} messages_fetched=${historyFetched}`);
 
