@@ -232,7 +232,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
       catch { throw unusable("could not be read as a persona", `see what is wrong with it with \`${personaCommand("show", name, space)}\`, then fix it and mint again`); }
       // A flag wins, then the grants of the --identity credential, then the persona.
       const readFlag = parseCommaList(values["allow-subscribe"]);
-      subscribe = definition?.subscribe;
+      subscribe = readFlag === undefined && carried ? undefined : definition?.subscribe;
       allowSubscribe = readFlag === undefined && carried ? carried.read : resolveReadAcl(subscribe ?? [], readFlag ?? definition?.allowSubscribe);
       allowPublish = parseCommaList(values["allow-publish"]) ?? carried?.post ?? definition?.allowPublish;
       denySubscribe = readFlag === undefined ? carried?.denyRead : undefined;

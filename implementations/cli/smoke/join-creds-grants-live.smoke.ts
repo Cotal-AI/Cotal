@@ -60,7 +60,11 @@ interface JsonEnvelope {
   outcome?: string;
   error?: { code?: string };
   changed?: { kind?: string; acknowledged?: boolean }[];
-  result?: { kind?: string; changed?: { kind?: string; acknowledged?: boolean }[] };
+  result?: {
+    kind?: string;
+    changed?: { kind?: string; acknowledged?: boolean }[];
+    grants?: { read?: string[]; post?: string[]; fromIdentity?: string[] };
+  };
   warnings?: { code?: string; message?: string }[];
 }
 
@@ -590,6 +594,32 @@ try {
       ordinaryBootCode === 0 && ordinaryBootEnvelope.outcome === "ok" && ordinaryBootEnvelope.result?.kind === "credential-minted" && existsSync(ordinaryBootOut),
       cellDetail(ordinaryBoot.output(), { exit: ordinaryBootCode, outcome: ordinaryBootEnvelope.outcome,
         resultKind: ordinaryBootEnvelope.result?.kind, outputExists: existsSync(ordinaryBootOut) }));
+
+    writeFileSync(join(agents, "identity_persona_overlay.md"), "---\nname: identity_persona_overlay\nsubscribe: [general]\nallowSubscribe: ['>']\n---\nIdentity precedence fixture.\n");
+    const identityPersonaSource = join(dir, "identity-persona-source.creds");
+    writeFileSync(identityPersonaSource, await mintCreds(auth, newIdentity(), "agent", {
+      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["ops"], allowPublish: [], pluginChannelsEnabled: true,
+    }), { mode: 0o600 });
+    const identityPersonaOut = join(dir, "identity-persona-out.creds");
+    const identityPersona = cli("auth", "mint", "identity_persona_overlay", "--space", space, "--identity", identityPersonaSource,
+      "--provision", "--out", identityPersonaOut, "--json");
+    const identityPersonaCode = await identityPersona.exited, identityPersonaText = identityPersona.output();
+    const identityPersonaEnvelope = jsonEnvelope(identityPersonaText);
+    const identityPersonaClaims = identityPersonaCode === 0 && existsSync(identityPersonaOut) ? credsClaims(readFileSync(identityPersonaOut, "utf8")) : undefined;
+    const identityPersonaRead = channelRoute(space, "*", "*", "ops", "isolated").subject;
+    const personaRead = channelRoute(space, "*", "*", "general", "isolated").subject;
+    const identityPersonaChanges = identityPersonaEnvelope.result?.changed?.map((row) => row.kind) ?? [];
+    check("provisioned identity carry takes its read list in place of persona subscriptions",
+      identityPersonaCode === 0 && identityPersonaEnvelope.outcome === "ok" && identityPersonaEnvelope.result?.kind === "credential-minted"
+        && identityPersonaEnvelope.result.grants?.read?.length === 1 && identityPersonaEnvelope.result.grants.read[0] === "ops"
+        && identityPersonaEnvelope.result.grants.fromIdentity?.includes("read") === true
+        && identityPersonaClaims?.nats?.sub?.allow?.includes(identityPersonaRead) === true
+        && identityPersonaClaims.nats.sub.allow.includes(personaRead) === false
+        && ["native-agent-footprint", "private-credential-file", "credential-export-record"].every((kind) => identityPersonaChanges.includes(kind)),
+      cellDetail(identityPersonaText, { exit: identityPersonaCode, outcome: identityPersonaEnvelope.outcome,
+        resultKind: identityPersonaEnvelope.result?.kind, grants: identityPersonaEnvelope.result?.grants,
+        outputExists: existsSync(identityPersonaOut), carriedReadPresent: identityPersonaClaims?.nats?.sub?.allow?.includes(identityPersonaRead) === true,
+        personaReadPresent: identityPersonaClaims?.nats?.sub?.allow?.includes(personaRead) === true, changedKinds: identityPersonaChanges }));
 
     const invalidService = await serveCallerFixture(auth, broker.servers, space, "com.example.invalid-caller");
     try {
