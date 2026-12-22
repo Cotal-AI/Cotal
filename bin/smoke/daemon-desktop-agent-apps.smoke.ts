@@ -205,22 +205,29 @@
  *      installer_download_backpressure outcome=OPERATION_FAILED curl_gone=1 on_time=1 control_ok=1
  *  An HTTP 404 lets the shell exit on empty input, but the reply still refuses the failed download. COUNT
  *      installer_download_refused outcome=DEPENDENCY_UNAVAILABLE curl_gone=1 on_time=1 control_ok=1
- *  When the installer ends by itself, its own result stands and the harness shows 9.8.7, whatever curl does next. Each of the
- *  next three cells has a complete download with the plain curl as its control.
+ *  In the next five cells the installer ends by itself with exit 0. Each has a complete download with the plain curl as its control.
+ *  An installer that ends before curl's output does keeps its own result, whatever curl does next: the harness shows 9.8.7, and the
+ *  reply comes less than 1,750 ms after the shell's exit. That is the first two cells.
  *  A script installs and exits 0 while the server holds the connection open: curl is stopped 950 to 1,500 ms after the shell's
  *  exit. COUNT
  *      installer_download_ended outcome=ok curl=stopped curl_gone=1 on_time=1 control_ok=1
  *  The same script, but the server drops the connection 300 ms after the shell's exit: curl fails by itself 250 to 950 ms after
  *  that exit, inside the grace. COUNT
  *      installer_download_dropped outcome=ok curl=failed curl_gone=1 on_time=1 control_ok=1
+ *  An installer that has read to the end of curl's output counts only if curl exits 0. That is the other three.
  *  A curl whose helper keeps its error output open after curl exits 0: the wait for its close runs out twice, so the reply comes
  *  1,950 to 2,750 ms after the shell's exit, and the helper is still running then. COUNT
  *      installer_download_held outcome=ok curl=complete helper=1 curl_gone=1 on_time=1 control_ok=1
+ *  The same curl and helper on an HTTP 404: curl exits 22, and after the same two waits the failed download is refused. COUNT
+ *      installer_download_held_refused outcome=DEPENDENCY_UNAVAILABLE curl=failed helper=1 curl_gone=1 on_time=1 control_ok=1
+ *  A curl that closes its output after an HTTP 404 and stays running: it is stopped 950 to 1,500 ms after the shell's exit, and the
+ *  download is refused although an older copy of the harness is already on PATH. The control installs 9.8.7 over the same copy. COUNT
+ *      installer_download_lingering outcome=DEPENDENCY_UNAVAILABLE curl=stopped curl_gone=1 on_time=1 control_ok=1
  *  For the lost-caller cell and its control, the limit is 3,500 ms. A disposable caller exits once curl receives the partial script.
  *  Its install says "the Probe harness installer was stopped before it finished" (stopped=1), with curl gone by the reply and the
  *  next app change admitted; with the caller still present, the same stalled download reports the installer time limit. COUNT
  *      installer_download_lost_caller outcome=OPERATION_FAILED stopped=1 curl_gone=1 on_time=1 next_ok=1 control_ok=1
- *  Each download cell adds one check, bringing the Linux total from 261 to 269.
+ *  Each download cell adds one check, bringing the Linux total from 261 to 271.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
