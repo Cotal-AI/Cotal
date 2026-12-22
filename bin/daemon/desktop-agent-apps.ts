@@ -434,7 +434,9 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
       }
     }
   }
-  if (ran.timedOut) return ran;
+  // When a stop or another signal ended the installer, or curl was still open and was stopped here, the installer's own result
+  // stands. Only a download that failed by itself is refused.
+  if (ran.timedOut || ran.code === null || download.killed) return ran;
   if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
   return ran;
 }
