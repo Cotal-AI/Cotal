@@ -61,6 +61,7 @@ interface ProvisionedMintArgs {
 }
 
 type NativePermissionRows = { pub?: { deny?: string[] }; sub?: { deny?: string[] } };
+type MintTarget = { space?: string; name: string; profile: string; path?: string; identity?: string; lifecycleUid?: string };
 
 function missingDenyRows(source: NativePermissionRows, minted: NativePermissionRows): { pub: string[]; sub: string[] } {
   const rows = (value: unknown) => Array.isArray(value) ? value.filter((row): row is string => typeof row === "string") : [];
@@ -69,6 +70,31 @@ function missingDenyRows(source: NativePermissionRows, minted: NativePermissionR
     return [...new Set(rows(source[kind]?.deny))].filter((row) => !target.has(row));
   };
   return { pub: absent("pub"), sub: absent("sub") };
+}
+
+async function readMintIdentity(args: {
+  path: string; profile: Profile; auth: SpaceAuth; space: string; target: MintTarget; singleUse(key: string): Promise<string | undefined>;
+}): Promise<{ identity: Identity; identitySource: string; carried?: AgentGrants }> {
+  const path = resolve(args.path);
+  protectedCredentialReference(path);
+  const bytes = readLocalRecordSource(path, 1024 * 1024, true);
+  if (!bytes) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the protected identity source disappeared");
+  let text: string, identity: Identity;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); identity = identityFromCreds(text); }
+  catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the identity source has no matching native JWT subject and user nkey seed; contents were not printed"); }
+  const claims = credsClaims(text);
+  const carried = args.profile === "agent" && claims.name === "agent" && (claims.nats?.issuer_account ?? claims.iss) === args.auth.account.pub
+    ? agentGrants(claims.nats ?? {}, args.space) : undefined;
+  if (carried?.hasPluginRow)
+    throw new CommandFailure("refused", "UNSUPPORTED", "--identity holds plugin-channel rows, which this release does not decode for credential carry; no credential was written", {
+      target: { ...args.target, identity: identity.id }, remedy: "keep the source credential, or mint a new credential from explicit grants without --identity",
+    });
+  const revokedAt = accountRevocations(args.auth.account.jwt)[identity.id];
+  if (revokedAt !== undefined)
+    throw new CommandFailure("refused", "CONFLICT", `the --identity key ${identity.id} was revoked at ${new Date(revokedAt * 1000).toISOString()} with auth revoke-credential, and a revoked key is not signed again; nothing was minted`, { target: { ...args.target, identity: identity.id }, remedy: "mint a fresh key: run auth mint without --identity" });
+  if ((await args.singleUse(singleUseKeyKey(args.space, identity.id))) !== undefined)
+    throw new CommandFailure("refused", "CONFLICT", `the --identity key ${identity.id} is a serve key that signs exactly one JWT, and it is not signed again; nothing was minted`, { target: { ...args.target, identity: identity.id }, remedy: "mint a fresh key: run auth mint without --identity" });
+  return { identity, identitySource: text, ...(carried ? { carried } : {}) };
 }
 
 function replaceable(standing: string, name: string, target: object, revocations: Readonly<Record<string, number>>): Replaced {
@@ -202,8 +228,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
   validateCredentialMintArguments(args);
   if (args.values.endpoint !== undefined) return mintEndpointCaller(args);
   const values = args.values as FlagValues<typeof credentialMintFlags>;
-  const name = args.positionals[0]!;
-  const profile = (values.profile ?? "agent") as Profile;
+  const name = args.positionals[0]!, profile = (values.profile ?? "agent") as Profile;
   if (values.provision && values["expires-in"] !== undefined && Number(values["expires-in"]) < MIN_PROVISIONED_LIFETIME_SECONDS)
     throw new CommandFailure("refused", "USAGE_INVALID", `--provision needs an --expires-in lifetime of at least ${MIN_PROVISIONED_LIFETIME_SECONDS} seconds; no credential or inbox was created`, {
       remedy: `use --expires-in ${MIN_PROVISIONED_LIFETIME_SECONDS} or longer, or omit --provision for a file-only mint`, selfContained: true,
@@ -212,34 +237,14 @@ export async function mint(args: ParsedArgs): Promise<void> {
   let mayHaveProvisioned = false, publicationStarted = false;
   let identity: Identity | undefined, lifecycleUid: string | undefined, carried: AgentGrants | undefined;
   let held: ReturnType<typeof acquireLock> | undefined, renewLock: typeof held, identitySource: string | undefined;
-  let target: { space?: string; name: string; profile: string; path?: string; identity?: string; lifecycleUid?: string } = { name, profile };
+  let target: MintTarget = { name, profile };
   try {
     const { target: resolvedTarget, currentRoot, store, auth } = await staticMintAuthority(values, target, !values.provision, values.provision ? OFFLINE_MINT : undefined);
     const { root, space } = resolvedTarget;
     target = { ...target, space };
     recordOperationSpace(space);
     if (values.identity !== undefined) {
-      const path = resolve(values.identity);
-      protectedCredentialReference(path);
-      const bytes = readLocalRecordSource(path, 1024 * 1024, true);
-      if (!bytes) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the protected identity source disappeared");
-      let text: string;
-      try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); identity = identityFromCreds(text); identitySource = text; }
-      catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the identity source has no matching native JWT subject and user nkey seed; contents were not printed"); }
-      // An agent credential this space issued keeps its grants when it is minted again.
-      const claims = credsClaims(text);
-      if (profile === "agent" && claims.name === "agent" && (claims.nats?.issuer_account ?? claims.iss) === auth.account.pub) carried = agentGrants(claims.nats ?? {}, space);
-      if (carried?.hasPluginRow)
-        throw new CommandFailure("refused", "UNSUPPORTED", "--identity holds plugin-channel rows, which this release does not decode for credential carry; no credential was written", {
-          target: { ...target, identity: identity.id }, remedy: "keep the source credential, or mint a new credential from explicit grants without --identity",
-        });
-      // A credential signed now would postdate the revocation, so the broker would accept the key again.
-      const revokedAt = accountRevocations(auth.account.jwt)[identity.id];
-      if (revokedAt !== undefined)
-        throw new CommandFailure("refused", "CONFLICT", `the --identity key ${identity.id} was revoked at ${new Date(revokedAt * 1000).toISOString()} with auth revoke-credential, and a revoked key is not signed again; nothing was minted`, { target: { ...target, identity: identity.id }, remedy: "mint a fresh key: run auth mint without --identity" });
-      // A single-use serve key signs one JWT; its revocation is dropped once that JWT expires, so a second would outlive it.
-      if ((await store.get(singleUseKeyKey(space, identity.id))) !== undefined)
-        throw new CommandFailure("refused", "CONFLICT", `the --identity key ${identity.id} is a serve key that signs exactly one JWT, and it is not signed again; nothing was minted`, { target: { ...target, identity: identity.id }, remedy: "mint a fresh key: run auth mint without --identity" });
+      ({ identity, identitySource, carried } = await readMintIdentity({ path: values.identity, profile, auth, space, target, singleUse: (key) => store.get(key) }));
     }
     const requestedIdentity = identity;
     const key = agentCredsKey(space, name, { injected: false, root });
