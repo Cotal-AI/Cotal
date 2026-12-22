@@ -64,7 +64,7 @@ function check(name: string, condition: boolean, detail?: string) {
 }
 
 async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAuth>>, servers: string, space: string, provisioner: string) {
-  const endpoint = "com.example.static-issuer", instanceId = mintLifecycleUid(), actor = "static-issuer-service";
+  const endpoint = "com.example.static-issuer", instanceId = mintLifecycleUid(), actor = "static_issuer_service";
   const nc = await connect({ servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
   const kvm = new Kvm(nc), records = await openRecordsBucket(nc, space), authKv = await kvm.open(epAuthBucket(space));
   const input = compileContract({ root: { type: "object", additionalProperties: false } });
