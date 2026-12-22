@@ -15,6 +15,7 @@
  *  - `attachBegin`, `attachAccept`, `attachCancel`, `attachState`: one call each, for attachments
  *    addressed to one peer (revision 4). `fetchAttempt` reads an accepted attempt as `fetchArtifact`
  *    reads a channel attachment, and verifies the bytes against the digest the daemon names.
+ *    `attemptReadable` asks only whether the caller may read one now.
  *
  * `fetchArtifact`, `beginPut` and `commitPut` take an optional `signal`. Once it aborts, the call rejects
  * with the signal's reason and sends nothing more; a request already in flight settles unobserved.
@@ -187,6 +188,19 @@ export async function fetchAttempt(ep: ArtifactsCaller, attemptId: string, opts:
   const head = await call<ArtifactsFetchAttemptBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { attempt: attemptId }, undefined, signal);
   if (typeof head.digest !== "string") throw new EpEnvelopeError("internal", "fetch-begin answered an attempt without its digest, so its bytes cannot be checked");
   return { digest: head.digest, name: head.name, mediaType: head.mediaType, bytes: await fetchBytes(ep, { attempt: attemptId }, head.digest, head.size, signal) };
+}
+
+/** Whether the caller may read an accepted attempt now: one `fetch-begin` by attempt, and no bytes.
+ *  False when the daemon refuses the read. A call that does not complete throws, so a lost answer is
+ *  never read as a refusal. */
+export async function attemptReadable(ep: ArtifactsCaller, attemptId: string, opts: ArtifactsCallOptions = {}): Promise<boolean> {
+  try {
+    await call<ArtifactsFetchAttemptBeginOutput>(ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { attempt: attemptId }, undefined, opts.signal);
+    return true;
+  } catch (e) {
+    if (e instanceof EpEnvelopeError && e.code === "permission-denied" && e.outcome === "not-executed") return false;
+    throw e;
+  }
 }
 
 /** Read chunks for `selector` until the daemon says the artifact is complete, and return the bytes

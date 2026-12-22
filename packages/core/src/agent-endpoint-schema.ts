@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 18 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 19 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -33,7 +33,7 @@ export * from "./agent-session-steer-schema.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 18;
+export const AGENT_CLUSTER_REVISION = 19;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -308,8 +308,11 @@ export interface CommandIdInput {
 }
 
 /** A command only moves forward: `queued`, then `taken` or a final state, and `taken` only to a final
- *  state. `started` says the harness accepted the command, and its turn may still run. */
+ *  state. `started` says the harness accepted the command, and its turn may still run. A turn its
+ *  Manager admitted with attachments starts `held`, which the agent never takes, and moves to `queued`
+ *  when it is released or to a final state (revision 19). */
 export type CommandState =
+  | { kind: "held" }
   | { kind: "queued" }
   | { kind: "taken" }
   | { kind: "started" }
@@ -698,6 +701,7 @@ const COMMAND_ID = { type: "string", pattern: "^[a-z2-7]{26}$" };
 const COMMAND_MESSAGE = { type: "string", maxLength: AGENT_COMMAND_MESSAGE_MAX };
 const COMMAND_STATE = {
   oneOf: [
+    closed(["kind"], { kind: { const: "held" } }),
     closed(["kind"], { kind: { const: "queued" } }),
     closed(["kind"], { kind: { const: "taken" } }),
     closed(["kind"], { kind: { const: "started" } }),
@@ -772,9 +776,9 @@ const SENT_COMMON = {
 const SENT_CODE_RULE = { oneOf: [
   { properties: { status: { const: "refused" }, code: REFUSAL_CODE }, required: ["code"] },
   { properties: { status: { const: "unknown" }, code: { const: "internal" } }, required: ["code"] },
-  { properties: { status: { enum: ["queued", "taken", "started", "cancelled"] } }, not: { required: ["code"] } },
+  { properties: { status: { enum: ["held", "queued", "taken", "started", "cancelled"] } }, not: { required: ["code"] } },
 ] };
-const ALL_STATUSES = { enum: ["queued", "taken", "started", "cancelled", "refused", "unknown"] };
+const ALL_STATUSES = { enum: ["held", "queued", "taken", "started", "cancelled", "refused", "unknown"] };
 const SENT_ITEM = { oneOf: [
   // A turn carries a preview, images, or both, as the lane admits it.
   closed(["id", "n", "kind", "status", "at"], {
@@ -871,7 +875,7 @@ export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq
   runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
 }));
 
-/** The command rows of revision 18. Every command is untargeted. Only the prompt commands admit
+/** The command rows of revision 19. Every command is untargeted. Only the prompt commands admit
  *  both authority words. All other commands admit owner authority only. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },

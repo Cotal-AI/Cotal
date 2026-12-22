@@ -34,9 +34,9 @@ export const SENT_ITEM_REPLY_CEILING = 524288;
  */
 export const SENT_SEQ_RESERVE = 9 * 2 + AGENT_SENT_ITEMS_MAX * 2 + 5 * 2 + AGENT_QUEUE_ORDER_MAX + 1;
 
-/** What the lane tells the store. */
+/** What the lane tells the store. A turn its Manager admitted with attachments starts `held`. */
 export type SentAdmission =
-  | { kind: "turn"; id: string; text: string; images: number; published: boolean }
+  | { kind: "turn"; id: string; text: string; images: number; published: boolean; held?: true }
   | { kind: "command"; id: string; target: CommandTarget; name: string; args: string }
   | { kind: "steer"; id: string; text: string; key: string; run: { threadId: string; runId: string } };
 
@@ -180,7 +180,7 @@ export function createSentStore(o: SentStoreOptions): SentStore {
    *  there: an admission, a state change or a late report (SPEC 13.22). */
   const inReserve = (): boolean => seqMax - seq <= SENT_SEQ_RESERVE;
 
-  const waiting = (): number => [...rows.values()].filter((r) => r.state.kind === "queued").length;
+  const waiting = (): number => [...rows.values()].filter((r) => r.state.kind === "queued" || r.state.kind === "held").length;
   const presence = (): { waiting: number; seq: number } => ({ waiting: waiting(), seq });
   /** One step: apply, then move `seq` once, then tell the watcher. Refused at the bound. */
   function step(apply: () => void): boolean {
@@ -190,7 +190,7 @@ export function createSentStore(o: SentStoreOptions): SentStore {
     o.changed?.(presence());
     return true;
   }
-  const unfinished = (r: Row): boolean => r.state.kind === "queued" || r.state.kind === "taken";
+  const unfinished = (r: Row): boolean => r.state.kind === "held" || r.state.kind === "queued" || r.state.kind === "taken";
   const bytesOf = (r: Row): number => (r.text?.bytes ?? 0) + (r.output?.bytes ?? 0);
 
   /** Evict ended rows, oldest `n` first, never `keep`, until `rowsNeeded` rows and `bytesNeeded`
@@ -225,8 +225,9 @@ export function createSentStore(o: SentStoreOptions): SentStore {
       const raw = item.kind === "command" ? item.args : item.text;
       const stored = raw !== "" ? store(raw) : undefined;
       // A steer is handed to a running turn at once, so it is never queued and has no cancel.
+      const first: "taken" | "held" | "queued" = item.kind === "steer" ? "taken" : item.kind === "turn" && item.held ? "held" : "queued";
       const row: Row = {
-        id: item.id, n: ++accepted, at: now().toISOString(), kind: item.kind, state: { kind: item.kind === "steer" ? "taken" : "queued" }, lateAfterStop: 0,
+        id: item.id, n: ++accepted, at: now().toISOString(), kind: item.kind, state: { kind: first }, lateAfterStop: 0,
         ...(stored ? { text: { text: stored.text, bytes: stored.bytes, of: stored.of } } : {}),
         ...(item.kind === "steer" ? { run: { threadId: item.run.threadId, runId: item.run.runId } } : {}),
       };

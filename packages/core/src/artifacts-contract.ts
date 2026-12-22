@@ -300,6 +300,13 @@ const TS = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as 
 const SIG = { type: "string", pattern: "^[A-Za-z0-9_-]{86}$" } as const;
 const SIGNER = closed(["keyId"], { keyId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_-]+$" } });
 const STATEMENT_COMMON = { v: { const: 1 }, attemptId: ATTEMPT_ID, space: { type: "string", minLength: 1, maxLength: 256 }, from: END, to: END, ts: TS, signer: SIGNER, sig: SIG };
+/** A hosting Manager's `turn-admit` statement, as `admit-turn` answers it and `attach-accept` takes it. */
+export const ARTIFACT_TURN_ADMIT_STATEMENT_SCHEMA = closed(["v", "type", "attemptId", "space", "from", "to", "runtimeId", "turnId", "host", "turnDigest", "ts", "signer", "sig"], {
+  ...STATEMENT_COMMON, type: { const: "turn-admit" },
+  runtimeId: TOKEN_TEXT, turnId: TOKEN_TEXT,
+  host: closed(["id", "instanceId", "epoch"], { id: TOKEN_TEXT, instanceId: TOKEN_TEXT, epoch: SEQ }),
+  turnDigest: DIGEST,
+});
 const STATEMENT = {
   oneOf: [
     closed(["v", "type", "attemptId", "space", "from", "to", "addressFence", "seq", "messageId", "messageDigest", "ts", "signer", "sig"], {
@@ -307,12 +314,7 @@ const STATEMENT = {
       addressFence: closed(["lifecycleUid", "sequence"], { lifecycleUid: LIFECYCLE, sequence: SEQ }),
       seq: SEQ, messageId: TOKEN_TEXT, messageDigest: DIGEST,
     }),
-    closed(["v", "type", "attemptId", "space", "from", "to", "runtimeId", "turnId", "host", "turnDigest", "ts", "signer", "sig"], {
-      ...STATEMENT_COMMON, type: { const: "turn-admit" },
-      runtimeId: TOKEN_TEXT, turnId: TOKEN_TEXT,
-      host: closed(["id", "instanceId", "epoch"], { id: TOKEN_TEXT, instanceId: TOKEN_TEXT, epoch: SEQ }),
-      turnDigest: DIGEST,
-    }),
+    ARTIFACT_TURN_ADMIT_STATEMENT_SCHEMA,
   ],
 };
 const ATTEMPT_STATE = { enum: ["pending", "accepted", "cancelled", "lapsed", "refused"] } as const;

@@ -51,6 +51,7 @@ export {
   type TurnImageBounds,
 } from "./turn-image-store.js";
 export { firstCommandEnv } from "./first-command.js";
+export { createSeatAdmission, endpointAttemptAccess, type AdmissionClock, type AttemptAccess, type SeatAdmission, type SeatAdmissionOptions } from "./turn-admission.js";
 export { TURN_NOW_DEFAULT_DEADLINE_MS, TURN_NOW_KEY_TAIL_MS, TURN_NOW_MIN_BUDGET_MS, TURN_NOW_RECORDS_MAX, TURN_NOW_STOP_MS } from "./turn-now-keys.js";
 export { SENT_ITEM_REPLY_CEILING, SENT_SEQ_RESERVE, type SentReports } from "./sent-store.js";
 export { STEER_HANDOVER_MS, STEER_MIN_BUDGET_MS, STEER_PENDING_MAX, SteerRefused, type DisplayedRun, type SteerDispatcher, type SteerObserver, type SteerPending, type SteerSettled } from "./steer-lane.js";

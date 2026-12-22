@@ -1,5 +1,5 @@
 /**
- * The `agent` endpoint, revision 18 (SPEC 13.22): the fixed command set an agent serves about itself
+ * The `agent` endpoint, revision 19 (SPEC 13.22): the fixed command set an agent serves about itself
  * on the principal route (SPEC 13.21). `prompts`, `prompt` and `prompt-answer` serve the questions
  * an agent's harness stops to ask: a tool permission, a question, a plan, a form. `commands` lists
  * the harness commands and skills the agent runs, `command` queues one, `command-cancel` cancels a

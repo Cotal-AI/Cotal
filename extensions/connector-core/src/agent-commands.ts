@@ -194,6 +194,15 @@ export interface CommandLane extends CommandQueue {
   /** Call `changed` when the connector closes the lane while the agent stays connected, so presence
    *  stops offering what it refuses. A close before this call is read from {@link closed}. */
   onClosed(changed: () => void): void;
+  /** Hold a turn its Manager admitted with attachments (SPEC 13.23.3). It counts toward
+   *  {@link MAX_QUEUED_COMMANDS} and `command-state` reports it `held`, but no take starts it until
+   *  {@link release}. `ended` hears the final state the turn reaches, held or not. Throws the refusal
+   *  `turn` would answer, and holds nothing then. */
+  hold(turn: { readonly text: string; readonly images: readonly TurnImage[] }, ended: (state: CommandState) => void): string;
+  /** Make a held turn `queued`, last in the line. False when `id` is not held. */
+  release(id: string): boolean;
+  /** End a held turn `refused`, `failed-precondition`, with `message`. False when `id` is not held. */
+  refuseHeld(id: string, message: string): boolean;
 }
 
 export interface Entry {
@@ -379,15 +388,20 @@ function runCommand(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher 
   return enqueue({ command: { target: input.target, name: input.name, args: input.args ?? "" } });
 }
 
-function queueTurn(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, enqueue: (job: Entry["job"]) => CommandOutput): CommandOutput {
-  notSelf(ctx, "gives itself a turn");
-  const input = ctx.request.args as unknown as TurnInput;
+/** Throws the refusal of a turn the harness cannot take now, as `turn` answers it. */
+function checkTurn(dispatcher: CommandDispatcher | undefined, text: string, images: readonly TurnImage[]): void {
   if (!dispatcher?.turn) throw refused("unimplemented", "this agent's connector takes no turn from its owner");
   const cause = dispatcher.unsupported?.();
   if (cause !== undefined) throw refused("unimplemented", `this agent's connector takes no turn now: ${cause}`);
-  const images = input.images ?? [];
   if (images.length && !dispatcher.images) throw refused("unimplemented", "this agent's harness takes no images");
-  if (input.text === "" && !images.length) throw refused("bad-request", "a turn needs text or an image");
+  if (text === "" && !images.length) throw refused("bad-request", "a turn needs text or an image");
+}
+
+function queueTurn(ctx: EpPrincipalServeContext, dispatcher: CommandDispatcher | undefined, enqueue: (job: Entry["job"]) => CommandOutput): CommandOutput {
+  notSelf(ctx, "gives itself a turn");
+  const input = ctx.request.args as unknown as TurnInput;
+  const images = input.images ?? [];
+  checkTurn(dispatcher, input.text, images);
   return enqueue({ turn: { text: input.text, images } });
 }
 
@@ -464,11 +478,15 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     pending: (id: string): boolean => step.pending(id),
   };
   const moveKeys = new KeyTable<QueueMoveOutput>();
+  // Turns admitted with attachments and not yet released, which no take reaches, and who hears how
+  // each such turn ends.
+  const holding: Entry[] = [];
+  const endWatch = new Map<string, (state: CommandState) => void>();
 
   // `turn-now` items first, in the order they came, then the rest in theirs.
   const queued = (): Entry[] => [...order.priority, ...order.line.filter((entry) => entry !== order.held)];
-  // What the cap counts: every entry waiting, the held first command included.
-  const waiting = (): number => order.priority.length + order.line.length;
+  // What the cap counts: every entry waiting, the held first command and the held turns included.
+  const waiting = (): number => order.priority.length + order.line.length + holding.length;
   function known(id: string): Entry {
     const e = entries.get(id);
     if (!e) throw refused("not-found", `command ${id} is not known to this agent`);
@@ -477,6 +495,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   function leaveQueue(entry: Entry): void {
     remove(order.priority, entry);
     remove(order.line, entry);
+    remove(holding, entry);
   }
   function end(e: Entry, state: CommandState): void {
     leaveQueue(e);
@@ -484,14 +503,17 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     observer?.state(e.id, state);
     ended.push(e.id);
     while (ended.length > ENDED_COMMANDS_KEPT) entries.delete(ended.shift()!);
+    const watch = endWatch.get(e.id);
+    endWatch.delete(e.id);
+    watch?.(state);
   }
   function taken(e: Entry): void {
     leaveQueue(e);
     e.state = { kind: "taken" };
     observer?.state(e.id, e.state);
   }
-  const admission = (id: string, job: Entry["job"]): SentAdmission => ("turn" in job
-    ? { kind: "turn", id, text: job.turn.text, images: job.turn.images.length, published: dispatcher?.publishesTurns === true }
+  const admission = (id: string, job: Entry["job"], held = false): SentAdmission => ("turn" in job
+    ? { kind: "turn", id, text: job.turn.text, images: job.turn.images.length, published: dispatcher?.publishesTurns === true, ...(held ? { held: true as const } : {}) }
     : { kind: "command", id, target: job.command.target, name: job.command.name, args: job.command.args });
 
   function seed(f: FirstCommand): void {
@@ -519,21 +541,49 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   }
   if (first) seed(first);
 
-  function enqueue(job: Entry["job"], now = false): CommandOutput {
+  /** `held` puts a turn among the held turns, where only {@link release} moves it on. */
+  function enqueue(job: Entry["job"], now = false, held = false): CommandOutput {
     if (closed !== undefined) throw refused("unavailable", closed);
     if (waiting() >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
     let id: string;
     do id = Array.from(randomBytes(26), (b) => B32[b & 31]).join(""); while (entries.has(id));
     // The store gives the item its `n` before the reply names the id, so an item the caller never
     // heard about is still listed.
-    if (observer && !observer.admit(admission(id, job))) {
+    if (observer && !observer.admit(admission(id, job, held))) {
       throw refused("resource-exhausted", "this agent's read-back store has used its sequence numbers; it takes nothing more until it restarts");
     }
-    const entry: Entry = { id, job, state: { kind: "queued" } };
+    const entry: Entry = { id, job, state: { kind: held ? "held" : "queued" } };
     entries.set(id, entry);
-    (now ? order.priority : order.line).push(entry);
-    if (!now) onQueued();
+    (held ? holding : now ? order.priority : order.line).push(entry);
+    if (!now && !held) onQueued();
     return { id };
+  }
+
+  function hold(turn: { readonly text: string; readonly images: readonly TurnImage[] }, ended: (state: CommandState) => void): string {
+    checkTurn(dispatcher, turn.text, turn.images);
+    const { id } = enqueue({ turn: { text: turn.text, images: turn.images } }, false, true);
+    endWatch.set(id, ended);
+    return id;
+  }
+  function heldEntry(id: string): Entry | undefined {
+    const e = entries.get(id);
+    return e?.state.kind === "held" ? e : undefined;
+  }
+  function release(id: string): boolean {
+    const e = heldEntry(id);
+    if (!e) return false;
+    remove(holding, e);
+    e.state = { kind: "queued" };
+    order.line.push(e);
+    observer?.state(e.id, e.state);
+    onQueued();
+    return true;
+  }
+  function refuseHeld(id: string, message: string): boolean {
+    const e = heldEntry(id);
+    if (!e) return false;
+    end(e, { kind: "refused", code: "failed-precondition", message: cut(message, AGENT_COMMAND_MESSAGE_MAX) });
+    return true;
   }
 
   function promote(id: string): (() => void) | undefined {
@@ -569,7 +619,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
 
   function cancel({ id }: CommandIdInput): CommandStateOutput {
     const e = known(id);
-    if (e.state.kind === "queued") end(e, { kind: "cancelled" });
+    if (e.state.kind === "queued" || e.state.kind === "held") end(e, { kind: "cancelled" });
     else if (e.state.kind !== "cancelled")
       throw new EpEnvelopeError("conflict", `command ${id} is ${e.state.kind}, so it can no longer be cancelled`,
         [{ kind: AGENT_COMMAND_STATE_DETAIL, state: e.state }], "not-executed");
@@ -578,7 +628,7 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   function shut(reason: string, endQueued: (e: Entry) => string): void {
     closed = cut(reason, AGENT_COMMAND_MESSAGE_MAX);
     for (const e of entries.values())
-      if (e.state.kind === "queued") end(e, { kind: "refused", code: "unavailable", message: endQueued(e) });
+      if (e.state.kind === "queued" || e.state.kind === "held") end(e, { kind: "refused", code: "unavailable", message: endQueued(e) });
     closing();
   }
   // Every refusal after the close gives the reason as `shut` cut it.
@@ -595,6 +645,9 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     dispatchNext: gate,
     closed: () => closed,
     onClosed: (changed) => { onClosed = changed; },
+    hold,
+    release,
+    refuseHeld,
     close: () => shut("this agent is stopping", (e) => `the agent stopped before ${what(e)} started`),
   };
 }
