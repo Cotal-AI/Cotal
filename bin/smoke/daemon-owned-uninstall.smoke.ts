@@ -1,4 +1,10 @@
-/** Uninstall observes the shipped daemon's death, not only its supervisor's acknowledgement. */
+/** Uninstall observes the shipped daemon's death, not only its supervisor's acknowledgement.
+ *
+ * Predicted new checks with the recording Linux supervisor (<home> is the private default daemon home):
+ * ROW uninstall dry run | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | absent home: would-remove
+ * ROW real uninstall | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | files: unchanged | intact home: removed | native calls: stop and disable
+ * Check total: 12 (10 existing checks and these 2 rows).
+ */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
