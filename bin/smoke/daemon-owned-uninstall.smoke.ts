@@ -41,8 +41,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { acquireLock } from "@cotal-ai/core";
+import { acquireLock, registry, type Command } from "@cotal-ai/core";
 import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+import "../daemon/command.js";
 import { daemonPaths, type DaemonPaths } from "../daemon/endpoint.js";
 import { managerViaDaemon, openVerified, queryDaemon } from "../daemon/client.js";
 import { requestInstalledDaemon } from "../daemon/install.js";
@@ -53,7 +54,7 @@ import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
-const EXPECTED_CHECKS = 21;
+const EXPECTED_CHECKS = 22;
 let checks = 0;
 function pass(line: string): void { checks++; console.log(line); }
 
@@ -116,56 +117,153 @@ for (const dryRun of [true, false]) {
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-for (const flag of ["--dry-run", "--yes"]) {
+type ServiceReply = { ok?: boolean; event?: string; result?: { state?: string; availability?: string };
+  error?: { code: string; message: string; remedy?: string } };
+
+function linkedHomeFixture(root: string) {
+  const account = join(root, "home"), cotal = join(account, ".cotal"), runtime = join(root, "rt");
+  const home = join(cotal, "daemon"), folder = join(root, "linked-daemon");
+  for (const dir of [cotal, runtime]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const native = lostHomeNativeFixture(root, home, account);
+  native.defaultUnit(true);
+  const env = smokeTelemetryEnv({ ...native.env, HOME: account, COTAL_HOME: cotal, XDG_RUNTIME_DIR: runtime,
+    XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"),
+    USER: "probe", LOGNAME: "probe", TMPDIR: root });
+  const shell = join(root, "login-shell"), preload = join(root, "login-shell.mjs");
+  // The bridge's real PATH reader must keep the recording tools even under a login shell.
+  writeFileSync(shell, '#!/bin/sh\nshift 3\nexec /bin/sh -c "$1"\n', { mode: 0o700 });
+  writeFileSync(preload, `import os from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
+const userInfo = os.userInfo;
+os.userInfo = (...args) => ({ ...userInfo(...args), shell: ${JSON.stringify(shell)} });
+syncBuiltinESMExports();\n`);
+  const invoke = (args: readonly string[], input?: string): ServiceReply => {
+    const nodeArgs = input === undefined ? [] : ["--import", preload];
+    const child = spawnSync(process.execPath, [...nodeArgs, entry, "daemon", ...args, ...(input === undefined ? ["--json"] : [])],
+      { input, env, cwd: root, encoding: "utf8", timeout: 20_000 });
+    assert.ifError(child.error);
+    assert.ok(child.stdout, `${args.join(" ")} did not return JSON: ${child.stderr}`);
+    const frames = child.stdout.trim().split("\n").map(line => JSON.parse(line) as ServiceReply);
+    if (input !== undefined) assert.equal(frames.at(-1)?.event, "result");
+    return frames.at(-1)!;
+  };
+  const installed = invoke(["install"]);
+  assert.equal(installed.result?.state, "installed", installed.error?.message);
+  return { home, folder, invoke, calls: () => readFileSync(native.calls, "utf8"), context: native.env.DAEMON_UNIT_FIXTURE,
+    unit: join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName) };
+}
+
+function folderContents(folder: string) {
+  return ["", ...readdirSync(folder, { recursive: true }).sort()].map(name => {
+    const path = join(folder, name), stat = lstatSync(path);
+    const contents = stat.isSymbolicLink() ? readlinkSync(path)
+      : stat.isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex") : undefined;
+    return { name, mode: stat.mode, contents };
+  });
+}
+
+function linkedHomeRefusal(home: string, reply: ServiceReply, label: string, expectRemedy = true) {
+  assert.equal(reply.error?.code, "CONFLICT", `${label}: ${JSON.stringify(reply)}`);
+  assert.equal(reply.error?.message, `${home} is a symbolic link, not a daemon folder; nothing was changed`, label);
+  if (expectRemedy) assert.equal(reply.error.remedy, "put the daemon folder itself back at this path, or remove the link if that folder is gone, then rerun", label);
+  return `${reply.error.code}: ${reply.error.message}`;
+}
+
+function stoppedInPlace(fixture: ReturnType<typeof linkedHomeFixture>) {
+  const before = fixture.calls().length;
+  const reply = fixture.invoke(["stop", "--yes"]);
+  assert.equal(reply.result?.state, "stopped", reply.error?.message);
+  assert.match(fixture.calls().slice(before), /"operation":"disable"[\s\S]*"operation":"stop"/);
+  assert.equal(readFileSync(join(fixture.home, "service-stopped-by-you"), "utf8"), "stopped\n");
+}
+
+function checkLinkedCommands(fixture: ReturnType<typeof linkedHomeFixture>) {
+  const { home, folder, invoke, calls, unit, context } = fixture;
+  const space = ["--space", "fixture-space"], idp = "http://127.0.0.1:1";
+  const cases: Record<string, { flags?: readonly string[]; input?: object; skipControl?: boolean }[]> = {
+    name: [{}], spaces: [{}], start: [{}], stop: [{ flags: ["--dry-run"] }, { flags: ["--yes"] }],
+    desktop: [{ input: { op: "service" } }, { input: { op: "status" } }, { input: { op: "setup", space: space[1], idp } }],
+    setup: [{}], status: [{}], serve: [{ skipControl: true }], install: [{}],
+    uninstall: [{ flags: ["--dry-run"] }, { flags: ["--yes"], skipControl: true }], repair: [{}],
+    login: [{ flags: ["--idp", idp, "--no-browser"] }], "connect-check": [{ flags: space }], register: [{ flags: space }],
+    "service-connect": [{ flags: space }], "service-disconnect": [{ flags: space }], "service-status": [{ flags: space }],
+  };
+  const commands = registry.resolve<Command>("command", "daemon").subcommands!.map(command => command.name);
+  assert.deepEqual(Object.keys(cases).sort(), [...commands].sort(), "each registered daemon subcommand needs a linked-home case");
+  const trials = commands.flatMap(command => cases[command]!.map(({ flags = [], input, skipControl }) => ({
+    args: [command, ...flags], input: input === undefined ? undefined : JSON.stringify(input) + "\n", skipControl,
+  })));
+  renameSync(home, folder);
+  symlinkSync(folder, home);
+  const before = folderContents(folder), beforeCalls = calls(), unitBytes = readFileSync(unit);
+  assert.equal(existsSync(join(folder, "service-stopped-by-you")), false);
+  const refusals = trials.map(({ args, input }) => {
+    const label = input === undefined ? args.join(" ") : `${args[0]} ${input.trim()}`;
+    const refusal = linkedHomeRefusal(home, invoke(args, input), label, input === undefined || JSON.parse(input).op !== "status");
+    assert.equal(calls(), beforeCalls, `${label} called the native supervisor`);
+    assert.equal(readlinkSync(home), folder, label);
+    assert.deepEqual(folderContents(folder), before, label);
+    assert.deepEqual(readFileSync(unit), unitBytes, label);
+    return refusal;
+  });
+  unlinkSync(home);
+  renameSync(folder, home);
+  // Fail the recorded unit's start promptly so the bridge setup control cannot proceed to sign-in.
+  const native = readFileSync(context, "utf8");
+  writeFileSync(context, JSON.stringify({ ...JSON.parse(native), failStart: true }));
+  try { checkLinkedCommandControls(fixture, trials); }
+  finally { writeFileSync(context, native); }
+  stoppedInPlace(fixture);
+  pass(`ROW linked home with its record | ${commands.length} subcommands, ${trials.length} invocations: ${refusals[0]} | native calls: none | linked folder: unchanged | in place, stop --dry-run: would-stop | stop --yes: stopped, disabled and marked`);
+}
+
+function checkLinkedCommandControls(fixture: ReturnType<typeof linkedHomeFixture>, trials: readonly {
+  args: string[]; input?: string; skipControl?: boolean;
+}[]) {
+  const { home, invoke, calls } = fixture;
+  for (const { args, input, skipControl } of trials) {
+    if (skipControl || (args[0] === "stop" && args[1] === "--yes")) continue;
+    const before = calls().length, reply = invoke(args, input);
+    const label = input === undefined ? args.join(" ") : `${args[0]} ${input.trim()}`;
+    assert.notEqual(reply.error?.message, `${home} is a symbolic link, not a daemon folder; nothing was changed`, label);
+    if (args[0] === "stop") assert.equal(reply.result?.state, "would-stop", label);
+    if (args[0] === "setup") assert.equal(reply.error?.code, "AUTH_REQUIRED", label);
+    if (input && JSON.parse(input).op === "setup") assert.match(calls().slice(before), /"operation":"start"/, label);
+  }
+}
+
+const linkedRoot = mkdtempSync(join(tmpdir(), "dou-linked-"));
+try { checkLinkedCommands(linkedHomeFixture(linkedRoot)); }
+finally { rmSync(linkedRoot, { recursive: true, force: true }); }
+
+for (const [op, flag] of [["uninstall", "--dry-run"], ["uninstall", "--yes"], ["stop", "--yes"]] as const) {
   const root = mkdtempSync(join(tmpdir(), "dou-parked-"));
   try {
-    const account = join(root, "home"), cotal = join(account, ".cotal"), runtime = join(root, "rt");
-    const home = join(cotal, "daemon"), folder = join(root, "linked-daemon");
-    for (const dir of [cotal, runtime]) mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const native = lostHomeNativeFixture(root, home, account);
-    native.defaultUnit(true);
-    const env = smokeTelemetryEnv({ ...native.env, HOME: account, COTAL_HOME: cotal, XDG_RUNTIME_DIR: runtime,
-      XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"),
-      USER: "probe", LOGNAME: "probe", TMPDIR: root });
-    const call = (...args: string[]) => {
-      const child = spawnSync(process.execPath, [entry, "daemon", ...args, "--json"], { env, cwd: root, encoding: "utf8", timeout: 20_000 });
-      assert.ok(child.stdout, `${args.join(" ")} did not return JSON`);
-      return JSON.parse(child.stdout) as { result?: { state: string }; error?: { code: string; message: string } };
-    };
-    assert.equal(call("install").result?.state, "installed");
-    const unit = join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName), unitBytes = readFileSync(unit);
+    const fixture = linkedHomeFixture(root);
+    const { home, folder, invoke, calls, unit } = fixture, unitBytes = readFileSync(unit);
     const parked = "service-startup-recovery.json", receipt = "service-unit.json";
-    const dryRun = flag === "--dry-run", linked = `${home} is a symbolic link, not a daemon folder; nothing was changed`;
-    const inPlace = call("stop", "--dry-run");
-    assert.equal(inPlace.result?.state, "would-stop", inPlace.error?.message);
     renameSync(home, folder);
     symlinkSync(folder, home);
-    if (dryRun) {
-      const stop = call("stop", "--dry-run"), uninstall = call("uninstall", "--dry-run");
-      assert.equal(stop.result?.state, "would-stop", stop.error?.message);
-      assert.equal(uninstall.error?.code, "CONFLICT");
-      assert.equal(uninstall.error?.message, linked);
-      pass(`ROW linked home with its record | stop --dry-run: ${stop.result.state} | uninstall --dry-run: ${uninstall.error.code}: ${uninstall.error.message} | the same folder in place, stop --dry-run: ${inPlace.result.state}`);
-    }
     renameSync(join(folder, receipt), join(folder, parked));
-    const contents = () => ({ mode: lstatSync(folder).mode, entries: readdirSync(folder).sort(), parked: readFileSync(join(folder, parked), "utf8") });
-    const before = contents(), calls = readFileSync(native.calls, "utf8");
-    const refused = call("uninstall", flag);
-    assert.equal(refused.error?.code, "CONFLICT");
-    assert.equal(refused.error?.message, linked);
-    assert.equal(readFileSync(native.calls, "utf8"), calls, "no native call was recorded");
-    assert.deepEqual(contents(), before);
+    const before = folderContents(folder), beforeCalls = calls(), receiptBytes = readFileSync(join(folder, parked));
+    const refusal = linkedHomeRefusal(home, invoke([op, flag]), `${op} ${flag}`);
+    assert.equal(calls(), beforeCalls, "no native call was recorded");
+    assert.deepEqual(folderContents(folder), before);
     assert.equal(readlinkSync(home), folder);
     assert.deepEqual(readFileSync(unit), unitBytes);
     unlinkSync(home);
     renameSync(folder, home);
-    const control = call("uninstall", flag);
-    assert.equal(control.result?.state, dryRun ? "would-remove" : "removed", control.error?.message);
+    const state = op === "stop" ? "stopped" : flag === "--dry-run" ? "would-remove" : "removed";
+    if (op === "stop") stoppedInPlace(fixture);
+    else {
+      const control = invoke([op, flag]);
+      assert.equal(control.result?.state, state, control.error?.message);
+    }
     assert.equal(existsSync(join(home, parked)), false);
-    if (dryRun) assert.equal(readFileSync(join(home, receipt), "utf8"), before.parked);
+    if (state !== "removed") assert.deepEqual(readFileSync(join(home, receipt)), receiptBytes);
     else assert.equal(existsSync(join(home, receipt)), false);
-    assert.equal(existsSync(unit), dryRun);
-    pass(`ROW parked receipt, ${flag} | linked home: ${refused.error.code}: ${refused.error.message} | native calls: none | linked folder: unchanged | the same folder in place: ${control.result.state} | receipt: ${dryRun ? "restored" : "removed"}`);
+    assert.equal(existsSync(unit), state !== "removed");
+    pass(`ROW parked receipt, ${op === "stop" ? "stop " : ""}${flag} | linked home: ${refusal} | native calls: none | linked folder: unchanged | the same folder in place: ${state} | receipt: ${state === "removed" ? "removed" : "restored"}`);
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
