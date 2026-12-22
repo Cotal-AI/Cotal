@@ -9,7 +9,8 @@
  * process group gets SIGTERM, and one whose native child crashes, must leave a record the next start
  * relaunches, and the CLI must not tell the person to kill a process that already exited. A
  * foreground CLI killed after its manager confirmed the stop leaves a record that `manager start`,
- * `manager stop` and `service remove` each settle from that receipt. A corrupt
+ * `manager stop` and `service remove` each settle from that receipt, and refuse while the manager
+ * it names still runs. A corrupt
  * seat-cap record then fails the native child at boot: the line it logs last names the record and
  * the one step that clears it, the background refusal quotes that line and its log holds it, and a foreground start
  * prints that line on stderr after its Mesh heading and lifetime notice and says its output went
@@ -56,7 +57,7 @@ process.env.XDG_CONFIG_HOME = xdg;
 const { isReachable, parseCommandArgs, registry } = await import("@cotal-ai/core");
 type Command = import("@cotal-ai/core").Command;
 type LocalProcess = import("@cotal-ai/workspace").LocalProcess;
-const { assertRecordIdentity, canonicalLocalProcessPath, findMesh, identityRecord, isCommandFailure, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MAX_IDLE_EXIT_SECONDS, publishServiceIdleExit, readServiceIdleExit, readServiceStopReceipts, readServiceStopRequest, recordMesh, removeMesh, spaceKey, stopReservationPath, validateServiceAdapterPaths } = await import("@cotal-ai/workspace");
+const { assertRecordIdentity, canonicalLocalProcessPath, findMesh, identityRecord, isCommandFailure, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MAX_IDLE_EXIT_SECONDS, publishServiceIdleExit, readServiceIdleExit, readServiceStopReceipts, readServiceStopRequest, recordMesh, removeMesh, serviceStopRequestPath, spaceKey, stopReservationPath, validateServiceAdapterPaths } = await import("@cotal-ai/workspace");
 const { managerServiceChild } = await import("../../implementations/manager/src/service-child.js");
 const { serviceInstanceStore, serviceInstances } = await import("../../implementations/cli/src/lib/service-instances.js");
 const { serviceDefinitionStore } = await import("../../implementations/cli/src/lib/service-definitions.js");
@@ -432,41 +433,79 @@ async function interruptedStopAfterReboot(space: string, cutBeforePublication = 
     cotal(["service", "remove", "manager", "--space", space, "--yes"]);
   }
 }
+/** Start a foreground Manager whose CLI runs `onStop` in place of the SIGTERM that hands a stop over. */
+async function foregroundManager(space: string, onStop: string) {
+  const preload = join(root, "stopper.cjs");
+  writeFileSync(preload, `const kill = process.kill.bind(process); process.kill = (pid, signal) => { if (signal !== "SIGTERM") return kill(pid, signal); ${onStop} return true; };`);
+  const child = spawnProc(process.execPath, ["--require", preload, "--import", TSX_LOADER, BIN, "manager", "start", "--foreground", "--space", space, "--runtime", "pty"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  started.push(child);
+  const done = new Promise((resolve) => child.once("exit", resolve));
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
+  const current = () => serviceInstances(space, "manager")[0];
+  // The CLI handles a signal only once it has printed its receipt.
+  const ready = () => current()?.record.value.state === "running" && /Owned (?:service )?process running/.test(output);
+  for (let i = 0; i < 600 && child.exitCode === null && !ready(); i++) await sleep(100);
+  const row = current(), pin = row?.record.value.process;
+  assert.ok(row && pin && ready(), `the foreground manager must be running before its CLI is stopped: ${output.slice(-1500)}`);
+  const context = { ...row.record.value, stateDirectory: serviceInstanceStore(space).directory()! };
+  const request = () => readServiceStopRequest(context);
+  const completed = () => { const asked = request(); return asked !== undefined && readServiceStopReceipts(context, asked).some((entry) => entry.phase === "completed"); };
+  return { child, done, row, pin, context, request, completed, current, alive: () => assertRecordIdentity(pin).kind === "match" };
+}
+
 /** A foreground CLI killed after its Manager confirmed the stop, and before the CLI recorded it, as a
  *  service manager that kills the whole job leaves it. The receipt is on disk, so the next start, stop
  *  or remove settles the record from it. */
 async function stopperKilledAfterReceipt(space: string): Promise<void> {
-  const current = () => serviceInstances(space, "manager")[0];
-  const freeze = join(root, "freeze-stopper.cjs");
-  // The stopper freezes itself as it hands the stop over, so it never reads the receipt.
-  writeFileSync(freeze, `const kill = process.kill.bind(process); process.kill = (pid, signal) => { const sent = kill(pid, signal); if (signal === "SIGTERM") kill(process.pid, "SIGSTOP"); return sent; };`);
+  const marker = stopReservationPath(canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space }));
   for (const verb of ["start", "stop", "remove"] as const) {
-    const child = spawnProc(process.execPath, ["--require", freeze, "--import", TSX_LOADER, BIN, "manager", "start", "--foreground", "--space", space, "--runtime", "pty"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-    started.push(child);
-    const done = new Promise((resolve) => child.once("exit", resolve));
-    let output = "";
-    for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
-    // The CLI handles a signal only once it has printed its receipt.
-    const ready = () => current()?.record.value.state === "running" && /Owned (?:service )?process running/.test(output);
-    for (let i = 0; i < 600 && child.exitCode === null && !ready(); i++) await sleep(100);
-    const row = current(), pin = row?.record.value.process;
-    assert.ok(row && pin && ready(), `the foreground manager must be running before its CLI is stopped: ${output.slice(-1500)}`);
-    const context = { ...row.record.value, stateDirectory: serviceInstanceStore(space).directory()! };
-    const completed = () => { const request = readServiceStopRequest(context); return request !== undefined && readServiceStopReceipts(context, request).some((entry) => entry.phase === "completed"); };
+    // The CLI freezes itself as it hands the stop over, so it never reads the receipt.
+    const { child, done, row, request, completed, current, alive } = await foregroundManager(space, `kill(pid, signal); kill(process.pid, "SIGSTOP");`);
     child.kill("SIGTERM");
-    for (let i = 0; i < 300 && !(completed() && assertRecordIdentity(pin).kind !== "match"); i++) await sleep(100);
+    for (let i = 0; i < 300 && !(completed() && !alive()); i++) await sleep(100);
     child.kill("SIGKILL");
     await done;
-    const marker = stopReservationPath(canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space }));
     check(`a CLI killed before it recorded a confirmed stop leaves the record stopping beside its receipt (${verb})`,
       completed() && current()?.record.value.state === "stopping" && existsSync(marker), current()?.record.value);
     const run = cotal(verb === "remove" ? ["service", "remove", "manager", "--space", space, "--yes", "--json"] : ["manager", verb, "--space", space, ...(verb === "stop" ? ["--yes"] : []), "--json"]);
     const after = current()?.record.value;
     check(`${verb === "remove" ? "service remove" : `manager ${verb}`} then settles that stop from its receipt`, run.status === 0 && !existsSync(marker)
       && (verb === "start" ? after?.state === "running" && after.launchRequestId !== row.record.value.launchRequestId
-        : verb === "stop" ? after?.state === "stopped" && after.nativeStop?.nativeStop === "returned" && after.nativeStop.requestId === readServiceStopRequest(context)?.requestId
+        : verb === "stop" ? after?.state === "stopped" && after.nativeStop?.nativeStop === "returned" && after.nativeStop.requestId === request()?.requestId
         : after === undefined && serviceDefinitionStore(space).read("manager") === undefined), { out: out(run), after });
     if (verb === "start") cotal(["manager", "stop", "--space", space, "--yes"]);
+  }
+}
+
+/** A `completed` receipt beside a Manager that still runs settles nothing: only the exact process's
+ *  exit completes the stop, so no second Manager starts beside the first and its record stays. */
+async function receiptBesideLiveManager(space: string): Promise<void> {
+  // The CLI publishes the stop and freezes without signalling, so the Manager runs on.
+  const { child, done, pin, context, request, completed, current, alive } = await foregroundManager(space, `kill(process.pid, "SIGSTOP");`);
+  try {
+    child.kill("SIGTERM");
+    for (let i = 0; i < 300 && !request(); i++) await sleep(100);
+    child.kill("SIGKILL");
+    await done;
+    const asked = request();
+    assert.ok(asked, "the CLI must publish its stop request before it freezes");
+    for (const phase of ["accepted", "completed"])
+      writeFileSync(serviceStopRequestPath(context).replace(/stop\.json$/, `${spaceKey(asked.requestId)}.${phase}.json`), `${JSON.stringify({ ...asked, phase, observedAt: new Date().toISOString(), cleanup: "not-checked" })}\n`, { mode: 0o600 });
+    const retained = current();
+    check("a completed receipt can stand beside a Manager that still runs", completed() && alive() && retained?.record.value.state === "stopping", retained?.record.value);
+    for (const args of [["manager", "start", "--space", space], ["manager", "stop", "--space", space, "--yes"], ["service", "remove", "manager", "--space", space, "--yes"]]) {
+      const run = cotal([...args, "--json"]);
+      check(`  ${args.slice(0, 2).join(" ")} refuses, and the Manager and its record are unchanged`,
+        run.status === 2 && JSON.parse(run.stdout).error?.code === "LIFECYCLE_BLOCKED" && alive() && current()?.hash === retained?.hash && serviceInstances(space, "manager").length === 1, out(run));
+    }
+    process.kill(pin.pid, "SIGKILL");
+    for (let i = 0; i < 100 && alive(); i++) await sleep(50);
+    const settled = cotal(["manager", "stop", "--space", space, "--yes", "--json"]);
+    check("  and once that exact process is gone, the same receipt settles the stop", settled.status === 0 && current()?.record.value.nativeStop?.requestId === asked.requestId, out(settled));
+  } finally {
+    if (alive()) process.kill(pin.pid, "SIGKILL");
+    cotal(["service", "remove", "manager", "--space", space, "--yes"]);
   }
 }
 let stackUp = false;
@@ -519,6 +558,7 @@ try {
     await interruptedStopAfterReboot(SPACE);
     await interruptedStopAfterReboot(SPACE, true);
     await stopperKilledAfterReceipt(SPACE);
+    await receiptBesideLiveManager(SPACE);
     await checkForegroundManagerSignal(SPACE);
     await checkForegroundExitWithoutStop(SPACE);
     const add =cotal(["service", "add", "mgr", "--preset", "manager", "--space", SPACE, "--root", root, "--runtime", "pty", "--roster", roster]);
