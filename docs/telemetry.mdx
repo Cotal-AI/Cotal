@@ -175,9 +175,11 @@ Running `cotal ext add` yourself still reports the command at the configured lev
 The standalone `cotal --version` and `cotal -V` flags send no events.
 
 The intake receives the request's IP address even though the CLI does not put it in the
-JSON body. The [website API description](https://cotal.ai/openapi.json) says accepted
-events are checked and discarded. This repository defines the CLI payload and
-opt-outs; it does not establish the receiving service's IP handling or retention policy.
+JSON body. The cotal.ai intake counts events in Cotal's own database and passes them to no
+analytics service. It keeps one count per install, UTC day, command and result, without the IP
+address, and deletes counts after 90 days. This repository defines the CLI payload and opt-outs;
+the [privacy page](https://cotal.ai/privacy) and the
+[website API description](https://cotal.ai/openapi.json) define what the intake keeps.
 
 ## Delivery
 
@@ -190,8 +192,8 @@ is one `POST` of JSON, `content-type: application/json`, to `https://cotal.ai/v1
 command hands the events to a short-lived sender as it exits, without waiting for the network.
 The posts share one 1.5 second send deadline, with no retry. Oversized events and failed sends are
 discarded without changing the command's output or exit code.
-The cotal.ai intake accepts at most 30 events per install, command and UTC hour. It answers the
-rest with `429`, and the CLI discards those answers like any failed send.
+The cotal.ai intake accepts at most 300 requests per IP address and minute. It answers the rest
+with `429`, and the CLI discards those answers like any failed send.
 `COTAL_TELEMETRY_URL` points to a self-hosted intake. An invalid value refuses with `USAGE_INVALID`
 when a command would send events, when `cotal telemetry` reports an active level, or when you set
 a sending level without an environment opt-out. `cotal telemetry off` and reports of `off` still
