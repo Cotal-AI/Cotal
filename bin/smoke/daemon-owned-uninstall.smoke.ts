@@ -3,6 +3,10 @@
  * Predicted new checks with the recording Linux supervisor (<home> is the private default daemon home):
  * ROW uninstall dry run | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | absent home: would-remove
  * ROW real uninstall | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | files: unchanged | intact home: removed | native calls: stop and disable
+ * ROW parked receipt, --dry-run | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: would-remove | receipt: restored
+ * ROW parked receipt, --yes | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: removed | receipt: removed
+ * In the two parked rows the home is a link to an intact installed home whose receipt an interrupted startup recovery left at
+ * service-startup-recovery.json. The control puts that same folder at the home, and uninstall restores the parked receipt there.
  * R1: default `daemon uninstall --dry-run` reaches planUninstall → recordedUnit → recoveredLinuxUnit without homeRead.
  * The receipt and retained Node were moved with the home. A dangling link at show-environment (install.ts:443) makes
  * verifyLinuxServiceNode's realpath fail ENOENT, then install-service-node.ts:244 detects the link. At fb72fdd5 the catch
@@ -10,15 +14,17 @@
  * with no native writes and the unit and saved receipt intact. Control: absent home without a swap, would-remove.
  * R2 and R3 run `daemon uninstall --yes` with the home and its retained Node intact, and only the receipt removed.
  * With no saved receipt, both the plan and the locked read recover the unit; recordedUnit marks it recovered.
- * R2 swaps the home for a link to a 0755 marker directory at systemctl show (install.ts:455), only after the lock exists. At fb72fdd5
- * stopAndDeregister stops the unit, chmods the target to 0700, then refuses DIR_SYMLINK (:1248–1251). With a fresh read
- * it refuses symlink CONFLICT before stop or chmod. Target, marker, link and unit stay intact.
+ * R2 swaps the home for a link to a 0755 marker directory at recoveredLinuxUnit's systemctl show, only after the lock exists. At
+ * fb72fdd5 stopAndDeregister stops the unit, chmods the target to 0700, then refuses DIR_SYMLINK (:1248–1251). With a check after
+ * that show it refuses symlink CONFLICT before stop or chmod. Target, its one marker file, link and unit stay intact.
  * R3 installs the same link at systemctl stop, after the fresh read. At fb72fdd5 the result is the same late refusal
  * and chmod as R2. With the fix the stop still happens; hardenHome's O_NOFOLLOW open rejects the replacement link.
  * Uninstall reports OPERATION_UNKNOWN: the service was told to stop, then <home> changed; uninstall did not continue
  * and the unit file was kept. No chmod or disable follows; the unit stays intact.
  * R2 and R3 each control with the same receipt-less home without the swap: removed, stop and disable recorded.
- * Check total: 17 (12 existing PASS lines, 2 existing ROW lines and 3 race ROW lines).
+ * R4 is R1 with the dangling link made at systemctl show instead, after the unit's source was verified. `--dry-run` refuses symlink
+ * CONFLICT with no native writes. Control: absent home without a swap, would-remove.
+ * Check total: 20 (12 existing PASS lines, 2 existing ROW lines, 2 parked receipt ROW lines and 4 race ROW lines).
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
