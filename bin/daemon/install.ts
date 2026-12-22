@@ -36,7 +36,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, changedHome, checkRecordedInstallHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, checkRecordedInstallHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -1250,8 +1250,13 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
   if (recovered) {
     const home = refuseHome(paths.state, snapshotHome(paths.state));
     submitSystemdUnitControl("stop", plan.unit);
-    const hardened = hardenHome(paths.state, home);
-    if (!hardened) throw changedHome(paths.state);
+    const unconfirmedHome = (cause?: unknown) => new CommandFailure("unknown", "OPERATION_UNKNOWN",
+      `the service was told to stop, then ${paths.state} changed; uninstall did not continue and the unit file was kept`,
+      { remedy: uninstallUnconfirmedRemedy(daemonHome), ...(cause === undefined ? {} : { cause }) });
+    let hardened;
+    try { hardened = hardenHome(paths.state, home); }
+    catch (error) { throw unconfirmedHome(error); }
+    if (!hardened) throw unconfirmedHome();
     closeSync(hardened.fd);
   }
   checkDir(paths.state);
