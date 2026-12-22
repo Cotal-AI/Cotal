@@ -576,14 +576,16 @@ try {
     check("C5 control: with the daemon answering, the same call returns an empty unverified list and closes the connection",
       upResult.unverified.length === 0 && upResult.cut === held && await gone(survivor));
 
-    await (await seat("cut_six")).dial();
-    const unread = await recorded();
+    const unread = await (await seat("cut_six")).dial();
+    const unreadPair = pairOf(unread);
     const failing = run({ onList: async (evictions) => { if (evictions > 0) throw new Error("fixture: records unreadable"); } });
     const failingResult = await failing.done;
-    const requests = failing.events.filter((e) => e.name === "evict").length;
-    check("C8 when the records cannot be read again every pair is unverified and no verifying request is sent",
-      failingResult.cut === 0 && left(failingResult).length === unread && failingResult.unverified.every((group) => group.reply === undefined) && requests > 0 &&
-      requests === up.events.filter((e) => e.name === "evict").length / 2 + 1 && failing.lines.some((line) => line.includes("could not be read again")));
+    const sent = failing.events.filter((e) => e.name === "evict");
+    check("C8 when the records cannot be read again every pair is unverified: the bound, the lists and the first requests come before the failing read, and no request follows it",
+      /^bound,(list,)+(evict,)+list$/.test(failing.events.map((e) => e.name).join()) && failingResult.cut === 0 &&
+      failingResult.unverified.length === sent.length && left(failingResult).length === sent.reduce((n, e) => n + e.pairs!, 0) &&
+      left(failingResult).some((p) => p.serverId === unreadPair.serverId && p.cid === unreadPair.cid) &&
+      failingResult.unverified.every((group) => group.reply === undefined) && failing.lines.some((line) => line.includes("could not be read again")));
 
     const late = await seat("cut_seven");
     const pair = [await late.dial(), await late.dial()];
