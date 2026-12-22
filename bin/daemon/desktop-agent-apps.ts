@@ -7,6 +7,7 @@ import type { Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
@@ -411,8 +412,29 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
   let downloadError = "";
   download.stderr.on("data", (chunk: Buffer) => { downloadError = shownLine(chunk.toString("utf8")) || downloadError; });
   const downloaded = new Promise<number | null>(resolve => { download.once("error", () => resolve(-1)); download.once("close", resolve); });
-  const ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
-  const code = await downloaded;
+  const waitForDownload = async () => {
+    const timer = new AbortController();
+    try { return await Promise.race([downloaded, delay(OUTPUT_GRACE_MS, undefined, { signal: timer.signal })]); }
+    finally { timer.abort(); }
+  };
+  let code: number | null | undefined;
+  let ran: Ran;
+  try {
+    ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
+  } finally {
+    // Curl runs outside the installer's process group, so stopping the shell does not stop the download.
+    code = await waitForDownload();
+    if (code === undefined) {
+      download.kill("SIGKILL");
+      code = await waitForDownload();
+      if (code === undefined) {
+        download.stdout.destroy();
+        download.stderr.destroy();
+        download.unref();
+      }
+    }
+  }
+  if (ran.timedOut || ran.cancelled) return ran;
   if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
   return ran;
 }
