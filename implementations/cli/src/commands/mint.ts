@@ -51,8 +51,6 @@ interface ProvisionedMintArgs {
   name: string;
   allowSubscribe?: string[];
   allowPublish?: string[];
-  denySubscribe?: string[];
-  denyPublish?: string[];
   role?: string;
   subscribe?: string[];
   readsExistingCredential: boolean;
@@ -60,6 +58,17 @@ interface ProvisionedMintArgs {
   onRetired(): void;
   onProvisioning(): void;
   onProvisioned(): void;
+}
+
+type NativePermissionRows = { pub?: { deny?: string[] }; sub?: { deny?: string[] } };
+
+function missingDenyRows(source: NativePermissionRows, minted: NativePermissionRows): { pub: string[]; sub: string[] } {
+  const rows = (value: unknown) => Array.isArray(value) ? value.filter((row): row is string => typeof row === "string") : [];
+  const absent = (kind: "pub" | "sub") => {
+    const target = new Set(rows(minted[kind]?.deny));
+    return [...new Set(rows(source[kind]?.deny))].filter((row) => !target.has(row));
+  };
+  return { pub: absent("pub"), sub: absent("sub") };
 }
 
 function replaceable(standing: string, name: string, target: object, revocations: Readonly<Record<string, number>>): Replaced {
@@ -169,6 +178,7 @@ async function issueProvisionedMint(args: ProvisionedMintArgs): Promise<string> 
     provisionOptions = { ...args.options, allowSubscribe, pluginChannelsEnabled };
     return mintCreds(args.auth, args.identity, args.profile, provisionOptions);
   });
+  if (args.identitySource !== undefined) assertIdentityDenyCarry(args.identitySource, creds, { space: args.target.space, name: args.name });
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   if (args.identitySource !== undefined)
     await retireMintReadAcl(args.target, args.auth, args.identity.id, args.identitySource, args.name,
@@ -177,6 +187,14 @@ async function issueProvisionedMint(args: ProvisionedMintArgs): Promise<string> 
   await provisionForMint(args.auth, args.identity, provisionOptions, args.target, args.onProvisioning, args.onProvisioned);
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   return creds;
+}
+
+function assertIdentityDenyCarry(source: string, minted: string, target: object): void {
+  const missing = missingDenyRows(credsClaims(source).nats ?? {}, credsClaims(minted).nats ?? {});
+  if (!missing.pub.length && !missing.sub.length) return;
+  throw new CommandFailure("refused", "UNSUPPORTED", "--identity holds native deny rows that the new credential would not hold; no credential was written", {
+    target: { ...target, missingDenyRows: missing }, remedy: "keep the source credential, or have the owner mint a new credential from reviewed explicit grants without --identity",
+  });
 }
 
 /** Native static profiles only. Labels, files and broker provisioning share one resolved authority. */
@@ -214,10 +232,6 @@ export async function mint(args: ParsedArgs): Promise<void> {
       if (carried?.hasPluginRow)
         throw new CommandFailure("refused", "UNSUPPORTED", "--identity holds plugin-channel rows, which this release does not decode for credential carry; no credential was written", {
           target: { ...target, identity: identity.id }, remedy: "keep the source credential, or mint a new credential from explicit grants without --identity",
-        });
-      if (carried?.hasDenyRow)
-        throw new CommandFailure("refused", "UNSUPPORTED", "--identity holds native deny rows, which this release does not carry into a new credential; no credential was written", {
-          target: { ...target, identity: identity.id }, remedy: "keep the source credential, or have the owner mint a new credential from reviewed explicit grants without --identity",
         });
       // A credential signed now would postdate the revocation, so the broker would accept the key again.
       const revokedAt = accountRevocations(auth.account.jwt)[identity.id];
@@ -326,7 +340,10 @@ export async function mint(args: ParsedArgs): Promise<void> {
             : new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${error.message}; no credential or broker footprint was minted`, { target, remedy: "restore the broker connection, then retry the mint", cause: error });
         throw error;
       }
-    } else creds = await mintCreds(auth, identity, profile, options);
+    } else {
+      creds = await mintCreds(auth, identity, profile, options);
+      if (identitySource !== undefined) assertIdentityDenyCarry(identitySource, creds, target);
+    }
     const claims = credsClaims(creds);
     publicationStarted = true;
     if (values.out !== undefined) {

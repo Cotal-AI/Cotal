@@ -449,19 +449,35 @@ try {
 
     const denyIdentitySource = join(dir, "deny-identity-source.creds");
     writeFileSync(denyIdentitySource, await mintCreds(auth, newIdentity(), "agent", {
-      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["team.>"], denySubscribe: ["team.private"],
+      lifecycleUid: mintLifecycleUid(), allowPublish: ["team.>"], denyPublish: ["team.private"],
     }), { mode: 0o600 });
     const denyIdentityBefore = readFileSync(denyIdentitySource), denyIdentityOut = join(dir, "deny-identity-out.creds");
     const denyIdentity = cli("auth", "mint", "deny_identity_refusal", "--space", space, "--identity", denyIdentitySource,
       "--out", denyIdentityOut, "--json");
     const denyIdentityCode = await denyIdentity.exited, denyIdentityText = denyIdentity.output(), denyIdentityEnvelope = jsonEnvelope(denyIdentityText);
-    check("native-deny identity carry refuses before file-only publication",
+    check("extra publish deny identity carry refuses before file-only publication",
       denyIdentityCode === 2 && denyIdentityEnvelope.outcome === "refused" && denyIdentityEnvelope.error?.code === "UNSUPPORTED"
         && denyIdentityEnvelope.changed === undefined && !existsSync(denyIdentityOut) && readFileSync(denyIdentitySource).equals(denyIdentityBefore)
-        && denyIdentityText.includes("--identity holds native deny rows") && !denyIdentityText.includes('"kind":"credential-minted"'),
+        && denyIdentityText.includes("--identity holds native deny rows that the new credential would not hold") && !denyIdentityText.includes('"kind":"credential-minted"'),
       cellDetail(denyIdentityText, { exit: denyIdentityCode, outcome: denyIdentityEnvelope.outcome, code: denyIdentityEnvelope.error?.code,
         changed: denyIdentityEnvelope.changed ?? "absent", outputExists: existsSync(denyIdentityOut), sourceUnchanged: readFileSync(denyIdentitySource).equals(denyIdentityBefore),
         credentialReceipt: denyIdentityText.includes('"kind":"credential-minted"') }));
+
+    const subDenyIdentitySource = join(dir, "sub-deny-identity-source.creds");
+    writeFileSync(subDenyIdentitySource, await mintCreds(auth, newIdentity(), "agent", {
+      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["team.>"], denySubscribe: ["team.private"],
+    }), { mode: 0o600 });
+    const subDenyIdentityOut = join(dir, "sub-deny-identity-out.creds"), subDenyBefore = readFileSync(subDenyIdentitySource);
+    const subDenyIdentity = cli("auth", "mint", "sub_deny_identity_refusal", "--space", space, "--identity", subDenyIdentitySource,
+      "--allow-subscribe", "team.>", "--out", subDenyIdentityOut, "--json");
+    const subDenyCode = await subDenyIdentity.exited, subDenyText = subDenyIdentity.output(), subDenyEnvelope = jsonEnvelope(subDenyText);
+    check("extra subscribe deny identity carry refuses before file-only publication",
+      subDenyCode === 2 && subDenyEnvelope.outcome === "refused" && subDenyEnvelope.error?.code === "UNSUPPORTED"
+        && subDenyEnvelope.changed === undefined && !existsSync(subDenyIdentityOut) && readFileSync(subDenyIdentitySource).equals(subDenyBefore)
+        && subDenyText.includes("--identity holds native deny rows that the new credential would not hold") && !subDenyText.includes('"kind":"credential-minted"'),
+      cellDetail(subDenyText, { exit: subDenyCode, outcome: subDenyEnvelope.outcome, code: subDenyEnvelope.error?.code,
+        changed: subDenyEnvelope.changed ?? "absent", outputExists: existsSync(subDenyIdentityOut), sourceUnchanged: readFileSync(subDenyIdentitySource).equals(subDenyBefore),
+        credentialReceipt: subDenyText.includes('"kind":"credential-minted"') }));
 
     const ordinaryIdentitySource = join(dir, "ordinary-identity-source.creds");
     writeFileSync(ordinaryIdentitySource, await mintCreds(auth, newIdentity(), "agent", {

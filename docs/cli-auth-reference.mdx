@@ -99,7 +99,8 @@ Provisioning and endpoint discovery still require the selected broker. `auth min
 the protected plugin channel state on its provisioner connection before it mints the credential.
 If that read fails, it writes no credential or broker footprint. In this release, standalone endpoint
 caller issuance refuses before writing when plugin channels are on. A file-only mint does not read
-that state. Plugin-channel rows refuse credential carry and replacement; native deny rows refuse carry.
+that state. Plugin-channel rows refuse credential carry and replacement. Carry refuses when the
+source denies a native subject that the new credential would not deny in the same direction.
 
 A label takes letters, digits and `_`, since `-` separates the parts of a principal's name. `--role`
 takes letters, digits, `_` and `-`. A label or role with any other character, or an empty one,
@@ -122,7 +123,7 @@ These persona refusals leave the `--out` directory tree unchanged. With
 `--identity` naming an allow-only agent credential this space issued, the new credential keeps that
 credential's ordinary read channels, post channels and role in place of the persona's, and each flag
 still replaces its own grant. The mint refuses before output publication when the source holds a
-plugin-channel row or native deny row. A provisioned mint also refuses an existing credential while
+plugin-channel row or would lose a native deny row. A provisioned mint also refuses an existing credential while
 plugin channels are on. A mint from persona or explicit flags writes channels on the current rail.
 The receipt lists the grants as May read, May post and Role, marking those
 carried from `--identity`; JSON has them under `result.grants`, with `fromIdentity` naming the

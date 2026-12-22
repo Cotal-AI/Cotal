@@ -45,7 +45,6 @@ export interface AgentGrantSummary {
  *  unsupported without a routing-aware credential reader. */
 export interface AgentGrants extends AgentGrantSummary {
   hasPluginRow: boolean;
-  hasDenyRow: boolean;
 }
 
 /** An agent credential's chat grants and the rows this release refuses to reinterpret. */
@@ -74,7 +73,6 @@ export function agentGrants(nats: { pub?: { allow?: string[]; deny?: string[] };
     post: channels("pub", true),
     role: role && /^[A-Za-z0-9_-]+$/.test(role) ? role : null,
     hasPluginRow: rows.some((row) => parseSubject(row)?.kind === PLUGIN_CHANNEL_ROOT),
-    hasDenyRow: permissions.some((permission) => allowed(permission?.deny).length > 0),
   };
 }
 
