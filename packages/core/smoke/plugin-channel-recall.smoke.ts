@@ -250,7 +250,7 @@ try {
 
   console.log("\nG. a row the read fetches and does not return");
 
-  // The cap goes high again, so nothing is removed until the last cell of this section.
+  // The cap goes high again, so nothing is removed until G4.
   await setHistoryLimit(jsm, space, "plugin-history", { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 100 },
     { maxAgeMs: 30 * 24 * 60 * 60 * 1000, perSubject: 1 });
   const save = async (text: string): Promise<number> => (await writer.multicastWithAck(text, { channel })).seq;
