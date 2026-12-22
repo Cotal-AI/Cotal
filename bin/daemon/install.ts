@@ -466,7 +466,7 @@ function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: st
     throw new CommandFailure("refused", "CONFLICT", "the surviving daemon unit is modified, overridden or not loaded from this installation's exact source; nothing was changed");
   try { assertSystemdSource(rendered.unitPath, rendered.sha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed during inspection; no service record was restored"); }
-  // The home may have become a link while systemctl answered, and a caller writes the record this returns into it.
+  // The home may have become a link while systemctl answered.
   if (homeRead === undefined) recoveryHomeAbsent(state);
   return { v: 1, mechanism: "systemd-user", unit: rendered.unit, unitPath: rendered.unitPath, unitSha256: rendered.sha256, installedAt: lstatSync(rendered.unitPath).birthtime.toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}) };
 }
@@ -492,8 +492,6 @@ export function restoreServiceReceipt(paths: DaemonPaths, home: string | undefin
 
 /** The recorded unit, refused unless this OS runs its mechanism and its source and job are unchanged. */
 export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
-  // The repair check below can move a parked receipt inside the home, so a link there is refused first.
-  if (recover && process.platform === "linux") recoveryHomeAbsent(paths.state);
   if (repairing !== true) assertNoServiceRepair(paths, undefined, repairing);
   const service = nativeService(run);
   const saved = readReceipt(paths);
