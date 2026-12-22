@@ -13,8 +13,8 @@ import { rotateRootCredential } from "./root-rotation.js";
 import {
   appendRenewalIntent,
   appendRenewalOutcome,
+  readRenewalAudit,
   reconcileRenewalAudit,
-  renewalAuditPending,
   renewalIntent,
   type RootRenewalAuditEntry,
   type RootRenewalReason,
@@ -129,11 +129,11 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
         },
       });
     } catch (error) {
-      if (intent && error instanceof EpEnvelopeError && error.code === "conflict") {
-        const state = await reconcileRenewalAudit(deps.barrierRegistry, args);
-        if (state === "undecided")
-          throw new EpEnvelopeError("unavailable", `root renewal for "${args.owner}/${args.actor}" lost while another intent remains undecided; no root is released`);
-        return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+      if (intent && error instanceof EpEnvelopeError && (error.code === "conflict" || error.code === "failed-precondition")) {
+        // The head write classified this candidate as a definite loser and rotateRootCredential
+        // revoked it. Record that evidence, then take any winner only through the release check.
+        await appendRenewalOutcome(deps.barrierRegistry, args, intent, "lost");
+        return releaseAfterRecoveryLocked(deps, args);
       }
       throw error;
     }
@@ -141,14 +141,18 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
 }
 
 async function releaseAfterRecovery(deps: RenewalDeps, args: InteractiveRootArgs): Promise<string> {
-  const pending = await renewalAuditPending(deps.barrierRegistry, args);
-  if (!pending) return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+  const audit = await readRenewalAudit(deps.barrierRegistry, args);
+  if (!audit || audit.pending.length === 0) return ensureRootCredential(deps.mintRegistry, args, deps.repair);
   return deps.serialize(args.owner, args.actor, async () => {
-    const state = await reconcileRenewalAudit(deps.barrierRegistry, args);
-    if (state === "undecided")
-      throw new EpEnvelopeError("unavailable", `root renewal for "${args.owner}/${args.actor}" has an unfinished intent whose head outcome is undecided; no root is released`);
-    return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+    return releaseAfterRecoveryLocked(deps, args);
   });
+}
+
+async function releaseAfterRecoveryLocked(deps: RenewalDeps, args: InteractiveRootArgs): Promise<string> {
+  const state = await reconcileRenewalAudit(deps.barrierRegistry, args);
+  if (state === "undecided")
+    throw new EpEnvelopeError("unavailable", `root renewal for "${args.owner}/${args.actor}" has an unfinished intent whose head outcome is undecided; no root is released`);
+  return ensureRootCredential(deps.mintRegistry, args, deps.repair);
 }
 
 export { RENEWAL_WINDOW_MS };

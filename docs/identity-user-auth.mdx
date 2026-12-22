@@ -339,8 +339,8 @@ predecessor's endpoint caller grants, mailbox or channel memberships to the succ
 
 Each renewal appends an audit intent with the acting principal, target owner, actor and lifecycle
 UID, time, reason, old and new credential IDs, and a correlation ID. The intent is durable before
-the head moves. A separate outcome records whether the move committed or became unable to become
-current with its history unknown.
+the head moves. A separate outcome records whether the move committed, definitely lost its head
+compare-and-set, or became unable to become current with its history unknown.
 These are separate store revisions, not one atomic write, and an intent alone is not success.
 
 **Despawn tears the lifecycle down, then frees the name.** When you despawn an agent, the manager
