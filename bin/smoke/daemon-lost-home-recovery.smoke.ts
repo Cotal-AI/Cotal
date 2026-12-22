@@ -16,12 +16,12 @@
  *    cell. Set up in this order: a default install, which leaves that unit and its retained Node; then the default home removed;
  *    then recreated empty at mode 0755, owned by this user. `install --dry-run` answers recovered true, and the real install
  *    answers recovered true and writes the receipt. The dry run leaves the home 0755; the real install leaves it 0700, the mode its
- *    own hardening sets once its decision says it goes ahead (install.ts:395, hardenHome, which fchmods 0700 on the descriptor it
+ *    own hardening sets once its decision says it goes ahead (install.ts:422, hardenHome, which fchmods 0700 on the descriptor it
  *    opened for the folder it read). Printed: `ROW an empty default home at 0755 | dry run: recovered | real install: recovered |
  *    receipt: written | mode after the dry run: 755 | mode after the real install: 700`. Its control, in the same cell: the default
  *    home removed and recreated at 0755 holding `kept.txt`. The dry run refuses with CONFLICT and that message: the home is not
  *    lost, so renderRecoveredLinuxUnit's catch (install-service-node.ts) does not tolerate the DIR_WRONG_MODE its check raises, and
- *    recoveredLinuxUnit's catch turns that into CONFLICT (install.ts:511), which the command reports as that CommandFailure
+ *    recoveredLinuxUnit's catch turns that into CONFLICT (install.ts:557), which the command reports as that CommandFailure
  *    (command.ts:1370). The real install refuses the same way, with CONFLICT and that message, from its decision before the lock
  *    and so before any hardening: the home stays 0755, and the receipt stays absent. Printed: `ROW a default home at 0755 holding
  *    kept.txt | dry run: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was
@@ -37,11 +37,11 @@
  *    on Linux, ahead of anything else in either path that reads the home: in the command's install branch (command.ts:531), before
  *    repairMissingInstalledProgram and before the dry run's plan, which decides from that same read, and again in applyInstall's
  *    decision read after the resume, for every caller. The refusal is CONFLICT, names the path and the mode found, and carries its
- *    fix in the CommandFailure remedy field, as the other refusals in install.ts do (install.ts:351), which the JSON envelope
+ *    fix in the CommandFailure remedy field, as the other refusals in install.ts do (install.ts:356), which the JSON envelope
  *    reports as error.remedy; it never changes the mode itself. For a home <path> found at mode <mode>, four octal digits, its
  *    message is `<path> has mode <mode> and this account can't list it; nothing was changed`, and its remedy is the word run, a
  *    space, chmod 700 and <path> as one shell word (shellPath, local-record-source.ts:43) in single backticks (a codeSpan, as at
- *    :351), then `, then rerun`; <path> here needs no quoting. Below, M(<mode>) stands for that message and F for that remedy, both
+ *    :356), then `, then rerun`; <path> here needs no quoting. Below, M(<mode>) stands for that message and F for that remedy, both
  *    with <path> = <root>/home/.cotal/daemon; the printed lines carry them in full. So the first line below, in full, is: ROW an
  *    empty default home at 0100 | dry run: CONFLICT:
  *    <root>/home/.cotal/daemon has mode 0100 and this account can't list it; nothing was changed | remedy: run
@@ -55,9 +55,9 @@
  *        CONFLICT: M(0100) | remedy: F | receipt: absent | mode after the dry run: 100 | mode after the real install: 100`,
  *        and the same with 0300 and the mode 300 after both;
  *      the default home at mode 000, which has no search bit either. Observed at 5791a3db on unchanged code: the dry run was
- *        refused in readReceipt (install.ts:347, whose open fails and install-receipt.ts:33 turns into the unreadable-record
+ *        refused in readReceipt (install.ts:352, whose open fails and install-receipt.ts:33 turns into the unreadable-record
  *        CONFLICT), and the real install in resumeSourceEdit (install-source-edit.ts:36, its read at :18) through
- *        resumeInterruptedServiceChange (install.ts:797 in repairMissingInstalledProgram, reached from command.ts:535). Printed
+ *        resumeInterruptedServiceChange (install.ts:843 in repairMissingInstalledProgram, reached from command.ts:536). Printed
  *        then: `ROW an empty default home at 000 | dry run: CONFLICT: Cotal couldn't read its background service record. |
  *        real install: PERMISSION_DENIED: <root>/home/.cotal/daemon cannot be read by this account (EACCES), so
  *        <root>/home/.cotal/daemon/service-source-edit.json was not read | receipt: absent | mode after the dry run: 0 | mode
@@ -110,7 +110,7 @@
  *    path: run `chmod 700 <root>/plain/daemon`, then rerun`;
  *  - the dry run's catch consults the home's one read, a snapshot it takes when none is given, and acts on its answer, which
  *    the command cannot show, since
- *    recoveredLinuxUnit's catch (install.ts:511) turns every cause into one CONFLICT. A pair, in one cell, through the shipped,
+ *    recoveredLinuxUnit's catch (install.ts:557) turns every cause into one CONFLICT. A pair, in one cell, through the shipped,
  *    exported renderRecoveredLinuxUnit with { dryRun: true } on the empty default home, the default unit present and its Node
  *    gone; only the mode differs. At 0100 it throws DIR_WRONG_MODE: the error its check raised, rethrown because the
  *    read found the home not listable. At 0755, its control, it returns the rendered unit, with no throw: its check
@@ -207,7 +207,7 @@
  *    recovered in both, with the receipt written, or refused in both, with the receipt absent and the home's entries the
  *    same after both as before. The number of rows is asserted as 9:
  *      a directory at service-repair.lock: the dry run refuses with CONFLICT and that message; the real install refuses
- *        before any plan, at acquireLock (install.ts:396), whose owner read refuses a directory there
+ *        before any plan, at acquireLock (install.ts:406), whose owner read refuses a directory there
  *        (packages/core/src/advisory-lock.ts:160-163) with "advisory lock path <home>/service-repair.lock is unreadable
  *        (EISDIR) - remove the stray file or directory there and retry", which the command reports as OPERATION_UNKNOWN
  *        with that message (implementations/cli/src/command.ts:1403, an error that is not a CommandFailure);
@@ -225,7 +225,7 @@
  *        not run in this row: it would wait for the lock and refuse at acquireLock's timeout (advisory-lock.ts:359, the
  *        300 s default, and :370, where it throws), with the home unchanged;
  *      a symlink at service-repair.lock to a path that does not exist: the dry run refuses with CONFLICT and that message,
- *        because inspectLock reads a dangling link as absent; the real install refuses at acquireLock (install.ts:396), where
+ *        because inspectLock reads a dangling link as absent; the real install refuses at acquireLock (install.ts:406), where
  *        refuseDanglingLink (advisory-lock.ts:340-343, called at :330 when the inspection reads absent) throws "advisory lock
  *        path <home>/service-repair.lock is a symbolic link with an unreadable target - remove the stray link there and
  *        retry", which the command reports as OPERATION_UNKNOWN with that message (command.ts:1403); the link stays a
@@ -253,8 +253,8 @@
  *    must judge itself (unreadable, or a dangling link), which hardens and waits at acquireLock as before. It goes ahead
  *    without consulting the home's entries for a recorded install, a fresh one, a surviving unit whose Node is not retained
  *    in this home, or a home holding service-node, whose Node's own check decides under the lock. Under the lock it lists
- *    the hardened descriptor once (install.ts:422), the last read before its own writes, the Node copy (:424), the lifetime
- *    record daemon.lock in the home through restoreLinuxLifetime (:425) and the receipt (:426), after an lstat of the path
+ *    the hardened descriptor once (install.ts:407), the last read before its own writes, the Node copy (:470), the lifetime
+ *    record daemon.lock in the home through restoreLinuxLifetime (:471) and the receipt (:472), after an lstat of the path
  *    against the descriptor's fstat. Where the decision used the entries, the names must be the decision's plus
  *    service-repair.lock; inodes are not compared, since a reclaim replaces a stale lock. It counts the home lost only if
  *    that listing is of the folder it hardened and its single entry is the service-repair.lock this command holds:
@@ -273,7 +273,7 @@
  * A parked receipt and that read, a source reading not exercised here. Startup recovery creates
  * service-startup-recovery.json at one place, startup-recovery.ts:547, `renameSync(receipt, parked)`, under
  * service-repair.lock taken at :534. Its two put-backs, :474 and :571, only rename an existing parked file back to the
- * receipt. The real install holds that lock from before :422 to after :426, so at :422 a parked receipt is either in the
+ * receipt. The real install holds that lock from before :407 to after :472, so at :407 a parked receipt is either in the
  * home, where it is an entry and is refused, or does not exist.
  * Not run here: a FIFO at the lock path.
  */

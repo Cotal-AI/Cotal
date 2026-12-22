@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { inspectLock, type HeldLock, type LockInspection } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace";
+import { inspectLock, type HeldLock } from "@cotal-ai/core";
+import { codeSpan, CommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
 import type { DaemonPaths } from "./endpoint.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
 import type { UnitReceipt } from "./install.js";
@@ -12,106 +12,153 @@ export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   if (isLinuxServiceNode(state, node)) retainLinuxServiceNode(state, node);
 }
 
-/** Which plan reads the home: the real install with the lock it holds and the folder it hardened, or the dry run with none. */
-export type HomeRead = HeldRead | { readonly dryRun: true };
-/** The real install's read: the lock it holds, and the identity of the folder it hardened before taking it. */
-export type HeldRead = { readonly held: HeldLock; readonly identity: HomeIdentity };
-/** A folder's device and inode, from lstat. */
+/** Which plan reads the home: the real install with the lock it holds and its listing under it, or the dry run, with the
+ *  command's read of the home when it has one. */
+export type HomeRead = HeldRead | { readonly dryRun: true; readonly snapshot?: HomeSnapshot };
+/** The real install's read under its lock: the lock it holds, the identity of the folder it hardened, and that folder's one
+ *  listing, taken through the hardened descriptor. */
+export type HeldRead = { readonly held: HeldLock; readonly identity: HomeIdentity; readonly entries: readonly string[] };
+/** A folder's device and inode. */
 export type HomeIdentity = { readonly dev: bigint; readonly ino: bigint };
-/** The home as readHomeAsFound read it: absent, or a directory this account can list, with its identity. */
-export type HomeAsFound = { readonly kind: "absent" } | ({ readonly kind: "listable" } & HomeIdentity);
+/** The daemon home as one read found it. A directory this account owns and can list carries its identity, its mode and its
+ *  entries, listed once through a descriptor opened without following a link. */
+export type HomeSnapshot =
+  | { readonly kind: "absent" }
+  | { readonly kind: "symlink" }
+  | { readonly kind: "not-directory" }
+  | { readonly kind: "foreign"; readonly uid: number }
+  | { readonly kind: "not-listable"; readonly mode: number }
+  | ({ readonly kind: "dir"; readonly mode: number; readonly entries: readonly string[] } & HomeIdentity);
+/** A snapshot refuseHome let through. */
+export type UsableHome = Extract<HomeSnapshot, { kind: "absent" | "dir" }>;
+/** The folder hardenHome set to 0700: its descriptor, kept open for the check under the lock, its identity, and the mode it
+ *  was found at, or undefined for a folder it created. */
+export type HardenedHome = { readonly fd: number; readonly found: number | undefined } & HomeIdentity;
 
-/** Whether this user can list `state` as it is now: EACCES or EPERM is "not-listable", ENOENT is "absent", and any other
- *  error is thrown as it is. */
-export function listedAsFound(state: string): "listable" | "not-listable" | "absent" {
-  try { readdirSync(state); return "listable"; }
+const DIRECTORY_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+const LOCK = "service-repair.lock";
+const four = (mode: number) => mode.toString(8).padStart(4, "0");
+const same = (a: HomeIdentity, b: HomeIdentity) => a.dev === b.dev && a.ino === b.ino;
+export const changedHome = (state: string) => new CommandFailure("refused", "CONFLICT", `${state} changed after it was read; nothing was changed`);
+
+/** Read the daemon home once: lstat without following a link and, for a directory this account owns, open it without
+ *  following a link, check the descriptor is that directory, and list it once through the descriptor. */
+export function snapshotHome(state: string): HomeSnapshot {
+  const st = lstatSync(state, { bigint: true, throwIfNoEntry: false });
+  if (!st) return { kind: "absent" };
+  if (st.isSymbolicLink()) return { kind: "symlink" };
+  if (!st.isDirectory()) return { kind: "not-directory" };
+  if (st.uid !== BigInt(process.geteuid!())) return { kind: "foreign", uid: Number(st.uid) };
+  const mode = Number(st.mode & 0o777n);
+  let fd: number;
+  try { fd = openSync(state, DIRECTORY_FLAGS); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EACCES" || code === "EPERM") return "not-listable";
-    if (code === "ENOENT") return "absent";
-    throw error;
+    if (code === "EACCES" || code === "EPERM") return { kind: "not-listable", mode };
+    throw changedHome(state);
   }
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!same(opened, st)) throw changedHome(state);
+    return { kind: "dir", dev: st.dev, ino: st.ino, mode, entries: readdirSync(`/proc/self/fd/${fd}`).sort() };
+  } finally { closeSync(fd); }
 }
 
 /** The refusal for a daemon home this account cannot list. It names the path and the mode found, and never changes it. */
 export function unlistableHome(state: string, mode: number): CommandFailure {
-  return new CommandFailure("refused", "CONFLICT", `${state} has mode ${mode.toString(8).padStart(4, "0")} and this account can't list it; nothing was changed`, {
-    remedy: `run ${codeSpan(`chmod 700 ${state}`)}, then rerun`,
+  return new CommandFailure("refused", "CONFLICT", `${state} has mode ${four(mode)} and this account can't list it; nothing was changed`, {
+    remedy: `run ${codeSpan(`chmod 700 ${shellPath(state)}`)}, then rerun`,
   });
 }
 
-const changedHome = (state: string) => new CommandFailure("refused", "CONFLICT", `${state} changed after it was read; nothing was changed`);
-
-/** Read the daemon home as found, before anything changes it: absent, or a directory this account can list, with its
- *  identity. A symlink or anything that is not a directory is refused, and so is a directory it cannot list, with
- *  unlistableHome's refusal. */
-export function readHomeAsFound(state: string): HomeAsFound {
-  const st = lstatSync(state, { bigint: true, throwIfNoEntry: false });
-  if (!st) return { kind: "absent" };
-  if (st.isSymbolicLink()) throw new CommandFailure("refused", "CONFLICT", `${state} is a symbolic link, not a daemon folder; nothing was changed`);
-  if (!st.isDirectory()) throw new CommandFailure("refused", "CONFLICT", `${state} exists and is not a directory; nothing was changed`);
-  const found = listedAsFound(state);
-  if (found === "not-listable") throw unlistableHome(state, Number(st.mode & 0o777n));
-  if (found === "absent") throw changedHome(state);
-  return { kind: "listable", dev: st.dev, ino: st.ino };
+/** Refuse, before any change, a home that is a symbolic link, not a directory, owned by another account, or one this account
+ *  cannot list. */
+export function refuseHome(state: string, snapshot: HomeSnapshot): UsableHome {
+  if (snapshot.kind === "symlink") throw new CommandFailure("refused", "CONFLICT", `${state} is a symbolic link, not a daemon folder; nothing was changed`);
+  if (snapshot.kind === "not-directory") throw new CommandFailure("refused", "CONFLICT", `${state} exists and is not a directory; nothing was changed`);
+  if (snapshot.kind === "foreign") throw new CommandFailure("refused", "CONFLICT", `${state} is owned by uid ${snapshot.uid}, not this account (uid ${process.geteuid!()}); nothing was changed`);
+  if (snapshot.kind === "not-listable") throw unlistableHome(state, snapshot.mode);
+  return snapshot;
 }
 
-/** Set the folder readHomeAsFound read to 0700, through a descriptor opened without following a link, and only if it is
- *  still that folder; a home read absent is created first, its parents as mkSecretDir creates them and the leaf without
- *  recursion, read again if another process created it first. Returns the identity of the folder it hardened. */
-export function hardenHomeAsRead(state: string, read: HomeAsFound): HomeIdentity {
-  let identity: HomeIdentity;
-  if (read.kind === "absent") {
+/** Whether two reads of the home found the same folder, or both found none. */
+export function sameHome(a: UsableHome, b: UsableHome): boolean {
+  return a.kind === "absent" ? b.kind === "absent" : b.kind === "dir" && same(a, b);
+}
+
+/** Set the folder a snapshot read to 0700, through a descriptor opened without following a link, only while that descriptor
+ *  and an lstat of the path both still name it. A home read absent is created: its parents as mkSecretDir creates them and
+ *  the leaf without recursion, then opened and checked the same way. Undefined when another process created it first. */
+export function hardenHome(state: string, snapshot: UsableHome): HardenedHome | undefined {
+  let expected: HomeIdentity, found: number | undefined;
+  if (snapshot.kind === "absent") {
     mkdirSync(dirname(state), { recursive: true, mode: 0o700 });
     try { mkdirSync(state, { mode: 0o700 }); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const again = readHomeAsFound(state);
-      if (again.kind === "absent") throw changedHome(state);
-      return hardenHomeAsRead(state, again);
-    }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return undefined; throw error; }
     const created = lstatSync(state, { bigint: true });
     if (!created.isDirectory()) throw changedHome(state);
-    identity = { dev: created.dev, ino: created.ino };
-  } else identity = { dev: read.dev, ino: read.ino };
+    expected = created;
+  } else { expected = snapshot; found = snapshot.mode; }
   let fd: number;
-  try { fd = openSync(state, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); }
+  try { fd = openSync(state, DIRECTORY_FLAGS); }
   catch { throw changedHome(state); }
   try {
-    const st = fstatSync(fd, { bigint: true });
-    if (st.dev !== identity.dev || st.ino !== identity.ino) throw changedHome(state);
+    const opened = fstatSync(fd, { bigint: true }), named = lstatSync(state, { bigint: true, throwIfNoEntry: false });
+    if (!same(opened, expected) || !named || !same(named, opened)) throw changedHome(state);
     fchmodSync(fd, 0o700);
-  } finally { closeSync(fd); }
-  return identity;
+  } catch (error) { closeSync(fd); throw error; }
+  return { fd, dev: expected.dev, ino: expected.ino, found };
 }
 
-/** Whether the daemon home, read now, holds nothing but its lock. A home its owner cannot list now is not. For the real
- *  install, the folder at the path must be the one it hardened, by identity, and its single entry the held lock, which
- *  inspectLock reads active with the held nonce. In the dry run it may be absent or empty, or its single entry the lock, which
- *  inspectLock reads stale; a lock a live process holds is not, since the real install could not take it. An entry
- *  inspectLock reads absent, or an inspectLock that throws, is not either. */
-function homeLost(state: string, read: HomeRead): boolean {
+/** A refusal raised after hardenHome: once it changed the mode it found, the refusal says so, and never that nothing was
+ *  changed. The one place that text is decided. */
+export function afterHardening(state: string, hardened: HardenedHome, error: unknown): unknown {
+  if (hardened.found === undefined || hardened.found === 0o700 || !(error instanceof CommandFailure)) return error;
+  if (error.message.includes("mode was set to 0700")) return error;
+  return new CommandFailure(error.outcome, error.code, `${state} was read at mode ${four(hardened.found)} and its mode was set to 0700; ${error.message.replace(/;\s*nothing was changed\.?$/i, "")}`,
+    { ...(error.remedy === undefined ? {} : { remedy: error.remedy }), ...(error.native === undefined ? {} : { native: error.native }) });
+}
+
+/** The check under the lock: an lstat of the path and the hardened descriptor must still name the folder hardened, and,
+ *  where the decision used the home's entries, the descriptor's one listing must hold those names and the lock. */
+export function heldHome(state: string, hardened: HardenedHome, held: HeldLock, decided: readonly string[] | undefined): HeldRead {
+  const named = lstatSync(state, { bigint: true, throwIfNoEntry: false }), opened = fstatSync(hardened.fd, { bigint: true });
+  if (!named || !same(named, opened) || !same(opened, hardened)) {
+    if (hardened.found !== undefined && hardened.found !== 0o700)
+      throw new CommandFailure("refused", "CONFLICT", `${state} changed after it was read: the folder read there was moved or replaced after its mode was set to 0700`);
+    throw changedHome(state);
+  }
+  const entries = readdirSync(`/proc/self/fd/${hardened.fd}`).sort();
+  if (decided !== undefined && JSON.stringify(entries) !== JSON.stringify([...new Set([...decided, LOCK])].sort()))
+    throw afterHardening(state, hardened, changedHome(state));
+  return { held, identity: { dev: hardened.dev, ino: hardened.ino }, entries };
+}
+
+/** The one rule for a home whose retained Node is missing. In the dry run it is lost when absent, empty, or holding only a
+ *  lock inspectLock reads stale, and busy when that lone lock is held by a live process or is one the lock must judge
+ *  itself; with the held lock, lost only when its listing under the lock is that lock alone, held with this nonce. Anything
+ *  else is state. */
+export function classifyHome(state: string, read: HomeRead): "lost" | "busy" | "state" {
   if ("held" in read) {
     const now = lstatSync(state, { bigint: true, throwIfNoEntry: false });
-    if (!now || now.dev !== read.identity.dev || now.ino !== read.identity.ino) return false;
+    if (!now || !same(now, read.identity) || read.entries.length !== 1 || read.entries[0] !== LOCK) return "state";
+    try { const lock = inspectLock(join(state, LOCK)); return lock.state === "active" && lock.owner.nonce === read.held.nonce ? "lost" : "state"; }
+    catch { return "state"; }
   }
-  const found = listedAsFound(state);
-  if (found === "absent") return "dryRun" in read;
-  if (found === "not-listable") return false;
-  const entries = readdirSync(state);
-  if (entries.length === 0) return "dryRun" in read;
-  if (entries.length !== 1 || entries[0] !== "service-repair.lock") return false;
-  let lock: LockInspection;
-  try { lock = inspectLock(join(state, "service-repair.lock")); } catch { return false; }
-  if ("held" in read) return lock.state === "active" && lock.owner.nonce === read.held.nonce;
-  return lock.state === "stale";
+  const snapshot = read.snapshot ?? snapshotHome(state);
+  if (snapshot.kind === "absent") return "lost";
+  if (snapshot.kind !== "dir") return "state";
+  if (snapshot.entries.length === 0) return "lost";
+  if (snapshot.entries.length !== 1 || snapshot.entries[0] !== LOCK) return "state";
+  try { return inspectLock(join(state, LOCK)).state === "stale" ? "lost" : "busy"; }
+  catch { return "busy"; }
 }
 
 /** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`homeRead`), it is also
- *  tolerated when the home holds nothing but its lock, as homeLost reads it; any other entry is state, and it is refused.
- *  In the dry run, a home homeLost counts lost whose only fault is a mode that still lets its owner list it as found, which
- *  checkDir refuses as DIR_WRONG_MODE after
- *  its symlink, type and owner checks, is tolerated too: the real install's hardening sets that mode to 0700 before its plan.
+ *  tolerated when classifyHome counts the home lost, from the dry run's one read or the real install's listing under its
+ *  lock; any other entry is state, and it is refused. In the dry run, a lost home whose only fault is a mode that still lets
+ *  its owner list it, which checkDir refuses as DIR_WRONG_MODE after its symlink, type and owner checks, is tolerated too:
+ *  the real install's hardening sets that mode to 0700 before its plan.
  *  An explicit --daemon-home at that mode is refused earlier, by the command's target() checkDir, so this reaches only the
  *  default home. */
 export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, homeRead?: HomeRead): T {
@@ -125,8 +172,8 @@ export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, ren
     try { verifyLinuxServiceNode(state, retained); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      const lost = () => homeRead !== undefined && homeLost(state, homeRead);
-      if (code === "ENOENT" && (!existsSync(state) || lost())) return rendered;
+      const lost = () => homeRead !== undefined && classifyHome(state, homeRead) === "lost";
+      if (code === "ENOENT" && (homeRead === undefined ? !existsSync(state) : lost())) return rendered;
       if (code === "DIR_WRONG_MODE" && homeRead !== undefined && "dryRun" in homeRead && lost()) return rendered;
       throw error;
     }
