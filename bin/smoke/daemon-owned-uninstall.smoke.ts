@@ -112,11 +112,13 @@ function recoveryRace(race: Race, swap: boolean) {
     for (const dir of [cotal, runtime]) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const native = lostHomeNativeFixture(root, home, account);
     native.defaultUnit(true);
+    const tools = join(root, "race-tools"), event = join(root, "link-made");
+    mkdirSync(tools);
     const env = smokeTelemetryEnv({ ...native.env, HOME: account, COTAL_HOME: cotal, XDG_RUNTIME_DIR: runtime,
       XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"),
-      USER: "probe", LOGNAME: "probe", TMPDIR: root });
-    const invoke = (args: string[], childEnv = env) => {
-      const child = spawnSync(process.execPath, args, { env: childEnv, cwd: root, encoding: "utf8", timeout: 20_000 });
+      USER: "probe", LOGNAME: "probe", TMPDIR: root, PATH: `${tools}:${native.env.PATH}` });
+    const invoke = (args: string[]) => {
+      const child = spawnSync(process.execPath, args, { env, cwd: root, encoding: "utf8", timeout: 20_000 });
       assert.ifError(child.error);
       assert.ok(child.stdout, "fixture did not return JSON");
       return JSON.parse(child.stdout) as { result?: { state: string }; error?: { code: string; message: string } };
@@ -135,8 +137,6 @@ function recoveryRace(race: Race, swap: boolean) {
       chmodSync(destination, 0o755);
       writeFileSync(join(destination, "marker"), "untouched\n");
     }
-    const tools = join(root, "race-tools"), event = join(root, "link-made");
-    mkdirSync(tools);
     const recorder = join(native.env.PATH.split(":")[0]!, "systemctl");
     const trigger = race === "R1" ? "show-environment" : race === "R2" ? "show" : "stop";
     writeFileSync(join(tools, "systemctl"), `#!${process.execPath}
@@ -156,8 +156,7 @@ try { execFileSync(${JSON.stringify(recorder)}, args, { stdio: 'inherit' }); }
 catch (error) { process.exit(error.status ?? 1); }
 `, { mode: 0o700 });
     const before = readFileSync(native.calls, "utf8").length;
-    const racedEnv = { ...env, PATH: `${tools}:${env.PATH}` };
-    const reply = invoke([entry, "daemon", "uninstall", race === "R1" ? "--dry-run" : "--yes", "--json"], racedEnv);
+    const reply = invoke([entry, "daemon", "uninstall", race === "R1" ? "--dry-run" : "--yes", "--json"]);
     const writes = readFileSync(native.calls, "utf8").slice(before).trim().split("\n").filter(Boolean)
       .map(line => (JSON.parse(line) as { operation: string }).operation)
       .filter(op => ["enable-linger", "daemon-reload", "enable", "disable", "start", "stop", "restart"].includes(op));
@@ -178,7 +177,7 @@ catch (error) { process.exit(error.status ?? 1); }
       assert.deepEqual(writes, race === "R3" ? ["stop"] : []);
       return `${reply.error.code}: ${reply.error.message} | native writes: ${writes.join(", ") || "none"} | link and files: unchanged${race === "R1" ? "" : " | target mode: 0755"}`;
     }
-    assert.equal(reply.result?.state, race === "R1" ? "would-remove" : "removed");
+    assert.equal(reply.result?.state, race === "R1" ? "would-remove" : "removed", reply.error?.message);
     if (race === "R1") {
       assert.deepEqual(writes, []);
       assert.deepEqual(readFileSync(unit), unitBytes);
