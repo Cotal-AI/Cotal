@@ -131,6 +131,38 @@ A link already handed out still works until it expires, as for a channel read.
 An accepted attempt keeps its bytes from removal, as a channel attachment does. A sender holds at
 most 64 pending and 4096 open attempts. Channel attachments are unchanged.
 
+### Turns with attachments
+
+The owner gives a turn that carries attachments through the Manager that hosts the seat, with
+`admit-turn` (Manager revision 67). It takes a `requestId` of 16 to 64 characters of
+`[A-Za-z0-9_-]`, the turn's `text` and `images` as the agent's `turn` takes them, and 1 to 16
+attempt ids. The seat holds the turn: it counts toward the seat's queue of 8, `command-state`
+reports it `held`, and the agent does not take it. `admit-turn` answers the turn's `id` and one
+`turn-admit` statement per attempt, in `attempts` order.
+
+The owner presents each statement with `attach-accept` and then calls `release-turn` with the same
+`requestId`. The seat reads each attempt as its recipient. When every attempt is readable, the turn
+moves to `queued` and `release-turn` answers its `id`. When one is not, the turn ends `refused`,
+the seat cancels all of its attempts, and `release-turn` answers `failed-precondition` and
+`not-executed` with the detail `ai.cotal.turn.attempts-unreadable`, which names the attempts the
+seat could not read. When a read does not complete, `release-turn` answers `unavailable`, the turn
+stays held, and a repeat reads again.
+
+A turn still held 15 minutes after the seat took it ends `refused` with the message
+`not released`, and the seat cancels its attempts. Cancelling a held turn with `command-cancel`
+cancels its attempts too. Only `release-turn` makes a held turn runnable.
+
+The Manager and the seat key each operation by the caller's principal, the caller's lifecycle and
+`requestId`. A repeat of either command with the same `requestId` answers the recorded outcome and
+never queues a second turn. A repeat of `admit-turn` with other text, images or attempts is
+refused with `conflict`. Two lifecycles that choose the same `requestId` make two operations and
+two turns.
+
+`admit-turn` is refused with `unimplemented` for a seat that has no admission channel, and with
+`failed-precondition` and `ai.cotal.artifacts.attester-absent` when the Manager holds no
+`turn-admit` key. In this release no runtime gives a seat an admission channel and the Manager
+loads no `turn-admit` key, so `admit-turn` is refused on every seat.
+
 ## How long it lasts
 
 An attachment lasts 14 days. `pin` keeps it until the space is deleted. The uploader or the agent

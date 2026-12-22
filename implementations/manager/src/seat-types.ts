@@ -1,4 +1,4 @@
-import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
+import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, MeshLaunchAgent, PersonaEndpoint, TurnAdmissionPort } from "@cotal-ai/core";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
@@ -274,6 +274,10 @@ export interface ManagedAgent {
   /** The one renewal admitted before terminalization. Retirement drains it before revocation and
    *  cleanup; callers arriving after the latch never join it. */
   staticCredentialRenewal?: Promise<void>;
+  /** The seat's admission channel (SPEC 13.23.3), which `admit-turn` and `release-turn` reach it
+   *  over. Absent when the seat's runtime or connector has none, and both commands then refuse
+   *  `unimplemented`. */
+  admission?: TurnAdmissionPort;
 }
 
 /** Runtime hooks the spawn-as-action serve path injects into {@link Manager.startAgent}.

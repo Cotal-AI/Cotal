@@ -14,6 +14,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
+import { TurnAdmissions, type AdmissionSeat, type AdmitTurnInput, type TurnAdmitSigner } from "./turn-admission.js";
 
 export function participantKey(owner: string, actor: string, uid: string): string {
   return `${owner}.${actor}.${uid}`;
@@ -72,6 +73,9 @@ export interface CommandDispatchDeps {
   stopWindowsSeat: (...args: Parameters<Manager["stopWindowsSeat"]>) => ReturnType<Manager["stopWindowsSeat"]>;
   turnPendingFor: (...args: Parameters<Manager["turnPendingFor"]>) => ReturnType<Manager["turnPendingFor"]>;
   turnTarget: (...args: Parameters<Manager["turnTarget"]>) => ReturnType<Manager["turnTarget"]>;
+  /** This Manager's `turn-admit` key. Absent, or answering undefined, when it holds none, and
+   *  `admit-turn` then refuses with the attester-absent detail. */
+  turnAdmitSigner?: () => TurnAdmitSigner | undefined;
 }
 
 /** Builds the {@link CommandDispatchDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -140,6 +144,12 @@ function spawnArgs(ctx: EpServeContext): Record<string, unknown> {
 /** The typed manager command table, the control admission both doors share, and the admin reach it reads. */
 export class CommandDispatch {
   constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
+
+  private admissions?: TurnAdmissions;
+  /** The `admit-turn` and `release-turn` operation records, made at first use. */
+  private get turnAdmissions(): TurnAdmissions {
+    return this.admissions ??= new TurnAdmissions({ space: this.config.space, signer: () => this.deps.turnAdmitSigner?.(), now: () => Date.now() });
+  }
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -338,6 +348,12 @@ export class CommandDispatch {
       if (!a) throw new EpEnvelopeError("expired", `target ${t.owner}.${t.actor} (lifecycle ${t.lifecycleUid}) is not a live managed agent of this manager`, undefined, "not-executed");
       return a;
     };
+    // The seat a targeted command names, as `admit-turn` signs for it: the target block's principal
+    // and lifecycle, which the serve boundary checked as current.
+    const admissionSeat = (ctx: EpServeContext, a: ManagedAgent): AdmissionSeat => {
+      const t = ctx.request.target!;
+      return { end: { owner: t.owner, actor: t.actor, lifecycleUid: t.lifecycleUid }, ...(a.admission ? { admission: a.admission } : {}), ...(a.terminalizing ? { stopping: true } : {}) };
+    };
     return managerCommandDefs({
       agentApps: (ctx) => this.serveGated(ctx, () => this.serveAgentApps(ctx)),
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
@@ -495,6 +511,20 @@ export class CommandDispatch {
           }
         }
         return this.serveTurnGoal(ctx, target);
+      }),
+      // `admit-turn` and `release-turn` (SPEC 13.23.3): `input`'s authorization, in owner mode only,
+      // then the seat's admission channel.
+      admitTurn: (ctx) => this.serveGated(ctx, async () => {
+        const a = targetAgent(ctx);
+        const denied = await this.authorizeNamed(a, callerOf(ctx), false, ctx.subject.caller);
+        if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+        return this.turnAdmissions.admit(admissionSeat(ctx, a), ctx.subject.caller, args(ctx) as unknown as AdmitTurnInput);
+      }),
+      releaseTurn: (ctx) => this.serveGated(ctx, async () => {
+        const a = targetAgent(ctx);
+        const denied = await this.authorizeNamed(a, callerOf(ctx), false, ctx.subject.caller);
+        if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+        return this.turnAdmissions.release(admissionSeat(ctx, a), ctx.subject.caller, args(ctx).requestId as string);
       }),
       // A personal native lifecycle must opt in explicitly. The command is self-targeted and returns
       // only a finite relay lease. It never inserts a ManagedAgent or grants stop/attach/input custody.

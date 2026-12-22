@@ -29,7 +29,7 @@
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
  *   manager.sessions.read harness-sessions                  (owner-only: a person's interactive view)
- *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
+ *   manager.lifecycle despawn / attach / input / admit-turn / release-turn (owner-mode terminal/interactive)
  *   manager.self     stop                                  (self-mode halt; baseline)
  *   manager.persona  definePersona / removePersona         (privileged-grade; ownership-checked)
  *   manager.chat     chat-session-open / chat-session-retire (operator instruments only; static managers)
@@ -59,8 +59,12 @@ import {
 } from "./manager-run-contract.js";
 import { ATTEMPT_INPUT_SCHEMA, FINALIZE_INPUT_SCHEMA, PRESERVATION_PREPARE_INPUT_SCHEMA, RESUME_INPUT_SCHEMA } from "./maintenance-contract.js";
 import {
+  ADMISSION_REQUEST_ID,
+  ADMIT_TURN_MAX_ATTEMPTS,
   AGENT_COMMAND_ENTRY_SCHEMA,
   AGENT_COMMAND_LIST_MAX,
+  AGENT_TURN_INPUT_SCHEMA,
+  ARTIFACT_TURN_ADMIT_STATEMENT_SCHEMA,
   buildClusterArtifacts,
   buildClusterDocument,
   serviceContractTable,
@@ -576,6 +580,41 @@ const INTERRUPT_OUTPUT_SCHEMA = {
   properties: { name: { type: "string" } },
 } as const;
 
+/** The fields `admit-turn` shares with the agent's `turn`. */
+const AGENT_TURN_FIELDS = AGENT_TURN_INPUT_SCHEMA.properties as Readonly<Record<string, unknown>>;
+const ADMISSION_REQUEST_ID_SCHEMA = { type: "string", pattern: ADMISSION_REQUEST_ID.source } as const;
+const SEAT_TURN_ID_SCHEMA = { type: "string", pattern: "^[a-z2-7]{26}$" } as const;
+/** `admit-turn` input (SPEC 13.23.3, proposed): the caller's `requestId`, the turn's `text` and
+ *  `images` as the agent's `turn` takes them, and 1 to 16 distinct attempt ids from `attach-begin`. */
+const ADMIT_TURN_INPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["requestId", "text", "attempts"],
+  properties: {
+    requestId: ADMISSION_REQUEST_ID_SCHEMA,
+    text: AGENT_TURN_FIELDS["text"],
+    images: AGENT_TURN_FIELDS["images"],
+    attempts: { type: "array", minItems: 1, maxItems: ADMIT_TURN_MAX_ATTEMPTS, uniqueItems: true, items: { type: "string", pattern: "^[A-Za-z0-9_-]{22}$" } },
+  },
+} as const;
+/** `admit-turn` output: the held turn's id in the seat's queue and one `turn-admit` statement per
+ *  attempt, in `attempts` order. A turn the seat had already cancelled carries none. */
+const ADMIT_TURN_OUTPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["id", "statements"],
+  properties: {
+    id: SEAT_TURN_ID_SCHEMA,
+    statements: { type: "array", maxItems: ADMIT_TURN_MAX_ATTEMPTS, items: ARTIFACT_TURN_ADMIT_STATEMENT_SCHEMA },
+  },
+} as const;
+/** `release-turn` input: the `requestId` of the caller's `admit-turn` to the same seat. */
+const RELEASE_TURN_INPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["requestId"],
+  properties: { requestId: ADMISSION_REQUEST_ID_SCHEMA },
+} as const;
+/** `release-turn` output: the turn's id, now `queued` in the seat's queue. */
+const RELEASE_TURN_OUTPUT_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["id"],
+  properties: { id: SEAT_TURN_ID_SCHEMA },
+} as const;
+
 /** `turn-participate`: a native personal connection opts into the existing self turn relay.
  * The caller triple is the requested lifecycle. The manager and its issuing host derive every
  * authority fact and return a finite exact lease. This creates no managed seat and no custody. */
@@ -916,6 +955,10 @@ const ROWS: CommandRow[] = [
   // attach holder can already do), and a seat pulling or yielding ITS OWN turns is `manager.self`
   // at mode self exactly as `stop` is — so no cred anywhere gains a capability it did not have.
   { name: "turn", capability: "manager.lifecycle", input: TURN_INPUT_SCHEMA, output: TURN_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "turn" },
+  // A turn carrying attachments (revision 67): granted as `input` is, in owner mode only, because the
+  // statements it signs are evidence for the caller's own attempts to its own seat.
+  { name: "admit-turn", capability: "manager.lifecycle", input: ADMIT_TURN_INPUT_SCHEMA, output: ADMIT_TURN_OUTPUT_SCHEMA, targeted: true, modes: ["owner"], handler: "admitTurn" },
+  { name: "release-turn", capability: "manager.lifecycle", input: RELEASE_TURN_INPUT_SCHEMA, output: RELEASE_TURN_OUTPUT_SCHEMA, targeted: true, modes: ["owner"], handler: "releaseTurn" },
   { name: "turn-participate", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PARTICIPATE_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnParticipate" },
   { name: "turn-pending", capability: "manager.self", input: VOID_SCHEMA, output: TURN_PENDING_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnPending" },
   { name: "turn-yield", capability: "manager.self", input: TURN_YIELD_INPUT_SCHEMA, output: TURN_YIELD_OUTPUT_SCHEMA, targeted: true, modes: ["self"], handler: "turnYield" },
@@ -1188,9 +1231,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  65 = a `run-status` step row names the agents the step produced or addressed (`agents`). The
  *  journal item schema is closed, so a revision-64 contract rejects a reply that carries it.
  *
- *  66 = `agent-apps` reads installed application versions from the owning service. */
+ *  66 = `agent-apps` reads installed application versions from the owning service.
+ *
+ *  67 = `admit-turn` gives a seat a turn that carries attachments, held until `release-turn` finds
+ *  every attachment readable to the seat. Two new served commands. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 66, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 67, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1260,6 +1306,8 @@ interface ManagerServiceHandlers {
   input(ctx: EpServeContext): unknown | Promise<unknown>;
   interrupt(ctx: EpServeContext): unknown | Promise<unknown>;
   turn(ctx: EpServeContext): unknown | Promise<unknown>;
+  admitTurn(ctx: EpServeContext): unknown | Promise<unknown>;
+  releaseTurn(ctx: EpServeContext): unknown | Promise<unknown>;
   turnParticipate(ctx: EpServeContext): unknown | Promise<unknown>;
   turnPending(ctx: EpServeContext): unknown | Promise<unknown>;
   turnYield(ctx: EpServeContext): unknown | Promise<unknown>;
