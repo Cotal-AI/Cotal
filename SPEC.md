@@ -9239,11 +9239,16 @@ consumes the value and never passes it to the harness as an argument.
 
 ### 13.23 The `artifacts` endpoint
 
-**Contract note.** The names in this section are drafts: the endpoint `artifacts`, its eight
+**Contract note.** The names in this section are drafts: the endpoint `artifacts`, its twelve
 commands, the capability token `artifacts`, the credential profiles `artifact-data` and
 `artifact-sweeper`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
 revision 3, the input `accept`, the value `link`, the reply fields `upload`, `link` and `length`, and
-the refusal messages of the direct path. They may change before they are declared stable.
+the refusal messages of the direct path, and, from revision 4, the commands `attach-begin`,
+`attach-accept`, `attach-cancel` and `attach-state`, the attempt input forms of `fetch-begin` and
+`fetch-chunk`, the part kind `ai.cotal.attachment`, the attester roles `dm-send` and `turn-admit`, the
+statement types `dm-accept` and `turn-admit`, and the refusal details
+`ai.cotal.artifacts.attester-absent` and `ai.cotal.artifacts.request-binding-absent`. They may change
+before they are declared stable.
 
 **Revision 3 (contract note).** Revision 3 adds a direct path for a store that takes bytes itself, so
 that no artifact byte passes through the server or the broker. `put-begin` and `fetch-chunk` gain an
@@ -9254,8 +9259,17 @@ as revision 2, whether or not `accept` is sent. No command is added and no capab
 Revision 2 callers are unchanged on a store without the direct path. On a direct store they are
 refused by name, never served through the server.
 
+**Revision 4 (contract note).** Revision 4 adds an attachment addressed to one peer. A sender opens
+an attempt for bytes it already holds, sends a message that names the attempt, and the attempt
+becomes readable only when a party the space trusts states that it observed the carrier. For the
+`dm` scope that statement is that the broker stored one direct message carrying the attempt. Until
+then the bytes stay unreadable, and the sender's own word never makes them readable. Four commands
+are added. `fetch-begin` and `fetch-chunk` each gain an input alternative, `{attempt}` beside
+`{digest, channel}`, and `fetch-begin` answers `digest` on the attempt form; a caller that sends no
+attempt form sees no difference. Channel attachments behave as before.
+
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
-constant: cluster URN `ai.cotal.artifacts`, revision 3, every input schema closed. Every command is
+constant: cluster URN `ai.cotal.artifacts`, revision 4, every input schema closed. Every command is
 ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
 (`cotal up --serve artifacts`); a daemon not asked serves nothing new.
 
@@ -9264,11 +9278,19 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 | `put-begin` | `{name, mediaType, size, digest, accept?}` | `{uploadId, upload?}` | no |
 | `put-chunk` | `{uploadId, seq, data}` (`data` base64, at most one raw chunk) | `{received}` | no |
 | `put-commit` | `{uploadId}` | `{digest, size}` | no |
-| `fetch-begin` | `{digest, channel}` | `{name, mediaType, size}` | yes |
-| `fetch-chunk` | `{digest, channel, offset, accept?}` | `{data, complete}` or `{link, length, complete}` | yes |
+| `fetch-begin` | `{digest, channel}` or `{attempt}` | `{name, mediaType, size}`, and `digest` on the attempt form | yes |
+| `fetch-chunk` | `{digest, channel, offset, accept?}` or `{attempt, offset, accept?}` | `{data, complete}` or `{link, length, complete}` | yes |
 | `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
 | `pin` | `{digest, channel}` | `{}` | no |
+| `attach-begin` | `{digest, to, scope}` | `{attemptId}` | no |
+| `attach-accept` | `{attemptId, statement}` | `{}` | no |
+| `attach-cancel` | `{attemptId}` | `{}` | yes |
+| `attach-state` | `{attemptIds}` | `{states}` | yes |
+
+The four `attach-*` commands carry the capability token `artifacts` and the capability row
+`artifacts.attach`, as `confirm-attach` does. `attach-accept` is not a repeat-safe command: **Presenting
+again** below defines what a second presentation does. `attach-state` takes 1 to 64 ids.
 
 **Callers.** An agent holds the request rows for these commands only when minted with the capability
 token `artifacts`; no agent's baseline credential carries them, and no grant is made implicitly. A
@@ -9304,6 +9326,182 @@ past its expiry before the server has tombstoned it: its expiry and row stay as 
 server has turned it into an expired tombstone, a confirm while the bytes still exist (a reservation
 from a re-put holds them) is a new attachment with a new 14-day expiry; after the bytes are removed it
 is refused. An attachment lapses 14 days after it is made unless pinned.
+
+**Attachment to one peer.** A publisher MAY address an artifact to one recipient instead of a
+channel. The carrier is an attempt: one artifact, one sender, one recipient, opened before the
+message that names it and readable only after that message is accepted.
+
+An attempt names its two ends as `{owner, actor, lifecycleUid}`. The lifecycle UID is part of the
+end: a later lifecycle of either principal is a different end, and neither acceptance nor any read
+is served while either end is not the current lifecycle of its principal. An attempt id is 128
+random bits in unpadded base64url and carries no meaning.
+
+**The part.** A direct message names an attempt with a part of kind `ai.cotal.attachment` carrying
+one member, `attemptId`, and nothing else: no name, no media type, no size, no digest, no link and
+no preview. A reader that does not hold the attempt learns nothing from the part beyond its
+existence. The `artifact` part of §5 is not used for this: it carries a digest, and a digest in a
+message is readable by everyone the message reaches.
+
+**Opening an attempt.** `attach-begin` takes the digest the caller possesses, the recipient end
+`to`, and the scope `{dm: {}}`. The server refuses unless the caller possesses the digest with live
+bytes under its own lifecycle, which is the same possession `confirm-attach` requires, and unless
+`to` is the current lifecycle of its principal and is not the caller itself. It answers
+`{attemptId}`. The attempt starts pending and no byte of it is readable by the recipient.
+
+The server refuses `attach-begin` when the space trusts no attester for the scope's role, with
+detail kind `ai.cotal.artifacts.attester-absent` naming the scope, and `outcome: not-executed`. A
+space with no trusted attester serves no attachment to one peer, and nothing about this path turns
+on by itself.
+
+One sender lifecycle holds at most 64 pending attempts and at most 4096 open attempts, an open
+attempt being one that is pending, or accepted and not expired. Past either bound `attach-begin` is
+refused with `resource-exhausted` and `outcome: not-executed`. A pending attempt expires 24 hours
+after it is opened.
+
+**Acceptance (`dm` scope).** `attach-accept` takes `{attemptId, statement}` and makes the attempt
+readable to its two ends. Only the lifecycle that opened the attempt may submit it. The statement
+is of type `dm-accept` with `v = 1` and carries `attemptId`, `space`, `from`, `to`, `addressFence`
+as `{lifecycleUid, sequence}`, `seq`, `messageId`, `messageDigest`, `ts`, `signer.keyId` and `sig`.
+`messageDigest` is `sha256:` and lowercase hex over the UTF-8 bytes the sender published. `ts` is
+milliseconds since the epoch. The signature covers the canonical JSON encoding of every other
+member and is verified by §13.10.
+
+The server MUST verify that the statement's type matches the scope's role, that `attemptId`,
+`space`, `from` and `to` bind this attempt, that `signer.keyId` is a key the space trusts for that
+role and that the trust held at `ts`, and that `sig` verifies under that key.
+
+**The observation is bound to the send.** `ts` is when the attester observed the send, not when the
+statement is presented. The attester MUST have observed a send made during this attempt's own
+pending life, and MUST NOT sign for any other send. The server MUST require `ts` to be no later
+than the moment of acceptance and no earlier than the attempt was opened less a skew of 60 seconds.
+That bound is necessary and is not sufficient: a timestamp inside the interval does not by itself
+establish that the observed send was this attempt's, and the server has no way to establish it. The
+binding rests on the attester's own discipline, and the space takes that on when it records the
+trust.
+
+**What acceptance rests on.** The attester is the party that observed the exact message and the
+broker's acknowledgement of it. The server verifies the attester's signed binding; it does not
+recompute, and cannot recompute, from `messageDigest` alone that any stored message names this
+attempt. The sender relaying a statement the attester signed is the normal path and is not a
+weakening; what MUST be refused is a statement the client itself composed or signed. On the `dm`
+scope, acceptance means the broker stored the message for the intended recipient. It is not
+evidence that the recipient fetched the artifact, opened it or read it, and a reader MUST NOT
+present it as such.
+
+**Presenting again.** A second `attach-accept` for the same attempt has four outcomes, and a server
+MUST distinguish them:
+
+- **The attempt is already accepted, and this is the same statement.** When the caller is the
+  opening lifecycle, the statement's canonical JSON is identical to that of the statement that
+  accepted the attempt, **including its signature**, and the record is still `accepted` and not
+  expired, the server acknowledges the opener's recorded result with `{}`. Identity is the
+  canonical form of the whole statement, not the bytes of the request that carried it. After the
+  caller fence and the opening-lifecycle check, this acknowledgement precedes the pending attempt's
+  check of both ends. It reads no artifact bytes, grants no access and does not extend expiry, and
+  it does not accept again.
+- **The attempt is still pending and no acceptance was committed.** The sender MAY present a
+  statement again and the server runs the normal checks on it. Two different answers both carry
+  `outcome: not-executed` under **Serving across a lease change** below and MUST NOT be confused:
+  a **definitive denial**, such as a statement that does not verify or an end that is not the
+  current lifecycle of its principal, which says the presentation will not succeed and is not an
+  instruction to retry; and a **pre-write internal failure**, which carries `unavailable`, says
+  nothing about the statement, leaves the attempt pending and may be presented again.
+- **The attempt is cancelled or expired.** Refused. A statement is never accepted into an ended
+  attempt, however good the statement is.
+- **The outcome is unknown because a write may have landed.** It carries `outcome: unknown`, and
+  the sender MUST NOT simply present again: it reads `attach-state` first and acts on what that
+  says.
+
+A statement whose canonical form differs in any member, presented for an attempt that is already
+accepted, is refused and never replaces the accepted one.
+
+**Reading.** `fetch-begin {attempt}` answers `{name, mediaType, size, digest}` and
+`fetch-chunk {attempt, offset, accept?}` returns the bytes or a link, by the same chunking and link
+rules **Fetch** below sets for the channel form; `digest` appears in the `fetch-begin` output only
+on the attempt form. Only the attempt's two ends may read it. Every call rechecks that the attempt
+is accepted and not expired, that the caller is one of its two ends, that both ends are still the
+current lifecycles of their principals, that the attester's key is still trusted and not revoked,
+and that the bytes are still live, so a revocation or a lifecycle replacement stops the next read
+rather than only the next acceptance.
+
+Every refusal for which the caller is not entitled is the same reply:
+`{code: "permission-denied", message: "fetch: not authorized for that attempt", outcome: "not-executed"}`
+with no details, whether or not the attempt exists, whether or not it was accepted, and whether or
+not the digest exists anywhere. A client MUST verify the fetched bytes against the digest before
+use.
+
+The delivery service does not read direct messages for this. It reads the statement, the attempt and
+its own index. No operator read of an attempt's bytes is served on any rail.
+
+**Cancel.** `attach-cancel {attemptId}` withdraws an attempt. On the `dm` scope only the opening
+lifecycle may cancel. Cancellation is terminal: a cancelled attempt can never return to pending or
+accepted, and cancelling an accepted attempt releases its hold. Cancelling stops the next fetch; it
+does not reclaim bytes a recipient already fetched, and it does not shorten a link already issued,
+which stays usable until that link expires under the rules **Fetch** below sets. A cancel is not a
+recall.
+
+Cancel is repeat-safe **while the ended row is retained**: a cancelled or expired attempt answers
+`{}` again. An ended row is kept for a bounded period and then deleted, and after that the server
+holds no record of who opened the id, so it can no longer tell a cancel of that attempt from a
+cancel of someone else's. A deleted id answers the one refusal, the same as an id that never
+existed. A sender MUST NOT read that refusal as evidence the cancel did not happen.
+
+A server MUST NOT answer a cancel from an internal failure to read the record. **Before any write
+of the cancel could have landed** that is `unavailable` with `outcome: not-executed`, not a
+refusal. Once a write may have landed the answer is `unknown` under **Serving across a lease
+change** below, and the sender reads `attach-state` rather than cancelling again on the assumption
+nothing happened.
+
+**State.** `attach-state {attemptIds}` takes 1 to 64 ids and answers one state per id in the order
+asked. Each answer comes from the stored attempt and its expiry, and from nothing else:
+
+- a retained row the caller opened, cancelled: `cancelled`, **whatever its expiry says**;
+- a retained row the caller opened, recorded `lapsed`: `lapsed`;
+- a row the caller opened, still `pending` or `accepted` and past its expiry: `lapsed`;
+- a row the caller opened, still `pending` or `accepted` and not past its expiry: as stored;
+- an id proven to name no row, or a row the caller did not open: `refused`.
+
+Only a `pending` or `accepted` attempt ages into `lapsed`. An ended state is recorded, and the
+passage of time never rewrites one ending as another: a cancelled attempt stays `cancelled` for as
+long as its row is retained.
+
+**The answer MUST NOT depend on either end's liveness, and MUST NOT depend on whether the bytes are
+still live.** Those belong to the read path. A sender's view of its own attempt is a fact about
+that attempt, never a probe of the recipient.
+
+**An internal failure is not a state.** Where the caller's identity cannot be established, or a
+record cannot be read, the server MUST refuse the call with `unavailable` and
+`outcome: not-executed`. It MUST NOT answer `refused`, which asserts the id is not the caller's,
+and MUST NOT answer `lapsed`, which asserts the attempt has ended. Neither is known.
+
+Once an ended row has been deleted, the server holds no proof of who opened the id, so it answers
+`refused` as it would for an unknown id. A sender MUST NOT read that as proof the attempt never
+existed, and a server MUST NOT promise `lapsed` or `cancelled` for an id indefinitely.
+
+An attempt that is still `accepted` by this answer may still be refused at the read path, because
+the read path independently requires both ends current, the attester's key unrevoked and the bytes
+live. That divergence is intended: the read path is the authority on access, and the state answer
+is the authority on the attempt's own lifecycle.
+
+**Lifetime.** A pending attempt expires 24 hours after it is opened. An accepted attempt expires 14
+days after it is accepted, which is the channel attachment's lifetime in **Lifetime** below. An
+accepted attempt holds the bytes it names: while the hold stands, the artifact's own lifetime rules
+below do not remove them. The hold is released by the cancel above, or when the attempt's real
+expiry moves its row to `lapsed` and clears the hold. A state answer is a projection and releases
+nothing; losing contact with a record never releases a hold and must never be reported as though it
+had.
+
+**Trust.** An attester is a space's explicit trust in one party for one role, recorded as a key the
+space trusts for `dm-send`. It is not implied by running the space's control plane, by holding any
+credential profile, or by sending the message. A party trusted for `dm-send` is trusted for the one
+fact above and for nothing else: the role grants no read of any artifact, no read of any message,
+and no authority over any other command. Revoking the key stops the next read of every attempt it
+accepted, not only the next acceptance.
+
+**Reserved scope.** The `reply` scope, for an artifact carried by a command's answer, is reserved:
+`attach-begin` MUST refuse it with `failed-precondition`, detail kind
+`ai.cotal.artifacts.request-binding-absent` and `outcome: not-executed`. It needs a trusted party
+that observes the recipient's own endpoint admitting the exact request, which no text defines yet.
 
 **Serving across a lease change.** The server checks that it still serves the endpoint immediately
 before every store write and before every reply, a refusal included, and a request that would take a
@@ -9411,6 +9609,21 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
 - A store change is judged when it is requested and again when the server starts. A hold that lands
   between the two is not lost, but leaves `artifacts` unserved at the start until the binding is put
   back.
+- On the `dm` scope, a party the space trusts for `dm-send` can state that a message was accepted
+  when it was not, or sign for a send that was not this attempt's. The space accepts that risk when
+  it records the trust, and the reference records which key stated each acceptance. The server
+  verifies the binding the attester signed; it cannot check the attester's observation against the
+  stored message, and the timestamp bound does not supply that check.
+- No read status is exposed to the sender through `attach-state`: an attempt that was fetched and
+  an attempt that was never fetched answer the same way, and no answer reports whether the
+  recipient is still present. This is a property of `attach-state`, not a claim about every surface
+  a space may build.
+- A sender whose own lifecycle is replaced loses the attempt: its successor can neither read it nor
+  cancel it, and the hold is released only at the attempt's real expiry.
+- A link issued before a cancel stays usable until it expires, so a cancel is not a recall.
+- `attach-state` can answer `accepted` for an attempt the read path will refuse, because the read
+  path checks liveness the state answer deliberately does not. A sender learns that its attempt is
+  alive, never that its recipient is.
 
 ---
 
@@ -12083,6 +12296,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-22 | **An artifact attached to one peer by direct message (§13.23), additive, draft names.** The `artifacts` cluster advances to revision 4 with `attach-begin`, `attach-accept`, `attach-cancel` and `attach-state`, under the existing capability token `artifacts`. A sender opens an attempt for bytes it holds, a direct message carries an `ai.cotal.attachment` part with the attempt id alone, and only the attempt's two ends read it, once a key the space trusts for the role `dm-send` has signed that the broker stored that message. `fetch-begin` and `fetch-chunk` also take `{attempt}`. Every refusal of a read by attempt to a caller not entitled to it is one tuple. A pending attempt lasts 24 hours and an accepted one 14 days. A space that records no trusted key serves none. The `reply` scope is reserved and refused. Channel attachments are unchanged. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |
