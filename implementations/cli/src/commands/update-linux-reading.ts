@@ -51,7 +51,7 @@ export const LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | nu
   stopped: "The update stopped before installing. It didn\u2019t change the installed Cotal.",
 };
 
-/** What a check run that recorded its own end before it finished says, whichever of lock-wait or stopped it recorded. */
+/** What a check says when it could not finish or its result could not be confirmed. */
 export const LINUX_UPDATE_CHECK_INCOMPLETE = "Cotal couldn\u2019t check for updates.";
 
 /** The sentence for each refusal: a worker policy's refusal by its code, and an administrator's refusal of a start, as the
@@ -161,7 +161,9 @@ export interface LinuxUpdateResult {
   readonly remedy?: string;
 }
 
-const unconfirmed = (): LinuxUpdateResult => ({ outcome: "unknown", code: "OPERATION_UNKNOWN", message: LINUX_UPDATE_SENTENCES.unconfirmed! });
+const unconfirmed = (mode?: string): LinuxUpdateResult => ({
+  outcome: "unknown", code: "OPERATION_UNKNOWN", message: mode === "check" ? LINUX_UPDATE_CHECK_INCOMPLETE : LINUX_UPDATE_SENTENCES.unconfirmed!,
+});
 const administratorRemedy = (pointers: LinuxUpdatePointers): string => LINUX_UPDATE_ADMINISTRATOR_REMEDIES[pointers.policy ?? "unknown"];
 /**
  * An installed run no last-installed pointer proves (absent, naming another run, broken or unreadable): it may have changed Cotal,
@@ -194,9 +196,9 @@ const NO_POINTERS: LinuxUpdatePointers = { lastInstalled: { reading: "absent" } 
 
 /** The result of an ended run file: what it says, unless anything in it could have changed and is not confirmed. */
 function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdateResult {
-  if (readingOf(file, file.run) !== "valid") return unconfirmed();
+  if (readingOf(file, file.run) !== "valid") return unconfirmed(file.mode);
   // Whatever the outcome word, a run that may have changed the installation without proof is unknown.
-  if (file.changed === "maybe" || file.state !== "ended") return unconfirmed();
+  if (file.changed === "maybe" || file.state !== "ended") return unconfirmed(file.mode);
   switch (file.outcome) {
     // Only a pointer proves an install, as the window reads it: a run that ended installed with last-installed naming another
     // run, or none, is not proven.
@@ -209,31 +211,32 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
       const sentence = LINUX_UPDATE_REFUSAL_SENTENCES[file.code ?? ""];
       if (sentence && file.code === "unresolved") return { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence, remedy: administratorRemedy(pointers) };
       return sentence && (file.code === "opted-out" || file.code === "held")
-        ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed();
+        ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed(file.mode);
     }
     case "failed": {
       // A check that recorded its own end before it finished never reached an install, so it says only that it couldn't check.
       if (file.mode === "check" && (file.code === "lock-wait" || file.code === "stopped"))
         return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_CHECK_INCOMPLETE };
       const sentence = LINUX_UPDATE_FAILURE_SENTENCES[file.code ?? ""];
-      return sentence ? { outcome: "failed", code: "OPERATION_FAILED", message: sentence } : unconfirmed();
+      return sentence ? { outcome: "failed", code: "OPERATION_FAILED", message: sentence } : unconfirmed(file.mode);
     }
-    default: return unconfirmed();
+    default: return unconfirmed(file.mode);
   }
 }
 
 /** A reading's outcome, error code and sentence. Every reading that proves nothing is unknown, observe only (v8 §9); only a
- *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. */
-export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = NO_POINTERS): LinuxUpdateResult {
+ *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. The sentence for an
+ *  unknown result uses the run's mode, or the selected unit instance's mode if no file names the run. */
+export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = NO_POINTERS, runMode?: string): LinuxUpdateResult {
   switch (reading.reading) {
     case "latest-run-of-mode":
     case "joined":
-      return isFile(file) && file.run === reading.run ? resultOfFile(file, pointers) : unconfirmed();
+      return isFile(file) && file.run === reading.run ? resultOfFile(file, pointers) : unconfirmed(runMode);
     case "administrator-refused":
       return { outcome: "refused", code: "PERMISSION_DENIED", message: LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!,
         remedy: LINUX_UPDATE_REFUSAL_REMEDIES["administrator-refused"]! };
     default:
       // unproven, unreadable, unrecognized, unconfirmed, unknown, in-progress, did-not-run, stopped-before-install.
-      return unconfirmed();
+      return unconfirmed(runMode);
   }
 }
