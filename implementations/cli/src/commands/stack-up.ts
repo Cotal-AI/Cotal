@@ -16,7 +16,7 @@ import { isIP } from "node:net";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { JetStreamApiCodes, JetStreamApiError } from "@nats-io/jetstream";
-import { awaitDeadDeliveryLease, CONTRACT_ARTIFACT_MAX_BYTES, deliveryLeaseHolderFor, isJetStreamMissing, isReachable, LEASE_TTL_MS, MANAGER_START_PAYLOAD_FLOOR, mintCreds, newIdentity, openPrivateAppend, type BrokerTransport, type ChannelRegistryFile, type ParsedArgs } from "@cotal-ai/core";
+import { awaitDeadDeliveryLease, CONTRACT_ARTIFACT_MAX_BYTES, deliveryLeaseHolderFor, isJetStreamMissing, isReachable, LEASE_TTL_MS, MANAGER_START_PAYLOAD_FLOOR, newIdentity, openPrivateAppend, type BrokerTransport, type ChannelRegistryFile, type ParsedArgs } from "@cotal-ai/core";
 import {
   CommandFailure,
   accountInventory,
@@ -25,6 +25,7 @@ import {
   canonicalRoot,
   codeSpan,
   deliveryCredsKey,
+  mintDeliveryCreds,
   findMesh,
   findPreparedSpace,
   getCurrent,
@@ -1293,7 +1294,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       const runningDelivery = deliveryRows.length === 1 && observeServiceProcess(deliveryRows[0]!.record.value) === "running" ? deliveryRows[0] : undefined;
       const stoppedDelivery = prepared && runningDelivery && await stopDeliveryForBrokerRepair(root, recordedMembers, runningDelivery);
       if (!runningDelivery || stoppedDelivery) {
-        const creds = await mintCreds(auth, newIdentity(), "delivery");
+        const creds = await mintDeliveryCreds(auth, newIdentity(), { servers: server, tls: resolveNativeServiceTarget(root, space, server).tlsRequired });
         // A previous daemon's shard-0 lease is waited out first (awaitPreviousDeliveryLease).
         const previous = await store.get(credsKey);
         if (previous !== undefined) await awaitPreviousDeliveryLease({ root, space, server, creds, previous, presentation: request.presentation });

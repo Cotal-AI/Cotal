@@ -485,7 +485,9 @@ export class CredentialRenewal {
     if (!this.daemonRenewalOwner) return;
 
     // Prove broker acceptance before overwriting even when the signer is valid for this space label.
-    const results = await remintDaemonCreds(this.config.workspaceRoot, this.config.space, this.config.secrets, {
+    // The Manager has no TLS setting; its dials pass `tls: false` and follow what the broker announces.
+    const broker = { servers: this.config.servers ?? DEFAULT_SERVER, tls: false };
+    const results = await remintDaemonCreds(this.config.workspaceRoot, this.config.space, this.config.secrets, broker, {
       preflight: (creds) => this.probeStaticCredential(creds).then((r) => r.ok),
     });
     const resigned = results.filter((r) => r.ok);

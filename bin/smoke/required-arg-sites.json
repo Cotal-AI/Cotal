@@ -277,5 +277,6 @@
   "packages/workspace/src/chat/open-session.ts": 1,
   "packages/workspace/src/control-target.ts": 1,
   "packages/workspace/src/control/connection.ts": 1,
-  "packages/workspace/src/control/manager.ts": 1
+  "packages/workspace/src/control/manager.ts": 1,
+  "packages/workspace/src/renewal.ts": 1
 }
