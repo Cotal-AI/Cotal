@@ -419,7 +419,7 @@ try {
     const h0 = await head(committed), candidate = await stageRoot(committed);
     const intent = renewalIntent({ owner: OWNER, actor: committed.actor, lifecycleUid: committed.uid,
       oldCredentialId: committed.root, newCredentialId: candidate, reason: "renewal-with-life-remaining", headRevision: h0.revision, at: Date.now() });
-    await appendRenewalIntent(reg, committed, intent);
+    await appendRenewalIntent(reg, { owner: OWNER, actor: committed.actor, lifecycleUid: committed.uid }, intent);
     await headRotateCurrentRootCredential(kvLifecycleTransport(registryStores(reg).recordsKv, authKv), {
       owner: OWNER, actor: committed.actor, lifecycleUid: committed.uid, from: committed.root,
       credentialId: candidate, headRevision: h0.revision,
@@ -434,13 +434,14 @@ try {
     const uh = await head(undecided), uc = await stageRoot(undecided);
     const ui = renewalIntent({ owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid,
       oldCredentialId: undecided.root, newCredentialId: uc, reason: "renewal-with-life-remaining", headRevision: uh.revision, at: Date.now() });
-    await appendRenewalIntent(reg, undecided, ui);
+    await appendRenewalIntent(reg, { owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid }, ui);
     const refused = await outcome(() => interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg, serialize: async (_o, _a, run) => run() }, {
       owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid, managerInstance: "smoke",
     }, false));
     const undecidedList = await renewalAudit(undecided);
     check("R9.2 a pinned old head leaves the candidate and intent undecided and releases nothing", refused === "unavailable"
-      && await stateOf(undecided, uc) === "active" && pendingRenewalIntents(undecidedList, undecided).length === 1, undecidedList);
+      && await stateOf(undecided, uc) === "active"
+      && pendingRenewalIntents(undecidedList, { owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid }).length === 1, undecidedList);
     const beforeRepeat = JSON.stringify({ list: undecidedList, rows: await rootRows(undecided) });
     await outcome(() => interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg, serialize: async (_o, _a, run) => run() }, {
       owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid, managerInstance: "smoke",

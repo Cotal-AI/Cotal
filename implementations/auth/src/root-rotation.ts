@@ -56,6 +56,7 @@ interface RotateArgs {
   /** Renewal-only order around the head CAS. Absent keeps the §15.5 order unchanged. */
   renewal?: {
     beforeHeadCas: (replacementCredentialId: string, headRevision: number) => Promise<void>;
+    onHeadLoss: (replacementCredentialId: string, error: EpEnvelopeError) => Promise<void>;
     beforeRelease: (replacementCredentialId: string) => Promise<void>;
   };
 }
@@ -171,7 +172,10 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
     await rotateCurrentRootCredential(reg, { owner, actor, lifecycleUid, from: args.from, credentialId, headRevision });
   } catch (e) {
     // Only a definite loss proves the stamp did not land; an ambiguous write leaves the row to head equality.
-    if (e instanceof EpEnvelopeError && (e.code === "conflict" || e.code === "failed-precondition")) await revokeStaged();
+    if (e instanceof EpEnvelopeError && (e.code === "conflict" || e.code === "failed-precondition")) {
+      await revokeStaged();
+      await args.renewal?.onHeadLoss(credentialId, e);
+    }
     throw e;
   }
   if (!args.widening) await revokeOlderRoots(reg, lifecycleUid, credentialId);
