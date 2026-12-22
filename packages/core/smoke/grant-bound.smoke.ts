@@ -1,7 +1,7 @@
 /** The delegation bound: a grant is tested against the spawner's evidence at the spawner's own
  *  coordinate, and each part it does not hold is named. Each ceiling here is the evidence an agent
  *  mint records (provision.ts imports the minted permissions verbatim). No broker. */
-import { createSpaceAuth, mintConnectionEvictorCreds, mintCreds, permissionsFor, type MintOpts, type Profile } from "../src/provision.js";
+import { createSpaceAuth, mintConnectionEvictorCreds, mintCreds, mintPublicUserJwt, permissionsFor, provisionAgent, type DurableProvisioner, type MintOpts, type Profile } from "../src/provision.js";
 import { mintLifecycleUid, newIdentity } from "../src/index.js";
 import { decodeChannelGrantClaims, projectChannelGrants } from "../src/channel-grants.js";
 import type { IssuanceSeam } from "../src/issued-authority.js";
@@ -179,31 +179,43 @@ console.log("removed mint option");
     try { await call(); return "accepted"; } catch (e) { return e instanceof Error ? e.message : String(e); }
   };
   const auth = await createSpaceAuth(space);
-  const calls: [string, (opts: MintOpts) => unknown][] = [
-    ["permissionsFor provisioner", opts => permissionsFor("provisioner", space, pr, opts)],
-    ["permissionsFor channel-writer", opts => permissionsFor("channel-writer", space, pr, opts)],
-    ["mintCreds provisioner", opts => mintCreds(auth, newIdentity(), "provisioner", opts)],
-    ["mintCreds channel-writer", opts => mintCreds(auth, newIdentity(), "channel-writer", opts)],
+  let provisioned = 0;
+  const reach = async () => { provisioned++; };
+  const provisioner: DurableProvisioner = { provisionDmInbox: reach, provisionDlvInbox: reach, commitAcl: reach, reissueAcl: reach, provisionTaskQueue: reach };
+  // Each entry with the options it needs to succeed, so that only the removed option can stop it.
+  const calls: [string, MintOpts, (opts: MintOpts) => unknown][] = [
+    ["permissionsFor provisioner", {}, opts => permissionsFor("provisioner", space, pr, opts)],
+    ["permissionsFor channel-writer", {}, opts => permissionsFor("channel-writer", space, pr, opts)],
+    ["mintCreds provisioner", {}, opts => mintCreds(auth, newIdentity(), "provisioner", opts)],
+    ["mintCreds channel-writer", {}, opts => mintCreds(auth, newIdentity(), "channel-writer", opts)],
     // Builds its rows without permissionsFor, so only the check on the signing path reaches it.
-    ["mintConnectionEvictorCreds", opts => mintConnectionEvictorCreds(auth, newIdentity(), opts)],
+    ["mintConnectionEvictorCreds", {}, opts => mintConnectionEvictorCreds(auth, newIdentity(), opts)],
+    ["mintPublicUserJwt presence-keeper", { presenceKeeper: { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid } },
+      opts => mintPublicUserJwt(auth, newIdentity().id, "presence-keeper", opts)],
+    ["provisionAgent", { lifecycleUid: caller.uid }, opts => provisionAgent(provisioner, auth, newIdentity(), opts)],
   ];
-  for (const [label, call] of calls) {
-    const refused = await outcome(() => call(declared));
+  for (const [label, base, call] of calls) {
+    const before = provisioned;
+    const refused = await outcome(() => call(Object.assign({}, base, declared)));
     ok(`${label}: the removed mint option is refused by name`, refused === removed, refused);
-    const valueless = await outcome(() => call(unset));
+    const valueless = await outcome(() => call(Object.assign({}, base, unset)));
     ok(`${label}: the removed mint option set to undefined is refused by name`, valueless === removed, valueless);
-    const inherited = await outcome(() => call(Object.create(declared) as MintOpts));
+    const inherited = await outcome(() => call(Object.assign(Object.create(declared) as MintOpts, base)));
     ok(`${label}: the removed mint option inherited with a value is refused by name`, inherited === removed, inherited);
-    const blank = await outcome(() => call(Object.create(unset) as MintOpts));
-    ok(`${label}: control: the name inherited with no value is accepted`, blank === "accepted", blank);
     let reads = 0;
-    const vanishing = Object.defineProperty({}, "initializePluginChannelState", { configurable: true, enumerable: true,
+    const vanishing = Object.defineProperty({ ...base }, "initializePluginChannelState", { configurable: true, enumerable: true,
       get() { reads++; delete (this as Record<string, unknown>).initializePluginChannelState; return undefined; } }) as MintOpts;
     const unread = await outcome(() => call(vanishing));
     ok(`${label}: an own accessor that removes itself is refused by name without being read`,
       unread === removed && reads === 0, { unread, reads });
-    const control = await outcome(() => call({}));
+    const reached = provisioned - before;
+    const blank = await outcome(() => call(Object.assign(Object.create(unset) as MintOpts, base)));
+    ok(`${label}: control: the name inherited with no value is accepted`, blank === "accepted", blank);
+    const control = await outcome(() => call({ ...base }));
     ok(`${label}: control: the same call without it is accepted`, control === "accepted", control);
+    if (label === "provisionAgent")
+      ok("provisionAgent: the 4 refused calls reach no provisioner method, and the 2 accepted calls reach 4",
+        reached === 0 && provisioned - before === 4, { reached, total: provisioned - before });
   }
 }
 

@@ -938,6 +938,7 @@ export async function mintPublicUserJwt(
   profile: Profile,
   opts: MintOpts,
 ): Promise<{ jwt: string; exp: number }> {
+  refuseRemovedMintOptions(opts); // before the options are copied below, which reads accessors
   if (!isUserNkey(publicId)) throw new Error("mintPublicUserJwt: publicId must be a user nkey");
   if (!isEnvironmentManagerProfile(profile) && !["remote-manager", "endpoint-serve", "goal-writer", "session-ledger", "session-serving", "retirement-requester", "presence-keeper", "run-driver", "run-mediator", "run-operator", "transfer-reader"].includes(profile))
     throw new Error(`mintPublicUserJwt: profile "${profile}" is not part of the closed remote manager protocol`);

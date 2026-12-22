@@ -2,7 +2,7 @@ import { assertValidChannel, resolveReadAcl, principalKey, assertLifecycleToken 
 import { type Identity } from "./identity.js";
 import type { MintOpts, SpaceAuth } from "./provision-jwt.js";
 import { mintCreds, principalOf } from "./provision-jwt.js";
-import { taskRoles } from "./provision-permissions.js";
+import { refuseRemovedMintOptions, taskRoles } from "./provision-permissions.js";
 
 
 /** Options for {@link provisionAgent} — {@link MintOpts} plus the active read set. */
@@ -64,6 +64,8 @@ export async function provisionAgent(
   identity: Identity,
   opts: ProvisionOpts = {},
 ): Promise<string> {
+  // Before anything is provisioned, and before the copy below reads accessors and drops inherited properties.
+  refuseRemovedMintOptions(opts);
   if (!opts.lifecycleUid)
     throw new Error("provisionAgent: a lifecycleUid is required - the agent's broker footprint is lifecycle-keyed (SPEC 13.1); mint one with mintLifecycleUid() and persist it with the agent");
   const pr = principalOf(identity, opts.principal, opts.lifecycleUid);
