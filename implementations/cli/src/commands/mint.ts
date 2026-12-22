@@ -51,6 +51,8 @@ interface ProvisionedMintArgs {
   name: string;
   allowSubscribe?: string[];
   allowPublish?: string[];
+  denySubscribe?: string[];
+  denyPublish?: string[];
   role?: string;
   subscribe?: string[];
   onProvisioning(): void;
@@ -85,7 +87,7 @@ function replaceNotes(replaced: Replaced | undefined, standing: boolean, profile
 function heldGrants(standing: string, space: string, account: string): AgentGrants | undefined {
   const claims = credsClaims(standing);
   if (claims.name !== "agent" || (claims.nats?.issuer_account ?? claims.iss) !== account) return undefined;
-  const grants = agentGrants(claims.nats ?? {}, space);
+  const grants = agentGrants(claims.nats ?? {}, space, false);
   if (grants.unrepresentable?.length)
     throw new CommandFailure("refused", "PERMISSION_DENIED", `the credential being replaced carries plugin grants with native denies that this mint cannot reproduce without widening or dropping them: ${grants.unrepresentable.map((row) => `${row.direction} ${row.channel}`).join(", ")}; no credential was written`, {
       target: { space, unrepresentableGrants: grants.unrepresentable }, remedy: "keep the credential, or replace it from explicit narrower channel grants after inspecting its native denies",
@@ -201,7 +203,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
       catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the identity source has no matching native JWT subject and user nkey seed; contents were not printed"); }
       // An agent credential this space issued keeps its grants when it is minted again.
       const claims = credsClaims(text);
-      if (profile === "agent" && claims.name === "agent" && (claims.nats?.issuer_account ?? claims.iss) === auth.account.pub) carried = agentGrants(claims.nats ?? {}, space);
+      if (profile === "agent" && claims.name === "agent" && (claims.nats?.issuer_account ?? claims.iss) === auth.account.pub) carried = agentGrants(claims.nats ?? {}, space, values.provision === true);
       if (carried?.unrepresentable?.length)
         throw new CommandFailure("refused", "PERMISSION_DENIED", `--identity carries plugin grants with native denies that this mint cannot reproduce without widening or dropping them: ${carried.unrepresentable.map((row) => `${row.direction} ${row.channel}`).join(", ")}; no credential was written`, {
           target: { ...target, identity: identity.id, unrepresentableGrants: carried.unrepresentable }, remedy: "mint from explicit --allow-subscribe and --allow-publish grants that do not depend on partial native denies",
@@ -219,7 +221,8 @@ export async function mint(args: ParsedArgs): Promise<void> {
     const out = resolve(values.out ?? agentSecretFilePaths(root, space, name).creds);
     target = { ...target, path: out };
     if (values.out !== undefined) assertExternalCredentialExport(out, [root, currentRoot]);
-    let subscribe: string[] | undefined, allowSubscribe: string[] | undefined, allowPublish: string[] | undefined, role: string | undefined;
+    let subscribe: string[] | undefined, allowSubscribe: string[] | undefined, allowPublish: string[] | undefined;
+    let denySubscribe: string[] | undefined, denyPublish: string[] | undefined, role: string | undefined;
     if (profile === "agent") {
       const path = agentFilePath(root, name);
       // A persona that cannot be used names its file and the command that says why; its values stay unprinted.
@@ -232,6 +235,8 @@ export async function mint(args: ParsedArgs): Promise<void> {
       subscribe = definition?.subscribe;
       allowSubscribe = readFlag === undefined && carried ? carried.read : resolveReadAcl(subscribe ?? [], readFlag ?? definition?.allowSubscribe);
       allowPublish = parseCommaList(values["allow-publish"]) ?? carried?.post ?? definition?.allowPublish;
+      denySubscribe = readFlag === undefined ? carried?.denyRead : undefined;
+      denyPublish = values["allow-publish"] === undefined ? carried?.denyPost : undefined;
       role = values.role ?? (carried ? carried.role ?? undefined : definition?.role);
       if (values.role === undefined && !carried && role !== undefined) {
         try { assertValidRole(role); }
@@ -270,7 +275,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
     target = { ...target, identity: identity.id, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) };
     // With no lifetime flag the credential gets the default lifetime; only --no-expiry leaves it unbounded.
     const defaultLifetime = values["expires-in"] === undefined && values["expires-at"] === undefined && !values["no-expiry"];
-    const options = { allowSubscribe, allowPublish, role, lifecycleUid, expiresInSeconds: values["expires-in"] !== undefined ? Number(values["expires-in"]) : defaultLifetime ? DEFAULT_LIFETIME_SECONDS : undefined, expiresAt: values["expires-at"] === undefined ? undefined : Number(values["expires-at"]) };
+    const options = { allowSubscribe, allowPublish, denySubscribe, denyPublish, role, lifecycleUid, expiresInSeconds: values["expires-in"] !== undefined ? Number(values["expires-in"]) : defaultLifetime ? DEFAULT_LIFETIME_SECONDS : undefined, expiresAt: values["expires-at"] === undefined ? undefined : Number(values["expires-at"]) };
     let creds: string;
     if (values.provision) {
       if (!resolvedTarget.auth || resolvedTarget.auth.account.pub !== auth.account.pub) throw new CommandFailure("refused", "CONFLICT", "the broker target and credential signer do not share one account authority", { target });
@@ -288,7 +293,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
       const provisionedIdentity = identity;
       try {
         creds = await issueProvisionedMint({ auth, identity, profile, options: { ...options, lifecycleUid: lifecycleUid! }, target: resolvedTarget,
-          identitySource, name, allowSubscribe, allowPublish, role, subscribe,
+          identitySource, name, allowSubscribe, allowPublish, denySubscribe, denyPublish, role, subscribe,
           onProvisioning: () => { mayHaveProvisioned = true; }, onProvisioned: () => {
             changed.push({ kind: "native-agent-footprint", identity: provisionedIdentity.id, lifecycleUid, space, acknowledged: true });
           },

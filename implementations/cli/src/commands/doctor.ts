@@ -495,7 +495,7 @@ function exportedCredentials(root: string, auth: SpaceAuth): ExportedRow[] {
     const provision = entry.profile === "agent" && entry.provisioned === true ? " --provision" : "";
     const quotedPath = shellWord(entry.path);
     // A new key holds only the grants its mint names, so the mint names the ones this file holds.
-    const grants = entry.profile === "agent" && claims.name === "agent" ? agentGrants(claims.nats ?? {}, auth.space) : undefined;
+    const grants = entry.profile === "agent" && claims.name === "agent" ? agentGrants(claims.nats ?? {}, auth.space, entry.provisioned === true) : undefined;
     const grantRefusal = grants && unrepresentableGrantRefusal(grants);
     if (grantRefusal) {
       row.repair = `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement.`;
@@ -782,7 +782,7 @@ function report(label: string, kind: CredentialKind, path: string, sysPub?: stri
   // An agent file's own claims: its grants, which a replacement under a new key holds only if its
   // mint names them, and its key, which a revocation names.
   const claims = kind === "agent" && health.state !== "unreadable" && bytes ? credsClaims(bytes.toString("utf8")) : undefined;
-  const grants = claims?.name === "agent" && space !== undefined ? agentGrants(claims.nats ?? {}, space) : undefined;
+  const grants = claims?.name === "agent" && space !== undefined ? agentGrants(claims.nats ?? {}, space, false) : undefined;
   const policy = credentialLifetime(kind);
   const standing = policy.class === "standing-renewable" || policy.class === "rotation-renewed";
   const repair = isRemintable(kind)
