@@ -403,12 +403,18 @@ async function orderedRecoveryCell(): Promise<void> {
     await until(() => {
       const deliveryNow = deliveryEvidence(stack, delivery.instanceId, seen), authNow = stack.members("stack-auth").find((row) => row.instanceId === auth.instanceId);
       const ready = deliveryNow.record?.adapterReadiness;
+      if (!authNow) return false;
       return deliveryNow.record?.process !== undefined && ready?.process.pid === deliveryNow.record.process.pid && ready.process.token === deliveryNow.record.process.token
-        && authNow?.launchRequestId !== auth.launchRequestId && authNow.adapterReadiness !== undefined;
+        && authNow.launchRequestId !== auth.launchRequestId && authNow.adapterReadiness !== undefined;
     }, 90_000);
     stack.observe();
     const deliveryNow = deliveryEvidence(stack, delivery.instanceId, seen), authNow = stack.members("stack-auth").find((row) => row.instanceId === auth.instanceId);
-    const nextDelivery = deliveryNow.occurrence, nextAuth = authNow ? stack.occurrences().find((row) => row.definition === "stack-auth" && row.launchRequestId === authNow.launchRequestId) : undefined;
+    if (!authNow) {
+      check(LABELS.orderedRecovery, false, { cause: "the auth instance record disappeared after the recovery wait" });
+      notReached(LABELS.orderedGrantRows, "the auth instance record disappeared after the recovery wait");
+      return;
+    }
+    const nextDelivery = deliveryNow.occurrence, nextAuth = stack.occurrences().find((row) => row.definition === "stack-auth" && row.launchRequestId === authNow.launchRequestId);
     const ready = deliveryNow.record?.adapterReadiness, processBound = deliveryNow.record?.process !== undefined && ready?.process.pid === deliveryNow.record.process.pid && ready.process.token === deliveryNow.record.process.token;
     const ordered = processBound && nextDelivery?.readySeenAt !== undefined && nextAuth?.firstSeenAt !== undefined && nextDelivery.readySeenAt <= nextAuth.firstSeenAt;
     check(LABELS.orderedRecovery, ordered,
@@ -475,12 +481,17 @@ async function deliveryRefusalCell(shape: DeliveryRefusalShape, label: string): 
     await until(() => {
       const deliveryNow = deliveryEvidence(stack, delivery.instanceId, deliverySeen), authNow = stack.members("stack-auth").find((row) => row.instanceId === auth.instanceId);
       const ready = deliveryNow.record?.adapterReadiness;
+      if (!authNow) return false;
       return deliveryNow.record?.process !== undefined && ready?.process.pid === deliveryNow.record.process.pid && ready.process.token === deliveryNow.record.process.token
-        && authNow?.launchRequestId !== auth.launchRequestId && authNow.adapterReadiness !== undefined;
+        && authNow.launchRequestId !== auth.launchRequestId && authNow.adapterReadiness !== undefined;
     }, 90_000);
     stack.observe();
     const deliveryNow = deliveryEvidence(stack, delivery.instanceId, deliverySeen), authNow = stack.members("stack-auth").find((row) => row.instanceId === auth.instanceId);
-    const newDelivery = deliveryNow.occurrence, control = authNow ? stack.occurrences().find((row) => row.definition === "stack-auth" && row.launchRequestId === authNow.launchRequestId) : undefined;
+    if (!authNow) {
+      check(label, false, { cause: "the auth instance record disappeared after the refusal control wait" });
+      return false;
+    }
+    const newDelivery = deliveryNow.occurrence, control = stack.occurrences().find((row) => row.definition === "stack-auth" && row.launchRequestId === authNow.launchRequestId);
     const ready = deliveryNow.record?.adapterReadiness, processBound = deliveryNow.record?.process !== undefined && ready?.process.pid === deliveryNow.record.process.pid && ready.process.token === deliveryNow.record.process.token;
     const rows = await freshGrantRows(stack);
     check(label, refused && processBound && newDelivery?.readySeenAt !== undefined && control?.firstSeenAt !== undefined && newDelivery.readySeenAt <= control.firstSeenAt && sameGrantRows(grantRowsBefore, rows),
