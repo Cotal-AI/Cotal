@@ -208,7 +208,7 @@ try {
     // Observation only: a stale credential is deliberately minted without pluginChannelsEnabled,
     // while the control uses the isolated shape. Nothing below is a verdict for the suite.
     {
-      const channel = "ext.demo";
+      const channel = "ext.demo.room";
       const stale = await fixture.mintAgent({ read: [channel], post: [channel], legacy: true });
       const isolated = await fixture.mintAgent({ read: [channel], post: [channel] });
       const open = async (creds: string, actor: string) => connect({ servers: fixture.servers, ...standaloneConnectOpts({ creds, tls: false }), inboxPrefix: `_INBOX_${actor}`, reconnect: false });
