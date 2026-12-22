@@ -194,6 +194,22 @@
  *      COUNT status_signed_out_held reading=out at_grace=1 control_reading=out control_prompt=1 holder_left=0
  *  The four Linux cells run concurrently, each kills its 40 s holder by PID and checks cleanup, and each adds one check,
  *  taking the Linux total from 257 to 261.
+ *  The Linux installer download cells call agentAppRequest with real curl and a loopback HTTPS server, and shorten only
+ *  the installer timer to 750 ms. Each has a complete-download control; curl closes zero and the harness shows 9.8.7.
+ *  A complete script installs and curl closes zero on its own, before the time limit. COUNT
+ *      installer_download_complete outcome=ok curl_gone=1 on_time=1 control_ok=1
+ *  A partial script with an open connection hits the installer limit and the one-second download grace. The request
+ *  reports the installer failure and curl is gone when it answers. COUNT
+ *      installer_download_stalled outcome=OPERATION_FAILED curl_gone=1 on_time=1 control_ok=1
+ *  A slow script larger than the pipe hits the same limit and grace; the control sends the full script at once. COUNT
+ *      installer_download_backpressure outcome=OPERATION_FAILED curl_gone=1 on_time=1 control_ok=1
+ *  An HTTP 404 lets the shell exit on empty input, but the reply still refuses the failed download. COUNT
+ *      installer_download_refused outcome=DEPENDENCY_UNAVAILABLE curl_gone=1 on_time=1 control_ok=1
+ *  For the lost-caller cell and its control, the limit is 3,500 ms. A disposable caller exits once curl receives the partial script.
+ *  Its install reports a failed download, with curl gone by the reply and the next app change admitted; with the caller still present,
+ *  the same stalled download reports the installer time limit. COUNT
+ *      installer_download_lost_caller outcome=DEPENDENCY_UNAVAILABLE curl_gone=1 on_time=1 next_ok=1 control_ok=1
+ *  Each download cell adds one check, bringing the Linux total from 261 to 266.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
