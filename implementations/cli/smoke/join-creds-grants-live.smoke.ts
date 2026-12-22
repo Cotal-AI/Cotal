@@ -67,10 +67,10 @@ async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAut
   const endpoint = "com.example.static-issuer", instanceId = mintLifecycleUid(), actor = "static_issuer_service";
   const nc = await connect({ servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
   const kvm = new Kvm(nc), records = await openRecordsBucket(nc, space), authKv = await kvm.open(epAuthBucket(space));
-  const input = compileContract({ root: { type: "object", additionalProperties: false } });
-  const output = compileContract({ root: { type: "object", additionalProperties: false } });
   const inputRoot = { type: "object", additionalProperties: false };
   const outputRoot = { type: "object", additionalProperties: false };
+  const input = compileContract({ root: inputRoot });
+  const output = compileContract({ root: outputRoot });
   const document = { urn: endpoint, revision: 1, attributes: [], events: [], commands: [{ name: "echo", class: "ephemeral" as const,
     targeted: false, capability: "echo", inputDigest: input.closureDigest, outputDigest: output.closureDigest }] };
   const manifest = { v: 1 as const, root: contractDigest(document), members: [] as string[] };
