@@ -244,18 +244,30 @@ test("C9: with the cancel waiting for a request slot, the press still reacts at 
   } finally { close(a); }
 });
 
-test("C10: an attempt followed by a newline offers no Cancel, and a press sends nothing", async () => {
-  const a = await openPanel(), c = await openPanel();
+test("C10: an attempt followed by any line terminator offers no Cancel, and a press sends nothing", async () => {
+  const suffixes: [string, string][] = [["LF", "\n"], ["CR", "\r"], ["CRLF", "\r\n"], ["LS", "\u2028"], ["PS", "\u2029"]];
+  const results: string[] = [];
+  let refusedAll = true;
+  for (const [label, suffix] of suffixes) {
+    const a = await openPanel();
+    try {
+      await a.signIn(`${A1}${suffix}`);
+      const offered = !!a.cancel() || !!a.detail.body.querySelector(".app-cancel");
+      a.cancel()?.click(); a.detail.body.querySelector<HTMLButtonElement>(".app-cancel")?.click(); await settle();
+      const sent = a.requests.some(request => request.startsWith("agent-app-sign-in-cancel"));
+      results.push(`${label}=${!offered && !sent ? "refused" : `offered${sent ? "+sent" : ""}`}`);
+      refusedAll &&= !offered && !sent;
+      a.signIns[0]!.resolve(refused("OPERATION_FAILED", "it stopped")); await settle();
+    } finally { close(a); }
+  }
+  const c = await openPanel();
   try {
-    await a.signIn(`${A1}\n`);
-    const offered = !!a.cancel() || !!a.detail.body.querySelector(".app-cancel");
-    a.cancel()?.click(); a.detail.body.querySelector<HTMLButtonElement>(".app-cancel")?.click(); await settle();
-    const sent = a.requests.some(request => request.startsWith("agent-app-sign-in-cancel"));
     await c.signIn(A1);
     const control = !!c.cancel() && !!c.detail.body.querySelector(".app-cancel");
-    assert.ok(row("C10", !offered && !sent && control), `C10: offered=${offered} sent=${sent} control=${control}`);
-    a.signIns[0]!.resolve(refused("OPERATION_FAILED", "it stopped")); c.signIns[0]!.resolve(refused("OPERATION_FAILED", "it stopped")); await settle();
-  } finally { close(a, c); }
+    console.log(`  C10 suffixes ${results.join(" ")} control=${control ? "offered" : "none"}`);
+    assert.ok(row("C10", refusedAll && control), `C10: ${results.join(" ")} control=${control}`);
+    c.signIns[0]!.resolve(refused("OPERATION_FAILED", "it stopped")); await settle();
+  } finally { close(c); }
 });
 
 test("COUNT: every row and its control", () => {
