@@ -191,6 +191,38 @@ mod tests {
     use crate::update_receipt::Receipt;
 
     #[test]
+    fn setup_asks_only_eligible_rpm_and_requires_a_clear_no() {
+        use super::{setup_problem, setup_view};
+        let rows = [
+            ("rpm", false, Some(69), Some("no-dnf"), 1),
+            ("rpm", false, Some(0), None, 1),
+            ("rpm", false, Some(1), None, 1),
+            ("rpm", false, Some(2), None, 1),
+            ("rpm", false, Some(124), None, 1),
+            ("rpm", false, None, None, 1),
+            ("deb", false, Some(69), None, 0),
+            ("rpm", true, Some(69), Some("image-based"), 0),
+        ];
+        let mut asked = 0;
+        for (format, image_based, status, reason, calls) in rows {
+            let exists = |path: &str| path != "/run/ostree-booted" || image_based;
+            let mut count = 0;
+            let view = setup_view(Some(format), exists, true, || { count += 1; status });
+            assert_eq!(view.as_ref().map(|view| view.phase), reason.map(|_| "unsupported"));
+            assert_eq!(view.as_ref().and_then(|view| view.reason.as_deref()), reason);
+            assert_eq!(count, calls, "{format} {image_based} {status:?}");
+            asked += count;
+            let problem = setup_problem(Some(format), exists, true, || status);
+            assert_eq!(problem, reason.map(|word| ("unsupported", Some(word))));
+            if let Some((_, Some(word))) = problem {
+                assert_eq!(request_word(&RequestError::Unsupported(word)), format!("unsupported:{word}"));
+            }
+        }
+        println!("{} DNF support cases; {asked} worker answers read by setup", rows.len());
+        assert_eq!((rows.len(), asked), (8, 6));
+    }
+
+    #[test]
     fn failed_check_reports_request_error_unless_the_worker_wrote_a_new_failure() {
         let mut view = UpdateView::disabled();
         view.phase = "failed";
