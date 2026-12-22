@@ -10,6 +10,14 @@ import {
 } from "./lifecycle-registry.js";
 import { ensureRootCredential } from "./root-credential.js";
 import { rotateRootCredential } from "./root-rotation.js";
+import {
+  appendRenewalIntent,
+  appendRenewalOutcome,
+  reconcileRenewalAudit,
+  renewalIntent,
+  type RootRenewalAuditEntry,
+  type RootRenewalReason,
+} from "./root-renewal-audit.js";
 
 const RENEWAL_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -72,11 +80,14 @@ export function interactiveRootCredential(deps: RenewalDeps, args: InteractiveRo
   if (!renewal)
     return ensureRootCredential(deps.mintRegistry, args, deps.repair);
   return deps.serialize(args.owner, args.actor, async () => {
+    await reconcileRenewalAudit(deps.barrierRegistry, args);
     const observed = await renewalPreflight(deps, args);
     if (observed === undefined)
       return ensureRootCredential(deps.mintRegistry, args, deps.repair);
     if (observed.row.exp - Date.now() > RENEWAL_WINDOW_MS)
       return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+    const reason: RootRenewalReason = observed.row.exp <= Date.now() ? "recovery-after-expiry" : "renewal-with-life-remaining";
+    let intent: RootRenewalAuditEntry | undefined;
     try {
       return await rotateRootCredential(deps.barrierRegistry, {
         owner: args.owner,
@@ -85,10 +96,22 @@ export function interactiveRootCredential(deps: RenewalDeps, args: InteractiveRo
         from: observed.credentialId,
         widening: false,
         beforeHeadMove: async () => { currentGrant(deps, args); },
+        beforeHeadCas: async (newCredentialId) => {
+          intent = renewalIntent({ ...args, oldCredentialId: observed.credentialId, newCredentialId, reason, at: Date.now() });
+          // The audit append and head move are separate revisions, not an atomic transaction. An
+          // intent never means success; the callback after the CAS appends the distinct outcome.
+          await appendRenewalIntent(deps.barrierRegistry, args, intent);
+        },
+        afterHeadCas: async () => {
+          if (!intent) throw new EpEnvelopeError("internal", "root renewal reached its head CAS without an audit intent");
+          await appendRenewalOutcome(deps.barrierRegistry, args, intent, "committed");
+        },
       });
     } catch (error) {
-      if (error instanceof EpEnvelopeError && error.code === "conflict")
+      if (intent && error instanceof EpEnvelopeError && error.code === "conflict") {
+        await appendRenewalOutcome(deps.barrierRegistry, args, intent, "lost");
         return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+      }
       throw error;
     }
   });

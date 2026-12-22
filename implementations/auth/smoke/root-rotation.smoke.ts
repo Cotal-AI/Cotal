@@ -63,6 +63,7 @@ import { pluginChannelStateResolver } from "../src/callout-authority.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import { interactiveRootCredential, RENEWAL_WINDOW_MS } from "../src/root-renewal.js";
+import { appendRenewalAuditForTest, renewalIntent, renewalOutcome } from "../src/root-renewal-audit.js";
 import { checkChatPinRotation } from "./root-rotation-pin.cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -242,8 +243,8 @@ try {
     interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg, serialize }, {
       owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke",
     }, true);
-  const setRootExpiry = async (l: Life, exp: number): Promise<void> => {
-    const key = credRowKey(l.uid, l.root), entry = await authKv.get(key);
+  const setRootExpiry = async (l: Life, exp: number, credentialId = l.root): Promise<void> => {
+    const key = credRowKey(l.uid, credentialId), entry = await authKv.get(key);
     if (!entry) throw new Error(`no root row ${key}`);
     const row = parseLedgerRow(entry.value, key);
     await authKv.update(key, enc(JSON.stringify({ ...row, exp })), entry.revision);
@@ -252,6 +253,13 @@ try {
     const uid = mintLifecycleUid();
     grantActor(dir, { owner: OWNER, actor, scope: [], allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: uid });
     return { actor, uid, root: await plane!.mintConnectCredential({ owner: OWNER, actor, lifecycleUid: uid }) };
+  };
+  const renewalAudit = async (l: Life): Promise<unknown[]> => {
+    const key = `${lifecycleHeadKey(OWNER, l.actor)}.${l.uid}`;
+    const entry = await registryStores(reg).recordsKv.get(key);
+    if (!entry || entry.operation !== "PUT") return [];
+    const value: unknown = JSON.parse(new TextDecoder().decode(entry.value));
+    return Array.isArray(value) ? value : [value];
   };
 
   // Fault injection at the store boundary. A second registry over the same buckets has its own store handles, so
@@ -310,6 +318,14 @@ try {
     const dueId = await renewal(due), dueRows = await rootRows(due);
     check("R2.1 a root at the renewal threshold rotates", dueId !== due.root && (await head(due)).mapping.currentCredentialId === dueId);
     check("R2.2 the threshold renewal revokes the old root and leaves one active root", dueRows.find(r => r.credentialId === due.root)?.state === "revoked" && activeIds(dueRows) === dueId);
+    const audit1 = await renewalAudit(due);
+    check("R2.3 one renewal appends an intent then a committed outcome", audit1.length === 2
+      && (audit1[0] as { phase?: string }).phase === "intent" && (audit1[1] as { outcome?: string }).outcome === "committed", audit1);
+    await setRootExpiry(due, Date.now() - 1, dueId);
+    const dueId2 = await renewal({ ...due, root: dueId });
+    const audit2 = await renewalAudit(due);
+    check("R2.4 a second renewal appends without rewriting the first pair", dueId2 !== dueId && audit2.length === 4
+      && JSON.stringify(audit2.slice(0, 2)) === JSON.stringify(audit1), audit2);
 
     const expired = await interactiveLife("renewexpired");
     await setRootExpiry(expired, Date.now() - 1);
@@ -345,9 +361,39 @@ try {
       return task;
     };
     const [a, b] = await Promise.all([renewal(l, serialize), renewal(l, serialize)]);
-    const root = await rootRows(l), stamp = (await head(l)).mapping.currentCredentialId;
+    const root = await rootRows(l), stamp = (await head(l)).mapping.currentCredentialId, audit = await renewalAudit(l);
     check("R6.1 both concurrent renewals return the same replacement", a === b && a === stamp, { a, b, stamp });
     check("R6.2 exactly one replacement row was staged and it is the only active root", root.length === 2 && activeIds(root) === stamp, root.map(r => [r.credentialId, r.state]));
+    check("R6.3 the serialized pair writes exactly one intent and one committed outcome", audit.length === 2
+      && (audit[0] as { phase?: string }).phase === "intent" && (audit[1] as { outcome?: string }).outcome === "committed", audit);
+  });
+
+  await cell("R7 an unreadable renewal audit refuses with the head unmoved", async () => {
+    const l = await interactiveLife("renewbadaudit");
+    await setRootExpiry(l, Date.now() - 1);
+    const key = `${lifecycleHeadKey(OWNER, l.actor)}.${l.uid}`;
+    await registryStores(reg).recordsKv.put(key, enc(JSON.stringify({ not: "a list" })));
+    const before = await head(l), root = await rootRows(l), gate = await authKv.get(`gate.${l.uid}`);
+    const result = await outcome(() => renewal(l));
+    check("R7.1 an unreadable audit value refuses", result === "failed-precondition", result);
+    check("R7.2 the unreadable-audit refusal leaves head, rows and gate unchanged", (await head(l)).revision === before.revision
+      && JSON.stringify(await rootRows(l)) === JSON.stringify(root) && (await authKv.get(`gate.${l.uid}`))?.revision === gate?.revision);
+  });
+
+  await cell("R8 an oversized renewal audit refuses before its store write", async () => {
+    const target = { owner: OWNER, actor: "oversize", lifecycleUid: mintLifecycleUid() };
+    const intent = renewalIntent({ ...target, oldCredentialId: mintLifecycleUid(), newCredentialId: mintLifecycleUid(),
+      reason: "recovery-after-expiry", at: Date.now() });
+    let writes = 0;
+    const result = await outcome(() => appendRenewalAuditForTest({
+      read: async () => undefined,
+      create: async () => { writes++; },
+      update: async () => { writes++; },
+      limit: async () => 64,
+      maxPayload: () => 64,
+    }, target, intent, renewalOutcome(intent, "committed", Date.now())));
+    check("R8.1 an intent plus required outcome that cannot fit is refused", result === "failed-precondition", result);
+    check("R8.2 the oversized append submits no write", writes === 0, writes);
   });
 
   await cell("T1 a reissue writes one fresh active root row and CASes the head before it returns", async () => {

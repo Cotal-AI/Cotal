@@ -55,6 +55,10 @@ interface RotateArgs {
   now?: () => number;
   /** Renewal revalidates its file grant after staging and before this function moves the head. */
   beforeHeadMove?: (replacementCredentialId: string) => Promise<void>;
+  /** Renewal writes its durable intent immediately before the head CAS. */
+  beforeHeadCas?: (replacementCredentialId: string) => Promise<void>;
+  /** Renewal records the known committed result before its replacement can be released. */
+  afterHeadCas?: (replacementCredentialId: string) => Promise<void>;
 }
 
 const isRootRow = (row: { sourceChain: readonly string[] }): boolean => row.sourceChain.length === 1 && row.sourceChain[0] === "root";
@@ -159,6 +163,7 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
     headRevision = await readHeadNamingFrom(reg, args);
     if (!args.widening) await revokeBeforeCas(reg, lifecycleUid, args.from, credentialId);
     await args.beforeHeadMove?.(credentialId);
+    await args.beforeHeadCas?.(credentialId);
   } catch (e) {
     // The CAS call was never made, so the stamp provably did not land, whatever the error was.
     await revokeStaged();
@@ -171,6 +176,7 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
     if (e instanceof EpEnvelopeError && (e.code === "conflict" || e.code === "failed-precondition")) await revokeStaged();
     throw e;
   }
+  await args.afterHeadCas?.(credentialId);
   if (!args.widening) await revokeOlderRoots(reg, lifecycleUid, credentialId);
   if (linked) await commitAgentLinkAtRootMint(reg, { owner, actor, lifecycleUid }, now());
   return credentialId;
