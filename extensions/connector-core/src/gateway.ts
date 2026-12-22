@@ -252,7 +252,7 @@ const selectionShape = (suggest: boolean) => ({
   capabilities: z
     .array(z.enum(["spawn", "run", "artifacts"]))
     .optional()
-    .describe("spawn: start and stop agents through a manager. run: start and manage workflow runs. artifacts: send files to the channels you may post to, and fetch files from those you may read." +
+    .describe("spawn: start and stop agents through a manager. run: start and manage workflow runs. artifacts: put, fetch and list artifacts on the channels you may read." +
       (suggest ? " Leave it out to have spawn and run ticked when the person reviews a new request, or pass an empty list for neither." : "")),
 });
 
