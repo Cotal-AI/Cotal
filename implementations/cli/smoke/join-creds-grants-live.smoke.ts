@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   CotalEndpoint, DEV_OWNER, SERVICE_READY, authorizeServeGrant, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject,
-  compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, createSpaceAuth, credsClaims, credsFromJwt,
+  compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, createSpaceAuth, credsClaims,
   legacyPluginChannelFilters, mintCreds, mintLifecycleUid, newIdentity, openRecordsBucket, pluginChannelStream,
   principalKey, publishContractArtifact, registerServiceInstance, rejectionText, seedChannelRegistry,
   serveEndpoint, setupSpaceStreams, singleDocumentClosure, standaloneConnectOpts, writeServiceStatus,
@@ -19,9 +19,7 @@ import {
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
-import { encodeUser } from "@nats-io/jwt";
-import { fromPublic, fromSeed } from "@nats-io/nkeys";
-import { agentGrants, agentSecretFilePaths, authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
+import { agentSecretFilePaths, authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
@@ -64,6 +62,7 @@ interface JsonEnvelope {
     kind?: string;
     changed?: { kind?: string; acknowledged?: boolean }[];
     grants?: { read?: string[]; post?: string[]; fromIdentity?: string[] };
+    output?: string;
   };
   warnings?: { code?: string; message?: string }[];
 }
@@ -264,7 +263,7 @@ try {
       check("endpoint caller failure after its intent write has one complete retained-intent outcome",
         code === 3 && dropped > 0 && existsSync(intent) && !existsSync(out) && text.includes("OPERATION_UNKNOWN")
           && reason === "intent-written", text);
-      console.log(`OBS static_issuer caller_after_intent reason=${reason} intent=present output=absent provisioning=submission-not-reached relay_drops=${dropped}`);
+      console.log(`OBS static_issuer caller_after_intent reason=${reason} intent=present output=absent provisioning=unconfirmed relay_drops=${dropped}`);
     } finally {
       recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
       for (const socket of sockets) socket.destroy();
@@ -395,9 +394,8 @@ try {
     } finally { await wire.close(); }
   }
 
-  // An agent remint carries semantic channel grants from both routing rails, then the current
-  // protected state chooses the new credential's rail. Each source also carries `general`, the
-  // ordinary-channel control whose row is the same in both modes.
+  // Existing plugin credentials refuse reinterpretation. Fresh persona and flag issuance still
+  // select the current protected rail, while ordinary allow-only credentials remain carryable.
   {
     const channel = "ext.fixture.carried";
     const setMode = async (enabled: boolean, epoch: number) => {
@@ -407,6 +405,7 @@ try {
         await (await new Kvm(wire).open(channelBucket(space))).put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled, epoch }));
       } finally { await wire.close(); }
     };
+    await setMode(true, 4);
     const source = async (label: string, isolated: boolean) => {
       const file = join(dir, `${label}-source.creds`);
       writeFileSync(file, await mintCreds(auth, newIdentity(), "agent", {
@@ -414,165 +413,113 @@ try {
       }), { mode: 0o600 });
       return file;
     };
-    const shapeOf = (file: string): "legacy" | "isolated" | "missing" | "mixed" => {
-      const claims = credsClaims(readFileSync(file, "utf8"));
-      const actor = claims.sub!;
-      const pub = claims.nats?.pub?.allow ?? [], sub = claims.nats?.sub?.allow ?? [];
-      const has = (mode: "legacy" | "isolated") => pub.includes(channelRoute(space, DEV_OWNER, actor, channel, mode).subject)
-        && sub.includes(channelRoute(space, "*", "*", channel, mode).subject);
-      const legacy = has("legacy"), isolated = has("isolated");
-      return legacy && isolated ? "mixed" : isolated ? "isolated" : legacy ? "legacy" : "missing";
-    };
-    const carry = async (label: string, from: "legacy" | "isolated", current: "legacy" | "isolated", epoch: number) => {
-      await setMode(current === "isolated", epoch);
-      const identity = await source(label, from === "isolated");
-      const out = join(dir, `${label}-carried.creds`);
-      const run = cli("auth", "mint", label, "--space", space, "--identity", identity, "--provision", "--no-persona", "--out", out, "--json");
-      const code = await run.exited;
-      const shape = code === 0 && existsSync(out) ? shapeOf(out) : "missing";
-      const grants = code === 0 ? (JSON.parse(run.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { result?: { grants?: { read?: string[]; post?: string[]; fromIdentity?: string[] } } }).result?.grants : undefined;
-      const complete = code === 0 && existsSync(out) && shape === current
-        && grants?.read?.includes("general") === true && grants.post?.includes("general") === true
-        && grants.read.includes(channel) && grants.post.includes(channel)
-        && grants.fromIdentity?.includes("read") === true && grants.fromIdentity.includes("post");
-      check(`grant carry ${from} to ${current}: shipped identity remint has one complete credential outcome`, complete, run.output());
-      console.log(`OBS static_issuer grant_carry from=${from} current=${current} shape=${shape} plugin_read=${grants?.read?.includes(channel) === true} plugin_post=${grants?.post?.includes(channel) === true} carried=${grants?.fromIdentity?.join("/") ?? "none"}`);
-      return { shape, grants };
-    };
-    const sameMode = await carry("carry_isolated", "isolated", "isolated", 4);
-    const routedOff = await carry("carry_isolated_off", "isolated", "legacy", 5);
-    const routedOn = await carry("carry_legacy_on", "legacy", "isolated", 6);
-    check("grant carry uses the current routing rail in all three source/current combinations",
-      sameMode.shape === "isolated" && routedOff.shape === "legacy" && routedOn.shape === "isolated",
-      JSON.stringify({ sameMode: sameMode.shape, routedOff: routedOff.shape, routedOn: routedOn.shape }));
-
-    // Replacement warnings read the old credential but never inherit from it. One replacement
-    // deliberately drops the old grants; the control names the same grants explicitly.
+    // Replacement comparison refuses an isolated plugin credential before changing its standing file.
     const mintStanding = async (label: string) => {
       const run = cli("auth", "mint", label, "--space", space, "--provision", "--no-expiry", "--no-persona",
         "--allow-subscribe", channel, "--allow-publish", channel, "--json");
       check(`${label}: enabled-mode replacement fixture is provisioned`, await run.exited === 0, run.output());
     };
     await mintStanding("replace_plugin_drop");
+    const droppedPath = agentSecretFilePaths(project, space, "replace_plugin_drop").creds;
+    const droppedBefore = readFileSync(droppedPath);
     const dropped = cli("auth", "mint", "replace_plugin_drop", "--space", space, "--replace", "--no-persona", "--json");
-    const droppedCode = await dropped.exited;
-    const droppedWarning = (JSON.parse(dropped.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code?: string; message?: string }[] })
-      .warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
-    check("plugin replacement drop names the held plugin read and post grants",
-      droppedCode === 0 && droppedWarning?.includes(`held read ${channel}, post ${channel}`) === true
-        && droppedWarning.includes(`--allow-subscribe ${channel} --allow-publish ${channel}`), dropped.output());
-    console.log(`OBS static_issuer replace_plugin_drop warning=${JSON.stringify(droppedWarning ?? "absent")}`);
+    const droppedCode = await dropped.exited, droppedText = dropped.output(), droppedEnvelope = jsonEnvelope(droppedText);
+    const droppedUnchanged = readFileSync(droppedPath).equals(droppedBefore);
+    check("plugin replacement refuses before changing the standing credential",
+      droppedCode === 2 && droppedEnvelope.outcome === "refused" && droppedEnvelope.error?.code === "UNSUPPORTED"
+        && droppedEnvelope.changed === undefined && droppedUnchanged && droppedText.includes("credential being replaced holds plugin-channel rows")
+        && !droppedText.includes('"kind":"credential-minted"'),
+      cellDetail(droppedText, { exit: droppedCode, outcome: droppedEnvelope.outcome, code: droppedEnvelope.error?.code,
+        changed: droppedEnvelope.changed ?? "absent", standingUnchanged: droppedUnchanged, credentialReceipt: droppedText.includes('"kind":"credential-minted"') }));
 
-    await mintStanding("replace_plugin_same");
-    const same = cli("auth", "mint", "replace_plugin_same", "--space", space, "--replace", "--no-persona",
-      "--allow-subscribe", channel, "--allow-publish", channel, "--json");
-    const sameCode = await same.exited;
-    const sameEnvelope = jsonEnvelope(same.output());
-    const sameWarning = sameEnvelope.warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
-    check("file-only plugin replacement keeps main's changed-grants warning",
-      sameCode === 0 && sameEnvelope.outcome === "ok" && sameEnvelope.result?.kind === "credential-minted" && sameWarning !== undefined,
-      cellDetail(same.output(), { exit: sameCode, outcome: sameEnvelope.outcome, resultKind: sameEnvelope.result?.kind, warningPresent: sameWarning !== undefined }));
-    console.log(`OBS static_issuer replace_plugin_same warning=${JSON.stringify(sameWarning ?? "absent")}`);
+    const pluginIdentitySource = await source("plugin_identity_refusal", true);
+    const pluginIdentityOut = join(dir, "plugin-identity-refusal.creds");
+    const pluginIdentity = cli("auth", "mint", "plugin_identity_refusal", "--space", space, "--identity", pluginIdentitySource,
+      "--out", pluginIdentityOut, "--json");
+    const pluginIdentityCode = await pluginIdentity.exited, pluginIdentityText = pluginIdentity.output();
+    const pluginIdentityEnvelope = jsonEnvelope(pluginIdentityText);
+    check("plugin-row identity carry refuses before file-only publication",
+      pluginIdentityCode === 2 && pluginIdentityEnvelope.outcome === "refused" && pluginIdentityEnvelope.error?.code === "UNSUPPORTED"
+        && pluginIdentityEnvelope.changed === undefined && !existsSync(pluginIdentityOut)
+        && pluginIdentityText.includes("--identity holds plugin-channel rows") && !pluginIdentityText.includes('"kind":"credential-minted"'),
+      cellDetail(pluginIdentityText, { exit: pluginIdentityCode, outcome: pluginIdentityEnvelope.outcome, code: pluginIdentityEnvelope.error?.code,
+        changed: pluginIdentityEnvelope.changed ?? "absent", outputExists: existsSync(pluginIdentityOut), credentialReceipt: pluginIdentityText.includes('"kind":"credential-minted"') }));
 
-    for (const [label, grant] of [["file_only_ext", "ext"], ["file_only_ext_family", "ext.>"], ["file_only_ext_team", "ext.team"], ["file_only_ext_star", "ext.*.x"]] as const) {
-      const identity = join(dir, `${label}-source.creds`), sourceIdentity = newIdentity();
-      writeFileSync(identity, await mintCreds(auth, sourceIdentity, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: [grant], allowPublish: [grant] }), { mode: 0o600 });
-      const out = join(dir, `${label}-new.creds`);
-      const run = cli("auth", "mint", label, "--space", space, "--identity", identity, "--out", out, "--json");
-      const code = await run.exited, envelope = jsonEnvelope(run.output()), claims = code === 0 ? credsClaims(readFileSync(out, "utf8")) : undefined;
-      const actor = claims?.sub ?? "missing";
-      check(`file-only identity carry keeps main's legacy chat shape for ${grant}`,
-        code === 0 && envelope.outcome === "ok" && envelope.result?.kind === "credential-minted"
-          && claims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", grant, "legacy").subject) === true
-          && claims.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, actor, grant, "legacy").subject) === true,
-        cellDetail(run.output(), { exit: code, outcome: envelope.outcome, resultKind: envelope.result?.kind, outputExists: existsSync(out), readLegacy: claims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", grant, "legacy").subject) === true,
-          postLegacy: claims?.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, actor, grant, "legacy").subject) === true }));
-    }
+    const denyIdentitySource = join(dir, "deny-identity-source.creds");
+    writeFileSync(denyIdentitySource, await mintCreds(auth, newIdentity(), "agent", {
+      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["team.>"], denySubscribe: ["team.private"],
+    }), { mode: 0o600 });
+    const denyIdentityBefore = readFileSync(denyIdentitySource), denyIdentityOut = join(dir, "deny-identity-out.creds");
+    const denyIdentity = cli("auth", "mint", "deny_identity_refusal", "--space", space, "--identity", denyIdentitySource,
+      "--out", denyIdentityOut, "--json");
+    const denyIdentityCode = await denyIdentity.exited, denyIdentityText = denyIdentity.output(), denyIdentityEnvelope = jsonEnvelope(denyIdentityText);
+    check("native-deny identity carry refuses before file-only publication",
+      denyIdentityCode === 2 && denyIdentityEnvelope.outcome === "refused" && denyIdentityEnvelope.error?.code === "UNSUPPORTED"
+        && denyIdentityEnvelope.changed === undefined && !existsSync(denyIdentityOut) && readFileSync(denyIdentitySource).equals(denyIdentityBefore)
+        && denyIdentityText.includes("--identity holds native deny rows") && !denyIdentityText.includes('"kind":"credential-minted"'),
+      cellDetail(denyIdentityText, { exit: denyIdentityCode, outcome: denyIdentityEnvelope.outcome, code: denyIdentityEnvelope.error?.code,
+        changed: denyIdentityEnvelope.changed ?? "absent", outputExists: existsSync(denyIdentityOut), sourceUnchanged: readFileSync(denyIdentitySource).equals(denyIdentityBefore),
+        credentialReceipt: denyIdentityText.includes('"kind":"credential-minted"') }));
 
-    const overriddenSource = await source("file_only_overridden", true);
-    const overriddenOut = join(dir, "file-only-overridden.creds");
-    const overridden = cli("auth", "mint", "file_only_overridden", "--space", space, "--identity", overriddenSource,
-      "--allow-subscribe", "general", "--allow-publish", "general", "--out", overriddenOut, "--json");
-    const overriddenCode = await overridden.exited, overriddenEnvelope = jsonEnvelope(overridden.output());
-    const overriddenClaims = overriddenCode === 0 ? credsClaims(readFileSync(overriddenOut, "utf8")) : undefined;
-    check("file-only explicit ACL flags replace both plugin grants",
-      overriddenCode === 0 && overriddenEnvelope.outcome === "ok" && overriddenEnvelope.result?.kind === "credential-minted"
-        && overriddenClaims?.nats?.sub?.allow?.some((row) => row.endsWith(".chat.*.*.general")) === true
-        && !JSON.stringify(overriddenClaims.nats).includes(channel),
-      cellDetail(overridden.output(), { exit: overriddenCode, outcome: overriddenEnvelope.outcome, resultKind: overriddenEnvelope.result?.kind,
-        outputExists: existsSync(overriddenOut), generalRead: overriddenClaims?.nats?.sub?.allow?.some((row) => row.endsWith(".chat.*.*.general")) === true,
-        pluginGrantPresent: (JSON.stringify(overriddenClaims?.nats) ?? "").includes(channel) }));
+    const ordinaryIdentitySource = join(dir, "ordinary-identity-source.creds");
+    writeFileSync(ordinaryIdentitySource, await mintCreds(auth, newIdentity(), "agent", {
+      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["general"], allowPublish: ["general"],
+    }), { mode: 0o600 });
+    const ordinaryIdentityOut = join(dir, "ordinary-identity-out.creds");
+    const ordinaryIdentity = cli("auth", "mint", "ordinary_identity_control", "--space", space, "--identity", ordinaryIdentitySource,
+      "--out", ordinaryIdentityOut, "--json");
+    const ordinaryIdentityCode = await ordinaryIdentity.exited, ordinaryIdentityEnvelope = jsonEnvelope(ordinaryIdentity.output());
+    check("ordinary allow-only file identity carry remains supported",
+      ordinaryIdentityCode === 0 && ordinaryIdentityEnvelope.outcome === "ok" && ordinaryIdentityEnvelope.result?.kind === "credential-minted"
+        && existsSync(ordinaryIdentityOut) && ordinaryIdentityEnvelope.result.grants?.read?.includes("general") === true,
+      cellDetail(ordinaryIdentity.output(), { exit: ordinaryIdentityCode, outcome: ordinaryIdentityEnvelope.outcome,
+        resultKind: ordinaryIdentityEnvelope.result?.kind, outputExists: existsSync(ordinaryIdentityOut), grants: ordinaryIdentityEnvelope.result?.grants }));
 
-    const inPlaceSource = join(dir, "file-only-in-place.creds"), inPlaceIdentity = newIdentity();
-    writeFileSync(inPlaceSource, await mintCreds(auth, inPlaceIdentity, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: ["ext.team"], allowPublish: ["ext.team"] }), { mode: 0o600 });
-    const inPlace = cli("auth", "mint", "file_only_in_place", "--space", space, "--identity", inPlaceSource, "--out", inPlaceSource, "--json");
-    const inPlaceCode = await inPlace.exited, inPlaceEnvelope = jsonEnvelope(inPlace.output());
-    check("file-only in-place identity remint succeeds with legacy chat grants",
-      inPlaceCode === 0 && inPlaceEnvelope.outcome === "ok" && inPlaceEnvelope.result?.kind === "credential-minted"
-        && credsClaims(readFileSync(inPlaceSource, "utf8")).nats?.sub?.allow?.some((row) => row.includes(".chat.*.*.ext.team")) === true,
-      cellDetail(inPlace.output(), { exit: inPlaceCode, outcome: inPlaceEnvelope.outcome, resultKind: inPlaceEnvelope.result?.kind,
-        outputExists: existsSync(inPlaceSource), legacyRead: credsClaims(readFileSync(inPlaceSource, "utf8")).nats?.sub?.allow?.some((row) => row.includes(".chat.*.*.ext.team")) === true }));
+    const ordinaryReplaceLabel = "ordinary_replace_control";
+    const ordinaryStanding = cli("auth", "mint", ordinaryReplaceLabel, "--space", space, "--no-expiry", "--no-persona",
+      "--allow-subscribe", "general", "--allow-publish", "general", "--json");
+    check("ordinary replacement control starts with an allow-only credential", await ordinaryStanding.exited === 0, ordinaryStanding.output());
+    const ordinaryReplace = cli("auth", "mint", ordinaryReplaceLabel, "--space", space, "--replace", "--no-persona",
+      "--allow-subscribe", "general", "--allow-publish", "general", "--json");
+    const ordinaryReplaceCode = await ordinaryReplace.exited, ordinaryReplaceEnvelope = jsonEnvelope(ordinaryReplace.output());
+    check("ordinary allow-only standing credential still replaces",
+      ordinaryReplaceCode === 0 && ordinaryReplaceEnvelope.outcome === "ok" && ordinaryReplaceEnvelope.result?.kind === "credential-minted",
+      cellDetail(ordinaryReplace.output(), { exit: ordinaryReplaceCode, outcome: ordinaryReplaceEnvelope.outcome, resultKind: ordinaryReplaceEnvelope.result?.kind }));
 
-    const mine = channelRoute(space, "*", "*", channel, "isolated").subject;
-    const foreign = channelRoute("foreign-space", "*", "*", channel, "isolated").subject;
-    const foreignDecoded = agentGrants({ sub: { allow: [foreign] }, pub: { allow: [] } }, space);
-    const mineDecoded = agentGrants({ sub: { allow: [mine] }, pub: { allow: [] } }, space);
-    const foreignDisposition = foreignDecoded.unrepresentable?.some((row) => row.reason === "foreign-space") ? "refused"
-      : foreignDecoded.read.includes(channel) ? "leaked" : "dropped";
-    check("foreign-space plugin grant is named unrepresentable and keeps the same-space control",
-      foreignDisposition === "refused" && foreignDecoded.read.length === 0 && JSON.stringify(mineDecoded.read) === JSON.stringify([channel]),
-      JSON.stringify({ foreignDisposition, foreignDecoded, mineDecoded, sameSpaceControl: JSON.stringify(mineDecoded.read) === JSON.stringify([channel]) }));
-    console.log(`OBS static_issuer foreign_plugin_grant disposition=${foreignDisposition}`);
+    const onIdentityOut = join(dir, "enabled-ordinary-identity.creds");
+    const onIdentity = cli("auth", "mint", "enabled_ordinary_identity", "--space", space, "--identity", ordinaryIdentitySource,
+      "--provision", "--out", onIdentityOut, "--json");
+    const onIdentityCode = await onIdentity.exited, onIdentityText = onIdentity.output(), onIdentityEnvelope = jsonEnvelope(onIdentityText);
+    check("provisioned identity carry refuses while plugin channels are on",
+      onIdentityCode === 2 && onIdentityEnvelope.outcome === "refused" && onIdentityEnvelope.error?.code === "UNSUPPORTED"
+        && onIdentityEnvelope.changed === undefined && !existsSync(onIdentityOut)
+        && onIdentityText.includes("space has plugin channels on") && !onIdentityText.includes('"kind":"credential-minted"'),
+      cellDetail(onIdentityText, { exit: onIdentityCode, outcome: onIdentityEnvelope.outcome, code: onIdentityEnvelope.error?.code,
+        changed: onIdentityEnvelope.changed ?? "absent", outputExists: existsSync(onIdentityOut), credentialReceipt: onIdentityText.includes('"kind":"credential-minted"') }));
 
-    const partialAllow = channelRoute(space, "*", "*", "ext.slack.>", "isolated").subject;
-    const partialDeny = channelRoute(space, "*", "*", "ext.slack.private", "isolated").subject;
-    const partialDecoded = agentGrants({ sub: { allow: [partialAllow], deny: [partialDeny] }, pub: { allow: [] } }, space);
-    const partialDisposition = (partialDecoded as { unrepresentable?: unknown }).unrepresentable !== undefined ? "unrepresentable"
-      : partialDecoded.read.includes("ext.slack.>") ? "kept" : "dropped";
-    check("representable partially denied plugin grant decoding keeps the exact logical allow and deny",
-      partialDisposition === "kept" && JSON.stringify(partialDecoded.read) === JSON.stringify(["ext.slack.>"])
-        && JSON.stringify(partialDecoded.denyRead) === JSON.stringify(["ext.slack.private"]),
-      JSON.stringify({ partialDisposition, partialDecoded }));
-    console.log(`OBS static_issuer partial_deny disposition=${partialDisposition}`);
-    const partialIdentity = newIdentity();
-    const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
-    try {
-      const jwt = await encodeUser("agent", fromPublic(partialIdentity.id), fromPublic(auth.account.pub), {
-        sub: { allow: [partialAllow], deny: [partialDeny] }, pub: { allow: [] },
-      }, { signer, exp: Math.floor(Date.now() / 1000) + 600 });
-      const partialSource = join(dir, "partial-deny-source.creds"), partialOut = join(dir, "partial-deny-remint.creds");
-      writeFileSync(partialSource, credsFromJwt(jwt, partialIdentity), { mode: 0o600 });
-      const partialMint = cli("auth", "mint", "partial_deny_remint", "--space", space, "--identity", partialSource, "--provision", "--out", partialOut, "--json");
-      const partialCode = await partialMint.exited;
-      const partialEnvelope = jsonEnvelope(partialMint.output());
-      const partialClaims = partialCode === 0 && existsSync(partialOut) ? credsClaims(readFileSync(partialOut, "utf8")) : undefined;
-      const exactRemainder = partialClaims?.nats?.sub?.allow?.includes(partialAllow) === true && partialClaims.nats.sub.deny?.includes(partialDeny) === true;
-      check("representable partially denied plugin grant re-mints the exact allow and deny",
-        partialCode === 0 && partialEnvelope.outcome === "ok" && partialEnvelope.result?.kind === "credential-minted" && exactRemainder,
-        cellDetail(partialMint.output(), { exit: partialCode, outcome: partialEnvelope.outcome, resultKind: partialEnvelope.result?.kind,
-          outputExists: existsSync(partialOut), exactAllow: partialClaims?.nats?.sub?.allow?.includes(partialAllow) === true,
-          exactDeny: partialClaims?.nats?.sub?.deny?.includes(partialDeny) === true }));
-    } finally { signer.clear(); }
+    const onReplaceLabel = "enabled_replace_refusal";
+    const onReplaceStanding = cli("auth", "mint", onReplaceLabel, "--space", space, "--no-expiry", "--no-persona",
+      "--allow-subscribe", "general", "--allow-publish", "general", "--json");
+    check("enabled replacement refusal starts with an ordinary unbounded credential", await onReplaceStanding.exited === 0, onReplaceStanding.output());
+    const onReplacePath = agentSecretFilePaths(project, space, onReplaceLabel).creds, onReplaceBefore = readFileSync(onReplacePath);
+    const onReplace = cli("auth", "mint", onReplaceLabel, "--space", space, "--replace", "--provision", "--no-persona",
+      "--allow-subscribe", "general", "--allow-publish", "general", "--json");
+    const onReplaceCode = await onReplace.exited, onReplaceText = onReplace.output(), onReplaceEnvelope = jsonEnvelope(onReplaceText);
+    check("provisioned replacement refuses while plugin channels are on",
+      onReplaceCode === 2 && onReplaceEnvelope.outcome === "refused" && onReplaceEnvelope.error?.code === "UNSUPPORTED"
+        && onReplaceEnvelope.changed === undefined && readFileSync(onReplacePath).equals(onReplaceBefore)
+        && onReplaceText.includes("space has plugin channels on") && !onReplaceText.includes('"kind":"credential-minted"'),
+      cellDetail(onReplaceText, { exit: onReplaceCode, outcome: onReplaceEnvelope.outcome, code: onReplaceEnvelope.error?.code,
+        changed: onReplaceEnvelope.changed ?? "absent", standingUnchanged: readFileSync(onReplacePath).equals(onReplaceBefore),
+        credentialReceipt: onReplaceText.includes('"kind":"credential-minted"') }));
 
-    const unrepresentableIdentity = newIdentity();
-    const unrepresentableDeny = channelRoute(space, DEV_OWNER, "another_actor", "ext.slack.private", "isolated").subject;
-    const unrepresentableSigner = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
-    try {
-      const jwt = await encodeUser("agent", fromPublic(unrepresentableIdentity.id), fromPublic(auth.account.pub), {
-        sub: { allow: [partialAllow], deny: [unrepresentableDeny] }, pub: { allow: [] },
-      }, { signer: unrepresentableSigner, exp: Math.floor(Date.now() / 1000) + 600 });
-      const source = join(dir, "unrepresentable-deny-source.creds");
-      writeFileSync(source, credsFromJwt(jwt, unrepresentableIdentity), { mode: 0o600 });
-      const before = readFileSync(source);
-      const remint = cli("auth", "mint", "unrepresentable_deny_remint", "--space", space, "--identity", source, "--provision", "--out", source, "--json");
-      const code = await remint.exited;
-      const text = remint.output(), envelope = jsonEnvelope(text), unchanged = readFileSync(source).equals(before);
-      check("unrepresentable partially denied plugin grant refuses by name without changing the standing file",
-        code === 2 && envelope.outcome === "refused" && envelope.error?.code === "PERMISSION_DENIED" && unchanged
-          && text.includes("native denies") && !text.includes('"kind":"credential-minted"'),
-        cellDetail(text, { exit: code, outcome: envelope.outcome, code: envelope.error?.code, unchanged,
-          namedNativeDenies: text.includes("native denies"), credentialReceipt: text.includes('"kind":"credential-minted"') }));
-    } finally { unrepresentableSigner.clear(); }
+    const doctor = cli("doctor", "auth", "--space", space, "--json");
+    const doctorCode = await doctor.exited, doctorText = doctor.output();
+    check("doctor names the plugin-row advice refusal without mint flags",
+      doctorCode === 0 && doctorText.includes("this credential holds plugin-channel rows")
+        && !doctorText.includes(`--allow-subscribe ${channel}`) && !doctorText.includes(`--allow-publish ${channel}`),
+      cellDetail(doctorText, { exit: doctorCode, namedRefusal: doctorText.includes("this credential holds plugin-channel rows"),
+        pluginMintFlags: doctorText.includes(`--allow-subscribe ${channel}`) || doctorText.includes(`--allow-publish ${channel}`) }));
 
     const agents = join(project, ".cotal", "agents");
     mkdirSync(agents, { recursive: true });
@@ -595,10 +542,11 @@ try {
       cellDetail(ordinaryBoot.output(), { exit: ordinaryBootCode, outcome: ordinaryBootEnvelope.outcome,
         resultKind: ordinaryBootEnvelope.result?.kind, outputExists: existsSync(ordinaryBootOut) }));
 
+    await setMode(false, 7);
     writeFileSync(join(agents, "identity_persona_overlay.md"), "---\nname: identity_persona_overlay\nsubscribe: [general]\nallowSubscribe: ['>']\n---\nIdentity precedence fixture.\n");
     const identityPersonaSource = join(dir, "identity-persona-source.creds");
     writeFileSync(identityPersonaSource, await mintCreds(auth, newIdentity(), "agent", {
-      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["ops"], allowPublish: [], pluginChannelsEnabled: true,
+      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["ops"], allowPublish: [],
     }), { mode: 0o600 });
     const identityPersonaOut = join(dir, "identity-persona-out.creds");
     const identityPersona = cli("auth", "mint", "identity_persona_overlay", "--space", space, "--identity", identityPersonaSource,
@@ -606,8 +554,8 @@ try {
     const identityPersonaCode = await identityPersona.exited, identityPersonaText = identityPersona.output();
     const identityPersonaEnvelope = jsonEnvelope(identityPersonaText);
     const identityPersonaClaims = identityPersonaCode === 0 && existsSync(identityPersonaOut) ? credsClaims(readFileSync(identityPersonaOut, "utf8")) : undefined;
-    const identityPersonaRead = channelRoute(space, "*", "*", "ops", "isolated").subject;
-    const personaRead = channelRoute(space, "*", "*", "general", "isolated").subject;
+    const identityPersonaRead = channelRoute(space, "*", "*", "ops", "legacy").subject;
+    const personaRead = channelRoute(space, "*", "*", "general", "legacy").subject;
     const identityPersonaChanges = identityPersonaEnvelope.result?.changed?.map((row) => row.kind) ?? [];
     check("provisioned identity carry takes its read list in place of persona subscriptions",
       identityPersonaCode === 0 && identityPersonaEnvelope.outcome === "ok" && identityPersonaEnvelope.result?.kind === "credential-minted"
@@ -621,6 +569,7 @@ try {
         outputExists: existsSync(identityPersonaOut), carriedReadPresent: identityPersonaClaims?.nats?.sub?.allow?.includes(identityPersonaRead) === true,
         personaReadPresent: identityPersonaClaims?.nats?.sub?.allow?.includes(personaRead) === true, changedKinds: identityPersonaChanges }));
 
+    await setMode(true, 8);
     const invalidService = await serveCallerFixture(auth, broker.servers, space, "com.example.invalid-caller");
     try {
       const occupiedOut = join(dir, "occupied-caller.creds"), occupiedIntent = `${occupiedOut}.issuance.json`;
@@ -639,21 +588,30 @@ try {
           changed: occupiedEnvelope.changed ?? "absent", outputUnchanged: occupiedUnchanged, intentExists: existsSync(occupiedIntent),
           falseIntentRemedy: occupiedText.includes("remove the retained issuance intent") }));
 
-      const invalidOut = join(dir, "invalid-caller.creds");
-      const invalid = cli("auth", "mint", "invalid_caller", "--space", space, "--endpoint", invalidService.endpoint,
-        "--channels", "ext.>", "--out", invalidOut, "--json");
-      const invalidCode = await invalid.exited, invalidText = invalid.output();
-      const invalidEnvelope = jsonEnvelope(invalidText);
-      const invalidDisposition = invalidEnvelope.outcome ?? "other";
-      check("invalid endpoint caller plugin pattern is partial after its retained intent and before provisioning",
-        invalidCode === 4 && !existsSync(invalidOut) && invalidEnvelope.outcome === "partial" && invalidEnvelope.error?.code === "OPERATION_PARTIAL"
-          && invalidEnvelope.changed?.some((row) => row.kind === "private-issuance-intent" && row.acknowledged === true) === true
-          && invalidText.includes("no caller provisioning was submitted"),
-        cellDetail(invalidText, { exit: invalidCode, disposition: invalidDisposition, outputExists: existsSync(invalidOut),
-          retainedIntent: invalidEnvelope.changed?.some((row) => row.kind === "private-issuance-intent" && row.acknowledged === true) === true }));
-      console.log(`OBS static_issuer invalid_endpoint_caller disposition=${invalidDisposition}`);
+      const onOut = join(dir, "enabled-caller.creds"), onIntent = `${onOut}.issuance.json`;
+      const onCaller = cli("auth", "mint", "enabled_caller", "--space", space, "--endpoint", invalidService.endpoint,
+        "--out", onOut, "--json");
+      const onCode = await onCaller.exited, onText = onCaller.output(), onEnvelope = jsonEnvelope(onText);
+      check("endpoint caller refuses in an enabled plugin space before any effect",
+        onCode === 2 && onEnvelope.outcome === "refused" && onEnvelope.error?.code === "UNSUPPORTED"
+          && onEnvelope.changed === undefined && !existsSync(onOut) && !existsSync(onIntent)
+          && onText.includes("space has plugin channels on") && !onText.includes('"kind":"endpoint-caller-written"'),
+        cellDetail(onText, { exit: onCode, outcome: onEnvelope.outcome, code: onEnvelope.error?.code,
+          changed: onEnvelope.changed ?? "absent", outputExists: existsSync(onOut), intentExists: existsSync(onIntent),
+          callerReceipt: onText.includes('"kind":"endpoint-caller-written"') }));
     } finally { await invalidService.close(); }
-    await setMode(false, 7);
+    await setMode(false, 9);
+
+    const offService = await serveCallerFixture(auth, broker.servers, space, "com.example.off-caller");
+    try {
+      const offOut = join(dir, "off-caller.creds");
+      const offCaller = cli("auth", "mint", "off_caller", "--space", space, "--endpoint", offService.endpoint,
+        "--out", offOut, "--json");
+      const offCode = await offCaller.exited, offEnvelope = jsonEnvelope(offCaller.output());
+      check("endpoint caller in an off space issues as before",
+        offCode === 0 && offEnvelope.outcome === "ok" && offEnvelope.result?.kind === "endpoint-caller-written" && existsSync(offOut),
+        cellDetail(offCaller.output(), { exit: offCode, outcome: offEnvelope.outcome, resultKind: offEnvelope.result?.kind, outputExists: existsSync(offOut) }));
+    } finally { await offService.close(); }
   }
 
   // A routing provisioner dropped after the command's successful preflight is a dependency

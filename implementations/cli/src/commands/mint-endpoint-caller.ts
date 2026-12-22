@@ -14,7 +14,7 @@ import {
 import { staticMintAuthority } from "../lib/credential-authority.js";
 import { openEndpointConnection, pairedCallerCommand } from "../lib/endpoint-client.js";
 import { endpointFailure } from "../lib/endpoint-errors.js";
-import { withPluginChannelProvisioner } from "../lib/provisioner.js";
+import { withPluginChannelProvisioner, withProvisioner } from "../lib/provisioner.js";
 
 async function callerSurface(expected: { root: string; space: string; server: string; account: string; tlsRequired: boolean }, endpoint: string) {
   let connection: Awaited<ReturnType<typeof openEndpointConnection>> | undefined;
@@ -89,6 +89,16 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
     const identity = newIdentity(), lifecycleUid = mintLifecycleUid();
     target = { ...target, requestId, identity: identity.id, lifecycleUid };
     const intent = standaloneCallerIntent({ schemaVersion: 1, kind: "endpoint-caller-issuance-intent", requestId, createdAt: new Date().toISOString(), space: selected.space, endpoint, identity: identity.id, owner: DEV_OWNER, lifecycleUid, output: out, channels, expiresInSeconds: values["expires-in"] === undefined ? null : Number(values["expires-in"]), scope: scope.observation, phase: "local-intent-only", secretIncluded: false });
+    const pluginChannelsEnabled = await withPluginChannelProvisioner(
+      { space: selected.space, servers: selected.server, tls: selected.tlsRequired, auth },
+      "endpoint-caller-routing",
+      async (_prov, enabled) => enabled,
+    );
+    if (pluginChannelsEnabled) throw new CommandFailure("refused", "UNSUPPORTED", "this space has plugin channels on, so this release does not issue standalone endpoint callers; no intent, credential or broker footprint was written", {
+      target, remedy: "keep using an existing supported caller, or wait until standalone caller verification supports the enabled routing mode",
+    });
+    try { resolveReadAcl(channels, channels, pluginChannelsEnabled); }
+    catch (error) { throw new CommandFailure("refused", "USAGE_INVALID", `the endpoint caller channels do not form a readable ACL in the space's current plugin routing mode: ${(error as Error).message}; no caller provisioning was submitted`, { target }); }
     intentAttempted = true;
     try { writeSecretFileCreateOnly(intentPath, JSON.stringify(intent, null, 2) + "\n"); }
     catch (error) {
@@ -97,14 +107,11 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
     }
     intentWritten = true;
     changed.push({ kind: "private-issuance-intent", path: intentPath, requestId, acknowledged: true });
-    // start() and provisionAgent may affect broker state. The original intent is already durable;
-    // any failure from here retains it and never issues another identity automatically.
-    const creds = await withPluginChannelProvisioner({ space: selected.space, servers: selected.server, tls: selected.tlsRequired, auth }, "endpoint-caller-provisioner", async (prov, pluginChannelsEnabled) => {
-      try { resolveReadAcl(channels, channels, pluginChannelsEnabled); }
-      catch (error) { throw new CommandFailure("refused", "USAGE_INVALID", `the endpoint caller channels do not form a readable ACL in the space's current plugin routing mode: ${(error as Error).message}; no caller provisioning was submitted`, { target }); }
+    const creds = await withProvisioner({ space: selected.space, servers: selected.server, tls: selected.tlsRequired, auth }, "endpoint-caller-provisioner", async (prov) => {
       submitted = true;
       return provisionAgent(prov, auth, identity, { lifecycleUid, capabilities: [], endpointCapabilities: scope.capabilities, allowSubscribe: channels, allowPublish: channels, subscribe: channels, pluginChannelsEnabled, ...(values["expires-in"] === undefined ? {} : { expiresInSeconds: Number(values["expires-in"]) }) });
-    }, { timeoutMs: 5000, observed: (confirmed) => { closeConfirmed = confirmed; } });
+    });
+    closeConfirmed = true;
     changed.push({ kind: "native-caller-footprint", identity: identity.id, lifecycleUid, acknowledged: true });
     if (identityFromCreds(creds).id !== identity.id) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native caller result did not retain its intended identity; no credential bytes were published", { target, changed });
     protectedLocalDirectory(parent);
@@ -117,7 +124,9 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
     result = { kind: "endpoint-caller-written", name, space: selected.space, endpoint, requestId, intentPath, identity: identity.id, lifecycleUid, owner: DEV_OWNER, output: out, channels, expiresAt: claims.exp ?? null, scope: scope.observation, nativeProvisioning: "acknowledged", managedSpawnSupport: false, seatStarted: false, secretOnStdout: false, cleanup: "not-checked", changed };
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("plugin-channel-state-unavailable:"))
-      throw new CommandFailure("partial", "OPERATION_PARTIAL", `${error.message}; no caller credential or broker footprint was minted`, { target, changed, remedy: "repair the protected plugin channel state, then inspect and remove the retained issuance intent before retrying" });
+      throw new CommandFailure(intentWritten ? "partial" : "refused", intentWritten ? "OPERATION_PARTIAL" : "DEPENDENCY_UNAVAILABLE", `${error.message}; no caller credential or broker footprint was minted`, {
+        target, changed, remedy: intentWritten ? "repair the protected plugin channel state, then inspect and remove the retained issuance intent before retrying" : "repair the protected plugin channel state, then retry",
+      });
     if (!intentAttempted && !submitted && isCommandFailure(error)) throw error;
     if (intentWritten && !submitted && isCommandFailure(error)) throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target, changed, remedy: "inspect and remove the retained issuance intent, then retry with valid channels" });
     if (!intentAttempted && !submitted) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "caller authority, contract or private output preparation did not complete; no standalone caller footprint was submitted", { target });

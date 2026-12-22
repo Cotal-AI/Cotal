@@ -70,7 +70,7 @@ import {
   isMeshRegistryError,
   agentGrants,
   grantMintFlags,
-  unrepresentableGrantRefusal,
+  pluginGrantRefusal,
   type AgentGrants,
 } from "@cotal-ai/workspace";
 import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
@@ -495,8 +495,11 @@ function exportedCredentials(root: string, auth: SpaceAuth): ExportedRow[] {
     const provision = entry.profile === "agent" && entry.provisioned === true ? " --provision" : "";
     const quotedPath = shellWord(entry.path);
     // A new key holds only the grants its mint names, so the mint names the ones this file holds.
-    const grants = entry.profile === "agent" && claims.name === "agent" ? agentGrants(claims.nats ?? {}, auth.space, entry.provisioned === true) : undefined;
-    const grantRefusal = grants && unrepresentableGrantRefusal(grants);
+    const grants = entry.profile === "agent" && claims.name === "agent" ? agentGrants(claims.nats ?? {}, auth.space) : undefined;
+    const health = inspectCredHealth(creds);
+    const revokedAt = claims.sub === undefined ? undefined : revocations[claims.sub];
+    Object.assign(row, { state: health.state, issuedAt: claims.iat ?? null, expiresAt: claims.exp ?? null });
+    const grantRefusal = grants && pluginGrantRefusal(grants);
     if (grantRefusal) {
       row.repair = `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement.`;
       rows.push(row);
@@ -509,9 +512,6 @@ function exportedCredentials(root: string, auth: SpaceAuth): ExportedRow[] {
       rows.push(row);
       continue;
     }
-    const health = inspectCredHealth(creds);
-    const revokedAt = claims.sub === undefined ? undefined : revocations[claims.sub];
-    Object.assign(row, { state: health.state, issuedAt: claims.iat ?? null, expiresAt: claims.exp ?? null });
     if ((claims.nats?.issuer_account ?? claims.iss) !== auth.account.pub)
       Object.assign(row, { state: "other-account", repair: `the space's identity changed after it was written, so its broker refuses it; ${fresh}` });
     else if (revokedAt !== undefined && (claims.iat === undefined || claims.iat <= revokedAt))
@@ -585,7 +585,7 @@ interface LocalCredentialFamily { role: AgentFileRole }
 
 function agentRepair(path: string, family?: LocalCredentialFamily, space?: string, grants?: AgentGrants, profile?: string): string {
   if (family?.role === "superseded") return `an older local incarnation file exists at ${path}; inspect its exact lifecycle and owner before removing it. File ordering alone proves no live successor. Do not respawn an agent from this finding`;
-  const grantRefusal = grants && unrepresentableGrantRefusal(grants);
+  const grantRefusal = grants && pluginGrantRefusal(grants);
   if (grantRefusal) return `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement`;
   const replace = standingReplace(path, space, grants, profile);
   // An observer or admin credential is no agent a manager runs.
@@ -782,7 +782,7 @@ function report(label: string, kind: CredentialKind, path: string, sysPub?: stri
   // An agent file's own claims: its grants, which a replacement under a new key holds only if its
   // mint names them, and its key, which a revocation names.
   const claims = kind === "agent" && health.state !== "unreadable" && bytes ? credsClaims(bytes.toString("utf8")) : undefined;
-  const grants = claims?.name === "agent" && space !== undefined ? agentGrants(claims.nats ?? {}, space, false) : undefined;
+  const grants = claims?.name === "agent" && space !== undefined ? agentGrants(claims.nats ?? {}, space) : undefined;
   const policy = credentialLifetime(kind);
   const standing = policy.class === "standing-renewable" || policy.class === "rotation-renewed";
   const repair = isRemintable(kind)
