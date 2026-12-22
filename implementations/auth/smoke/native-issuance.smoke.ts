@@ -499,12 +499,13 @@ try {
   const restoredRow = await readAcceptedRow(setup.nc, space, commitToken);
   const restoredEntry = await acceptedKv.get(acceptedKey(commitToken));
   const restoredJwt = restoredRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
-  const restoredHasListing = heldListingRows !== undefined
-    && heldListingRows.pub.every(row => restoredJwt?.nats?.pub?.allow?.includes(row))
-    && heldListingRows.sub.every(row => restoredJwt?.nats?.sub?.allow?.includes(row));
-  check("C2 restored-routing control admits the same connId with its recorded listing rows and preserves the accepted row",
+  const restoredHasListing = heldListingRows !== undefined && (heldListingRows.pub.some(row => restoredJwt?.nats?.pub?.allow?.includes(row))
+    || heldListingRows.sub.some(row => restoredJwt?.nats?.sub?.allow?.includes(row)));
+  // A new broker connection has a new reader id (callout.ts builds it from the server/client ids),
+  // so its history-reader rows differ from the recorded ceiling (provision-permissions.ts keys them by reader id).
+  check("C2 restored-routing retry has a new reader ceiling, so it is admitted without listing rows and preserves the accepted row",
     restoredRetry.status === "connected" && restoredRetry.handedOut === 1
-      && restoredHasListing && committedBytes !== undefined
+      && !restoredHasListing && committedBytes !== undefined
       && JSON.stringify([...(restoredEntry?.value ?? [])]) === JSON.stringify(committedBytes),
     { restoredRetry, restoredHasListing, committedBytes, restoredBytes: restoredEntry && [...restoredEntry.value], restoredRow });
 
