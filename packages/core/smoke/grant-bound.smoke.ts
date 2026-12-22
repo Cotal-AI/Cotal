@@ -171,9 +171,9 @@ console.log("removed mint option");
   // Typecheck half: MintOpts does not declare the option, so tsc fails here if it comes back.
   // @ts-expect-error initializePluginChannelState is not a mint option
   const declared: MintOpts = { initializePluginChannelState: true };
-  // @ts-expect-error nor with no value: the name alone is refused below
+  // @ts-expect-error nor with no value: an own name is refused below whatever it holds
   const unset: MintOpts = { initializePluginChannelState: undefined };
-  // Run half: a caller that still passes the name is refused.
+  // Run half: a caller that still passes the option is refused.
   const removed = "the mint option initializePluginChannelState was removed and nothing replaces it";
   const outcome = async (call: () => unknown): Promise<string> => {
     try { await call(); return "accepted"; } catch (e) { return e instanceof Error ? e.message : String(e); }
@@ -192,6 +192,10 @@ console.log("removed mint option");
     ok(`${label}: the removed mint option is refused by name`, refused === removed, refused);
     const valueless = await outcome(() => call(unset));
     ok(`${label}: the removed mint option set to undefined is refused by name`, valueless === removed, valueless);
+    const inherited = await outcome(() => call(Object.create(declared) as MintOpts));
+    ok(`${label}: the removed mint option inherited with a value is refused by name`, inherited === removed, inherited);
+    const blank = await outcome(() => call(Object.create(unset) as MintOpts));
+    ok(`${label}: control: the name inherited with no value is accepted`, blank === "accepted", blank);
     const control = await outcome(() => call({}));
     ok(`${label}: control: the same call without it is accepted`, control === "accepted", control);
   }
