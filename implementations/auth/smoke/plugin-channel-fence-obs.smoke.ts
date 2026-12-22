@@ -222,8 +222,8 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const aPluginSubject = chatSubject(space, "local", aId.id, channel);
     const aControlSubject = chatSubject(space, "local", aId.id, control);
     const pluginAtB: string[] = [], controlAtB: string[] = [];
-    b.subscribe(aPluginSubject, { callback: (_error, message) => pluginAtB.push(message.string()) });
-    b.subscribe(aControlSubject, { callback: (_error, message) => controlAtB.push(message.string()) });
+    b.subscribe(aPluginSubject, { callback: (_error, message) => { pluginAtB.push(message.string()); } });
+    b.subscribe(aControlSubject, { callback: (_error, message) => { controlAtB.push(message.string()); } });
     await b.flush();
 
     const baseline = await publishObservation({ publisher: a, observer: aEvents, subject: aPluginSubject,
@@ -296,9 +296,9 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const c = await dial(servers, cCreds, cId.id);
     clients.push(c);
     const cEvents = watchConnection(c), pluginAtC: string[] = [];
-    c.subscribe(aPluginSubject, { callback: (_error, message) => pluginAtC.push(message.string()) });
+    c.subscribe(aPluginSubject, { callback: (_error, message) => { pluginAtC.push(message.string()); } });
     const cSubject = chatSubject(space, "local", cId.id, channel);
-    b.subscribe(cSubject, { callback: (_error, message) => pluginAtB.push(message.string()) });
+    b.subscribe(cSubject, { callback: (_error, message) => { pluginAtB.push(message.string()); } });
     await Promise.all([b.flush(), c.flush()]);
     const beforeC = pluginAtC.length;
     const fresh = await publishObservation({ publisher: c, observer: cEvents, subject: cSubject,
@@ -334,7 +334,7 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const isolatedEvents = watchConnection(isolated), isolatedLive: string[] = [];
     const isolatedFilter = pluginChannelSubject(space, "*", "*", channel);
     const isolatedSubject = pluginChannelSubject(space, "local", isolatedId.id, channel);
-    isolated.subscribe(isolatedFilter, { callback: (_error, message) => isolatedLive.push(message.string()) });
+    isolated.subscribe(isolatedFilter, { callback: (_error, message) => { isolatedLive.push(message.string()); } });
     await isolated.flush();
     const pluginStream = pluginChannelStream(space);
     const publishRows = credsClaims(isolatedCreds).nats?.pub?.allow ?? [];
