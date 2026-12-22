@@ -127,7 +127,8 @@ const { openAuthorityClient } = await import("../src/authority-client.js");
 const { credRowKey, parseLedgerRow } = await import("../src/credential-ledger.js");
 const { createHash } = await import("node:crypto");
 const { decodeJwt } = await import("jose");
-const { agentCredsDir, authDir, userAuthStateDir, saveSpaceAuth, recordMesh, assertUserAuthInfo, workspaceSecretStore, agentLifecycleSecretFilePaths } = await import("@cotal-ai/workspace");
+const { agentCredsDir, authDir, userAuthStateDir, saveSpaceAuth, recordMesh, assertUserAuthInfo, workspaceSecretStore,
+  agentLifecycleSecretFilePaths, loadManagerInstanceIdentity } = await import("@cotal-ai/workspace");
 const {
   cotalAuthProvider, establishIdpSession, fetchIdpJwt, grantActor, loadCalloutAuth, loadAuthServiceInfo,
   actorLedgerDir, managedActorLedgerDir, ledgerRowFilename, deriveOwnerForIdpSubject, loadOwnerSecret, loadPinnedIdp, loadIssuer, loadIdpSession,
@@ -1728,11 +1729,12 @@ try {
   const svc = loadAuthServiceInfo(dir)!;
   const freshIdpJwt = async () =>
     fetchIdpJwt(base, (await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p) => approve(p.userCode) })).session.token);
-  const humanViewEx = async (view: string | undefined, ttlSec?: number) => {
+  const humanViewEx = async (view: string | undefined, ttlSec?: number, managerInstanceId?: string) => {
     const res = await fetch(`${svc.url}/exchange`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${svc.cap}` },
-      body: JSON.stringify({ idpToken: await freshIdpJwt(), actor: "cli", ...(view ? { view } : {}), ...(ttlSec ? { ttlSec } : {}) }),
+      body: JSON.stringify({ idpToken: await freshIdpJwt(), actor: "cli", ...(view ? { view } : {}), ...(ttlSec ? { ttlSec } : {}),
+        ...(managerInstanceId ? { managerInstanceId } : {}) }),
     });
     return { status: res.status, body: (await res.json().catch(() => ({}))) as { token?: string; error?: string } };
   };
@@ -1757,11 +1759,15 @@ try {
       refusedView.status === 401 && (await heads.get(headKey))?.revision === headBefore?.revision
         && (await roots.get(rootKey))?.revision === rootBefore?.revision && (await roots.get(`gate.${baseAct.lifecycleUid}`))?.revision === gateBefore?.revision,
       { status: refusedView.status, error: refusedView.body.error });
-    const recovered = await humanViewEx(undefined);
+    const managerInstanceId = loadManagerInstanceIdentity(root, SPACE)?.instanceId;
+    if (!managerInstanceId) throw new Error("renewal control-view fixture has no running manager identity");
+    const recovered = await humanViewEx("manager-caller", undefined, managerInstanceId);
     const recoveredAct = decodeJwt(recovered.body.token ?? "").act as { lifecycleUid?: string; credentialId?: string };
-    check("root renewal: an ordinary signed-in /exchange recovers an expired interactive root at the same lifecycle",
-      recovered.status === 200 && recoveredAct.lifecycleUid === baseAct.lifecycleUid && recoveredAct.credentialId !== baseAct.credentialId,
-      { status: recovered.status, error: recovered.body.error });
+    const recoveredManager = decodeJwt(recovered.body.token ?? "").act as { view?: string; managerInstanceId?: string };
+    check("root renewal: the first signed-in exchange may be the app's manager control view and recovers at the same lifecycle",
+      recovered.status === 200 && recoveredAct.lifecycleUid === baseAct.lifecycleUid && recoveredAct.credentialId !== baseAct.credentialId
+        && recoveredManager.view === "manager-caller" && recoveredManager.managerInstanceId === managerInstanceId,
+      { status: recovered.status, error: recovered.body.error, act: recoveredManager });
   } finally { await renewalAdmin.close(); }
   // cli's scope is still [spawn] here — every admin-gated view must refuse naming the gate.
   const deniedView = await humanViewEx("admin");

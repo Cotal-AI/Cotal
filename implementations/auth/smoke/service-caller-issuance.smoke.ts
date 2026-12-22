@@ -223,14 +223,22 @@ try {
   const dial = async (actor: string) => {
     const actorToken = managedTokens.get(actor);
     const exchange = await post("/exchange", actorToken ? { owner, actor, actorToken } : { idpToken, actor }); const nonce = rid();
+    return dialToken(exchange.token as string, nonce);
+  };
+  const dialToken = async (token: string, nonce = rid()) => {
     const nc = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0, timeout: 5000,
-      authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(exchange.token)] }); connections.push(nc); return nc;
+      authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(token)] }); connections.push(nc); return nc;
   };
   const invoke = async (actor: string, uid: string, requestedCommand = command) => {
     const nc = await dial(actor); const target = await resolveService(nc, a.space, endpoint, { owner, actor, uid }, { instanceId, deadlineMs: 3000 });
     const reply = await invokeCommand(nc, a.space, target, requestedCommand, second ? { n: 7 } : {}, { deadlineMs: 3000 });
     if (reply.reply.ok && second) assert.deepEqual(reply.reply.data, { squared: 49 });
     return reply;
+  };
+  const invokeToken = async (token: string, uid: string) => {
+    const nc = await dialToken(token);
+    const target = await resolveService(nc, a.space, endpoint, { owner, actor: "caller", uid }, { instanceId, deadlineMs: 3000 });
+    return invokeCommand(nc, a.space, target, command, second ? { n: 7 } : {}, { deadlineMs: 3000 });
   };
   console.log(`CONTRACT endpoint=${endpoint} command=${command} input=${schema.closureDigest} output=${output.closureDigest}`);
   let reached = false;
@@ -246,16 +254,21 @@ try {
     if (!rootEntry) throw new Error(`caller renewal fixture has no root row ${rootKey}`);
     const rootRow = parseLedgerRow(rootEntry.value, rootKey);
     await authKv.update(rootKey, enc.encode(JSON.stringify({ ...rootRow, exp: Date.now() - 1 })), rootEntry.revision);
-    let withoutSignIn = false;
-    try { await invoke("caller", callerRow.lifecycleUid!); } catch { withoutSignIn = true; }
-    c.check("expired interactive caller remains refused without a fresh sign-in", withoutSignIn && runs === 1);
+    let withoutSignIn = "";
+    try { await invokeToken(firstExchange.token as string, callerRow.lifecycleUid!); } catch (e) { withoutSignIn = (e as Error).message; }
+    c.check("expired interactive caller remains refused without a fresh sign-in",
+      /authorization|authentication/i.test(withoutSignIn) && runs === 1, withoutSignIn);
     const renewed = await post("/exchange", { idpToken: await mintIdpToken(), actor: "caller" });
     const renewedAct = decodeJwt(renewed.token as string).act as { lifecycleUid: string; credentialId: string };
     c.check("ordinary exchange renews the service caller root without changing lifecycle", renewedAct.lifecycleUid === callerRow.lifecycleUid
       && renewedAct.credentialId !== firstAct.credentialId, renewedAct);
     let afterRenewal = false;
-    try { afterRenewal = (await invoke("caller", callerRow.lifecycleUid!)).reply.ok; } catch (e) { console.log("RENEWED_CALLER_RESULT", (e as Error).message); }
+    try { afterRenewal = (await invokeToken(renewed.token as string, callerRow.lifecycleUid!)).reply.ok; } catch (e) { console.log("RENEWED_CALLER_RESULT", (e as Error).message); }
     c.check("the renewed interactive caller keeps its active endpoint caller grant", afterRenewal && runs === 2);
+    let supersededDenied = "";
+    try { await invokeToken(firstExchange.token as string, callerRow.lifecycleUid!); } catch (e) { supersededDenied = (e as Error).message; }
+    c.check("the pre-renewal bearer stays denied after the head moves to the replacement",
+      /authorization|authentication/i.test(supersededDenied) && runs === 2, supersededDenied);
 
     let reachedManaged = false; try { reachedManaged = (await invoke("managed", managedRow.lifecycleUid!)).reply.ok; } catch (e) { console.log("MANAGED_RESULT", (e as Error).message); }
     c.check("actual managed actor secret exchange and callout resolves/invokes generic endpoint", reachedManaged && runs === 3);

@@ -8,6 +8,7 @@ import {
   readRecordLeader,
   recordsBucket,
   updateRecordEntry,
+  writeRefusal,
 } from "@cotal-ai/core";
 import { readLifecycleHeadForOperation, registryMaxPayload, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { completeRootRenewalCleanup, closeRootRenewalCandidate } from "./root-rotation.js";
@@ -59,6 +60,26 @@ function parseOwnIntent(value: unknown, target: Target): RootRenewalAuditEntry |
   return row as RootRenewalAuditEntry;
 }
 
+function parseOwnOutcome(value: unknown, target: Target): RootRenewalAuditEntry | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const row = value as Partial<RootRenewalAuditEntry>;
+  if (row.v !== 1 || row.kind !== "root-renewal" || row.phase !== "outcome" || typeof row.correlationId !== "string"
+      || row.actingPrincipal !== `${target.owner}.${target.actor}` || row.owner !== target.owner || row.actor !== target.actor
+      || row.lifecycleUid !== target.lifecycleUid || typeof row.oldCredentialId !== "string" || typeof row.newCredentialId !== "string"
+      || (row.reason !== "renewal-with-life-remaining" && row.reason !== "recovery-after-expiry") || typeof row.headRevision !== "number"
+      || !Number.isSafeInteger(row.headRevision) || row.headRevision <= 0
+      || typeof row.at !== "number" || !Number.isSafeInteger(row.at) || row.at < 0
+      || (row.outcome !== "committed" && row.outcome !== "lost" && row.outcome !== "superseded-unknown")) return undefined;
+  return row as RootRenewalAuditEntry;
+}
+
+function sameIntent(a: RootRenewalAuditEntry, b: RootRenewalAuditEntry): boolean {
+  return a.correlationId === b.correlationId && a.actingPrincipal === b.actingPrincipal
+    && a.owner === b.owner && a.actor === b.actor && a.lifecycleUid === b.lifecycleUid
+    && a.oldCredentialId === b.oldCredentialId && a.newCredentialId === b.newCredentialId
+    && a.reason === b.reason && a.headRevision === b.headRevision;
+}
+
 function fits(store: RenewalAuditStore, value: unknown, streamLimit: number): boolean {
   const brokerLimit = store.maxPayload();
   if (brokerLimit === undefined) return false;
@@ -68,9 +89,14 @@ function fits(store: RenewalAuditStore, value: unknown, streamLimit: number): bo
 }
 
 async function appendStore(store: RenewalAuditStore, target: Target, entry: RootRenewalAuditEntry, reserve?: RootRenewalAuditEntry): Promise<void> {
-  const key = rootRenewalAuditKey(target), limit = await store.limit();
+  const key = rootRenewalAuditKey(target);
+  let limit: number;
+  try { limit = await store.limit(); }
+  catch (error) { throw new EpEnvelopeError("unavailable", `the root-renewal audit write limit for ${key} could not be read; renewal writes nothing: ${(error as Error)?.message ?? String(error)}`); }
   for (let attempt = 0; attempt < MAX_APPEND_ATTEMPTS; attempt++) {
-    const current = await store.read();
+    let current: Awaited<ReturnType<RenewalAuditStore["read"]>>;
+    try { current = await store.read(); }
+    catch (error) { throw new EpEnvelopeError("unavailable", `the root-renewal audit ${key} could not be read; renewal writes nothing: ${(error as Error)?.message ?? String(error)}`); }
     const list = current === undefined ? [] : parseRenewalAuditList(current.value, key);
     if (list.some(existing => JSON.stringify(existing) === JSON.stringify(entry))) return;
     const next = [...list, entry];
@@ -81,7 +107,8 @@ async function appendStore(store: RenewalAuditStore, target: Target, entry: Root
       else await store.update(next, current.revision);
       return;
     } catch (error) {
-      if (!(error instanceof EpEnvelopeError && error.code === "conflict") && !isCasLoss(error)) throw error;
+      if (!(error instanceof EpEnvelopeError && error.code === "conflict") && !isCasLoss(error))
+        throw writeRefusal(error, key, `the root-renewal audit write to ${key} is ambiguous; renewal writes nothing`);
     }
   }
   throw new EpEnvelopeError("conflict", `the root-renewal audit ${key} kept moving; renewal writes nothing`);
@@ -122,17 +149,14 @@ export async function appendRenewalOutcome(reg: LifecycleRegistry, target: Targe
 
 export function pendingRenewalIntents(value: unknown, target: Target): RootRenewalAuditEntry[] {
   const list = parseRenewalAuditList(value, rootRenewalAuditKey(target));
-  const outcomes = new Set(list.flatMap((entry): string[] => {
-    if (typeof entry !== "object" || entry === null) return [];
-    const row = entry as Partial<RootRenewalAuditEntry>;
-    return row.v === 1 && row.kind === "root-renewal" && row.phase === "outcome" && row.owner === target.owner
-      && row.actor === target.actor && row.lifecycleUid === target.lifecycleUid && typeof row.correlationId === "string"
-      && (row.outcome === "committed" || row.outcome === "lost" || row.outcome === "superseded-unknown") ? [row.correlationId] : [];
-  }));
+  const outcomes = list.flatMap((entry): RootRenewalAuditEntry[] => {
+    const row = parseOwnOutcome(entry, target);
+    return row === undefined ? [] : [row];
+  });
   return list.flatMap((entry): RootRenewalAuditEntry[] => {
     if (typeof entry !== "object" || entry === null) return [];
     const row = parseOwnIntent(entry, target);
-    return row !== undefined && !outcomes.has(row.correlationId) ? [row] : [];
+    return row !== undefined && !outcomes.some(outcome => sameIntent(row, outcome)) ? [row] : [];
   });
 }
 
@@ -163,7 +187,12 @@ export async function reconcileRenewalAudit(reg: LifecycleRegistry, target: Targ
 
 export async function readRenewalAudit(reg: LifecycleRegistry, target: Target): Promise<{ list: unknown[]; pending: RootRenewalAuditEntry[] } | undefined> {
   const { jsm, space } = registryStores(reg), key = rootRenewalAuditKey(target);
-  const current = await readRecordLeader(jsm, space, key);
+  let current: Awaited<ReturnType<typeof readRecordLeader>>;
+  try { current = await readRecordLeader(jsm, space, key); }
+  catch (error) {
+    if (error instanceof EpEnvelopeError && error.code === "failed-precondition") throw error;
+    throw new EpEnvelopeError("unavailable", `the root-renewal audit ${key} could not be read; no root is released: ${(error as Error)?.message ?? String(error)}`);
+  }
   if (current === undefined) return undefined;
   const list = parseRenewalAuditList(current.value, key);
   return { list, pending: pendingRenewalIntents(list, target) };

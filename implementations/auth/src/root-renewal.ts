@@ -97,15 +97,16 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
   return deps.serialize(args.owner, args.actor, async () => {
     // An undecided candidate remains eligible at the same old-head pin. This new renewal may
     // proceed; the head CAS admits at most one, and later recovery closes the other honestly.
-    await reconcileRenewalAudit(deps.barrierRegistry, args);
+    const recovery = await reconcileRenewalAudit(deps.barrierRegistry, args);
     const current = await observedRoot(deps, args);
     if (current === undefined)
-      return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+      return releaseAfterRecoveryState(deps, args, recovery);
     if (current.row.exp - Date.now() > RENEWAL_WINDOW_MS)
-      return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+      return releaseAfterRecoveryState(deps, args, recovery);
     await renewalPreflight(deps, args, current);
     const reason: RootRenewalReason = current.row.exp <= Date.now() ? "recovery-after-expiry" : "renewal-with-life-remaining";
     let intent: RootRenewalAuditEntry | undefined;
+    let headWriteIssued = false;
     try {
       return await rotateRootCredential(deps.barrierRegistry, {
         owner: args.owner,
@@ -120,6 +121,7 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
             // The audit append and head move are separate revisions, not an atomic transaction. An
             // intent never means success; the callback after cleanup appends the distinct outcome.
             await appendRenewalIntent(deps.barrierRegistry, args, intent);
+            headWriteIssued = true;
           },
           beforeRelease: async () => {
             if (!intent) throw new EpEnvelopeError("internal", "root renewal reached its head CAS without an audit intent");
@@ -129,9 +131,12 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
         },
       });
     } catch (error) {
-      if (intent && error instanceof EpEnvelopeError && (error.code === "conflict" || error.code === "failed-precondition")) {
-        // The head write classified this candidate as a definite loser and rotateRootCredential
-        // revoked it. Record that evidence, then take any winner only through the release check.
+      if (headWriteIssued && intent && error instanceof EpEnvelopeError && (error.code === "conflict" || error.code === "failed-precondition")) {
+        const head = await readLifecycleHeadForOperation(deps.barrierRegistry, args.owner, args.actor);
+        if (head?.mapping.lifecycleUid === args.lifecycleUid && head.mapping.currentCredentialId === intent.newCredentialId)
+          return releaseAfterRecoveryLocked(deps, args);
+        // The issued head write definitely lost and rotateRootCredential revoked its candidate.
+        // Record that evidence, then take any winner only through the release check.
         await appendRenewalOutcome(deps.barrierRegistry, args, intent, "lost");
         return releaseAfterRecoveryLocked(deps, args);
       }
@@ -150,6 +155,10 @@ async function releaseAfterRecovery(deps: RenewalDeps, args: InteractiveRootArgs
 
 async function releaseAfterRecoveryLocked(deps: RenewalDeps, args: InteractiveRootArgs): Promise<string> {
   const state = await reconcileRenewalAudit(deps.barrierRegistry, args);
+  return releaseAfterRecoveryState(deps, args, state);
+}
+
+async function releaseAfterRecoveryState(deps: RenewalDeps, args: InteractiveRootArgs, state: "clear" | "undecided"): Promise<string> {
   if (state === "undecided")
     throw new EpEnvelopeError("unavailable", `root renewal for "${args.owner}/${args.actor}" has an unfinished intent whose head outcome is undecided; no root is released`);
   return ensureRootCredential(deps.mintRegistry, args, deps.repair);
