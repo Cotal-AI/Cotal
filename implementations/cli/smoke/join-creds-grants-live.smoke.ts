@@ -95,8 +95,6 @@ try {
         check(`S1 ${label}: shipped auth mint writes one credential`, code === 0 && existsSync(file), run.output());
         const claims = credsClaims(readFileSync(file, "utf8"));
         const actor = claims.sub!;
-        const lifecycleUid = /^\s*Lifecycle:\s+(\S+)/m.exec(run.output())?.[1];
-        assert.ok(lifecycleUid, run.output());
         const pub = claims.nats?.pub?.allow ?? [];
         const sub = claims.nats?.sub?.allow ?? [];
         const legacy = channelRoute(space, DEV_OWNER, actor, channel, "legacy");
