@@ -105,7 +105,7 @@ const sameChannels = (a: readonly string[], b: readonly string[]) => a.length ==
  *  credential's, so grants that differ from those are named, with the flags that name the replaced ones. */
 function replacedGrantsChanged(held: AgentGrants | undefined, grants: AgentGrantSummary | null, space: string, name: string): OutputWarning[] {
   if (!held || !grants || sameChannels(held.read, grants.read) && sameChannels(held.post, grants.post) && held.role === grants.role) return [];
-  return [{ code: "REPLACED_GRANTS_CHANGED", target: { space, name, grants: { read: grants.read, post: grants.post, role: grants.role }, replacedGrants: held }, message: `the credential this replaced held ${grantText(held)}, and this one holds ${grantText(grants)}: a replacement holds only the grants its persona file, --identity or its grant flags name, and \`${grantMintFlags(held).trim()}\` names the replaced ones` }];
+  return [{ code: "REPLACED_GRANTS_CHANGED", target: { space, name, grants: { read: grants.read, post: grants.post, role: grants.role }, replacedGrants: { read: held.read, post: held.post, role: held.role } }, message: `the credential this replaced held ${grantText(held)}, and this one holds ${grantText(grants)}: a replacement holds only the grants its persona file, --identity or its grant flags name, and \`${grantMintFlags(held).trim()}\` names the replaced ones` }];
 }
 
 /** A replaced credential with no expiry claim is not revoked by its replacement, so any copy of it
