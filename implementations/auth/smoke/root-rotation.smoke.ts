@@ -588,10 +588,11 @@ try {
     const head0 = await head(l), candidate = await stageRoot(l);
     const intent = renewalIntent({ ...target, oldCredentialId: l.root, newCredentialId: candidate,
       reason: "renewal-with-life-remaining", headRevision: head0.revision, at: Date.now() });
-    const stores = registryStores(racing), realGet = stores.authKv.get.bind(stores.authKv);
-    let injected = false;
-    stores.authKv.get = async (...call) => {
-      if (!injected && call[0] === credRowKey(l.uid, l.root)) {
+    const stores = registryStores(racing), realGet = stores.recordsKv.get.bind(stores.recordsKv);
+    let injected = false, headReads = 0;
+    stores.recordsKv.get = async (...call) => {
+      if (call[0] === lifecycleHeadKey(OWNER, l.actor)) headReads += 1;
+      if (!injected && call[0] === lifecycleHeadKey(OWNER, l.actor) && headReads === 3) {
         injected = true;
         await appendRenewalIntent(reg, target, intent);
         await headRotateCurrentRootCredential(kvLifecycleTransport(registryStores(reg).recordsKv, authKv), {
@@ -603,8 +604,9 @@ try {
     const released = await interactiveRootCredential({ dir, mintRegistry: racing, barrierRegistry: racing,
       serialize: async (_o, _a, run) => run() }, { ...target, managerInstance: "smoke" }, false);
     const audit = await renewalAudit(l);
-    check("R9e.1 ensure's changed credential id loops through recovery before it is exported", injected && released === candidate
-      && await stateOf(l, l.root) === "revoked" && (audit.at(-1) as { outcome?: string }).outcome === "committed", audit);
+    check("R9e.1 ensure's own head read changes after the checked read and loops through recovery before export", injected && headReads >= 3
+      && released === candidate && await stateOf(l, l.root) === "revoked"
+      && (audit.at(-1) as { outcome?: string }).outcome === "committed", { headReads, audit });
   });
 
   await cell("R10 renewal preserves ordinary activation and retirement behavior", async () => {
