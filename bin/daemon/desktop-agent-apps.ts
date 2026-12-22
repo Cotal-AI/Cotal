@@ -419,8 +419,11 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
   };
   let code: number | null | undefined;
   let ran: Ran;
+  let sent = false;
   try {
     ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
+    // The shell reads the end of its script only after curl's output has ended. A shell that ended before that ended by itself.
+    sent = download.stdout.readableEnded;
   } finally {
     // Curl runs outside the installer's process group, so stopping the shell does not stop the download.
     code = await waitForDownload();
@@ -434,10 +437,12 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
       }
     }
   }
-  // When a stop or another signal ended the installer, or curl was still open and was stopped here, the installer's own result
-  // stands. Only a download that failed by itself is refused.
-  if (ran.timedOut || ran.code === null || download.killed) return ran;
-  if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
+  // The installer's own result stands when a stop or another signal ended it, or when it ended by itself before the download did.
+  // Otherwise a download that failed by itself is refused. `code` is undefined when curl has not closed, which a process it
+  // started can cause by keeping its error output open, so curl's own exit decides then.
+  const curlCode = code ?? download.exitCode;
+  const failed = curlCode === null ? !download.killed : curlCode !== 0;
+  if (!ran.timedOut && ran.code !== null && sent && failed) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
   return ran;
 }
 
@@ -543,7 +548,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
       requireOlderCodexFolder(reported);
       throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: reported } } });
     }
-    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
+    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer ${ran.code === null ? "was stopped before it finished" : `stopped with exit code ${ran.code}`}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
   }
   if (replace) {
     const dir = folder(installer.binDir);
