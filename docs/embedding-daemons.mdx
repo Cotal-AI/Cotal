@@ -290,7 +290,8 @@ A credential minted before a switch keeps its shape until the switch replaces it
 | `{ servers, tls }` | Follows the record, read from that broker's leader immediately before the mint. |
 | `{ recordUnread: true }` | Carries no plugin channel rows. On a switched-on space the daemon then cannot deliver plugin channel posts. |
 
-The object must have the keys of one row as its own keys and no others.
+The object must have the keys of one row as its own keys and no others, each holding a plain value.
+A Proxy, a getter or a setter is refused.
 `recordUnread` must be the boolean `true`, `servers` a string and `tls` a boolean.
 The `{ servers, tls }` form must not inherit a `recordUnread` either.
 For any other value, or an object that throws when it is read, the call reads nothing from the store, and every returned entry has `ok: false`.

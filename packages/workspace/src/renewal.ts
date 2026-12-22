@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { types } from "node:util";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
   boundedValue,
@@ -105,17 +106,19 @@ export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, bro
 /** `record` read once into a value of this module's own, or `undefined` when it is not exactly one of
  *  the two shapes {@link remintDaemonCreds} takes or reading it throws. A JavaScript caller can pass
  *  anything and can change it later, and a wrong guess would mint a delivery credential without the
- *  plugin channel rows and report success. */
+ *  plugin channel rows and report success. A Proxy is refused because it can claim any own key and
+ *  descriptor, and a value is taken from its descriptor so that no getter runs. */
 function parseRecord(record: unknown): DeliveryBroker | { recordUnread: true } | undefined {
   try {
-    if (typeof record !== "object" || record === null) return undefined;
+    if (typeof record !== "object" || record === null || types.isProxy(record)) return undefined;
     const keys = Reflect.ownKeys(record);
     const own = (...names: string[]) => keys.length === names.length && names.every((name) => keys.includes(name));
-    const source = record as Record<string, unknown>;
-    if (own("recordUnread")) return source.recordUnread === true ? { recordUnread: true } : undefined;
-    if (!own("servers", "tls") || "recordUnread" in record) return undefined;
-    const { servers, tls } = source;
-    return typeof servers === "string" && typeof tls === "boolean" ? { servers, tls } : undefined;
+    const value = (name: string): unknown => Object.getOwnPropertyDescriptor(record, name)?.value;
+    if (own("recordUnread")) return value("recordUnread") === true ? { recordUnread: true } : undefined;
+    if (!own("servers", "tls")) return undefined;
+    const servers = value("servers"), tls = value("tls");
+    if ("recordUnread" in record || typeof servers !== "string" || typeof tls !== "boolean") return undefined;
+    return { servers, tls };
   } catch {
     return undefined;
   }
