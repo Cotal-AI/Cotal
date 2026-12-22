@@ -303,6 +303,14 @@ try {
   await recallIs("the reader's own post alone, above a removed position, is possible loss",
     beforeHole, [displaced.seq, kept.seq], { dropped: true, texts: [], seqs: [] });
 
+  // The returned rows are contiguous and the hole is above them, between two fetched positions.
+  const beforeMiddle = await save("g5 saved");
+  const survivor = await other.multicastWithAck("g5 peer", { channel });
+  const gone = await reader.multicastWithAck("g5 own, displaced", { channel });
+  const last = await reader.multicastWithAck("g5 own, retained", { channel });
+  await recallIs("a removed position between a returned post and an unreturned one is possible loss",
+    beforeMiddle, [survivor.seq, gone.seq, last.seq], { dropped: true, texts: ["g5 peer"], seqs: [survivor.seq] });
+
   console.log(`\nPLUGIN CHANNEL RECALL ${failed === 0 ? "OK ✅" : "FAILED ❌"}  (${passed} passed, ${failed} failed)`);
   console.log(`COTAL_SMOKE_SENTINEL cells=${passed + failed} passed=${passed} failed=${failed}`);
 } finally {
