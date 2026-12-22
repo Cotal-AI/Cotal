@@ -17,8 +17,8 @@
  *  D2:      the same three space states through `ensureDelivery` and through `cotal up`.
  *  D3:      a record that cannot be read stops each of the three with a named reason and leaves the file's bytes.
  *           The renewal is also driven with no broker to dial and with its connection cut at the read.
- *  D4:      `remintDaemonCreds` takes two exact `record` shapes and refuses any other, or one that throws when read,
- *           before it reads the store. A change to the record after the call has no effect.
+ *  D4:      `remintDaemonCreds` takes two exact `record` shapes and refuses any other, a Proxy, a getter or one that
+ *           throws when read, before it reads the store. A change to the record after the call has no effect.
  *
  * NOT covered here (3b): the membership feed's conn-B PASSIVE source re-read on an incidental reconnect.
  * This exercises the EXPLICIT reload path for both components + the packaged doctor binary.
@@ -400,10 +400,12 @@ async function recordAccessCells(): Promise<void> {
   const broker = { servers: relay.servers, tls: false };
   const boom = (): never => { throw new Error("the caller's record throws"); };
   const getter = (base: object, name: string, get: () => unknown) => Object.defineProperty({ ...base }, name, { enumerable: true, get });
+  const unread = { recordUnread: true };
   const throwing = [
-    { name: "a Proxy whose ownKeys throws", bad: new Proxy({ ...broker }, { ownKeys: boom }), control: new Proxy({ ...broker }, {}), connections: 1 },
-    { name: "a throwing getter on recordUnread", bad: getter({}, "recordUnread", boom), control: getter({}, "recordUnread", () => true), connections: 0 },
-    { name: "a throwing getter on servers", bad: getter({ tls: false }, "servers", boom), control: getter({ tls: false }, "servers", () => relay.servers), connections: 1 },
+    { name: "a Proxy whose ownKeys throws", bad: new Proxy({ ...broker }, { ownKeys: boom }), control: broker, connections: 1 },
+    { name: "a throwing getter on recordUnread", bad: getter({}, "recordUnread", boom), control: unread, connections: 0 },
+    { name: "a throwing getter on servers", bad: getter({ tls: false }, "servers", boom), control: broker, connections: 1 },
+    { name: "a prototype whose has trap throws", bad: Object.assign(Object.create(new Proxy({}, { has: boom })), broker), control: broker, connections: 1 },
   ];
   for (const { name, bad, control, connections } of throwing) {
     const before = bytes();
@@ -411,7 +413,42 @@ async function recordAccessCells(): Promise<void> {
     check(`D4 record access, ${name}: refused for both files with 0 store reads, 0 writes, 0 connections and the last-good bytes`,
       refused(outcome) && bytes() === before, outcome);
     const accepted = await call(control);
-    check(`D4 record access, ${name}, control: the same record without the throw re-signs 2 files over ${connections} connections`,
+    check(`D4 record access, ${name}, control: the plain record re-signs 2 files over ${connections} connections`,
+      renewed(accepted, connections), accepted);
+  }
+
+  let ran = 0;
+  const answer = <T>(value: T): T => { ran++; return value; };
+  // Claims the keys of `values` on an empty target, and with `described` their descriptors too.
+  const claim = (values: Record<string, unknown>, described: boolean) => new Proxy({}, {
+    ownKeys: () => answer(Object.keys(values)),
+    get: (_target, key) => answer(values[key as string]),
+    ...(described ? {
+      getOwnPropertyDescriptor: (_target: object, key: string | symbol) =>
+        answer({ configurable: true, enumerable: true, writable: true, value: values[key as string] }),
+    } : {}),
+  });
+  const forged = [
+    { name: "a Proxy that claims recordUnread", bad: [claim(unread, false)], control: unread, connections: 0 },
+    { name: "a Proxy that claims servers and tls", bad: [claim(broker, false)], control: broker, connections: 1 },
+    { name: "a Proxy that claims the keys and their descriptors", bad: [claim(unread, true), claim(broker, true)], control: broker, connections: 1 },
+    { name: "a Proxy with no traps", bad: [new Proxy({ ...broker }, {})], control: broker, connections: 1 },
+    {
+      name: "a getter in place of a value",
+      bad: [getter({}, "recordUnread", () => answer(true)), getter({ tls: false }, "servers", () => answer(relay.servers))],
+      control: broker,
+      connections: 1,
+    },
+  ];
+  for (const { name, bad, control, connections } of forged) {
+    const before = bytes();
+    ran = 0;
+    const outcomes: Awaited<ReturnType<typeof call>>[] = [];
+    for (const record of bad) outcomes.push(await call(record));
+    check(`D4 record own data, ${name}: ${bad.length} refused for both files with 0 store reads, 0 writes, 0 connections, the last-good bytes and none of its code run`,
+      outcomes.every(refused) && bytes() === before && ran === 0, { outcomes, ran });
+    const accepted = await call(control);
+    check(`D4 record own data, ${name}, control: the plain record re-signs 2 files over ${connections} connections`,
       renewed(accepted, connections), accepted);
   }
 
