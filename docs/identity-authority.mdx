@@ -67,6 +67,11 @@ normative shapes are [SPEC Appendix B](../SPEC.md#appendix-b-profile-acls); in b
 
 If plugin channel routing changes while a user connection is being admitted, the auth callout refuses it. A retry under an accepted connection name is admitted without listing authority when its recorded generation no longer matches. A connection name with no accepted row receives a new listing generation.
 
+The channel registry key `=plugin-channel-space` tells clients whether plugin channels are on.
+The `channel-writer`, `channel-purger`, `teardown`, `provisioner` and `run-mediator` profiles can
+publish other registry keys, and a direct publish to that one is refused for them. The record is
+still not safe from them. Two other paths to this key remain open for these profiles and are tracked.
+
 **An agent's channel scope is three verbs**: `subscribe` (reads at boot),
 `allowSubscribe` (read ACL), `allowPublish` (post ACL, default-deny), declared in its
 [agent file](agent-files.mdx) or [manifest](manifest.mdx), minted into its cred. One card

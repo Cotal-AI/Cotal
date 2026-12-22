@@ -2,7 +2,7 @@ import { assertValidChannel, resolveReadAcl, principalKey, assertLifecycleToken 
 import { type Identity } from "./identity.js";
 import type { MintOpts, SpaceAuth } from "./provision-jwt.js";
 import { mintCreds, principalOf } from "./provision-jwt.js";
-import { taskRoles } from "./provision-permissions.js";
+import { refuseRemovedMintOptions, taskRoles } from "./provision-permissions.js";
 
 
 /** Options for {@link provisionAgent} — {@link MintOpts} plus the active read set. */
@@ -64,6 +64,8 @@ export async function provisionAgent(
   identity: Identity,
   opts: ProvisionOpts = {},
 ): Promise<string> {
+  // Before anything is provisioned, and before the copy below reads accessors and drops inherited properties.
+  refuseRemovedMintOptions(opts);
   if (!opts.lifecycleUid)
     throw new Error("provisionAgent: a lifecycleUid is required - the agent's broker footprint is lifecycle-keyed (SPEC 13.1); mint one with mintLifecycleUid() and persist it with the agent");
   const pr = principalOf(identity, opts.principal, opts.lifecycleUid);
@@ -86,6 +88,7 @@ export async function provisionAgentDurables(
   pr: { owner: string; actor: string; lifecycleUid: string },
   opts: ProvisionOpts = {},
 ): Promise<string[]> {
+  refuseRemovedMintOptions(opts); // before anything is provisioned
   const uid = assertLifecycleToken(pr.lifecycleUid); // hard cut: every provisioned footprint is lifecycle-keyed (SPEC 13.1)
   // An omitted/empty read set means NO channels (it does not mean `general`): a caller that names
   // no channel gets a footprint with no channel membership and, below, a cred with no channel row.
