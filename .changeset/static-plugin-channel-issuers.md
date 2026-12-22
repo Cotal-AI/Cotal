@@ -3,4 +3,4 @@
 "@cotal-ai/workspace": minor
 ---
 
-Provisioned CLI agent credentials now follow the space's protected plugin channel mode when the broker issues them. Spawn, join and caller provisioning stop before minting when that state cannot be read. A file-only mint does not know whether a space has plugin channels on, so it issues as before and is not a supported way to issue for a space with plugin channels on.
+Provisioned CLI agent credentials now follow the space's protected plugin channel mode when the broker issues them. Spawn, join and provisioned minting stop before issuance when that state cannot be read. Existing credentials with plugin-channel or deny rows refuse carry and replacement, repair advice does not infer flags from plugin rows, and standalone caller issuance refuses while plugin channels are on.

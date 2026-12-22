@@ -1,4 +1,4 @@
-import { PLUGIN_CHANNEL_ROOT, chatSubjectPrefix, parseSubject, spacePrefix, taskStream, type NatsUserClaims } from "@cotal-ai/core";
+import { PLUGIN_CHANNEL_ROOT, chatSubjectPrefix, importNativeSubjectPermissions, issuedPermitsPattern, parseSubject, spacePrefix, taskStream, type NatsUserClaims } from "@cotal-ai/core";
 import { shellPath } from "./protected-records.js";
 
 /** Offline display only. These claims do not establish a live route or authorize a replacement

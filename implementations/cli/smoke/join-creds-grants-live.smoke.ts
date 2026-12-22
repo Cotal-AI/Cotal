@@ -63,6 +63,7 @@ interface JsonEnvelope {
     changed?: { kind?: string; acknowledged?: boolean }[];
     grants?: { read?: string[]; post?: string[]; fromIdentity?: string[] };
     output?: string;
+    exported?: { label?: string; state?: string; repair?: string | null }[];
   };
   warnings?: { code?: string; message?: string }[];
 }
@@ -514,12 +515,13 @@ try {
         credentialReceipt: onReplaceText.includes('"kind":"credential-minted"') }));
 
     const doctor = cli("doctor", "auth", "--space", space, "--json");
-    const doctorCode = await doctor.exited, doctorText = doctor.output();
+    const doctorCode = await doctor.exited, doctorText = doctor.output(), doctorEnvelope = jsonEnvelope(doctorText);
+    const doctorExported = doctorEnvelope.result?.exported;
+    const doctorPluginRows = doctorExported?.filter((row) => row.repair?.includes("this credential holds plugin-channel rows")) ?? [];
     check("doctor names the plugin-row advice refusal without mint flags",
-      doctorCode === 0 && doctorText.includes("this credential holds plugin-channel rows")
-        && !doctorText.includes(`--allow-subscribe ${channel}`) && !doctorText.includes(`--allow-publish ${channel}`),
-      cellDetail(doctorText, { exit: doctorCode, namedRefusal: doctorText.includes("this credential holds plugin-channel rows"),
-        pluginMintFlags: doctorText.includes(`--allow-subscribe ${channel}`) || doctorText.includes(`--allow-publish ${channel}`) }));
+      doctorCode === 0 && doctorEnvelope.outcome === "ok" && doctorPluginRows.length > 0
+        && doctorPluginRows.every((row) => !row.repair?.includes("--allow-subscribe") && !row.repair?.includes("--allow-publish")),
+      cellDetail(doctorText, { exit: doctorCode, outcome: doctorEnvelope.outcome, pluginRefusalRows: doctorPluginRows }));
 
     const agents = join(project, ".cotal", "agents");
     mkdirSync(agents, { recursive: true });
@@ -589,15 +591,16 @@ try {
           falseIntentRemedy: occupiedText.includes("remove the retained issuance intent") }));
 
       const onOut = join(dir, "enabled-caller.creds"), onIntent = `${onOut}.issuance.json`;
+      const onIntentAbsentBefore = !existsSync(onIntent);
       const onCaller = cli("auth", "mint", "enabled_caller", "--space", space, "--endpoint", invalidService.endpoint,
         "--out", onOut, "--json");
       const onCode = await onCaller.exited, onText = onCaller.output(), onEnvelope = jsonEnvelope(onText);
       check("endpoint caller refuses in an enabled plugin space before any effect",
         onCode === 2 && onEnvelope.outcome === "refused" && onEnvelope.error?.code === "UNSUPPORTED"
-          && onEnvelope.changed === undefined && !existsSync(onOut) && !existsSync(onIntent)
+          && onEnvelope.changed === undefined && !existsSync(onOut) && onIntentAbsentBefore && !existsSync(onIntent)
           && onText.includes("space has plugin channels on") && !onText.includes('"kind":"endpoint-caller-written"'),
         cellDetail(onText, { exit: onCode, outcome: onEnvelope.outcome, code: onEnvelope.error?.code,
-          changed: onEnvelope.changed ?? "absent", outputExists: existsSync(onOut), intentExists: existsSync(onIntent),
+          changed: onEnvelope.changed ?? "absent", outputExists: existsSync(onOut), intentAbsentBefore: onIntentAbsentBefore, intentExists: existsSync(onIntent),
           callerReceipt: onText.includes('"kind":"endpoint-caller-written"') }));
     } finally { await invalidService.close(); }
     await setMode(false, 9);

@@ -56,6 +56,7 @@ interface ProvisionedMintArgs {
   role?: string;
   subscribe?: string[];
   readsExistingCredential: boolean;
+  onRetired(): void;
   onProvisioning(): void;
   onProvisioned(): void;
 }
@@ -170,7 +171,7 @@ async function issueProvisionedMint(args: ProvisionedMintArgs): Promise<string> 
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   if (args.identitySource !== undefined)
     await retireMintReadAcl(args.target, args.auth, args.identity.id, args.identitySource, args.name,
-      { read: args.allowSubscribe ?? [], post: args.allowPublish ?? [], role: args.role ?? null }, args.onProvisioning);
+      { read: args.allowSubscribe ?? [], post: args.allowPublish ?? [], role: args.role ?? null }, args.onRetired);
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   await provisionForMint(args.auth, args.identity, provisionOptions, args.target, args.onProvisioning, args.onProvisioned);
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
@@ -301,15 +302,27 @@ export async function mint(args: ParsedArgs): Promise<void> {
       try {
         creds = await issueProvisionedMint({ auth, identity, profile, options: { ...options, lifecycleUid: lifecycleUid! }, target: resolvedTarget,
           identitySource, name, allowSubscribe, allowPublish, role, subscribe, readsExistingCredential: identitySource !== undefined || standing !== undefined,
+          onRetired: () => {
+            mayHaveProvisioned = true;
+            changed.push({ kind: "native-agent-read-acl-retired", identity: provisionedIdentity.id, space, acknowledged: true });
+          },
           onProvisioning: () => { mayHaveProvisioned = true; }, onProvisioned: () => {
             changed.push({ kind: "native-agent-footprint", identity: provisionedIdentity.id, lifecycleUid, space, acknowledged: true });
           },
         });
       } catch (error) {
         if (error instanceof Error && error.message.startsWith("plugin-channel-state-unavailable:"))
-          throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${error.message}; no credential or broker footprint was minted`, { target, remedy: "repair the protected plugin channel state, then retry the mint", cause: error });
+          throw mayHaveProvisioned
+            ? new CommandFailure("unknown", "OPERATION_UNKNOWN", `${error.message}; earlier native credential cleanup was acknowledged, and no new credential was published`, {
+              target, changed, remedy: "inspect the retired read ACL and original identity before another mint; do not repeat cleanup blindly", cause: error,
+            })
+            : new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${error.message}; no credential or broker footprint was minted`, { target, remedy: "repair the protected plugin channel state, then retry the mint", cause: error });
         if (error instanceof Error && error.message.startsWith("provisioner-unavailable:"))
-          throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${error.message}; no credential or broker footprint was minted`, { target, remedy: "restore the broker connection, then retry the mint", cause: error });
+          throw mayHaveProvisioned
+            ? new CommandFailure("unknown", "OPERATION_UNKNOWN", `${error.message}; earlier native credential cleanup was acknowledged, and no new credential was published`, {
+              target, changed, remedy: "inspect the retired read ACL and original identity before another mint; do not repeat cleanup blindly", cause: error,
+            })
+            : new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${error.message}; no credential or broker footprint was minted`, { target, remedy: "restore the broker connection, then retry the mint", cause: error });
         throw error;
       }
     } else creds = await mintCreds(auth, identity, profile, options);
