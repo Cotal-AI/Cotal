@@ -1333,36 +1333,39 @@ export class EndpointHistory {
       // Plugin credentials cannot read stream-wide retention metadata. A gap before the first
       // retained post may reflect eviction, so report it as possibly incomplete.
       //
-      // THE POSITION THIS TEST READS MUST BE ONE THE CALLER IS GIVEN. It used to read `raw[0]`,
-      // which still holds this reader's OWN posts and everything else the loop above discarded,
-      // because own echoes are dropped three statements up and the test ran on the unfiltered list.
-      // So a discarded message sitting at `sinceSeq + 1` satisfied the test on behalf of a window
-      // the caller never saw, and a peer's message evicted above it went unreported: a silent loss,
-      // which is the one direction this read must never have. Reproduced in
+      // EVERY FETCHED ROW IS CHECKED AT ITS OWN POSITION. The test used to read `raw[0]` alone, so
+      // a discarded message at `sinceSeq + 1`, such as this reader's OWN post, satisfied it on
+      // behalf of everything above, and a peer's message evicted there went unreported: a silent
+      // loss below a fetched row, which this read must never have. Reproduced in
       // `packages/core/smoke/plugin-channel-recall.smoke.ts` (section B), where the reader's own
-      // post takes `sinceSeq + 1` and an evicted peer post above it returns `dropped: false`.
+      // post takes `sinceSeq + 1` and an evicted peer post above it returned `dropped: false`.
       //
       // THE WHOLE WINDOW IS TESTED, NOT ITS HEAD. A head-only test reports a gap before the first
       // returned message and says nothing about a gap between the second and the third, so the same
       // eviction was reported or hidden depending on where it fell. Measured: with the watermark at
       // 1 and this channel's own message at 3 evicted, the read returned `seqs [2,4,5]` and
-      // `dropped: false`, every control green. The window is intact only when the returned
-      // positions run `sinceSeq + 1 ..` with nothing missing, which is `seqs` being that many
-      // consecutive numbers.
+      // `dropped: false`, every control green. The window is intact only when the fetched rows run
+      // from `sinceSeq + 1` with nothing missing: `raw[i]` at `sinceSeq + 1 + i`, across all pages.
       //
       // This reports a gap it cannot attribute. A plugin channel shares one stream with every other
       // plugin channel in its space, so a position missing from this window may be another
       // channel's message rather than a loss of this one. Over-reporting was already this read's
       // behaviour at the head and it is the safe direction; the unsafe one is answering `false`
-      // over a gap, which is what this replaces. Attribution needs the daemon-side interval walk.
+      // over a gap between fetched positions, which is what this replaces. Attribution needs the
+      // daemon-side interval walk.
       //
-      // `seqs` is empty with a non-empty `raw` when everything above the watermark was discarded.
-      // Nothing there can establish the window, so that case reports possibly-incomplete rather
-      // than borrowing a position the caller cannot see. An empty `raw` keeps its old meaning:
-      // nothing retained above the watermark, nothing claimed about it beyond today's answer.
+      // A discarded row counts at its broker position only. It proves that position is occupied,
+      // never who wrote it, and gives no message and no entry in `seqs`. So `seqs` can be empty
+      // with `dropped` false when the fetched rows run from `sinceSeq + 1` without a hole; rows
+      // that start higher report possible loss. An empty `raw` keeps its old meaning: nothing
+      // retained above the watermark, nothing claimed about it beyond today's answer.
+      //
+      // ON A PLUGIN CHANNEL `false` MEANS NO GAP WAS OBSERVED THROUGH THE LAST FETCHED POSITION.
+      // There is no assurance beyond it: a removed post with nothing retained above it has no
+      // witness.
       dropped = route.kind === "chat"
         ? await this.chatMayHaveLost(subject, sinceSeq)
-        : seqs.length > 0 ? seqs[seqs.length - 1]! !== sinceSeq + seqs.length : raw.length > 0;
+        : raw.some((sm, i) => !Number.isSafeInteger(sm.seq) || sm.seq !== sinceSeq + 1 + i);
     } catch (e) {
       // Completeness could not be read, so the read is reported as unanswered: nothing settles on it.
       this.deps.emit("error", e as Error);
