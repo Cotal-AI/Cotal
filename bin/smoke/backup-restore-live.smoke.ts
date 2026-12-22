@@ -2515,7 +2515,9 @@ async function enabledPluginRestoreCell(): Promise<void> {
  *  authenticated and open mode: one case per refused state and one for the accepted absent record.
  *  This test writes the records, because no shipped code switches plugin channels yet. The off and
  *  client record cases stay at epoch 0, where no plugin history stream is expected. A restored server
- *  record that is on is refused in {@link enabledPluginRestoreCell}. */
+ *  record that is on is refused in {@link enabledPluginRestoreCell}. Each client record case also
+ *  compares what the commands surface with the shared refusal for what the shared check answers on the
+ *  state just written. */
 async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
   const mode = open ? "open" : "auth";
   const unavailable = brokerUnavailable();
@@ -2525,16 +2527,31 @@ async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
   const refused = (reason: string, objection: RegExp, ...args: string[]) => {
     const result = run(...args, "--json");
     assert.equal(result.status, 2, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
-    const envelope = JSON.parse(result.stdout) as { target?: { reason?: string }; error?: { code?: string; message?: string } };
+    const envelope = JSON.parse(result.stdout) as { target?: { reason?: string }; error?: { code?: string; message?: string; remedy?: string } };
     assert.equal(envelope.error?.code, "UNSUPPORTED");
     assert.equal(envelope.target?.reason, reason);
     assert.match(envelope.error?.message ?? "", objection);
     assert.equal(readMaintenanceJournal(root)?.state, "ready", "the refusal left the preserved cut ready");
+    return { code: envelope.error?.code, reason: envelope.target?.reason, message: envelope.error?.message, remedy: envelope.error?.remedy };
   };
   const registryBackupRefused = (objection: RegExp) => {
     const dir = join(root, `refused-${mintLifecycleUid()}`);
-    refused("plugin-channels-registry-backup", objection, "backup", "create", dir, "--only", "registry");
+    const surfaced = refused("plugin-channels-registry-backup", objection, "backup", "create", dir, "--only", "registry");
     assert.equal(existsSync(dir), false, "the refusal published nothing");
+    return surfaced;
+  };
+  // The shared check's own answer on the running stack, on a login that holds both reads.
+  const sharedObjection = async () => {
+    const nc = auth
+      ? await openSigned(server, auth, "switch_objection", {
+        pub: { allow: [`$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`, projectionReadSubject(space)] }, sub: { allow: ["_INBOX_switch_objection.>"] },
+      })
+      : await connect({ servers: server, maxReconnectAttempts: 0 });
+    try {
+      const objection = await pluginSwitchObjection(nc, space);
+      assert.ok(objection);
+      return objection;
+    } finally { await nc.close(); }
   };
   const restored = (dir: string, ...flags: string[]) => {
     const { result } = JSON.parse(must("backup", "restore", dir, ...flags, "--json").stdout) as { result: { attemptId: string; restored: string[] } };
@@ -2551,8 +2568,15 @@ async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
   const clientCase = async (name: string, write: () => Promise<void>, objection: RegExp) => {
     await off();
     const control = backup(`${name}-control`, "--only", "registry");
-    await written(write);
-    registryBackupRefused(objection);
+    let shared: Awaited<ReturnType<typeof sharedObjection>> | undefined;
+    await written(async () => { await write(); shared = await sharedObjection(); });
+    let unchanged = 0;
+    const sameAsShared = (command: "backup" | "restore", surfaced: ReturnType<typeof refused>) => {
+      const refusal = pluginSwitchRefusal(command, space, shared!);
+      assert.deepEqual(surfaced, { code: refusal.code, reason: (refusal.target as { reason: string }).reason, message: refusal.message, remedy: refusal.remedy });
+      unchanged++;
+    };
+    sameAsShared("backup", registryBackupRefused(objection));
     // A full backup does not read the client record, so it carries the case into a restore.
     const artifact = backup(name);
     await off();
@@ -2569,7 +2593,7 @@ async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
       files: control.manifest.files.map((row) => row.path === record.snapshot ? artifact.manifest.files.find((file) => file.path === record.snapshot)! : row) }));
     let refusedRestores = 0;
     for (const [dir, ...flags] of [[artifact.dir], [artifact.dir, "--only", "registry"], [registryOnly]] as [string, ...string[]][]) {
-      refused("plugin-channels-restore-artifact", objection, "backup", "restore", dir, ...flags);
+      sameAsShared("restore", refused("plugin-channels-restore-artifact", objection, "backup", "restore", dir, ...flags));
       const after = readMaintenanceJournal(root);
       assert.ok(after?.state === "ready");
       assert.deepEqual(after.source, preserved.source, "the preserved store is back");
@@ -2577,8 +2601,8 @@ async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
     }
     assert.deepEqual(await preservedSequences(stack, false), before, "no stream of the destination was written");
     const controlRestored = restored(control.dir, "--only", "registry");
-    assert.deepEqual([control.streams.length, refusedRestores, Object.keys(before).length, controlRestored], [1, 3, 12, 1]);
-    console.log(`plugin switch records ${mode} ${name}: registry backup refused, off control backed up=1; restores refused=3, streams compared unchanged=12, off control restored=1`);
+    assert.deepEqual([control.streams.length, refusedRestores, Object.keys(before).length, controlRestored, unchanged], [1, 3, 12, 1, 4]);
+    console.log(`plugin switch records ${mode} ${name}: registry backup refused, off control backed up=1; restores refused=3, streams compared unchanged=12, off control restored=1, refusals equal to the shared one=${unchanged}`);
   };
   // The check both commands share, on a login that holds the server record read and not the client one.
   const refusedRead = async (authority: SpaceAuth) => {
