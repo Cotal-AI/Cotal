@@ -1,6 +1,7 @@
 import {
   SERVICE_ACCESS_TTL_SECONDS, authorizeServeGrant, contractDigest, mintServiceCalloutJwt, parseServiceConnectionBinding,
   parseServiceRegistrationWitness, principalKey, readPluginChannelSpaceState, serveIssuanceGateKv, type ServiceConnectionBinding, type ServiceRegistrationWitness,
+  type PluginChannelSpaceSnapshot,
 } from "@cotal-ai/core";
 import type { ConnectReader } from "./connect-reader.js";
 import { recordConnection } from "./connection-records.js";
@@ -16,6 +17,15 @@ interface ServiceCalloutContext { connection: ServiceConnectionBinding; inboxNon
 interface ServiceCalloutResult { jwt: string; principal: string; exp: number }
 type Issue = (token: ValidatedUserToken, context: ServiceCalloutContext) => Promise<ServiceCalloutResult>;
 const authorities = new WeakMap<NativeServiceCalloutAuthority, Issue>();
+
+async function assertPluginChannelStateUnchanged(stores: ReturnType<typeof registryStores>, space: string,
+  observed: PluginChannelSpaceSnapshot["state"]): Promise<void> {
+  let current: PluginChannelSpaceSnapshot["state"];
+  try { current = (await readPluginChannelSpaceState(stores.jsm, space)).state; }
+  catch (cause) { throw new Error("could not re-read the space's plugin channel state before release; connect again", { cause }); }
+  if (current.enabled !== observed.enabled || current.epoch !== observed.epoch)
+    throw new Error("the space's plugin channel state changed while this connection was being admitted; connect again");
+}
 
 /** Native host composition only. Assignment lookup and restore/mutation readiness belong to the
  * host; neither callback is a public approval hook. Services receive no registry or signing key.
@@ -66,6 +76,7 @@ export function createNativeServiceCalloutAuthority(opts: {
     await recordConnection(stores.authKv, { space, token, connection: { serverId: connection.serverId, cid: connection.clientId }, exp: minted.exp });
     await record({ userNkey: connection.userNkey, token, connId: inboxNonce, iat: minted.iat, exp: minted.exp,
       service: { credentialId: minted.credentialId, connection } });
+    await assertPluginChannelStateUnchanged(stores, space, state);
     assertOpen();
     if (expiresAt <= Math.floor(Date.now() / 1000)) throw new Error("service callout expired before response");
     return { jwt: minted.jwt, principal: principalKey(witness.principal.owner, witness.principal.actor).key, exp: expiresAt };

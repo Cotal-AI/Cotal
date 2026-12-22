@@ -80,7 +80,7 @@ const parityUid = "p".repeat(26), parityScope = ["spawn"], paritySpace = "off-pa
 const offRows = await calloutPermissions(() => ({
   lifecycleUid: parityUid, scope: parityScope, kind: "managed-agent",
   allowSubscribe: ["general", `${PLUGIN_CHANNEL_ROOT}.linear.inbox`], allowPublish: [`${PLUGIN_CHANNEL_ROOT}.linear.inbox`],
-}), undefined, undefined, undefined, undefined, undefined, async () => ({ enabled: false }))({
+}), undefined, undefined, undefined, undefined, undefined, async () => ({ version: 1, epoch: 0, enabled: false }))({
   owner: OWNER, space: paritySpace, scope: [], ver: USER_TOKEN_VER, exp: 2_000_000_000,
   act: { owner: OWNER, actor: "worker", scope: parityScope, lifecycleUid: parityUid },
 }, "conn0123456789abcdef", "reader0123456789abcdef");
