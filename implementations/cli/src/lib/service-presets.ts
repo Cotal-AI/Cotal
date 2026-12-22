@@ -40,7 +40,7 @@ export function checkManagerStartRoster(roster: unknown, target: { space: string
   return true;
 }
 
-const reserved = new Set(["help", "no-color", "no-input", "space", "json", "plain", "file", "preset", "exec", "cwd", "yes", "instance", "new-instance", "foreground", "no-open", "with-agents", "dry-run", "tail", "follow"]);
+const reserved = new Set(["help", "no-color", "no-input", "space", "json", "plain", "file", "preset", "exec", "cwd", "yes", "instance", "new-instance", "foreground", "no-open", "with-agents", "abandon-stop", "dry-run", "tail", "follow"]);
 
 export function servicePresets(): { preset: ServicePreset; package: string | null; version: string; validation: "not-checked" }[] {
   const rows = registry.all<ServicePreset>("service-preset").map((preset) => ({ preset: cacheServicePreset(preset), package: null as string | null, version: cliVersion(), validation: "not-checked" as const }));

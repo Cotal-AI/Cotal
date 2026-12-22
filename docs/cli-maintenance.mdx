@@ -431,6 +431,7 @@ This command does not change `--seat-cap` or `--max-sessions`.
 ```bash
 cotal manager start [--runtime <name>] [--roster <file>] [--name <name>] [--launch <file> --launch-sha256 <digest>] [--idle-exit <seconds>] [--foreground] [--dry-run] [--space <s>]
 cotal manager stop [--with-agents] [--yes|--dry-run] [--space <s>]
+cotal manager stop --abandon-stop <request-id> --yes [--space <s>]
 cotal manager restart [--with-agents] [--yes|--dry-run] [--space <s>]
 cotal manager status [--instance <full-id>] [--space <s>] [--json]
 cotal manager logs [--tail <n>] [--follow] [--space <s>]

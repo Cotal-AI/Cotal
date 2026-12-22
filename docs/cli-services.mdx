@@ -20,6 +20,7 @@ cotal service add <name> --preset <preset> <preset-options>
 cotal service add <name> --file <definition.json>
 cotal service start <name> [<preset-options>] [--instance <id>|--new-instance] [--idle-exit <seconds>] [--foreground] [--dry-run]
 cotal service stop <name> [--instance <id>] [--with-agents] [--yes|--dry-run]
+cotal service stop <name> [--instance <id>] --abandon-stop <request-id> --yes
 cotal service restart <name> [--instance <id>] [--with-agents] [--yes|--dry-run]
 cotal service status <name> [--instance <id>]
 cotal service logs <name> [--instance <id>] [--tail <n>] [--follow]
@@ -43,6 +44,7 @@ Every form takes `--json` except `start --foreground` without `--dry-run`.
 | `--foreground` | start: keep the process in this terminal |
 | `--idle-exit <seconds>` | start of the manager: stop it once it has held no agents for that long; this start only (see [manager](cli-maintenance.mdx#manager)) |
 | `--with-agents` | stop, restart: request the manager's native agent-stop policy |
+| `--abandon-stop <request-id>` | stop, with `--yes`: give up a stop the service never confirmed, once its process has exited (see [below](#service-abandon-stop)) |
 | `--dry-run` | start, stop, restart: preview the effect. install, uninstall: inspect the unit |
 | `-y, --yes` | stop, restart, remove, uninstall: confirm in a script |
 | `--tail <1..1000>` | logs: how many records to read (default 100) |
@@ -292,7 +294,9 @@ output is kept.
 those instances' logs and sidecar receipts, lists each log file it deleted, and removes the
 space's service folder when no definitions or instance records remain.
 With `--instance <id>` it forgets only that stopped instance record and its sidecar receipts, and keeps the definition,
-its other instances and its logs. A command that names no instance while several records exist refuses
+its other instances and its logs.
+
+A command that names no instance while several records exist refuses
 `TARGET_AMBIGUOUS`. Pass the ID of the instance you want. To forget a stopped record instead,
 choose its `remove --instance` command. Each command applies to one record. A `start` that selects a
 record of an earlier revision of its definition, as a definition moved aside and added again leaves,
@@ -317,6 +321,23 @@ The sections [Local service definitions](#local-service-definitions),
 [Owned process services](cli-processes.mdx#owned-process-services)
 describe each preset and the process driver in detail.
 
+
+### Give up a manager stop that never finished [#service-abandon-stop]
+
+A manager started on its own that is killed before it confirms its stop leaves that stop
+unconfirmed. `start`, `stop`, `restart` and `remove` then refuse that instance. The refusal names the stop's
+request ID and the command that gives it up:
+
+```bash
+cotal service stop manager --instance <id> --space <space> --abandon-stop <request-id> --yes
+```
+
+The command refuses `LIFECYCLE_BLOCKED` while the manager or the command that sent the stop still runs, and
+`TARGET_NOT_FOUND` for an ID the instance does not retain. Otherwise it removes the request, records the
+instance `failed` and warns `STOP_ABANDONED`, and the next `start` launches the manager again. It does not
+confirm that the manager stopped or released its agents' seats, and a seat that runs outside the manager
+process may still run. To give up a stack member's stop, use
+[`cotal down --abandon-stop`](cli-startup-reference.mdx#up).
 
 ## Local service definitions [#local-service-definitions]
 

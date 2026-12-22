@@ -736,7 +736,8 @@ nothing, so it does not settle such a stop and refuses the same way. For a manag
 `manager start` and `manager stop`, and `service start`, `stop`, `restart` and `remove`, settle a completed or refused stop
 from the same receipts, then continue. Without one, the earlier stop's outcome stays unknown and nothing is
 written: `start`, `stop` and `restart` refuse `LIFECYCLE_BLOCKED`, exit 2, before any readiness probe or
-stop request, and `remove` refuses `OPERATION_UNKNOWN`, exit 3. When the launch's
+stop request, and `remove` refuses `OPERATION_UNKNOWN`, exit 3. Each names the
+[`cotal service stop --abandon-stop`](cli-services.mdx#service-abandon-stop) command that gives the stop up. When the launch's
 request file does not read as its own, the refusal reports that it is unknown whether a stop was
 published. A manager record that an earlier release left `unknown` while its launch still holds a
 stop request is recorded `stopping` under that request when its process is gone. Its exit is never
