@@ -661,28 +661,36 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
       {
         atMode(0o700);
         const defaultLock = join(defaultHome, "service-repair.lock");
-        const plan = () => {
-          const child = spawnSync(process.execPath, ["--input-type=module", "-e", `import { lstatSync } from "node:fs";
+        // A script file, not -e, with argv[1] pointed at the CLI entry, since the plan renders the unit from both.
+        const planScript = join(fileURLToPath(new URL("..", import.meta.url)), `.lost-home-plan-${process.pid}.mjs`);
+        writeFileSync(planScript, `import { lstatSync } from "node:fs";
 import { inspectLock } from "@cotal-ai/core";
 import { planInstall } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)};
 import { daemonPaths } from ${JSON.stringify(new URL("../dist/daemon/endpoint.js", import.meta.url).href)};
+const lockPath = process.argv[2];
+process.argv[1] = process.argv[3];
 const paths = daemonPaths();
-const lock = inspectLock(process.argv[1]);
+const lock = inspectLock(lockPath);
 const st = lstatSync(paths.state, { bigint: true });
 const fake = { held: { nonce: lock.state === "active" ? lock.owner.nonce : "none", release() {} }, listable: true, identity: { dev: st.dev, ino: st.ino } };
 try { const p = planInstall(paths, undefined, fake); process.stdout.write(JSON.stringify({ recovered: p.recovered === true })); }
-catch (error) { process.stdout.write(JSON.stringify({ code: error.code, message: error.message })); }`, defaultLock],
+catch (error) { process.stdout.write(JSON.stringify({ code: error.code, message: error.message })); }
+`);
+        const plan = () => {
+          const child = spawnSync(process.execPath, [planScript, defaultLock, cli],
             { env, cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", timeout: 20_000 });
           assert.ok(child.stdout, child.stderr);
           const answer = JSON.parse(child.stdout) as { recovered?: boolean; code?: string; message?: string };
           return answer.recovered ? "recovered" : `${answer.code}: ${answer.message}`;
         };
         const holder = await holdLock(defaultLock);
-        let live = "unset";
-        try { live = plan(); } finally { await holder.kill(); }
-        assert.deepEqual(readdirSync(defaultHome), ["service-repair.lock"], "the killed holder leaves its lock behind");
-        assert.equal(inspectLock(defaultLock).state, "stale", "the lock is stale once its holder is gone");
-        const stale = plan();
+        let live = "unset", stale = "unset";
+        try {
+          try { live = plan(); } finally { await holder.kill(); }
+          assert.deepEqual(readdirSync(defaultHome), ["service-repair.lock"], "the killed holder leaves its lock behind");
+          assert.equal(inspectLock(defaultLock).state, "stale", "the lock is stale once its holder is gone");
+          stale = plan();
+        } finally { rmSync(planScript, { force: true }); }
         console.log(`  PLAN with a fake held read on a live lock: ${live} | on a stale lock: ${stale}`);
         assert.equal(live, `CONFLICT: ${conflict}`, "a fake held read naming the live holder is ignored, and the plan refuses as the dry run does");
         assert.equal(stale, "recovered", "the same folder with a stale lock is recovered");
