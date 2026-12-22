@@ -137,11 +137,12 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
     // The first stop fixes its cause. Before Cotal has seen the child's exit, it kills the group at once; after, it sends no
     // signal. Either way the run settles one loop turn after the exit. libuv dispatches a child's exit after every other callback
-    // of the poll that reads it, so that turn reads the output the child wrote before it exited: up to 2 MiB per stream, 32 reads
-    // of 64 KiB, against a send buffer of 64 KiB as libuv 1.52 sets it, net.core.wmem_default under libuv 1.48, and at most
-    // twice net.core.wmem_max if the child raises it. A child that raised its own send buffer past 2 MiB, on a host whose
-    // wmem_max allows that, can leave output unread. That bound is for Linux; on macOS and Windows the run waits the same turn,
-    // with no bound stated.
+    // of the poll that reads it, so that turn reads the output the child wrote before it exited. On Linux and macOS one turn
+    // reads up to 2 MiB per stream, 32 reads of 64 KiB, from a socket whose send buffer libuv 1.52 sets to 64 KiB (the kernel
+    // default under libuv 1.48). A child can raise its own send buffer: on Linux to twice net.core.wmem_max, and past that only
+    // with CAP_NET_ADMIN; on macOS to kern.ipc.maxsockbuf, 8 MiB by default, with no privilege. A child that raised it past
+    // 2 MiB and left a process holding its output can have the end of its output dropped, with no sign of it. On Windows libuv
+    // creates the pipe at 64 KiB, which the child cannot enlarge, and a read completion reads until it is empty.
     const stop = (cause: NonNullable<typeof stoppedBy>) => {
       if (stoppedBy || settled) return;
       stoppedBy = cause;
