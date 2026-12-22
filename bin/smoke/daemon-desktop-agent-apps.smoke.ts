@@ -2,7 +2,67 @@
  *  terminal, the PATH line it leaves to the app, a failed installer, a missing prerequisite, browser
  *  sign-in, the stop when the app goes away, and routing without a service restart.
  *  A recording curl stands in for the network, so no real installer is downloaded and the host's own
- *  PATH and startup files are never read. */
+ *  PATH and startup files are never read.
+ *
+ *  Cancelling a service sign-in, `agent-app-sign-in-cancel { appVersion, attempt }` (Linux, through a running service). The
+ *  service names each sign-in by a 22-character attempt it sends on that sign-in's first `agent-app-progress` frame, and the
+ *  bridge relays it to the app. A stand-in `codex login` records its pid and stays until a release file appears. A login is
+ *  "gone" when its recorded pid is no longer a process whose environment names the cell's HOME, read from /proc as Cell 7
+ *  reads it, and "alive" when it still is; each cell reads it after the answer it names. A cancel answers `cancelled`,
+ *  `completed` or `not-found` with the attempt it names, and a cancelled sign-in refuses USAGE_INVALID with native code
+ *  CANCELLED, the pair a cancelled `login` uses. Predictions, as literals:
+ *  C1: two sign-ins held open in two HOMEs, A through the service and B a stand-in this cell starts itself. Cancelling A's attempt
+ *      answers `cancelled` with that attempt; then A's login is gone, A's sign-in refused USAGE_INVALID (CANCELLED), and the
+ *      agent-app admission can be taken. B's login is alive (the control). COUNT `sign_in_cancel_only
+ *      reply=cancelled attempt_matches=1 a_left=0 sign_in_reply=USAGE_INVALID:CANCELLED lock_free=1 b_alive=1`;
+ *  C2: attempt 1 cancelled, then sign-in 2 for the same app. Attempt 1's release file is written once attempt 2 has started;
+ *      one second later `$HOME/.signed-in` is absent and attempt 2's request has not settled. Writing attempt 2's own release
+ *      file (the control) settles it. COUNT `sign_in_late_after_cancel retry_settled=0 late_wrote=0 control_retry_settled=1`;
+ *  C3: a stand-in service on the routing rig whose sign-in sends one `agent-app-progress` frame with a fixed line and no
+ *      attempt before its result, and that answers `agent-app-sign-in-cancel` with UNKNOWN_OP. The bridge relays that line once,
+ *      with no `attempt` key, and answers the cancel with UNKNOWN_OP. The controls, in the same cell: the same rig's sign-in sends
+ *      the same line with a 22-character attempt, and the bridge relays it with that attempt; the same rig answering
+ *      `cancelled` is relayed as `cancelled`. C3 stays one check, so the file's total stays 241. COUNT
+ *      `sign_in_cancel_older relayed_line=1 relayed_attempt=0 control_relayed_attempt=1 cancel_code=UNKNOWN_OP control_reply=cancelled`;
+ *  C5: attempt 1 cancelled (`cancelled`), then attempt 2 started. A second cancel naming attempt 1, sent while attempt 2 runs,
+ *      answers `cancelled` with attempt 1, and attempt 2's login is alive. The control in the same cell, a cancel naming
+ *      attempt 2, answers `cancelled` with attempt 2, and its login is gone. COUNT
+ *      `sign_in_cancel_names_attempt late_reply=cancelled late_attempt=1 retry_alive=1 control_reply=cancelled control_left=0`;
+ *  C6: a sign-in whose own release file is written, so it signs in on its own and its request settles. A cancel naming that
+ *      attempt answers `completed` with it, and the row reads signed in. The control in the same cell, on a fresh attempt
+ *      still held, answers `cancelled` and its login is gone, as in C1. COUNT `sign_in_cancel_completed
+ *      reply=completed attempt_matches=1 row=signed-in control_reply=cancelled control_left=0`;
+ *  C7: one sign-in held in the service, and a cancel naming a fixed well-formed 22-character attempt this cell never received.
+ *      It answers `not-found` with that attempt, and the held sign-in's login is alive. The control in the same cell, a cancel
+ *      naming the held sign-in's own attempt, answers `cancelled` and its login is gone. COUNT
+ *      `sign_in_cancel_not_found reply=not-found attempt_matches=1 held_alive=1 control_reply=cancelled control_left=0`.
+ *  C8: the shipped run() (desktop-agent-apps.ts) on a stand-in login whose stdout a grandchild in its own session (setsid) keeps
+ *      open for about a second after the login's process group is killed, so the child's close comes late. With a 200 ms time
+ *      limit, the limit fires first, and the signal is aborted after it and before the close: the run reports timed out and not
+ *      cancelled. The control in the same cell, with a 60 s limit, aborts first: the run reports cancelled and not timed out.
+ *      One check, so the file's total goes from 241 to 242. COUNT
+ *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 abort_before_close=1 control_timed_out=0 control_cancelled=1`.
+ *  run() also keeps the login's own exit as a thing that stopped it, so a cancel or time limit after that exit, and before the
+ *  close, does not take the stop as its own. C9, C10 and C11 add one check each, so the file's total goes from 242 to 245.
+ *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes its pid to a marker file just
+ *      before it exits, and exits 3, with a 60 s limit. 200 ms after the marker is seen, `process.kill(pid, 0)` throws ESRCH: a
+ *      zombie still answers it, so the login has been reaped and its exit emitted. The signal is then aborted, before the close.
+ *      The run reports code 3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted: the
+ *      run reports cancelled. COUNT
+ *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 login_gone_before_abort=1 abort_before_close=1 control_cancelled=1`;
+ *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in, before the close: the run reports
+ *      code 0 and not timed out. The control in the same cell is C8's looping login with the same limit: the run reports timed
+ *      out. COUNT `own_exit_before_time_limit code=0 timed_out=0 limit_before_close=1 control_timed_out=1`;
+ *  C11: two reads of a running service's `agent-apps`, through the bridge. Read A has only the stand-in `claude` installed. Its
+ *      `--version` starts a grandchild in its own session, with setsid's absolute path, that sleeps 20 s and then touches
+ *      `$HOME/.held-done`, prints `9.8.7 (Claude Code)` and exits 0. The grandchild holds the output past the 10 s limit of the
+ *      service's version read. The cell times the request: `held_past_limit` is 1 only when it took at least 20 s and
+ *      `.held-done` exists when the reply arrives, so a holder that does not sleep or does not inherit the output gives a fast
+ *      reply and 0. The list shows Claude Code at version 9.8.7. Read B, the control, has the `claude` stand-in removed and a
+ *      stand-in `codex` whose `--version` prints `codex-cli 0.1.0` and is still running at the limit. A fresh `agent-apps`
+ *      shows no version for it. With no setsid at `/usr/bin/setsid` or `/bin/setsid`, the cell prints NOT REACHED with that
+ *      reason and the run fails. COUNT `own_exit_version_held management=service version=9.8.7 held_past_limit=1 control_version=none`.
+ *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -21,7 +81,7 @@ import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
 import { statusReading } from "../daemon/agent-app-status.js";
-import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
+import { daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
@@ -148,6 +208,269 @@ function recordService(target: Isolated, entry = cli) {
   writeFileSync(unitPath, unit, { mode: 0o600 });
   writeFileSync(receiptFile, receipt, { mode: 0o600 });
   return { paths, unitPath, unit, receiptFile, receipt };
+}
+
+/** A stand-in `codex` for the sign-in cancel cells. Each `login` takes the name in `$HOME/.next-login`, records its pid as
+ *  `$HOME/.pid-<name>` and waits for `$HOME/.release-<name>`; once released it marks the account signed in and exits 0. */
+const HELD_CODEX = `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo "codex-cli 0.1.0";;
+  "login status") if [ -f "$HOME/.signed-in" ]; then echo "Logged in"; exit 0; fi; printf 'Not logged in\\n' >&2; exit 1;;
+  "login ") name=$(cat "$HOME/.next-login"); printf '%s\\n' "$$" > "$HOME/.pid-$name"; echo "Waiting for the browser"
+    while [ ! -e "$HOME/.release-$name" ]; do sleep 0.1; done; touch "$HOME/.signed-in"; exit 0;;
+esac
+`;
+
+/** Whether a stand-in login's recorded pid is still a process whose environment names this HOME, read from /proc as Cell 7
+ *  reads it, so a reused pid passes only if its process also names this HOME. */
+function loginAlive(home: string, pid: number): boolean {
+  try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`HOME=${home}`); } catch { return false; }
+}
+
+/** One service sign-in through the bridge, held by the stand-in until its release file appears. */
+function heldSignIn(target: Isolated, name: string) {
+  writeFileSync(join(target.home, ".next-login"), name);
+  let attempt: string | undefined;
+  let settled = false;
+  const frames = new Promise<Frame[]>((resolve, reject) => {
+    const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "ignore"] });
+    let out = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      out += chunk;
+      for (const line of out.split("\n").slice(0, -1)) {
+        const frame = JSON.parse(line) as Frame & { attempt?: string };
+        if (frame.event === "agent-app-progress" && typeof frame.attempt === "string") attempt ??= frame.attempt;
+      }
+    });
+    child.once("close", () => {
+      settled = true;
+      try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(error); }
+    });
+    child.stdin.end(`${JSON.stringify({ op: "agent-app-sign-in", name: "codex" })}\n`);
+  });
+  const pidFile = join(target.home, `.pid-${name}`);
+  return {
+    frames,
+    settled: () => settled,
+    started: async () => {
+      const pid = await waitFor(() => existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : undefined, `the ${name} login to start`);
+      return { pid, attempt: await waitFor(() => attempt, `the ${name} attempt`) };
+    },
+    release: () => writeFileSync(join(target.home, `.release-${name}`), ""),
+  };
+}
+
+const cancelSignIn = async (target: Isolated, attempt: string) => resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+const nativeCode = (frame: Frame) => (frame.error?.native as { code?: string } | undefined)?.code;
+
+/** C8 in the header: the shipped run() keeps the first thing that stopped its child. The stand-in login starts a grandchild in
+ *  its own session that holds the login's stdout for about a second, so the kill of the login's group leaves the close late. */
+async function signInCancelAfterTimeLimit() {
+  const dir = mkdtempSync(join(root, "c8-"));
+  const login = join(dir, "login");
+  writeFileSync(login, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  // The time limit first, then the abort before the close: the abort lands while the grandchild still holds the output.
+  const late = new AbortController();
+  let closed = false;
+  const first = runChild(login, [], { env, timeoutMs: 200, signal: late.signal }).finally(() => { closed = true; });
+  await delay(400);
+  const abortBeforeClose = !closed;
+  late.abort();
+  const timed = await first;
+  // The control: the abort first, with a time limit far off.
+  const early = new AbortController();
+  const second = runChild(login, [], { env, timeoutMs: 60_000, signal: early.signal });
+  await delay(100);
+  early.abort();
+  const control = await second;
+  rmSync(dir, { recursive: true, force: true });
+  console.log(`  COUNT sign_in_cancel_after_timeout timed_out=${timed.timedOut ? 1 : 0} cancelled=${timed.cancelled ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+  check(abortBeforeClose && timed.timedOut && !timed.cancelled && !control.timedOut && control.cancelled === true,
+    `C8: ${JSON.stringify({ abortBeforeClose, timed: { timedOut: timed.timedOut, cancelled: timed.cancelled }, control: { timedOut: control.timedOut, cancelled: control.cancelled } })}`);
+}
+
+/** C9 and C10 in the header: the shipped run() keeps the login's own exit as the first thing that stopped it. The stand-in
+ *  login starts a grandchild in its own session that holds its output for about a second, writes its pid and exits. */
+async function ownExitFirst() {
+  const dir = mkdtempSync(join(root, "c9-"));
+  const login = join(dir, "login"), looping = join(dir, "looping"), marker = join(dir, "marker");
+  writeFileSync(login, `#!/bin/sh\nsetsid sh -c 'sleep 1' &\necho $$ > "$MARKER"\nexit "$CODE"\n`, { mode: 0o700 });
+  writeFileSync(looping, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
+  const env = (code: number) => ({ PATH: process.env.PATH ?? "/usr/bin:/bin", MARKER: marker, CODE: String(code) });
+  // C9: the login exits 3 by itself, then the abort, before the close.
+  {
+    const abort = new AbortController();
+    let closed = false;
+    const ran = runChild(login, [], { env: env(3), timeoutMs: 60_000, signal: abort.signal }).finally(() => { closed = true; });
+    const pid = await waitFor(() => existsSync(marker) ? Number(readFileSync(marker, "utf8")) || undefined : undefined, "the login's pid");
+    await delay(200);
+    // A zombie still answers signal 0, so ESRCH means Node has reaped the login and emitted its exit.
+    let loginGoneBeforeAbort = false;
+    try { process.kill(pid, 0); } catch (error) { loginGoneBeforeAbort = (error as NodeJS.ErrnoException).code === "ESRCH"; }
+    const abortBeforeClose = !closed;
+    abort.abort();
+    const own = await ran;
+    const early = new AbortController();
+    const second = runChild(looping, [], { env: env(0), timeoutMs: 60_000, signal: early.signal });
+    await delay(100);
+    early.abort();
+    const control = await second;
+    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+    check(own.code === 3 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && abortBeforeClose && control.cancelled === true,
+      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, abortBeforeClose, control: { cancelled: control.cancelled } })}`);
+  }
+  rmSync(marker, { force: true });
+  // C10: the login exits 0 by itself, then its 200 ms limit, before the close.
+  {
+    let closed = false;
+    const ran = runChild(login, [], { env: env(0), timeoutMs: 200 }).finally(() => { closed = true; });
+    await delay(400);
+    const limitBeforeClose = !closed;
+    const own = await ran;
+    const control = await runChild(looping, [], { env: env(0), timeoutMs: 200 });
+    console.log(`  COUNT own_exit_before_time_limit code=${own.code} timed_out=${own.timedOut ? 1 : 0} limit_before_close=${limitBeforeClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && limitBeforeClose && control.timedOut,
+      `C10: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, limitBeforeClose, control: { timedOut: control.timedOut } })}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** C11 in the header: a running service reads a version whose output is held past the read's limit after an exit 0. Read A
+ *  has only the held harness; read B, the control, only the one still running at the limit. */
+async function ownExitVersion() {
+  const target = isolated("own-exit-version");
+  recordService(target);
+  const native = fakeSystemd(target);
+  const bin = join(target.home, ".local", "bin");
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  if (!setsid) {
+    console.log("  NOT REACHED C11: no setsid at /usr/bin/setsid or /bin/setsid, so no process could hold the version's output");
+    throw new Error("C11 not reached: setsid is missing");
+  }
+  const heldDone = join(target.home, ".held-done");
+  writeFileSync(join(bin, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) ${setsid} sh -c 'sleep 20; touch "${heldDone}"' &\n    echo "9.8.7 (Claude Code)"; exit 0;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+  const running = launchService(target);
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    // Read A: the reply can come only once the holder has closed Claude's output, 20 s in, past the 10 s limit.
+    const started = Date.now();
+    const listed = resultOf(await request(target, { op: "agent-apps" }));
+    const heldPastLimit = Date.now() - started >= 20_000 && existsSync(heldDone);
+    const version = ((listed.result?.apps ?? []) as App[]).find(app => app.name === "claude")?.version;
+    // Read B: the control, with only a harness still running at the limit.
+    rmSync(join(bin, "claude"));
+    writeFileSync(join(bin, "codex"), `#!/bin/sh\ncase "$1" in\n  --version) echo "codex-cli 0.1.0"; sleep 30;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+    const fresh = resultOf(await request(target, { op: "agent-apps" }));
+    const control = ((fresh.result?.apps ?? []) as App[]).find(app => app.name === "codex")?.version;
+    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} held_past_limit=${heldPastLimit ? 1 : 0} control_version=${control ?? "none"}`);
+    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && heldPastLimit && fresh.ok && control === undefined,
+      `C11: ${JSON.stringify({ listed, heldPastLimit, fresh })}`);
+  } finally { await running.stop(); }
+}
+
+/** Cancelling a waiting sign-in through a running service: C1, C2, C5, C6 and C7 in the header. */
+async function signInCancelCells() {
+  const target = isolated("sign-in-cancel");
+  recordService(target);
+  const native = fakeSystemd(target);
+  const codex = join(target.home, ".local", "bin", "codex");
+  mkdirSync(join(target.home, ".local", "bin"), { recursive: true, mode: 0o700 });
+  writeFileSync(codex, HELD_CODEX, { mode: 0o700 });
+  const running = launchService(target);
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    const paths = daemonPaths(target.env, target.env.COTAL_HOME);
+    // C1: A through the service, B a held stand-in this cell starts itself in another HOME.
+    {
+      const other = isolated("sign-in-cancel-b");
+      writeFileSync(join(other.home, ".next-login"), "b");
+      const b = spawn(codex, ["login"], { env: other.env, stdio: "ignore" });
+      const bPid = await waitFor(() => existsSync(join(other.home, ".pid-b")) ? Number(readFileSync(join(other.home, ".pid-b"), "utf8")) : undefined, "B's login");
+      const a = heldSignIn(target, "c1");
+      const { pid, attempt } = await a.started();
+      const reply = await cancelSignIn(target, attempt);
+      const end = resultOf(await a.frames);
+      const aLeft = loginAlive(target.home, pid) ? 1 : 0;
+      const lockFree = await withAppMutation(paths, async () => true).catch(() => false);
+      const bAlive = loginAlive(other.home, bPid) ? 1 : 0;
+      b.kill("SIGKILL");
+      console.log(`  COUNT sign_in_cancel_only reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === attempt ? 1 : 0} a_left=${aLeft} sign_in_reply=${end.error?.code}:${nativeCode(end)} lock_free=${lockFree ? 1 : 0} b_alive=${bAlive}`);
+      check(reply.ok && reply.result?.outcome === "cancelled" && reply.result.attempt === attempt && aLeft === 0 && end.error?.code === "USAGE_INVALID"
+        && nativeCode(end) === "CANCELLED" && lockFree && bAlive === 1, `C1: ${JSON.stringify({ reply, end })}`);
+    }
+    // C2: attempt 1 cancelled, then attempt 2. One second after attempt 1's release is written, the signed-in mark is absent.
+    {
+      const first = heldSignIn(target, "c2a");
+      const one = await first.started();
+      check((await cancelSignIn(target, one.attempt)).result?.outcome === "cancelled", "C2: attempt 1 was cancelled");
+      await first.frames;
+      const second = heldSignIn(target, "c2b");
+      await second.started();
+      first.release();
+      await delay(1000);
+      const lateWrote = existsSync(join(target.home, ".signed-in")) ? 1 : 0;
+      const retrySettled = second.settled() ? 1 : 0;
+      second.release();
+      await second.frames;
+      const controlSettled = second.settled() ? 1 : 0;
+      console.log(`  COUNT sign_in_late_after_cancel retry_settled=${retrySettled} late_wrote=${lateWrote} control_retry_settled=${controlSettled}`);
+      check(retrySettled === 0 && lateWrote === 0 && controlSettled === 1, `C2: ${JSON.stringify({ retrySettled, lateWrote, controlSettled })}`);
+      rmSync(join(target.home, ".signed-in"), { force: true });
+    }
+    // C5: attempt 1 cancelled, attempt 2 running. After a second cancel naming attempt 1, attempt 2's login is alive; after one
+    // naming attempt 2, it is gone.
+    {
+      const first = heldSignIn(target, "c5a");
+      const one = await first.started();
+      check((await cancelSignIn(target, one.attempt)).result?.outcome === "cancelled", "C5: attempt 1 was cancelled");
+      await first.frames;
+      const second = heldSignIn(target, "c5b");
+      const two = await second.started();
+      const late = await cancelSignIn(target, one.attempt);
+      const retryAlive = loginAlive(target.home, two.pid) ? 1 : 0;
+      const control = await cancelSignIn(target, two.attempt);
+      await second.frames;
+      const controlLeft = loginAlive(target.home, two.pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_names_attempt late_reply=${late.result?.outcome} late_attempt=${late.result?.attempt === one.attempt ? 1 : 0} retry_alive=${retryAlive} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(late.result?.outcome === "cancelled" && late.result.attempt === one.attempt && retryAlive === 1 && control.result?.outcome === "cancelled"
+        && control.result.attempt === two.attempt && controlLeft === 0, `C5: ${JSON.stringify({ late, control })}`);
+    }
+    // C6: a sign-in that ends on its own answers completed; the control cancels a fresh held attempt.
+    {
+      const own = heldSignIn(target, "c6a");
+      const { attempt } = await own.started();
+      own.release();
+      const row = (resultOf(await own.frames).result?.app as App | undefined)?.state;
+      const reply = await cancelSignIn(target, attempt);
+      rmSync(join(target.home, ".signed-in"), { force: true });
+      const fresh = heldSignIn(target, "c6b");
+      const held = await fresh.started();
+      const control = await cancelSignIn(target, held.attempt);
+      await fresh.frames;
+      const controlLeft = loginAlive(target.home, held.pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_completed reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === attempt ? 1 : 0} row=${row} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(reply.result?.outcome === "completed" && reply.result.attempt === attempt && row === "signed-in" && control.result?.outcome === "cancelled" && controlLeft === 0,
+        `C6: ${JSON.stringify({ reply, row, control })}`);
+    }
+    // C7: a cancel naming a fixed well-formed attempt this cell never received.
+    {
+      const held = heldSignIn(target, "c7");
+      const { pid, attempt } = await held.started();
+      const never = "AAAAAAAAAAAAAAAAAAAAAA";
+      const reply = await cancelSignIn(target, never);
+      const heldAlive = loginAlive(target.home, pid) ? 1 : 0;
+      const control = await cancelSignIn(target, attempt);
+      await held.frames;
+      const controlLeft = loginAlive(target.home, pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_not_found reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === never ? 1 : 0} held_alive=${heldAlive} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(reply.result?.outcome === "not-found" && reply.result.attempt === never && heldAlive === 1 && control.result?.outcome === "cancelled" && controlLeft === 0,
+        `C7: ${JSON.stringify({ reply, control })}`);
+    }
+  } finally { await running.stop(); }
 }
 
 async function ownedInstall() {
@@ -907,6 +1230,10 @@ async function standardCells() {
   }
   if (process.platform === "linux") {
     await routingCells(target);
+    await signInCancelCells();
+    await signInCancelAfterTimeLimit();
+    await ownExitFirst();
+    await ownExitVersion();
     await foreignOwnerCells();
     await ownedInstall();
     await checkAgainAfterSeat();
@@ -943,6 +1270,9 @@ async function routingCells(target: Isolated) {
     const ops: string[] = [];
     let dropMutation = false;
     let refusal: { code: string; message: string } | undefined;
+    let cancelAnswer = false;
+    // C3: when set, the stand-in's sign-in sends one progress frame with this line before its result, with the attempt if given.
+    let signInProgress: { line: string; attempt?: string } | undefined;
     mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
     const lifetime = holdLifetime(paths.lock);
     const blocked = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
@@ -953,7 +1283,7 @@ async function routingCells(target: Isolated) {
       peer.on("data", chunk => {
         buffer += chunk;
         for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
-          const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string; appVersion?: string };
+          const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string; appVersion?: string; attempt?: string };
           const { id, v, op } = wire;
           if (op === "status") {
             peer.write(`${JSON.stringify({ id, v, ok: true, result: { state: "ready", protocol: v, version: "0.183.1", pid: process.pid, managers: [] } })}\n`);
@@ -969,7 +1299,10 @@ async function routingCells(target: Isolated) {
             return;
           }
           const row = { name: "claude", title: "Claude Code", state: "signed-in", version: "9.8.7" };
-          const reply = op === "agent-app-sign-in" ? { ok: true, result: { app: row } }
+          if (op === "agent-app-sign-in" && signInProgress)
+            peer.write(`${JSON.stringify({ id, v, ok: true, event: "agent-app-progress", line: signInProgress.line, ...(signInProgress.attempt ? { attempt: signInProgress.attempt } : {}) })}\n`);
+          const reply = op === "agent-app-sign-in-cancel" && cancelAnswer ? { ok: true, result: { outcome: "cancelled", attempt: wire.attempt } }
+            : op === "agent-app-sign-in" ? { ok: true, result: { app: row } }
             : op === "agent-apps" ? { ok: true, result: { apps: [row], management: "service", serviceAppPickup: true } }
               : { ok: false, error: { code: "UNKNOWN_OP", message: `unexpected ${op}` } };
           peer.write(`${JSON.stringify({ id, v, ...reply })}\n`);
@@ -1008,6 +1341,28 @@ async function routingCells(target: Isolated) {
       check(readFileSync(target.env.CURL_CALLS!, "utf8") === downloads, "the Desktop sidecar did not run a second installer");
       check(readFileSync(unitPath, "utf8") === unit && readFileSync(receiptFile, "utf8") === receipt, "the unit and its receipt are unchanged");
       check(!existsSync(systemctlCalls), `the service was never reloaded or restarted: ${existsSync(systemctlCalls) ? readFileSync(systemctlCalls, "utf8") : ""}`);
+      // C3: an older service relays a progress line with no attempt and answers the cancel op UNKNOWN_OP. The controls: the same
+      // line with an attempt is relayed with it, and the same rig answering cancelled is relayed as cancelled.
+      refusal = undefined;
+      const line = "Opening the sign-in page in your browser…";
+      const attempt = "BBBBBBBBBBBBBBBBBBBBBB";
+      const progressLines = (frames: Frame[]) => (frames as (Frame & { attempt?: string })[]).filter(frame => frame.event === "agent-app-progress" && frame.line === line);
+      signInProgress = { line };
+      const older = progressLines(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      signInProgress = { line, attempt };
+      const newer = progressLines(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      signInProgress = undefined;
+      const relayedLine = older.length;
+      const relayed = older.filter(frame => "attempt" in frame).length;
+      const controlRelayed = newer.filter(frame => frame.attempt === attempt).length;
+      const unknown = resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+      cancelAnswer = true;
+      const answered = resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+      cancelAnswer = false;
+      console.log(`  COUNT sign_in_cancel_older relayed_line=${relayedLine} relayed_attempt=${relayed} control_relayed_attempt=${controlRelayed} cancel_code=${unknown.error?.code} control_reply=${(answered.result as { outcome?: string } | undefined)?.outcome}`);
+      check(relayedLine === 1 && relayed === 0 && newer.length === 1 && controlRelayed === 1 && unknown.ok === false && unknown.error?.code === "UNKNOWN_OP" && answered.ok === true
+        && (answered.result as { outcome?: string; attempt?: string }).outcome === "cancelled" && (answered.result as { attempt?: string }).attempt === attempt,
+        `C3: ${JSON.stringify({ older, newer, unknown, answered })}`);
     } finally {
       await new Promise<void>(resolve => daemon.close(() => resolve()));
       lifetime.release();

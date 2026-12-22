@@ -40,7 +40,11 @@
  *  O1  automatic installs off: `update --self` starts `@admin-install` once, without `--no-ask-password`, and the install unit never;
  *  V1-V3  an install unit whose definition names another worker, reads as empty, or cannot be read: no start, a non-zero exit and no
  *      update record;
- *  R7  an install unit already activating, whose run has ended: no start, no installing line, and that run's result (exit 0);
+ *  R7  an install unit already activating, whose run has ended installed, beside a second ended installed run: each run makes exactly
+ *      the unit's definition read and then its state read, and nothing else, so it joins and starts nothing, with no installing line.
+ *      With no last-installed pointer, or with the pointer naming the second run, the joined run is not proven, unknown (exit 3) with
+ *      the unconfirmed sentence; with the worker's own pointer naming the joined run, that run's result (exit 0). The three runs, in
+ *      that order, are one cell;
  *  C1-C4  a new ended check run that found nothing ends no-op (exit 0) and one that found a newer version ends ok (exit 0), each
  *      without the registry check or npm; a check unit already activating is joined with no start and its run reported; a check
  *      start that leaves no run ends unknown (exit 3);
@@ -49,6 +53,12 @@
  *  D2  a plain install whose start fails otherwise (exit 1) and leaves no run, with the unit not running after: not started
  *      (exit 2), naming that no update was started and why one may need an administrator, no npm, no update record;
  *  D3  a plain install whose start is killed by a signal, so no exit status, and leaves no run: unknown (exit 3), as before;
+ *  E1-E3  a start that leaves one run file the worker ended on its own before stage install, and exits 1: a plain install whose
+ *      file reads failed lock-wait at the lock says the update didn't start because the updater's lock stayed held (exit 5); one
+ *      whose file reads failed stopped at download says the update stopped before installing (exit 5); a check whose file reads
+ *      failed stopped at check says Cotal couldn't check for updates (exit 5). Each reads the file alone, with the unit failed;
+ *  E4-E6  controls: the same start leaving a file that never ended, waiting at the lock, running at check, or running at install
+ *      changed maybe, with the unit failed: unknown (exit 3) and the unconfirmed sentence;
  *  J1  a check unit already activating while the runs folder cannot be listed (the suite's own runs/ made unreadable for this cell
  *      only, and restored before cleanup): no start, unknown (exit 3) with the unconfirmed sentence, never a refusal, no npm;
  * Over every run:
@@ -74,7 +84,7 @@ if (!existsSync(join(repo, "bin/dist/cotal.js"))) {
   process.exit(1);
 }
 
-const EXPECTED_CELLS = 29;
+const EXPECTED_CELLS = 35;
 const PACKAGE_MANAGERS = ["dpkg", "apt", "apt-get", "rpm", "dnf"];
 const PLACEHOLDER = "its result was not read";
 const INSTALLING = "A Cotal update is installing.";
@@ -83,6 +93,9 @@ const RUN_MS = 90_000;
 const STATE_DIRECTORY = "/var/lib/cotal-package-update";
 const RUNS_DIRECTORY = join(STATE_DIRECTORY, "runs");
 const OFF_MARKER = join(STATE_DIRECTORY, "automatic-off");
+const POINTER_FILE = join(STATE_DIRECTORY, "last-installed.json");
+/** The last-installed pointer as the worker writes it after a verified install (installers/linux-update/package-update pointer()). */
+const pointerOf = (id: string): string => `{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"${id}"}\n`;
 const UNCONFIRMED = "Cotal couldn\u2019t confirm whether the update finished.";
 const ADMINISTRATOR_REFUSED = "the system did not allow this account to start the update";
 const ADMINISTRATOR_REMEDY = "no update was started; an administrator can run `cotal update --self`";
@@ -92,6 +105,9 @@ const REGISTRY_CHECK = "Registry latest";
 const START_INSTALL = "--system --no-ask-password start cotal-package-update@install.service";
 const START_CHECK = "--system --no-ask-password start cotal-package-update@check.service";
 const START_ADMIN = "--system start cotal-package-update@admin-install.service";
+/** The two reads of the install unit a joined run makes, as the stand-in logs them (update-linux-package.ts readUnit). */
+const READ_INSTALL_DEFINITION = "--system --no-pager show --property=ExecStart --value cotal-package-update@install.service";
+const READ_INSTALL_STATE = "--system --no-pager show --property=ActiveState --property=InvocationID cotal-package-update@install.service";
 const RECORDS = ["update-attempt.json", "update-recovery.json", "update-recovery-observed.json"];
 let passed = 0, failed = 0, unreached = 0;
 const allRuns: Run[] = [];
@@ -131,7 +147,7 @@ writeFileSync(join(tools, "systemctl"), [
   "  *\"--property=ActiveState --property=InvocationID\"*cotal-package-update*)",
   "    [ \"${STAND_IN_STATE_STUCK:-0}\" = 0 ] || exec sleep 60",
   "    [ \"${STAND_IN_STATE_EXIT:-0}\" = 0 ] || exit \"$STAND_IN_STATE_EXIT\"",
-  "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ]; then echo ActiveState=activating; else echo ActiveState=inactive; fi",
+  "    if [ \"${STAND_IN_ACTIVE:-0}\" = 1 ]; then echo ActiveState=activating; elif [ -n \"$STAND_IN_UNIT_STATE\" ]; then echo \"ActiveState=$STAND_IN_UNIT_STATE\"; else echo ActiveState=inactive; fi",
   "    printf 'InvocationID=%s\\n' \"$STAND_IN_INVOCATION\"; exit 0 ;;",
   "  *\"show --property=ActiveState\"*) echo inactive; exit 0 ;;",
   "esac",
@@ -160,7 +176,7 @@ const execStart = (show: Show): { readonly text: string; readonly exit: number }
 /** What a cell asks of the stand-in beyond the defaults: the invocation it answers, and a run file it writes into the state folder
  *  at the start, as the worker would. */
 interface Extra {
-  readonly active?: boolean; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
+  readonly active?: boolean; readonly unitState?: string; readonly invocation?: string; readonly stateExit?: number; readonly stateStuck?: boolean; readonly startSignal?: string;
   readonly runFile?: { readonly name: string; readonly text: string };
 }
 function run(entry: string, args: readonly string[], startExit: number, npm = false, show: Show = "valid", extra: Extra = {}): Run {
@@ -177,7 +193,7 @@ function run(entry: string, args: readonly string[], startExit: number, npm = fa
   const env: NodeJS.ProcessEnv = {
     ...clean, HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1",
     PATH: `${tools}:${process.env.PATH ?? ""}`, STAND_IN_LOG: log, STAND_IN_HOME_AT_START: atStartFile, STAND_IN_START_EXIT: String(startExit),
-    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
+    STAND_IN_PACKAGE_LOG: packageLog, STAND_IN_ACTIVE: extra.active ? "1" : "0", STAND_IN_UNIT_STATE: extra.unitState ?? "", STAND_IN_STATE_STUCK: extra.stateStuck ? "1" : "0", STAND_IN_START_SIGNAL: extra.startSignal ?? "",
     STAND_IN_NPM_LOG: npmLog, STAND_IN_INVOCATION: extra.invocation ?? "", STAND_IN_STATE_EXIT: String(extra.stateExit ?? 0),
     STAND_IN_RUN_SOURCE: runSource, STAND_IN_RUN_TARGET: extra.runFile ? own(join(RUNS_DIRECTORY, extra.runFile.name)) : "",
     ...(existsSync(worker) ? { STAND_IN_EXECSTART: execStart(show).text, STAND_IN_SHOW_EXIT: String(execStart(show).exit) } : { STAND_IN_EXECSTART: "", STAND_IN_SHOW_EXIT: "0" }),
@@ -229,6 +245,12 @@ const names = {
   d1: "a plain install whose start exits 4 and leaves no run is refused as an administrator's refusal, exit 2",
   d2: "a plain install whose start fails otherwise and leaves no run, the unit not running, says no update was started, exit 2",
   d3: "a plain install whose start ends with no exit status and leaves no run stays unknown, exit 3",
+  e1: "a plain install whose run ended failed lock-wait at the lock says the update didn't start, exit 5",
+  e2: "a plain install whose run ended failed stopped at download says the update stopped before installing, exit 5",
+  e3: "a check whose run ended failed stopped at check says Cotal couldn't check for updates, exit 5",
+  e4: "a plain install whose run never ended, waiting at the lock, stays unknown, exit 3",
+  e5: "a plain install whose run never ended, running at check, stays unknown, exit 3",
+  e6: "a plain install whose run never ended, running at install, stays unknown, exit 3",
   j1: "a check unit already activating whose runs folder cannot be listed gets no start and ends unknown, not refused",
   a1: "the only units started are the install and check instances with --no-ask-password and the administrator instance, in every run",
   a2: "in every run that started the system updater, the unit's definition was read before the start",
@@ -248,6 +270,15 @@ const checkRun = (id: string, outcome: "none" | "newer-available"): string => JS
   code: null, changed: "no", installedBefore: "0.206.0", candidate: outcome === "newer-available" ? "0.207.0" : null, installedAfter: null,
   resolvedBy: null, ended: 2000,
 });
+/** A run file of `mode` at `stage`: ended failed with `code` and changed no when `code` is given, and otherwise not ended. */
+const ownEndRun = (id: string, mode: "install" | "check", state: "waiting" | "running" | "ended", stage: string, code: string | null): string => JSON.stringify({
+  kind: "cotal-linux-package-update-run", schema: 1, run: id, mode, started: 1000, state, stage, outcome: code === null ? null : "failed",
+  code, changed: stage === "install" ? "maybe" : "no", installedBefore: "0.206.0", candidate: state === "waiting" ? null : "0.207.0",
+  installedAfter: null, resolvedBy: null, ended: code === null ? null : 2000,
+});
+const LOCK_WAIT = "The update didn\u2019t start: the updater\u2019s lock stayed held.";
+const STOPPED = "The update stopped before installing. It didn\u2019t change the installed Cotal.";
+const CHECK_INCOMPLETE = "Cotal couldn\u2019t check for updates.";
 /** Whether the packaged run stopped short of the CLI's own registry check and of npm. */
 const stayedInPackage = (r: Run): boolean => r.npmCalls === 0 && !r.output.includes(REGISTRY_CHECK);
 /** The state folder is this suite's only when root made it for this account in a disposable container and said so. */
@@ -367,6 +398,25 @@ try {
     else if (expect === "not-started") cell(name, quiet && failedStart.status === 2 && failedStart.output.includes(NOT_STARTED) && failedStart.output.includes(NO_UPDATE_STARTED));
     else cell(name, quiet && failedStart.status === 3 && failedStart.output.includes(UNCONFIRMED));
   }
+  // A start that leaves a run the worker ended on its own before stage install reads as that record, and one that never ended
+  // stays unknown, whatever the unit says: the unit reads failed throughout.
+  for (const [key, digit, mode, state, stage, code, said] of [
+    ["e1", "1", "install", "ended", "lock", "lock-wait", LOCK_WAIT], ["e2", "2", "install", "ended", "download", "stopped", STOPPED],
+    ["e3", "3", "check", "ended", "check", "stopped", CHECK_INCOMPLETE], ["e4", "4", "install", "waiting", "lock", null, UNCONFIRMED],
+    ["e5", "5", "install", "running", "check", null, UNCONFIRMED], ["e6", "6", "install", "running", "install", null, UNCONFIRMED],
+  ] as const) {
+    const name = names[key];
+    if (!needState(name)) continue;
+    setState(false);
+    const id = digit.repeat(32);
+    const args = mode === "check" ? ["update", "--check"] : ["update", "--self"];
+    const left = run(bundleEntry, args, 1, false, "valid", { unitState: "failed", runFile: { name: `${id}.json`, text: ownEndRun(id, mode, state, stage, code) } });
+    allRuns.push(left);
+    line(`package_owned_own_end_${key}`, left);
+    if (left.status === null) { notReached(name, "the run did not end"); continue; }
+    const quiet = starts(left) === 1 && left.recordsAfter === 0 && stayedInPackage(left);
+    cell(name, quiet && left.status === (code === null ? 3 : 5) && left.output.includes(said) && (code === null || !left.output.includes(UNCONFIRMED)));
+  }
   if (needState(names.o1)) {
     setState(true);
     const off = run(bundleEntry, ["update", "--self"], 0);
@@ -388,15 +438,40 @@ try {
     else cell(name, starts(answered) === 0 && answered.status !== 0 && answered.recordsAfter === 0);
   }
   if (needState(names.r7)) {
-    const id = "f".repeat(32);
-    setState(false, [{ name: `${id}.json`, text: installRun(id) }]);
+    const id = "f".repeat(32), other = "e".repeat(32);
+    // The same joined run three times, beside a second ended installed run in its own file: with no last-installed pointer, and with
+    // a pointer naming the second run, it is not proven; with the worker's pointer naming it, it is. Only the pointer changes.
+    const joinedState = [{ name: `${id}.json`, text: installRun(id) }, { name: `${other}.json`, text: installRun(other) }];
+    // Each run reads the unit's definition and then its state, and makes no other systemctl call at all, on this unit or any other:
+    // it joined and started nothing.
+    const joinedReads = (r: Run): boolean => r.calls.length === 2 && r.calls[0] === READ_INSTALL_DEFINITION && r.calls[1] === READ_INSTALL_STATE;
+    setState(false, joinedState);
+    const unproven = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
+    allRuns.push(unproven);
+    line("package_owned_unit_activating_no_pointer", unproven);
+    const unprovenInstalling = unproven.output.split(INSTALLING).length - 1;
+    console.log(`  COUNT unit_activating_no_pointer installing_lines=${unprovenInstalling}`);
+    setState(false, joinedState);
+    writeFileSync(own(POINTER_FILE), pointerOf(other), { flag: "wx" });
+    const otherPointer = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
+    allRuns.push(otherPointer);
+    line("package_owned_unit_activating_other_pointer", otherPointer);
+    const otherInstalling = otherPointer.output.split(INSTALLING).length - 1;
+    console.log(`  COUNT unit_activating_other_pointer installing_lines=${otherInstalling}`);
+    setState(false, joinedState);
+    writeFileSync(own(POINTER_FILE), pointerOf(id), { flag: "wx" });
     const alreadyActive = run(bundleEntry, ["update", "--self"], 0, false, "valid", { active: true, invocation: id });
     allRuns.push(alreadyActive);
     line("package_owned_unit_activating", alreadyActive);
     const installingLines = alreadyActive.output.split(INSTALLING).length - 1;
     console.log(`  COUNT unit_activating installing_lines=${installingLines}`);
-    if (alreadyActive.status === null) notReached(names.r7, "the run did not end");
-    else cell(names.r7, starts(alreadyActive) === 0 && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY));
+    if (unproven.status === null || otherPointer.status === null || alreadyActive.status === null) notReached(names.r7, "the run did not end");
+    else cell(names.r7, joinedReads(unproven) && unprovenInstalling === 0 && unproven.status === 3 && unproven.output.includes(UNCONFIRMED)
+      && !unproven.output.includes(READY)
+      && joinedReads(otherPointer) && otherInstalling === 0 && otherPointer.status === 3 && otherPointer.output.includes(UNCONFIRMED)
+      && !otherPointer.output.includes(READY)
+      && joinedReads(alreadyActive) && installingLines === 0 && alreadyActive.status === 0 && alreadyActive.output.includes(READY)
+      && !alreadyActive.output.includes(UNCONFIRMED));
   }
 
   const stateCells: [keyof typeof names, Extra, readonly { readonly name: string; readonly text: string }[], (r: Run) => boolean][] = [

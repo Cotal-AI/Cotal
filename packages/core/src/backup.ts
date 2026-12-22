@@ -29,6 +29,7 @@ import {
   pluginFanoutDurableConfig,
   taskDurableConfig,
 } from "./streams.js";
+import { projectionReadSubject } from "./plugin-channel-projection.js";
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
 import { readPluginChannelSpaceState, type PluginChannelSpaceSnapshot } from "./plugin-channel-space-state.js";
 import {
@@ -119,11 +120,13 @@ function assertBackupStream(space: string, stream: string): string {
   return stream;
 }
 
-/** Read the protected plugin routing state on a maintenance connection without a broad API probe. */
-export async function readPluginMaintenanceState(nc: NatsConnection, space: string): Promise<PluginChannelSpaceSnapshot> {
+/** Read the protected plugin routing state on a maintenance connection without a broad API probe.
+ *  An enabled record is refused unless the caller passes `acceptEnabled`, which says it decides for
+ *  itself what an enabled space means. */
+export async function readPluginMaintenanceState(nc: NatsConnection, space: string, options: { acceptEnabled?: boolean } = {}): Promise<PluginChannelSpaceSnapshot> {
   try {
     const snapshot = await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), space);
-    if (snapshot.state.enabled) throw new PluginChannelMaintenanceUnsupportedError();
+    if (snapshot.state.enabled && !options.acceptEnabled) throw new PluginChannelMaintenanceUnsupportedError();
     return snapshot;
   } catch (error) {
     if (isStreamNotFound(error)) return { state: { version: 1, epoch: 0, enabled: false }, revision: 0 };
@@ -619,8 +622,9 @@ export function backupProfilePermissions(
 ): Record<string, unknown> {
   assertInboxConnId(connId);
   const inbox = `_INBOX_${connId}.>`;
+  // The two switch records: the server's in the records store, the client's in the channel registry.
   if (scope.operation === "plugin-state") return {
-    pub: { allow: [`$JS.API.STREAM.MSG.GET.${recordsKvStreamName(space)}`] },
+    pub: { allow: [`$JS.API.STREAM.MSG.GET.${recordsKvStreamName(space)}`, projectionReadSubject(space)] },
     sub: { allow: [inbox] },
   };
   if (scope.operation === "inspect") {

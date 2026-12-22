@@ -155,7 +155,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             catch { return false; }
           }, "instance must be a lifecycle token ([a-z0-9]{26,32})")
           .optional()
-          .describe("Optional manager instance id for a multi-manager space. An open managed seat defaults to its launching manager; an unbound open or static caller uses class anycast. User-auth selection remains issuer-bound. A pin that cannot be resolved is refused without falling back to another manager."),
+          .describe("Optional manager instance id for a multi-manager space. A managed user-auth seat can only start helpers on its launching Manager, even if the roster lists others. To use another computer, select it in Cotal Cloud or use the CLI on the target computer. An open managed seat defaults to its launching manager; an unbound open or static caller uses class anycast. A pin that cannot be resolved is refused without falling back to another manager."),
         role: z
           .string()
           .optional()
