@@ -205,11 +205,14 @@
  *      installer_download_backpressure outcome=OPERATION_FAILED curl_gone=1 on_time=1 control_ok=1
  *  An HTTP 404 lets the shell exit on empty input, but the reply still refuses the failed download. COUNT
  *      installer_download_refused outcome=DEPENDENCY_UNAVAILABLE curl_gone=1 on_time=1 control_ok=1
+ *  A script that installs and then exits 0 while the server holds the connection open gets the installer's own result: the
+ *  harness shows 9.8.7. Curl is stopped after the one-second grace. COUNT
+ *      installer_download_ended outcome=ok curl_gone=1 on_time=1 control_ok=1
  *  For the lost-caller cell and its control, the limit is 3,500 ms. A disposable caller exits once curl receives the partial script.
- *  Its install reports a failed download, with curl gone by the reply and the next app change admitted; with the caller still present,
- *  the same stalled download reports the installer time limit. COUNT
- *      installer_download_lost_caller outcome=DEPENDENCY_UNAVAILABLE curl_gone=1 on_time=1 next_ok=1 control_ok=1
- *  Each download cell adds one check, bringing the Linux total from 261 to 266.
+ *  Its install reports that the installer was stopped, neither as a failed download nor as the time limit, with curl gone by the
+ *  reply and the next app change admitted; with the caller still present, the same stalled download reports the time limit. COUNT
+ *      installer_download_lost_caller outcome=OPERATION_FAILED time_limit=0 curl_gone=1 on_time=1 next_ok=1 control_ok=1
+ *  Each download cell adds one check, bringing the Linux total from 261 to 267.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
