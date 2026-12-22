@@ -531,6 +531,15 @@ try {
         changed: onReplaceEnvelope.changed ?? "absent", standingUnchanged: readFileSync(onReplacePath).equals(onReplaceBefore),
         credentialReceipt: onReplaceText.includes('"kind":"credential-minted"') }));
 
+    const damagedPluginExport = join(dir, "damaged-plugin-export.creds");
+    const damagedPluginMint = cli("auth", "mint", "damaged_plugin_export", "--space", space, "--provision", "--no-persona",
+      "--allow-subscribe", channel, "--allow-publish", channel, "--out", damagedPluginExport, "--json");
+    check("damaged plugin export fixture starts as a provisioned credential", await damagedPluginMint.exited === 0 && existsSync(damagedPluginExport), damagedPluginMint.output());
+    const damagedPluginComplete = readFileSync(damagedPluginExport, "utf8");
+    const damagedPluginSeed = damagedPluginComplete.indexOf("-----BEGIN USER NKEY SEED-----");
+    assert.ok(damagedPluginSeed > 0, "plugin credential must contain a user seed block");
+    writeFileSync(damagedPluginExport, damagedPluginComplete.slice(0, damagedPluginSeed));
+
     const doctor = cli("doctor", "auth", "--space", space, "--json");
     const doctorCode = await doctor.exited, doctorText = doctor.output(), doctorEnvelope = jsonEnvelope(doctorText);
     const doctorExported = doctorEnvelope.result?.exported;
@@ -539,6 +548,11 @@ try {
       doctorCode === 5 && doctorEnvelope.outcome === "failed" && doctorPluginRows.length > 0
         && doctorPluginRows.every((row) => !row.repair?.includes("--allow-subscribe") && !row.repair?.includes("--allow-publish")),
       cellDetail(doctorText, { exit: doctorCode, outcome: doctorEnvelope.outcome, pluginRefusalRows: doctorPluginRows }));
+    const damagedPluginRow = doctorExported?.find((row) => row.label === "damaged_plugin_export");
+    check("doctor keeps a damaged plugin export unreadable and refuses inferred flags",
+      damagedPluginRow?.state === "unreadable" && damagedPluginRow.repair?.includes("this credential holds plugin-channel rows") === true
+        && !damagedPluginRow.repair.includes("--allow-subscribe") && !damagedPluginRow.repair.includes("--allow-publish"),
+      cellDetail(doctorText, { damagedPluginRow }));
 
     const inventoryRows = doctorEnvelope.result?.items ?? [];
     const pluginInventory = inventoryRows.find((row) => row.label === "replace_plugin_drop.creds");

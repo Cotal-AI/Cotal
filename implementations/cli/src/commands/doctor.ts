@@ -498,20 +498,21 @@ function exportedCredentials(root: string, auth: SpaceAuth): ExportedRow[] {
     const grants = entry.profile === "agent" && claims.name === "agent" ? agentGrants(claims.nats ?? {}, auth.space) : undefined;
     const health = inspectCredHealth(creds);
     const revokedAt = claims.sub === undefined ? undefined : revocations[claims.sub];
-    Object.assign(row, { state: health.state, issuedAt: claims.iat ?? null, expiresAt: claims.exp ?? null });
     const grantRefusal = grants && pluginGrantRefusal(grants);
+    const unusable = credsProblem(creds);
     if (grantRefusal) {
+      if (!unusable) Object.assign(row, { state: health.state, issuedAt: claims.iat ?? null, expiresAt: claims.exp ?? null });
       row.repair = `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement.`;
       rows.push(row);
       continue;
     }
     const fresh = `mint a new key${grants ? " with the grants this file holds" : ""}: \`${cmd} auth mint ${entry.label}${profile}${provision}${grants ? grantMintFlags(grants) : ""} --out <new file>\``;
-    const unusable = credsProblem(creds);
     if (unusable) {
       row.repair = `the NATS client cannot parse it: ${unusable.message}. Restore the complete credential file, or ${fresh}`;
       rows.push(row);
       continue;
     }
+    Object.assign(row, { state: health.state, issuedAt: claims.iat ?? null, expiresAt: claims.exp ?? null });
     if ((claims.nats?.issuer_account ?? claims.iss) !== auth.account.pub)
       Object.assign(row, { state: "other-account", repair: `the space's identity changed after it was written, so its broker refuses it; ${fresh}` });
     else if (revokedAt !== undefined && (claims.iat === undefined || claims.iat <= revokedAt))
