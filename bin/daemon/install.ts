@@ -36,7 +36,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, checkRecordedInstallHome, recoverLinuxServiceNode, recoveryHomeAbsent, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, changedHome, checkRecordedInstallHome, hardenHome, recoverLinuxServiceNode, recoveryHomeAbsent, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, snapshotHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -450,7 +450,10 @@ function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: st
     rendered = renderRecoveredLinuxUnit(state, unitPath, node => renderDaemonUnit(unitDirectory, daemonHome, applicationPath, node), homeRead);
     assertSystemdSource(rendered.unitPath, rendered.sha256);
   }
-  catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed"); }
+  catch {
+    if (homeRead === undefined) recoveryHomeAbsent(state);
+    throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed");
+  }
   const names = ["Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload"];
   const read = nativeRun("systemctl", ["--user", "show", rendered.unit, "--all", "--no-pager", ...names.map(name => `--property=${name}`)]);
   const values = new Map<string, string>();
@@ -1245,8 +1248,11 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
   finish: (plan: UninstallPlan, service: NativeService | undefined, receipt: UnitReceipt) => T | Promise<T>): Promise<T> {
   const { receipt, plan, service, recovered } = recordedUnit(paths, daemonHome, nativeRun, recover);
   if (recovered) {
+    const home = refuseHome(paths.state, snapshotHome(paths.state));
     submitSystemdUnitControl("stop", plan.unit);
-    mkSecretDir(paths.state);
+    const hardened = hardenHome(paths.state, home);
+    if (!hardened) throw changedHome(paths.state);
+    closeSync(hardened.fd);
   }
   checkDir(paths.state);
   // Pin a kernel-authenticated connection before removing the supervisor. It can
