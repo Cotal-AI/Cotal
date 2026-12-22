@@ -3,7 +3,21 @@
  * Predicted new checks with the recording Linux supervisor (<home> is the private default daemon home):
  * ROW uninstall dry run | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | absent home: would-remove
  * ROW real uninstall | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | files: unchanged | intact home: removed | native calls: stop and disable
- * Check total: 12 (10 existing checks and these 2 rows).
+ * R1: default `daemon uninstall --dry-run` reaches planUninstall → recordedUnit → recoveredLinuxUnit without homeRead.
+ * The receipt and retained Node were moved with the home. A dangling link at show-environment (install.ts:443) makes
+ * verifyLinuxServiceNode's realpath fail ENOENT, then install-service-node.ts:244 detects the link. At fb72fdd5 the catch
+ * at install.ts:453 translates this to a source mismatch. With the recheck it instead reports the symlink CONFLICT,
+ * with no native writes and the unit and saved receipt intact. Control: absent home without a swap, would-remove.
+ * R2 and R3 call the shipped lock-held applyUninstall entry against a lost home and its surviving unit. The ordinary
+ * CLI's unlocked path creates the lock's parent, so it is not used to drive this exact recovery boundary.
+ * R2 installs a link to a 0755 marker directory at the recovery's systemctl show (install.ts:455). At fb72fdd5
+ * stopAndDeregister stops the unit, chmods the target to 0700, then refuses DIR_SYMLINK (:1248–1251). With a fresh read
+ * it refuses symlink CONFLICT before stop or chmod. Target, marker, link and unit stay intact.
+ * R3 installs the same link at systemctl stop, after the fresh read. At fb72fdd5 the result is the same late refusal
+ * and chmod as R2. With the fix the stop still happens; hardenHome sees EEXIST after the absent read and refuses
+ * CONFLICT: <home> changed after it was read; nothing was changed. No chmod or disable follows; the unit stays intact.
+ * R2 and R3 each control against an absent home without the swap: removed, stop and disable recorded.
+ * Check total: 17 (12 existing PASS lines, 2 existing ROW lines and 3 race ROW lines).
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
