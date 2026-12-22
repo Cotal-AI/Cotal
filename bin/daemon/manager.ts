@@ -209,6 +209,11 @@ function accessUnconfirmed(local: Live | undefined): boolean {
   return local?.view.state === "starting" && !local.stopping && childIsLive(local.child) && local.accessObservation?.child === local.child && local.accessObservation?.observedAt === local.view.observedAt;
 }
 
+function ordinaryStarting(l: Live, reason: string, next: string): void {
+  l.accessObservation = undefined;
+  l.view = { ...l.view, state: "starting", reason, next, observedAt: new Date().toISOString() };
+}
+
 function refreshFailed(l: Live, child: ManagerChild, error: unknown, space: string, beforeAccess: boolean, rateLimited: boolean): void {
   const accessRefused = !rateLimited && !l.healthFailures && childIsLive(child) && isConnectRefusal(error) && error.code === "PERMISSION_DENIED";
   const reason = plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the hosted Manager did not answer status").slice(0, 1500);
@@ -217,7 +222,7 @@ function refreshFailed(l: Live, child: ManagerChild, error: unknown, space: stri
     l.view = { ...l.view, state: "starting", reason, observedAt, next: undefined };
     if (!beforeAccess) console.log(`daemon: could not confirm this computer's access for ${space}; retrying`);
   } else if (!rateLimited) {
-    l.view = { ...l.view, state: "starting", reason, observedAt: new Date().toISOString(), next: `inspect \`cotal daemon status --space ${space}\`; restore its connection, then run \`cotal daemon setup --space ${space}\`` };
+    ordinaryStarting(l, reason, `inspect \`cotal daemon status --space ${space}\`; restore its connection, then run \`cotal daemon setup --space ${space}\``);
   } else if (l.view.observedAt === undefined) {
     l.view = { ...l.view, state: "starting", reason, next: `wait for the CLI connect limit to refill, then run \`cotal daemon status --space ${space}\` again` };
   }
@@ -875,7 +880,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         } catch (error) {
           if (!current()) return;
           l.healthFailures = (l.healthFailures ?? 0) + 1;
-          l.view = { ...l.view, state: "starting", reason: "the hosted Manager parent IPC probe did not answer", observedAt: new Date().toISOString(), next: `inspect \`cotal daemon status --space ${l.view.space}\`; restore the Manager connection or stop its seats before running \`cotal daemon setup --space ${l.view.space}\`` };
+          ordinaryStarting(l, "the hosted Manager parent IPC probe did not answer", `inspect \`cotal daemon status --space ${l.view.space}\`; restore the Manager connection or stop its seats before running \`cotal daemon setup --space ${l.view.space}\``);
           notify();
           if (l.healthFailures < 3) return;
           const attempt = randomUUID();
@@ -1175,7 +1180,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     if (l.starting) return l.starting;
     if (l.moving && !await awaitMove(l)) {
-      l.view = { ...l.view, state: "starting", reason: MOVE_REASON, next: MOVE_NEXT, observedAt: new Date().toISOString() };
+      ordinaryStarting(l, MOVE_REASON, MOVE_NEXT);
       return { ...l.view };
     }
     if (l.starting) return l.starting;
@@ -1236,7 +1241,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (accessUnconfirmed(l)) return status(space);
         const reason = error instanceof Error ? safeDiagnostic(error.message).slice(0, 1500) : "the hosted Manager did not answer status";
         if (!isRateLimited(error)) {
-          l.view = { ...l.view, state: "starting", reason, next: `read \`cotal daemon status --space ${space}\`; correct its connection or restart the daemon`, observedAt: new Date().toISOString() };
+          ordinaryStarting(l, reason, `read \`cotal daemon status --space ${space}\`; correct its connection or restart the daemon`);
         } else if (l.view.observedAt === undefined) {
           l.view = { ...l.view, state: "starting", reason, next: `wait for the CLI connect limit to refill, then run \`cotal daemon status --space ${space}\` again` };
         }
