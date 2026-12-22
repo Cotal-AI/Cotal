@@ -64,10 +64,11 @@ function childEnv(path: string, remove: readonly string[]): NodeJS.ProcessEnv {
   return { ...Object.fromEntries(kept), PATH: path };
 }
 
-/** Run the command once. A spawn or shell failure rejects without its text; a timeout or a signal resolves with no code.
+/** Run the command once. A spawn or shell failure rejects without its text.
  *  If the limit does not fire, wait for the output to close. Once the limit has fired and the command has exited, in either
  *  order, settle when the output closes or one second later, whichever is first. The grace timer settles through
- *  setImmediate so the event loop can poll for output once more. */
+ *  setImmediate so the event loop can poll for output once more. If the limit fires before the exit is seen, report no code.
+ *  Otherwise report the command's own exit code, or null if a signal ended it, with the output read so far. */
 function statusRun(command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<StatusRun> {
   return new Promise((resolve, reject) => {
     const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
@@ -82,14 +83,14 @@ function statusRun(command: string, args: readonly string[], env: NodeJS.Process
           child.stdout.off("data", out.take);
           child.stderr.off("data", err.take);
           for (const stream of [child.stdout, child.stderr] as Socket[]) { stream.resume(); stream.unref(); }
-          settle(null);
+          settle(child.exitCode);
         });
       }, STATUS_OUTPUT_GRACE_MS);
     };
     const timer = setTimeout(() => {
-      timedOut = true;
+      timedOut = child.exitCode === null && child.signalCode === null;
       stopTree(child.pid);
-      if (child.exitCode !== null || child.signalCode !== null) armGrace();
+      if (!timedOut) armGrace();
     }, STATUS_TIMEOUT_MS);
     const clearTimers = () => { clearTimeout(timer); clearTimeout(grace); clearImmediate(immediate); };
     const settle = (code: number | null) => {
