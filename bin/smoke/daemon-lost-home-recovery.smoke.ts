@@ -36,17 +36,23 @@
  *  - in the same cell, a home its owner cannot list as found. Both paths reach one shared refusal from the same read step,
  *    readHomeAsFound, on Linux, ahead of anything else in either path that reads the home: in the command's install branch
  *    (command.ts:531), before repairMissingInstalledProgram and before the dry run's planInstall, and again in applyInstall
- *    in place of its create, for its other callers. The refusal is CONFLICT, names the path and the mode found, and
- *    tells the owner the command that fixes it; it never changes the mode itself. Its message, for a home <path> found at
- *    mode <mode>, four octal digits: `<path> has mode <mode> and this account can't list it; run chmod 700 <path> and try
- *    again; nothing was changed`. The 0755 row above, and the 0500 row below, are their controls. For each, the receipt stays
- *    absent and the mode is left as found:
+ *    in place of its create, for its other callers. The refusal is CONFLICT, names the path and the mode found, and carries
+ *    its fix in the CommandFailure remedy field, as the other refusals in install.ts do (install.ts:345), which the JSON
+ *    envelope reports as error.remedy; it never changes the mode itself. For a home <path> found at mode <mode>, four octal
+ *    digits, its message is `<path> has mode <mode> and this account can't list it; nothing was changed`, and its remedy is
+ *    the word run, a space, chmod 700 <path> in single backticks (a codeSpan, as at :345), then `, then rerun`. Below, M(<mode>)
+ *    stands for that message and F for that remedy, both with <path> = <root>/home/.cotal/daemon; the printed lines carry
+ *    them in full. So the first line below, in full, is: ROW an empty default home at 0100 | dry run: CONFLICT:
+ *    <root>/home/.cotal/daemon has mode 0100 and this account can't list it; nothing was changed | remedy: run
+ *    `chmod 700 <root>/home/.cotal/daemon`, then rerun | real install: CONFLICT: <root>/home/.cotal/daemon has mode 0100 and
+ *    this account can't list it; nothing was changed | remedy: run `chmod 700 <root>/home/.cotal/daemon`, then rerun |
+ *    receipt: absent | mode after the dry run: 100 | mode after the real install: 100. Every row prints `| remedy: ` and the remedy after each
+ *    refusal. The 0755 row above, and the 0500 row below, are their controls. For each, the receipt stays absent and the
+ *    mode is left as found:
  *      the default home removed and recreated empty at mode 0100 (search without read), then at 0300 (write and search
- *        without read). Printed: `ROW an empty default home at 0100 | dry run: CONFLICT: <root>/home/.cotal/daemon has mode
- *        0100 and this account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed |
- *        real install: CONFLICT: <root>/home/.cotal/daemon has mode 0100 and this account can't list it; run chmod 700
- *        <root>/home/.cotal/daemon and try again; nothing was changed | receipt: absent | mode after the dry run: 100 | mode
- *        after the real install: 100`, and the same with `0300` in both messages and the mode 300 after both;
+ *        without read). Printed: `ROW an empty default home at 0100 | dry run: CONFLICT: M(0100) | remedy: F | real install:
+ *        CONFLICT: M(0100) | remedy: F | receipt: absent | mode after the dry run: 100 | mode after the real install: 100`,
+ *        and the same with 0300 and the mode 300 after both;
  *      the default home at mode 000, which has no search bit either. Observed at 5791a3db on unchanged code: the dry run was
  *        refused in readReceipt (install.ts:342, whose open fails and install-receipt.ts:33 turns into the unreadable-record
  *        CONFLICT), and the real install in resumeSourceEdit (install-source-edit.ts:36, its read at :18) through
@@ -55,17 +61,13 @@
  *        real install: PERMISSION_DENIED: <root>/home/.cotal/daemon cannot be read by this account (EACCES), so
  *        <root>/home/.cotal/daemon/service-source-edit.json was not read | receipt: absent | mode after the dry run: 0 | mode
  *        after the real install: 0`. Predicted now, with the read step ahead of both: `ROW an empty default home at 000 | dry
- *        run: CONFLICT: <root>/home/.cotal/daemon has mode 0000 and this account can't list it; run chmod 700
- *        <root>/home/.cotal/daemon and try again; nothing was changed | real install: CONFLICT: <root>/home/.cotal/daemon has
- *        mode 0000 and this account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed
- *        | receipt: absent | mode after the dry run: 0 | mode after the real install: 0`;
+ *        run: CONFLICT: M(0000) | remedy: F | real install: CONFLICT: M(0000) | remedy: F | receipt: absent | mode after the
+ *        dry run: 0 | mode after the real install: 0`;
  *      a home that is not lost: the default home holding its retained Node, at 0300, with its receipt removed. Observed at
  *        a8032b62 on unchanged code: the dry run refused with CONFLICT and the plan's message, while the real install
  *        hardened the home to 0700 and recovered. Predicted now: `ROW a default home holding its Node at 0300 | dry run:
- *        CONFLICT: <root>/home/.cotal/daemon has mode 0300 and this account can't list it; run chmod 700
- *        <root>/home/.cotal/daemon and try again; nothing was changed | real install: CONFLICT: <root>/home/.cotal/daemon has
- *        mode 0300 and this account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed
- *        | receipt: absent | mode after the dry run: 300 | mode after the real install: 300`;
+ *        CONFLICT: M(0300) | remedy: F | real install: CONFLICT: M(0300) | remedy: F | receipt: absent | mode after the dry
+ *        run: 300 | mode after the real install: 300`;
  *      a home with an unfinished service change: a fresh default install, then a service-source-edit.json record for a
  *        change to the unit's PATH, published (the unit file holds the new source) but not yet recorded in the receipt, as
  *        an interrupted change leaves it, with the home at 0100. Observed at 7e753d04 on unchanged product code, in a
@@ -74,11 +76,10 @@
  *        real install resumed the change and completed it. Predicted now: the real install gives the shared refusal before
  *        the change resumes, and the change record, the receipt and the unit file are byte-identical to before (sha256);
  *        after chmod 700 a rerun of the real install answers installed, the change record is gone, and the receipt and the
- *        unit both carry the change's new source, as before this fold. The same holds at 0300. Printed: `ROW a default home
- *        at 0100 with an unfinished service change | real install: CONFLICT: <root>/home/.cotal/daemon has mode 0100 and this
- *        account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed | change record,
- *        receipt and unit: unchanged | mode after: 100 | after chmod 700, the real install: installed | change record: gone |
- *        receipt and unit: the change's new source`;
+ *        unit both carry the change's new source, as before this fold. Printed: `ROW a default home at 0100 with an
+ *        unfinished service change | real install: CONFLICT: M(0100) | remedy: F | change record, receipt and unit:
+ *        unchanged | mode after: 100 | after chmod 700, the real install: installed | change record: gone | receipt and unit:
+ *        the change's new source`;
  *    and the positive, in the same cell: the default home removed and recreated empty at 0500 (read and search without
  *    write), which its owner can list. The dry run answers recovered true and leaves it 0500; the real install opens it,
  *    hardens it to 0700 through the descriptor, keeps the same folder, and recovers. Printed: `ROW an empty default home at
