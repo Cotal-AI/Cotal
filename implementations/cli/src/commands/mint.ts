@@ -153,7 +153,9 @@ async function issueProvisionedMint(args: ProvisionedMintArgs): Promise<string> 
   if (args.identitySource !== undefined)
     await retireMintReadAcl(args.target, args.auth, args.identity.id, args.identitySource, args.name,
       { read: args.allowSubscribe ?? [], post: args.allowPublish ?? [], role: args.role ?? null }, args.onProvisioning);
+  assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   await provisionForMint(args.auth, args.identity, args.options, args.target, args.onProvisioning, args.onProvisioned);
+  assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   return creds;
 }
 
