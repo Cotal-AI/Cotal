@@ -77,7 +77,7 @@ import { resolvedWindowsCodex, withoutMcpConsent } from "@cotal-ai/workspace";
 import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
-import { withProvisioner } from "../lib/provisioner.js";
+import { withPluginChannelProvisioner } from "../lib/provisioner.js";
 import { checkLaunch, launchModes } from "../lib/launch-modes.js";
 import { displayCmd, displayProjectTrustFailure } from "../lib/self-exec.js";
 import { completedFlagValue, completingFlagValue, hasCompletedFlagValue, positionalsForCompletion } from "../lib/completion.js";
@@ -115,6 +115,7 @@ export { runBearerPreflight } from "./spawn-foreground.js";
 export { launchServedHere, managedLaunchView, launchManagedPersona } from "./spawn-managed-launch.js";
 export type { ManagedLaunchObserver } from "./spawn-managed-launch.js";
 export { spawnFlags } from "./spawn-flags.js";
+
 export { enrollmentInput, scrubEnrollmentEnv, applyHandoffManagerInstance, checkEnrollmentBundle, handoffEnrollmentBundle } from "./spawn-enrollment.js";
 export type { EnrollmentBundle } from "./spawn-enrollment.js";
 /** Completion for `cotal spawn` — `--space <TAB>` lists the running meshes, and the first positional
@@ -895,7 +896,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     // daemon the boot join itself reports live-only, ACL row or not. A failed provisioner stop
     // never reaches this catch, so it cannot retire a credential the provisioning already minted.
     try {
-      const creds = await withProvisioner({ space, servers: server, auth }, "spawn-provisioner", async (prov) => {
+      const creds = await withPluginChannelProvisioner({ space, servers: server, tls: target.tlsRequired, auth }, "spawn-provisioner", async (prov, pluginChannelsEnabled) => {
         // The seat's lifecycle is activated first, so the issuance can name its gate as the source of
         // the evidence a helper's spawn is bounded by.
         const seatTarget = { server, space, tlsRequired: target.tlsRequired, auth };
@@ -916,6 +917,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
             expiresAt: issue.expiresAt,
             issued: issue.issued,
             issuance: issue.issuance,
+            pluginChannelsEnabled,
           });
         });
       });
@@ -926,6 +928,10 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       await materializeSecretToFile(secrets, agentSecretKeyForFile(credsPath, space), credsPath);
     } catch (e) {
       await retireProvision("provisioning failed");
+      if (e instanceof Error && e.message.startsWith("plugin-channel-state-unavailable:"))
+        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the protected plugin channel state for ${space} could not be read, so no spawn credential was minted`, {
+          target: { space, path }, remedy: "repair the protected plugin channel state, then retry the spawn", cause: e,
+        });
       throw e;
     }
     provenance.wrote(`creds for ${name} (auth mode)`, credsPath);

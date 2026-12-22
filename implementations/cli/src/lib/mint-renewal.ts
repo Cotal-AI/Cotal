@@ -4,12 +4,12 @@ import {
   DEV_OWNER, acceptedBucket, aclAliasFilter, aclBucket, aclKey, credsClaims, dmDurable, dmStream, jwtFromCreds, mintCreds, newIdentity,
   openAclRegistry, parseLifecycleSubjectKey, principalKey, readAcl, type SpaceAuth,
 } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, grantMintFlags, type AgentGrants, type MeshTarget } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, grantMintFlags, type AgentGrantSummary, type MeshTarget } from "@cotal-ai/workspace";
 import { withControlConnection } from "@cotal-ai/workspace/control";
 import { shellWord } from "./endpoint-errors.js";
 
 /** Remove only the ACL named by an expired, signed predecessor before provisioning its successor. */
-export async function retireMintReadAcl(target: MeshTarget, auth: SpaceAuth, actor: string, source: string, name: string, grants: AgentGrants, onMutation: () => void): Promise<void> {
+export async function retireMintReadAcl(target: MeshTarget, auth: SpaceAuth, actor: string, source: string, name: string, grants: AgentGrantSummary, effects: { onAttempt(): void; onRetired(): void }): Promise<void> {
   const { space, server, tlsRequired } = target;
   const principal = principalKey(DEV_OWNER, actor).key;
   const fresh = codeSpan(`cotal auth mint ${name} --space ${shellWord(space)} --provision${grantMintFlags(grants)} --out <new file>`);
@@ -33,8 +33,9 @@ export async function retireMintReadAcl(target: MeshTarget, auth: SpaceAuth, act
     if (!predecessor) return;
     if (!signedExpiredPredecessor(auth, source, actor, predecessor.uid))
       throw refuse("The supplied credential does not prove that this key's provisioned read ACL belongs to an expired out-of-band lifecycle");
-    onMutation();
+    effects.onAttempt();
     await kv.purge(aclKey(principal, predecessor.uid), { previousSeq: predecessor.revision });
+    effects.onRetired();
   });
 }
 
