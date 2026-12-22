@@ -19,7 +19,7 @@ import {
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
-import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
+import { agentSecretFilePaths, authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
@@ -101,6 +101,44 @@ async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAut
   return { endpoint, close: async () => { await serving.stop(); await serveNc.close(); await nc.close(); } };
 }
 
+async function delayedMintProvisionerRelay(upstream: string, delayMs: number) {
+  const sockets = new Set<Socket>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  let delayed = 0;
+  const server = createServer((client) => {
+    const broker = tcpConnect(Number(new URL(upstream).port), "127.0.0.1");
+    sockets.add(client); sockets.add(broker); broker.pipe(client);
+    let prefix = Buffer.alloc(0), target = false, classified = false, held: Buffer[] | undefined;
+    client.on("data", (data: Buffer) => {
+      if (!classified) {
+        prefix = Buffer.concat([prefix, data]);
+        if (!prefix.includes("\r\n")) return;
+        classified = true;
+        target = /"name"\s*:\s*"cotal:mint-provisioner"/.test(prefix.toString("utf8"));
+        broker.write(prefix); prefix = Buffer.alloc(0); return;
+      }
+      if (!target || delayed > 0) { if (held) held.push(Buffer.from(data)); else broker.write(data); return; }
+      delayed++; held = [Buffer.from(data)];
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        for (const chunk of held ?? []) broker.write(chunk);
+        held = undefined;
+      }, delayMs);
+      timers.add(timer);
+    });
+    const close = () => { client.destroy(); broker.destroy(); sockets.delete(client); sockets.delete(broker); };
+    client.on("error", close); broker.on("error", close); client.on("close", close); broker.on("close", close);
+  });
+  await new Promise<void>((ready, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", ready); });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("the delayed provisioner relay did not bind a TCP port");
+  return { server: `nats://127.0.0.1:${address.port}`, delayed: () => delayed, close: async () => {
+    for (const timer of timers) clearTimeout(timer);
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((done) => server.close(() => done()));
+  } };
+}
+
 const auth = await createSpaceAuth(space);
 const broker = await bootBroker(auth);
 let daemon: CotalEndpoint | undefined;
@@ -160,13 +198,41 @@ try {
         : text.includes("intent publication was not confirmed") ? "publication-unconfirmed" : "other";
       check("endpoint caller failure after its intent write has one complete retained-intent outcome",
         code === 3 && dropped > 0 && existsSync(intent) && !existsSync(out) && text.includes("OPERATION_UNKNOWN")
-          && (reason === "intent-written" || reason === "publication-unconfirmed"), text);
+          && reason === "intent-written", text);
       console.log(`OBS static_issuer caller_after_intent reason=${reason} intent=present output=absent provisioning=submission-not-reached relay_drops=${dropped}`);
     } finally {
       recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
       for (const socket of sockets) socket.destroy();
       if (relay?.listening) await new Promise<void>((done) => relay!.close(() => done()));
       await service.close();
+    }
+  }
+
+  // The first mint-routing connection creates the short-lived credential. The relay delays only
+  // the later `mint-provisioner` connection after it starts, so the two-second credential expires
+  // during shipped provisioning. The default-lifetime call through the same relay is the control.
+  {
+    const relay = await delayedMintProvisionerRelay(broker.servers, 2_200);
+    try {
+      recordMesh({ space, server: relay.server, root: project, mode: "auth", ts: new Date().toISOString() });
+      const controlFile = join(dir, "expiry-control.creds");
+      const control = cli("auth", "mint", "expiry_control", "--space", space, "--provision", "--no-persona", "--out", controlFile, "--json");
+      const controlCode = await control.exited;
+      check("expiry control survives the same delayed provisioning", controlCode === 0 && existsSync(controlFile), control.output());
+
+      const label = "expiry_race", standingFile = agentSecretFilePaths(project, space, label).creds;
+      const standing = cli("auth", "mint", label, "--space", space, "--no-expiry", "--no-persona", "--json");
+      check("expiry race starts with one unbounded standing credential", await standing.exited === 0 && existsSync(standingFile), standing.output());
+      const before = readFileSync(standingFile);
+      const race = cli("auth", "mint", label, "--space", space, "--replace", "--provision", "--expires-in", "2", "--no-persona", "--json");
+      const raceCode = await race.exited;
+      const after = readFileSync(standingFile);
+      const disposition = after.equals(before) ? "standing-preserved" : (credsClaims(after.toString("utf8")).exp ?? Infinity) * 1000 <= Date.now() ? "expired-published" : "other";
+      check("expiry race has one classified publication outcome", relay.delayed() >= 2 && raceCode !== 0 && disposition !== "other", race.output());
+      console.log(`OBS static_issuer expiry_during_provisioning disposition=${disposition} exit=${raceCode} delayed_connections=${relay.delayed()}`);
+    } finally {
+      recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
+      await relay.close();
     }
   }
 
@@ -272,13 +338,14 @@ try {
       }), { mode: 0o600 });
       return file;
     };
-    const shapeOf = (file: string): "legacy" | "isolated" | "missing" => {
+    const shapeOf = (file: string): "legacy" | "isolated" | "missing" | "mixed" => {
       const claims = credsClaims(readFileSync(file, "utf8"));
       const actor = claims.sub!;
       const pub = claims.nats?.pub?.allow ?? [], sub = claims.nats?.sub?.allow ?? [];
       const has = (mode: "legacy" | "isolated") => pub.includes(channelRoute(space, DEV_OWNER, actor, channel, mode).subject)
         && sub.includes(channelRoute(space, "*", "*", channel, mode).subject);
-      return has("isolated") ? "isolated" : has("legacy") ? "legacy" : "missing";
+      const legacy = has("legacy"), isolated = has("isolated");
+      return legacy && isolated ? "mixed" : isolated ? "isolated" : legacy ? "legacy" : "missing";
     };
     const carry = async (label: string, from: "legacy" | "isolated", current: "legacy" | "isolated", epoch: number) => {
       await setMode(current === "isolated", epoch);
