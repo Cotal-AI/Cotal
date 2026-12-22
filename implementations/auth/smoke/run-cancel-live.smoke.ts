@@ -14,7 +14,7 @@ import {
   type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
   type RunCancelResult, type RunStatusView, type EndpointReply,
 } from "@cotal-ai/core";
-import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { homeCotalDir } from "@cotal-ai/workspace";
 import {
   cotalAuthProvider, deriveOwnerForIdpSubject, ensurePinnedIdp, grantActor, loadOwnerSecret, saveAuthServiceInfo, saveIdpSession, startAuthService,
@@ -26,6 +26,7 @@ import * as remote from "../../manager/src/remote-authority.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import "../../runtime/src/index.js";
 import { printRunDetail } from "../../runtime/src/workflow-views.js";
+privateUserHome();
 
 function renderDetail(space: string, view: RunStatusView) {
   const output: string[] = [];

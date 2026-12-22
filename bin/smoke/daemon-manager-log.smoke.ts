@@ -7,8 +7,9 @@ import assert from "node:assert/strict";
 import { globalConfigDir } from "@cotal-ai/core";
 import { recordMesh } from "@cotal-ai/workspace";
 import { saveIdpSession } from "@cotal-ai/auth";
-import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { createHostedManagers, daemonManagerRoot } from "../daemon/manager.js";
+privateUserHome();
 
 const fullDiskCell = "--hosted-log-full-disk";
 const redactionSpace = "log-proof";
