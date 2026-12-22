@@ -134,12 +134,17 @@ export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, bro
  *  same authority the broker trusts, which the OFFLINE local repair (`doctor auth --fix`) relies on. A
  *  same-label alternate account breaks continuity, so with no preflight it is refused, not clobbered.
  *
+ *  `record` says how the delivery credential's shape is known: the broker to read the space's plugin
+ *  channel record from ({@link mintDeliveryCreds}), or `{ recordUnread: true }` for a caller that
+ *  reads none, whose delivery credential carries no plugin channel rows.
+ *
  *  Structured per-file results, never throws: a failed remint leaves the old cred running toward its
  *  loud expiry and the caller records/reports the failure. */
 export async function remintDaemonCreds(
   root: string,
   expectedSpace: string,
-  store?: SecretStore,
+  store: SecretStore | undefined,
+  record: DeliveryBroker | { recordUnread: true },
   opts?: { preflight?: (creds: string) => Promise<boolean> },
 ): Promise<RemintResult[]> {
   const s = store ?? workspaceSecretStore(root);
@@ -168,7 +173,10 @@ export async function remintDaemonCreds(
         results.push({ file, ok: false, skipped: "missing-file" });
         continue;
       }
-      const next = await mintCreds(auth, identityFromCreds(current), profile);
+      const identity = identityFromCreds(current);
+      const next = profile === "delivery" && !("recordUnread" in record)
+        ? await mintDeliveryCreds(auth, identity, record)
+        : await mintCreds(auth, identity, profile);
       // NEVER overwrite the last-good cred with an UNPROVEN one. A bundle's JWT chain is SELF-bound,
       // not broker-bound (two `createSpaceAuth(space)` calls yield same-named, DIFFERENT-account chains),
       // so `expectedSpace` + full-chain validity is not enough. Proof is one of:

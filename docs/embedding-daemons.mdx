@@ -56,11 +56,12 @@ await runDelivery({ values: { space, server: brokerUrl }, positionals: [], raw: 
 ```
 
 That renewal is a **signer** operation, not the delivery daemon's:
-`remintDaemonCreds(root, space, store?, { preflight? })` (`@cotal-ai/workspace`) reads the `SpaceAuth`
+`remintDaemonCreds(root, space, store, record, { preflight? })` (`@cotal-ai/workspace`) reads the `SpaceAuth`
 signer **through the same resolved `store`** (`getSpaceAuth(store ?? workspaceSecretStore(root), space)`,
 keys `auth/broker.json` + `auth/account.<key>.json`; the pre-split `auth/auth.json` monolith is
 migration input and the container signer mount only) and re-signs the daemon creds (`delivery.creds` and the membership feed's
-`membership-rw.creds`) back into that store. The injected `store` is both the signer source and the
+`membership-rw.creds`) back into that store. `store` may be `undefined` for the workstation store. `record` is required:
+`{ servers, tls }` or `{ recordUnread: true }`, as [Delivery credential shape](#delivery-credential-shape) describes. The injected `store` is both the signer source and the
 credential destination, never a split. `space` is **required** and validated against the store's signer, so a
 store swapped to a different space cannot re-sign over the wrong broker's creds. `preflight` is a
 caller-supplied proof that the broker accepts the credential. The reference `Manager` passes a
@@ -268,7 +269,7 @@ A failed delete emits a warning and also leaves reclamation to the broker.
 
 ## Daemon credential renewal
 
-`remintDaemonCreds(root, space, store?, { preflight? })` is exported by `@cotal-ai/workspace`.
+`remintDaemonCreds(root, space, store, record, { preflight? })` is exported by `@cotal-ai/workspace`.
 It reads the `SpaceAuth` signer and writes renewed `delivery.creds` and `membership-rw.creds` through the same resolved store.
 The injected store is both signer source and credential destination.
 Without injection, the source is `workspaceSecretStore(root)`.
@@ -281,15 +282,26 @@ A store holding another space cannot overwrite this space's credentials.
 ### Delivery credential shape
 
 A delivery credential carries rows on the plugin channel stream only when the space's plugin channel record says plugin channels are on.
-`cotal up` reads the record from the broker's leader immediately before it writes a delivery credential.
-When that read fails it writes no credential, starts no delivery daemon and reports the reason.
+`record` is required and says how the call knows that.
 
-The read mints a `delivery-mode-reader` credential for the delivery credential's own nkey.
-It makes one read on a connection that is closed before the delivery credential is issued.
+| `record` | Delivery credential |
+|---|---|
+| `{ servers, tls }` | Follows the record, read from that broker's leader immediately before the mint. |
+| `{ recordUnread: true }` | Carries no plugin channel rows. On a switched-on space the daemon then cannot deliver plugin channel posts. |
+
+With `{ servers, tls }`, the call mints a `delivery-mode-reader` credential for the delivery credential's own nkey.
+It makes one read on a connection that is closed before the call returns the delivery credential.
 That credential is held in memory, is never written to a store, and lives at most 60 seconds.
 It may publish to `$JS.API.STREAM.MSG.GET.KV_cotal_records_<space>` and subscribe to its own inbox.
 For at most 60 seconds it can read any key of the space's records bucket, because the key travels in the request body.
 
+A read that fails leaves the stored delivery credential as it was.
+The delivery entry of the returned results then has `ok: false` and the error `delivery credential not issued: the plugin channel record of space "<space>" could not be read (<reason>)`.
+The read never connects with the stored credential, so an expired one is still replaced.
+
+The Manager passes its own `servers`.
+`cotal up` reads the record the same way before it writes a delivery credential. When that read fails it writes no credential, starts no delivery daemon and reports the reason.
+`cotal doctor auth --fix` passes its broker when one answers and `{ recordUnread: true }` when none does.
 `cotal deliver --dev-mint` signs without reading the record.
 
 ### Candidate validation
