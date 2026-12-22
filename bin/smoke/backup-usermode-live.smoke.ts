@@ -58,9 +58,10 @@ const { deviceAuthorization } = await fromAuth("better-auth/plugins/device-autho
 const { bearer } = await fromAuth("better-auth/plugins/bearer");
 const { toNodeHandler } = await fromAuth("better-auth/node");
 
-const { CotalEndpoint, displayLabelStreamConfig, isReachable, mintCreds, mintLifecycleUid, newIdentity, principalKey } = await import("@cotal-ai/core");
+const { CotalEndpoint, channelBucket, displayLabelStreamConfig, isReachable, mintCreds, mintLifecycleUid, newIdentity, principalKey } = await import("@cotal-ai/core");
 const { authDir, loadSoleSpaceAuth, spaceSegment, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
 const { cotalAuthProvider, establishIdpSession, findActorUnified } = await import("@cotal-ai/auth");
+const { PLUGIN_CHANNEL_PROJECTION_KEY } = await import("../../packages/core/src/plugin-channel-projection.js");
 type DeviceLoginPrompt = import("@cotal-ai/auth").DeviceLoginPrompt;
 type CotalMessage = import("@cotal-ai/core").CotalMessage;
 
@@ -437,8 +438,43 @@ try {
   check("the reverted restore reaches an active journal", readJournal().state === "active", readJournal());
   await releaseHeldWrites(heldLabels, heldWrites, "the second restore");
 
+  // ---------- G. the two plugin channel switch records ----------
+  // Needs nats-server 2.12 or newer on PATH, as the whole suite does.
+  console.log("G) the plugin channel switch records on a user mesh");
+  const serve = ["--detach", "--server", SERVER, "--space", SPACE];
+  const retire = (label: string) => must(label, ["clean", "restore-fallback", "--attempt", readJournal().restore!.attemptId, "--force", "--discard-history"]);
+  await retire("retire the second restore's fallback");
+  await must("third preserve cut", ["down", "--preserve-state"]);
+  const absentBackup = join(root, "absent-registry-backup");
+  await must("an absent client record: the registry backup is published", ["backup", "create", absentBackup, "--only", "registry"]);
+  await must("…and restores registry only", ["up", "--restore", absentBackup, "--restore-only", "registry", ...serve]);
+  await retire("retire the registry restore's fallback");
+  // No shipped code switches plugin channels yet, so the test writes the client record alone.
+  const subject = `$KV.${channelBucket(SPACE)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`;
+  const writer = await (await signedConnector(loadSoleSpaceAuth(authDir(root))!, "user_backup_switch_writer", {
+    pub: { allow: [subject] }, sub: { allow: ["_INBOX_user_backup_switch_writer.>"] },
+  }))(SERVER);
+  try { await jetstream(writer, { checkAPI: false }).publish(subject, JSON.stringify({ enabled: true, epoch: 0 })); }
+  finally { await writer.close(); }
+  await must("fourth preserve cut", ["down", "--preserve-state"]);
+  const clientOn = /the client record says plugin channels are on/;
+  const unpublished = join(root, "disagreeing-registry-backup");
+  const refusedBackup = await cotal(["backup", "create", unpublished, "--only", "registry"]);
+  check("a disagreeing pair: the registry backup refuses with exit 2 and publishes nothing", refusedBackup.status === 2 && !existsSync(unpublished), refusedBackup.out);
+  check("…naming the client record", clientOn.test(refusedBackup.out), refusedBackup.out);
+  const disagreeing = join(root, "disagreeing-full-backup");
+  await must("…while a full backup is published", ["backup", "create", disagreeing]);
+  const cut = lstatSync(sourcePath, { bigint: true });
+  for (const [label, flags] of [["full", []], ["registry-only", ["--restore-only", "registry"]]] as const) {
+    const refused = await cotal(["up", "--restore", disagreeing, ...flags, ...serve]);
+    check(`…and its ${label} restore refuses with exit 2, naming the client record`, refused.status === 2 && clientOn.test(refused.out), refused.out);
+    const after = lstatSync(sourcePath, { bigint: true });
+    check(`…leaving the preserved store back and the journal ready after the ${label} restore`,
+      readJournal().state === "ready" && after.dev === cut.dev && after.ino === cut.ino, readJournal());
+  }
+
   console.log(`\nBACKUP USER-MODE SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
-  if (fail || pass !== 64) process.exitCode = 1;
+  if (fail || pass !== 77) process.exitCode = 1;
 } catch (e) {
   fail++;
   console.error("  ✗ scenario threw:", e);

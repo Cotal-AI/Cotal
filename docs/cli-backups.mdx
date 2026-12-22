@@ -400,7 +400,10 @@ Plugin channels have two switch records: the server's, and the client record in 
 registry. In authenticated and open mode, `backup create --only registry` and a restore accept them
 only when the server record is not on and the client record is absent or off. They refuse with
 `UNSUPPORTED` (exit 2) when either record is on, or when the client record cannot be read, is
-malformed or was deleted. A restore checks the store it restored before it commits.
+malformed or was deleted. A restore checks the store it restored before it commits. This includes a
+full restore. A full backup does not read the client record, so a store whose client record is on,
+malformed or deleted can still be backed up in full, and restoring that backup is refused with
+reason `plugin-channels-restore-artifact`.
 
 You can verify a backup containing plugin history, but this release refuses to restore it, also
 with `--only registry`. On a root that preserved the same space, `backup restore` and
