@@ -1664,15 +1664,14 @@ lifecycle head's current root credential. A claimless bearer, a revoked, expired
 and an unreadable authority store all DENY the connect. The root credential is
 **incarnation-wide**: ONE `cred.<lifecycleUid>.<credentialId>` row per incarnation, re-stamped
 (the same id) on every exchange for the incarnation's lifetime, never a fresh id per exchange,
-except when rotated under §15.5 or on renewal.
+except when rotated under §15.5.
 Revoking that one row is the per-credential revocation lever and denies EVERY bearer of the
 incarnation at the next connect (deny-new; evicting an already-live connection is the lifecycle
 barriers' job, §13.1). Because the id is incarnation-stable, a crash after the head's current-root
 CAS re-exports the SAME id on the next exchange (that id IS the incarnation's live root, so there
 is nothing unobserved to revoke); the only pre-release crash window is a durable active-but-
 unstamped row, which the head-equality check denies. Rotating an incarnation's root credential is
-exclusively a lifecycle barrier's job, never a bare re-mint, except for the §15.5 rotation and the
-rotation on renewal below.
+exclusively a lifecycle barrier's job, never a bare re-mint, except for the §15.5 rotation below.
 A bearer MAY carry a server-authored
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
