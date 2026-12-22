@@ -328,7 +328,7 @@ try {
     check("R1.4 the above-window frozen-gate exchange writes nothing", JSON.stringify({ head: await head(frozen), rows: await rootRows(frozen), gate: await observeGate(reg, frozen.uid) }) === frozenBefore);
     const unreadableFar = await interactiveLife("renewbadauditfar");
     await setRootExpiry(unreadableFar, Date.now() + RENEWAL_WINDOW_MS + 60_000);
-    const unreadableKey = `${lifecycleHeadKey(OWNER, unreadableFar.actor)}.${unreadableFar.uid}`;
+    const unreadableKey = rootRenewalAuditKey({ owner: OWNER, actor: unreadableFar.actor, lifecycleUid: unreadableFar.uid });
     await registryStores(reg).recordsKv.put(unreadableKey, enc(JSON.stringify({ not: "a list" })));
     const unreadableBefore = JSON.stringify({ head: await head(unreadableFar), rows: await rootRows(unreadableFar), audit: await registryStores(reg).recordsKv.get(unreadableKey) });
     check("R1.5 a root above the renewal window refuses an unreadable renewal audit", await outcome(() => renewal(unreadableFar)) === "failed-precondition");
