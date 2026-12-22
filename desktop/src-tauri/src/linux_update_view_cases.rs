@@ -135,12 +135,67 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
     cases
 }
 
+fn write_shared_runs(state: &State, runs: &Value) {
+    for run in runs.as_array().unwrap() {
+        let id = run["run"].as_str().unwrap();
+        fs::write(state.0.join(format!("runs/{id}.json")), serde_json::to_vec(run).unwrap()).unwrap();
+    }
+}
+
+fn shared_run_results(fixture: &Value) -> Vec<(String, Value, bool, UpdateView)> {
+    let mut cases = Vec::new();
+    for case in fixture["cases"].as_array().unwrap().iter().filter(|case| case["kind"] == "run-result") {
+        let name = case["name"].as_str().unwrap();
+        let input = &case["input"];
+        let state = state();
+        write_shared_runs(&state, &input["files"]);
+        for (key, file) in [("lastInstall", "last-install.json"), ("lastInstalled", "last-installed.json")] {
+            if let Some(value) = input[key].as_str() {
+                let text = if value == "broken" { "{".into() } else { pointer(file, value).1 };
+                fs::write(state.0.join(file), text).unwrap();
+            }
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let own_mode = input["mode"].as_str().unwrap();
+        let view = read_view(&state.0, WINDOW, || true, || false, |unit| {
+            let mode = unit.strip_prefix("cotal-package-update@").unwrap().strip_suffix(".service").unwrap();
+            asked.borrow_mut().push(mode.to_owned());
+            if mode == own_mode && !input["afterUnitFiles"].is_null() {
+                write_shared_runs(&state, &input["afterUnitFiles"]);
+            }
+            let reply = &input["units"][mode];
+            if reply["readFailed"] == true { return UnitAnswer::Failed; }
+            UnitAnswer::Read {
+                active_state: reply["activeState"].as_str().unwrap_or("inactive").into(),
+                invocation_id: reply["invocationId"].as_str().unwrap_or("").into(),
+            }
+        });
+        let expected = &case["expect"]["window"];
+        let actual = json!({ "phase": view.phase, "reason": view.reason, "unresolved": view.unresolved });
+        assert_eq!(&actual, expected, "{name}");
+        let asked = asked.into_inner();
+        let waiting = input["files"].as_array().unwrap().iter().any(|file| file["mode"] == own_mode && file["state"] == "waiting");
+        // A pending install may take the one query, to distinguish a pause from an installer still finishing.
+        if !waiting {
+            assert!(asked.len() <= 1, "{name}: {asked:?}");
+            assert!(expected["unresolved"] == true || asked.iter().all(|mode| mode == own_mode), "{name}: {asked:?}");
+        }
+        assert!(input["afterUnitFiles"].is_null() || !asked.is_empty(), "{name}: no unit asked");
+        let paused = expected["unresolved"] == true;
+        let expected = if paused { expected.clone() } else { accepted(view.phase, view.reason.as_deref()) };
+        cases.push((name.into(), expected, paused, view));
+    }
+    println!("{} shared run results graded by the window reader", cases.len());
+    assert_eq!(cases.len(), 31);
+    cases
+}
+
 #[test]
 fn views_for_the_window() {
-    let cases: Vec<Value> = cases().into_iter()
+    let fixture: Value = serde_json::from_str(include_str!("../installers/linux-update/test/result-cases.json")).unwrap();
+    let cases: Vec<Value> = cases().into_iter().chain(shared_run_results(&fixture))
         .map(|(case, expect, action, view)| json!({ "case": case, "expect": expect, "action": action, "view": serde_json::to_value(view).expect("the view serialises") }))
         .collect();
-    let fixture: Value = serde_json::from_str(include_str!("../installers/linux-update/test/result-cases.json")).unwrap();
     for (phase, words) in [("failed", "failureReasons"), ("unsupported", "unsupportedReasons")] {
         for word in fixture[words].as_array().expect("a word list") {
             assert!(cases.iter().any(|case| case["expect"] == json!({ "phase": phase, "reason": word })), "no case expects {phase} {word}");

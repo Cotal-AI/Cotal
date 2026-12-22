@@ -125,29 +125,51 @@ impl Run {
     /// Whether this run is a check, which never reaches the install command.
     pub(crate) fn is_check(&self) -> bool { self.mode == "check" }
 
+    pub(crate) fn mode(&self) -> &str { &self.mode }
+
+    pub(crate) fn waiting(&self) -> bool { self.state == "waiting" }
+
+    pub(crate) fn at_install(&self) -> bool { self.stage == "install" }
+
+    /// Ask about the unit that owns this run's invocation.
+    pub(crate) fn unit_answer(&self, query: impl FnOnce(&str) -> UnitAnswer) -> UnitAnswer { query(&unit_name(&self.mode)) }
+
     /// Whether this run ended installed with both versions read: the only run a last-installed pointer may prove.
     pub(crate) fn installed(&self) -> bool {
         self.outcome.as_deref() == Some("installed") && self.installed_before.is_some() && self.installed_after.is_some()
     }
 
-    /// A run read against its own mode's unit (v8 §9): `query` is asked once, with that unit's name. Only `activating` with this
-    /// run's invocation id is in progress, whatever the run's file records; a failed read is unknown; any other answer is dead,
-    /// read by how far the run got.
-    pub(crate) fn reconcile(&self, query: impl FnOnce(&str) -> UnitAnswer) -> Reconciled {
-        let answer = query(&format!("cotal-package-update@{}.service", self.mode));
+    /// Low-level record and unit comparison. The live reader rereads the file after the answer before using its stage.
+    pub(crate) fn reconcile_answer(&self, answer: &UnitAnswer) -> Reconciled {
         match answer {
             UnitAnswer::Failed => Reconciled::Unknown,
-            UnitAnswer::Read { active_state, invocation_id } if active_state == "activating" && invocation_id == self.run => Reconciled::InProgress,
-            UnitAnswer::Read { .. } if self.state == "waiting" => Reconciled::DidNotRun,
-            UnitAnswer::Read { .. } if self.stage == "install" => Reconciled::Unconfirmed,
-            UnitAnswer::Read { .. } => Reconciled::StoppedBeforeInstall,
+            UnitAnswer::Read { active_state, invocation_id } if active_state == "activating" && invocation_id == &self.run => Reconciled::InProgress,
+            UnitAnswer::Read { .. } if answer.stopped_run(&self.run) => {
+                if self.waiting() { Reconciled::DidNotRun }
+                else if self.at_install() { Reconciled::Unconfirmed }
+                else { Reconciled::StoppedBeforeInstall }
+            }
+            UnitAnswer::Read { .. } => Reconciled::Unconfirmed,
         }
     }
 }
 
+pub(crate) fn unit_name(mode: &str) -> String { format!("cotal-package-update@{mode}.service") }
+
 /// What systemd answered for one unit's `ActiveState` and `InvocationID`, read together, or that the read failed or timed out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UnitAnswer { Read { active_state: String, invocation_id: String }, Failed }
+
+impl UnitAnswer {
+    /// A failed read and transitional states do not prove that the unit has stopped.
+    pub(crate) fn stopped(&self) -> bool {
+        matches!(self, Self::Read { active_state, .. } if matches!(active_state.as_str(), "failed" | "inactive"))
+    }
+
+    pub(crate) fn stopped_run(&self, run: &str) -> bool {
+        self.stopped() && matches!(self, Self::Read { invocation_id, .. } if invocation_id.as_str() == run)
+    }
+}
 
 /// What a run's own unit says about it (v8 §9, the shared `reconcile` cases).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,7 +366,8 @@ mod tests {
             fs::write(state.0.join("runs").join(format!("{id}.json")), serde_json::to_vec(file).unwrap()).unwrap();
             let run = read_run(&state.0, id).unwrap_or_else(|refusal| panic!("{name}: the case's file reads as {refusal:?}"));
             let mut queried = Vec::new();
-            let reading = run.reconcile(|unit| { queried.push(unit.to_owned()); answer(&case["input"]["unit"]) });
+            let reply = run.unit_answer(|unit| { queried.push(unit.to_owned()); answer(&case["input"]["unit"]) });
+            let reading = run.reconcile_answer(&reply);
             ran += 1;
             let own = format!("cotal-package-update@{mode}.service");
             if queried != [own.clone()] { wrong.push(format!("{name}: queried {queried:?}, expected only {own}")); }

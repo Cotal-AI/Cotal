@@ -707,7 +707,7 @@
     }
    },
    "expect": {
-    "reading": "stopped-before-install"
+    "reading": "unconfirmed"
    }
   },
   {
@@ -826,7 +826,7 @@
     }
    },
    "expect": {
-    "reading": "did-not-run"
+    "reading": "unconfirmed"
    }
   },
   {
@@ -3718,6 +3718,1859 @@
    },
    "expect": {
     "reading": "unreadable"
+   }
+  },
+  {
+   "name": "probe 1: install killed at check",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "stopped"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "stopped",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "probe 2: install stopped by TERM at check",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "ended",
+      "stage": "check",
+      "outcome": "failed",
+      "code": "stopped",
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": 25
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "stopped"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "stopped",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "probe 3: check killed at check",
+   "kind": "run-result",
+   "input": {
+    "mode": "check",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "check",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "check": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "check-incomplete"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "check-incomplete",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "probe 4 (deb): lock waiter killed with an active installer",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "running",
+      "stage": "install",
+      "outcome": null,
+      "code": null,
+      "changed": "maybe",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "waiting",
+      "stage": "lock",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": null,
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "scheduled": {
+      "activeState": "activating",
+      "invocationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    },
+    "format": "deb"
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "probe 5 (deb): lock waiter killed and installer has ended",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "ended",
+      "stage": "install",
+      "outcome": "failed",
+      "code": "install",
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": 15
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "waiting",
+      "stage": "lock",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": null,
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "scheduled": {
+      "activeState": "failed",
+      "invocationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    },
+    "format": "deb"
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "stopped"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "stopped",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "probe 4 (rpm): lock waiter killed with an active installer",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "running",
+      "stage": "install",
+      "outcome": null,
+      "code": null,
+      "changed": "maybe",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "waiting",
+      "stage": "lock",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": null,
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "scheduled": {
+      "activeState": "activating",
+      "invocationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    },
+    "format": "rpm",
+    "lastInstall": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": true
+    }
+   }
+  },
+  {
+   "name": "probe 5 (rpm): lock waiter killed and installer has ended",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "ended",
+      "stage": "install",
+      "outcome": "failed",
+      "code": "install",
+      "changed": "maybe",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": 15
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "waiting",
+      "stage": "lock",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": null,
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "scheduled": {
+      "activeState": "failed",
+      "invocationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    },
+    "format": "rpm",
+    "lastInstall": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": true
+    }
+   }
+  },
+  {
+   "name": "probe 6: install killed at check, then its invocation ID cleared",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install killed at download",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "download",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "stopped"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "stopped",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install killed at verify",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "verify",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "stopped"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "stopped",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install killed at check, then another invocation uses the unit",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "activating",
+      "invocationId": "cccccccccccccccccccccccccccccccc"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install killed at check, but its unit read fails",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "readFailed": true
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install killed at install",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "install",
+      "outcome": null,
+      "code": null,
+      "changed": "maybe",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install has two unended candidates",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "install",
+      "started": 10,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "check killed at check, then another invocation uses the unit",
+   "kind": "run-result",
+   "input": {
+    "mode": "check",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "check",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "check": {
+      "activeState": "activating",
+      "invocationId": "cccccccccccccccccccccccccccccccc"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "check-incomplete"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "check killed at check, but its unit read fails",
+   "kind": "run-result",
+   "input": {
+    "mode": "check",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "check",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "check": {
+      "readFailed": true
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "check-incomplete"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "check killed at install",
+   "kind": "run-result",
+   "input": {
+    "mode": "check",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "check",
+      "started": 20,
+      "state": "running",
+      "stage": "install",
+      "outcome": null,
+      "code": null,
+      "changed": "maybe",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "check": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "check-incomplete"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "check has two unended candidates",
+   "kind": "run-result",
+   "input": {
+    "mode": "check",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "check",
+      "started": 10,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "check",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "check": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "check-incomplete"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "check killed at check, then its invocation ID cleared",
+   "kind": "run-result",
+   "input": {
+    "mode": "check",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "check",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "check": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "check-incomplete"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "joined install killed at check",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+     ],
+     "unit": {
+      "activeState": "activating",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "stopped"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "stopped",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "joined install killed at check, then another invocation uses the unit",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+     ],
+     "unit": {
+      "activeState": "activating",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "activating",
+      "invocationId": "cccccccccccccccccccccccccccccccc"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install first seen at check, reread at install after its unit reports dead",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "afterUnitFiles": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "install",
+      "outcome": null,
+      "code": null,
+      "changed": "maybe",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ]
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install first seen at check, reread ended stopped after its unit reports dead",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "afterUnitFiles": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "ended",
+      "stage": "check",
+      "outcome": "failed",
+      "code": "stopped",
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": 25
+     }
+    ]
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "stopped"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "stopped",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "dead lock waiter and dead installer with an unended install record",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "running",
+      "stage": "install",
+      "outcome": null,
+      "code": null,
+      "changed": "maybe",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "waiting",
+      "stage": "lock",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": null,
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "scheduled": {
+      "activeState": "failed",
+      "invocationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "dead lock waiter and ended installer whose unit is still active",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "ended",
+      "stage": "install",
+      "outcome": "failed",
+      "code": "install",
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": 15
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "waiting",
+      "stage": "lock",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": null,
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "scheduled": {
+      "activeState": "activating",
+      "invocationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install killed at check with a pending earlier install",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "ended",
+      "stage": "install",
+      "outcome": "installed",
+      "code": null,
+      "changed": "yes",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": "0.207.0",
+      "resolvedBy": null,
+      "ended": 15
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "lastInstall": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": true
+    }
+   }
+  },
+  {
+   "name": "ended stopped record with a pending earlier install",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "ended",
+      "stage": "install",
+      "outcome": "installed",
+      "code": null,
+      "changed": "yes",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": "0.207.0",
+      "resolvedBy": null,
+      "ended": 15
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "ended",
+      "stage": "check",
+      "outcome": "failed",
+      "code": "stopped",
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": 25
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "lastInstall": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": true
+    }
+   }
+  },
+  {
+   "name": "ended stopped record with a proven earlier install",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "scheduled",
+      "started": 10,
+      "state": "ended",
+      "stage": "install",
+      "outcome": "installed",
+      "code": null,
+      "changed": "yes",
+      "installedBefore": "0.206.0",
+      "candidate": "0.207.0",
+      "installedAfter": "0.207.0",
+      "resolvedBy": null,
+      "ended": 15
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "ended",
+      "stage": "check",
+      "outcome": "failed",
+      "code": "stopped",
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": 25
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "lastInstall": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "lastInstalled": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   },
+   "expect": {
+    "cli": {
+     "exit": 5,
+     "sentence": "stopped"
+    },
+    "window": {
+     "phase": "failed",
+     "reason": "stopped",
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install at check whose own unit is deactivating",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "deactivating",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "dead lock waiter with another unit active at check",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+     ],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "mode": "check",
+      "started": 10,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     },
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "waiting",
+      "stage": "lock",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": null,
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "check": {
+      "activeState": "activating",
+      "invocationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    }
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": null
+    }
+   }
+  },
+  {
+   "name": "install killed at check with a broken last-install pointer",
+   "kind": "run-result",
+   "input": {
+    "mode": "install",
+    "before": {
+     "names": [],
+     "unit": {
+      "activeState": "inactive",
+      "invocationId": ""
+     }
+    },
+    "files": [
+     {
+      "kind": "cotal-linux-package-update-run",
+      "schema": 1,
+      "run": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mode": "install",
+      "started": 20,
+      "state": "running",
+      "stage": "check",
+      "outcome": null,
+      "code": null,
+      "changed": "no",
+      "installedBefore": "0.206.0",
+      "candidate": null,
+      "installedAfter": null,
+      "resolvedBy": null,
+      "ended": null
+     }
+    ],
+    "units": {
+     "install": {
+      "activeState": "failed",
+      "invocationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    },
+    "lastInstall": "broken"
+   },
+   "expect": {
+    "cli": {
+     "exit": 3,
+     "sentence": "unconfirmed"
+    },
+    "window": {
+     "phase": "unconfirmed",
+     "reason": null,
+     "unresolved": true
+    }
    }
   }
  ]

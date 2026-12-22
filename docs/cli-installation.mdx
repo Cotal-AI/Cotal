@@ -362,11 +362,16 @@ already running is joined. A run the command cannot confirm exits 3, and a check
 for updates.". A run that failed because another software update held the
 package lock, and that changed nothing, is reported as a failure (exit 5) with "Another software update was running, so Cotal
 didn’t update.". A run that recorded that it gave up waiting for the updater’s lock is reported as "The update didn’t start: the
-updater’s lock stayed held." (exit 5). A run that recorded that it stopped before the install stage is reported as "The update
-stopped before installing. It didn’t change the installed Cotal." (exit 5), and a check that recorded either as "Cotal couldn’t
-check for updates." (exit 5). A run that never recorded its end stays unconfirmed (exit 3), and so does a run read by an app or
-command line older than the updater that wrote it, except that an older app shows that it couldn’t check the updater. A Linux app
-runtime without that updater still refuses `update --self` and names the package manager.
+updater’s lock stayed held." (exit 5). When Cotal can confirm that a run stopped before installing, it says "The update stopped
+before installing. It didn’t change the installed Cotal." (exit 5). A check that stopped or gave up waiting says "Cotal couldn’t
+check for updates." (exit 5). If a run never recorded its end, Cotal needs the system updater to still identify that same run as
+stopped. After a restart or if the run reached the install stage, the result stays unconfirmed (exit 3). A run interrupted while
+waiting for the lock also stays unconfirmed if another run is still active or left an unfinished install. An earlier unconfirmed
+install prevents Cotal from saying that the installed copy didn’t change. On RPM packages, the app still shows that automatic
+updates are paused in that case.
+
+A run read by an app or command line older than the updater that wrote it stays unconfirmed, except that an older app shows
+that it couldn’t check the updater. A Linux app runtime without that updater still refuses `update --self` and names the package manager.
 
 A Linux app package installed before it carried the system updater cannot update itself: Settings says this build cannot update
 itself, and `cotal update --self` refuses and changes nothing. Install the newest Cotal package once yourself, with
