@@ -64,7 +64,7 @@ function childEnv(path: string, remove: readonly string[]): NodeJS.ProcessEnv {
   return { ...Object.fromEntries(kept), PATH: path };
 }
 
-/** Run the command once. A spawn or shell failure rejects without its text.
+/** Run the command once. A failed spawn rejects with "the status command did not run" without reading streams or starting a timer.
  *  If the limit does not fire, wait for the output to close. Once the limit has fired and the command has exited, in either
  *  order, settle when the output closes or one second later, whichever is first. The grace timer settles through
  *  setImmediate so the event loop can poll for output once more. If the limit fires before the exit is seen, report no code.
@@ -73,6 +73,11 @@ function statusRun(command: string, args: readonly string[], env: NodeJS.Process
   return new Promise((resolve, reject) => {
     const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
     const child = spawn(spec.file, spec.args, { env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments });
+    child.once("error", () => {
+      if (child.pid !== undefined) { clearTimers(); child.off("close", settle); }
+      reject(new Error("the status command did not run"));
+    });
+    if (child.pid === undefined) return;
     const out = sink(STDOUT_MAX), err = sink(STDERR_MAX);
     let timedOut = false;
     let grace: ReturnType<typeof setTimeout> | undefined;
@@ -100,7 +105,6 @@ function statusRun(command: string, args: readonly string[], env: NodeJS.Process
     };
     child.stdout.on("data", out.take);
     child.stderr.on("data", err.take);
-    child.once("error", () => { clearTimers(); child.off("close", settle); reject(new Error("the status command did not run")); });
     child.once("exit", () => { if (timedOut) armGrace(); });
     child.once("close", settle);
   });
