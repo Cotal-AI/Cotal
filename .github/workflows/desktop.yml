@@ -1582,8 +1582,8 @@ jobs:
           sudo timeout 60 podman exec proof sh -c 'until [ -S /run/systemd/private ]; do sleep 0.1; done' || { echo "the container's systemd did not start" >&2; exit 1; }
           state=$(sudo timeout 180 podman exec proof systemctl is-system-running --wait || true)
           [[ $state == running || $state == degraded ]] || { echo "the container's systemd did not start" >&2; exit 1; }
-          sudo podman exec proof loginctl enable-linger "$USER"
-          sudo podman exec proof systemctl start "user@$uid.service" || { echo "the user manager did not start" >&2; exit 1; }
+          sudo timeout 60 podman exec proof loginctl enable-linger "$USER" || { echo "the user manager did not start" >&2; exit 1; }
+          sudo timeout 180 podman exec proof systemctl start "user@$uid.service" || { echo "the user manager did not start" >&2; exit 1; }
           # N's requirements are resolved by the proof's own dnf install of N.
           {
             for name in GITHUB_ACTIONS GITHUB_EVENT_NAME RUNNER_ENVIRONMENT RUNNER_TEMP GITHUB_WORKSPACE HOME USER DO_NOT_TRACK \
