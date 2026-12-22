@@ -31,8 +31,35 @@
  *    real install match none of start, stop, restart, enable, disable or daemon-reload, as the earlier recoveries' calls do.
  *    Their control, in the same cell: the fresh install's own calls, from the cell's start to just after it, include at least
  *    one of those operations, so the absence is read from a log that records them. Printed: `CALLS default install:
- *    start-class present | default recovery: none`. This cell is its own, two ROW lines and one CALLS line, outside the
- *    lock-entry rows below, whose count stays 9;
+ *    start-class present | default recovery: none`. The CALLS slice covers every recovery call in the cell, the rows below
+ *    included;
+ *  - in the same cell, a home its owner cannot list as found: the default home removed and recreated empty at mode 0100
+ *    (search without read), then at 0300 (write and search without read). The 0755 row above is their control. For each, the
+ *    dry run and the real install both refuse with CONFLICT and that message, and the receipt stays absent; the mode is
+ *    100 / 300 after the dry run and 700 after the real install, whose create sets it before its plan. The dry run's read of
+ *    the home cannot list it, so it is not lost; the real install reads it as found, before its create, and carries that to
+ *    its plan, which counts it not lost. Printed: `ROW an empty default home at 0100 | dry run: CONFLICT: the surviving
+ *    daemon source does not match this installation's protected unit; nothing was changed | real install: CONFLICT: the
+ *    surviving daemon source does not match this installation's protected unit; nothing was changed | receipt: absent | mode
+ *    after the dry run: 100 | mode after the real install: 700`, and the same with `0300` and `mode after the dry run: 300`;
+ *  - in the same cell, observed at 5791a3db on unchanged code and not a prediction: the default home at mode 000, which has no
+ *    search bit, so both paths are refused before any plan. The dry run is refused in readReceipt (install.ts:342, whose open
+ *    fails and install-receipt.ts:33 turns into the unreadable-record CONFLICT); the real install is refused in
+ *    resumeSourceEdit (install-source-edit.ts:36, its read at :18), before its create; the receipt is absent and the mode
+ *    000 after both. Printed then: `ROW an empty default home at 000 | dry run: CONFLICT: Cotal couldn't read its background
+ *    service record. | real install: PERMISSION_DENIED: <root>/home/.cotal/daemon cannot be read by this account (EACCES), so
+ *    <root>/home/.cotal/daemon/service-source-edit.json was not read | receipt: absent | mode after the dry run: 0 | mode
+ *    after the real install: 0`. The suite keeps this row and asserts that line;
+ *  - the dry run's half reaches the shared as-found classifier, which the command cannot show, since recoveredLinuxUnit's catch
+ *    (install.ts:503) turns every cause into one CONFLICT: the shipped, exported renderRecoveredLinuxUnit driven directly
+ *    with { dryRun: true } on the empty default home at 0100, the default unit present and its Node gone. It throws
+ *    DIR_WRONG_MODE, the error its check raised, rethrown because the classifier read the home not-listable; EACCES there
+ *    would mean the home's listing escaped without reaching the classifier. Printed: `DIRECT dry run at 0100 throws
+ *    DIR_WRONG_MODE`;
+ *  - the classifier itself, listedAsFound, on a 0755 folder, a 0100 folder, a missing path and a regular file in a folder's
+ *    place. Printed: `CLASSIFY 0755: listable | 0100: not-listable | missing: absent | file: throws ENOTDIR`.
+ *    These are the cell's own lines, five ROW lines, one CALLS, one DIRECT and one CLASSIFY, outside the lock-entry rows below,
+ *    whose count stays 9;
  *  - the same 0755 shape with an explicit --daemon-home, observed at c66723f2 with the uncommitted change, before this
  *    commit, and not a prediction: an explicit home at 0755 is refused before any plan by unchanged code, target()'s
  *    checkDir at command.ts:101, mapped to PERMISSION_DENIED (guidance.ts:21). Printed then: `ROW an empty home at 0755 |
