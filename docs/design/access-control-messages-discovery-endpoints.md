@@ -1,6 +1,6 @@
 # Access rules for every entity
 
-Status: design draft, revision 31, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 32, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
@@ -10,8 +10,8 @@ re-pinned in revision 27, the `AGENT_COMMANDS` range included, are at aa8c6ee6d2
 general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities
 and we have access, and somehow it needs to be general."
 
-Revision 31 records the broker target for DM mediation and the native recovery measurements. The earlier
-revisions are in the pull request's history. What happens when a space turns scoped discovery on, in short: an agent's
+Revision 32 explains what happens when a grant loses a prerequisite and later regains it (§15.3).
+Earlier revisions are in the pull request's history. When a space turns scoped discovery on, an agent's
 event posts move to a rail of their own that no channel pattern covers, retained reads under a channel
 pattern and of event channels go through the trusted history reader, and the size bound is on before any
 change that alters a compiled row. Hiding a member's agent then needs no deny row and no history grant
@@ -285,10 +285,18 @@ There are three sources.
   originates access to that object. It is not capped by the action, because nobody is passing on
   something held elsewhere. Main already works this way for endpoints: a service owner grants a
   caller without asking the caller's owner. What an admission needs is the authority to admit, which
-  is `access` on the object. A person who controls the object holds it. An agent that wrote the
-  admission must be allowed `access` on the object at each evaluation, from confirmed base change 5,
-  and the admission gives nothing once that agent is retired, until someone with that authority
-  writes it again. An agent that may manage Blue and may not message Blue itself can still admit Pat.
+  is `access` on the object. A person who controls the object holds it. If the author loses that
+  authority or retires, the admission gives nothing until an authorized writer writes it again
+  (§15.3). Regaining `access` alone does not restore the admission. An agent that may manage Blue
+  and may not message Blue itself can still admit Pat.
+
+**When a source goes away.** A delegation stops giving access when it loses a prerequisite. Another
+source can still justify the same action unless a forbid applies. When the prerequisite returns,
+the authority evaluates the rules and grants that still exist. It never restores a list of former
+holders. For example, if two agents read a channel through a delegation and the writer loses `read`,
+neither can read through that delegation. If one agent loses the tag the rule requires before the
+writer regains `read`, only the agent still covered can regain access through it. A reconnect alone
+cannot recreate a removed grant.
 
 One rule covers everyone who contributes to a grant. The tags plan's author confirmed it on 1 Dec.
 Whoever contributes, as the rule's author or as the recorded writer of a tag the rule requires, must
@@ -1532,7 +1540,10 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       no stored baseline and on one with base §15 rules. Ana, who lost `access` on Blue, writes a rule
       on all her agents except those tagged `paused` while Blue carries that tag, and is refused.
       Bo tries to remove a tag of Ana's that her rule reads, and is refused with no rule ID. Policy
-      result and broker result are checked separately.
+      result and broker result are checked separately. Repeat the two-agent delegation example above
+      with the rule retained, then removed during the gap. Check an independent grant and a forbid
+      in separate runs. For an admission, restore the author's `access` and check that the admission
+      still grants nothing until an authorized writer writes it again.
    4. **Turning scoped discovery on.** Two sessions of one person of which one declared support, a
       sleeping principal and an open bulk connection, in a space large enough to exceed one eviction
       call. Pass: preview counts match, nothing is reported applied before revocation, a failure
