@@ -12,10 +12,11 @@
  *  --fix:   `doctor auth --fix` on the refused state does NOT erase it to green (a local re-sign is no proof).
  *
  *  D1:      `remintDaemonCreds` issues the plugin stream rows exactly on a switched-on space, after one record
- *           read over a 60 s `delivery-mode-reader` credential for the same nkey; the form that reads no record
- *           issues none. The credential it presented is probed: one read succeeds, two other requests are refused.
+ *           read over a copy of the delivery credential for the same nkey, without those rows, that lives at
+ *           most 60 s; the form that reads no record issues none. No `delivery-mode-reader` profile mints.
  *  D2:      the same three space states through `ensureDelivery` and through `cotal up`.
  *  D3:      a record that cannot be read stops each of the three with a named reason and leaves the file's bytes.
+ *           The renewal is also driven with no broker to dial and with its connection cut at the read.
  *  D4:      `remintDaemonCreds` takes two exact `record` shapes and refuses any other before it reads the store.
  *
  * NOT covered here (3b): the membership feed's conn-B PASSIVE source re-read on an incidental reconnect.
@@ -34,10 +35,10 @@ import { pathToFileURL } from "node:url";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, PLUGIN_FANOUT_DURABLE, channelBucket, createSpaceAuth, credsClaims, credsFingerprint,
-  credsFromJwt, isPermissionDenied, isReachable, meetsBrokerFloor, mintConnectionEvictorCreds, mintCreds, mintMembershipObserverCreds,
-  newIdentity, openChannelRegistry, pluginChannelStream, readPluginChannelSpaceState, recordsBucket, serverConfig,
-  setupSpaceStreams, type Identity, type SecretStore, type SpaceAuth,
+  CotalEndpoint, PLUGIN_FANOUT_DURABLE, createSpaceAuth, credsClaims, credsFingerprint,
+  isReachable, meetsBrokerFloor, mintConnectionEvictorCreds, mintCreds, mintMembershipObserverCreds,
+  newIdentity, openChannelRegistry, pluginChannelStream, serverConfig,
+  setupSpaceStreams, type Identity, type Profile, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
   authDir, canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, getSpaceAuth,
@@ -145,8 +146,9 @@ const jwtClaims = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "b
 const shortLived = (c: { iat: number; exp?: number }): boolean => c.exp !== undefined && c.exp - c.iat <= 60;
 
 /** A plaintext relay in front of the broker that keeps what each client sent, so a check can read the
- *  credential a connection presented, what it published and whether it is still open. */
-async function recordingRelay(port: number) {
+ *  credential a connection presented, what it published and whether it is still open. A connection that
+ *  has sent `cutOn` is dropped. */
+async function recordingRelay(port: number, cutOn?: string) {
   const seen: { sent: string; open: boolean }[] = [];
   const sockets = new Set<Socket>();
   const server = createServer((client) => {
@@ -154,7 +156,10 @@ async function recordingRelay(port: number) {
     const row = { sent: "", open: true };
     seen.push(row);
     sockets.add(client).add(upstream);
-    client.on("data", (d: Buffer) => { row.sent += d.toString("latin1"); });
+    client.on("data", (d: Buffer) => {
+      row.sent += d.toString("latin1");
+      if (cutOn !== undefined && row.sent.includes(cutOn)) client.destroy();
+    });
     client.on("close", () => { row.open = false; upstream.destroy(); });
     upstream.on("close", () => client.destroy());
     client.on("error", () => {});
@@ -209,32 +214,20 @@ async function stageRoot(auth: SpaceAuth): Promise<string> {
   return root;
 }
 
-/** What the read credential the renewal presented on the wire can do, rebuilt with the daemon's nkey. */
-async function readCredentialCells(servers: string, space: string, id: Identity, jwt: string | undefined): Promise<void> {
-  const records = `KV_${recordsBucket(space)}`;
-  const granted = jwt ? jwtClaims(jwt).nats : undefined;
-  check("D1 read credential: its rows are MSG.GET on the records stream and its own inbox",
-    JSON.stringify([granted?.pub?.allow, granted?.sub?.allow]) ===
-      JSON.stringify([[`$JS.API.STREAM.MSG.GET.${records}`], [`_INBOX_${id.id}.>`]]), granted);
-  let successes = 0, refusals = 0;
-  if (jwt) {
-    const nc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(credsFromJwt(jwt, id))), inboxPrefix: `_INBOX_${id.id}` });
-    try {
-      const jsm = await jetstreamManager(nc, { checkAPI: false });
-      const denied = (attempt: Promise<unknown>) => attempt.then(() => false, isPermissionDenied);
-      if ((await readPluginChannelSpaceState(jsm, space)).revision > 0) successes++;
-      if (await denied(nc.request(`cotal.${space}.probe`, "", { timeout: 2000 }))) refusals++;
-      const other = channelBucket(space);
-      if (await denied(jsm.streams.getMessage(`KV_${other}`, { last_by_subj: `$KV.${other}.probe` }))) refusals++;
-      const residual = await jsm.streams.getMessage(records, { last_by_subj: `$KV.${recordsBucket(space)}.probe` })
-        .then((row) => `answered (${row ? "a row" : "no row"})`, (e: Error) => `refused (${e.message})`);
-      console.log(`  residual, not counted: a MSG.GET of another records key with this credential was ${residual}`);
-    } finally {
-      await nc.close();
-    }
-  }
-  check("D1 read credential: 1 record read succeeds, 2 refusals (a publish elsewhere, MSG.GET on another bucket's stream)",
-    successes === 1 && refusals === 2, { successes, refusals });
+/** The rows and lifetime of the credential a renewal of a switched-on space presented for its read. */
+async function readCredentialCells(auth: SpaceAuth, id: Identity, jwt: string | undefined, issued: string): Promise<void> {
+  const read = jwt ? jwtClaims(jwt) : undefined;
+  const off = credsClaims(await mintCreds(auth, id, "delivery")).nats;
+  const rows = (nats: { pub?: { allow?: string[] }; sub?: { allow?: string[] } } | undefined) =>
+    JSON.stringify([nats?.pub?.allow, nats?.sub?.allow]);
+  check("D1 read credential: its rows are the delivery profile's without plugin channels, and the written one has others",
+    read?.sub === id.id && rows(read.nats) === rows(off) && rows(credsClaims(issued).nats) !== rows(off),
+    read?.nats);
+  const lifetime = read?.exp === undefined ? undefined : read.exp - read.iat;
+  const written = credsClaims(issued);
+  check("D1 read credential: it lives at most 60 s, and the written one lives longer",
+    lifetime !== undefined && lifetime > 0 && lifetime <= 60 && written.exp! - written.iat! > 60,
+    { lifetime, written: written.exp! - written.iat! });
 }
 
 async function renewalCells(): Promise<void> {
@@ -276,14 +269,14 @@ async function renewalCells(): Promise<void> {
       { reads: reads.length, openAtWrite, onDisk: shortLivedOnDisk(root) });
   }
 
-  const last = await renew(read);
-  await readCredentialCells(b.servers, b.space, id, last.reads[0]?.jwt);
-  const tooLong = await mintCreds(b.auth, id, "delivery-mode-reader", { expiresInSeconds: 61 }).then(() => "issued", (e: Error) => e.message);
-  const atCap = await mintCreds(b.auth, id, "delivery-mode-reader", { expiresInSeconds: 60 }).then(() => "issued", (e: Error) => e.message);
-  check("D1 read credential: the mint refuses 61 seconds and issues 60",
-    /cannot live longer than 60 seconds/.test(tooLong) && atCap === "issued", { tooLong, atCap });
+  const removed = await mintCreds(b.auth, id, "delivery-mode-reader" as string as Profile).then(() => "issued", (e: Error) => e.message);
+  const kept = await mintCreds(b.auth, id, "delivery").then(() => "issued", (e: Error) => e.message);
+  check("D1 removed profile: 1 delivery-mode-reader mint is refused as unhandled and 1 delivery mint issues",
+    /unhandled profile "delivery-mode-reader"/.test(removed) && kept === "issued", { removed, kept });
 
   await writeRecord(b.servers, b.auth, { version: 1, enabled: true, epoch: 3 });
+  const on = await renew(read);
+  await readCredentialCells(b.auth, id, on.reads[0]?.jwt, on.issued);
   const before = relay.seen.length;
   const unread = await renew({ recordUnread: true });
   check("D1 renewal, record not read, switched on: it re-signs with 0 plugin stream rows over 0 connections",
@@ -296,14 +289,41 @@ async function renewalCells(): Promise<void> {
   await writeRecord(b.servers, b.auth, { version: 2 });
   const bytes = readFileSync(path);
   const refused = await renew(read);
+  await wait(100);
   check("D3 renewal: an unreadable record stops the mint with the named reason and leaves the file's bytes",
     refused.row?.ok === false && /delivery credential not issued/.test(refused.row.error ?? "") && readFileSync(path).equals(bytes), refused.row);
+  check("D3 renewal: the 1 read connection of a refused mint is closed",
+    refused.reads.length === 1 && !refused.reads[0]!.row.open, refused.reads.length);
   await writeRecord(b.servers, b.auth, { version: 1, enabled: false, epoch: 4 });
   // `iat` has whole seconds, and two re-signs of one nkey within one second can be identical bytes.
   await wait(1100);
   const readable = await renew(read);
   check("D3 renewal, control: with a readable record the same call replaces the file",
     readable.row?.ok === true && !readFileSync(path).equals(bytes), readable.row);
+}
+
+/** No broker to dial, then a connection that drops when the read is sent. */
+async function readFailureCells(): Promise<void> {
+  const b = await startBroker("d-read");
+  const cut = await recordingRelay(b.port, "$JS.API.STREAM.MSG.GET.");
+  const root = await stageRoot(b.auth);
+  const path = join(spaceMaterialDir(root, b.space), DELIVERY_CREDS_KIND);
+  writeFileSync(path, await mintCreds(b.auth, newIdentity(), "delivery", { expiresInSeconds: 300 }), { mode: 0o600 });
+  const bytes = readFileSync(path);
+  const renew = async (servers: string) =>
+    (await remintDaemonCreds(root, b.space, undefined, { servers, tls: false })).find((r) => r.file === DELIVERY_CREDS_KIND);
+  const kept = (row: Awaited<ReturnType<typeof renew>>) =>
+    row?.ok === false && /delivery credential not issued/.test(row.error ?? "") && readFileSync(path).equals(bytes);
+
+  const undialled = await renew(`nats://127.0.0.1:${await pickFreePort()}`);
+  check("D3 renewal: a broker that cannot be dialled stops the mint and leaves the file's bytes", kept(undialled), undialled);
+  const unread = await renew(cut.servers);
+  check("D3 renewal: 1 read that is sent and fails stops the mint and leaves the file's bytes",
+    kept(unread) && cut.seen.filter((c) => c.sent.includes("$JS.API.STREAM.MSG.GET.")).length === 1, unread);
+
+  const absent = await renew(b.servers);
+  check("D3 renewal, control: with the broker reachable and the record absent the same call writes 0 plugin stream rows",
+    absent?.ok === true && !readFileSync(path).equals(bytes) && holdsRows(readFileSync(path, "utf8"), b.space, 0), absent);
 }
 
 /** A refused call reads nothing from the store, so it has no signer to mint with. */
@@ -554,6 +574,7 @@ try {
   check("`cotal doctor auth --fix` does NOT erase the refusal to green (still exit 5)", dFix.code === 5, `code=${dFix.code} ${dFix.out.slice(-250)}`);
 
   await renewalCells();
+  await readFailureCells();
   await recordShapeCells();
   await launcherCells();
   await upCells();
