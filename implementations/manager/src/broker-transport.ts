@@ -1,10 +1,11 @@
-import { bindIssuedStores, DEFAULT_SERVER, DEV_OWNER, dialerFor, drainAndClose, ensureAuthorityStores, epAuthBucket, inspectCredHealth, mintCreds, newIdentity, principalKey, readPluginChannelSpaceState, recordsBucket, rejectionText, standaloneConnectOpts } from "@cotal-ai/core";
-import { CotalEndpoint, type EpServeHandle, type IssuanceSeam, type IssuedStore, type LifecycleStateTransport } from "@cotal-ai/core";
+import { bindIssuedStores, DEFAULT_SERVER, DEV_OWNER, dialerFor, drainAndClose, ensureAuthorityStores, epAuthBucket, inspectCredHealth, mintCreds, newIdentity, principalKey, recordsBucket, rejectionText, standaloneConnectOpts } from "@cotal-ai/core";
+import type { CotalEndpoint, EpServeHandle, IssuanceSeam, IssuedStore, LifecycleStateTransport } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import type { KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { remoteStandingTimeLeft } from "./credential-renewal.js";
+import { withScopedEndpoint } from "./endpoint-evict.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager } from "./manager.js";
@@ -244,38 +245,10 @@ export class BrokerTransport {
    *  this window, never as a standing grant on the long-lived supervisor. A provision-only endpoint
    *  (no presence/consume/channel-watch) connected with memory-only `provisioner` creds; it sets its own
    *  `inboxPrefix` so JS-API replies land on the `_INBOX_<id>.>` the provisioner cred subscribes. */
-  async withPluginChannelProvisioner<T>(fn: (prov: CotalEndpoint, pluginChannelsEnabled: boolean) => Promise<T>): Promise<T> {
-    if (!this.auth) throw new Error("withPluginChannelProvisioner: no space auth (an open mesh has no scoped creds)");
-    // Onboarding runs several provisioning ops, so it keeps the provisioner profile's five-minute window.
-    let connection: NatsConnection | undefined;
-    const prov = new CotalEndpoint({
-      space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER,
-      creds: await mintCreds(this.auth, newIdentity(), "provisioner", { expiresInSeconds: 5 * 60 }),
-      channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-      onConnection: (nc) => { connection = nc; }, card: { name: "provisioner", role: "provisioner", kind: "endpoint" },
-    });
-    prov.on("error", () => {}); prov.on("warning", () => {});
-    try {
-      await prov.start();
-      if (!connection) throw new Error("plugin-channel-state-unavailable: the manager provisioner connection is not available");
-      let enabled: boolean;
-      try { enabled = (await readPluginChannelSpaceState(await jetstreamManager(connection), this.config.space)).state.enabled; }
-      catch (error) { throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error }); }
-      return await fn(prov, enabled);
-    } finally { await prov.stop().catch(() => {}); }
-  }
-
   async withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> {
     if (!this.auth) throw new Error("withProvisioner: no space auth (an open mesh has no scoped creds)");
-    const prov = new CotalEndpoint({
-      space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER,
-      creds: await mintCreds(this.auth, newIdentity(), "provisioner", { expiresInSeconds: 5 * 60 }),
-      channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-      card: { name: "provisioner", role: "provisioner", kind: "endpoint" },
-    });
-    prov.on("error", () => {}); prov.on("warning", () => {});
-    try { await prov.start(); return await fn(prov); }
-    finally { await prov.stop().catch(() => {}); }
+    // Onboarding runs several provisioning ops, so it keeps the provisioner profile's five-minute window.
+    return withScopedEndpoint({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth: this.auth }, "provisioner", "provisioner", fn, 5 * 60);
   }
 
   /** A connection holding this instance's transfer reader grants (docs/design/resume-transfer.md
