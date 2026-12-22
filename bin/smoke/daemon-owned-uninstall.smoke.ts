@@ -154,7 +154,7 @@ syncBuiltinESMExports();\n`);
 }
 
 function folderContents(folder: string) {
-  return ["", ...readdirSync(folder, { recursive: true }).sort()].map(name => {
+  return ["", ...readdirSync(folder, { encoding: "utf8", recursive: true }).sort()].map(name => {
     const path = join(folder, name), stat = lstatSync(path);
     const contents = stat.isSymbolicLink() ? readlinkSync(path)
       : stat.isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex") : undefined;
