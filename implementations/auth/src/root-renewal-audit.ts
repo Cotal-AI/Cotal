@@ -173,7 +173,7 @@ export async function preflightRenewalAudit(reg: LifecycleRegistry, target: Targ
     v: 1, kind: "root-renewal", phase: "intent", correlationId: "00000000-0000-4000-8000-000000000000",
     actingPrincipal: `${target.owner}.${target.actor}`, owner: target.owner, actor: target.actor,
     lifecycleUid: target.lifecycleUid, oldCredentialId: target.oldCredentialId,
-    newCredentialId: "0".repeat(26), reason: target.reason, headRevision: Number.MAX_SAFE_INTEGER, at: target.at,
+    newCredentialId: "0".repeat(32), reason: target.reason, headRevision: Number.MAX_SAFE_INTEGER, at: target.at,
   };
   if (!fits(store, [...list, intent, renewalOutcome(intent, "superseded-unknown", intent.at)], limit))
     throw new EpEnvelopeError("failed-precondition", `the root-renewal audit ${key} would exceed the records store write limit; renewal writes nothing`);
