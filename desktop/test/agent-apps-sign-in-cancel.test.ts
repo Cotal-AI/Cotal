@@ -108,12 +108,16 @@ test("C2: a cancelled answer naming the attempt ends the sign-in with no failure
   const a = await openPanel(), c = await openPanel();
   try {
     await a.signIn(A1);
-    await cancelWith(a, refused("USAGE_INVALID", CANCELLED, "CANCELLED"), ok({ outcome: "cancelled", attempt: A1 }));
-    const ok2 = a.requests.at(-1) === `agent-app-sign-in-cancel:${A1}` && a.labels(a.row()).includes("Sign in") && !/Couldn/.test(a.row().textContent ?? "")
+    // The sign-in's own refusal settles first and removes Cancel with the activity, before the cancel answers.
+    a.cancel()!.click(); await settle();
+    a.signIns[0]!.resolve(refused("USAGE_INVALID", CANCELLED, "CANCELLED")); await settle(); a.render();
+    const between = a.labels(a.row()).includes("Sign in") && !a.cancel();
+    a.cancels[0]!.resolve(ok({ outcome: "cancelled", attempt: A1 })); await settle(); a.render();
+    const ok2 = between && a.requests.at(-1) === `agent-app-sign-in-cancel:${A1}` && a.labels(a.row()).includes("Sign in") && !/Couldn/.test(a.row().textContent ?? "")
       && a.panel.busy === false && a.announced.at(-1) === CANCELLED;
     await c.signIn(A1);
     await cancelWith(c, refused("USAGE_INVALID", CANCELLED, "CANCELLED"), ok({ outcome: "not-found", attempt: A1 }));
-    assert.ok(row("C2", ok2 && !cancelled(c)), `C2: ok=${ok2} control=${!cancelled(c)}`);
+    assert.ok(row("C2", ok2 && !cancelled(c)), `C2: between=${between} ok=${ok2} control=${!cancelled(c)}`);
   } finally { close(a, c); }
 });
 
@@ -179,6 +183,30 @@ test("C7: an earlier attempt's cancel answer, arriving after a retry, changes no
   } finally { close(a, c); }
 });
 
+test("C7b: an earlier attempt's cancel answer, arriving after a retry that already signed in, says nothing", async () => {
+  const a = await openPanel(), c = await openPanel();
+  try {
+    await a.signIn(A1);
+    a.cancel()!.click(); await settle();
+    a.signIns[0]!.resolve(refused("USAGE_INVALID", CANCELLED, "CANCELLED")); await settle(); a.render();
+    await a.signIn(B2);
+    a.signIns[1]!.resolve(ok({ app: { ...claude, state: "signed-in" } })); await settle(); a.render();
+    const quiet = a.announced.length;
+    a.cancels[0]!.resolve(ok({ outcome: "cancelled", attempt: A1 })); await settle(); a.render();
+    const ok2 = /Signed in/.test(a.row().textContent ?? "") && a.announced.length === quiet;
+    // The control: C7's ordering, the retry still held when the earlier answer arrives.
+    await c.signIn(A1);
+    c.cancel()!.click(); await settle();
+    c.signIns[0]!.resolve(refused("USAGE_INVALID", CANCELLED, "CANCELLED")); await settle(); c.render();
+    await c.signIn(B2);
+    const quietC = c.announced.length;
+    c.cancels[0]!.resolve(ok({ outcome: "cancelled", attempt: A1 })); await settle(); c.render();
+    const control = /Finish signing in/.test(c.row().textContent ?? "") && c.announced.length === quietC;
+    assert.ok(row("C7b", ok2 && control), `C7b: ok=${ok2} control=${control}`);
+    c.signIns[1]!.resolve(refused("OPERATION_FAILED", "it stopped")); await settle();
+  } finally { close(a, c); }
+});
+
 test("C8: a press reacts in the same frame, and a second press sends nothing", async () => {
   const a = await openPanel(), c = await openPanel();
   try {
@@ -215,8 +243,22 @@ test("C9: with the cancel waiting for a request slot, the press still reacts at 
   } finally { close(a); }
 });
 
+test("C10: an attempt followed by a newline offers no Cancel, and a press sends nothing", async () => {
+  const a = await openPanel(), c = await openPanel();
+  try {
+    await a.signIn(`${A1}\n`);
+    const offered = !!a.cancel() || !!a.detail.body.querySelector(".app-cancel");
+    a.cancel()?.click(); a.detail.body.querySelector<HTMLButtonElement>(".app-cancel")?.click(); await settle();
+    const sent = a.requests.some(request => request.startsWith("agent-app-sign-in-cancel"));
+    await c.signIn(A1);
+    const control = !!c.cancel() && !!c.detail.body.querySelector(".app-cancel");
+    assert.ok(row("C10", !offered && !sent && control), `C10: offered=${offered} sent=${sent} control=${control}`);
+    a.signIns[0]!.resolve(refused("OPERATION_FAILED", "it stopped")); c.signIns[0]!.resolve(refused("OPERATION_FAILED", "it stopped")); await settle();
+  } finally { close(a, c); }
+});
+
 test("COUNT: every row and its control", () => {
   const wrong = rows.filter(([, ok]) => !ok).map(([label]) => label);
   console.log(`  COUNT sign_in_cancel rows=${rows.length} wrong=${wrong.length}${wrong.map(label => ` ${label}`).join("")}`);
-  assert.deepEqual({ rows: rows.length, wrong }, { rows: 9, wrong: [] });
+  assert.deepEqual({ rows: rows.length, wrong }, { rows: 11, wrong: [] });
 });

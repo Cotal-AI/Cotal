@@ -68,7 +68,7 @@ export interface RowView {
   status: string;
   line?: string;
   action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "check-again" | "open-page" | "open-codex-folder" | "open-chats" | "set-up-chats"; label: string; primary?: boolean };
-  /** A service sign-in the person can cancel: shown beside `action`, in the same place until the cancel answers. */
+  /** A service sign-in the person can cancel: shown beside `action`, in the same place while the sign-in waits. */
   cancel?: true;
   detail?: string;
 }

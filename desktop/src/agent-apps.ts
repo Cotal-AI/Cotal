@@ -74,8 +74,8 @@ function actionButton(app: AgentApp, action: NonNullable<RowView["action"]>, act
   return button;
 }
 
-/** The Cancel a waiting service sign-in offers, beside its other action. It stays one button in one place until the cancel
- *  answers; a press after the first does nothing for that attempt. */
+/** The Cancel a waiting service sign-in offers, beside its other action. It keeps its place while the sign-in waits; a press
+ *  after the first does nothing for that attempt. */
 function cancelButton(app: AgentApp, act: (kind: PanelAction) => void): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button"; button.className = "button secondary app-cancel";
@@ -293,6 +293,8 @@ export class AgentApps {
   private lastIdlePickup = -Infinity;
   /** Counts the actions that have started. A plain read sent before one started says nothing about what the action then did, so it is dropped when it arrives. */
   private actionsStarted = 0;
+  /** The newest action started on each app, kept after it settles, so a late answer about an older one is told apart. */
+  private readonly newestStarted = new Map<string, number>();
   /** The message says the service has not picked an install up; a refresh that succeeds clears it. */
   private servicePending = false;
   /** The install that left the service waiting, by name and package, and the latest reason the service gave. It is dropped for good
@@ -475,6 +477,12 @@ export class AgentApps {
     this.apps = orderedApps([...(this.apps ?? []).filter(item => item.name !== app.name), app]);
   }
 
+  private start(name: string): number {
+    const attempt = ++this.actionsStarted;
+    this.newestStarted.set(name, attempt);
+    return attempt;
+  }
+
   /** Whether `attempt` is still the action running on `name`: a frame, result or failure from an older one changes nothing. */
   private current(name: string, attempt: number): boolean {
     const activity = this.activity.get(name);
@@ -528,7 +536,7 @@ export class AgentApps {
     const kind = replace ? "updating" : "installing";
     // A wait the service owes stays in view while another install runs; anything else gives way to the new install.
     if (!this.servicePending) this.message = "";
-    const attempt = ++this.actionsStarted;
+    const attempt = this.start(name);
     this.activity.set(name, { kind, attempt }); this.elsewhere = undefined; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(replace ? "Checking Codex." : app && usesUv(app) ? "Installing uv for Hermes." : `Installing ${title}.`);
@@ -592,7 +600,7 @@ export class AgentApps {
   async signIn(name: string, installed: AppResult = {}): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    const attempt = ++this.actionsStarted;
+    const attempt = this.start(name);
     this.activity.set(name, { kind: "signing-in", attempt }); this.elsewhere = undefined; this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
@@ -647,7 +655,7 @@ export class AgentApps {
 
   /** Cancel the waiting service sign-in on `name`. The press reacts at once: the line shows it, the window says so, and Cancel
    *  does nothing again for this attempt. The sign-in's own request, which settles first, changes the row; the cancel's answer
-   *  only chooses what is said, and only while the attempt it was pressed for is still current. */
+   *  only chooses what is said, and only while no newer action on that app has started. */
   private cancelSignIn(name: string): void {
     const activity = this.activity.get(name);
     if (activity?.kind !== "signing-in" || !activity.service || activity.cancelling || activity.attempt === undefined) return;
@@ -655,8 +663,9 @@ export class AgentApps {
     this.activity.set(name, { ...activity, cancelling: true });
     this.host.announce(SIGN_IN_CANCELLING, { again: true });
     this.host.changed();
-    // The sign-in has usually settled by the time a cancel answers, so the attempt may be gone; only a newer one, a retry, drops it.
-    const stale = () => { const now = this.activity.get(name); return !!now && "attempt" in now && now.attempt !== undefined && now.attempt !== attempt; };
+    // The sign-in has usually settled by the time a cancel answers, so its activity may be gone, and a newer one may have settled
+    // too. Only the newest action started on the app, which settling keeps, tells the answer is about an older one.
+    const stale = () => this.newestStarted.get(name) !== attempt;
     const request = { op: "agent-app-sign-in-cancel", attempt: service };
     void this.host.request(request, new Channel<Frame>()).then(frame => {
       const result = requireResult(frame as Frame);
@@ -674,7 +683,7 @@ export class AgentApps {
   async setUpChats(name: string): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    const attempt = ++this.actionsStarted;
+    const attempt = this.start(name);
     this.activity.set(name, { kind: "setting-up", attempt }); this.elsewhere = undefined; this.host.changed();
     this.host.announce(`Setting up chats for ${title}.`);
     try {
