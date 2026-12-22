@@ -80,7 +80,7 @@ try {
   const bare = write(`import { saveIdpSession } from "@cotal-ai/auth";\nprocess.env.COTAL_HOME = home;\n${plantedWriter}`);
   check("a planted suite that signs in under COTAL_HOME alone fails, naming it",
     bare.length === 1 && bare[0]!.file === "smoke/planted.smoke.ts" && bare[0]!.verdict === "MISSING privateUserHome", bare);
-  const argv = write(`spawn("tsx", ["bin/cotal.ts", "login", "--idp", idp], { env: { ...process.env, COTAL_HOME: home } });\n`);
+  const argv = write(`spawn("tsx", ["bin/cotal.ts", "login", "--idp", idp], { env: { COTAL_HOME: home } });\n`);
   check("a planted suite that runs a CLI login under COTAL_HOME alone fails", argv[0]?.verdict === "MISSING privateUserHome", argv);
   const moved = write(`import { saveIdpSession } from "@cotal-ai/auth";\nimport { privateUserHome } from "@cotal-ai/smoke-kit";\nprivateUserHome();\n${plantedWriter}`);
   check("the same suite moved onto privateUserHome passes", moved[0]?.verdict === "imports privateUserHome", moved);

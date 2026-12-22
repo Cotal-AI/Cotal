@@ -121,7 +121,9 @@ function tryLock(path: string): { status: number | null; stderr: string } {
 
 /** The shared fixture run directly as `systemctl` for `target`, with `args`: its exit code and stdout. */
 function fixtureRun(target: { home: string }, args: string[]): { status: number | null; stdout: string } {
-  const result = spawnSync(join(target.home, "native", "systemctl"), args, { encoding: "utf8", env: { ...process.env, DAEMON_UNIT_FIXTURE: join(target.home, "context.json") } });
+  const env: NodeJS.ProcessEnv = { ...process.env, DAEMON_UNIT_FIXTURE: join(target.home, "context.json") };
+  for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
+  const result = spawnSync(join(target.home, "native", "systemctl"), args, { encoding: "utf8", env });
   return { status: result.status, stdout: result.stdout };
 }
 
