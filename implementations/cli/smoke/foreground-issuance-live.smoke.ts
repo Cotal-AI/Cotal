@@ -57,7 +57,9 @@ const { authDir, recordMesh, saveSpaceAuth, TERMINAL_SEAT_HORIZON_SEC } = await 
 const { bootBroker } = await import("../../manager/smoke/_boot-broker.js");
 const { validateSpawnArguments } = await import("../src/commands/spawn.js");
 const { CotalEndpoint, eventPayloadStream, eventChannel, principalKey } = await import("@cotal-ai/core");
-const { jetstreamManager } = await import("@nats-io/jetstream");
+const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
+const { openPluginRecordWriter } = await import("../../../packages/core/smoke/fixtures/enabled-plugin-space.js");
+const { pluginChannelSpaceStateSubject } = await import("../../../packages/core/src/plugin-channel-space-state.js");
 const { memorySubjectFrontier } = await import("@cotal-ai/smoke-kit");
 const { AguiEmitter, EventWal, JsonlFileSource, runStarted, toolCallStart, toolCallArgs, toolCallEnd, toolCallResult } = await import("../../../extensions/connector-core/dist/index.js");
 
@@ -155,6 +157,25 @@ async function recordTool(seat: Seat): Promise<{ payloads: number; metadata: boo
 
 let ok = false;
 try {
+  recordMesh({ space, server: broker.servers, root, mode: "auth", origin: "manual", tlsRequired: true, ts: new Date().toISOString() });
+  const tlsRefused = launch([]);
+  await tlsRefused.closed;
+  check("the foreground provisioner carries a recorded TLS requirement",
+    tlsRefused.exited && !tlsRefused.output.includes("FIXTURE_SEAT") && /server does not support ['"]tls['"]|TLS is required/i.test(tlsRefused.output), tlsRefused.output);
+  recordMesh({ space, server: broker.servers, root, mode: "auth", origin: "manual", ts: new Date().toISOString() });
+
+  const recordWriter = await openPluginRecordWriter(broker.servers, auth, space);
+  try { await jetstream(recordWriter).publish(pluginChannelSpaceStateSubject(space), "not-json"); }
+  finally { await recordWriter.close(); }
+  const unreadableState = launch([]);
+  await unreadableState.closed;
+  check("an unreadable protected state refuses a foreground spawn before its credential or process",
+    unreadableState.exited && !unreadableState.output.includes("FIXTURE_SEAT") && unreadableState.output.includes("DEPENDENCY_UNAVAILABLE")
+      && unreadableState.output.includes("protected plugin channel state") && !unreadableState.output.includes("Permissions Violation"), unreadableState.output);
+  const restoreWriter = await openPluginRecordWriter(broker.servers, auth, space);
+  try { await jetstream(restoreWriter).publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 2, enabled: false })); }
+  finally { await restoreWriter.close(); }
+
   console.log("A. issued under its own lifecycle");
   const w = launch([]);
   const seat = await w.seat;

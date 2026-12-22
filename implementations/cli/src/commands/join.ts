@@ -63,8 +63,12 @@ export function joinPeerLabel(card: { name: string; id?: string; role?: string }
 // Unexpected failures still propagate unchanged.
 function joinAuthFailure(e: unknown, space: string, credential?: { lifecycleUid: string; channel: string }): CommandFailure | undefined {
   const msg = (e as Error)?.message ?? String(e);
+  if (msg.startsWith("plugin-channel-state-unavailable:"))
+    return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the protected plugin channel state for ${space} could not be read, so no join credential was minted`, {
+      remedy: "repair the protected plugin channel state, then retry the join",
+    });
   const missingInbox = e instanceof DmDurableMissingError || /consumer not found|no responders|not provisioned/i.test(msg);
-  if (msg === "server does not support 'tls'")
+  if (msg === "server does not support 'tls'" || msg.startsWith("provisioner-unavailable:") && msg.includes("server does not support 'tls'"))
     return new CommandFailure("refused", "UNSUPPORTED", `TLS is required to join ${space}, but this server does not support TLS`, { remedy: "ask the mesh operator for its TLS-enabled broker address" });
   // A --creds join binds the inbox its lifecycle was provisioned with. A credential minted without
   // --provision has none, and neither `cotal up` nor another --creds can make one from here.
@@ -347,7 +351,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       const seatTarget = { server, space, tlsRequired: target.tlsRequired, auth: spaceAuth };
       const thisSeat = { actor: identity.id, alias: identity.id, lifecycleUid };
       try {
-        await withPluginChannelProvisioner({ space, servers: server, auth: spaceAuth }, "join-provisioner", async (prov, pluginChannelsEnabled) => {
+        await withPluginChannelProvisioner({ space, servers: server, tls: target.tlsRequired, auth: spaceAuth }, "join-provisioner", async (prov, pluginChannelsEnabled) => {
           await activateTerminalSeat(seatTarget, thisSeat);
           retireSeat = async () => {
             await retireTerminalSeat(seatTarget, thisSeat);

@@ -11,12 +11,17 @@ export interface ProvisionerTarget {
   auth: SpaceAuth;
 }
 
+interface ProvisionerCloseObservation {
+  timeoutMs: number;
+  observed(confirmed: boolean): void;
+}
+
 /** Run `work` on one short-lived, non-participating `provisioner` endpoint. The credential is
  *  minted here, `start` sits inside the try, and `stop` runs in `finally`. A stop that throws,
  *  or a stop of an endpoint that never started, is discarded: it never replaces `work`'s result
  *  or its error. The endpoint's own error and warning events are swallowed, because the awaited
  *  operation owns the verdict. */
-async function runProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint, connection: NatsConnection) => Promise<T>, close?: { timeoutMs: number; observed(confirmed: boolean): void }): Promise<T> {
+async function runProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint, connection: NatsConnection) => Promise<T>, close?: ProvisionerCloseObservation): Promise<T> {
   let connection: NatsConnection | undefined;
   const ep = new CotalEndpoint({
     space: target.space,
@@ -49,15 +54,15 @@ async function runProvisioner<T>(target: ProvisionerTarget, name: string, work: 
   }
 }
 
-export function withProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint) => Promise<T>): Promise<T> {
-  return runProvisioner(target, name, work);
+export function withProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint) => Promise<T>, close?: ProvisionerCloseObservation): Promise<T> {
+  return runProvisioner(target, name, work, close);
 }
 
-export function withPluginChannelProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint, pluginChannelsEnabled: boolean) => Promise<T>, close?: { timeoutMs: number; observed(confirmed: boolean): void }): Promise<T> {
+export function withPluginChannelProvisioner<T>(target: ProvisionerTarget, name: string, work: (ep: CotalEndpoint, pluginChannelsEnabled: boolean) => Promise<T>): Promise<T> {
   return runProvisioner(target, name, async (ep, connection) => {
     let pluginChannelsEnabled: boolean;
     try { pluginChannelsEnabled = (await readPluginChannelSpaceState(await jetstreamManager(connection), target.space)).state.enabled; }
     catch (error) { throw new Error(`plugin-channel-state-unavailable: ${rejectionText(error)}`, { cause: error }); }
     return work(ep, pluginChannelsEnabled);
-  }, close);
+  });
 }

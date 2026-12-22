@@ -500,15 +500,10 @@ function exportedCredentials(root: string, auth: SpaceAuth): ExportedRow[] {
     const revokedAt = claims.sub === undefined ? undefined : revocations[claims.sub];
     const grantRefusal = grants && pluginGrantRefusal(grants);
     const unusable = credsProblem(creds);
-    if (grantRefusal) {
-      if (!unusable) Object.assign(row, { state: health.state, issuedAt: claims.iat ?? null, expiresAt: claims.exp ?? null });
-      row.repair = `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement.`;
-      rows.push(row);
-      continue;
-    }
-    const fresh = `mint a new key${grants ? " with the grants this file holds" : ""}: \`${cmd} auth mint ${entry.label}${profile}${provision}${grants ? grantMintFlags(grants) : ""} --out <new file>\``;
+    const refusalRepair = grantRefusal ? `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement.` : undefined;
+    const fresh = refusalRepair ?? `mint a new key${grants ? " with the grants this file holds" : ""}: \`${cmd} auth mint ${entry.label}${profile}${provision}${grants ? grantMintFlags(grants) : ""} --out <new file>\``;
     if (unusable) {
-      row.repair = `the NATS client cannot parse it: ${unusable.message}. Restore the complete credential file, or ${fresh}`;
+      row.repair = refusalRepair ?? `the NATS client cannot parse it: ${unusable.message}. Restore the complete credential file, or ${fresh}`;
       rows.push(row);
       continue;
     }
@@ -518,10 +513,13 @@ function exportedCredentials(root: string, auth: SpaceAuth): ExportedRow[] {
     else if (revokedAt !== undefined && (claims.iat === undefined || claims.iat <= revokedAt))
       Object.assign(row, { state: "revoked", revokedAt, repair: `its key was revoked at ${at(revokedAt)}, and auth mint --identity refuses that key; ${fresh}` });
     else if (health.state === "expired" || health.state === "near-expiry") {
-      const renewal = `\`${cmd} auth mint ${entry.label}${profile}${provision} --identity ${quotedPath} --out ${quotedPath}\``;
-      row.repair = provision && health.state === "near-expiry"
-        ? `after expiry, run ${renewal} to keep the same key and grants. To switch before expiry, ${fresh}`
-        : `${renewal} signs the same key again${entry.profile === "agent" ? ` with the same grants${provision ? " and provisions its new lifecycle" : ""}` : ""}`;
+      if (refusalRepair) row.repair = refusalRepair;
+      else {
+        const renewal = `\`${cmd} auth mint ${entry.label}${profile}${provision} --identity ${quotedPath} --out ${quotedPath}\``;
+        row.repair = provision && health.state === "near-expiry"
+          ? `after expiry, run ${renewal} to keep the same key and grants. To switch before expiry, ${fresh}`
+          : `${renewal} signs the same key again${entry.profile === "agent" ? ` with the same grants${provision ? " and provisions its new lifecycle" : ""}` : ""}`;
+      }
     }
     rows.push(row);
   }
@@ -603,10 +601,10 @@ function mintedProfile(profile?: string): string | undefined {
 /** The refusal or `auth mint --replace` text for a standing `<label>.creds`. This guards every
  *  inventory repair path that renders decoded grants as flags; exported-file advice guards itself. */
 function standingReplace(path: string, space?: string, grants?: AgentGrants, profile?: string): { kind: "command" | "refusal"; text: string } | undefined {
-  const grantRefusal = grants && pluginGrantRefusal(grants);
-  if (grantRefusal) return { kind: "refusal", text: `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement` };
   const label = basename(path);
   if (space === undefined || !label.endsWith(".creds") || incarnationUidOf(label) !== undefined) return undefined;
+  const grantRefusal = grants && pluginGrantRefusal(grants);
+  if (grantRefusal) return { kind: "refusal", text: `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement` };
   const flag = mintedProfile(profile);
   const replace = `\`${displayCmd()} auth mint ${aliasOf(label)} --replace --space ${space}${flag ? ` --profile ${flag}` : ""}${grants ? grantMintFlags(grants) : ""}\`, which lasts 24 hours unless --expires-in <seconds> or --expires-at <unix-seconds> sets another time`;
   return { kind: "command", text: profile !== "agent" ? replace : `${replace}. This is a file-only replacement. For a join-ready replacement, add \`--provision\` before running that mint while the broker is up, then join with the lifecycle UID it reports` };
@@ -633,8 +631,9 @@ function agentUnrenewableRepair(): string {
 function agentUnboundedRepair(path: string, space: string, record?: string, grants?: AgentGrants, profile?: string): string {
   const cmd = displayCmd();
   const replace = standingReplace(path, space, grants, profile);
-  if (replace?.kind === "refusal") return replace.text;
-  const bound = replace ? `stop what uses it, then replace it with ${replace.text}` : `stop what uses it, remove ${path}${record ? ` and ${record}` : ""} and mint a replacement without --no-expiry, which lasts 24 hours unless --expires-in <seconds> or --expires-at <unix-seconds> sets another time`;
+  const bound = replace?.kind === "refusal" ? `stop what uses it; ${replace.text}` : replace
+    ? `stop what uses it, then replace it with ${replace.text}`
+    : `stop what uses it, remove ${path}${record ? ` and ${record}` : ""} and mint a replacement without --no-expiry, which lasts 24 hours unless --expires-in <seconds> or --expires-at <unix-seconds> sets another time`;
   return `native renewal skips unbounded material. Revoke it and keep the store: \`${cmd} down\`, \`${cmd} auth revoke-credential ${path} --yes\`, then \`${cmd} up\`. Or bound it: ${bound}; a copy made before stays valid until it is revoked. To retire every credential the space issued, rotate the space identity: \`${cmd} down\`, \`${cmd} reset space ${space}\`, then \`${cmd} up\`; the reset also removes the space's store, with its ${storeContentsText(STORE_CONTENTS)}. This diagnosis does not prove the agent is stopped or authorize a blind respawn`;
 }
 

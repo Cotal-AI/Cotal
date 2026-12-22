@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as tcpConnect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   CotalEndpoint, DEV_OWNER, SERVICE_READY, authorizeServeGrant, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject,
@@ -19,7 +19,7 @@ import {
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
-import { agentSecretFilePaths, authDir, recordMesh, replaceSpaceAccountAuth, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { agentCredsDir, agentSecretFilePaths, authDir, recordMesh, replaceSpaceAccountAuth, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
 import { openPluginRecordWriter, startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
@@ -42,7 +42,10 @@ const tsxLoader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).h
 const children = new Set<ChildProcess>();
 const terminals = new Set<Pty>();
 function cli(...args: string[]) {
-  const proc = spawn(process.execPath, ["--import", tsxLoader, join(tree, "bin/cotal.ts"), ...args], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
+  return cliWithImports([], ...args);
+}
+function cliWithImports(imports: string[], ...args: string[]) {
+  const proc = spawn(process.execPath, ["--import", tsxLoader, ...imports.flatMap((file) => ["--import", file]), join(tree, "bin/cotal.ts"), ...args], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
   children.add(proc);
   let text = "";
   proc.stdout.on("data", (b: Buffer) => { text += b.toString(); });
@@ -63,7 +66,8 @@ interface JsonEnvelope {
     changed?: { kind?: string; acknowledged?: boolean }[];
     grants?: { read?: string[]; post?: string[]; fromIdentity?: string[] };
     output?: string;
-    exported?: { label?: string; state?: string; repair?: string | null }[];
+    provisionerClose?: string;
+    exported?: { label?: string; state?: string; repair?: string | null; revokedAt?: number | null }[];
     items?: { label?: string; state?: string; repair?: string | null; revokedAt?: number | null }[];
   };
   warnings?: { code?: string; message?: string }[];
@@ -221,6 +225,25 @@ try {
   await daemon.startPlane3((owner, uid) => daemon!.aclForOwner(owner, uid));
   await daemon.markDeliveryLeaseReady(0, lease);
   check("delivery responder has bound and marked its lease ready", true);
+
+  // The actual command writes its output before a close that exceeds the five-second observation
+  // bound. Its ordinary off-space cell below is the returned-close control.
+  {
+    const service = await serveCallerFixture(auth, broker.servers, space, "com.example.slow-close");
+    try {
+      const out = join(dir, "slow-close-caller.creds");
+      const run = cliWithImports([join(import.meta.dirname, "fixtures/slow-provisioner-close.mjs")],
+        "auth", "mint", "slow_close_caller", "--space", space, "--endpoint", service.endpoint, "--out", out, "--json");
+      await until(() => existsSync(out));
+      const publishedAt = Date.now();
+      const code = await run.exited, text = run.output(), envelope = jsonEnvelope(text);
+      check("endpoint caller publishes before an unconfirmed close and reports the observation bound",
+        code === 4 && existsSync(out) && envelope.outcome === "partial" && envelope.result?.kind === "endpoint-caller-written"
+          && envelope.result.provisionerClose === "not-confirmed" && Date.now() - publishedAt >= 4_000,
+        cellDetail(text, { exit: code, outputExists: existsSync(out), closeDelayAfterPublishMs: Date.now() - publishedAt,
+          provisionerClose: envelope.result?.provisionerClose }));
+    } finally { await service.close(); }
+  }
 
   // The endpoint caller writes its local intent before opening the provisioning connection. A
   // loopback relay forwards discovery, then drops every new connection once that file appears: the
@@ -539,19 +562,38 @@ try {
     assert.ok(damagedPluginSeed > 0, "plugin credential must contain a user seed block");
     writeFileSync(damagedPluginExport, damagedPluginComplete.slice(0, damagedPluginSeed));
 
+    const healthyPluginExport = join(dir, "healthy-plugin-export.creds");
+    const healthyPluginMint = cli("auth", "mint", "healthy_plugin_export", "--space", space, "--provision", "--no-persona",
+      "--allow-subscribe", channel, "--allow-publish", channel, "--out", healthyPluginExport, "--json");
+    check("healthy plugin export fixture starts as a provisioned credential", await healthyPluginMint.exited === 0 && existsSync(healthyPluginExport), healthyPluginMint.output());
+    const revokedPluginExport = join(dir, "revoked-plugin-export.creds");
+    const revokedPluginExportMint = cli("auth", "mint", "revoked_plugin_export", "--space", space, "--provision", "--no-expiry", "--no-persona",
+      "--allow-subscribe", channel, "--allow-publish", channel, "--out", revokedPluginExport, "--json");
+    check("revoked plugin export fixture starts as a provisioned credential", await revokedPluginExportMint.exited === 0 && existsSync(revokedPluginExport), revokedPluginExportMint.output());
+    const revokedExportKey = credsClaims(readFileSync(revokedPluginExport, "utf8")).sub!;
+    const exportRevoked = await revokeAccountUser(auth, revokedExportKey, Math.floor(Date.now() / 1000));
+    await replaceSpaceAccountAuth(workspaceSecretStore(project), { space, account: exportRevoked.account });
+    auth.account.jwt = exportRevoked.account.jwt;
+
     const doctor = cli("doctor", "auth", "--space", space, "--json");
     const doctorCode = await doctor.exited, doctorText = doctor.output(), doctorEnvelope = jsonEnvelope(doctorText);
     const doctorExported = doctorEnvelope.result?.exported;
-    const doctorPluginRows = doctorExported?.filter((row) => row.repair?.includes("this credential holds plugin-channel rows")) ?? [];
-    check("doctor names the plugin-row advice refusal without mint flags",
-      doctorCode === 5 && doctorEnvelope.outcome === "failed" && doctorPluginRows.length > 0
-        && doctorPluginRows.every((row) => !row.repair?.includes("--allow-subscribe") && !row.repair?.includes("--allow-publish")),
-      cellDetail(doctorText, { exit: doctorCode, outcome: doctorEnvelope.outcome, pluginRefusalRows: doctorPluginRows }));
     const damagedPluginRow = doctorExported?.find((row) => row.label === "damaged_plugin_export");
     check("doctor keeps a damaged plugin export unreadable and refuses inferred flags",
       damagedPluginRow?.state === "unreadable" && damagedPluginRow.repair?.includes("this credential holds plugin-channel rows") === true
         && !damagedPluginRow.repair.includes("--allow-subscribe") && !damagedPluginRow.repair.includes("--allow-publish"),
       cellDetail(doctorText, { damagedPluginRow }));
+    const healthyPluginRow = doctorExported?.find((row) => row.label === "healthy_plugin_export");
+    const revokedPluginExportRow = doctorExported?.find((row) => row.label === "revoked_plugin_export");
+    check("doctor reports a revoked plugin export and refuses inferred flags",
+      doctorCode === 5 && doctorEnvelope.outcome === "failed"
+        && revokedPluginExportRow?.state === "revoked" && typeof revokedPluginExportRow.revokedAt === "number"
+        && revokedPluginExportRow.repair?.includes("this credential holds plugin-channel rows") === true
+        && !revokedPluginExportRow.repair.includes("--allow-subscribe") && !revokedPluginExportRow.repair.includes("--allow-publish"),
+      cellDetail(doctorText, { exit: doctorCode, outcome: doctorEnvelope.outcome, revokedPluginExportRow }));
+    check("doctor leaves a healthy plugin export without repair",
+      healthyPluginRow?.state === "healthy" && healthyPluginRow.repair === null,
+      cellDetail(doctorText, { healthyPluginRow }));
 
     const inventoryRows = doctorEnvelope.result?.items ?? [];
     const pluginInventory = inventoryRows.find((row) => row.label === "replace_plugin_drop.creds");
@@ -559,6 +601,7 @@ try {
     check("doctor unbounded inventory refuses plugin-row flags and keeps ordinary replacement flags",
       pluginInventory?.state === "unbounded" && pluginInventory.repair?.includes("this credential holds plugin-channel rows") === true
         && !pluginInventory.repair.includes("--allow-subscribe") && !pluginInventory.repair.includes("--allow-publish")
+        && pluginInventory.repair.includes("auth revoke-credential") && pluginInventory.repair.includes(`reset space ${space}`)
         && ordinaryInventory?.state === "unbounded" && ordinaryInventory.repair?.includes("--allow-subscribe general") === true
         && ordinaryInventory.repair.includes("--allow-publish general"),
       cellDetail(doctorText, { pluginInventory, ordinaryInventory }));
@@ -590,6 +633,33 @@ try {
         && revokedOrdinaryRow?.state === "revoked" && revokedOrdinaryRow.repair?.includes("--allow-subscribe general") === true
         && revokedOrdinaryRow.repair.includes("--allow-publish general"),
       cellDetail(revokedDoctorText, { exit: revokedDoctorCode, outcome: revokedDoctorEnvelope.outcome, revokedPluginRow, revokedOrdinaryRow }));
+
+    const managedLabel = "managed_plugin", managedUid = mintLifecycleUid();
+    const managedPath = join(agentCredsDir(project, space), `${managedLabel}.${managedUid}.creds`);
+    mkdirSync(dirname(managedPath), { recursive: true, mode: 0o700 });
+    writeFileSync(managedPath, await mintCreds(auth, newIdentity(), "agent", {
+      lifecycleUid: managedUid, allowSubscribe: [channel], allowPublish: [channel], pluginChannelsEnabled: true, expiresAt: Math.floor(Date.now() / 1000) - 1,
+    }), { mode: 0o600 });
+    const managedDoctor = cli("doctor", "auth", "--space", space, "--json");
+    const managedCode = await managedDoctor.exited, managedText = managedDoctor.output(), managedEnvelope = jsonEnvelope(managedText);
+    const managedRow = managedEnvelope.result?.items?.find((row) => row.label === `${managedLabel}.${managedUid}.creds`);
+    check("doctor keeps lifecycle-keyed plugin credentials on managed-lifecycle guidance",
+      managedCode === 5 && managedRow?.state === "expired" && managedRow.repair?.includes("inspect this original lifecycle under its manager") === true
+        && !managedRow.repair.includes("this credential holds plugin-channel rows"),
+      cellDetail(managedText, { exit: managedCode, managedRow }));
+    const managedKey = credsClaims(readFileSync(managedPath, "utf8")).sub!;
+    const managedRevoked = await revokeAccountUser(auth, managedKey, Math.floor(Date.now() / 1000));
+    await replaceSpaceAccountAuth(workspaceSecretStore(project), { space, account: managedRevoked.account });
+    auth.account.jwt = managedRevoked.account.jwt;
+    const revokedManagedDoctor = cli("doctor", "auth", "--space", space, "--json");
+    const revokedManagedCode = await revokedManagedDoctor.exited;
+    const revokedManagedText = revokedManagedDoctor.output(), revokedManagedEnvelope = jsonEnvelope(revokedManagedText);
+    const revokedManagedRow = revokedManagedEnvelope.result?.items?.find((row) => row.label === `${managedLabel}.${managedUid}.creds`);
+    check("doctor keeps lifecycle-keyed revoked plugin credentials on stop-or-despawn guidance",
+      revokedManagedCode === 5 && revokedManagedRow?.state === "revoked"
+        && revokedManagedRow.repair?.includes("stop or despawn the agent that uses this file") === true
+        && !revokedManagedRow.repair.includes("this credential holds plugin-channel rows"),
+      cellDetail(revokedManagedText, { exit: revokedManagedCode, revokedManagedRow }));
 
     const agents = join(project, ".cotal", "agents");
     mkdirSync(agents, { recursive: true });
@@ -680,8 +750,10 @@ try {
         "--out", offOut, "--json");
       const offCode = await offCaller.exited, offEnvelope = jsonEnvelope(offCaller.output());
       check("endpoint caller in an off space issues as before",
-        offCode === 0 && offEnvelope.outcome === "ok" && offEnvelope.result?.kind === "endpoint-caller-written" && existsSync(offOut),
-        cellDetail(offCaller.output(), { exit: offCode, outcome: offEnvelope.outcome, resultKind: offEnvelope.result?.kind, outputExists: existsSync(offOut) }));
+        offCode === 0 && offEnvelope.outcome === "ok" && offEnvelope.result?.kind === "endpoint-caller-written"
+          && offEnvelope.result?.provisionerClose === "returned" && existsSync(offOut),
+        cellDetail(offCaller.output(), { exit: offCode, outcome: offEnvelope.outcome, resultKind: offEnvelope.result?.kind,
+          provisionerClose: offEnvelope.result?.provisionerClose, outputExists: existsSync(offOut) }));
     } finally { await offService.close(); }
   }
 
@@ -722,10 +794,34 @@ try {
       run.output().includes("plugin-channel-state-unavailable:") && run.output().includes("no credential or broker footprint was minted") ? "stopped" : "wrong";
     check("S4 unreadable protected record: shipped auth mint stops before credential publication", outcome === "stopped", run.output());
     console.log(`  S4 unreadable protected record: ${outcome}; exit ${code}; credential file ${existsSync(file) ? "present" : "absent"}`);
+    const join = cli("join", "--space", space, "--name", "unreadable_state", "--channel", "general");
+    const joinCode = await join.exited, joinText = join.output();
+    check("a bare join classifies an unreadable protected state before credential issuance",
+      joinCode !== 0 && joinText.includes("DEPENDENCY_UNAVAILABLE") && joinText.includes("protected plugin channel state")
+        && !/PERMISSION_DENIED|DELIVERY DAEMON|not authorized to join/.test(joinText), joinText);
     const wire2 = await openPluginRecordWriter(broker.servers, auth, space);
     try {
       await jetstream(wire2).publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 3, enabled: false }));
     } finally { await wire2.close(); }
+  }
+
+  // A recorded TLS requirement reaches the bare join's provisioner. Against this plaintext relay,
+  // the fixed path refuses before sending the named provisioner CONNECT; the ordinary bare join
+  // exercised below is the plaintext-allowed control.
+  {
+    const relay = await dropNamedConnectionRelay(broker.servers, "join-provisioner");
+    try {
+      recordMesh({ space, server: relay.server, root: project, mode: "auth", tlsRequired: true, ts: new Date().toISOString() });
+      const run = cli("join", "--space", space, "--name", "tls_required", "--channel", "general");
+      const code = await run.exited, text = run.output();
+      check("a bare join carries its TLS requirement to the provisioner and keeps the TLS refusal class",
+        code !== 0 && relay.dropped() === 0 && text.includes("TLS is required to join") && text.includes("server does not support TLS")
+          && !/plugin-channel-state-unavailable|PERMISSION_DENIED|DELIVERY DAEMON/.test(text),
+        cellDetail(text, { exit: code, provisionerConnects: relay.dropped() }));
+    } finally {
+      recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
+      await relay.close();
+    }
   }
 
   async function mint(name: string, ...grants: string[]) {
@@ -1023,6 +1119,18 @@ try {
     proc.onExit((result) => { code = result.exitCode; terminals.delete(proc); });
     return { proc, output: () => clean(text), code: () => code };
   }
+  const bare = cotalPty(["join", "--space", space, "--name", "bare_control", "--channel", "general"], {
+    cwd: project, env: Object.fromEntries(Object.entries({ ...env, COTAL_NO_PROMPT: undefined }).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+  });
+  terminals.add(bare);
+  let bareText = "", bareCode: number | undefined;
+  bare.onData((chunk) => { bareText += chunk; });
+  bare.onExit((result) => { bareCode = result.exitCode; terminals.delete(bare); });
+  await until(() => clean(bareText).includes("Commands:") || bareCode !== undefined);
+  check("a bare join reads the off state, provisions and reaches its channel", clean(bareText).includes("Commands:") && bareCode === undefined, clean(bareText));
+  bare.write("/quit\r");
+  await until(() => bareCode !== undefined);
+  check("the allowed bare join exits cleanly", bareCode === 0, clean(bareText));
   const readOnly = await mint("read_only", "--allow-subscribe", "general");
   const reader = terminal("reader", readOnly.file, readOnly.uid);
   await until(() => reader.output().includes("Commands:") || reader.code() !== undefined);
