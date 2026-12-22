@@ -70,6 +70,7 @@ import {
   isMeshRegistryError,
   agentGrants,
   grantMintFlags,
+  unrepresentableGrantRefusal,
   type AgentGrants,
 } from "@cotal-ai/workspace";
 import { readLocalManagerStatuses, seatsOutsideCustodyLines } from "@cotal-ai/workspace/control";
@@ -495,6 +496,12 @@ function exportedCredentials(root: string, auth: SpaceAuth): ExportedRow[] {
     const quotedPath = shellWord(entry.path);
     // A new key holds only the grants its mint names, so the mint names the ones this file holds.
     const grants = entry.profile === "agent" && claims.name === "agent" ? agentGrants(claims.nats ?? {}, auth.space) : undefined;
+    const grantRefusal = grants && unrepresentableGrantRefusal(grants);
+    if (grantRefusal) {
+      row.repair = `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement.`;
+      rows.push(row);
+      continue;
+    }
     const fresh = `mint a new key${grants ? " with the grants this file holds" : ""}: \`${cmd} auth mint ${entry.label}${profile}${provision}${grants ? grantMintFlags(grants) : ""} --out <new file>\``;
     const unusable = credsProblem(creds);
     if (unusable) {
@@ -578,6 +585,8 @@ interface LocalCredentialFamily { role: AgentFileRole }
 
 function agentRepair(path: string, family?: LocalCredentialFamily, space?: string, grants?: AgentGrants, profile?: string): string {
   if (family?.role === "superseded") return `an older local incarnation file exists at ${path}; inspect its exact lifecycle and owner before removing it. File ordering alone proves no live successor. Do not respawn an agent from this finding`;
+  const grantRefusal = grants && unrepresentableGrantRefusal(grants);
+  if (grantRefusal) return `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement`;
   const replace = standingReplace(path, space, grants, profile);
   // An observer or admin credential is no agent a manager runs.
   if (replace && mintedProfile(profile)) return `if \`${displayCmd()} auth mint\` wrote it, replace it with ${replace}`;

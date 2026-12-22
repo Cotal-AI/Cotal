@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import {
-  DEV_OWNER, PLUGIN_CHANNEL_ROOT, accountRevocations, acquireLock, agentFilePath, assertValidRole, classifyChannel, credsClaims, ensureDirNoSymlink, identityFromCreds,
+  DEV_OWNER, accountRevocations, acquireLock, agentFilePath, assertValidRole, credsClaims, ensureDirNoSymlink, identityFromCreds,
   loadAgentFile, mintCreds, mintLifecycleUid, newIdentity, oneLine, principalKey, provisionAgentDurables,
   resolveReadAcl, writeSecretFileAtomic, writeSecretFileCreateOnly,
   type FlagValues, type Identity, type MintOpts, type ParsedArgs, type Profile, type SpaceAuth,
@@ -52,6 +52,7 @@ interface ProvisionedMintArgs {
   allowSubscribe?: string[];
   allowPublish?: string[];
   role?: string;
+  subscribe?: string[];
   onProvisioning(): void;
   onProvisioned(): void;
 }
@@ -83,7 +84,13 @@ function replaceNotes(replaced: Replaced | undefined, standing: boolean, profile
  *  This metadata is used only for a warning, never for authority or grant inheritance. */
 function heldGrants(standing: string, space: string, account: string): AgentGrants | undefined {
   const claims = credsClaims(standing);
-  return claims.name === "agent" && (claims.nats?.issuer_account ?? claims.iss) === account ? agentGrants(claims.nats ?? {}, space) : undefined;
+  if (claims.name !== "agent" || (claims.nats?.issuer_account ?? claims.iss) !== account) return undefined;
+  const grants = agentGrants(claims.nats ?? {}, space);
+  if (grants.unrepresentable?.length)
+    throw new CommandFailure("refused", "PERMISSION_DENIED", `the credential being replaced carries plugin grants with native denies that this mint cannot reproduce without widening or dropping them: ${grants.unrepresentable.map((row) => `${row.direction} ${row.channel}`).join(", ")}; no credential was written`, {
+      target: { space, unrepresentableGrants: grants.unrepresentable }, remedy: "keep the credential, or replace it from explicit narrower channel grants after inspecting its native denies",
+    });
+  return grants;
 }
 
 const grantText = (grants: AgentGrants) => `read ${channelList(grants.read)}, post ${channelList(grants.post)} and ${grants.role ? `role ${grants.role}` : "no role"}`;
@@ -146,18 +153,19 @@ function assertProvisionedExpiry(creds: string, target: object): void {
     throw new CommandFailure("refused", "USAGE_INVALID", "the credential expired before provisioning and publication could finish", { target, remedy: "use a longer lifetime or a later expiry" });
 }
 
-const carriedPluginChannels = (grants: AgentGrants | undefined): string[] => grants === undefined ? []
-  : [...new Set([...grants.read, ...grants.post].filter((channel) => classifyChannel(channel).kind === PLUGIN_CHANNEL_ROOT))];
-
 async function issueProvisionedMint(args: ProvisionedMintArgs): Promise<string> {
-  const creds = await withPluginChannelProvisioner({ space: args.target.space, servers: args.target.server, tls: args.target.tlsRequired, auth: args.auth }, "mint-routing-provisioner", (_provisioner, pluginChannelsEnabled) =>
-    mintCreds(args.auth, args.identity, args.profile, { ...args.options, pluginChannelsEnabled }));
+  let provisionOptions = args.options;
+  const creds = await withPluginChannelProvisioner({ space: args.target.space, servers: args.target.server, tls: args.target.tlsRequired, auth: args.auth }, "mint-routing-provisioner", (_provisioner, pluginChannelsEnabled) => {
+    const allowSubscribe = args.profile === "agent" ? resolveReadAcl(args.subscribe ?? [], args.allowSubscribe, pluginChannelsEnabled) : args.allowSubscribe;
+    provisionOptions = { ...args.options, allowSubscribe, pluginChannelsEnabled };
+    return mintCreds(args.auth, args.identity, args.profile, provisionOptions);
+  });
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   if (args.identitySource !== undefined)
     await retireMintReadAcl(args.target, args.auth, args.identity.id, args.identitySource, args.name,
       { read: args.allowSubscribe ?? [], post: args.allowPublish ?? [], role: args.role ?? null }, args.onProvisioning);
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
-  await provisionForMint(args.auth, args.identity, args.options, args.target, args.onProvisioning, args.onProvisioned);
+  await provisionForMint(args.auth, args.identity, provisionOptions, args.target, args.onProvisioning, args.onProvisioned);
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   return creds;
 }
@@ -194,11 +202,9 @@ export async function mint(args: ParsedArgs): Promise<void> {
       // An agent credential this space issued keeps its grants when it is minted again.
       const claims = credsClaims(text);
       if (profile === "agent" && claims.name === "agent" && (claims.nats?.issuer_account ?? claims.iss) === auth.account.pub) carried = agentGrants(claims.nats ?? {}, space);
-      const plugins = carriedPluginChannels(carried);
-      if (!values.provision && plugins.length)
-        throw new CommandFailure("refused", "PERMISSION_DENIED", `--identity carries plugin channels ${plugins.join(", ")}, and a file-only mint would put them on the chat rail where they are not delivered; no credential was written`, {
-          target: { ...target, identity: identity.id, pluginChannels: plugins },
-          remedy: "add --provision so the mint reads the protected plugin channel mode and writes those channels on their active rail",
+      if (carried?.unrepresentable?.length)
+        throw new CommandFailure("refused", "PERMISSION_DENIED", `--identity carries plugin grants with native denies that this mint cannot reproduce without widening or dropping them: ${carried.unrepresentable.map((row) => `${row.direction} ${row.channel}`).join(", ")}; no credential was written`, {
+          target: { ...target, identity: identity.id, unrepresentableGrants: carried.unrepresentable }, remedy: "mint from explicit --allow-subscribe and --allow-publish grants that do not depend on partial native denies",
         });
       // A credential signed now would postdate the revocation, so the broker would accept the key again.
       const revokedAt = accountRevocations(auth.account.jwt)[identity.id];
@@ -213,7 +219,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
     const out = resolve(values.out ?? agentSecretFilePaths(root, space, name).creds);
     target = { ...target, path: out };
     if (values.out !== undefined) assertExternalCredentialExport(out, [root, currentRoot]);
-    let allowSubscribe: string[] | undefined, allowPublish: string[] | undefined, role: string | undefined;
+    let subscribe: string[] | undefined, allowSubscribe: string[] | undefined, allowPublish: string[] | undefined, role: string | undefined;
     if (profile === "agent") {
       const path = agentFilePath(root, name);
       // A persona that cannot be used names its file and the command that says why; its values stay unprinted.
@@ -223,7 +229,8 @@ export async function mint(args: ParsedArgs): Promise<void> {
       catch { throw unusable("could not be read as a persona", `see what is wrong with it with \`${personaCommand("show", name, space)}\`, then fix it and mint again`); }
       // A flag wins, then the grants of the --identity credential, then the persona.
       const readFlag = parseCommaList(values["allow-subscribe"]);
-      allowSubscribe = readFlag === undefined && carried ? carried.read : resolveReadAcl(definition?.subscribe ?? [], readFlag ?? definition?.allowSubscribe);
+      subscribe = definition?.subscribe;
+      allowSubscribe = readFlag === undefined && carried ? carried.read : resolveReadAcl(subscribe ?? [], readFlag ?? definition?.allowSubscribe);
       allowPublish = parseCommaList(values["allow-publish"]) ?? carried?.post ?? definition?.allowPublish;
       role = values.role ?? (carried ? carried.role ?? undefined : definition?.role);
       if (values.role === undefined && !carried && role !== undefined) {
@@ -281,7 +288,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
       const provisionedIdentity = identity;
       try {
         creds = await issueProvisionedMint({ auth, identity, profile, options: { ...options, lifecycleUid: lifecycleUid! }, target: resolvedTarget,
-          identitySource, name, allowSubscribe, allowPublish, role,
+          identitySource, name, allowSubscribe, allowPublish, role, subscribe,
           onProvisioning: () => { mayHaveProvisioned = true; }, onProvisioned: () => {
             changed.push({ kind: "native-agent-footprint", identity: provisionedIdentity.id, lifecycleUid, space, acknowledged: true });
           },
@@ -289,6 +296,8 @@ export async function mint(args: ParsedArgs): Promise<void> {
       } catch (error) {
         if (error instanceof Error && error.message.startsWith("plugin-channel-state-unavailable:"))
           throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${error.message}; no credential or broker footprint was minted`, { target, remedy: "repair the protected plugin channel state, then retry the mint", cause: error });
+        if (error instanceof Error && error.message.startsWith("provisioner-unavailable:"))
+          throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${error.message}; no credential or broker footprint was minted`, { target, remedy: "restore the broker connection, then retry the mint", cause: error });
         throw error;
       }
     } else creds = await mintCreds(auth, identity, profile, options);

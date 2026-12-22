@@ -39,7 +39,7 @@ import { brokerAddressForDisplay } from "./broker-display.js";
 import { checkServer, tlsIntent } from "./broker-url.js";
 import { c, paintFor } from "./colors.js";
 import { authDir, findCotalRoot, getSpaceAuth, hasUserAuthState, userAuthStateDir } from "./auth-paths.js";
-import { agentGrants, grantMintFlags } from "./agent-grants.js";
+import { agentGrants, grantMintFlags, unrepresentableGrantRefusal } from "./agent-grants.js";
 import { workspaceSecretStore } from "./secret-store-fs.js";
 import { brokerUrlKey, canonicalRoot, findMesh, loadMeshes, movedProject, pruneMesh, type MeshEntry, type UserAuthInfo } from "./mesh-registry.js";
 import { isWorkspaceTargetError, MeshTargetError, preparedLifecycle, recordsElsewhereError, resolveMeshTarget, resolveReadsLiveness, retainedLegacyBroker, stoppedStack, targetErrorSpace, type MeshTarget, type ResolveFlags, credsSpace } from "./mesh-target.js";
@@ -1085,8 +1085,10 @@ async function rejectCredential(e: ConnectRefusal, server: string, creds: string
     const rejection = await recordedCredentialRejection(space, creds);
     if (rejection === undefined) throw e;
     const claims = credsClaims(creds);
+    const decoded = claims.name === "agent" ? agentGrants(claims.nats ?? {}, space) : undefined;
+    const grantRefusal = decoded && unrepresentableGrantRefusal(decoded);
     const mint = claims.name === "agent"
-      ? `mint a new key with the grants it held: ${codeSpan(`cotal auth mint <label>${provision ? ` --space ${shellPath(space)}` : ""}${provisionFlags}${grantMintFlags(agentGrants(claims.nats ?? {}, space))} --out <new file>`)}${pairing}`
+      ? grantRefusal ?? `mint a new key with the grants it held: ${codeSpan(`cotal auth mint <label>${provision ? ` --space ${shellPath(space)}` : ""}${provisionFlags}${grantMintFlags(decoded!)} --out <new file>`)}${pairing}`
       : `mint a new key: \`cotal auth mint <label>${typeof claims.name === "string" ? ` --profile ${claims.name}` : ""} --out <new file>\``;
     if (rejection.kind === "other-account") {
       // A local account says nothing about an unrelated broker with the same space name.

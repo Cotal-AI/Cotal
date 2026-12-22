@@ -34,7 +34,8 @@ async function runProvisioner<T>(target: ProvisionerTarget, name: string, work: 
   ep.on("error", () => {});
   ep.on("warning", () => {});
   try {
-    await ep.start();
+    try { await ep.start(); }
+    catch (error) { throw new Error(`provisioner-unavailable: ${rejectionText(error)}`, { cause: error }); }
     if (!connection) throw new Error("plugin-channel-state-unavailable: the provisioner connection is not available");
     return await work(ep, connection);
   } finally {

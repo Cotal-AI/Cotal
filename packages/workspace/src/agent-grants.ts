@@ -34,15 +34,20 @@ export function reportedChannelGrants(nats: NatsUserClaims, space: string, owner
   return { read: channels("sub"), post: channels("pub") };
 }
 
-/** The channel ACLs and role an agent credential carries. */
-export interface AgentGrants { read: string[]; post: string[]; role: string | null }
+export interface UnrepresentableAgentGrant { direction: "read" | "post"; channel: string; reason: "partial-deny" }
+
+/** The channel ACLs and role an agent credential carries, plus plugin rows a new mint cannot
+ *  reproduce without either dropping a still-usable grant or widening it past a native deny. */
+export interface AgentGrants { read: string[]; post: string[]; role: string | null; unrepresentable?: UnrepresentableAgentGrant[] }
 
 /** An agent credential's grants, read back from the rows the agent profile mints. Chat and plugin
  *  rail rows both return their logical channel names; native deny rows exclude a plugin row that
  *  the broker would not admit. The `svc_<role>` TASK bind row carries its role. */
 export function agentGrants(nats: { pub?: { allow?: string[]; deny?: string[] }; sub?: { allow?: string[]; deny?: string[] } }, space: string): AgentGrants {
+  const prefix = `${spacePrefix(space)}.`;
   const chat = chatSubjectPrefix(space);
   const allowed = (rows: unknown): string[] => Array.isArray(rows) ? rows.filter((row): row is string => typeof row === "string") : [];
+  const unrepresentable: UnrepresentableAgentGrant[] = [];
   const channels = (direction: "sub" | "pub", own: boolean) => {
     const rows = allowed(nats[direction]?.allow), deny = allowed(nats[direction]?.deny);
     const names: string[] = [];
@@ -53,17 +58,20 @@ export function agentGrants(nats: { pub?: { allow?: string[]; deny?: string[] };
           names.push(parts.slice(2).join("."));
         continue;
       }
+      if (!row.startsWith(prefix)) continue;
       const parsed = parseSubject(row);
       if (parsed?.kind !== PLUGIN_CHANNEL_ROOT || (own ? parsed.owner === "*" || parsed.actor === "*" : parsed.owner !== "*" || parsed.actor !== "*")) continue;
       const permissions = importNativeSubjectPermissions({ [direction]: { allow: [row], deny } });
       if (issuedPermitsPattern(direction === "sub" ? permissions.subscribe : permissions.publish, row)) names.push(parsed.rest);
+      else if (deny.length) unrepresentable.push({ direction: direction === "sub" ? "read" : "post", channel: parsed.rest, reason: "partial-deny" });
     }
     return [...new Set(names)];
   };
   const task = `$JS.API.CONSUMER.INFO.${taskStream(space)}.svc_`;
   const post = allowed(nats.pub?.allow);
   const role = post.find((row) => row.startsWith(task))?.slice(task.length);
-  return { read: channels("sub", false), post: channels("pub", true), role: role && /^[A-Za-z0-9_-]+$/.test(role) ? role : null };
+  const grants = { read: channels("sub", false), post: channels("pub", true), role: role && /^[A-Za-z0-9_-]+$/.test(role) ? role : null };
+  return unrepresentable.length ? { ...grants, unrepresentable } : grants;
 }
 
 /** The `auth mint` flags that give a new key these grants, each led by a space. A new key holds only
@@ -72,4 +80,10 @@ export function agentGrants(nats: { pub?: { allow?: string[]; deny?: string[] };
 export function grantMintFlags(grants: AgentGrants): string {
   const read = grants.read.join(",");
   return ` --allow-subscribe${read.startsWith("-") ? "=" : " "}${shellPath(read)} --allow-publish ${shellPath(grants.post.join(","))}${grants.role ? ` --role ${grants.role}` : ""} --no-persona`;
+}
+
+/** Why channel-name flags cannot reproduce this credential without changing its authority. */
+export function unrepresentableGrantRefusal(grants: AgentGrants): string | undefined {
+  if (!grants.unrepresentable?.length) return undefined;
+  return `plugin grants with native denies cannot be reproduced without widening or dropping them: ${grants.unrepresentable.map((row) => `${row.direction} ${row.channel}`).join(", ")}`;
 }

@@ -3,7 +3,7 @@ import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
   DEV_OWNER, acquireLock, credsClaims, identityFromCreds,
-  mintLifecycleUid, newIdentity, provisionAgent, resolveService, writeSecretFileCreateOnly,
+  mintLifecycleUid, newIdentity, provisionAgent, resolveReadAcl, resolveService, writeSecretFileCreateOnly,
   type EpCapability, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
@@ -100,6 +100,8 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
     // start() and provisionAgent may affect broker state. The original intent is already durable;
     // any failure from here retains it and never issues another identity automatically.
     const creds = await withPluginChannelProvisioner({ space: selected.space, servers: selected.server, tls: selected.tlsRequired, auth }, "endpoint-caller-provisioner", async (prov, pluginChannelsEnabled) => {
+      try { resolveReadAcl(channels, channels, pluginChannelsEnabled); }
+      catch (error) { throw new CommandFailure("refused", "USAGE_INVALID", `the endpoint caller channels do not form a readable ACL in the space's current plugin routing mode: ${(error as Error).message}; no caller provisioning was submitted`, { target }); }
       submitted = true;
       return provisionAgent(prov, auth, identity, { lifecycleUid, capabilities: [], endpointCapabilities: scope.capabilities, allowSubscribe: channels, allowPublish: channels, subscribe: channels, pluginChannelsEnabled, ...(values["expires-in"] === undefined ? {} : { expiresInSeconds: Number(values["expires-in"]) }) });
     }, { timeoutMs: 5000, observed: (confirmed) => { closeConfirmed = confirmed; } });
@@ -116,6 +118,7 @@ export async function mintEndpointCaller(args: ParsedArgs): Promise<void> {
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("plugin-channel-state-unavailable:"))
       throw new CommandFailure("partial", "OPERATION_PARTIAL", `${error.message}; no caller credential or broker footprint was minted`, { target, changed, remedy: "repair the protected plugin channel state, then inspect and remove the retained issuance intent before retrying" });
+    if (!submitted && isCommandFailure(error)) throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target, changed, remedy: "inspect and remove the retained issuance intent, then retry with valid channels" });
     if (!intentAttempted && !submitted && isCommandFailure(error)) throw error;
     if (!intentAttempted && !submitted) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "caller authority, contract or private output preparation did not complete; no standalone caller footprint was submitted", { target });
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", submitted ? "the original native caller provisioning or private publication did not confirm its outcome; the intent and any footprint/output were retained, without replay" : intentWritten ? "the original local issuance intent was written; no caller provisioning was submitted and the intent was retained" : "the original local issuance intent publication was not confirmed; no caller provisioning was submitted and the possible intent was retained", { target, changed, remedy: "inspect the original intent, identity/lifecycle and private output; do not infer no effect from an absent credential file" });
