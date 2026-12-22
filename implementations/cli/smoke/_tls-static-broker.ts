@@ -22,7 +22,7 @@ export async function startTlsStaticBroker(auth: SpaceAuth, channels: readonly s
   const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
   const certFile = join(dir, "server.pem"), keyFile = join(dir, "server.key");
   const minted = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-keyout", keyFile, "-out", certFile], { encoding: "utf8" });
+    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyFile, "-out", certFile], { encoding: "utf8" });
   if (minted.status !== 0) throw new Error(`openssl could not mint the TLS fixture certificate: ${minted.stderr}`);
   const port = await freePort();
   const config = join(dir, "server.conf"), storeDir = join(dir, "js");
@@ -35,8 +35,8 @@ export async function startTlsStaticBroker(auth: SpaceAuth, channels: readonly s
     for (let i = 0; i < 50 && child.exitCode === null && !(await listenerUp(port)); i++) await wait(100);
     if (child.exitCode !== null || !(await listenerUp(port))) throw new Error("the TLS fixture broker did not start for provisioning");
     const provisioner = await mintCreds(auth, newIdentity(), "provisioner", { pluginChannelsEnabled: true });
-    await setupSpaceStreams({ servers: `nats://localhost:${port}`, space: auth.space, creds: provisioner, pluginChannels: true });
-    await seedChannelRegistry({ servers: `nats://localhost:${port}`, space: auth.space, tls: false, creds: provisioner,
+    await setupSpaceStreams({ servers: `nats://127.0.0.1:${port}`, space: auth.space, creds: provisioner, pluginChannels: true });
+    await seedChannelRegistry({ servers: `nats://127.0.0.1:${port}`, space: auth.space, tls: false, creds: provisioner,
       file: { channels: Object.fromEntries(channels.map((channel) => [channel, {}])) as Record<string, ChannelConfig> } });
     await killAndAwaitExit(child);
     release();
@@ -47,7 +47,7 @@ export async function startTlsStaticBroker(auth: SpaceAuth, channels: readonly s
     for (let i = 0; i < 50 && child.exitCode === null && !(await listenerUp(port)); i++) await wait(100);
     if (child.exitCode !== null || !(await listenerUp(port))) throw new Error("the TLS fixture broker did not restart with TLS");
     return {
-      server: `nats://localhost:${port}`,
+      server: `nats://127.0.0.1:${port}`,
       caFile: certFile,
       close: async () => {
         try { await killAndAwaitExit(child); }
