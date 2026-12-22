@@ -216,18 +216,20 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const channel = "ext.demo.issue", control = "general";
     const aId = newIdentity(), bId = newIdentity();
     const aCreds = await mintCreds(auth, aId, "agent", {
-      lifecycleUid: mintLifecycleUid(), allowPublish: [channel, control], allowSubscribe: [channel, control],
+      lifecycleUid: mintLifecycleUid(), allowPublish: ["ext", channel, control], allowSubscribe: ["ext", channel, control],
     });
     const bCreds = await mintCreds(auth, bId, "agent", {
-      lifecycleUid: mintLifecycleUid(), allowPublish: [channel, control], allowSubscribe: [channel, control],
+      lifecycleUid: mintLifecycleUid(), allowPublish: ["ext", channel, control], allowSubscribe: ["ext", channel, control],
     });
     const a = await dial(servers, aCreds, aId.id), b = await dial(servers, bCreds, bId.id);
     clients.push(a, b);
     const aEvents = watchConnection(a), bEvents = watchConnection(b);
     const aPluginSubject = chatSubject(space, "local", aId.id, channel);
+    const aBareSubject = chatSubject(space, "local", aId.id, "ext");
     const aControlSubject = chatSubject(space, "local", aId.id, control);
-    const pluginAtB: string[] = [], controlAtB: string[] = [];
+    const pluginAtB: string[] = [], bareAtB: string[] = [], controlAtB: string[] = [];
     b.subscribe(aPluginSubject, { callback: (_error, message) => { pluginAtB.push(message.string()); } });
+    b.subscribe(aBareSubject, { callback: (_error, message) => { bareAtB.push(message.string()); } });
     b.subscribe(aControlSubject, { callback: (_error, message) => { controlAtB.push(message.string()); } });
     await b.flush();
 
@@ -261,6 +263,27 @@ async function runResolver(kind: ResolverKind): Promise<void> {
       const inForce = effect.messages === 0 && effect.chatDelta === 0;
       if (!effective && inForce) effective = form;
       obs(`${kind}.mapping_form_${form.name}`, { mappings: form.mappings, push, effect, inForce });
+      if (form.name === "b") {
+        const bare = await publishObservation({ publisher: a, observer: aEvents, subject: aBareSubject,
+          chatReader, space, received: bareAtB, waitMs: 2000 });
+        obs(`${kind}.mapping_form_b_bare_existing`, bare);
+        if (bare.messages !== 0 || bare.chatDelta !== 0) {
+          await nextSecond();
+          const exactBareMappings: Mapping = { [aBareSubject]: [{ subject: `${documentedRoot}.bare` }] };
+          const exactPush = await pushAccountClaim(systemNc, {
+            accountJwt: await mappedClaim(broker, auth, exactBareMappings), expectedServerIds: [serverId], maxWaitMs: 3000,
+          });
+          const exactBare = await publishObservation({ publisher: a, observer: aEvents, subject: aBareSubject,
+            chatReader, space, received: bareAtB, waitMs: 2000 });
+          obs(`${kind}.mapping_form_b_bare_exact`, { mappings: exactBareMappings, push: exactPush, effect: exactBare });
+          await nextSecond();
+          await pushAccountClaim(systemNc, {
+            accountJwt: await mappedClaim(broker, auth, form.mappings), expectedServerIds: [serverId], maxWaitMs: 3000,
+          });
+        } else {
+          obs(`${kind}.mapping_form_b_bare_exact`, "not tried; wildcard-source bare rule was effective");
+        }
+      }
       obs(`${kind}.mapping_form_${form.name}.served_claim`, await servedClaim());
       const logAfter = await readFile(brokerLogFile, "utf8").catch(() => "");
       const diagnostics = logAfter.slice(logBefore.length).split("\n")
@@ -308,6 +331,9 @@ async function runResolver(kind: ResolverKind): Promise<void> {
       chatReader, space, received: pluginAtB, waitMs: 2000 });
     obs(`${kind}.fresh_old_shape`, { credential: "fresh connection using A's old-shape credential",
       ...fresh, cMessages: pluginAtC.length - beforeC });
+    const freshBare = await publishObservation({ publisher: c, observer: cEvents, subject: aBareSubject,
+      chatReader, space, received: bareAtB, waitMs: 2000 });
+    obs(`${kind}.fresh_old_shape_bare`, { credential: "fresh connection using A's old-shape credential", ...freshBare });
 
     const revocationLogs: string[] = [];
     const revocationStore = new MemoryStore();
