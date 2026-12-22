@@ -1,5 +1,11 @@
 # @cotal-ai/connector-core
 
+## 0.219.1
+
+### Patch Changes
+
+- c2fdbad: Show a managed seat's launching Manager in the roster and explain how to start a helper on another computer when `cotal_spawn` refuses the target.
+
 ## 0.219.0
 
 ### Patch Changes
