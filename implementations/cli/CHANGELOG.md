@@ -1,5 +1,21 @@
 # @cotal-ai/cli
 
+## 0.219.1
+
+### Patch Changes
+
+- d794ac6: Make full backups work while plugin channels are switched on. They include the plugin history and its delivery checkpoint. Registry-only backups are refused unless both switch records read as off, and restoring plugin history remains unsupported.
+- d794ac6: Let `history clear` and `clean history` run while plugin channels are switched on. They purge ordinary chat and keep plugin channel history.
+- d794ac6: Let `history limit` change limits while plugin channels are switched on. The limits of plugin channel posts stay as they are, and reading limits in that state is refused by name.
+- d794ac6: Say why a restore is refused over plugin channels. This covers a backup carrying plugin history, on a space with authentication a preserved store with plugin channels switched on, and a restored store whose server record is on or whose client record is not absent or off. All answer `UNSUPPORTED`. This includes a full restore that was accepted before: one whose restored server record is not on while its client record is on, malformed or deleted is now refused, with reason `plugin-channels-restore-artifact`. `@cotal-ai/core` now exports `readPluginChannelRouteProjection`.
+- d794ac6: Let `space delete` remove a space while plugin channels are switched on. It deletes the plugin channel history with the other streams, and in static mode an unreadable plugin channel record now refuses with its cause.
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+  - @cotal-ai/core@0.219.1
+  - @cotal-ai/owner-session@0.219.1
+  - @cotal-ai/workspace@0.219.1
+  - @cotal-ai/seat@0.219.1
+
 ## 0.219.0
 
 ### Patch Changes

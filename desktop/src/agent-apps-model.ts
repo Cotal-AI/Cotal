@@ -17,7 +17,10 @@ export interface AgentApp {
 }
 /** What the person started on one row, and how it went. */
 export type Activity =
-  | { kind: "installing" | "signing-in" | "setting-up"; line?: string; url?: string; attempt?: number }
+  | { kind: "installing" | "setting-up"; line?: string; url?: string; attempt?: number }
+  /** `service` is the attempt the background service named on the sign-in's first frame, which a cancel names; `cancelling` is
+   *  set once a cancel for it has been sent. */
+  | { kind: "signing-in"; line?: string; url?: string; attempt?: number; service?: string; cancelling?: true }
   | { kind: "updating"; line?: string; attempt?: number }
   | { kind: "replace-required"; folder?: string }
   | { kind: "updated" }
@@ -65,6 +68,8 @@ export interface RowView {
   status: string;
   line?: string;
   action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "check-again" | "open-page" | "open-codex-folder" | "open-chats" | "set-up-chats"; label: string; primary?: boolean };
+  /** A service sign-in the person can cancel: shown beside `action`, in the same place while the sign-in waits. */
+  cancel?: true;
   detail?: string;
 }
 
@@ -73,7 +78,7 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
   if (activity?.kind === "updating") return { tone: "busy", status: codexUpdateStatus(activity.line), ...(activity.line ? { line: activity.line } : {}) };
   if (activity?.kind === "setting-up") return { tone: "busy", status: "Setting up chats…", line: activity.line ?? "Setting up chats…" };
-  if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
+  if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}), ...(activity.service ? { cancel: true } : {}) };
   if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", line: activity.folder, action: { kind: "update", label: "Update Codex" } };
   if (activity?.kind === "opening-recovery") return { tone: "busy", status: "Opening Windows…", line: activity.folder };
   if (activity?.kind === "update-failed") {

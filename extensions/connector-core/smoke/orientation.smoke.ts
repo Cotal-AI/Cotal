@@ -92,6 +92,19 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.ok(open.map((s) => s.name).includes("cotal_run"), "open mode ⇒ cotal_run shown");
 }
 
+// A Manager on the roster is not necessarily a target for this seat.
+{
+  const launcher = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const agent = agentStub({ roster: [presence("local.one", "one"), presence("local.two", "two")] });
+  const userAuth = { bearerCmd: ["not-executed"], sentinelCreds: "sentinel", owner: "u_x", actor: "caller" };
+  const roster = async (c: AgentConfig) => (await cotalToolSpecs(c).find(s => s.name === "cotal_roster")!.run(agent, c, {})).text;
+  const bound = await roster(cfg({ userAuth, managerInstanceId: launcher, capabilities: ["spawn"] }));
+  assert.ok(bound.includes(`cotal_spawn can only use the launching Manager (${launcher})`), bound);
+  assert.match(bound, /one — idle[\s\S]*two — idle/);
+  assert.doesNotMatch(await roster(cfg({ userAuth, capabilities: ["spawn"] })), /launching Manager/);
+  assert.doesNotMatch(await roster(cfg({ userAuth, managerInstanceId: launcher, capabilities: ["run"] })), /cotal_spawn/);
+}
+
 // 4b — a stuck presence writer makes orientation and roster say the view is not live.
 {
   const failure = {
@@ -520,6 +533,57 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.deepEqual(configFromEnv({ ...base, COTAL_AGENT_FILE: file }).endpoints, [{ endpoint: "com.example.orders", commands: ["refund"] }], "a hand-driven session with no variable reads the file");
   assert.throws(() => configFromEnv({ ...base, COTAL_ENDPOINTS: "" }), /COTAL_ENDPOINTS: expected the JSON list the launcher writes/);
   assert.throws(() => configFromEnv({ ...base, COTAL_ENDPOINTS: "null" }), /COTAL_ENDPOINTS: expected the JSON list the launcher writes/);
+}
+
+// The roster's placement line is about the Manager that launched a seat. A personal connection that
+// holds a participation lease has a Manager id and no launcher; a managed seat keeps its launcher
+// whether or not presence has a row.
+{
+  const manager = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const lifecycleUid = "llllllllllllllllllllllllll";
+  const userAuth = { bearerCmd: ["not-executed"], sentinelCreds: "sentinel", owner: "u_x", actor: "caller" };
+  // A real MeshAgent. With `rows`, its endpoint answers only its identity and the presence read;
+  // without, it keeps its own endpoint, never started, so the read fails and nothing is last known.
+  const seat = (over: Partial<AgentConfig>, rows?: unknown[]) => {
+    const config = cfg({ userAuth, lifecycleUid, capabilities: ["spawn"], ...over });
+    const agent = new MeshAgent(config);
+    if (rows) (agent as unknown as { ep: unknown }).ep = {
+      card: { id: "u_x.caller", name: config.name },
+      principal: { owner: "u_x", actor: "caller" },
+      readPresence: async () => rows,
+    };
+    const roster = async () => {
+      (agent as unknown as { _connected: boolean })._connected = true;
+      return (await cotalToolSpecs(config).find((s) => s.name === "cotal_roster")!.run(agent, config, {})).text;
+    };
+    return { agent, config, roster };
+  };
+
+  const participant = seat({ turnRelay: false, capabilities: ["spawn", "run"] }, [presence("local.one", "one")]);
+  participant.agent.authorizeNativeTurnParticipation({
+    owner: "u_x", actor: "caller", lifecycleUid, name: participant.config.name,
+    managerInstanceId: manager, expiresAt: Date.now() + 60_000,
+  });
+  const participantPlacement = (await participant.roster()).split("\n").find((line) => line.includes("Manager")) ?? "none";
+  console.log(`participant roster placement line: ${participantPlacement}`);
+
+  const emptyRoster = await seat({ managerInstanceId: manager }, []).roster();
+  console.log(`managed seat, empty roster: ${JSON.stringify(emptyRoster)}`);
+  assert.match(emptyRoster, /^No one is present in "demo" yet\./);
+
+  const failedRead = await seat({ managerInstanceId: manager }).roster();
+  console.log(`managed seat, failed read with nothing last known: ${JSON.stringify(failedRead)}`);
+  assert.match(failedRead, /the presence read failed \(endpoint not started\)[\s\S]*No last-known rows are available, so current presence in "demo" is unknown\./);
+  assert.doesNotMatch(failedRead, /No one is present/);
+
+  assert.deepEqual(
+    {
+      participantPlacement,
+      emptyRosterNamesLauncher: emptyRoster.includes(`launching Manager (${manager})`),
+      failedReadNamesLauncher: failedRead.includes(`launching Manager (${manager})`),
+    },
+    { participantPlacement: "none", emptyRosterNamesLauncher: true, failedReadNamesLauncher: true },
+  );
 }
 
 console.log("✓ orientation smoke passed");

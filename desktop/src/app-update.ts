@@ -85,6 +85,9 @@ const LINUX_FAILURE_REASONS = new Set<string>([
   "locked",
   "interrupted",
   "unreadable-result",
+  "lock-wait",
+  "stopped",
+  "check-incomplete",
 ]);
 const LINUX_POLICIES = new Set<string>(["on", "off", "unknown"]);
 const LINUX_SCHEDULES = new Set<string>(["scheduled", "not-scheduled", "unread"]);
@@ -105,6 +108,11 @@ const LINUX_FAILURE_SENTENCES: Record<string, string> = {
   locked: LINUX_UNCONFIRMED_FINISH,
   interrupted: LINUX_UNCONFIRMED_FINISH,
   "unreadable-result": "Cotal couldn’t check the updater.",
+  // A run that recorded its own end before stage install: its lock wait ran out, or it stopped. A check that did either is
+  // check-incomplete.
+  "lock-wait": "The update didn’t start: the updater’s lock stayed held.",
+  stopped: "The update stopped before installing. It didn’t change the installed Cotal.",
+  "check-incomplete": "Cotal couldn’t check for updates.",
   // The app's own state for a view it refused at the boundary: never a native reason (it is not in LINUX_FAILURE_REASONS), so it
   // says nothing about the updater's record and offers no administrator install. The words are the unreadable result's.
   "rejected-view": "Cotal couldn’t check the updater.",

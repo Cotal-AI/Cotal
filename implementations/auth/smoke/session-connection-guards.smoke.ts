@@ -1,10 +1,10 @@
 import "./_session-build-freshness.js";
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
 import { Kvm } from "@nats-io/kv";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { connect } from "@nats-io/transport-node";
+import { connect, credsAuthenticator, tokenAuthenticator } from "@nats-io/transport-node";
 import { emitSentinel, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { EP_AUTH_MARKER_TTL_MS, epAuthBucket, sessionsBucket, sessionLedgerKey, mintSessionId, mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, standaloneConnectOpts } from "@cotal-ai/core";
 import { recordSessionConnection, reconcileSessionConnections } from "../src/session-connections.js";
@@ -17,6 +17,17 @@ import { executeEviction } from "../../delivery/src/evict-exec.js";
 import { authDir, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import * as core from "@cotal-ai/core";
 import type { NativeIssuance } from "../src/native-issuance.js";
+import { listConnectionRecords, recordConnection } from "../src/connection-records.js";
+import { bindNativeServiceName } from "../src/native-service-name.js";
+import { acquirePlaneClaim } from "../src/plane-claim.js";
+import { openServiceCustodyHost, runServiceBootstrap, sealServiceBootstrapIntent } from "../src/service-custody.js";
+import type { ValidatedUserToken } from "../src/token.js";
+import { deriveOwnerForIdpSubject } from "../src/derive.js";
+import { grantManagedActor, newActorToken } from "../src/ledger.js";
+import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
+import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
+import { cutPluginChannelConnections } from "../src/plugin-channel-cut.js";
+import { loadOwnerSecret } from "../src/store.js";
 
 let passed = 0, failed = 0;
 const check = (name: string, ok: boolean) => { if (ok) { passed++; console.log(`PASS ${name}`); } else { failed++; console.error(`FAIL ${name}`); } };
@@ -412,6 +423,228 @@ try {
     await closing;
     check("G16 auth close reaches session abort and awaits that held pass", awaited && closed);
   } finally { release?.(); streamsPrototype.getMessage = getMessage; AbortController.prototype.abort = abort; await host?.close(); }
+  // The plugin channel cut, on connections the auth service's callout admits and records.
+  const cutHost = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, connectLimits: { actorPerMinute: 2000, ownerPerMinute: 4000 } });
+  try {
+    type Socket = Awaited<ReturnType<typeof connect>>;
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))!, "https://idp.invalid", "cut-human");
+    const seat = async (actor: string) => {
+      const { actorToken, tokenHash } = newActorToken();
+      grantManagedActor(a.stateDir, { custody: { kind: "foreground" }, owner, actor, scope: [], allowSubscribe: ["general"], allowPublish: ["general"], tokenHash, lifecycleUid: mintLifecycleUid() });
+      const res = await fetch(`${cutHost.url}/exchange`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${cutHost.cap}` }, body: JSON.stringify({ owner, actor, actorToken }) });
+      const { token } = await res.json() as { token?: string };
+      if (!token) throw new Error(`cut cells: the exchange for ${actor} answered ${res.status}`);
+      const dial = async () => {
+        const nonce = `ibx${randomUUID().replace(/-/g, "")}`;
+        const nc = await connect({ servers: fx.servers, authenticator: [credsAuthenticator(enc(a.sentinelCreds)), tokenAuthenticator(token)], name: nonce, inboxPrefix: `_INBOX_${nonce}`, reconnect: false, timeout: 15_000 });
+        sockets.push(nc);
+        return nc;
+      };
+      return { principal: `${owner}.${actor}`, dial };
+    };
+    const pairOf = (nc: Socket): core.KickTarget => ({ serverId: nc.info!.server_id!, cid: nc.info!.client_id! });
+    const recorded = async () => { let n = 0; for await (const _ of await kv.keys("conn.>")) n++; return n; };
+    const gone = async (...ncs: Socket[]) => {
+      const deadline = performance.now() + 5_000;
+      while (ncs.some((nc) => !nc.isClosed()) && performance.now() < deadline) await wait(25);
+      return ncs.every((nc) => nc.isClosed());
+    };
+    const works = async (nc: Socket) => { try { await nc.flush(); return !nc.isClosed(); } catch { return false; } };
+    const observer = await connect({ servers: fx.servers, authenticator: credsAuthenticator(enc(await core.mintMembershipObserverCreds(a.auth, newIdentity()))), inboxPrefix: core.MEMBERSHIP_INBOX_PREFIX, reconnect: false });
+    sockets.push(observer);
+    const planeNames = ["auth-mint", "auth-barrier", "auth-reader", "auth-scan", "records-scan", "remote-manager-issuer"].map((role) => `cotal:${role}:${a.space}`);
+    const planeConnections = async () => {
+      const reply = await observer.request(core.connzRequestSubject(a.accountPublicKey), enc(JSON.stringify({ auth: true, limit: 1024 })), { timeout: 3000 });
+      const listed = reply.json<{ data?: { connections?: Array<{ cid: number; name?: string }> } }>().data?.connections ?? [];
+      return listed.filter((c) => planeNames.includes(c.name ?? "")).map((c) => `${c.name} ${c.cid}`);
+    };
+    const registry = await openLifecycleRegistry(admin.nc, a.space, makeLedgerScannerOverConnection(admin.nc, a.space));
+    // The bound is the one read of the whole auth bucket's last message.
+    let onBound = () => {};
+    const streams = registryStores(registry).jsm.streams, leaderRead = streams.getMessage.bind(streams);
+    streams.getMessage = (stream, query) => {
+      if ((query as { last_by_subj?: string }).last_by_subj === `$KV.${epAuthBucket(a.space)}.>`) onBound();
+      return leaderRead(stream, query);
+    };
+    // The two timing values and the clock are this fixture's own, not product defaults.
+    const responseDeadlineMs = 1_500, brokerClockToleranceMs = 500;
+    const releaseWindow = responseDeadlineMs + 2_000 + brokerClockToleranceMs;
+    let clock = 0;
+    type Hooks = { during?: () => Promise<void>; onList?: (evictions: number) => Promise<void>; narrowed?: string };
+    type Timing = { responseDeadlineMs?: number; brokerClockToleranceMs?: number };
+    const run = ({ during, onList, narrowed }: Hooks = {}, timing: Timing = {}) => {
+      let toNarrow = narrowed;
+      const events: Array<{ name: "bound" | "list" | "evict"; at: number; principal?: string; pairs?: number }> = [];
+      const lines: string[] = [], sleeps: number[] = [];
+      const note = (name: "bound" | "list" | "evict", extra: { principal?: string; pairs?: number } = {}) => { events.push({ name, at: clock, ...extra }); };
+      onBound = () => note("bound");
+      const done = cutPluginChannelConnections({
+        space: a.space, registry, log: (line) => lines.push(line),
+        ...({ responseDeadlineMs, brokerClockToleranceMs, ...timing } as Required<Timing>),
+        sleep: async (ms) => { sleeps.push(ms); clock += ms; await during?.(); },
+        listRecords: async (...args) => { note("list"); await onList?.(events.filter((e) => e.name === "evict").length); return listConnectionRecords(...args); },
+        evict: async (principal, connections) => {
+          note("evict", { principal, pairs: connections!.length });
+          if (principal !== toNarrow) return evict(principal, connections);
+          toNarrow = undefined;
+          return evict(principal, connections!.slice(1));
+        },
+      });
+      return { done, events, lines, sleeps };
+    };
+    const left = (result: Awaited<ReturnType<typeof cutPluginChannelConnections>>) => result.unverified.flatMap((group) => group.connections);
+
+    const one = await seat("cut_one");
+    const first = await one.dial();
+    const openBefore = await works(first) && await recorded() === 1;
+    const planeBefore = await planeConnections();
+    const acknowledgedAt = clock;
+    const single = run();
+    const singleResult = await single.done;
+    const firstGone = await gone(first);
+    const requestsSent = single.events.filter((e) => e.name === "evict");
+    check("C1 a recorded connection admitted before the bound is cut and verified gone: cut 1, unverified empty, one request and one verifying request",
+      openBefore && singleResult.cut === 1 && singleResult.unverified.length === 0 && firstGone && requestsSent.map((e) => e.pairs).join() === "1,1");
+    const planeAfter = await planeConnections();
+    check("C3 the auth service's own standing connections keep their broker ids across the cut that closed C1's connection",
+      planeBefore.length === planeNames.length && planeBefore.every((c) => planeAfter.includes(c)) && firstGone);
+    check("C6 one wait of the response deadline, 2 s and the broker clock tolerance comes before the bound, and the verifying request starts no earlier than that after the acknowledgement",
+      single.sleeps.join() === String(releaseWindow) && /^bound,(list,)+evict,(list,)+evict$/.test(single.events.map((e) => e.name).join()) &&
+      single.events.every((e) => e.at >= acknowledgedAt + releaseWindow) && requestsSent[1]!.at >= acknowledgedAt + responseDeadlineMs + 2_000 + brokerClockToleranceMs);
+    let refusals = 0, touched = 0;
+    const refuses = async (timing: Timing, reason: string) => {
+      const refused = run({}, timing);
+      try { await refused.done; } catch (e) { if ((e as Error).message.includes(reason)) refusals++; }
+      touched += refused.events.length + refused.sleeps.length;
+    };
+    for (const value of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY])
+      await refuses({ responseDeadlineMs: value }, "responseDeadlineMs must be a positive finite number");
+    for (const value of [undefined, -1, Number.NaN, Number.POSITIVE_INFINITY])
+      await refuses({ brokerClockToleranceMs: value }, "brokerClockToleranceMs must be a finite number of milliseconds, zero or more");
+    await refuses({ responseDeadlineMs: 2 ** 31 }, "longer than a timer can wait");
+    check("C10 with the response deadline unset, zero or unusable, or the clock tolerance unset or unusable, the call is refused by name before it waits, reads or sends a request",
+      refusals === 10 && touched === 0 && requestsSent.length === 2);
+    const exact = run({}, { brokerClockToleranceMs: 0 });
+    const exactResult = await exact.done;
+    check("C10 a zero clock tolerance is accepted: one wait of the response deadline and 2 s, then the same reads and requests as with a tolerance",
+      exact.sleeps.join() === String(responseDeadlineMs + 2_000) && single.sleeps.join() === String(responseDeadlineMs + 2_000 + brokerClockToleranceMs) &&
+      /^bound,(list,)+evict,(list,)+evict$/.test(exact.events.map((e) => e.name).join()) && exactResult.cut === 1 && exactResult.unverified.length === 0);
+
+    const two = await seat("cut_two");
+    const before = await two.dial();
+    let after: Socket | undefined, inWindow: Socket | undefined, atBound = -1;
+    const windowed = run({
+      during: async () => { inWindow = await two.dial(); },
+      onList: async () => {
+        if (atBound >= 0) return;
+        atBound = await recorded();
+        after = await two.dial();
+      },
+    });
+    const windowedResult = await windowed.done;
+    const bothGone = inWindow !== undefined && await gone(before, inWindow);
+    check("C2 a connection recorded after the bound is not cut and still works, while the earlier ones of the same run are cut",
+      atBound === 3 && windowedResult.cut === 3 && windowedResult.unverified.length === 0 && bothGone && after !== undefined && await works(after));
+    check("C7 a connection admitted after the call and inside the release window is cut", inWindow !== undefined && inWindow.isClosed() && windowedResult.unverified.length === 0);
+
+    const many = await seat("cut_many");
+    const bulk: Socket[] = [];
+    while (bulk.length < 257) bulk.push(...await Promise.all(Array.from({ length: Math.min(4, 257 - bulk.length) }, () => many.dial())));
+    const bulkPairs = bulk.map(pairOf);
+    const total = await recorded();
+    const large = run();
+    const largeResult = await large.done;
+    const sizes = large.events.filter((e) => e.principal === many.principal).map((e) => e.pairs!);
+    const oversized = await evict(many.principal, bulkPairs.slice(0, Math.max(...sizes) + 1));
+    check("C4 257 pairs of one principal go out as 256 and 1, every recorded pair is accounted for, and the daemon refuses one more than the group",
+      total === 261 && largeResult.cut === total && largeResult.unverified.length === 0 && sizes.join() === "256,1,256,1" &&
+      await gone(...bulk) && !oversized.verifiedGone && /send 1 to 256 exact serverId/.test(oversized.note ?? ""));
+
+    const survivor = await (await seat("cut_five")).dial();
+    const survivorPair = pairOf(survivor);
+    await delivery!.close(); delivery = undefined;
+    const held = await recorded();
+    const down = run();
+    const downResult = await down.done;
+    check("C5 with no delivery daemon every recorded pair comes back unverified, nothing is counted cut and the call does not throw",
+      downResult.cut === 0 && left(downResult).length === held && left(downResult).some((p) => p.serverId === survivorPair.serverId && p.cid === survivorPair.cid) &&
+      downResult.unverified.every((group) => group.reply?.verifiedGone === false) && await works(survivor));
+    delivery = await startDeliveryService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity });
+    const up = run();
+    const upResult = await up.done;
+    check("C5 control: with the daemon answering, the same call returns an empty unverified list and closes the connection",
+      upResult.unverified.length === 0 && upResult.cut === held && await gone(survivor));
+
+    const unread = await (await seat("cut_six")).dial();
+    const unreadPair = pairOf(unread);
+    const failing = run({ onList: async (evictions) => { if (evictions > 0) throw new Error("fixture: records unreadable"); } });
+    const failingResult = await failing.done;
+    const sent = failing.events.filter((e) => e.name === "evict");
+    check("C8 when the records cannot be read again every pair is unverified: the bound, the lists and the first requests come before the failing read, and no request follows it",
+      /^bound,(list,)+(evict,)+list$/.test(failing.events.map((e) => e.name).join()) && failingResult.cut === 0 &&
+      failingResult.unverified.length === sent.length && left(failingResult).length === sent.reduce((n, e) => n + e.pairs!, 0) &&
+      left(failingResult).some((p) => p.serverId === unreadPair.serverId && p.cid === unreadPair.cid) &&
+      failingResult.unverified.every((group) => group.reply === undefined) && failing.lines.some((line) => line.includes("could not be read again")));
+
+    const late = await seat("cut_seven");
+    const pair = [await late.dial(), await late.dial()];
+    const all = await recorded();
+    const caught = run({ narrowed: late.principal });
+    const caughtResult = await caught.done;
+    const [group] = caughtResult.unverified;
+    check("C9 a verifying request that kicks one pair of a group leaves the whole group unverified with its counts and counts neither pair as cut",
+      caughtResult.cut === all - 2 && caughtResult.unverified.length === 1 && group?.principal === late.principal && group.connections.length === 2 &&
+      group.reply?.kicked === 1 && group.reply.remaining === 0 && await gone(...pair));
+
+    let rowKey = "";
+    for await (const key of await kv.keys("cred.>")) rowKey ||= key;
+    const stored = (await kv.get(rowKey))!.value;
+    await kv.put(rowKey, JSON.stringify({ ...JSON.parse(new TextDecoder().decode(stored)), serviceCustody: null }));
+    const marked = run();
+    let thrown = "";
+    try { await marked.done; } catch (e) { thrown = (e as Error).message; }
+    await kv.put(rowKey, stored);
+    const restored = await run().done;
+    check("C11 an ordinary lifecycle's row carrying a custody mark makes the call throw, naming the row, with no request sent; with the row restored the same call verifies every pair",
+      thrown.includes(rowKey) && thrown.includes("has no service reservation") && marked.events.filter((e) => e.name === "evict").length === 0 &&
+      restored.unverified.length === 0 && restored.cut > 0);
+
+    // A service root from the shipped custody writer. The writer needs the plane claim, which the auth
+    // service releases on close. The connection is made with minted credentials, not admitted by the
+    // service callout, and its record is written with `recordConnection`, the call that callout makes.
+    await cutHost.close();
+    const accountPublicKey = a.accountPublicKey, endpoint = "org.example.cut";
+    const instanceId = mintLifecycleUid(), lifecycleUid = mintLifecycleUid();
+    const actor = core.serviceEndpointActor({ accountPublicKey, space: a.space, owner, endpoint, instanceId });
+    const reservation: core.ServiceUidCustodyV1 = {
+      v: 1, kind: "native-service-uid", native: { accountPublicKey, space: a.space, lifecycleUid },
+      assignment: { owner, actor, endpoint, instanceId, duty: "serve" },
+      creation: { operationId: mintLifecycleUid(), requestDigest: core.contractDigest({ fixture: "cut", lifecycleUid }) },
+    };
+    await bindNativeServiceName(registry, { accountPublicKey, space: a.space }, {
+      v: 1, kind: "service-endpoint-host", requestId: "c".repeat(32), operation: "name-bind",
+      granter: { kind: "operator", auditId: "fixture-verified-claim" },
+      input: { endpoint, owner, expectedRevision: 0, claimReference: "fixture-namespace-claim" },
+    });
+    const tuple = (n: number) => ({ serverId: `NFIXTURE${n}`, cid: n, userNkey: `U${String.fromCharCode(64 + n).repeat(55)}` });
+    const hold = await acquirePlaneClaim({ nc: admin.nc, space: a.space, ledger: tuple(1), records: tuple(2), oracle: async () => { throw new Error("fixture: the auth service did not release the plane claim"); }, log: () => {} });
+    const custody = openServiceCustodyHost({ registry, hold, accountPublicKey }).host;
+    const booted = await runServiceBootstrap(sealServiceBootstrapIntent(custody, { reservation, notAfterMs: Date.now() + 60_000 }));
+    await hold.release();
+    if (booted.kind !== "active") throw new Error(`cut cells: the service bootstrap answered ${JSON.stringify(booted)}`);
+    const identity = newIdentity();
+    const service = await connect({ servers: fx.servers, authenticator: credsAuthenticator(enc(await mintCreds(a.auth, identity, "agent", { principal: { owner, actor }, lifecycleUid }))), inboxPrefix: `_INBOX_${identity.id}`, reconnect: false });
+    sockets.push(service);
+    await recordConnection(registryStores(registry).authKv, { space: a.space, token: { space: a.space, act: { lifecycleUid, credentialId: booted.root.credentialId } } as ValidatedUserToken, connection: pairOf(service), exp: Math.floor(Date.now() / 1000) + 60 });
+    const stamped = (await kv.get(`cred.${lifecycleUid}.${booted.root.credentialId}`))!.json<{ serviceCustody?: unknown }>().serviceCustody !== undefined;
+    const liveBefore = await works(service), serviceRecorded = await recorded();
+    const hosted = run();
+    const hostedResult = await hosted.done;
+    check("C12 the recorded connection of a service root the custody writer wrote is cut: its principal is asked for, it closes and every record is counted",
+      stamped && liveBefore && hosted.events.some((e) => e.principal === `${owner}.${actor}` && e.pairs === 1) &&
+      hostedResult.unverified.length === 0 && hostedResult.cut === serviceRecorded && await gone(service));
+  } finally { await cutHost.close(); }
 } finally {
   for (const nc of sockets) await nc.close();
   await delivery?.close(); await admin.close(); await fx.stopBroker();
