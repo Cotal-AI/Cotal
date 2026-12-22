@@ -20,17 +20,19 @@ import { DeliverPolicy, JetStreamApiError, jetstream, jetstreamManager } from "@
 import { Kvm } from "@nats-io/kv";
 import { CotalEndpoint, isReachable, createSpaceAuth, mintCreds, provisionAgent, mintLifecycleUid, serverConfig, newIdentity, setupSpaceStreams, principalKey, DEV_OWNER, membershipBucket, MEMBERSHIP_FEED_KEY, standaloneConnectOpts, dlvDurable, type MembershipChange } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
+import { openSigned } from "./_snapshot-ack.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { openChannelRegistry, readChannelRegistry } from "../src/channels.js";
 import type { ConnectionState } from "../src/endpoint-connection-state.js";
 import type { EndpointDurableBackstop } from "../src/endpoint-durable-backstop.js";
 import type { EndpointHistory } from "../src/endpoint-history.js";
 import { recordsBucket } from "../src/endpoint-records.js";
-import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../src/plugin-channel-projection.js";
-import { pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
+import { isPublishPermissionDenied } from "../src/endpoint-publish-denial.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY, readPluginChannelRouteProjection } from "../src/plugin-channel-projection.js";
+import { pluginChannelSpaceStateSubject, readPluginChannelSpaceAuthority } from "../src/plugin-channel-space-state.js";
 import { PLUGIN_CHANNEL_ROOT } from "../src/plugin-channel-route.js";
 import { CONTROL_DELIVERY, FANOUT_DURABLE, INBOX_READER_DURABLE, MENTION_NOTICE_KEY, chatStream, chatSubject, controlServiceSubject,
-  dlvStream, dmStream, inboxStream, membersBucket, pluginFanoutDurableConfig, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "../src/index.js";
+  dlvStream, dmStream, inboxStream, membersBucket, pluginFanoutDurableConfig, aclBucket, channelBucket, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "../src/index.js";
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { PLUGIN_MENTION_POINTER_KEY } from "../src/types.js";
 import { isConsumerNotFound, isStreamNotFound } from "../src/jetstream-missing.js";
@@ -489,12 +491,16 @@ async function checkStalePluginOnChat(fixture: Awaited<ReturnType<typeof startEn
   }
 }
 
-async function checkPluginProjection(space: string, provisioner: string, creds: string, lifecycleUid: string, viewerCreds: string, probeCreds: string): Promise<void> {
+async function checkPluginProjection(space: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, provisioner: string,
+  creds: string, lifecycleUid: string, viewerCreds: string, probeCreds: string): Promise<void> {
   const writer = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
   const key = PLUGIN_CHANNEL_PROJECTION_KEY;
-  const kv = await openChannelRegistry(writer, space);
   const legacyChannel = `${PLUGIN_CHANNEL_ROOT}.sample.replay`;
-  await kv.put(legacyChannel, JSON.stringify({ replay: false, replayWindow: "1h" }));
+  await (await openChannelRegistry(writer, space)).put(legacyChannel, JSON.stringify({ replay: false, replayWindow: "1h" }));
+  const recordWriter = await openSigned(SERVERS, auth, "projection_record_writer", {
+    pub: { allow: [`$KV.${channelBucket(space)}.${key}`] }, sub: { allow: ["_INBOX_projection_record_writer.>"] },
+  });
+  const kv = await openChannelRegistry(recordWriter, space);
   const opened: NatsConnection[] = [];
   const ready: { wire: NatsConnection | undefined; epoch: number | undefined; enabled: boolean }[] = [];
   const warnings: string[] = [];
@@ -621,6 +627,7 @@ async function checkPluginProjection(space: string, provisioner: string, creds: 
     await viewer.stop();
     await ep.stop();
     await writer.close();
+    await recordWriter.close();
   }
 }
 
@@ -1032,6 +1039,71 @@ async function checkConflictingPluginFanout() {
   } finally { await fixture.close(); }
 }
 
+async function connectShippedProvisioner({ servers, auth }: Awaited<ReturnType<typeof startEnabledPluginSpace>>) {
+  return connect({ servers, ...standaloneConnectOpts({
+    creds: await mintCreds(auth, newIdentity(), "provisioner", { pluginChannelsEnabled: true }), tls: false }) });
+}
+
+/** Needs a real nats-server 2.12 or newer. */
+async function checkPluginRecordWriters() {
+  const fixture = await startEnabledPluginSpace();
+  const { space, recordWriter } = fixture;
+  const serverRecord = pluginChannelSpaceStateSubject(space);
+  const clientRecord = `$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`;
+  const otherCard = `$KV.${channelBucket(space)}.record-writer-control`;
+  const refused = (nc: NatsConnection, subject: string, body: string) =>
+    jetstream(nc).publish(subject, body).then(() => false, isPublishPermissionDenied);
+  const acked = (nc: NatsConnection, subject: string, body: string) =>
+    jetstream(nc).publish(subject, body).then(() => true, () => false);
+  let provisioner: NatsConnection | undefined;
+  try {
+    const served = await readPluginChannelSpaceAuthority(await jetstreamManager(recordWriter, { checkAPI: false }), space);
+    const routed = await readPluginChannelRouteProjection(recordWriter, space);
+    check("the fixture leaves both plugin channel records on at one epoch, read from the leader",
+      served.state.enabled && routed.enabled && served.state.epoch === 1 && routed.epoch === 1, { served, routed });
+
+    await fixture.writeAuthority({ version: 1, enabled: false, epoch: 1 });
+    await jetstream(recordWriter).publish(clientRecord, JSON.stringify({ enabled: false, epoch: 1 }));
+    const servedOff = await readPluginChannelSpaceAuthority(await jetstreamManager(recordWriter, { checkAPI: false }), space);
+    const routedOff = await readPluginChannelRouteProjection(recordWriter, space);
+    check("control: the same two leader reads say off once both records are written off",
+      !servedOff.state.enabled && !routedOff.enabled && servedOff.state.epoch === 1 && routedOff.epoch === 1, { servedOff, routedOff });
+
+    // These two acknowledged writes also switch both records back on.
+    let own = 0, foreign = 0;
+    if (await acked(recordWriter, serverRecord, JSON.stringify(served.state))) own++;
+    if (await acked(recordWriter, clientRecord, JSON.stringify(routed))) own++;
+    for (const subject of [otherCard, `$KV.${recordsBucket(space)}.record-writer-control`])
+      if (await refused(recordWriter, subject, "{}")) foreign++;
+    check("the fixture's record writer is acknowledged on its 2 records and refused 1 other key in each bucket",
+      own === 2 && foreign === 2, { own, foreign });
+
+    provisioner = await connectShippedProvisioner(fixture);
+    const jsm = await jetstreamManager(provisioner);
+    const last = async (stream: string) => (await jsm.streams.info(stream)).state.last_seq;
+    // The provisioner writes no key of the records bucket, so its second control is a read-ACL key.
+    const writes = [
+      { stream: `KV_${channelBucket(space)}`, record: clientRecord, value: { enabled: false, epoch: 2 }, control: otherCard },
+      { stream: `KV_${recordsBucket(space)}`, record: serverRecord, value: { version: 1, enabled: false, epoch: 2 },
+        control: `$KV.${aclBucket(space)}.record-writer-control` },
+    ];
+    let refusals = 0, acknowledgements = 0;
+    const moved: number[] = [];
+    for (const { stream, record, value, control } of writes) {
+      const before = await last(stream);
+      if (await refused(provisioner, record, JSON.stringify(value))) refusals++;
+      moved.push(await last(stream) - before);
+      if (await acked(provisioner, control, "{}")) acknowledgements++;
+    }
+    check("a shipped provisioner is refused both plugin channel records, which do not move, and acknowledged on 2 other keys",
+      refusals === 2 && acknowledgements === 2 && moved.length === 2 && moved.every((n) => n === 0),
+      { refusals, acknowledgements, moved });
+  } finally {
+    await provisioner?.close();
+    await fixture.close();
+  }
+}
+
 async function checkLateDeliveryAuthority() {
   const fixture = await startEnabledPluginSpace();
   const { channel, endpoint, mintAgent, space } = fixture;
@@ -1128,8 +1200,9 @@ async function checkKnownOffDeliveryAuthority(space: string, auth: Awaited<Retur
   const writer = new CotalEndpoint({ space, servers: SERVERS, lifecycleUid: writerUid,
     creds: await mintCreds(auth, writerId, "agent", { lifecycleUid: writerUid, allowPublish: [chat, reserved] }),
     channels: [], consume: false, registerPresence: false, watchPresence: false, card: { name: "authority-writer", kind: "agent" } });
-  const authorityWriter = await connect({ servers: SERVERS, ...standaloneConnectOpts({
-    creds: await mintCreds(auth, newIdentity(), "provisioner", { initializePluginChannelState: true }), tls: false }) });
+  const authorityWriter = await openSigned(SERVERS, auth, "authority_record_writer", {
+    pub: { allow: [pluginChannelSpaceStateSubject(space)] }, sub: { allow: ["_INBOX_authority_record_writer.>"] },
+  });
   const warnings: Error[] = [];
   const recordWarning = (error: Error) => { warnings.push(error); };
   const refused = (error: unknown) => error instanceof Error && error.message === "readHistory: plugin channel authority is unavailable";
@@ -1577,7 +1650,7 @@ try {
   await daemon.releaseDeliveryLease(0, notReadyRev);
 
   await checkOpenBrokerShutdown(dir, space);
-  await checkPluginProjection(space, mgrCreds, aCreds, uidA,
+  await checkPluginProjection(space, auth, mgrCreds, aCreds, uidA,
     await mintCreds(auth, newIdentity(), "observer"), await mintCreds(auth, newIdentity(), "probe"));
   await checkKnownOffDeliveryAuthority(space, auth, mgr, daemon);
   await checkEnabledPluginDelivery();
@@ -1588,6 +1661,7 @@ try {
   await checkEnabledUnreadableAuthority(check);
   await checkOffOnlyDeliveryCredential();
   await checkConflictingPluginFanout();
+  await checkPluginRecordWriters();
   await checkLateDeliveryAuthority();
   // Last: this one owns a broker of its own, and a throw inside it would otherwise end the run
   // before the cells below it, which reads as a shorter suite instead of a failure.

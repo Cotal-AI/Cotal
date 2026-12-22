@@ -297,7 +297,7 @@ A mesh that does not advertise suggestions gets the request it always got.
 
 `cotal_connect` in a native Code session also takes a selection: `channels` to read
 (`access: "read"`) or read and post to (`"read-post"`), a `role`, and `capabilities` (`spawn`,
-`run`). The selection is a proposal. The person may approve it, change it within their own current
+`run`, `artifacts`). The selection is a proposal. The person may approve it, change it within their own current
 access, or approve nothing beyond the identity's own permissions. The issued grant must match what
 the person approved item for item, or the connection is refused. When the authority refuses an item
 outside your own grant before asking anyone, nothing is issued and the reply names every refused
@@ -310,7 +310,8 @@ or `cotal_invoke`.
 
 A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_persona`,
 `cotal_personas` and `cotal_despawn` with `spawn`, and `cotal_run`,
-`cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect` and
+`cotal_turn_participate` and `cotal_yield` with `run`, `cotal_artifact_send` and
+`cotal_artifact_fetch` with `artifacts`, plus `cotal_reconnect` and
 `cotal_turn_images`, which returns the images of a turn its owner sent this conversation.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a
@@ -1177,6 +1178,12 @@ connector uses the same recovery. A pending frame that the broker stored before 
 was lost is settled as published when the broker's two-minute duplicate window still holds its id,
 or when the seat may read its own event channel and that frame is the newest one there. Otherwise
 the plane halts, because nothing proves the frame at the tip is that frame.
+Startup also refuses when the principal subject record is behind the acknowledgement in the
+thread log. It names both positions before freezing or publishing another frame. There is no
+connector command that repairs this disagreement. Stop the connector and restore the principal's
+complete event state from one consistent backup. To abandon the state instead, purge the agent's
+event channel and remove the principal's complete event-state directory before restarting. Do not
+edit or remove either record alone.
 Before a new thread publishes, it also settles pending frames in readable, valid earlier thread
 logs under the same principal and state root. It preserves their frozen ids and expectations.
 When the shared subject record is already available, the connector can skip an earlier thread's

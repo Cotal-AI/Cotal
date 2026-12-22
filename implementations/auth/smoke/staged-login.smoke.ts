@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { stageIdpSession, commitStagedIdpSession, fetchStagedIdpSpaceCatalog, establishIdpSession, loadIdpSession, saveIdpSession, prepareIdpSpaceCatalogs } from "../src/login.js";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 // Real HTTP device approval contract. No bearer or approval code is logged.
 const home = mkdtempSync(join(tmpdir(), "cotal-staged-login-"));

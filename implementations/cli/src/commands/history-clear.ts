@@ -32,7 +32,8 @@ export async function hasLocalPluginHistory(conn: Connection): Promise<boolean> 
   if (!conn.auth || !conn.root) return false;
   const creds = await mintCreds(conn.auth, newIdentity(), "provisioner");
   const nc = await dialerFor(conn.server)({ servers: conn.server, ...standaloneConnectOpts({ creds, tls: conn.tls }), maxReconnectAttempts: 0 });
-  try { return await pluginHistoryState(nc, conn.space) !== "none"; }
+  // A clear purges chat and DMs only, so a switched-on space is reported like retained history.
+  try { return await pluginHistoryState(nc, conn.space, { acceptEnabled: true }) !== "none"; }
   finally { await nc.close(); }
 }
 

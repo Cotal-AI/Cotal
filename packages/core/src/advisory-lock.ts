@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { linkSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { createPrivateRecord } from "./secret-fs.js";
@@ -249,7 +249,10 @@ function reclaimStale(path: string, inspectedIno: number | undefined): LockOwner
         `a lock reclaim was interrupted and its sentinel remains (${sentinel}) - if no cotal process is running, remove it and retry`,
         path,
       );
-    return reclaimer.state === "active" ? reclaimer.owner : undefined; // active: wait; absent: retry now
+    if (reclaimer.state === "active") return reclaimer.owner;
+    refuseDanglingLink(sentinel);
+    // Without a link, absent is a transient race: the winning reclaimer just released the sentinel.
+    return; // absent: the sentinel was released, retry now
   }
   try {
     // Under the sentinel the canonical file is immutable (publish is blocked while it exists), so a
@@ -323,12 +326,20 @@ function tryAcquireOnce({ path, nonce, content }: Attempt): AttemptResult {
   }
   // Held — inspect and either wait (live) or reclaim (dead).
   const inspection = inspectLockSnapshot(path);
-  if (inspection.state === "absent") return { kind: "retry" }; // raced with a release
+  if (inspection.state === "absent") {
+    refuseDanglingLink(path);
+    return { kind: "retry" }; // raced with a release
+  }
   if (inspection.state === "stale") {
     const reclaimer = reclaimStale(path, inspection.ino);
     return reclaimer ? { kind: "reclaiming", owner: reclaimer } : { kind: "retry" };
   }
   return { kind: "held", owner: inspection.owner };
+}
+
+function refuseDanglingLink(path: string): void {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new Error(`advisory lock path ${path} is a symbolic link with an unreadable target - remove the stray link there and retry`);
 }
 
 /** Poll interval while a stale record is being reclaimed: short, because it ends as soon as the reclaimer is done. */

@@ -17,8 +17,11 @@
  *
  * The workspace root is the one the launcher passes in `COTAL_WORKSPACE_ROOT`, an absolute path. A
  * session started outside a manager has none, and the tool refuses rather than writing under whatever
- * directory the session happens to run in. A personal app conversation's workspace is its Cotal home,
- * so its attachments are saved under `~/.cotal/.cotal/attachments/`.
+ * directory the session happens to run in.
+ *
+ * A personal app conversation has two folders, which its host names ({@link AttachmentFolders}): it
+ * saves under its Cotal home, so its attachments go to `~/.cotal/.cotal/attachments/` and never into the
+ * person's project, and it sends from the folder the conversation works in.
  */
 import { constants, realpathSync } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
@@ -50,6 +53,11 @@ function workspaceRoot(env: { COTAL_WORKSPACE_ROOT?: string | undefined }): stri
   const root = env.COTAL_WORKSPACE_ROOT;
   return typeof root === "string" && root.trim() !== "" && isAbsolute(root) ? root : undefined;
 }
+
+/** Where a personal app conversation's file tools work, both absolute paths. `save` is the Cotal home,
+ *  which also holds the person's sign-in, so only the attachments saved there can be sent from it.
+ *  `send` is the folder the conversation works in. */
+export interface AttachmentFolders { readonly save: string; readonly send: string }
 
 /** The longest saved file name, in code points, well inside every file system's name limit. */
 const NAME_MAX = 200;
@@ -112,7 +120,7 @@ export function artifactsOffered(config: { capabilities?: string[] }, name: stri
 }
 
 /** The tool. `env` is read on each call for the workspace root. */
-export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalToolSpecDecl {
+export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined, folders?: AttachmentFolders): CotalToolSpecDecl {
   return {
     name: "cotal_artifact_fetch",
     title: "Cotal: fetch an attached artifact",
@@ -128,7 +136,7 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalTool
     },
     async run(agent, config, { digest, channel }: { digest: string; channel: string }): Promise<ToolResult> {
       let root: string;
-      try { root = attachmentsRoot(env ?? process.env); } catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
+      try { root = attachmentsRoot(folders ? { COTAL_WORKSPACE_ROOT: folders.save } : env ?? process.env); } catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
       let got: Awaited<ReturnType<typeof fetchArtifact>>;
       try { got = await fetchArtifact(caller(agent, config.space), digest, channel); }
       catch (e) { return err(`cotal_artifact_fetch: ${(e as Error).message}`); }
@@ -152,17 +160,26 @@ export function artifactFetchSpec(env: NodeJS.ProcessEnv | undefined): CotalTool
   };
 }
 
-function requireWorkspaceFile(root: string, path: string): void {
+function isInside(root: string, path: string): boolean {
   const fromRoot = relative(root, path);
-  if (fromRoot === "" || fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot))
-    throw new Error("the file must resolve inside your workspace");
+  return !(fromRoot === "" || fromRoot === ".." || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot));
 }
 
-/** Read the checked file through one descriptor, with a bound even if it grows while read. */
-async function readWorkspaceFile(root: string, path: string): Promise<Buffer> {
+/** Refuse a file outside `workspace`. `home` is the Cotal home of a personal app conversation: nothing in
+ *  it is sent, although the conversation's folder may contain it, except the attachments it fetched. */
+function requireWorkspaceFile(workspace: string, path: string, home: string | undefined): void {
+  if (home !== undefined && isInside(join(home, ".cotal", "attachments"), path)) return;
+  if (!isInside(workspace, path)) throw new Error("the file must resolve inside your workspace");
+  if (home !== undefined && isInside(home, path)) throw new Error("the file is in the Cotal home, which holds the sign-in for this computer; only fetched attachments are sent from it");
+}
+
+/** Read the checked file through one descriptor, with a bound even if it grows while read. `cotalHome` is
+ *  a personal app conversation's {@link AttachmentFolders.save}. */
+async function readWorkspaceFile(root: string, path: string, cotalHome?: string): Promise<Buffer> {
   const workspace = await realpath(root);
+  const home = cotalHome === undefined ? undefined : await realpath(cotalHome);
   const target = await realpath(isAbsolute(path) ? path : `${workspace}${sep}${path}`);
-  requireWorkspaceFile(workspace, target);
+  requireWorkspaceFile(workspace, target, home);
   const before = await lstat(target, { bigint: true });
   if (!before.isFile()) throw new Error("the path must name a regular file");
   const file = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -171,7 +188,7 @@ async function readWorkspaceFile(root: string, path: string): Promise<Buffer> {
     if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || await realpath(target) !== target)
       throw new Error("the file changed before it could be read");
     // On Linux the descriptor's real path also detects an ancestor swapped during open.
-    if (process.platform === "linux") requireWorkspaceFile(workspace, await realpath(`/proc/self/fd/${file.fd}`));
+    if (process.platform === "linux") requireWorkspaceFile(workspace, await realpath(`/proc/self/fd/${file.fd}`), home);
     if (opened.size > ARTIFACT_MAX_BYTES) throw new Error(`the file exceeds the ${ARTIFACT_MAX_BYTES}-byte artifact limit`);
     const bytes = Buffer.allocUnsafe(Number(opened.size) + 1);
     let offset = 0;
@@ -190,7 +207,7 @@ async function readWorkspaceFile(root: string, path: string): Promise<Buffer> {
 
 type SendArtifactArgs = { channel: string; path: string; text?: string; name?: string; mediaType?: string };
 
-export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined): CotalToolSpecDecl {
+export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined, folders?: AttachmentFolders): CotalToolSpecDecl {
   return {
     name: "cotal_artifact_send",
     title: "Cotal: send a workspace file to a channel",
@@ -207,7 +224,7 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined): CotalToolS
       mediaType: z.string().min(1).max(256).optional().describe("The attachment media type. Defaults to `application/octet-stream`."),
     },
     async run(agent, config, { channel, path, text, name = basename(path), mediaType = "application/octet-stream" }: SendArtifactArgs) {
-      const root = workspaceRoot(env ?? process.env);
+      const root = workspaceRoot(folders ? { COTAL_WORKSPACE_ROOT: folders.send } : env ?? process.env);
       if (root === undefined) return err("cotal_artifact_send: this session has no workspace root to send attachments from");
       const endpoint = caller(agent, config.space);
       let upload: Awaited<ReturnType<typeof putArtifact>>;
@@ -215,7 +232,7 @@ export function artifactSendSpec(env: NodeJS.ProcessEnv | undefined): CotalToolS
         assertValidChannel(channel);
         if (!isConcreteChannel(channel)) throw new Error("choose one concrete channel to post to");
         if (!channelInAllow(config.allowPublish, channel)) throw new Error(`you may not post to #${channel} (outside allowPublish)`);
-        const bytes = await readWorkspaceFile(root, path);
+        const bytes = await readWorkspaceFile(root, path, folders?.save);
         await agent.whenConnected();
         upload = await putArtifact(endpoint, bytes, { name, mediaType });
       } catch (e) {

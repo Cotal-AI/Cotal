@@ -13,13 +13,19 @@ pub fn packaged() -> bool {
         && fs::read_link("/proc/self/exe").is_ok_and(|p| p == Path::new("/usr/bin/cotal-desktop") || p == Path::new("/usr/bin/cotal-desktop (deleted)"))
 }
 
-pub fn snapshot(current: &str) -> Result<UpdateView, String> {
-    if !packaged() { return Ok(UpdateView::disabled()); }
+/// A stopped lock waiter can need several bounded systemd reads, so the snapshot runs on a blocking worker.
+pub async fn snapshot(current: &str) -> Result<UpdateView, String> {
+    let current = current.to_owned();
+    tauri::async_runtime::spawn_blocking(move || snapshot_view(&current)).await.map_err(|error| error.to_string())
+}
+
+fn snapshot_view(current: &str) -> UpdateView {
+    if !packaged() { return UpdateView::disabled(); }
     let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
     if let Some(view) = setup_view(format.as_deref().map(str::trim), |path| Path::new(path).exists(), Path::new(STATE).is_dir()) {
-        return Ok(view);
+        return view;
     }
-    Ok(read_view(Path::new(STATE), current, packaged, job_running, unit_answer))
+    read_view(Path::new(STATE), current, packaged, job_running, unit_answer)
 }
 
 pub fn receipt_revision() -> ReceiptRevision {
@@ -30,7 +36,7 @@ pub fn receipt_revision() -> ReceiptRevision {
 /// One unit's `ActiveState` and `InvocationID`, read together and bounded to two seconds. A failed or timed-out read, or an answer
 /// without both properties, is `Failed`.
 fn unit_answer(unit: &str) -> UnitAnswer {
-    let out = Command::new("/usr/bin/timeout").args(["2", "/usr/bin/systemctl", "--system", "--no-pager", "show",
+    let out = Command::new("/usr/bin/timeout").args(["--signal=KILL", "2", "/usr/bin/systemctl", "--system", "--no-pager", "show",
         "--property=ActiveState", "--property=InvocationID", unit]).stdin(Stdio::null()).stderr(Stdio::null()).output();
     let Ok(out) = out else { return UnitAnswer::Failed };
     if !out.status.success() { return UnitAnswer::Failed; }

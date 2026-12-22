@@ -576,6 +576,8 @@ One shared advisory lock
 whole reconcile and every `cotal ext` mutation. The lock publishes atomically through a hard link
 and judges liveness by the PID and the process start token. It waits a bounded time and reclaims a
 dead owner's lock. A second reconcile waits on a live one and never mistakes it for a crash.
+A symbolic link with an unreadable target at the lock path or its reclaim sentinel is left unchanged
+and refused immediately.
 
 On Linux, inspection reads the owner's process state and start token from one `/proc/<pid>/stat`
 snapshot. When that identity is unavailable, a live PID stays active under the bounded wait, and

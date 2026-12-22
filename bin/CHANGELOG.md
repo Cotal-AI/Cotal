@@ -1,5 +1,130 @@
 # cotal-ai
 
+## 0.220.0
+
+### Patch Changes
+
+- 13b985c: When an agent app's installer, update, removal, sign-in or version read is stopped by its time limit or a cancel, Cotal no longer waits without limit for that command's output to close: once the command has exited, it waits at most one more second for the output to close, then goes on with the output it has read. If Cotal had already seen the command exit when the limit or cancel came, nothing is stopped, Cotal reports the command's own exit, and a process it started keeps running, even if it keeps writing output; the version read Cotal makes for an app's row, for example, ends one second after its limit and still shows the version the command printed. A command whose exit Cotal has not seen yet when its time limit or a cancel comes, for example while the background service is busy, is still stopped, even if it had already exited. Cotal then reports a time limit as one, and a cancelled sign-in as cancelled unless its login exited with code 0. Sign-in checks and the Manager's app version list also stop waiting for output within one second once the time limit has passed and the command has exited. If Cotal had already seen the command exit when the time limit arrived, it uses that answer. Otherwise, Cotal shows sign-in as unknown or leaves the version unreported. On Windows, the installer that replaces an older standalone Codex runs its own way and is unchanged. On Linux and macOS, Cotal still waits for an installer's download to end before it reports how the installer went.
+- cb77252: On Linux, `cotal daemon install` can restore the background service's record after its daemon folder was deleted or emptied while the service kept running, and `cotal daemon install --dry-run` reports that it would. An emptied folder used to be refused. A daemon folder counts as lost when it is absent or empty, or holds only an entry at its repair lock's path that the lock would take over; anything else is refused, by both. The real install used to set a daemon folder this account can't list to 0700 and go on, except at mode 000 or with an unfinished service change, where the two commands refused it with different errors. Now both refuse it with the same error, leave it as it is, and give the command to fix it. A daemon folder owned by another account is refused by both, too. The dry run reads the daemon folder once, and the real install reads it once to refuse early and once to decide, and checks it again under its lock, each time through a handle that doesn't follow a link, so every decision comes from one read. The real install sets the folder to 0700 only once it has decided to go ahead or to wait for the lock, and if that changed the mode, a refusal after that says so. This doesn't stop another process from changing the folder during an install: the install refuses a change it sees, by the folder's identity and the names in it, and doesn't see one made after its last read.
+- 77d9aaa: Cotal can now say that it couldn't confirm this computer's access to a space, and that it is trying again, while the agent host there keeps running. Stop and Open in Terminal then explain why they cannot reach the running agent.
+- 511f51f: On Linux app packages, `cotal update --check` now says it couldn’t check for updates when the check result is unknown. The exit code stays 3.
+- 6d1a9a0: The Linux install docs now say what to do when a deb or rpm from before the system updater can't update itself: install the newest package once by hand. If that package has the updater, later updates install automatically by default. The docs also say how to turn automatic installs off, and that RPM systems need DNF5.
+- 2fe3196: On Linux, `cotal daemon install --dry-run` now accounts for the permissions that a real install would set on the default daemon folder when the background service is already installed. The preview leaves the folder's permissions unchanged.
+- Updated dependencies [511f51f]
+- Updated dependencies [1f37847]
+- Updated dependencies [49f2d19]
+- Updated dependencies [57572ef]
+- Updated dependencies [52c5bf2]
+- Updated dependencies [4fd3bac]
+  - @cotal-ai/cli@0.220.0
+  - @cotal-ai/workspace@0.220.0
+  - @cotal-ai/manager@0.220.0
+  - @cotal-ai/auth@0.220.0
+  - @cotal-ai/core@0.220.0
+  - @cotal-ai/delivery@0.220.0
+  - @cotal-ai/runtime@0.220.0
+  - @cotal-ai/connector-core@0.220.0
+  - @cotal-ai/registry@0.220.0
+  - @cotal-ai/owner-session@0.220.0
+  - @cotal-ai/seat@0.220.0
+
+## 0.219.1
+
+### Patch Changes
+
+- 8b61765: In the desktop app's Agent apps, a sign-in that the background service runs and names now shows a Cancel button on the app's row and on its own page while it waits for the browser. A sign-in the app runs itself shows no Cancel. When the background service can't cancel it, the app says "This background service can't cancel a sign-in. The sign-in ends when you finish it in your browser, or when it times out."
+- d794ac6: Make full backups work while plugin channels are switched on. They include the plugin history and its delivery checkpoint. Registry-only backups are refused unless both switch records read as off, and restoring plugin history remains unsupported.
+- d794ac6: Let `history clear` and `clean history` run while plugin channels are switched on. They purge ordinary chat and keep plugin channel history.
+- d794ac6: Let `history limit` change limits while plugin channels are switched on. The limits of plugin channel posts stay as they are, and reading limits in that state is refused by name.
+- 3d15cb1: On Linux, an update that stops before it installs anything now says so instead of saying it may have changed the installed version. The system updater records its own end when its wait for the updater's lock runs out, when it is stopped, or when a step fails before the install stage, and the app and `cotal update` report "The update didn't start: the updater's lock stayed held." or "The update stopped before installing. It didn't change the installed Cotal." (exit 5), or for a check "Cotal couldn't check for updates.". A run that never recorded its end is still reported as unconfirmed.
+- d794ac6: Say why a restore is refused over plugin channels. This covers a backup carrying plugin history, on a space with authentication a preserved store with plugin channels switched on, and a restored store whose server record is on or whose client record is not absent or off. All answer `UNSUPPORTED`. This includes a full restore that was accepted before: one whose restored server record is not on while its client record is on, malformed or deleted is now refused, with reason `plugin-channels-restore-artifact`. `@cotal-ai/core` now exports `readPluginChannelRouteProjection`.
+- d794ac6: Let `space delete` remove a space while plugin channels are switched on. It deletes the plugin channel history with the other streams, and in static mode an unreadable plugin channel record now refuses with its cause.
+- Updated dependencies [d794ac6]
+- Updated dependencies [c2fdbad]
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+- Updated dependencies [9daecd7]
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+  - @cotal-ai/core@0.219.1
+  - @cotal-ai/cli@0.219.1
+  - @cotal-ai/connector-core@0.219.1
+  - @cotal-ai/auth@0.219.1
+  - @cotal-ai/delivery@0.219.1
+  - @cotal-ai/manager@0.219.1
+  - @cotal-ai/registry@0.219.1
+  - @cotal-ai/runtime@0.219.1
+  - @cotal-ai/owner-session@0.219.1
+  - @cotal-ai/workspace@0.219.1
+  - @cotal-ai/seat@0.219.1
+
+## 0.219.0
+
+### Patch Changes
+
+- 28bca63: The background service can now cancel an agent app's sign-in that is waiting for the browser. It names each sign-in when it starts, and a cancel naming that sign-in stops the app's own login and answers whether it was cancelled or had already finished, or that it doesn't know that sign-in, because it never started it or no longer remembers it. A cancel for another sign-in stops nothing.
+  
+  An agent app's installer, its Codex replacement, its update or removal, its sign-in or its version read that exits by itself, while a process it started still holds its output, now reports how it exited once that output closes. Until now, if that process held the output past the time limit, the run was reported as timed out, and a version read showed no version. A process in another session that never closes the output still keeps the run waiting, as before.
+- 1e6a93f: The coding skills now separate a refused step, a step with an unknown outcome and a real hold, and say what to do in each case.
+  
+  This note names what changed. The skills hold the full rules.
+  
+  - **Confirmed refusal** (Unblock Work): fix the missing prerequisite, or authorize a reroute of work that has not started, within its existing scope. A reroute adds no access and does not get around a denied permission.
+  - **Unknown outcome** (Unblock Work): the retry rule is unchanged. Retry only on definitive nonexecution or documented server-side idempotent replay of the same key and payload; otherwise hold and record the outcome as unknown, and fence a second writer.
+  - **Actual hold** (Unblock Work): read its current source and scope. It stops the action it covers and whatever depends on it, no longer the whole lane. Production gates are holds.
+  - **Pickup** (Orchestrate Coding): count a lane as picked up only on evidence from the intended worker: its receipt, or its first expected step in the run. A sent assignment or accepted turn is not pickup. If pickup is not proven before the dispatch turn ends, it becomes the first checkpoint and the wake checks it.
+  - **Closing** (Orchestrate Coding): close a lane only with a terminal workflow outcome and the exact artifact or verdict, including the revision it covers.
+  - **Next wake** (Orchestrate Coding and Unblock Work): in any harness, read the wake back. It must be active and next fire in time for the checkpoint; an expired or disabled wake covers nothing. If coverage cannot be confirmed, record the gap and hand it to a named owner who can cover it.
+  - **Cleanup** (all 17 skills): the reminder is one paragraph with the same duties. Cleaning up anything else no longer needed now applies after finished work too, not only after a failure or cancellation.
+- f0b985b: On Linux, when the desktop app reads the background service's status and no service is running, the reply now says no service is set up, but only when there is no service record, no service unit file and no unit by that name known to the user's service manager, and no service change holds its lock or has left an unfinished record. It takes no lock. It asks the service manager and then checks the service's locks and files, twice, so a service that Cotal sets up, or is setting up, before the last of those checks is not reported missing. A unit that only the service manager knows, added outside Cotal after the last question to it, is not seen.
+- f0b985b: On Linux, after an update on a computer where no background service is set up, the desktop app shows the update as installed instead of waiting for the background service to restart. A service that is set up but not running still shows the restart wait.
+- Updated dependencies [9756b6a]
+- Updated dependencies [2a3eb42]
+- Updated dependencies [695599c]
+- Updated dependencies [36573cf]
+- Updated dependencies [8a68caf]
+- Updated dependencies [1f58e59]
+- Updated dependencies [1e6a93f]
+- Updated dependencies [075b33c]
+  - @cotal-ai/auth@0.219.0
+  - @cotal-ai/connector-core@0.219.0
+  - @cotal-ai/core@0.219.0
+  - @cotal-ai/workspace@0.219.0
+  - @cotal-ai/cli@0.219.0
+  - @cotal-ai/manager@0.219.0
+  - @cotal-ai/delivery@0.219.0
+  - @cotal-ai/registry@0.219.0
+  - @cotal-ai/runtime@0.219.0
+  - @cotal-ai/owner-session@0.219.0
+  - @cotal-ai/seat@0.219.0
+
+## 0.218.0
+
+### Patch Changes
+
+- 9b38286: In the desktop app's Agent apps, while another app installs, updates, signs in or sets up chats, each other app's action now says on its row what it is waiting for. That action can still be pressed: a click, Enter or Space says why it waits and starts nothing.
+- 2ec602e: Builds the desktop app again. The Windows desktop build of 0.217.0 stopped at a check of the bundled skill files.
+- 5eab8a7: On Linux, only root can open the app's system updater install lock now, so other users on the computer can no longer hold it to stall updates. An existing lock file, whoever owned it, is made root's and narrowed the next time the updater runs, and so is one that an updater from before this change creates while the new one starts. Someone who opened it before the updater narrowed it, even while that run was starting, can keep holding it until they close it or the computer restarts. After that, no other user can open it. This holds while the updater's folder is root's and closed to other users, as the app creates it. If something other than a regular file is at the lock's path, or the lock can't be made root's own, the updater stops there: no update starts and no setting changes.
+- 4c258b9: On Linux with the `.deb` package, an update now waits up to five minutes when another software update is running. If that update is still running, this update stops without installing, says so, and doesn't pause later updates.
+- 8097574: Cotal can update and remove declared agent apps through the enrolled account's background service.
+  
+  Updates and removals use only maker procedures cached with the connector. Cotal records its own verified installs before allowing removal and checks the resulting state and version after every change.
+- Updated dependencies [66c2638]
+- Updated dependencies [d71a2aa]
+- Updated dependencies [8097574]
+- Updated dependencies [290141e]
+  - @cotal-ai/auth@0.218.0
+  - @cotal-ai/connector-core@0.218.0
+  - @cotal-ai/core@0.218.0
+  - @cotal-ai/workspace@0.218.0
+  - @cotal-ai/cli@0.218.0
+  - @cotal-ai/manager@0.218.0
+  - @cotal-ai/delivery@0.218.0
+  - @cotal-ai/registry@0.218.0
+  - @cotal-ai/runtime@0.218.0
+  - @cotal-ai/owner-session@0.218.0
+  - @cotal-ai/seat@0.218.0
+
 ## 0.217.0
 
 ### Patch Changes

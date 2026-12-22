@@ -357,9 +357,39 @@ joins one that is already running, and reports its result. See [update the deskt
 
 On a Linux app package that has its system updater, `update --self` and `update --check` go to that updater and report the run it
 left. With automatic installs on, the update starts the plain install. With them off, it starts the administrator install, which
-asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is already
-running is joined. A run the command cannot confirm exits 3. A Linux app runtime without that updater still refuses `update --self`
-and names the package manager.
+asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is
+already running is joined. A run the command cannot confirm exits 3, and a check it cannot confirm says "Cotal couldn’t check
+for updates.". A run that failed because another software update held the
+package lock, and that changed nothing, is reported as a failure (exit 5) with "Another software update was running, so Cotal
+didn’t update.". A run that recorded that it gave up waiting for the updater’s lock is reported as "The update didn’t start: the
+updater’s lock stayed held." (exit 5). When Cotal can confirm that a run stopped before installing, it says "The update stopped
+before installing. It didn’t change the installed Cotal." (exit 5). A check that stopped or gave up waiting says "Cotal couldn’t
+check for updates." (exit 5). If a run never recorded its end, Cotal needs the system updater to still identify that same run as
+stopped. After a restart or if the run reached the install stage, the result stays unconfirmed (exit 3). A run interrupted while
+waiting for the lock also stays unconfirmed if another run is still active or left an unfinished install. An earlier unconfirmed
+install prevents Cotal from saying that the installed copy didn’t change. On RPM packages, the app still shows that automatic
+updates are paused in that case.
+
+A run read by an app or command line older than the updater that wrote it stays unconfirmed, except that an older app shows
+that it couldn’t check the updater. A Linux app runtime without that updater still refuses `update --self` and names the package manager.
+
+A Linux app package installed before it carried the system updater cannot update itself: Settings says this build cannot update
+itself, and `cotal update --self` refuses and changes nothing. Install the newest Cotal package once yourself, with
+`sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`. If that package carries the updater, installing it turns on
+a daily system timer. From then on, updates install automatically by default, whether or not the app is open. On an RPM system,
+this also needs `dnf` to resolve to `dnf5` and report a DNF5 version (see below). The timer runs once a day, up to an hour after
+midnight at random, and a run missed while the computer was off happens when it starts again. An administrator's mask on the
+timer is kept. If Settings still says this build cannot update itself afterwards, that package has no updater either, and the next
+version is installed the same way.
+
+To turn automatic installs off, switch off **Install updates automatically** in Settings and approve the administrator prompt.
+The setting applies to everyone who uses Cotal on the computer. From a terminal,
+`sudo systemctl start cotal-package-update@disable.service` makes the same change, and starting
+`cotal-package-update@enable.service` turns it back on. With automatic installs off, the daily run still checks and reports a
+newer version, and nothing installs until someone updates.
+
+On RPM systems the updater needs DNF5: `dnf` must resolve to `dnf5` and report a DNF5 version. On a system with DNF4, such as
+CentOS Stream 10, the updater checks and installs nothing, and the update is reported as "The update didn’t start."
 
 When the updater cannot confirm whether its last install finished, it pauses: the plain install, and the scheduled run while
 automatic installs are on, refuse `unresolved` (exit 2) and change nothing. A check, and the scheduled run while automatic
@@ -375,6 +405,11 @@ update --self` while automatic installs are off, otherwise `systemctl start cota
 while paused names the same way out.
 The command reads each run file and the last-installed record whole, through one read bounded at 4096 bytes. It says installs are
 paused only when the reported run was refused for that reason or the last-installed record is damaged.
+
+On a `.deb` package, the updater installs through `apt-get`, which waits up to five minutes for another software update to
+release the package lock. If the lock is still held, the run starts no install, writes its receipt and its run record, and
+leaves the install pointers (last-install.json and last-installed.json) as they were. It is recorded as `busy`, which adds no
+pause. The process holding the lock can still change the installed version afterwards.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
 with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not

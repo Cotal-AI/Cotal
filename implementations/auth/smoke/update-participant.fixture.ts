@@ -10,6 +10,7 @@ import { Kvm } from "@nats-io/kv";
 import { fromPublic } from "@nats-io/nkeys";
 import { connect } from "@nats-io/transport-node";
 import { checkDiscoveryDocument, discoveryDocumentUrl, findMesh, getCurrent, recordMesh, refreshRegistrationPolicy, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
+// USER_HOME_CALLER_SELECTED: the caller passes a private HOME in env, which this fixture asserts and selects until close.
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, saveIdpSession, startAuthService } from "../src/index.js";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";

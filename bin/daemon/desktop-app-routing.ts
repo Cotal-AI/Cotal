@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
-import { agentApps, agentAppRequest, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
+import { agentApps, agentAppRequest, SIGN_IN_CANCELLED, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
 import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, queryDaemon, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
-import { encode, type DaemonResponse } from "./protocol.js";
+import { encode, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
+import { runningAgentCount } from "./agent-app-maintenance.js";
 
 type Target = Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly home?: string; readonly version: string };
 type BlockedManagement = Exclude<AppManagement, "service" | "local">;
@@ -92,14 +93,20 @@ async function route(target: Target): Promise<Route> {
   }
 }
 
-function replyFailure(code: string): CommandFailure {
-  if (code === "CONFLICT") return new AppOwnerRefusal("version-conflict");
+function replyFailure(code: string, message?: string, outcome?: string, appMutation = false): CommandFailure {
+  if (code === "CONFLICT") return appMutation
+    ? new CommandFailure("refused", "CONFLICT", message ?? "This agent app changed before the operation. Nothing else was changed.")
+    : new AppOwnerRefusal("version-conflict");
   if (["UNKNOWN_FIELD", "BAD_FIELD", "UNKNOWN_OP", "BAD_VERSION"].includes(code)) return new AppOwnerRefusal("older-service");
   if (code === "LIFECYCLE_BLOCKED") return new AppOwnerRefusal("unrecorded-service");
+  if (code === "SEATS_ACTIVE") return new CommandFailure("refused", "LIFECYCLE_BLOCKED", message ?? "Running agents must stop before this app can be removed.", { native: { code } });
+  if (code === "UNSUPPORTED") return new CommandFailure("refused", "UNSUPPORTED", message ?? "This agent app operation is not supported on this computer.");
+  if (code === "DEPENDENCY_UNAVAILABLE") return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message ?? "Cotal could not verify this agent app. Nothing was changed.");
+  if (code === "OPERATION_UNKNOWN" || outcome === "unknown") return new CommandFailure("unknown", "OPERATION_UNKNOWN", message ?? "The agent app changed, but Cotal could not confirm its current state. Check again before trying another change.");
   return new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
 }
 
-function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, progress: (line: string) => void): Promise<ServiceAppResult> {
+function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, progress: Progress): Promise<ServiceAppResult> {
   return new Promise((resolve, reject) => {
     const id = randomUUID();
     const finish = (error?: Error, result?: ServiceAppResult) => {
@@ -121,14 +128,18 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
         if (!frame || frame.v !== DAEMON_PROTOCOL_VERSION || frame.id !== id) return lost();
         if (frame.ok === false) {
           if (!frame.error || typeof frame.error.code !== "string") return lost();
+          if (req.op === "agent-app-sign-in" && frame.error.code === "USAGE_INVALID" && frame.error.detail?.cause === "CANCELLED")
+            return finish(new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } }));
           if (req.op === "agent-app-setup" && (frame.error.code === "OPERATION_FAILED" || frame.error.code === "TARGET_NOT_FOUND") && typeof frame.error.message === "string")
             return finish(new CommandFailure(frame.error.code === "OPERATION_FAILED" ? "failed" : "refused", frame.error.code, frame.error.message, typeof frame.error.remedy === "string" ? { remedy: frame.error.remedy } : {}));
-          return finish(replyFailure(frame.error.code));
+          return finish(replyFailure(frame.error.code, frame.error.message, frame.error.outcome, req.op === "agent-app-update" || req.op === "agent-app-remove"));
         }
         if (frame.ok !== true) return lost();
         if ("event" in frame) {
           if (frame.event !== "agent-app-progress" || typeof frame.line !== "string") return lost();
-          progress(frame.line);
+          // Only a sign-in's frames may name its attempt, and only in the form the service mints.
+          const attempt = req.op === "agent-app-sign-in" && typeof frame.attempt === "string" && /^[A-Za-z0-9_-]{22}$/.test(frame.attempt) ? frame.attempt : undefined;
+          progress(frame.line, attempt);
         } else {
           const result = frame.result as ServiceAppResult;
           if (!result || typeof result !== "object") return lost();
@@ -148,7 +159,7 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
   });
 }
 
-type Progress = (line: string) => void;
+type Progress = (line: string, attempt?: string) => void;
 
 function publicResult(result: ServiceAppResult): AgentAppResult {
   if ("apps" in result) return { apps: result.apps, management: result.management };
@@ -221,7 +232,7 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
       await exchange(selected.socket, { op: "agent-apps" }, selected.protocolVersion, () => {});
       assertGeneration(target, selected.generation);
     } else if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
-    const result = publicResult(await agentAppRequest(req, selected.management, progress));
+    const result = publicResult(await agentAppRequest(req, selected.management, progress, { paths: target.paths }));
     try {
       const current = selected.management === "service" ? selected.generation : await startedService(target);
       if (!current) return result;
@@ -251,6 +262,30 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
     }
   }
   if (req.op === "agent-app-install") return installApp(target, req, progress);
+  if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
+    const selected = await route(target);
+    if (selected.management === "service") {
+      assertGeneration(target, selected.generation);
+      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress));
+    }
+    if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
+    return withAppMutation(target.paths, async () => {
+      const admitted = await route(target);
+      if (admitted.management !== "local") {
+        if (admitted.management === "service") admitted.socket.destroy();
+        throw new AppOwnerRefusal("checking");
+      }
+      return publicResult(await agentAppRequest(req, "local", progress, {
+        paths: target.paths,
+        runningAgents: async () => {
+          const reply = await queryDaemon({ paths: target.paths, peerUid: target.peerUid, peerPid: target.peerPid, timeoutMs: 20_000 }).catch(() => undefined);
+          if (!reply?.ok) return undefined;
+          const inventory = reply.result.agents;
+          return inventory ? runningAgentCount(inventory, req.name) : undefined;
+        },
+      }));
+    });
+  }
   const selected = await route(target);
   // Service sign-in acquires admission inside the service. Never replay it after a lost reply.
   if (selected.management === "service") {
@@ -269,5 +304,46 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
     }
     if (admitted.management !== "local") throw new AppOwnerRefusal(admitted.management, admitted.serviceOwner);
     return publicResult(await agentAppRequest(req, "local", progress));
+  });
+}
+
+/** Cancel a service sign-in by the attempt it named. The answer is the service's own, and only a cancel the service answers
+ *  `cancelled` reads as one. A service that does not know the op answers UNKNOWN_OP, which passes through as it is. */
+export async function cancelServiceSignIn(target: Target, attempt: string): Promise<CancelResult> {
+  const current = await route(target);
+  if (current.management === "local") throw new CommandFailure("refused", "UNSUPPORTED", "The background service is not running this sign-in.");
+  if (current.management !== "service") throw new AppOwnerRefusal(current.management, current.serviceOwner);
+  const { socket } = current;
+  return await new Promise<CancelResult>((resolve, reject) => {
+    const id = randomUUID();
+    const finish = (error?: Error, result?: CancelResult) => {
+      clearTimeout(timeout);
+      socket.destroy();
+      if (error) reject(error); else resolve(result!);
+    };
+    const lost = () => finish(new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service did not confirm the cancel."));
+    const timeout = setTimeout(lost, 90_000);
+    let pending = "";
+    socket.setEncoding("utf8").on("data", (chunk: string) => {
+      pending += chunk;
+      const eol = pending.indexOf("\n");
+      if (eol < 0) { if (Buffer.byteLength(pending) >= MAX_LINE_BYTES) lost(); return; }
+      let frame: DaemonResponse;
+      try { frame = JSON.parse(pending.slice(0, eol)) as DaemonResponse; } catch { return lost(); }
+      if (!frame || frame.v !== DAEMON_PROTOCOL_VERSION || frame.id !== id) return lost();
+      if (frame.ok === false) {
+        if (typeof frame.error?.code !== "string") return lost();
+        return finish(new CommandFailure("refused", frame.error.code === "UNKNOWN_OP" ? "UNSUPPORTED" : "LIFECYCLE_BLOCKED", typeof frame.error.message === "string" ? frame.error.message : frame.error.code,
+          { native: { code: frame.error.code } }));
+      }
+      if ("event" in frame || !frame.result || typeof frame.result !== "object") return lost();
+      const result = frame.result as CancelResult;
+      if (!["cancelled", "completed", "not-found"].includes(result.outcome) || result.attempt !== attempt) return lost();
+      finish(undefined, { outcome: result.outcome, attempt });
+    });
+    socket.once("error", lost);
+    socket.once("end", lost);
+    socket.once("close", lost);
+    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "agent-app-sign-in-cancel", appVersion: current.protocolVersion, attempt }));
   });
 }

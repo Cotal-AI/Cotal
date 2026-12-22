@@ -18,8 +18,9 @@
  *  R2  RED: each `reconcile` case reads its expected word through reconcileRun;
  *  R3  RED: each `attribution` case reads its expected word, run and newest run through attributeStart;
  *  R4  RED: each reading gives exactly its outcome, error code and exit: installed 0, up to date 0, newer available on a check 0,
- *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, anything unproven 3, an administrator's refusal
- *      PERMISSION_DENIED 2; every row's error code is compared exactly, an absent one included;
+ *      refused opted-out, held or unresolved 2, a failure that changed nothing 5 (a run that recorded its own end before stage
+ *      install, lock-wait or stopped, included, and a check that did says it couldn't check), anything unproven 3, an
+ *      administrator's refusal PERMISSION_DENIED 2; every row's error code is compared exactly, an absent one included;
  *  R5  RED: the entry's sentences for the reading words it uses, its refusal sentences and its refusal remedy equal the shared
  *      cases' `sentences`, `failureSentences`, `refusalSentences` and `refusalRemedies`, word for word;
  *  R6  RED: every well-formed run file with `changed: maybe` is unknown, exit 3, whatever its outcome word;
@@ -64,8 +65,8 @@ import { exitCode, type ErrorCode, type Outcome } from "@cotal-ai/workspace";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
-const EXPECTED_CELLS = 12;
-const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 75, reconcile: 9, attribution: 15 };
+const EXPECTED_CELLS = 13;
+const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 87, reconcile: 9, attribution: 15, "run-result": 31 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -88,7 +89,7 @@ interface UnitModule {
 type Reading = { readonly reading: string; readonly run?: string; readonly newest?: string };
 interface RunsModule { parseRunFile(name: string, text: string): Reading }
 type PointerRead = { readonly reading: "names"; readonly run: string } | { readonly reading: "absent" | "broken" | "unreadable" };
-type Pointers = { readonly lastInstalled: PointerRead; readonly policy?: "on" | "off" | "unknown" };
+type Pointers = { readonly lastInstalled: PointerRead; readonly lastInstall?: PointerRead; readonly policy?: "on" | "off" | "unknown" };
 const namesRun = (run: string): PointerRead => ({ reading: "names", run });
 const readAs = (reading: "absent" | "broken" | "unreadable"): PointerRead => ({ reading });
 interface PointerIo { open(path: string): number; isOther(path: string): boolean; isFile(fd: number): boolean; read(fd: number, buffer: Buffer): number; close(fd: number): void }
@@ -96,12 +97,34 @@ interface PointerModule { readText?(path: string, io?: PointerIo): string | unde
 interface ReadingModule {
   reconcileRun(file: unknown, unit: unknown): Reading;
   attributeStart(input: unknown): Reading;
-  resultOf(reading: Reading, file?: unknown, pointers?: Pointers): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string };
+  resultOf(reading: Reading, file?: unknown, pointers?: Pointers, mode?: string): { readonly outcome: Outcome; readonly code?: ErrorCode; readonly message: string; readonly remedy?: string };
   readonly LINUX_UPDATE_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>>;
   readonly LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_PAUSED?: string;
+}
+type Unit = { readonly activeState?: string; readonly invocationId?: string; readonly readFailed?: boolean };
+interface PackageModule {
+  attributed(mode: string, before: { names: string[]; unit: Unit }, startExit: number, io: {
+    runs(): { files: unknown[] };
+    unit(mode: string): Unit;
+    pointers(): Pointers;
+    wait(): void;
+  }): { reading: Reading; file?: unknown; runMode: string; pointers?: Pointers };
+}
+interface RunResultCase {
+  readonly input: {
+    readonly mode: string;
+    readonly format?: string;
+    readonly before: { names: string[]; unit: Unit };
+    readonly files: unknown[];
+    readonly afterUnitFiles?: unknown[];
+    readonly units: Record<string, Unit>;
+    readonly lastInstall?: string;
+    readonly lastInstalled?: string;
+  };
+  readonly expect: { cli: { exit: number; sentence: string } };
 }
 
 const names = {
@@ -117,6 +140,7 @@ const names = {
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
   r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs, in the window's words",
   r15: "a run file read through the pointer's bounded read, in parts or whole, gives its whole text, and none past 4096 bytes or on a failed read",
+  runResult: "interrupted updater runs give the shared exit and sentence",
 };
 
 /** A module of the result half, or undefined while it does not exist. The path is built at run time so the suite typechecks without it. */
@@ -158,13 +182,19 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
     { label: "unreadable", reading: { reading: "unreadable" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "unconfirmed", reading: { reading: "unconfirmed" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "administrator_refused", reading: { reading: "administrator-refused" }, outcome: "refused", code: "PERMISSION_DENIED", exit: 2 },
+    // A run that recorded its own end before stage install reads as its record: failed, exit 5. A check that did says only that it
+    // couldn't check. A run that never recorded its end stays unknown.
+    { label: "failed_lock_wait", ...own("parse: failed lock-wait at the lock"), outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "failed_stopped", ...own("parse: failed stopped at download"), outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "failed_stopped_check", ...own("parse: failed lock-wait on a check"), outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "unended_waiting", reading: { reading: "unproven" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
   ];
 }
 
 /** The pairs R5 compares: the entry's sentence and the shared cases' sentence, for each reading word the entry uses. */
 function sentencePairs(fixture: Fixture, reading: ReadingModule): readonly [string | null | undefined, string | null | undefined][] {
   const words = ["ready", "current", "available", "unconfirmed"];
-  const failures = ["signature", "network", "metadata", "install", "busy", "unsupported"];
+  const failures = ["signature", "network", "metadata", "install", "busy", "unsupported", "lock-wait", "stopped"];
   const refusals = ["opted-out", "held", "unresolved", "administrator-refused"];
   const remedies = ["administrator-refused"];
   return [
@@ -173,6 +203,49 @@ function sentencePairs(fixture: Fixture, reading: ReadingModule): readonly [stri
     ...refusals.map(word => [reading.LINUX_UPDATE_REFUSAL_SENTENCES?.[word], fixture.refusalSentences?.[word]] as [string | undefined, string | undefined]),
     ...remedies.map(word => [reading.LINUX_UPDATE_REFUSAL_REMEDIES?.[word], fixture.refusalRemedies?.[word]] as [string | undefined, string | undefined]),
   ];
+}
+
+function gradeRunResults(cases: readonly Case[], fixture: Fixture, updater: PackageModule, reading: ReadingModule): boolean {
+  const pointer = (value?: string): PointerRead => value === undefined ? readAs("absent") : value === "broken" ? readAs("broken") : namesRun(value);
+  let graded = 0;
+  let wrong = 0;
+  for (const test of cases) {
+    const { input, expect } = test as unknown as RunResultCase;
+    const holderFinishes = input.format === "deb" && expect.cli.exit === 5;
+    const held = holderFinishes ? (cases.find(row => row.name.startsWith("probe 4 (deb)")) as unknown as RunResultCase).input : undefined;
+    let files = held?.files ?? input.files;
+    let reads = 0;
+    let readsAtUnit = 0;
+    let waits = 0;
+    const queried: string[] = [];
+    const io = {
+      runs: () => { reads++; return { files }; },
+      unit: (mode: string) => {
+        queried.push(mode);
+        if (mode === input.mode) {
+          readsAtUnit = reads;
+          files = input.afterUnitFiles ?? files;
+        }
+        return (waits === 0 ? held?.units[mode] : undefined) ?? input.units[mode] ?? { activeState: "inactive", invocationId: "" };
+      },
+      pointers: () => ({ lastInstall: pointer(input.lastInstall), lastInstalled: pointer(input.lastInstalled), policy: "on" as const }),
+      wait: () => { waits++; if (holderFinishes) files = input.files; },
+    };
+    graded++;
+    try {
+      const got = updater.attributed(input.mode, input.before, 1, io);
+      const result = reading.resultOf(got.reading, got.file, got.pointers ?? io.pointers(), got.runMode);
+      const wanted = fixture.failureSentences[expect.cli.sentence] ?? fixture.sentences[expect.cli.sentence];
+      const waiting = input.files.some(file => (file as { state: string; mode: string }).state === "waiting" && (file as { mode: string }).mode === input.mode);
+      const code = expect.cli.exit === 5 ? "OPERATION_FAILED" : "OPERATION_UNKNOWN";
+      if (result.code !== code || exitCode(result.outcome, result.code) !== expect.cli.exit || result.message !== wanted
+        || (!waiting && queried.some(mode => mode !== input.mode))
+        || (input.afterUnitFiles !== undefined && (readsAtUnit === 0 || reads <= readsAtUnit))
+        || (expect.cli.exit === 5 && waits !== Number(holderFinishes))) wrong++;
+    } catch { wrong++; }
+  }
+  console.log(`  COUNT shared run results graded=${graded} expected=${EXPECTED_KINDS["run-result"]} wrong=${wrong}`);
+  return graded === EXPECTED_KINDS["run-result"] && wrong === 0;
 }
 
 try {
@@ -192,6 +265,10 @@ try {
     cell(names.r1, r1 === 0);
     cell(names.r2, r2 === 0);
     cell(names.r3, r3 === 0);
+
+    const updater = await load<PackageModule>("update-linux-package.js");
+    if (!updater || !reading) notReached(names.runResult, "the package updater or its reader did not load");
+    else cell(names.runResult, gradeRunResults(ofKind("run-result"), fixture, updater, reading));
 
     const rows = resultRows(fixture);
     const wrongRows = rows.filter(row => {

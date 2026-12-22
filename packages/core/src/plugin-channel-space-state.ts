@@ -42,23 +42,9 @@ export async function readPluginChannelSpaceAuthority(jsm: JetStreamManager, spa
   return parsePluginChannelSpaceState(decodeRecordJson(row.data, PLUGIN_CHANNEL_SPACE_STATE_KEY, true), row.seq);
 }
 
-/** Read the space authority from the leader. This release only supports off state. */
+/** Read the space authority from the leader. */
 export async function readPluginChannelSpaceState(jsm: JetStreamManager, space: string): Promise<PluginChannelSpaceSnapshot> {
   const row = await readRecordLeader(jsm, space, PLUGIN_CHANNEL_SPACE_STATE_KEY);
   if (row === undefined) return { state: { ...initialState }, revision: 0 };
-  const snapshot = parsePluginChannelSpaceState(row.value, row.revision);
-  if (snapshot.state.enabled) throw new Error("this release does not support enabled plugin channels");
-  return snapshot;
-}
-
-/** Trusted provisioner only. Create the off record if absent; never overwrite or enable it. */
-export async function initializePluginChannelSpaceState(jsm: JetStreamManager, space: string): Promise<PluginChannelSpaceSnapshot> {
-  const current = await readPluginChannelSpaceState(jsm, space);
-  if (current.revision !== 0) return current;
-  const streamName = `KV_${recordsBucket(space)}`;
-  const data = new TextEncoder().encode(JSON.stringify(initialState));
-  const ack = await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), data, {
-    expect: { streamName, lastSubjectSequence: 0 },
-  });
-  return { state: { ...initialState }, revision: ack.seq };
+  return parsePluginChannelSpaceState(row.value, row.revision);
 }

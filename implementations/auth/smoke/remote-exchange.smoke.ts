@@ -53,7 +53,8 @@
  * Run: pnpm smoke:remote-exchange:live   (pnpm build first — the daemon child runs built dist;
  * needs nats-server + node on PATH)
  */
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 // ---------- SELF-DISPATCH (must be the FIRST thing that runs) ----------
 // This file re-execs ITSELF to run the auth-service daemon, so the daemon under test is the real

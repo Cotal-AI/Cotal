@@ -2,6 +2,7 @@
  *  code alone: any other exit 1 is a command that could not read, so it is unknown. Nothing the command prints is kept past the call. */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import type { Socket } from "node:net";
 import { win32 } from "node:path";
 import { cmdSpawnSpec, resolveOnPath } from "@cotal-ai/workspace";
 import { providerKeysFor } from "./agent-app-provider-keys.js";
@@ -16,6 +17,7 @@ const DIGEST_METHODS: ReadonlySet<string> = new Set(["claude.ai", "oauth_token",
 const DIGEST_FOLDER_MAX = 4096;
 const ABSOLUTE_FOLDER = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 const STATUS_TIMEOUT_MS = 15_000;
+const STATUS_OUTPUT_GRACE_MS = 1_000;
 const STDOUT_MAX = 8192;
 const STDERR_MAX = 16;
 const NO_LOGIN_TEXT = /^Not logged in(?:\r?\n)?$/;
@@ -62,21 +64,45 @@ function childEnv(path: string, remove: readonly string[]): NodeJS.ProcessEnv {
   return { ...Object.fromEntries(kept), PATH: path };
 }
 
-/** Run the command once. A spawn or shell failure rejects without its text; a timeout or a signal resolves with no code. */
+/** Run the command once. A spawn or shell failure rejects without its text.
+ *  If the limit does not fire, wait for the output to close. Once the limit has fired and the command has exited, in either
+ *  order, settle when the output closes or one second later, whichever is first. The grace timer settles through
+ *  setImmediate so the event loop can poll for output once more. If the limit fires before the exit is seen, report no code.
+ *  Otherwise report the command's own exit code, or null if a signal ended it, with the output read so far. */
 function statusRun(command: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<StatusRun> {
   return new Promise((resolve, reject) => {
     const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
     const child = spawn(spec.file, spec.args, { env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments });
     const out = sink(STDOUT_MAX), err = sink(STDERR_MAX);
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; stopTree(child.pid); }, STATUS_TIMEOUT_MS);
-    child.stdout.on("data", (chunk: Buffer) => out.take(chunk));
-    child.stderr.on("data", (chunk: Buffer) => err.take(chunk));
-    child.once("error", () => { clearTimeout(timer); reject(new Error("the status command did not run")); });
-    child.once("close", code => {
-      clearTimeout(timer);
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    let immediate: ReturnType<typeof setImmediate> | undefined;
+    const armGrace = () => {
+      grace = setTimeout(() => {
+        immediate = setImmediate(() => {
+          child.stdout.off("data", out.take);
+          child.stderr.off("data", err.take);
+          for (const stream of [child.stdout, child.stderr] as Socket[]) { stream.resume(); stream.unref(); }
+          settle(child.exitCode);
+        });
+      }, STATUS_OUTPUT_GRACE_MS);
+    };
+    const timer = setTimeout(() => {
+      timedOut = child.exitCode === null && child.signalCode === null;
+      stopTree(child.pid);
+      if (!timedOut) armGrace();
+    }, STATUS_TIMEOUT_MS);
+    const clearTimers = () => { clearTimeout(timer); clearTimeout(grace); clearImmediate(immediate); };
+    const settle = (code: number | null) => {
+      clearTimers();
+      child.off("close", settle);
       resolve({ code: timedOut ? null : code, out: out.buffer(), outBytes: out.bytes(), err: err.buffer(), errBytes: err.bytes() });
-    });
+    };
+    child.stdout.on("data", out.take);
+    child.stderr.on("data", err.take);
+    child.once("error", () => { clearTimers(); child.off("close", settle); reject(new Error("the status command did not run")); });
+    child.once("exit", () => { if (timedOut) armGrace(); });
+    child.once("close", settle);
   });
 }
 

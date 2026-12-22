@@ -30,6 +30,7 @@ export * from "./feedback.js";
 export * from "./tool-specs.js";
 export { aheadNote, connectionNotReadyWarning, INBOX_WINDOW_CHARS, READ_TAKE_ROUNDS, renderInbox, stalledInboxNotice, type InboxResponse } from "./tool-specs-inbox.js";
 export { shownSpawnName, spawnResult } from "./tool-specs-manager.js";
+export type { AttachmentFolders } from "./tool-specs-artifacts.js";
 export * from "./orientation.js";
 export * from "./briefing.js";
 export * from "./docs.js";

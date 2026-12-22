@@ -1,5 +1,27 @@
 # @cotal-ai/connector-core
 
+## 0.220.0
+
+No changes in this release.
+
+## 0.219.1
+
+### Patch Changes
+
+- c2fdbad: Show a managed seat's launching Manager in the roster and explain how to start a helper on another computer when `cotal_spawn` refuses the target.
+
+## 0.219.0
+
+### Patch Changes
+
+- 695599c: Emit a passive event with wire message ids when an inbox read commits.
+
+## 0.218.0
+
+### Patch Changes
+
+- d71a2aa: Connector event emitters now refuse startup when a principal subject record is behind its thread log, before another frame can freeze or publish. The refusal names both positions and the supported recovery choices.
+
 ## 0.217.0
 
 ### Minor Changes

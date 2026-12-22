@@ -2,17 +2,245 @@
  *  terminal, the PATH line it leaves to the app, a failed installer, a missing prerequisite, browser
  *  sign-in, the stop when the app goes away, and routing without a service restart.
  *  A recording curl stands in for the network, so no real installer is downloaded and the host's own
- *  PATH and startup files are never read. */
+ *  PATH and startup files are never read.
+ *
+ *  Cancelling a service sign-in, `agent-app-sign-in-cancel { appVersion, attempt }` (Linux, through a running service). The
+ *  service names each sign-in by a 22-character attempt it sends on that sign-in's first `agent-app-progress` frame, and the
+ *  bridge relays it to the app. A stand-in `codex login` records its pid and stays until a release file appears. A login is
+ *  "gone" when its recorded pid is no longer a process whose environment names the cell's HOME, read from /proc as Cell 7
+ *  reads it, and "alive" when it still is; each cell reads it after the answer it names. A cancel answers `cancelled`,
+ *  `completed` or `not-found` with the attempt it names, and a cancelled sign-in refuses USAGE_INVALID with native code
+ *  CANCELLED, the pair a cancelled `login` uses. Predictions, as literals:
+ *  C1: two sign-ins held open in two HOMEs, A through the service and B a stand-in this cell starts itself. Cancelling A's attempt
+ *      answers `cancelled` with that attempt; then A's login is gone, A's sign-in refused USAGE_INVALID (CANCELLED), and the
+ *      agent-app admission can be taken. B's login is alive (the control). COUNT `sign_in_cancel_only
+ *      reply=cancelled attempt_matches=1 a_left=0 sign_in_reply=USAGE_INVALID:CANCELLED lock_free=1 b_alive=1`;
+ *  C2: attempt 1 cancelled, then sign-in 2 for the same app. Attempt 1's release file is written once attempt 2 has started;
+ *      one second later `$HOME/.signed-in` is absent and attempt 2's request has not settled. Writing attempt 2's own release
+ *      file (the control) settles it. COUNT `sign_in_late_after_cancel retry_settled=0 late_wrote=0 control_retry_settled=1`;
+ *  C3: a stand-in service on the routing rig whose sign-in sends one `agent-app-progress` frame with a fixed line and no
+ *      attempt before its result, and that answers `agent-app-sign-in-cancel` with UNKNOWN_OP. The bridge relays that line once,
+ *      with no `attempt` key, and answers the cancel with UNKNOWN_OP. The controls, in the same cell: the same rig's sign-in sends
+ *      the same line with a 22-character attempt, and the bridge relays it with that attempt; the same rig answering
+ *      `cancelled` is relayed as `cancelled`. C3 stays one check, so the file's total stays 241. COUNT
+ *      `sign_in_cancel_older relayed_line=1 relayed_attempt=0 control_relayed_attempt=1 cancel_code=UNKNOWN_OP control_reply=cancelled`;
+ *  C5: attempt 1 cancelled (`cancelled`), then attempt 2 started. A second cancel naming attempt 1, sent while attempt 2 runs,
+ *      answers `cancelled` with attempt 1, and attempt 2's login is alive. The control in the same cell, a cancel naming
+ *      attempt 2, answers `cancelled` with attempt 2, and its login is gone. COUNT
+ *      `sign_in_cancel_names_attempt late_reply=cancelled late_attempt=1 retry_alive=1 control_reply=cancelled control_left=0`;
+ *  C6: a sign-in whose own release file is written, so it signs in on its own and its request settles. A cancel naming that
+ *      attempt answers `completed` with it, and the row reads signed in. The control in the same cell, on a fresh attempt
+ *      still held, answers `cancelled` and its login is gone, as in C1. COUNT `sign_in_cancel_completed
+ *      reply=completed attempt_matches=1 row=signed-in control_reply=cancelled control_left=0`;
+ *  C7: one sign-in held in the service, and a cancel naming a fixed well-formed 22-character attempt this cell never received.
+ *      It answers `not-found` with that attempt, and the held sign-in's login is alive. The control in the same cell, a cancel
+ *      naming the held sign-in's own attempt, answers `cancelled` and its login is gone. COUNT
+ *      `sign_in_cancel_not_found reply=not-found attempt_matches=1 held_alive=1 control_reply=cancelled control_left=0`.
+ *  C8: the shipped run() (desktop-agent-apps.ts) on a stand-in login whose stdout a grandchild in its own session (setsid)
+ *      keeps open for about a second from the login's start. With a 200 ms time limit, the limit fires first and kills the
+ *      login's group, which does not reach the grandchild. The login's exit is then seen, and the run settles when the
+ *      grandchild closes the output, about a second in, or one second after that exit, whichever is first. So the run is
+ *      still pending when the signal is aborted at 400 ms; the abort comes after the time limit fixed the stop's cause, so
+ *      it changes nothing: the run reports timed out and not cancelled. The control in the same cell, with a 60 s limit,
+ *      aborts first: the run reports cancelled and not timed out. One check, so the file's total goes from 241 to 242.
+ *      COUNT
+ *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 pending_at_abort=1 control_timed_out=0 control_cancelled=1`.
+ *  The first time limit, cancel or lost caller fixes the stop's cause at the moment it comes. If Cotal has not seen the
+ *  child's own exit by then, it kills the child's group at once, and the run reports a time limit as timed out and a cancel
+ *  as cancelled unless the child exited with code 0; if Cotal has seen the exit, it sends no signal and the run reports the
+ *  child's own exit. Once a stop has come and the child has exited, the run settles when its output closes, or
+ *  OUTPUT_GRACE_MS (one second) later with what it has read, whichever is first; with no stop, it settles once the child
+ *  has exited and closed its output. run() never closes its own ends of the child's output: after the settle they are read
+ *  and dropped, and do not keep the process alive. A command whose exit Cotal has not seen yet when its stop comes is still
+ *  stopped, even if it had already exited: D1 and D2 show that. D2 reports timed out, and D1, whose login exited 0, reports
+ *  not cancelled. C9, C10 and C11 add one check each, N1, N2, N3, D1 and D2 one more each, R1 to R6 one more each, and G1
+ *  one more, so the file's total is 257.
+ *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes its pid to a marker file just
+ *      before it exits, and exits 3, with a 60 s limit. 200 ms after the marker is seen, `process.kill(pid, 0)` throws ESRCH: a
+ *      zombie still answers it, so the login has been reaped and its exit emitted. The run is still pending then, since the
+ *      setsid holder keeps the output and no stop has come; the signal is then aborted, which signals nothing, and the run
+ *      settles when the holder closes the output, about a second in, before the grace that the abort armed has ended. The
+ *      run reports code 3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted:
+ *      the run reports cancelled. COUNT
+ *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 login_gone_before_abort=1 pending_at_abort=1 control_cancelled=1`;
+ *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in. The limit comes after the
+ *      login's exit, so it signals nothing, and the run waits for the 1 s holder to close the output, or one second after
+ *      the limit, whichever is first: at 400 ms it is still pending. It then reports code 0 and not timed out. The control
+ *      in the same cell is C8's looping login with the same limit: the run reports timed out. COUNT
+ *      `own_exit_before_time_limit code=0 timed_out=0 pending_at_check=1 control_timed_out=1`;
+ *  C11: two reads of a running service's `agent-apps`, through the bridge. Read A has only the stand-in `claude` installed.
+ *      Its `--version` starts a grandchild in its own session, with setsid's absolute path, that sleeps 20 s and then
+ *      touches `$HOME/.held-done`, prints `9.8.7 (Claude Code)` and exits 0. The grandchild holds the output past the 10 s
+ *      limit of the service's version read. The limit comes after the exit and signals nothing, and the read ends one
+ *      second later with the version it read. The cell times the request: `settled_at_limit` is 1 only when it took at
+ *      least 10 s and less than 20 s and `.held-done` is absent when the reply arrives, so a holder that does not sleep or
+ *      does not inherit the output gives a reply under 10 s and 0, and a read that waits for the holder gives 20 s and 0.
+ *      The list shows Claude Code at version 9.8.7. Read B, the control, has the `claude` stand-in removed and a stand-in
+ *      `codex` whose `--version` prints `codex-cli 0.1.0` and is still running at the limit. A fresh `agent-apps` shows no
+ *      version for it. With no setsid at `/usr/bin/setsid` or `/bin/setsid`, the cell prints NOT REACHED with that reason
+ *      and the run fails. COUNT
+ *      `own_exit_version_held management=service version=9.8.7 settled_at_limit=1 control_version=none`.
+ *  N1: the shipped run() on a stand-in login that starts a holder in its own process group, `sh -c 'sleep 2; touch <file>'
+ *      &`, which keeps the login's output, and exits 0, with a 300 ms limit. The limit comes after the exit and signals
+ *      nothing; the run settles one second after it, before the holder's file exists, with code 0 and not timed out, and
+ *      the holder's file then appears. The control in the same cell is a looping login that starts the same holder, with
+ *      the same limit: the run reports timed out, and the holder's file never appears in the 3 s that follow. COUNT
+ *      `own_exit_limit_spares_group code=0 timed_out=0 settled_before_holder=1 holder_finished=1 control_timed_out=1 control_holder_finished=0`;
+ *  N2: the same login and holder, with a 60 s limit. Once `process.kill(pid, 0)` on the login's pid throws ESRCH, so the
+ *      login has been reaped, the signal is aborted. The abort signals nothing; the run settles at least 900 ms and less
+ *      than 2 s after it, the holder still holding the output, before the holder's file exists, with code 0, not cancelled
+ *      and not timed out, and the holder's file then appears. The control in the same cell is the looping login with the
+ *      same holder, aborted 100 ms in: the run reports cancelled, and the holder's file never appears in the 3 s that
+ *      follow. COUNT
+ *      `own_exit_cancel_spares_group code=0 cancelled=0 timed_out=0 login_gone_before_abort=1 settled_one_second_after_abort=1 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
+ *  N3: the shipped run() on a stand-in login that starts a holder in its own session, `setsid sh -c 'echo $$ > <file>;
+ *      sleep 30' &`, and exits 0, with a 300 ms limit. The holder writes its pid, so the cell sees it started. 150 ms in,
+ *      the run is still waiting; the limit comes after the exit and signals nothing, and the run settles one second after
+ *      the limit: at least 1.3 s and less than 2.5 s in, not after 30 s, with code 0 and not timed out. The control in the
+ *      same cell is a holder in its own session that closes the output after 2 s, with a 5 s limit and no stop: the run
+ *      settles when the output closes, at least 1.9 s and less than 4 s in, with code 0 and not timed out. The cell then
+ *      stops the 30 s holder by its pid. COUNT
+ *      `own_exit_session_holder code=0 timed_out=0 holder_started=1 pending_before_limit=1 settled_one_second_after_limit=1 control_settled_on_close=1 control_timed_out=0`.
+ *  D1 and D2 drive a stop that the loop handles before it has read the login's exit and output. Each accepts that the login had
+ *  already exited (it is a zombie at the stop), that Cotal had not seen that exit, and that the stop still kills the login's
+ *  group. The login writes its pid, waits for a go file, then `cat`s a 4,111-byte file the cell wrote (64 filler lines of 64
+ *  bytes, then `codex-cli 9.8.7` with no newline), which `cat` writes in one write, well under the socket's send buffer (64 KiB
+ *  as libuv sets it), so it can't block, and exits 0. It also starts a holder in its own process group,
+ *  `sh -c 'sleep 2; touch <file>' &`. Once the pid is written, the cell blocks the loop in one setImmediate callback: it writes
+ *  the go file, then sleeps in 5 ms Atomics.wait steps until /proc/<pid>/stat shows the login as a zombie, failing with the
+ *  state it saw after 5 s. While it is blocked, nothing it reads from the login is delivered, so no line has been emitted.
+ *  A control's login has not exited at its stop when its /proc entry exists and its state is not Z; any other state, a sleep,
+ *  a run, a fork-time D or a stop, is still a login that runs. The looping control's blocking wait uses that same test.
+ *  D1: inside that callback, before the go file, the cell writes one byte to a socket pair whose other end the cell reads,
+ *      and after the zombie wait it returns. The read callback for that byte is an I/O callback in the next poll, in the
+ *      same batch as the login's exit and output, and it aborts the signal there, which is where a cancel over the
+ *      service's socket runs. The abort is never made from the setImmediate callback itself. Inside the byte's read
+ *      callback, immediately before the abort, the cell reads the login's state: it is still a zombie, since libuv reaps a
+ *      child only in uv__wait_children, from the signal watcher, which runs after every other callback of the batch (libuv
+ *      1.52.1 src/unix/linux.c:1538-1547 and :1560-1563, process.c:75-78 and :127-131; the same at 1.48.0,
+ *      linux.c:1520-1545). So Cotal has not seen the exit at the cancel: the cancel kills the login's group at once, which
+ *      ends the holder; the login's exit is then seen, and with every writer of the output gone the output closes and the
+ *      run settles, with the login's own code 0. A cancel whose login ended with code 0 is not reported as cancelled, so
+ *      the run reports code 0, not cancelled and not timed out. The run settles on the output's close, after everything the
+ *      login wrote has been read, so its last tail line is `codex-cli 9.8.7`. D1 makes no claim about lines read before the
+ *      cancel: the kernel returns a batch in the order each descriptor was first linked to its ready list, which the cell
+ *      does not control. The limit is 60 s. The control in the same cell is a looping login with the same holder and the
+ *      same byte; in that byte's read callback, before the abort, its login has not exited. The run reports cancelled, and
+ *      the holder's file never appears in the 3 s that follow. COUNT
+ *      `stop_before_exit_seen_cancel code=0 cancelled=0 timed_out=0 zombie_at_stop=1 version_in_tail=1 holder_finished=0 control_alive_at_stop=1 control_cancelled=1 control_holder_finished=0`;
+ *  D2: the same login with a 300 ms limit. The callback also waits, the same bounded way, until the limit is overdue, and
+ *      returns; the limit's timer runs in the next timers phase, before the poll that reads the exit. Its fields are read at
+ *      the end of that callback, after the overdue wait, the last moment before the timer, with no poll between. Cotal has not
+ *      seen the exit at the limit, so the limit kills the login's group at once, which ends the holder; the run reports timed
+ *      out, with the login's own code 0, and its last tail line is `codex-cli 9.8.7`. The control is the looping login with the
+ *      same holder and the same wait, whose login has not exited at that moment: the run reports timed out, and the holder's
+ *      file never appears in the 3 s that follow. COUNT
+ *      `stop_before_exit_seen_limit code=0 timed_out=1 zombie_at_stop=1 limit_overdue_at_stop=1 lines_before_stop=0 version_in_tail=1 holder_finished=0 control_alive_at_stop=1 control_timed_out=1 control_holder_finished=0`.
+ *  R1 to R6 drive the shipped run() on stand-in logins with a holder `sh -c 'sleep 2; touch <done>' &` in the login's group
+ *  unless named otherwise. Times are printed as notes and are not predicted.
+ *  R1: a stop before the exit is seen. A looping login with a 300 ms limit: the limit kills its group, the run reports timed
+ *      out with no exit code, and the holder's file never appears in the 3 s that follow. The control is a login that exits 0
+ *      at once, with the same limit: the run reports code 0, not timed out, and the holder's file appears. COUNT
+ *      `stop_before_exit_kills timed_out=1 code=null holder_finished=0 control_timed_out=0 control_code=0 control_holder_finished=1`;
+ *  R2: the exit seen before the stop. A login that exits 3 at once, with a 60 s limit; once its pid answers ESRCH, the signal
+ *      is aborted. The run reports code 3, not cancelled and not timed out, and the holder's file appears. The control is a
+ *      looping login aborted 100 ms in: the run reports cancelled, and the holder's file never appears. COUNT
+ *      `exit_seen_before_stop code=3 cancelled=0 timed_out=0 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
+ *  R3: a signal already aborted when run() starts. The login prints `started` and loops. The cancel is made before the login's
+ *      exit can be seen, so it kills the group at once: the run reports cancelled with no exit code, and the holder's file never
+ *      appears. The control is the same login with a signal that is never aborted and a 300 ms limit: the run reports timed out
+ *      and not cancelled. COUNT
+ *      `already_aborted_cancels cancelled=1 code=null holder_finished=0 control_cancelled=0 control_timed_out=1`;
+ *  R4: after the settle, a line is neither kept nor emitted. A login whose holder waits for a file the cell writes after the
+ *      settle, then prints `late line` and touches its file; the login exits 0 at once, with a 300 ms limit. Half a second after
+ *      the holder's file appears, the tail the run returned has no `late line`, and no emitted line is `late line`. The
+ *      control's holder prints `early line` at once, before the login exits, and the login waits 200 ms before it exits: that
+ *      line is in the tail and was emitted. COUNT
+ *      `late_line_dropped late_in_tail=0 late_emitted=0 holder_finished=1 control_early_in_tail=1 control_early_emitted=1`;
+ *  R5: a holder that writes after the settle keeps running and finishes. Its holder waits for a file the cell writes after the
+ *      settle, then writes a line every 100 ms for 2 s, then touches its file; an EXIT trap writes its exit status. The login
+ *      exits 0 at once, with a 300 ms limit. The holder's file appears and its status is 0. The control is a looping login with
+ *      the same holder: the limit kills the group, so the holder's file never appears and no status is written. COUNT
+ *      `writer_survives_settle holder_finished=1 holder_status=0 control_holder_finished=0 control_holder_status=none`;
+ *  R6: the kill path settles one second after the login's exit, without waiting for a process in another session that holds
+ *      the output. A looping login starts `setsid sh -c 'trap "touch <exited>" EXIT; sleep 5' &`, with a 300 ms limit. The
+ *      holder's trap writes its file on EXIT, before its exit closes the output, and the cell reads whether that file
+ *      exists in the run's own settle callback, not by polling. At the settle the holder has not exited, and the run
+ *      reports timed out with no exit code. The control is a run with no stop: a login that exits 0 at once with the same
+ *      holder sleeping 1 s and a 5 s limit; it settles at the close, after the holder's trap has run, with code 0. The
+ *      run's own settle time is printed as a note. COUNT
+ *      `kill_settles_before_holder holder_exited_at_settle=0 timed_out=1 code=null control_holder_exited_at_settle=1 control_code=0`;
+ *  G1: a login with no holder, stopped by its time limit before its exit is seen. It prints `last line`, then sleeps 0.2 s
+ *      and exits 0, with a 100 ms limit: the limit kills it while it is alive, after its last line was written. With no
+ *      other writer, the output closes at the kill, and the run settles on that close, under one second from the start,
+ *      timed out with no exit code, and `last line` is in the tail. The control is the same login with a holder in its own
+ *      session, `setsid sh -c 'trap "touch <exited>" EXIT; sleep 5' &`, that keeps the output open. The kill does not reach
+ *      the holder; the login's exit is seen, and the run settles one second after it: at least 1,000 ms and less than
+ *      2,500 ms after the run starts, since the limit is 100 ms and the second starts only after the kill, timed out, and
+ *      the holder's trap file does not yet exist at the settle. The settle times are printed as notes. COUNT
+ *      `grace_only_when_held settled_under_grace=1 timed_out=1 code=null last_in_tail=1 control_settled_after_grace=1 control_timed_out=1 control_holder_running_at_settle=1`.
+ *  S1: installedVersion reads a stand-in that prints 9.8.7 and exits 0 while a separate session holds the output open.
+ *      It returns 9.8.7 about one second after the 15 s limit; the same command without the holder returns 9.8.7 promptly.
+ *      COUNT status_version_exit_held version=9.8.7 at_grace=1 control_version=9.8.7 control_prompt=1 holder_left=0
+ *  S2: installedVersion reads a stand-in still running at the limit, with a separate session holding the output open.
+ *      It returns no version about one second after the limit; the no-holder control returns no version on close before the grace ends.
+ *      COUNT status_version_running_held version=none at_grace=1 control_version=none control_at_limit=1 holder_left=0
+ *  S3: the running service's Codex row reads signed-in at least 15,000 ms and under 18,000 ms from the status command's start
+ *      when its output is held open. Without the holder it reads signed-in in under 3,000 ms from that command's own start,
+ *      and a subsequent sign-in change succeeds while the old holder is alive.
+ *      COUNT status_service_held management=service state=signed-in at_grace=1 control_state=signed-in control_prompt=1 change_ok=1 holder_left=0
+ *  S4: statusReading reads Codex's signed-out text on stderr with empty stdout and exit 1 while a separate session holds the output open.
+ *      It returns out about one second after the limit; the same command without the holder returns out promptly.
+ *      COUNT status_signed_out_held reading=out at_grace=1 control_reading=out control_prompt=1 holder_left=0
+ *  The four Linux cells run concurrently, each kills its 40 s holder by PID and checks cleanup, and each adds one check,
+ *  taking the Linux total from 257 to 261.
+ *  The Linux installer download cells call agentAppRequest with real curl and a loopback HTTPS server, and shorten only
+ *  the installer timer to 750 ms. Each has a complete-download control; curl closes zero and the harness shows 9.8.7.
+ *  A complete script installs and curl closes zero on its own, before the time limit. COUNT
+ *      installer_download_complete outcome=ok curl_gone=1 on_time=1 control_ok=1
+ *  A partial script with an open connection hits the installer limit and the one-second download grace. The request
+ *  reports the installer failure and curl is gone when it answers. COUNT
+ *      installer_download_stalled outcome=OPERATION_FAILED curl_gone=1 on_time=1 control_ok=1
+ *  A slow script larger than the pipe hits the same limit and grace; the control sends the full script at once. COUNT
+ *      installer_download_backpressure outcome=OPERATION_FAILED curl_gone=1 on_time=1 control_ok=1
+ *  An HTTP 404 lets the shell exit on empty input, but the reply still refuses the failed download. COUNT
+ *      installer_download_refused outcome=DEPENDENCY_UNAVAILABLE curl_gone=1 on_time=1 control_ok=1
+ *  In the next five cells the installer ends by itself with exit 0. Each has a complete download with the plain curl as its control.
+ *  An installer that ends before curl's output does keeps its own result, whatever curl does next: the harness shows 9.8.7, and the
+ *  reply comes less than 1,750 ms after the shell's exit. That is the first two cells.
+ *  A script installs and exits 0 while the server holds the connection open: curl is stopped 950 to 1,500 ms after the shell's
+ *  exit. COUNT
+ *      installer_download_ended outcome=ok curl=stopped curl_gone=1 on_time=1 control_ok=1
+ *  The same script, but the server drops the connection 300 ms after the shell's exit: curl fails by itself 250 to 950 ms after
+ *  that exit, inside the grace. COUNT
+ *      installer_download_dropped outcome=ok curl=failed curl_gone=1 on_time=1 control_ok=1
+ *  An installer that has read to the end of curl's output counts only if curl exits 0. That is the other three.
+ *  A curl whose helper keeps its error output open after curl exits 0: the wait for its close runs out twice, so the reply comes
+ *  1,950 to 2,750 ms after the shell's exit, and the helper is still running then. COUNT
+ *      installer_download_held outcome=ok curl=complete helper=1 curl_gone=1 on_time=1 control_ok=1
+ *  The same curl and helper on an HTTP 404: curl exits 22, and after the same two waits the failed download is refused. COUNT
+ *      installer_download_held_refused outcome=DEPENDENCY_UNAVAILABLE curl=failed helper=1 curl_gone=1 on_time=1 control_ok=1
+ *  A curl that closes its output after an HTTP 404 and stays running: it is stopped 950 to 1,500 ms after the shell's exit, and the
+ *  download is refused although an older copy of the harness is already on PATH. The control installs 9.8.7 over the same copy. COUNT
+ *      installer_download_lingering outcome=DEPENDENCY_UNAVAILABLE curl=stopped curl_gone=1 on_time=1 control_ok=1
+ *  For the lost-caller cell and its control, the limit is 3,500 ms. A disposable caller exits once curl receives the partial script.
+ *  Its install says "the Probe harness installer was stopped before it finished" (stopped=1), with curl gone by the reply and the
+ *  next app change admitted; with the caller still present, the same stalled download reports the installer time limit. COUNT
+ *      installer_download_lost_caller outcome=OPERATION_FAILED stopped=1 curl_gone=1 on_time=1 next_ok=1 control_ok=1
+ *  Each download cell adds one check, bringing the Linux total from 261 to 271.
+ *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer as createHttpsServer } from "node:https";
+import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { extensionsManifestPath, saveExtensionsManifest } from "@cotal-ai/workspace";
 import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { CLAUDE_PROVIDER_KEYS } from "../../extensions/connector-claude-code/src/provider-keys.js";
 import { daemonPaths } from "../daemon/endpoint.js";
@@ -20,8 +248,8 @@ import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
-import { statusReading } from "../daemon/agent-app-status.js";
-import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
+import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
+import { agentAppRequest, daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 import { userServiceFixture } from "./_user-service-fixture.js";
@@ -72,6 +300,250 @@ function isolated(name: string) {
   return { dir, env, home: join(dir, "home") };
 }
 type Isolated = ReturnType<typeof isolated>;
+
+const downloadLimitMs = 750;
+const downloadScript = `mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/probe-harness" <<'STUB'
+#!/bin/sh
+echo 9.8.7
+STUB
+chmod +x "$HOME/.local/bin/probe-harness"
+`;
+const largeDownloadScript = Buffer.from(("#" + "x".repeat(1022) + "\n").repeat(1024) + downloadScript);
+// Curl holds back a few KiB of output, so the script that ends itself is followed by enough comment lines to be passed on.
+const endedDownloadScript = Buffer.from(downloadScript + "exit 0\n" + ("#" + "x".repeat(1022) + "\n").repeat(16));
+
+type InstallerDownloadMode = "complete" | "stalled" | "backpressure" | "refused" | "ended" | "dropped";
+
+async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: string, mode: InstallerDownloadMode, large = false,
+  options?: { limit: number; ready?: string; paths: ReturnType<typeof daemonPaths> }, olderCopy = false) {
+  const home = mkdtempSync(join(root, "installer-download-"));
+  const bin = join(home, ".local", "bin");
+  const path = `${bin}:${dirname(curlPath)}:/usr/bin:/bin`;
+  const environment = { HOME: home, XDG_CONFIG_HOME: join(home, "config"), PATH: path, CURL_CA_BUNDLE: certPath, NO_PROXY: "127.0.0.1" };
+  const saved = Object.fromEntries(Object.keys(environment).map(name => [name, process.env[name]]));
+  const timers = globalThis.setTimeout;
+  let onShellExit: (() => void) | undefined;
+  const server = createHttpsServer({ key, cert: readFileSync(certPath) }, (req, res) => {
+    if (req.url !== "/install" || mode === "refused") { res.writeHead(404).end(); return; }
+    res.writeHead(200);
+    if (mode === "stalled") {
+      res.write(largeDownloadScript.subarray(0, 8192));
+      if (options?.ready) writeFileSync(options.ready, "ready");
+    } else if (mode === "backpressure") {
+      let offset = 0;
+      const send = () => {
+        res.write(largeDownloadScript.subarray(offset, offset + 16_384));
+        offset += 16_384;
+        if (offset >= largeDownloadScript.length) res.end();
+      };
+      const stream = setInterval(send, 50);
+      res.once("close", () => clearInterval(stream));
+      send();
+    } else if (mode === "ended" || mode === "dropped") {
+      if (mode === "dropped") onShellExit = () => { timers(() => req.socket.destroy(), 300); };
+      res.write(endedDownloadScript);
+    } else res.end(large ? largeDownloadScript : downloadScript);
+  });
+  const prototype = ChildProcess.prototype as ChildProcess & { spawn(options: { file: string; args: string[] }): number };
+  const spawnProcess = prototype.spawn;
+  let download: ChildProcess | undefined;
+  let downloadClosed = false;
+  let curlCode: number | null | undefined;
+  let curlSignal: NodeJS.Signals | null = null;
+  let curlClosedAt: number | undefined;
+  let shellCode: number | null | undefined;
+  let shellSignal: NodeJS.Signals | null = null;
+  let shellExit: number | undefined;
+  let downloadClose: Promise<unknown> | undefined;
+  let started: number | undefined;
+  let watchdogKilled = false;
+  const watchdog = timers(() => { watchdogKilled = download?.kill("SIGKILL") ?? false; }, 10_000);
+  try {
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    const address = server.address();
+    assert(address && typeof address !== "string");
+    Object.assign(process.env, environment);
+    writeFileSync(join(home, ".bash_profile"), `export PATH='${path}'\n`);
+    if (olderCopy) {
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, "probe-harness"), "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
+    }
+    assert(extensionsManifestPath().startsWith(`${home}/`));
+    saveExtensionsManifest({ extensions: [{
+      pkg: "probe-harness", version: "1.0.0", commands: [], provides: [{ kind: "connector", name: "probe-harness" }],
+      connectors: [{ name: "probe-harness", requires: ["probe-harness"], eventPlane: false, install: {
+        title: "Probe harness", maker: "Probe", installers: { linux: {
+          script: `https://127.0.0.1:${address.port}/install`, shell: "sh", binDir: "~/.local/bin",
+        } },
+      } }],
+    }] });
+    prototype.spawn = function (this: ChildProcess, options) {
+      const result = spawnProcess.call(this, options);
+      if (options.file === curlPath) {
+        download = this;
+        downloadClose = new Promise<void>(resolve => this.once("close", (code, signal) => {
+          downloadClosed = true; curlCode = code; curlSignal = signal; curlClosedAt = performance.now(); resolve();
+        }));
+      } else if (basename(options.file) === "sh" && options.args.length === 1) {
+        this.once("exit", (code, signal) => { shellCode = code; shellSignal = signal; shellExit = performance.now(); onShellExit?.(); });
+      }
+      return result;
+    };
+    // Shorten only the shipped installer's 15-minute timer, without changing its stop or output grace.
+    globalThis.setTimeout = Object.assign(function (callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) {
+      if (ms === 900_000) { started = performance.now(); ms = options?.limit ?? downloadLimitMs; }
+      return timers(callback, ms, ...args);
+    }, timers);
+    let outcome = "ok", native: string | undefined, version: string | undefined, message = "", downloadRefusal = false;
+    try {
+      const install = () => agentAppRequest({ op: "agent-app-install", name: "probe-harness" }, "local", () => {});
+      const result = await (options ? withAppMutation(options.paths, install) : install());
+      version = "app" in result ? result.app.version : undefined;
+    } catch (error) {
+      const failure = error as NodeJS.ErrnoException & { native?: { code: string } };
+      outcome = failure.code ?? "unexpected";
+      native = failure.native?.code;
+      message = failure.message;
+      downloadRefusal = message.startsWith("the installer could not be downloaded from ");
+    }
+    assert(started !== undefined && download?.pid !== undefined, "installer and real curl were not reached");
+    const answered = performance.now();
+    const elapsed = answered - started;
+    const curlGone = (downloadClosed || download.exitCode !== null) && !existsSync(`/proc/${download.pid}`);
+    assert(!watchdogKilled, "the installer request reached the test watchdog");
+    return { outcome, native, version, message, downloadRefusal, elapsed, afterShellExit: shellExit === undefined ? undefined : answered - shellExit,
+      curlAfterShell: shellExit === undefined || curlClosedAt === undefined ? undefined : curlClosedAt - shellExit,
+      curlGone, curlCode, curlExit: download.exitCode, curlSignal, shellCode, shellSignal };
+  } finally {
+    globalThis.setTimeout = timers;
+    prototype.spawn = spawnProcess;
+    clearTimeout(watchdog);
+    if (download && !downloadClosed) {
+      download.kill("SIGKILL");
+      await Promise.race([downloadClose, delay(1_000)]);
+    }
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+async function installerDownloadCells() {
+  const curlPath = ["/usr/bin/curl", "/bin/curl"].find(existsSync);
+  const openssl = ["/usr/bin/openssl", "/bin/openssl"].find(existsSync);
+  assert(curlPath && openssl, "installer download cells require curl and openssl");
+  const keyPath = join(root, "installer-test-key.pem"), certPath = join(root, "installer-test-cert.pem");
+  execFileSync(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyPath, "-out", certPath], { stdio: "ignore" });
+  const key = readFileSync(keyPath);
+  for (const mode of ["complete", "stalled", "backpressure", "refused"] as const) {
+    const control = await installerDownloadTrial(curlPath, key, certPath, "complete", mode !== "stalled");
+    const result = await installerDownloadTrial(curlPath, key, certPath, mode, false);
+    const complete = mode === "complete";
+    const refused = mode === "refused";
+    const expected = complete ? "ok" : refused ? "DEPENDENCY_UNAVAILABLE" : "OPERATION_FAILED";
+    const onTime = complete || refused ? result.elapsed < downloadLimitMs : result.elapsed >= downloadLimitMs + 950 && result.elapsed < downloadLimitMs + 1_500;
+    const controlOk = control.outcome === "ok" && control.version === "9.8.7" && control.curlGone && control.curlCode === 0 && control.elapsed < downloadLimitMs;
+    const fields = `installer_download_${mode} outcome=${result.outcome} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} control_ok=${Number(controlOk)}`;
+    console.log(`  COUNT ${fields}`);
+    check(result.outcome === expected && result.curlGone && onTime && controlOk
+      && (complete ? result.version === "9.8.7" && result.curlCode === 0
+        : refused ? result.downloadRefusal && result.curlCode === 22 && result.shellCode === 0
+          : result.native === "INSTALLER_FAILED" && result.curlSignal === "SIGKILL" && result.shellSignal === "SIGKILL"),
+    `${fields}; elapsed ${Math.round(result.elapsed)} ms, control ${Math.round(control.elapsed)} ms`);
+  }
+  await endedInstallerCells(curlPath, key, certPath);
+  await lostInstallerCallerCell(curlPath, keyPath, certPath);
+}
+
+/** The installer ends by itself. Before the end of curl's output its own result stands; after it, only a curl that exits 0 counts. */
+async function endedInstallerCells(curlPath: string, key: Buffer, certPath: string) {
+  // This curl leaves a helper holding its error output, so its close does not come when it exits.
+  const heldCurl = join(mkdtempSync(join(root, "held-curl-")), "curl");
+  const helperFile = join(dirname(heldCurl), "helper.pid");
+  writeFileSync(heldCurl, `#!/bin/sh\nsleep 20 > /dev/null &\necho "$!" > '${helperFile}'\nexec '${curlPath}' "$@"\n`, { mode: 0o700 });
+  const helperRuns = () => { try { return process.kill(Number(readFileSync(helperFile, "utf8")), 0); } catch { return false; } };
+  const stopHelper = () => { if (helperRuns()) process.kill(Number(readFileSync(helperFile, "utf8")), "SIGKILL"); rmSync(helperFile, { force: true }); };
+  // This curl closes its output when its download ends, then stays running until it is stopped.
+  const lingeringCurl = join(mkdtempSync(join(root, "lingering-curl-")), "curl");
+  writeFileSync(lingeringCurl, `#!/bin/sh\n'${curlPath}' "$@"\nexec sleep 20 > /dev/null\n`, { mode: 0o700 });
+  const within = (ms: number | undefined, from: number, to: number) => ms !== undefined && ms >= from && ms < to;
+  const cells: { cell: string; curlFile: string; mode: InstallerDownloadMode; expected: string; refused?: true; olderCopy?: true }[] = [
+    { cell: "ended", curlFile: curlPath, mode: "ended", expected: "stopped" },
+    { cell: "dropped", curlFile: curlPath, mode: "dropped", expected: "failed" },
+    { cell: "held", curlFile: heldCurl, mode: "complete", expected: "complete" },
+    { cell: "held_refused", curlFile: heldCurl, mode: "refused", expected: "failed", refused: true },
+    { cell: "lingering", curlFile: lingeringCurl, mode: "refused", expected: "stopped", refused: true, olderCopy: true },
+  ];
+  try {
+    for (const { cell, curlFile, mode, expected, refused, olderCopy } of cells) {
+      const held = curlFile === heldCurl;
+      const control = await installerDownloadTrial(curlPath, key, certPath, "complete", true, undefined, olderCopy);
+      const result = await installerDownloadTrial(curlFile, key, certPath, mode, false, undefined, olderCopy);
+      const helper = held && helperRuns();
+      stopHelper();
+      const curl = result.curlSignal === "SIGKILL" ? "stopped" : result.curlExit === 0 ? "complete" : result.curlExit === null ? "unknown" : "failed";
+      // After the waits, an install finishes with the same steps its control completes within the limit.
+      const onTime = held ? within(result.afterShellExit, 1_950, 2_000 + downloadLimitMs)
+        : within(result.afterShellExit, 0, 1_000 + downloadLimitMs)
+          && (cell === "dropped" ? within(result.curlAfterShell, 250, 950) : within(result.curlAfterShell, 950, 1_500));
+      const controlOk = control.outcome === "ok" && control.version === "9.8.7" && control.curlGone && control.curlCode === 0 && control.elapsed < downloadLimitMs;
+      const fields = `installer_download_${cell} outcome=${result.outcome} curl=${curl}${held ? ` helper=${Number(helper)}` : ""} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} control_ok=${Number(controlOk)}`;
+      console.log(`  COUNT ${fields}`);
+      check((refused ? result.outcome === "DEPENDENCY_UNAVAILABLE" && result.downloadRefusal : result.outcome === "ok" && result.version === "9.8.7")
+        && result.shellCode === 0 && result.curlGone && onTime && controlOk && curl === expected && helper === held,
+      `${fields}; curl closed ${Math.round(result.curlAfterShell ?? -1)} ms and the reply came ${Math.round(result.afterShellExit ?? -1)} ms after the shell's exit; ${result.message}`);
+    }
+  } finally { stopHelper(); }
+}
+
+const lostCallerLimitMs = 3_500;
+
+async function installerLostCallerWorker(dir: string, curlPath: string, keyPath: string, certPath: string) {
+  const paths = daemonPaths({ COTAL_HOME: join(dir, "state") }, join(dir, "state"));
+  const key = readFileSync(keyPath);
+  const result = await installerDownloadTrial(curlPath, key, certPath, "stalled", false,
+    { limit: lostCallerLimitMs, ready: join(dir, "ready"), paths });
+  const next = await installerDownloadTrial(curlPath, key, certPath, "complete", false, { limit: lostCallerLimitMs, paths });
+  writeFileSync(join(dir, "result"), JSON.stringify({ result, next }));
+}
+
+async function lostInstallerCallerCell(curlPath: string, keyPath: string, certPath: string) {
+  const dir = mkdtempSync(join(root, "lost-installer-caller-"));
+  const paths = daemonPaths({ COTAL_HOME: join(dir, "control-state") }, join(dir, "control-state"));
+  const control = await installerDownloadTrial(curlPath, readFileSync(keyPath), certPath, "stalled", false, { limit: lostCallerLimitMs, paths });
+  const caller = spawn(process.execPath, ["-e", `
+    const { spawn } = require('node:child_process');
+    const { existsSync } = require('node:fs');
+    const [ready, ...args] = process.argv.slice(1);
+    const worker = spawn(process.execPath, args, { stdio: 'ignore' });
+    const watch = setInterval(() => { if (existsSync(ready)) process.exit(0); }, 20);
+    worker.once('exit', () => { clearInterval(watch); process.exit(1); });
+    setTimeout(() => { worker.kill(); process.exit(1); }, 10000).unref();
+  `, join(dir, "ready"), ...process.execArgv, fileURLToPath(import.meta.url), "--installer-lost-caller", dir, curlPath, keyPath, certPath],
+  { stdio: "ignore" });
+  assert.deepEqual(await once(caller, "exit"), [0, null], "the fixture caller did not exit after the download started");
+  const resultPath = join(dir, "result");
+  await waitFor(() => existsSync(resultPath), "the orphaned installer request and next change");
+  type Trial = Awaited<ReturnType<typeof installerDownloadTrial>>;
+  const { result, next } = JSON.parse(readFileSync(resultPath, "utf8")) as { result: Trial; next: Trial };
+  const onTime = result.elapsed < lostCallerLimitMs && result.afterShellExit !== undefined
+    && result.afterShellExit >= 950 && result.afterShellExit < 1_500;
+  const nextOk = next.outcome === "ok" && next.version === "9.8.7" && next.curlGone && next.curlCode === 0;
+  const controlOk = control.outcome === "OPERATION_FAILED" && control.native === "INSTALLER_FAILED" && control.curlGone
+    && control.message === "the Probe harness installer did not finish within 15 minutes and was stopped"
+    && control.elapsed >= lostCallerLimitMs + 950 && control.elapsed < lostCallerLimitMs + 1_500;
+  const stopped = result.message === "the Probe harness installer was stopped before it finished";
+  const fields = `installer_download_lost_caller outcome=${result.outcome} stopped=${Number(stopped)} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} next_ok=${Number(nextOk)} control_ok=${Number(controlOk)}`;
+  console.log(`  COUNT ${fields}`);
+  check(result.outcome === "OPERATION_FAILED" && result.native === "INSTALLER_FAILED" && stopped && result.shellSignal === "SIGKILL"
+    && result.curlSignal === "SIGKILL" && result.curlGone && onTime && nextOk && controlOk,
+  `${fields}; elapsed ${Math.round(result.elapsed)} ms, control ${Math.round(control.elapsed)} ms`);
+}
 
 /** A fixture installer that puts a stub harness in ~/.local/bin, the way the makers' scripts do. */
 function installer(target: Isolated, host: string, binary: string, body: string, exit = 0, before = ""): void {
@@ -148,6 +620,704 @@ function recordService(target: Isolated, entry = cli) {
   writeFileSync(unitPath, unit, { mode: 0o600 });
   writeFileSync(receiptFile, receipt, { mode: 0o600 });
   return { paths, unitPath, unit, receiptFile, receipt };
+}
+
+/** A stand-in `codex` for the sign-in cancel cells. Each `login` takes the name in `$HOME/.next-login`, records its pid as
+ *  `$HOME/.pid-<name>` and waits for `$HOME/.release-<name>`; once released it marks the account signed in and exits 0. */
+const HELD_CODEX = `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo "codex-cli 0.1.0";;
+  "login status") if [ -f "$HOME/.signed-in" ]; then echo "Logged in"; exit 0; fi; printf 'Not logged in\\n' >&2; exit 1;;
+  "login ") name=$(cat "$HOME/.next-login"); printf '%s\\n' "$$" > "$HOME/.pid-$name"; echo "Waiting for the browser"
+    while [ ! -e "$HOME/.release-$name" ]; do sleep 0.1; done; touch "$HOME/.signed-in"; exit 0;;
+esac
+`;
+
+/** Whether a stand-in login's recorded pid is still a process whose environment names this HOME, read from /proc as Cell 7
+ *  reads it, so a reused pid passes only if its process also names this HOME. */
+function loginAlive(home: string, pid: number): boolean {
+  try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`HOME=${home}`); } catch { return false; }
+}
+
+/** One service sign-in through the bridge, held by the stand-in until its release file appears. */
+function heldSignIn(target: Isolated, name: string) {
+  writeFileSync(join(target.home, ".next-login"), name);
+  let attempt: string | undefined;
+  let settled = false;
+  const frames = new Promise<Frame[]>((resolve, reject) => {
+    const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "ignore"] });
+    let out = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      out += chunk;
+      for (const line of out.split("\n").slice(0, -1)) {
+        const frame = JSON.parse(line) as Frame & { attempt?: string };
+        if (frame.event === "agent-app-progress" && typeof frame.attempt === "string") attempt ??= frame.attempt;
+      }
+    });
+    child.once("close", () => {
+      settled = true;
+      try { resolve(out.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Frame)); } catch (error) { reject(error); }
+    });
+    child.stdin.end(`${JSON.stringify({ op: "agent-app-sign-in", name: "codex" })}\n`);
+  });
+  const pidFile = join(target.home, `.pid-${name}`);
+  return {
+    frames,
+    settled: () => settled,
+    started: async () => {
+      const pid = await waitFor(() => existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : undefined, `the ${name} login to start`);
+      return { pid, attempt: await waitFor(() => attempt, `the ${name} attempt`) };
+    },
+    release: () => writeFileSync(join(target.home, `.release-${name}`), ""),
+  };
+}
+
+const cancelSignIn = async (target: Isolated, attempt: string) => resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+const nativeCode = (frame: Frame) => (frame.error?.native as { code?: string } | undefined)?.code;
+
+/** C8 in the header: the shipped run() keeps the first thing that stopped its child. The stand-in login starts a grandchild in
+ *  its own session that holds the login's stdout for about a second, so the kill of the login's group leaves the close late. */
+async function signInCancelAfterTimeLimit() {
+  const dir = mkdtempSync(join(root, "c8-"));
+  const login = join(dir, "login");
+  writeFileSync(login, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  // The time limit first; the run waits for the grandchild's close or the grace, so it is still pending at the abort at 400 ms.
+  const late = new AbortController();
+  let closed = false;
+  const first = runChild(login, [], { env, timeoutMs: 200, signal: late.signal }).finally(() => { closed = true; });
+  await delay(400);
+  const pendingAtAbort = !closed;
+  late.abort();
+  const timed = await first;
+  // The control: the abort first, with a time limit far off.
+  const early = new AbortController();
+  const second = runChild(login, [], { env, timeoutMs: 60_000, signal: early.signal });
+  await delay(100);
+  early.abort();
+  const control = await second;
+  rmSync(dir, { recursive: true, force: true });
+  console.log(`  COUNT sign_in_cancel_after_timeout timed_out=${timed.timedOut ? 1 : 0} cancelled=${timed.cancelled ? 1 : 0} pending_at_abort=${pendingAtAbort ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+  check(pendingAtAbort && timed.timedOut && !timed.cancelled && !control.timedOut && control.cancelled === true,
+    `C8: ${JSON.stringify({ pendingAtAbort, timed: { timedOut: timed.timedOut, cancelled: timed.cancelled }, control: { timedOut: control.timedOut, cancelled: control.cancelled } })}`);
+}
+
+/** C9 and C10 in the header: the shipped run() keeps the login's own exit as the first thing that stopped it. The stand-in
+ *  login starts a grandchild in its own session that holds its output for about a second, writes its pid and exits. */
+async function ownExitFirst() {
+  const dir = mkdtempSync(join(root, "c9-"));
+  const login = join(dir, "login"), looping = join(dir, "looping"), marker = join(dir, "marker");
+  writeFileSync(login, `#!/bin/sh\nsetsid sh -c 'sleep 1' &\necho $$ > "$MARKER"\nexit "$CODE"\n`, { mode: 0o700 });
+  writeFileSync(looping, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
+  const env = (code: number) => ({ PATH: process.env.PATH ?? "/usr/bin:/bin", MARKER: marker, CODE: String(code) });
+  // C9: the login exits 3 by itself, then the abort, before the close.
+  {
+    const abort = new AbortController();
+    let closed = false;
+    const ran = runChild(login, [], { env: env(3), timeoutMs: 60_000, signal: abort.signal }).finally(() => { closed = true; });
+    const pid = await waitFor(() => existsSync(marker) ? Number(readFileSync(marker, "utf8")) || undefined : undefined, "the login's pid");
+    await delay(200);
+    // A zombie still answers signal 0, so ESRCH means Node has reaped the login and emitted its exit.
+    let loginGoneBeforeAbort = false;
+    try { process.kill(pid, 0); } catch (error) { loginGoneBeforeAbort = (error as NodeJS.ErrnoException).code === "ESRCH"; }
+    const pendingAtAbort = !closed;
+    abort.abort();
+    const own = await ran;
+    const early = new AbortController();
+    const second = runChild(looping, [], { env: env(0), timeoutMs: 60_000, signal: early.signal });
+    await delay(100);
+    early.abort();
+    const control = await second;
+    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} pending_at_abort=${pendingAtAbort ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+    check(own.code === 3 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && pendingAtAbort && control.cancelled === true,
+      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, pendingAtAbort, control: { cancelled: control.cancelled } })}`);
+  }
+  rmSync(marker, { force: true });
+  // C10: the login exits 0 by itself, then its 200 ms limit, before the close.
+  {
+    let closed = false;
+    const ran = runChild(login, [], { env: env(0), timeoutMs: 200 }).finally(() => { closed = true; });
+    await delay(400);
+    const pendingAtCheck = !closed;
+    const own = await ran;
+    const control = await runChild(looping, [], { env: env(0), timeoutMs: 200 });
+    console.log(`  COUNT own_exit_before_time_limit code=${own.code} timed_out=${own.timedOut ? 1 : 0} pending_at_check=${pendingAtCheck ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && pendingAtCheck && control.timedOut,
+      `C10: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, pendingAtCheck, control: { timedOut: control.timedOut } })}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** N1, N2 and N3 in the header: a stop after the login's own exit sends no signal, and the run settles when the output closes or one second after the stop. */
+async function stopAfterOwnExit() {
+  const dir = mkdtempSync(join(root, "n1-"));
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  if (!setsid) {
+    console.log("  NOT REACHED N3: no setsid at /usr/bin/setsid or /bin/setsid, so no holder could run in its own session");
+    throw new Error("N3 not reached: setsid is missing");
+  }
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  /** A login that starts `holder` in the background and writes its own pid to `<name>.pid`, then exits 0, or keeps running. */
+  const login = (name: string, holder: string, loops: boolean) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\n${holder} &\necho $$ > "${join(dir, `${name}.pid`)}"\n${loops ? "while :; do sleep 0.05; done" : "exit 0"}\n`, { mode: 0o700 });
+    return file;
+  };
+  const groupHolder = (done: string) => `sh -c 'sleep 2; touch "${join(dir, done)}"'`;
+  const finished = (done: string) => existsSync(join(dir, done));
+  const reaped = (name: string) => {
+    const pid = Number(readFileSync(join(dir, `${name}.pid`), "utf8"));
+    try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  };
+  // N1: the 300 ms limit after the login's exit 0 settles the run and leaves the group's holder running.
+  {
+    const own = await runChild(login("n1", groupHolder("n1.done"), false), [], { env, timeoutMs: 300 });
+    const settledBeforeHolder = !finished("n1.done");
+    await waitFor(() => finished("n1.done"), "N1's holder");
+    const control = await runChild(login("n1c", groupHolder("n1c.done"), true), [], { env, timeoutMs: 300 });
+    await delay(3_000);
+    console.log(`  COUNT own_exit_limit_spares_group code=${own.code} timed_out=${own.timedOut ? 1 : 0} settled_before_holder=${settledBeforeHolder ? 1 : 0} holder_finished=${finished("n1.done") ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_holder_finished=${finished("n1c.done") ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && settledBeforeHolder && finished("n1.done") && control.timedOut && !finished("n1c.done"),
+      `N1: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, settledBeforeHolder, control: { timedOut: control.timedOut } })}`);
+  }
+  // N2: an abort after the login has been reaped settles the run about one second after the abort and leaves the group's holder running.
+  {
+    const abort = new AbortController();
+    const ran = runChild(login("n2", groupHolder("n2.done"), false), [], { env, timeoutMs: 60_000, signal: abort.signal });
+    await waitFor(() => existsSync(join(dir, "n2.pid")) && reaped("n2"), "N2's login to be reaped");
+    const loginGoneBeforeAbort = reaped("n2");
+    const aborted = Date.now();
+    abort.abort();
+    const own = await ran;
+    const sinceAbort = Date.now() - aborted;
+    const settledOneSecondAfterAbort = sinceAbort >= 900 && sinceAbort < 2_000 && !finished("n2.done");
+    await waitFor(() => finished("n2.done"), "N2's holder");
+    const early = new AbortController();
+    const second = runChild(login("n2c", groupHolder("n2c.done"), true), [], { env, timeoutMs: 60_000, signal: early.signal });
+    await delay(100);
+    early.abort();
+    const control = await second;
+    await delay(3_000);
+    console.log(`  COUNT own_exit_cancel_spares_group code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} settled_one_second_after_abort=${settledOneSecondAfterAbort ? 1 : 0} holder_finished=${finished("n2.done") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_holder_finished=${finished("n2c.done") ? 1 : 0}`);
+    check(own.code === 0 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && settledOneSecondAfterAbort && finished("n2.done") && control.cancelled === true && !finished("n2c.done"),
+      `N2: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, sinceAbort, control: { cancelled: control.cancelled } })}`);
+  }
+  // N3: a holder in its own session no longer keeps the run waiting past the limit; one that closes first settles on its close.
+  {
+    const holderPid = join(dir, "n3.holder");
+    const started = Date.now();
+    let closed = false;
+    const ran = runChild(login("n3", `${setsid} sh -c 'echo $$ > "${holderPid}"; sleep 30'`, false), [], { env, timeoutMs: 300 }).finally(() => { closed = true; });
+    await delay(150);
+    const pendingBeforeLimit = !closed;
+    const own = await ran;
+    const elapsed = Date.now() - started;
+    const settledOneSecondAfterLimit = elapsed >= 1_300 && elapsed < 2_500;
+    const holderStarted = existsSync(holderPid);
+    const controlStarted = Date.now();
+    const control = await runChild(login("n3c", `${setsid} sh -c 'sleep 2'`, false), [], { env, timeoutMs: 5_000 });
+    const controlElapsed = Date.now() - controlStarted;
+    const controlSettledOnClose = controlElapsed >= 1_900 && controlElapsed < 4_000;
+    // The holder leads its own session and group, so its pid names the group, and its sleep goes with it.
+    if (holderStarted) { try { process.kill(-Number(readFileSync(holderPid, "utf8")), "SIGKILL"); } catch { /* already ended */ } }
+    console.log(`  COUNT own_exit_session_holder code=${own.code} timed_out=${own.timedOut ? 1 : 0} holder_started=${holderStarted ? 1 : 0} pending_before_limit=${pendingBeforeLimit ? 1 : 0} settled_one_second_after_limit=${settledOneSecondAfterLimit ? 1 : 0} control_settled_on_close=${controlSettledOnClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && holderStarted && pendingBeforeLimit && settledOneSecondAfterLimit && controlSettledOnClose && control.code === 0 && !control.timedOut,
+      `N3: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, holderStarted, pendingBeforeLimit, elapsed, controlElapsed, control: { code: control.code, timedOut: control.timedOut } })}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** D1 and D2 in the header: a stop the loop handles before it has read the login's queued exit and output. */
+async function stopBeforeExitSeen() {
+  const dir = mkdtempSync(join(root, "d1-"));
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  const output = join(dir, "output");
+  // 64 lines of 64 bytes, then the version with no newline: 4,111 bytes, which `cat` writes in one write.
+  writeFileSync(output, `${`${"x".repeat(63)}\n`.repeat(64)}codex-cli 9.8.7`);
+  /** A login that writes its pid, starts a same-group holder, waits for `go`, then prints `output` and exits 0, or keeps running. */
+  const login = (name: string, loops: boolean) => {
+    const file = join(dir, name);
+    const after = loops ? "while :; do sleep 0.05; done" : `cat "${output}"\nexit 0`;
+    writeFileSync(file, `#!/bin/sh\nsh -c 'sleep 2; touch "${join(dir, `${name}.done`)}"' &\necho $$ > "${join(dir, `${name}.pid`)}"\nwhile [ ! -e "${join(dir, `${name}.go`)}" ]; do sleep 0.01; done\n${after}\n`, { mode: 0o700 });
+    return file;
+  };
+  const finished = (name: string) => existsSync(join(dir, `${name}.done`));
+  const pidOf = (name: string) => Number(readFileSync(join(dir, `${name}.pid`), "utf8"));
+  const state = (name: string) => { try { return readFileSync(`/proc/${pidOf(name)}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[0] ?? "?"; } catch { return "gone"; } };
+  /** A login has not exited while its /proc entry exists and its state is not Z; every other state is a live login. */
+  const alive = (seen: string) => seen !== "Z" && seen !== "gone" && seen !== "never stopped";
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  /** Blocks the loop, waking every 5 ms, until `until` holds; after 5 s it throws with what `seen` reads. */
+  const blockUntil = (until: () => boolean, seen: () => string, what: string) => {
+    const deadline = Date.now() + 5_000;
+    while (!until()) {
+      if (Date.now() > deadline) throw new Error(`${what} not reached: ${seen()} after 5000 ms`);
+      Atomics.wait(sleeper, 0, 0, 5);
+    }
+  };
+  /** A socket pair the cell owns: a byte written to one end reaches the other end's read callback, an I/O callback. */
+  const trigger = async (onByte: () => void) => {
+    const server = createServer();
+    const path = join(dir, `t${Math.random().toString(36).slice(2, 8)}.sock`);
+    await new Promise<void>(resolve => server.listen(path, resolve));
+    const accepted = once(server, "connection") as Promise<[Socket]>;
+    const write = createConnection(path);
+    await once(write, "connect");
+    const [read] = await accepted;
+    read.once("data", onByte);
+    return { send: () => write.write("x"), close: () => { write.destroy(); read.destroy(); server.close(); } };
+  };
+  /** One run, stopped from inside one blocked setImmediate: `stop` is "cancel" (an I/O callback after the block) or "limit". */
+  const drive = async (name: string, loops: boolean, stop: "cancel" | "limit") => {
+    const abort = new AbortController();
+    let lines = 0;
+    const limitMs = stop === "limit" ? 300 : 60_000;
+    const started = Date.now();
+    const ran = runChild(login(name, loops), [], { env, timeoutMs: limitMs, signal: abort.signal, emit: () => { lines++; } });
+    await waitFor(() => existsSync(join(dir, `${name}.pid`)), `${name}'s pid`);
+    // What each field reads at the stop: D1's in the trigger's read callback just before its abort, D2's at the end of the
+    // blocking callback, the last moment before its timer.
+    let atStop: { state: string; overdue: boolean; linesBeforeStop: number } | undefined;
+    const read = () => ({ state: state(name), overdue: Date.now() >= started + limitMs, linesBeforeStop: lines });
+    const gate = stop === "cancel" ? await trigger(() => { atStop = read(); abort.abort(); }) : undefined;
+    await new Promise<void>((resolve, reject) => setImmediate(() => {
+      try {
+        gate?.send();
+        if (!loops) writeFileSync(join(dir, `${name}.go`), "");
+        if (loops) blockUntil(() => alive(state(name)), () => `state ${state(name)}`, `${name} alive`);
+        else blockUntil(() => state(name) === "Z", () => `state ${state(name)}`, `${name} zombie`);
+        if (stop === "limit") {
+          blockUntil(() => Date.now() >= started + limitMs + 50, () => `${Date.now() - started} ms`, `${name} limit overdue`);
+          atStop = read();
+        }
+        resolve();
+      } catch (error) { reject(error); }
+    }));
+    const result = await ran;
+    gate?.close();
+    const seen = atStop ?? { state: "never stopped", overdue: false, linesBeforeStop: -1 };
+    return { result, seen: { ...seen, zombie: seen.state === "Z", alive: alive(seen.state) }, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
+  };
+  for (const stop of ["cancel", "limit"] as const) {
+    const label = stop === "cancel" ? "D1" : "D2";
+    const own = await drive(label, false, stop);
+    const control = await drive(`${label}c`, true, stop);
+    await delay(3_000);
+    const fields = stop === "cancel"
+      ? `stop_before_exit_seen_cancel code=${own.result.code} cancelled=${own.result.cancelled ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_alive_at_stop=${control.seen.alive ? 1 : 0} control_cancelled=${control.result.cancelled ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`
+      : `stop_before_exit_seen_limit code=${own.result.code} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} limit_overdue_at_stop=${own.seen.overdue ? 1 : 0} lines_before_stop=${own.seen.linesBeforeStop} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_alive_at_stop=${control.seen.alive ? 1 : 0} control_timed_out=${control.result.timedOut ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    // Cotal has not seen the exit at either stop, so each kills the group: the holder never finishes.
+    const ownOk = own.result.code === 0 && !own.result.cancelled && own.seen.zombie && own.versionInTail && !finished(label)
+      && (stop === "cancel" ? !own.result.timedOut : own.result.timedOut && own.seen.overdue && own.seen.linesBeforeStop === 0);
+    const controlOk = control.seen.alive && !finished(`${label}c`) && (stop === "cancel" ? control.result.cancelled === true : control.result.timedOut);
+    check(ownOk && controlOk, `${label}: ${fields} (login state at the stop: ${own.seen.state}; control: ${control.seen.state})`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** R1 to R6 in the header: a stop's cause is fixed when it comes; the run settles when the output closes, or one second after
+ *  both the stop and the child's exit, and leaves the output open. */
+async function stopDecidedWhenItComes() {
+  const dir = mkdtempSync(join(root, "r1-"));
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  if (!setsid) {
+    console.log("  NOT REACHED R6: no setsid at /usr/bin/setsid or /bin/setsid, so no holder could run in its own session");
+    throw new Error("R6 not reached: setsid is missing");
+  }
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  const file = (name: string) => join(dir, name);
+  const finished = (name: string) => existsSync(file(`${name}.done`));
+  /** A login that runs `before`, starts `holder` in the background, writes its pid, then runs `after`. */
+  const login = (name: string, holder: string, after: string, before = "") => {
+    writeFileSync(file(name), `#!/bin/sh\n${before}${holder} &\necho $$ > "${file(`${name}.pid`)}"\n${after}\n`, { mode: 0o700 });
+    return file(name);
+  };
+  const groupHolder = (name: string) => `sh -c 'sleep 2; touch "${file(`${name}.done`)}"'`;
+  const loops = "while :; do sleep 0.05; done";
+  const reaped = (name: string) => {
+    try { process.kill(Number(readFileSync(file(`${name}.pid`), "utf8")), 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  };
+  // R1: a stop before the exit is seen kills the group and is reported; the control's exit comes first.
+  {
+    const own = await runChild(login("r1", groupHolder("r1"), loops), [], { env, timeoutMs: 300 });
+    const control = await runChild(login("r1c", groupHolder("r1c"), "exit 0"), [], { env, timeoutMs: 300 });
+    await delay(3_000);
+    const fields = `stop_before_exit_kills timed_out=${own.timedOut ? 1 : 0} code=${own.code} holder_finished=${finished("r1") ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_code=${control.code} control_holder_finished=${finished("r1c") ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    check(own.timedOut && own.code === null && !finished("r1") && !control.timedOut && control.code === 0 && finished("r1c"), `R1: ${fields}`);
+  }
+  // R2: the exit seen before the stop: no signal, and the child's own code.
+  {
+    const abort = new AbortController();
+    const ran = runChild(login("r2", groupHolder("r2"), "exit 3"), [], { env, timeoutMs: 60_000, signal: abort.signal });
+    await waitFor(() => existsSync(file("r2.pid")) && reaped("r2"), "R2's login to be reaped");
+    abort.abort();
+    const own = await ran;
+    const early = new AbortController();
+    const second = runChild(login("r2c", groupHolder("r2c"), loops), [], { env, timeoutMs: 60_000, signal: early.signal });
+    await delay(100);
+    early.abort();
+    const control = await second;
+    await delay(3_000);
+    const fields = `exit_seen_before_stop code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} holder_finished=${finished("r2") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_holder_finished=${finished("r2c") ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    check(own.code === 3 && !own.cancelled && !own.timedOut && finished("r2") && control.cancelled === true && !finished("r2c"), `R2: ${fields}`);
+  }
+  // R3: a signal already aborted when run() starts cancels and kills the group.
+  {
+    const aborted = new AbortController();
+    aborted.abort();
+    const own = await runChild(login("r3", groupHolder("r3"), loops, "echo started\n"), [], { env, timeoutMs: 60_000, signal: aborted.signal });
+    const control = await runChild(login("r3c", groupHolder("r3c"), loops, "echo started\n"), [], { env, timeoutMs: 300, signal: new AbortController().signal });
+    await delay(3_000);
+    const fields = `already_aborted_cancels cancelled=${own.cancelled ? 1 : 0} code=${own.code} holder_finished=${finished("r3") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    check(own.cancelled === true && own.code === null && !finished("r3") && !control.cancelled && control.timedOut, `R3: ${fields}`);
+  }
+  // R4: a line written after the settle is neither in the tail nor emitted.
+  {
+    const emitted: string[] = [];
+    const go = file("r4.go");
+    const holder = `sh -c 'while [ ! -e "${go}" ]; do sleep 0.01; done; echo late line; touch "${file("r4.done")}"'`;
+    const own = await runChild(login("r4", holder, "exit 0"), [], { env, timeoutMs: 300, emit: line => { emitted.push(line); } });
+    writeFileSync(go, "");
+    await waitFor(() => finished("r4"), "R4's holder");
+    await delay(500);
+    const controlEmitted: string[] = [];
+    const control = await runChild(login("r4c", "sh -c 'echo early line'", "sleep 0.2; exit 0"), [], { env, timeoutMs: 5_000, emit: line => { controlEmitted.push(line); } });
+    const fields = `late_line_dropped late_in_tail=${own.tail.includes("late line") ? 1 : 0} late_emitted=${emitted.includes("late line") ? 1 : 0} holder_finished=${finished("r4") ? 1 : 0} control_early_in_tail=${control.tail.includes("early line") ? 1 : 0} control_early_emitted=${controlEmitted.includes("early line") ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    check(!own.tail.includes("late line") && !emitted.includes("late line") && finished("r4") && control.tail.includes("early line") && controlEmitted.includes("early line"), `R4: ${fields}`);
+  }
+  // R5: a holder that writes after the settle keeps running and finishes.
+  {
+    const writer = (name: string) => {
+      const go = file(`${name}.go`), status = file(`${name}.status`);
+      return { go, status, holder: `sh -c 'trap "echo \\$? > \\"${status}\\"" EXIT; while [ ! -e "${go}" ]; do sleep 0.01; done; i=0; while [ $i -lt 20 ]; do echo line$i; sleep 0.1; i=$((i+1)); done; touch "${file(`${name}.done`)}"'` };
+    };
+    const w = writer("r5");
+    await runChild(login("r5", w.holder, "exit 0"), [], { env, timeoutMs: 300 });
+    writeFileSync(w.go, "");
+    await delay(3_000);
+    const status = existsSync(w.status) ? readFileSync(w.status, "utf8").trim() : "none";
+    const c = writer("r5c");
+    writeFileSync(c.go, "");
+    await runChild(login("r5c", c.holder, loops), [], { env, timeoutMs: 300 });
+    await delay(3_000);
+    const controlStatus = existsSync(c.status) ? readFileSync(c.status, "utf8").trim() : "none";
+    const fields = `writer_survives_settle holder_finished=${finished("r5") ? 1 : 0} holder_status=${status} control_holder_finished=${finished("r5c") ? 1 : 0} control_holder_status=${controlStatus}`;
+    console.log(`  COUNT ${fields}`);
+    check(finished("r5") && status === "0" && !finished("r5c") && controlStatus === "none", `R5: ${fields}`);
+  }
+  // R6: the kill path settles before a session holder exits; with no stop, the run settles after it. The holder's state is
+  // read in the run's own settle callback, through a file its EXIT trap writes before its exit closes the output.
+  {
+    const atSettle = async (name: string, holderSleep: number, after: string, timeoutMs: number) => {
+      const exited = file(`${name}.exited`);
+      const started = Date.now();
+      let settledMs = -1;
+      let holderExitedAtSettle = false;
+      const result = await runChild(login(name, `${setsid} sh -c 'trap "touch \\"${exited}\\"" EXIT; sleep ${holderSleep}'`, after), [], { env, timeoutMs })
+        .then(ran => { holderExitedAtSettle = existsSync(exited); settledMs = Date.now() - started; return ran; });
+      return { result, holderExitedAtSettle, settledMs };
+    };
+    const own = await atSettle("r6", 5, loops, 300);
+    const control = await atSettle("r6c", 1, "exit 0", 5_000);
+    const fields = `kill_settles_before_holder holder_exited_at_settle=${own.holderExitedAtSettle ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} code=${own.result.code} control_holder_exited_at_settle=${control.holderExitedAtSettle ? 1 : 0} control_code=${control.result.code}`;
+    console.log(`  COUNT ${fields}`);
+    console.log(`  note: R6 settle times, not predicted: run with the kill ${own.settledMs} ms, control ${control.settledMs} ms`);
+    check(!own.holderExitedAtSettle && own.result.timedOut && own.result.code === null && control.holderExitedAtSettle && control.result.code === 0, `R6: ${fields}`);
+  }
+  // G1: with no holder, a kill settles on the output's close and keeps the last line; with a session holder, one second after
+  // the exit, timed from the run's start, the holder still running.
+  {
+    const started = Date.now();
+    const own = await runChild(login("g1", "true", "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 });
+    const ownMs = Date.now() - started;
+    const exited = file("g1c.exited");
+    let settledAt = 0, holderRunningAtSettle = false;
+    const controlStarted = Date.now();
+    const control = await runChild(login("g1c", `${setsid} sh -c 'trap "touch \\"${exited}\\"" EXIT; sleep 5'`, "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 })
+      .then(ran => { settledAt = Date.now(); holderRunningAtSettle = !existsSync(exited); return ran; });
+    const afterStart = settledAt - controlStarted;
+    const fields = `grace_only_when_held settled_under_grace=${ownMs < 1_000 ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} code=${own.code} last_in_tail=${own.tail.includes("last line") ? 1 : 0} control_settled_after_grace=${afterStart >= 1_000 && afterStart < 2_500 ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_holder_running_at_settle=${holderRunningAtSettle ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    console.log(`  note: G1 times, not predicted: run with no holder ${ownMs} ms; control settled ${afterStart} ms after its run started`);
+    check(ownMs < 1_000 && own.timedOut && own.code === null && own.tail.includes("last line") && afterStart >= 1_000 && afterStart < 2_500 && control.timedOut && holderRunningAtSettle, `G1: ${fields}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** C11 in the header: a running service reads a version whose output is held past the read's limit after an exit 0. Read A
+ *  has only the held harness; read B, the control, only the one still running at the limit. */
+async function ownExitVersion() {
+  const target = isolated("own-exit-version");
+  recordService(target);
+  const native = fakeSystemd(target);
+  const bin = join(target.home, ".local", "bin");
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  if (!setsid) {
+    console.log("  NOT REACHED C11: no setsid at /usr/bin/setsid or /bin/setsid, so no process could hold the version's output");
+    throw new Error("C11 not reached: setsid is missing");
+  }
+  const heldDone = join(target.home, ".held-done");
+  writeFileSync(join(bin, "claude"), `#!/bin/sh\ncase "$1" in\n  --version) ${setsid} sh -c 'sleep 20; touch "${heldDone}"' &\n    echo "9.8.7 (Claude Code)"; exit 0;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+  const running = launchService(target);
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    // Read A: the version read ends at its own 10 s limit, while the holder still holds Claude's output until 20 s in.
+    const started = Date.now();
+    const listed = resultOf(await request(target, { op: "agent-apps" }));
+    const elapsed = Date.now() - started;
+    const settledAtLimit = elapsed >= 10_000 && elapsed < 20_000 && !existsSync(heldDone);
+    const version = ((listed.result?.apps ?? []) as App[]).find(app => app.name === "claude")?.version;
+    // Read B: the control, with only a harness still running at the limit.
+    rmSync(join(bin, "claude"));
+    writeFileSync(join(bin, "codex"), `#!/bin/sh\ncase "$1" in\n  --version) echo "codex-cli 0.1.0"; sleep 30;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
+    const fresh = resultOf(await request(target, { op: "agent-apps" }));
+    const control = ((fresh.result?.apps ?? []) as App[]).find(app => app.name === "codex")?.version;
+    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} settled_at_limit=${settledAtLimit ? 1 : 0} control_version=${control ?? "none"}`);
+    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && settledAtLimit && fresh.ok && control === undefined,
+      `C11: ${JSON.stringify({ listed, elapsed, settledAtLimit, fresh })}`);
+  } finally { await running.stop(); }
+}
+
+function statusHolder(setsid: string, marker: string): string {
+  return `${setsid} sh -c 'printf "%s\\n" "$$" > "$1"; sleep 40' sh ${JSON.stringify(marker)} &`;
+}
+
+function liveStatusHolderPids(marker: string): number[] {
+  if (!existsSync(marker)) return [];
+  const session = Number(readFileSync(marker, "utf8").trim());
+  assert(Number.isSafeInteger(session) && session > 1, "invalid status holder PID");
+  const result = spawnSync("/usr/bin/ps", ["-s", String(session), "-o", "pid=,stat="], { encoding: "utf8" });
+  if (result.status === 1 && !result.stdout.trim() && !result.stderr.trim()) return [];
+  assert.equal(result.status, 0, "could not inspect status holder PIDs");
+  return result.stdout.trim().split("\n").map(line => line.trim().split(/\s+/))
+    .filter(([, state]) => !state!.startsWith("Z")).map(([pid]) => Number(pid));
+}
+
+async function stopStatusHolder(marker: string): Promise<number> {
+  for (const pid of liveStatusHolderPids(marker)) {
+    try { process.kill(pid, "SIGKILL"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  }
+  for (let attempt = 0; attempt < 20 && liveStatusHolderPids(marker).length; attempt++) await delay(50);
+  return liveStatusHolderPids(marker).length;
+}
+
+async function timedStatusRead<T>(read: () => Promise<T>) {
+  const start = performance.now();
+  const value = await read();
+  return { value, ms: performance.now() - start };
+}
+
+const atStatusGrace = (ms: number) => ms >= 15_950 && ms < 18_000;
+
+async function heldInstalledVersion(setsid: string, running: boolean) {
+  const dir = mkdtempSync(join(root, "held-installed-version-"));
+  const marker = join(dir, "holder.pid");
+  const before = running ? "" : "printf '9.8.7\\n'";
+  const end = running ? "sleep 30" : "exit 0";
+  const read = (name: string, setup: string) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\n[ "$1" = --version ] || exit 2\n${before}\n${setup}\n${end}\n`, { mode: 0o700 });
+    return timedStatusRead(() => installedVersion("codex", file, sys));
+  };
+  let held, control, left;
+  try {
+    [held, control] = await Promise.all([read("held", statusHolder(setsid, marker)), read("control", "")]);
+    assert(liveStatusHolderPids(marker).length, "version holder did not survive until the read returned");
+  } finally { left = await stopStatusHolder(marker); }
+  const controlOnTime = running ? control.ms >= 14_950 && control.ms < 15_750 : control.ms < 1_000;
+  const fields = `status_version_${running ? "running" : "exit"}_held version=${held.value ?? "none"} at_grace=${Number(atStatusGrace(held.ms))} control_version=${control.value ?? "none"} ${running ? "control_at_limit" : "control_prompt"}=${Number(controlOnTime)} holder_left=${left}`;
+  console.log(`  COUNT ${fields}`);
+  const expected = running ? undefined : "9.8.7";
+  check(held.value === expected && atStatusGrace(held.ms) && control.value === expected && controlOnTime && left === 0,
+    `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms`);
+}
+
+async function heldServiceStatus(setsid: string) {
+  const target = isolated("held-service-status");
+  recordService(target);
+  const native = fakeSystemd(target);
+  const marker = join(target.dir, "holder.pid");
+  const stamp = join(target.dir, "status-start.ms");
+  const bin = join(target.home, ".local", "bin");
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  writeFileSync(join(bin, "codex"), `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo "codex-cli 9.8.7";;
+  "login status") /usr/bin/date +%s%3N > ${JSON.stringify(stamp)}
+    if [ ! -f ${JSON.stringify(marker)} ]; then
+    ${statusHolder(setsid, marker)}
+    fi; exit 0;;
+  "login ") exit 0;;
+  *) exit 2;;
+esac
+`, { mode: 0o700 });
+  const running = launchService(target);
+  const list = async () => {
+    rmSync(stamp, { force: true });
+    const value = resultOf(await request(target, { op: "agent-apps" }));
+    const returnedAt = Date.now();
+    return { value, ms: returnedAt - Number(readFileSync(stamp, "utf8").trim()) };
+  };
+  const row = (frame: Frame) => (frame.result?.apps as App[] | undefined)?.find(app => app.name === "codex")?.state;
+  let held, control, change, left;
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    held = await list();
+    assert(liveStatusHolderPids(marker).length, "status holder did not survive until the list returned");
+    control = await list();
+    change = resultOf(await request(target, { op: "agent-app-sign-in", name: "codex" }));
+    assert(liveStatusHolderPids(marker).length, "status holder did not survive until the change returned");
+  } finally {
+    try { left = await stopStatusHolder(marker); }
+    finally { await running.stop(); }
+  }
+  const heldOnTime = held.ms >= 15_000 && held.ms < 18_000;
+  const controlOnTime = control.ms >= 0 && control.ms < 3_000;
+  const fields = `status_service_held management=${held.value.result?.management} state=${row(held.value)} at_grace=${Number(heldOnTime)} control_state=${row(control.value)} control_prompt=${Number(controlOnTime)} change_ok=${Number(change.ok === true)} holder_left=${left}`;
+  console.log(`  COUNT ${fields}`);
+  check(held.value.ok && held.value.result?.management === "service" && row(held.value) === "signed-in" && heldOnTime
+    && control.value.ok && control.value.result?.management === "service" && row(control.value) === "signed-in" && controlOnTime
+    && change.ok && left === 0, `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms, change ${change.error?.code ?? "ok"}`);
+}
+
+async function heldSignedOutStatus(setsid: string) {
+  const dir = mkdtempSync(join(root, "held-signed-out-status-"));
+  const marker = join(dir, "holder.pid");
+  const read = (name: string, setup: string) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\n[ "$1 $2" = 'login status' ] || exit 2\nprintf 'Not logged in\\n' >&2\n${setup}\nexit 1\n`, { mode: 0o700 });
+    return timedStatusRead(() => statusReading(["codex", "login", "status"], file, sys));
+  };
+  let held, control, left;
+  try {
+    [held, control] = await Promise.all([read("held", statusHolder(setsid, marker)), read("control", "")]);
+    assert(liveStatusHolderPids(marker).length, "signed-out status holder did not survive until the read returned");
+  } finally { left = await stopStatusHolder(marker); }
+  const atGrace = atStatusGrace(held.ms);
+  const controlPrompt = control.ms < 1_000;
+  const fields = `status_signed_out_held reading=${held.value.reading} at_grace=${Number(atGrace)} control_reading=${control.value.reading} control_prompt=${Number(controlPrompt)} holder_left=${left}`;
+  console.log(`  COUNT ${fields}`);
+  check(held.value.reading === "out" && atGrace && control.value.reading === "out" && controlPrompt && left === 0,
+    `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms`);
+}
+
+async function heldStatusCells() {
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  assert(setsid, "S1–S4 require setsid");
+  const results = await Promise.allSettled([heldInstalledVersion(setsid, false), heldInstalledVersion(setsid, true), heldServiceStatus(setsid), heldSignedOutStatus(setsid)]);
+  for (const result of results) if (result.status === "rejected") throw result.reason;
+}
+
+/** Cancelling a waiting sign-in through a running service: C1, C2, C5, C6 and C7 in the header. */
+async function signInCancelCells() {
+  const target = isolated("sign-in-cancel");
+  recordService(target);
+  const native = fakeSystemd(target);
+  const codex = join(target.home, ".local", "bin", "codex");
+  mkdirSync(join(target.home, ".local", "bin"), { recursive: true, mode: 0o700 });
+  writeFileSync(codex, HELD_CODEX, { mode: 0o700 });
+  const running = launchService(target);
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    const paths = daemonPaths(target.env, target.env.COTAL_HOME);
+    // C1: A through the service, B a held stand-in this cell starts itself in another HOME.
+    {
+      const other = isolated("sign-in-cancel-b");
+      writeFileSync(join(other.home, ".next-login"), "b");
+      const b = spawn(codex, ["login"], { env: other.env, stdio: "ignore" });
+      const bPid = await waitFor(() => existsSync(join(other.home, ".pid-b")) ? Number(readFileSync(join(other.home, ".pid-b"), "utf8")) : undefined, "B's login");
+      const a = heldSignIn(target, "c1");
+      const { pid, attempt } = await a.started();
+      const reply = await cancelSignIn(target, attempt);
+      const end = resultOf(await a.frames);
+      const aLeft = loginAlive(target.home, pid) ? 1 : 0;
+      const lockFree = await withAppMutation(paths, async () => true).catch(() => false);
+      const bAlive = loginAlive(other.home, bPid) ? 1 : 0;
+      b.kill("SIGKILL");
+      console.log(`  COUNT sign_in_cancel_only reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === attempt ? 1 : 0} a_left=${aLeft} sign_in_reply=${end.error?.code}:${nativeCode(end)} lock_free=${lockFree ? 1 : 0} b_alive=${bAlive}`);
+      check(reply.ok && reply.result?.outcome === "cancelled" && reply.result.attempt === attempt && aLeft === 0 && end.error?.code === "USAGE_INVALID"
+        && nativeCode(end) === "CANCELLED" && lockFree && bAlive === 1, `C1: ${JSON.stringify({ reply, end })}`);
+    }
+    // C2: attempt 1 cancelled, then attempt 2. One second after attempt 1's release is written, the signed-in mark is absent.
+    {
+      const first = heldSignIn(target, "c2a");
+      const one = await first.started();
+      check((await cancelSignIn(target, one.attempt)).result?.outcome === "cancelled", "C2: attempt 1 was cancelled");
+      await first.frames;
+      const second = heldSignIn(target, "c2b");
+      await second.started();
+      first.release();
+      await delay(1000);
+      const lateWrote = existsSync(join(target.home, ".signed-in")) ? 1 : 0;
+      const retrySettled = second.settled() ? 1 : 0;
+      second.release();
+      await second.frames;
+      const controlSettled = second.settled() ? 1 : 0;
+      console.log(`  COUNT sign_in_late_after_cancel retry_settled=${retrySettled} late_wrote=${lateWrote} control_retry_settled=${controlSettled}`);
+      check(retrySettled === 0 && lateWrote === 0 && controlSettled === 1, `C2: ${JSON.stringify({ retrySettled, lateWrote, controlSettled })}`);
+      rmSync(join(target.home, ".signed-in"), { force: true });
+    }
+    // C5: attempt 1 cancelled, attempt 2 running. After a second cancel naming attempt 1, attempt 2's login is alive; after one
+    // naming attempt 2, it is gone.
+    {
+      const first = heldSignIn(target, "c5a");
+      const one = await first.started();
+      check((await cancelSignIn(target, one.attempt)).result?.outcome === "cancelled", "C5: attempt 1 was cancelled");
+      await first.frames;
+      const second = heldSignIn(target, "c5b");
+      const two = await second.started();
+      const late = await cancelSignIn(target, one.attempt);
+      const retryAlive = loginAlive(target.home, two.pid) ? 1 : 0;
+      const control = await cancelSignIn(target, two.attempt);
+      await second.frames;
+      const controlLeft = loginAlive(target.home, two.pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_names_attempt late_reply=${late.result?.outcome} late_attempt=${late.result?.attempt === one.attempt ? 1 : 0} retry_alive=${retryAlive} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(late.result?.outcome === "cancelled" && late.result.attempt === one.attempt && retryAlive === 1 && control.result?.outcome === "cancelled"
+        && control.result.attempt === two.attempt && controlLeft === 0, `C5: ${JSON.stringify({ late, control })}`);
+    }
+    // C6: a sign-in that ends on its own answers completed; the control cancels a fresh held attempt.
+    {
+      const own = heldSignIn(target, "c6a");
+      const { attempt } = await own.started();
+      own.release();
+      const row = (resultOf(await own.frames).result?.app as App | undefined)?.state;
+      const reply = await cancelSignIn(target, attempt);
+      rmSync(join(target.home, ".signed-in"), { force: true });
+      const fresh = heldSignIn(target, "c6b");
+      const held = await fresh.started();
+      const control = await cancelSignIn(target, held.attempt);
+      await fresh.frames;
+      const controlLeft = loginAlive(target.home, held.pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_completed reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === attempt ? 1 : 0} row=${row} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(reply.result?.outcome === "completed" && reply.result.attempt === attempt && row === "signed-in" && control.result?.outcome === "cancelled" && controlLeft === 0,
+        `C6: ${JSON.stringify({ reply, row, control })}`);
+    }
+    // C7: a cancel naming a fixed well-formed attempt this cell never received.
+    {
+      const held = heldSignIn(target, "c7");
+      const { pid, attempt } = await held.started();
+      const never = "AAAAAAAAAAAAAAAAAAAAAA";
+      const reply = await cancelSignIn(target, never);
+      const heldAlive = loginAlive(target.home, pid) ? 1 : 0;
+      const control = await cancelSignIn(target, attempt);
+      await held.frames;
+      const controlLeft = loginAlive(target.home, pid) ? 1 : 0;
+      console.log(`  COUNT sign_in_cancel_not_found reply=${reply.result?.outcome} attempt_matches=${reply.result?.attempt === never ? 1 : 0} held_alive=${heldAlive} control_reply=${control.result?.outcome} control_left=${controlLeft}`);
+      check(reply.result?.outcome === "not-found" && reply.result.attempt === never && heldAlive === 1 && control.result?.outcome === "cancelled" && controlLeft === 0,
+        `C7: ${JSON.stringify({ reply, control })}`);
+    }
+  } finally { await running.stop(); }
 }
 
 async function ownedInstall() {
@@ -422,9 +1592,14 @@ const focused = new Map([
 ]).get(process.argv[2] ?? "");
 
 try {
-  if (focused) await focused();
-  else await standardCells();
-  console.log(`daemon-desktop-agent-apps: ${checks} checks passed (${process.platform}, login shell ${shell})`);
+  if (process.argv[2] === "--installer-lost-caller") {
+    const [dir, curlPath, keyPath, certPath] = process.argv.slice(3);
+    await installerLostCallerWorker(dir!, curlPath!, keyPath!, certPath!);
+  } else {
+    if (focused) await focused();
+    else await standardCells();
+    console.log(`daemon-desktop-agent-apps: ${checks} checks passed (${process.platform}, login shell ${shell})`);
+  }
 } finally {
   rmSync(root, { recursive: true, force: true });
   for (const runtime of runtimes) rmSync(runtime, { recursive: true, force: true });
@@ -907,6 +2082,15 @@ async function standardCells() {
   }
   if (process.platform === "linux") {
     await routingCells(target);
+    await signInCancelCells();
+    await signInCancelAfterTimeLimit();
+    await ownExitFirst();
+    await ownExitVersion();
+    await heldStatusCells();
+    await installerDownloadCells();
+    await stopAfterOwnExit();
+    await stopBeforeExitSeen();
+    await stopDecidedWhenItComes();
     await foreignOwnerCells();
     await ownedInstall();
     await checkAgainAfterSeat();
@@ -943,6 +2127,9 @@ async function routingCells(target: Isolated) {
     const ops: string[] = [];
     let dropMutation = false;
     let refusal: { code: string; message: string } | undefined;
+    let cancelAnswer = false;
+    // C3: when set, the stand-in's sign-in sends one progress frame with this line before its result, with the attempt if given.
+    let signInProgress: { line: string; attempt?: string } | undefined;
     mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
     const lifetime = holdLifetime(paths.lock);
     const blocked = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
@@ -953,7 +2140,7 @@ async function routingCells(target: Isolated) {
       peer.on("data", chunk => {
         buffer += chunk;
         for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
-          const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string; appVersion?: string };
+          const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string; appVersion?: string; attempt?: string };
           const { id, v, op } = wire;
           if (op === "status") {
             peer.write(`${JSON.stringify({ id, v, ok: true, result: { state: "ready", protocol: v, version: "0.183.1", pid: process.pid, managers: [] } })}\n`);
@@ -969,7 +2156,10 @@ async function routingCells(target: Isolated) {
             return;
           }
           const row = { name: "claude", title: "Claude Code", state: "signed-in", version: "9.8.7" };
-          const reply = op === "agent-app-sign-in" ? { ok: true, result: { app: row } }
+          if (op === "agent-app-sign-in" && signInProgress)
+            peer.write(`${JSON.stringify({ id, v, ok: true, event: "agent-app-progress", line: signInProgress.line, ...(signInProgress.attempt ? { attempt: signInProgress.attempt } : {}) })}\n`);
+          const reply = op === "agent-app-sign-in-cancel" && cancelAnswer ? { ok: true, result: { outcome: "cancelled", attempt: wire.attempt } }
+            : op === "agent-app-sign-in" ? { ok: true, result: { app: row } }
             : op === "agent-apps" ? { ok: true, result: { apps: [row], management: "service", serviceAppPickup: true } }
               : { ok: false, error: { code: "UNKNOWN_OP", message: `unexpected ${op}` } };
           peer.write(`${JSON.stringify({ id, v, ...reply })}\n`);
@@ -1008,6 +2198,28 @@ async function routingCells(target: Isolated) {
       check(readFileSync(target.env.CURL_CALLS!, "utf8") === downloads, "the Desktop sidecar did not run a second installer");
       check(readFileSync(unitPath, "utf8") === unit && readFileSync(receiptFile, "utf8") === receipt, "the unit and its receipt are unchanged");
       check(!existsSync(systemctlCalls), `the service was never reloaded or restarted: ${existsSync(systemctlCalls) ? readFileSync(systemctlCalls, "utf8") : ""}`);
+      // C3: an older service relays a progress line with no attempt and answers the cancel op UNKNOWN_OP. The controls: the same
+      // line with an attempt is relayed with it, and the same rig answering cancelled is relayed as cancelled.
+      refusal = undefined;
+      const line = "Opening the sign-in page in your browser…";
+      const attempt = "BBBBBBBBBBBBBBBBBBBBBB";
+      const progressLines = (frames: Frame[]) => (frames as (Frame & { attempt?: string })[]).filter(frame => frame.event === "agent-app-progress" && frame.line === line);
+      signInProgress = { line };
+      const older = progressLines(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      signInProgress = { line, attempt };
+      const newer = progressLines(await request(target, { op: "agent-app-sign-in", name: "claude" }));
+      signInProgress = undefined;
+      const relayedLine = older.length;
+      const relayed = older.filter(frame => "attempt" in frame).length;
+      const controlRelayed = newer.filter(frame => frame.attempt === attempt).length;
+      const unknown = resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+      cancelAnswer = true;
+      const answered = resultOf(await request(target, { op: "agent-app-sign-in-cancel", attempt }));
+      cancelAnswer = false;
+      console.log(`  COUNT sign_in_cancel_older relayed_line=${relayedLine} relayed_attempt=${relayed} control_relayed_attempt=${controlRelayed} cancel_code=${unknown.error?.code} control_reply=${(answered.result as { outcome?: string } | undefined)?.outcome}`);
+      check(relayedLine === 1 && relayed === 0 && newer.length === 1 && controlRelayed === 1 && unknown.ok === false && unknown.error?.code === "UNKNOWN_OP" && answered.ok === true
+        && (answered.result as { outcome?: string; attempt?: string }).outcome === "cancelled" && (answered.result as { attempt?: string }).attempt === attempt,
+        `C3: ${JSON.stringify({ older, newer, unknown, answered })}`);
     } finally {
       await new Promise<void>(resolve => daemon.close(() => resolve()));
       lifetime.release();

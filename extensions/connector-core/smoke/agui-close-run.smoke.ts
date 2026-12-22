@@ -322,6 +322,132 @@ try {
     });
   });
 
+  await block("A SUBJECT RECORD BEHIND ITS THREAD LOG IS REFUSED AT RESTART", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-behind");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 31, duplicate: false }];
+    await em.pump();
+    await frontier.reset();
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const lowerFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: lowerFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    const close = restarted.value ? await attempt(() => restarted.value!.closeRun({ timestamp: 99 })) : undefined;
+    const namedRepair =
+      restarted.err !== undefined &&
+      /subject record tip 0 is behind this thread log's last acknowledgement 31/.test(restarted.err.message) &&
+      /restore the principal's complete event state from one consistent backup/.test(restarted.err.message) &&
+      /purge the agent's event channel and remove the principal's complete event-state directory/.test(restarted.err.message) &&
+      /Do not edit or remove either record alone/.test(restarted.err.message) &&
+      /there is no connector command that repairs this disagreement/.test(restarted.err.message) &&
+      wal2.pending === null &&
+      wal2.frontier.lastSubjectSeq === 31 &&
+      ep2.publishes.length === 0;
+    const observed = restarted.err
+      ? `start refused: ${restarted.err.message}`
+      : `start accepted; close ${close?.err && /behind this thread's last acknowledgement/.test(close.err.message) ? "refused behind the acknowledgement" : "was not refused as expected"}; terminal published: ${ep2.publishes.length}`;
+    c("recover:a-subject-record-BEHIND-its-thread-log-is-refused-at-start-with-a-REPAIR-path", namedRepair, observed);
+  });
+
+  await block("AN ACKED PENDING IS THE THREAD LOG'S LATEST ACKNOWLEDGEMENT", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-acked-behind");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 30, duplicate: false }];
+    await em.pump();
+    const cursor = wal.frontier.sourceCursor;
+    if (cursor === undefined) throw new Error("setup did not persist a source cursor");
+    await wal.beginSend({
+      id: "00000000-0000-4000-8000-000000000031",
+      E: 30,
+      seq: 2,
+      sourceCursor: cursor,
+      body: [{ kind: "text", text: "frozen terminal" }],
+      brackets: { run: undefined, text: [], reasoning: [], tools: [] },
+    });
+    await wal.recordAck(31);
+    writeFileSync(subjectPath, JSON.stringify({ v: 1, space: SPACE, principal: PRINCIPAL_KEY, tip: 30 }));
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const restoredFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: restoredFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    const namedRepair =
+      restarted.err !== undefined &&
+      /subject record tip 30 is behind this thread log's last acknowledgement 31/.test(restarted.err.message);
+    const observed = restarted.err
+      ? `start refused: ${restarted.err.message}`
+      : `start accepted; pending: ${String(wal2.pending?.state ?? null)}; terminal published: ${ep2.publishes.length}`;
+    c(
+      "recover:an-ACKED-pending-ahead-of-the-folded-frontier-is-refused-before-it-can-fold",
+      namedRepair && wal2.pending?.state === "acked" && wal2.frontier.lastSubjectSeq === 30 && ep2.publishes.length === 0,
+      observed,
+    );
+  });
+
+  await block("A SUBJECT RECORD AHEAD OF ITS THREAD LOG IS HEALTHY", async () => {
+    const { d, src, walPath, wal, source } = await fresh("restart-ahead");
+    const subjectPath = join(d, "subject.json");
+    const frontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const ep = new FakeEndpoint();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: frontier, source, map: mapper });
+    await em.pump();
+    append(src, { open: "run-a" });
+    ep.answers = [{ seq: 31, duplicate: false }];
+    await em.pump();
+    await frontier.advance(32);
+
+    const wal2 = await reopen(walPath);
+    const ep2 = new FakeEndpoint();
+    const aheadFrontier = await FileSubjectFrontier.open(subjectPath, { space: SPACE, principal: PRINCIPAL_KEY });
+    const restarted = await attempt(() =>
+      AguiEmitter.start({
+        endpoint: ep2,
+        wal: wal2,
+        subjectFrontier: aheadFrontier,
+        source: new JsonlFileSource<Rec>(src),
+        map: mapper,
+      }),
+    );
+    ep2.answers = [{ seq: 33, duplicate: false }];
+    const close = restarted.value ? await attempt(() => restarted.value!.closeRun({ timestamp: 99 })) : undefined;
+    c(
+      "recover:a-subject-record-AHEAD-of-its-thread-log-still-starts-and-closes-from-the-subject-tip",
+      restarted.err === undefined &&
+        close?.value === "run-a" &&
+        close.err === undefined &&
+        ep2.publishes.length === 1 &&
+        ep2.publishes[0]?.expectedLastSubjectSeq === 32,
+      { start: restarted.err?.message, close: close?.err?.message, returned: close?.value, publishes: ep2.publishes },
+    );
+  });
+
   // ── A HALTED EMITTER REFUSES TO CLOSE ────────────────────────────────────────────────────────
   await block("A HALTED EMITTER REFUSES TO CLOSE", async () => {
     const { src, wal, source } = await fresh("halted");

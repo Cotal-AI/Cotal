@@ -16,6 +16,8 @@ can_run || exit 0
 run_id=$INVOCATION_ID
 started=$(date +%s%3N)
 stage=lock before='' candidate_version='' after=''
+# Set by record() once this run's record has ended, and by the lock wait when it runs out. work is the run's scratch folder.
+ended_recorded=no lock_timed_out=no work=''
 
 json_text() { if [[ -n $1 ]]; then printf '"%s"' "$1"; else printf null; fi; }
 
@@ -28,10 +30,11 @@ record() {
     "$run_id" "$mode" "$started" "$state_word" "$stage" "$(json_text "$outcome")" "$(json_text "$code")" "$changed" \
     "$(json_text "$before")" "$(json_text "$candidate_version")" "$(json_text "$after")" "$ended" > "$state/runs/$run_id.json.new"
   mv -fT -- "$state/runs/$run_id.json.new" "$state/runs/$run_id.json"
+  if [[ $state_word == ended ]]; then ended_recorded=yes; fi
 }
 at_stage() { stage=$1; record running '' '' "${2:-no}"; }
-# A pointer file naming one run, replaced whole: last-install.json just before the install command, last-installed.json after a
-# verified install.
+# A pointer file naming one run, replaced whole: last-install.json just before the rpm install command, last-installed.json after
+# a verified install. The deb install's last-install.json is published by the Pre-Invoke hook (pending_pointer).
 pointer() {
   can_run || exit 0
   printf '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"%s"}\n' "$run_id" > "$state/$1.new"
@@ -93,7 +96,25 @@ another_live() {
   return 1
 }
 
-case $mode in enable|disable) ;; *) can_run || exit 0; install -d -m 755 "$state/runs"; record waiting '' '' no ;; esac
+# A run that exits before stage install without an ended record, from a failing command, a signal or its lock wait running out,
+# records its own end on the way out: failed, changed no, at its current stage, as lock-wait when the wait ran out and as stopped
+# otherwise. From stage install on, and once any ended record is written, it writes nothing more. A SIGKILL leaves the record as
+# it was. The trap also removes the run's scratch folder.
+own_end() {
+  local status=$?
+  trap - EXIT
+  if [[ $ended_recorded == no && $stage != install ]]; then
+    if [[ $lock_timed_out == yes ]]; then (record ended failed lock-wait no) || :; else (record ended failed stopped no) || :; fi
+  fi
+  [[ -z $work ]] || rm -rf -- "$work"
+  exit "$status"
+}
+case $mode in
+  enable|disable) ;;
+  *)
+    can_run || exit 0; install -d -m 755 "$state/runs"; record waiting '' '' no
+    trap own_end EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM ;;
+esac
 # The administrator's install passes the pause, but never while the earlier run could still be live: it refuses rather than
 # waits when the lock is held, and checks the units once it holds the lock.
 paused_admin=no
@@ -130,7 +151,8 @@ secure_lock
 if [[ $paused_admin == yes ]]; then
   flock -n 9 || { stage=check; record ended refused unresolved no; exit 0; }
 else
-  flock -w 600 9
+  # flock exits 1 when its -w wait runs out (flock(1), EXIT STATUS); any other status is not a timeout.
+  flock -w 600 9 || { status=$?; (( status == 1 )) && lock_timed_out=yes; exit "$status"; }
 fi
 can_run || exit 0
 case $mode in
@@ -150,7 +172,6 @@ if [[ $mode == install && -e $state/automatic-off ]]; then
   exit 0
 fi
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
 chmod 755 "$work"
 cd "$work"
 from='' target=''
@@ -316,6 +337,41 @@ deb_still_allowed() {
   if [[ $selection == hold || $candidate != "$target" ]]; then stage=check; record ended refused held no; exit 0; fi
 }
 
+# The deb install's pointer, written beside last-install.json. The Pre-Invoke hook moves it into place once apt holds the dpkg
+# locks and before it starts dpkg, so last-install names this run exactly when dpkg may run for it.
+pending_pointer() {
+  can_run || exit 0
+  printf '{"kind":"cotal-linux-package-update-pointer","schema":1,"run":"%s"}\n' "$run_id" > "$state/last-install.new"
+}
+
+# apt-get did not exit 0 with last-install naming this run. A pointer on this run, or one that does not read, means dpkg may have
+# run: a failed install, changed maybe. Otherwise dpkg never started for this run, and the pending pointer is dropped. Exit 0
+# without the hook is still a failed install, changed maybe. The installed version is then read again: one that already differs
+# from the version read before, or is not installed, is a failed install, changed maybe. That only makes the run more cautious;
+# it cannot see a change the lock's owner makes after it. Otherwise apt's last E: line picks the word: a dpkg lock apt could not
+# take within its wait is busy, anything else install, both with changed no, which says this run started no install.
+after_apt() {
+  local status=$1 named last
+  cat "$work/output" "$work/error" >&2
+  named=$(pointed_run last-install.json) || fail install
+  [[ $named != "$run_id" ]] || fail install
+  rm -f -- "$state/last-install.new"
+  (( status != 0 )) || fail install
+  [[ $(installed_version 2>/dev/null) == "$from" ]] || fail install
+  last=$(grep '^E: ' "$work/error" | tail -n 1) || last=''
+  case $last in
+    'E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?' | \
+      'E: Unable to lock the administration directory (/var/lib/dpkg/), is another process using it?') unchanged busy ;;
+    *) unchanged install ;;
+  esac
+}
+# A failed install that changed nothing, recorded at stage install with changed no.
+unchanged() {
+  receipt failed "$1"
+  record ended failed "$1" no
+  exit 1
+}
+
 install_deb() {
   at_stage download
   run timeout -k 15 300 apt-get "${apt_opts[@]}" download "cotal=$target"
@@ -335,10 +391,15 @@ install_deb() {
   awk '/^(Inst|Conf|Remv) / { if ($2 != "cotal") exit 1; if ($1 == "Inst") n++ } END { if (n != 1) exit 1 }' "$work/output" || fail metadata
   deb_still_allowed
   before_install
-  pointer last-install.json
+  pending_pointer
   at_stage install maybe
   failure=install
-  run timeout -k 30 600 dpkg --refuse-downgrade --install "./${files[0]}"
+  # The simulated install, run: apt waits up to 300 s for the dpkg locks, then runs the hook, then dpkg. Not through run(), which
+  # would name a failure before the pointer is read. apt refuses a downgrade without --allow-downgrades.
+  local status=0
+  timeout -k 30 900 apt-get "${apt_opts[@]}" -y -o DPkg::Lock::Timeout=300 -o "DPkg::Pre-Invoke::=/bin/sh $app/package-update-pre-invoke $run_id" \
+    --only-upgrade --no-remove --no-install-recommends "${reinstall[@]}" install "./${files[0]}" > "$work/output" 2> "$work/error" || status=$?
+  (( status == 0 )) && [[ $(pointed_run last-install.json) == "$run_id" ]] || after_apt "$status"
   [[ $(installed_version) == "$target" ]] || fail install
 }
 
@@ -366,8 +427,9 @@ install_rpm() {
     *) fail metadata ;;
   esac
   before_install
-  pointer last-install.json
+  # The install stage is recorded before last-install names this run, so a run stopped between the two reads as at install.
   at_stage install maybe
+  pointer last-install.json
   failure=install
   run timeout -k 30 600 rpm --nosignature -F "./${files[0]}"
   [[ $(installed_version) == "$target" ]] || fail install

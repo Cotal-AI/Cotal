@@ -332,7 +332,8 @@ export function startupRecoveryParkedReceiptFile(paths: Pick<DaemonPaths, "state
 }
 
 const defaultDaemonState = () => ({ state: join(homeCotalDir(), "daemon") });
-const rollbackIntentFile = ({ state }: Pick<DaemonPaths, "state">) => join(state, "service-startup-rollback.json");
+/** The native rollback intent: present from before a startup rollback parks the receipt until it is finished. */
+export const rollbackIntentFile = ({ state }: Pick<DaemonPaths, "state">) => join(state, "service-startup-rollback.json");
 
 function readRollbackIntent(paths: Pick<DaemonPaths, "state">): Pick<UpdateRecovery, "previous" | "target" | "reason"> | undefined {
   const raw = readLocalRecordSource(rollbackIntentFile(paths), 64 * 1024, true);

@@ -13,19 +13,20 @@ import { sourceDigest } from "./service-repair.js";
 import type { UnitReceipt } from "./install.js";
 
 type State = { readonly state: string };
-const journal = (paths: State) => join(paths.state, "service-removal.json");
+/** The removal journal: present from before the unit file is removed until the removal has finished. */
+export const serviceRemovalJournal = (paths: State) => join(paths.state, "service-removal.json");
 
 export function recordServiceRemoval(paths: State, receipt: UnitReceipt): void {
-  writeSecretFileCreateOnly(journal(paths), JSON.stringify({ v: 1, receipt }));
+  writeSecretFileCreateOnly(serviceRemovalJournal(paths), JSON.stringify({ v: 1, receipt }));
 }
 
 export function discardServiceRemoval(paths: State): void {
-  rmSync(journal(paths), { force: true });
+  rmSync(serviceRemovalJournal(paths), { force: true });
 }
 
 export function pendingServiceRemoval(paths: State): { receipt: UnitReceipt; digest: string } | undefined {
   if (process.platform !== "linux") return undefined;
-  const bytes = readLocalRecordSource(journal(paths), 64 * 1024, true);
+  const bytes = readLocalRecordSource(serviceRemovalJournal(paths), 64 * 1024, true);
   if (!bytes) return undefined;
   const intent = JSON.parse(bytes.toString("utf8")) as { v?: number; receipt?: UnitReceipt } | null;
   const receipt = intent?.receipt;

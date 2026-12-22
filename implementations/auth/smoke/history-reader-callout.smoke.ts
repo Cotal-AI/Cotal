@@ -80,7 +80,7 @@ const parityUid = "p".repeat(26), parityScope = ["spawn"], paritySpace = "off-pa
 const offRows = await calloutPermissions(() => ({
   lifecycleUid: parityUid, scope: parityScope, kind: "managed-agent",
   allowSubscribe: ["general", `${PLUGIN_CHANNEL_ROOT}.linear.inbox`], allowPublish: [`${PLUGIN_CHANNEL_ROOT}.linear.inbox`],
-}), undefined, undefined, undefined, undefined, undefined, async () => ({ enabled: false }))({
+}), undefined, undefined, undefined, undefined, undefined, async () => ({ version: 1, epoch: 0, enabled: false }))({
   owner: OWNER, space: paritySpace, scope: [], ver: USER_TOKEN_VER, exp: 2_000_000_000,
   act: { owner: OWNER, actor: "worker", scope: parityScope, lifecycleUid: parityUid },
 }, "conn0123456789abcdef", "reader0123456789abcdef");
@@ -113,14 +113,7 @@ const endpoints: CotalEndpoint[] = [];
 const raws: NatsConnection[] = [];
 let routed = false;
 let readPluginChannelState: ReturnType<typeof pluginChannelStateResolver>;
-const resolveRouting: ReturnType<typeof pluginChannelStateResolver> = async (requestedSpace) => {
-  try { return await readPluginChannelState(requestedSpace); }
-  catch (error) {
-    // Only this fixture lets the exchange and callout use the enabled record on the broker.
-    if (routed && error instanceof Error && error.message === "this release does not support enabled plugin channels") return { enabled: true };
-    throw error;
-  }
-};
+const resolveRouting: ReturnType<typeof pluginChannelStateResolver> = requestedSpace => readPluginChannelState(requestedSpace);
 const calloutDenials: string[] = [];
 let feed: Awaited<ReturnType<typeof startMembershipFeed>> | undefined;
 
@@ -221,6 +214,9 @@ async function checkDelegationDoors(channel: string, dial: (row: ReturnType<type
     check("off: callout grants ordinary chat for the legacy child", (await jetstream(old.nc).publish(chatSubject(space, OWNER, legacy.actor, channel), enc("legacy"))).stream === chatStream(space));
     await setRoutingRecord(control, { version: 1, epoch: 1, enabled: true });
     routed = true;
+    const issuerRouting = await readPluginChannelState(space);
+    check("on: the shipped issuer routing reader returns the enabled record",
+      issuerRouting.enabled === true, issuerRouting);
     for (const { local, row, token } of cached) {
       const denied = await exchange(local);
       check(`on: exchange refuses the ${local.condition} grant under a chat-only spawner`,

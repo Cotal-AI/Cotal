@@ -22,7 +22,7 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
-const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-sign-in", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
+const DAEMON_OPS = ["agent-app-versions", "agent-apps", "agent-app-install", "agent-app-update", "agent-app-remove", "agent-app-sign-in", "agent-app-sign-in-cancel", "agent-app-setup", "update-settings", "update-check", "name", "daemon-stop", "daemon-retain-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "daemon-handoff", "ack"] as const;
 
 export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 /** How long after a final frame the requester has to acknowledge it before the outcome counts as unacknowledged. */
@@ -37,7 +37,10 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "agent-app-versions": { required: ["space", "instanceId", "pid"], optional: [] },
   "agent-apps": { required: ["appVersion"], optional: ["refresh"] },
   "agent-app-install": { required: ["appVersion", "name"], optional: [] },
+  "agent-app-update": { required: ["appVersion", "name"], optional: [] },
+  "agent-app-remove": { required: ["appVersion", "name"], optional: [] },
   "agent-app-sign-in": { required: ["appVersion", "name"], optional: [] },
+  "agent-app-sign-in-cancel": { required: ["appVersion", "attempt"], optional: [] },
   "agent-app-setup": { required: ["appVersion", "name"], optional: ["space"] },
   "update-settings": { required: [], optional: ["auto", "notify"] },
   "update-check": { required: [], optional: [] },
@@ -75,7 +78,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
 
 /** Whether each op may ask to acknowledge its final result. Every op is named, so a new op is a choice its writer makes. */
 const TAKES_ACK: Record<DaemonOp, boolean> = {
-  "agent-app-versions": false, "agent-apps": false, "agent-app-install": true, "agent-app-sign-in": true, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
+  "agent-app-versions": false, "agent-apps": false, "agent-app-install": true, "agent-app-update": true, "agent-app-remove": true, "agent-app-sign-in": true, "agent-app-sign-in-cancel": false, "agent-app-setup": true, "update-settings": true, "update-check": true, name: true,
   "daemon-stop": false, "daemon-retain-stop": false, "restore-lifetime": false, "service-hold-admission": false, "space-recover": true, "space-intent": true,
   "agent-stop": true, "agent-terminal": false, status: false, "status-watch": false, spaces: false, "manager-start": true,
   "manager-status": false, "manager-repair-cleanup": true, "managers-stop": true, "managers-prepare-restart": true,
@@ -105,6 +108,7 @@ export const isAgentLifecycleUid = (value: unknown): value is string => typeof v
 
 export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "agent-app-versions"; readonly space: string; readonly instanceId: string; readonly pid: number }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "agent-app-sign-in-cancel"; readonly appVersion: string; readonly attempt: string }
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly appVersion: string } & AgentAppRequest)
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly cleanupProgress?: true }
@@ -260,6 +264,8 @@ export interface HostedManager {
   readonly lastExit?: string;
   readonly logError?: string;
   readonly connection?: ManagerConnection;
+  /** A live Manager's status exchange refused this computer. The service keeps trying. */
+  readonly accessObservation?: "space-access-unconfirmed";
   /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs.
    *  While it is starting or restarting it is present only when every exit counted in `exitsInARow` had this code. */
   readonly startupFailure?: ManagerStartFailureCode;
@@ -284,7 +290,8 @@ export type LoginResult =
   | { readonly outcome: "failed"; readonly reason: "local-state-error"; readonly message: string; readonly remedy?: string }
   | { readonly outcome: "failed"; readonly reason: "denied" | "expired" | "unreachable" | "authorization-refused" | "refused"; readonly message: string };
 
-/** The answer to `login-cancel`. It is sent only after the named attempt has settled. */
+/** The answer to `login-cancel` and to `agent-app-sign-in-cancel`: `cancelled`, `completed` or `not-found`, with the attempt it
+ *  names. It is sent only after the named attempt has settled, and a cancel naming an attempt that isn't running stops nothing. */
 export type CancelResult =
   | { readonly outcome: "cancelled"; readonly attempt: string }
   | { readonly outcome: "completed"; readonly attempt: string }
@@ -354,7 +361,8 @@ export type DaemonResponse =
   | (Envelope & { readonly ok: false; readonly error: { readonly code: ProtocolErrorCode | import("@cotal-ai/workspace").CommandFailure["code"]; readonly message: string; readonly file?: string; readonly remedy?: string; readonly outcome?: "failed" | "refused" | "unknown" | "partial"; readonly changed?: readonly LogoutChange[]; readonly agents?: readonly LogoutRunningAgent[]; readonly detail?: Record<string, unknown> } })
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
-  | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly line: string })
+  /** `attempt` comes on a service sign-in's first progress frame: the id `agent-app-sign-in-cancel` names. */
+  | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly line: string; readonly attempt?: string })
   | (Envelope & { readonly ok: true; readonly event: "logout-cleanup" })
   | (Envelope & { readonly ok: true; readonly event: "status"; readonly result: DaemonStatus });
 
@@ -426,7 +434,11 @@ function parseOp(obj: Record<string, unknown>, op: DaemonOp, id: string): Parsed
     if (obj.refresh !== undefined && typeof obj.refresh !== "boolean") return bad(id, "refresh must be a boolean");
     return { ok: true, request: { v, id, op, appVersion, ...(obj.refresh ? { refresh: true } : {}) } };
   }
-  if (op === "agent-app-install" || op === "agent-app-sign-in") {
+  if (op === "agent-app-sign-in-cancel") {
+    if (!appVersion || typeof obj.attempt !== "string" || !ATTEMPT_PATTERN.test(obj.attempt)) return bad(id, "invalid desktop version or sign-in attempt");
+    return { ok: true, request: { v, id, op, appVersion, attempt: obj.attempt } };
+  }
+  if (op === "agent-app-install" || op === "agent-app-update" || op === "agent-app-remove" || op === "agent-app-sign-in") {
     if (!appVersion || typeof obj.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(obj.name)) return bad(id, "invalid desktop version or application name");
     return { ok: true, request: { v, id, op, appVersion, name: obj.name } };
   }

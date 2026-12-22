@@ -1,7 +1,9 @@
 // Every entry shipped source writes directly under the Cotal home must be named in homeRecordEntries,
 // because a control-directory check under a redirected COTAL_HOME covers those entries and no other
 // child. A new `join(homeCotalDir(), "<entry>")` that is not in the set would let `space create` or
-// `up` prepare a project inside that record's folder.
+// `up` prepare a project inside that record's folder. A `join(userCotalDir(), "<entry>")` counts
+// too: the default home is the user folder, and the shard runner's user-folder guard watches the
+// entries COTAL_HOME does not move.
 //
 // Run: `pnpm smoke:home-record-entries`
 import { execFileSync } from "node:child_process";
@@ -12,9 +14,11 @@ import { rootControlProblem } from "../src/auth-paths.js";
 import { homeRecordEntries } from "../src/cotal-home.js";
 
 const repo = resolve(import.meta.dirname, "../../..");
-const files = execFileSync("git", ["-C", repo, "ls-files", "packages/*/src/**/*.ts", "implementations/*/src/**/*.ts", "extensions/*/src/**/*.ts", "bin/*.ts"], { encoding: "utf8" })
+// `:(glob)` makes `**/` match zero or more folders. A plain pathspec reads `src/**/*.ts` as
+// `src/<anything>/<anything>.ts`, which skips every file directly under `src`.
+const files = execFileSync("git", ["-C", repo, "ls-files", ":(glob)packages/*/src/**/*.ts", ":(glob)implementations/*/src/**/*.ts", ":(glob)extensions/*/src/**/*.ts", ":(glob)bin/**/*.ts"], { encoding: "utf8" })
   .split("\n").filter((f) => f && !f.includes("/smoke/"));
-const literal = /homeCotalDir\(\),\s*"([^"]+)"/g;
+const literal = /(?:homeCotalDir|userCotalDir)\(\),\s*"([^"]+)"/g;
 const found = new Map<string, string[]>();
 for (const file of files) {
   const source = readFileSync(resolve(repo, file), "utf8");
@@ -30,6 +34,7 @@ const check = (label: string, ok: boolean, detail?: unknown) => {
   if (ok) console.log(`  ✓ ${label}`);
 };
 check("shipped source writes at least one entry under the Cotal home", found.size > 0, [...found.keys()]);
+check("the user-folder entries COTAL_HOME does not move are read from shipped source", found.has("telemetry.json") && found.has("conversation-device"), [...found.keys()]);
 check("every entry shipped source writes under the Cotal home is in homeRecordEntries", missing.length === 0, Object.fromEntries(missing));
 // Exercise the same root check space create and up call, without starting a stack or reading
 // process attribution. A redirected home may contain projects beside its machine records.
@@ -39,7 +44,7 @@ try {
   process.env.COTAL_HOME = home;
   for (const entry of [".update-closure.lock", join(".update-closure.lock", "nested"), "daemon", join("daemon", "retained", "deep"), join("services", "retained"),
     "update-linux-environment", join("update-linux-environment", "nested"),
-    "update-linux.json", join("update-linux.json", "nested")]) {
+    "update-linux.json", join("update-linux.json", "nested"), "telemetry.json", join("conversation-device", "key")]) {
     const problem = rootControlProblem(join(home, entry));
     check(`${entry} is protected as a machine-home record`, problem?.controlDirectory === home && problem.project === undefined, problem);
   }

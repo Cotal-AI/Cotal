@@ -93,3 +93,15 @@ timestamps in a stopped broker's file store and writes each changed record's che
 (HighwayHash-64, checked against minio's vectors in the package test). Start the broker afterwards
 and read the messages back: a record with a wrong checksum is dropped with every record after it.
 It does not handle an encrypted or compressed store.
+
+Call `privateUserHome()` in a suite that signs in. `COTAL_HOME` moves the Cotal home but not the OS
+user's own Cotal folder, which follows `HOME`, `USERPROFILE` and `LOCALAPPDATA`. The helper points
+all three at a temp folder for this process, or for an environment object you pass, and removes the
+folder at `restore()` or exit. A child that inherits the private home keeps it.
+
+`pnpm smoke:user-home-census` requires that import in every smoke or test file that names a session
+writer or runs `login --idp`. A file that overrides `HOME` itself passes, and so does a helper
+marked `USER_HOME_CALLER_SELECTED: <reason>` because its caller selects the home. The shard runner
+fails a suite that changes `telemetry.json` or `conversation-device` in the real folder, which it
+finds from `os.userInfo().homedir`. The census is the early warning and the runner's check is the
+acceptance.

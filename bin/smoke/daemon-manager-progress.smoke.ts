@@ -7,6 +7,8 @@ import { globalConfigDir } from "@cotal-ai/core";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { recordMesh } from "@cotal-ai/workspace";
 import { createHostedManagers, daemonManagerRoot } from "../daemon/manager.js";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const home = mkdtempSync(join(tmpdir(), "manager-progress-"));
 const space = "startup-progress";

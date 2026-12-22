@@ -512,8 +512,9 @@ On POSIX, a native quota error is reported as `EDQUOT` even when Node does not n
 Directory creation preserves that native cause without treating a missing parent or a dangling
 symlink as a quota failure.
 
-An error such a command does not classify is `unknown`, exit 3. Other commands still exit 1 on any
-failure. A command run from a folder that no longer exists refuses with `USAGE_INVALID`, exit 1,
+An error such a command does not classify is `unknown`, exit 3. Other commands exit 1 on a failure
+they do not classify; a refusal they classify keeps the table's exit for its code, as `clean store`'s
+`CONFLICT` refusal does. A command run from a folder that no longer exists refuses with `USAGE_INVALID`, exit 1,
 before it does anything, and says to `cd` to an existing folder. It prints that line and the `cd`
 remedy without the command's help, because the command itself was not mistyped. A command whose folder has a
 `.cotal` that is a file rather than a directory, such as a notes file, refuses with `CONFLICT`, exit

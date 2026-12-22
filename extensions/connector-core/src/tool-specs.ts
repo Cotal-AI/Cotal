@@ -23,7 +23,7 @@ import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDec
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
-import { artifactFetchSpec, artifactSendSpec, artifactsOffered } from "./tool-specs-artifacts.js";
+import { artifactFetchSpec, artifactSendSpec, artifactsOffered, type AttachmentFolders } from "./tool-specs-artifacts.js";
 import { turnImagesSpec } from "./tool-specs-turn-images.js";
 import { TURN_IMAGES_TOOL } from "./turn-image-store.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
@@ -488,13 +488,15 @@ const ENDPOINT_TOOL_SPECS: CotalToolSpecDecl[] = [
  *  `offered` limits the set to those names for a host that serves only part of the surface, and the
  *  orientation card then lists only those. `emptyInboxNote` lets a delivery-owning connector
  *  explain a prior confirmed handoff when an ordinary inbox read has no unread items. It is
- *  advisory only and cannot change selection or acknowledgements. */
+ *  advisory only and cannot change selection or acknowledgements. `folders` names where a personal
+ *  app conversation's file tools work; a managed session leaves it out and uses its workspace root. */
 export function cotalToolSpecs(
   config: AgentConfig,
   source = "connector",
   env?: NodeJS.ProcessEnv,
   offered?: ReadonlySet<string>,
   emptyInboxNote?: () => string | undefined,
+  folders?: AttachmentFolders,
 ): CotalToolSpec[] {
   // Manager-op tools (cotal_spawn / cotal_persona / cotal_personas) ride the `spawn` capability — publish to the
   // privileged control subject. The AUTH layer is the real boundary: on an authed mesh an agent
@@ -686,7 +688,17 @@ export function cotalToolSpecs(
         const presence = presenceLiveness(agent, read);
         const preface = presence.live ? "" : `Presence view is NOT LIVE in ${JSON.stringify(config.space)}: ${presence.detail}.\n\n`;
         const roster = read.roster;
-        if (!roster.length) return ok(`${preface}No one is present in "${config.space}" yet.`);
+        // Placement comes from the config, so it holds with no presence row. A conversation's
+        // connection (`turnRelay: false`) has no launching Manager.
+        const placement = config.turnRelay !== false && config.userAuth && config.managerInstanceId && canSpawn
+          ? `\nThis roster shows presence. For this seat, cotal_spawn can only use the launching Manager (${config.managerInstanceId}).`
+          : "";
+        if (!roster.length) {
+          const empty = presence.live
+            ? `No one is present in "${config.space}" yet.`
+            : `No last-known rows are available, so current presence in "${config.space}" is unknown.`;
+          return ok(`${preface}${empty}${placement}`);
+        }
         // A name two other peers share is not an address, so those rows carry the instance id.
         // The session's own row is not one of them: a DM to its name reaches the other peer.
         const shared = sharedNameIds(roster, { selfId: agent.id });
@@ -719,7 +731,7 @@ export function cotalToolSpecs(
           const activity = p.activity ? `: ${presenceText(p.activity)}${age.activitySince === undefined ? "" : ` (set ${formatAge(age.activitySince)} ago)`}` : "";
           return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}${rosterDescription(p.card.description)}`;
         });
-        return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}`);
+        return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}${placement}`);
       },
     },
     overviewToolSpec,
@@ -1149,7 +1161,7 @@ export function cotalToolSpecs(
   // with `{owner, actor}` therefore succeeded on all five hosts while this factory advertised that
   // it had closed the seam. A no-argument tool gets a closed EMPTY object, so the refusal is the
   // same refusal everywhere and "takes nothing" never degrades into "takes anything".
-  return [...specs, artifactFetchSpec(env), artifactSendSpec(env), turnImagesSpec()]
+  return [...specs, artifactFetchSpec(env, folders), artifactSendSpec(env, folders), turnImagesSpec()]
     .filter((spec) => canSpawn || (spec.name !== "cotal_spawn" && spec.name !== "cotal_persona" && spec.name !== "cotal_personas"))
     .filter((spec) => canRun || spec.name !== "cotal_run")
     // A turn's images are read back only where a host lists the tool for a connection whose

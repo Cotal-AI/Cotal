@@ -41,7 +41,7 @@
  */
 import { spawn as spawnProc, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal, teardownPathOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { createServer as createHttpServer } from "node:http";
@@ -49,6 +49,7 @@ import { hostname, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { clean, cotalPty } from "../../implementations/cli/smoke/_console-pty.js";
 import { approveDevice } from "../../implementations/auth/smoke/_device-approval.js";
+privateUserHome();
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const awaitExit = (child: ChildProcess, ms = 5_000): Promise<void> =>

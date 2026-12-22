@@ -47,7 +47,12 @@ export const LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | nu
   install: "Cotal couldn\u2019t install the update.",
   busy: "Another software update was running, so Cotal didn\u2019t update.",
   unsupported: "The update didn\u2019t start.",
+  "lock-wait": "The update didn\u2019t start: the updater\u2019s lock stayed held.",
+  stopped: "The update stopped before installing. It didn\u2019t change the installed Cotal.",
 };
+
+/** What a check says when it could not finish or its result could not be confirmed. */
+export const LINUX_UPDATE_CHECK_INCOMPLETE = "Cotal couldn\u2019t check for updates.";
 
 /** The sentence for each refusal: a worker policy's refusal by its code, and an administrator's refusal of a start, as the
  *  shared cases give them. */
@@ -85,10 +90,11 @@ const INVOCATION_ID = /^[0-9a-f]{32}$/;
 const EXIT_NOPERMISSION = 4;
 const isFile = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
 
-/**
- * A file that has not ended, against its own mode's unit. Only `activating` with the file's own invocation id is in progress; a
- * read that failed is unknown, never stopped or failed; any other answer is dead, and a dead file is read by how far it got.
- */
+/** Only these states prove that a successfully read unit is no longer running its invocation. */
+export const unitStopped = (unit: UnitRead): boolean => !unit.readFailed && (unit.activeState === "failed" || unit.activeState === "inactive");
+
+/** A file that has not ended, against its own mode's unit. The caller must reread the file after the unit answers before drawing
+ *  a conclusion about how far the run got. */
 export function reconcileRun(file: unknown, unit: unknown): LinuxUpdateReading {
   const run = isFile(file) ? file.run : "";
   const reading = readingOf(file, run);
@@ -98,6 +104,7 @@ export function reconcileRun(file: unknown, unit: unknown): LinuxUpdateReading {
   const shown = (unit ?? {}) as UnitRead;
   if (shown.readFailed === true) return { reading: "unknown" };
   if (shown.activeState === "activating" && shown.invocationId === own.run) return { reading: "in-progress" };
+  if (shown.invocationId !== own.run || !unitStopped(shown)) return { reading: "unconfirmed" };
   if (own.state === "waiting") return { reading: "did-not-run" };
   return { reading: own.stage === "install" ? "unconfirmed" : "stopped-before-install" };
 }
@@ -156,7 +163,9 @@ export interface LinuxUpdateResult {
   readonly remedy?: string;
 }
 
-const unconfirmed = (): LinuxUpdateResult => ({ outcome: "unknown", code: "OPERATION_UNKNOWN", message: LINUX_UPDATE_SENTENCES.unconfirmed! });
+const unconfirmed = (mode?: string): LinuxUpdateResult => ({
+  outcome: "unknown", code: "OPERATION_UNKNOWN", message: mode === "check" ? LINUX_UPDATE_CHECK_INCOMPLETE : LINUX_UPDATE_SENTENCES.unconfirmed!,
+});
 const administratorRemedy = (pointers: LinuxUpdatePointers): string => LINUX_UPDATE_ADMINISTRATOR_REMEDIES[pointers.policy ?? "unknown"];
 /**
  * An installed run no last-installed pointer proves (absent, naming another run, broken or unreadable): it may have changed Cotal,
@@ -175,23 +184,34 @@ const unproven = (pointers: LinuxUpdatePointers): LinuxUpdateResult => {
 const withVersion = (sentence: string, version: string | null): string => sentence.replace("{version}", version ?? "");
 
 /**
- * The pointers read with a run: last-installed.json as readPointer read it, exactly one of naming a run, absent, broken (present
- * but not one exact pointer, a reason the worker pauses on) or unreadable; and the automatic-install setting, which picks the words
- * for a broken pointer and the administrator remedy.
+ * The worker's pointers: absent, naming a run, broken or unreadable. A matching last-installed pointer proves an earlier install
+ * only with its valid ended record. The automatic-install setting picks the wording and remedy for paused installs.
  */
 export interface LinuxUpdatePointers {
+  readonly lastInstall?: PointerReading;
   readonly lastInstalled: PointerReading;
+  readonly installedRun?: unknown;
   readonly policy?: "on" | "off" | "unknown";
 }
 
 /** No pointer read: as if last-installed.json were absent. */
 const NO_POINTERS: LinuxUpdatePointers = { lastInstalled: { reading: "absent" } };
 
+/** A stopped result can claim nothing changed only if the worker has no earlier unresolved install. */
+function canReportStopped(pointers: LinuxUpdatePointers): boolean {
+  const { lastInstall, lastInstalled, installedRun } = pointers;
+  if (lastInstalled.reading === "broken" || lastInstalled.reading === "unreadable") return false;
+  if (!lastInstall || lastInstall.reading === "absent") return true;
+  return lastInstall.reading === "names" && lastInstalled.reading === "names" && lastInstall.run === lastInstalled.run
+    && isFile(installedRun) && readingOf(installedRun, lastInstalled.run) === "valid" && installedRun.outcome === "installed"
+    && installedRun.installedBefore !== null && installedRun.installedAfter !== null;
+}
+
 /** The result of an ended run file: what it says, unless anything in it could have changed and is not confirmed. */
 function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdateResult {
-  if (readingOf(file, file.run) !== "valid") return unconfirmed();
+  if (readingOf(file, file.run) !== "valid") return unconfirmed(file.mode);
   // Whatever the outcome word, a run that may have changed the installation without proof is unknown.
-  if (file.changed === "maybe" || file.state !== "ended") return unconfirmed();
+  if (file.changed === "maybe" || file.state !== "ended") return unconfirmed(file.mode);
   switch (file.outcome) {
     // Only a pointer proves an install, as the window reads it: a run that ended installed with last-installed naming another
     // run, or none, is not proven.
@@ -204,28 +224,37 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
       const sentence = LINUX_UPDATE_REFUSAL_SENTENCES[file.code ?? ""];
       if (sentence && file.code === "unresolved") return { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence, remedy: administratorRemedy(pointers) };
       return sentence && (file.code === "opted-out" || file.code === "held")
-        ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed();
+        ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed(file.mode);
     }
     case "failed": {
+      // A check that recorded its own end before it finished never reached an install, so it says only that it couldn't check.
+      if (file.mode === "check" && (file.code === "lock-wait" || file.code === "stopped"))
+        return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_CHECK_INCOMPLETE };
+      if (file.code === "stopped" && !canReportStopped(pointers)) return unconfirmed(file.mode);
       const sentence = LINUX_UPDATE_FAILURE_SENTENCES[file.code ?? ""];
-      return sentence ? { outcome: "failed", code: "OPERATION_FAILED", message: sentence } : unconfirmed();
+      return sentence ? { outcome: "failed", code: "OPERATION_FAILED", message: sentence } : unconfirmed(file.mode);
     }
-    default: return unconfirmed();
+    default: return unconfirmed(file.mode);
   }
 }
 
 /** A reading's outcome, error code and sentence. Every reading that proves nothing is unknown, observe only (v8 §9); only a
- *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. */
-export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = NO_POINTERS): LinuxUpdateResult {
+ *  positive administrator refusal before the start is refused, and anything ambiguous stays unknown. The sentence for an
+ *  unknown result uses the run's mode, or the selected unit instance's mode if no file names the run. */
+export function resultOf(reading: LinuxUpdateReading, file?: unknown, pointers: LinuxUpdatePointers = NO_POINTERS, runMode?: string): LinuxUpdateResult {
   switch (reading.reading) {
     case "latest-run-of-mode":
     case "joined":
-      return isFile(file) && file.run === reading.run ? resultOfFile(file, pointers) : unconfirmed();
+      return isFile(file) && file.run === reading.run ? resultOfFile(file, pointers) : unconfirmed(runMode);
+    case "stopped-before-install":
+      return canReportStopped(pointers)
+        ? { outcome: "failed", code: "OPERATION_FAILED", message: runMode === "check" ? LINUX_UPDATE_CHECK_INCOMPLETE : LINUX_UPDATE_FAILURE_SENTENCES.stopped! }
+        : unconfirmed(runMode);
     case "administrator-refused":
       return { outcome: "refused", code: "PERMISSION_DENIED", message: LINUX_UPDATE_REFUSAL_SENTENCES["administrator-refused"]!,
         remedy: LINUX_UPDATE_REFUSAL_REMEDIES["administrator-refused"]! };
     default:
-      // unproven, unreadable, unrecognized, unconfirmed, unknown, in-progress, did-not-run, stopped-before-install.
-      return unconfirmed();
+      // unproven, unreadable, unrecognized, unconfirmed, unknown, in-progress, did-not-run.
+      return unconfirmed(runMode);
   }
 }

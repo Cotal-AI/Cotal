@@ -62,7 +62,9 @@ export async function postRemoteExchange(request: UserCredentialsRequest, exchan
     }
     if (res && res.status >= 300 && res.status < 400)
       throw credentialFailure("refused", `the exchange at ${exchangeUrl} answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the login proof cannot be walked onto another host`);
-    if (res && deadline === undefined && isGatewayOutage(res.status)) {
+    // A 5xx is the exchange failing, not it denying this caller: a 500 with a JSON body is an
+    // outage in a denial's shape, so the body is never parsed as one.
+    if (res && deadline === undefined && res.status >= 500) {
       await res.body?.cancel().catch(() => {});
       throw credentialFailure("unavailable", `the credential exchange for space "${space}" answered HTTP ${res.status}`, "check the space's auth service and gateway, then retry once the exchange is available");
     }

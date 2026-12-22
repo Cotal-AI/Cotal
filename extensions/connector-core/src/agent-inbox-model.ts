@@ -19,6 +19,7 @@ export interface AgentInboxDeps {
    *  itself, and is false from a rebuild's start until its bind completes. */
   connected: () => boolean;
   emit: (event: "incoming" | "mention-wake", item: InboxItem) => void;
+  readCommitted: (event: ReadCommittedEvent) => void;
   warning: (error: Error) => void;
   noteDirected: (item: InboxItem) => void;
   replyExcerpt: (message: CotalMessage, kind: InboxItem["kind"]) => InboxItem["replyExcerpt"];
@@ -84,6 +85,15 @@ export interface InboxSnapshot {
   unread: number;
   /** Oldest buffered rows, copied without receive/ack handles. */
   items: InboxItem[];
+}
+
+/** Wire message ids from one inbox read commit batch; the lists contain no empty or repeated ids and
+ *  an id in both inputs appears only in `committedIds`. `committedIds` proves broker acknowledgement.
+ *  `handedOverIds` records a confirmed handoff of a copy that had already left the buffer, not a broker
+ *  acknowledgement, so it may be redelivered after process replacement. */
+export interface ReadCommittedEvent {
+  readonly committedIds: readonly string[];
+  readonly handedOverIds: readonly string[];
 }
 
 /** An inbox entry: the normalized message plus its JetStream ack handle. */

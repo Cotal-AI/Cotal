@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(doc["schema"], 1);
         let cases = doc["cases"].as_array().expect("cases");
         assert!(!cases.is_empty());
-        let kinds = ["parse", "reconcile", "attribution", "resolve-deb", "resolve-rpm"];
+        let kinds = ["parse", "reconcile", "attribution", "resolve-deb", "resolve-rpm", "run-result"];
         let mut names = std::collections::HashSet::new();
         for case in cases {
             let name = case["name"].as_str().expect("each case is named");

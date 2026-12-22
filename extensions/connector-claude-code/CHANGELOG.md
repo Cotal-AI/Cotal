@@ -1,5 +1,27 @@
 # @cotal-ai/connector-claude-code
 
+## 0.220.0
+
+No changes in this release.
+
+## 0.219.1
+
+### Patch Changes
+
+- d04158b: A structured Claude Code seat now loads the skill stack its persona names. Before, `stacks: [coding]` gave the coding skills to an interactive seat only, and a structured seat started without them and reported nothing. Launch a structured seat again to get them.
+
+## 0.219.0
+
+No changes in this release.
+
+## 0.218.0
+
+### Patch Changes
+
+- 8097574: Cotal can update and remove declared agent apps through the enrolled account's background service.
+  
+  Updates and removals use only maker procedures cached with the connector. Cotal records its own verified installs before allowing removal and checks the resulting state and version after every change.
+
 ## 0.217.0
 
 ### Minor Changes

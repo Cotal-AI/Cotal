@@ -496,12 +496,39 @@ function dormancy() {
   assert.deepEqual(names("channel-tag-save-records.ts"), ["nextPolicyRevision"]);
   assert.deepEqual(names("cut-fence-reads.ts"), ["Enforcement", "PolicyHeadState", "ownerKey"]);
   for (const word of ["policy-head", "channel-tag", "tag-store"]) assert.ok(!text.get("service.ts")!.includes(word), `service.ts names no ${word} module`);
-  const readers = files.filter(name => /\bhead\.(owners|cut)\b/.test(text.get(name)!));
-  assert.deepEqual(readers, ["cut-fence-reads.ts"], "only the fence reads read the new fields from a head");
+  const readers = files.filter(name => /\bhead\.(owners|cut)\b/.test(text.get(name)!)).sort();
+  assert.deepEqual(readers, ["cut-agent-request.ts", "cut-fence-reads.ts"], "only the fence reads and the cut request checks read the new fields from a head");
   assert.ok(/\bhead\.(owners|cut)\b/.test(readFileSync(dir + "channel-tag-policy-head.ts", "utf8")), "control: the builders do read them");
   const fenceImport = /["']\.{1,2}\/(?:src\/)?cut-fence-reads\.js["']/;
   assert.deepEqual(files.filter(name => fenceImport.test(text.get(name)!)), [], "no file under src imports the fence reads");
   assert.ok(fenceImport.test(readFileSync(fileURLToPath(new URL("./cut-fence-reads.smoke.ts", import.meta.url)), "utf8")), "control: the same search finds the import in the fence reads smoke");
+
+  const repo = fileURLToPath(new URL("../../../", import.meta.url));
+  const shipped: string[] = [];
+  const walk = (path: string) => {
+    let entries;
+    try { entries = readdirSync(path, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const child = `${path}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (!["node_modules", "dist", "smoke", "vendor", ".git", ".internal", "examples"].includes(entry.name)) walk(child);
+      } else if (entry.isFile() && entry.name.endsWith(".ts") && (child.includes("/src/") || child.includes("/bin/"))) shipped.push(child);
+    }
+  };
+  for (const root of ["implementations", "packages", "extensions", "bin"]) walk(`${repo}/${root}`);
+  const relative = (path: string) => path.slice(repo.length + 1);
+  const definitions = new Set([
+    "implementations/auth/src/channel-tag-policy.ts",
+    "implementations/auth/src/channel-tag-store.ts",
+  ]);
+  const opener = /\b(?:openChannelTagPolicyStore|openChannelTagEntryStore|provisionChannelTagPolicyStore)\s*\(/;
+  assert.deepEqual(shipped.filter(path => !definitions.has(relative(path)) && opener.test(readFileSync(path, "utf8"))).map(relative), [],
+    "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
+  assert.deepEqual(shipped.filter(path => /from\s*["'][^"']*cut-fence-reads\.js["']/.test(readFileSync(path, "utf8"))).map(relative), [],
+    "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
+  const renewal = readFileSync(`${repo}/implementations/auth/src/root-renewal.ts`, "utf8");
+  assert.ok(renewal.includes("this stock build has no production path to start tag-policy enablement")
+    && renewal.includes("tag-policy census") && renewal.includes("auth smoke tree"), "root renewal names the stock enablement limit and this census");
 }
 
 const MAX = Number.MAX_SAFE_INTEGER, WIDE = "9".repeat(20), widest = { kind: "agent", id: agentUid(1) } as const;
@@ -615,7 +642,7 @@ for (const [name, run] of [
   ["G2 a head with owners gives the same answers, rows and credential bytes as one without", ownersAreInert],
   ["G1 the log refuses a transition that changes owners or cut", logTransitions],
   ["G1 a genesis head carrying owners or cut is refused", genesis],
-  ["No shipped module imports the builders or the fence reads, and only the fence reads read the new fields", dormancy],
+  ["No shipped module imports the builders or the fence reads, and only the fence reads and the cut request checks read the new fields", dormancy],
   ["The head at every count cap with 4096-character channels fits one record, and one step past a bound is refused", sizeBound],
   ["Cut records and builders refuse a policy revision of more than 20 digits", revisionBound],
   ["The one revision helper raises known pairs, beyond 2^53, and refuses a malformed revision", revisionHelper],

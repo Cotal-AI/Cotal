@@ -1,5 +1,37 @@
 # @cotal-ai/core
 
+## 0.220.0
+
+### Minor Changes
+
+- 57572ef: Five credential profiles are now refused a direct publish to the key that tells clients whether plugin channels are on. The `channel-writer`, `channel-purger`, `teardown`, `provisioner` and `run-mediator` permissions deny publish on `=plugin-channel-space` in the channel registry, and keep their other registry writes. This does not make the key safe from them. Two other paths to this key remain open for these profiles and are tracked. `run-driver` has no channel registry row and is unchanged. The `initializePluginChannelState` mint option and `initializePluginChannelSpaceState` are removed, a `permissionsFor` or mint call that still passes the option now throws, and `pluginChannelSpaceStateSubject` and `PLUGIN_CHANNEL_PROJECTION_KEY` are now exported. A credential minted before this release keeps its old permissions until it is minted again.
+
+## 0.219.1
+
+### Patch Changes
+
+- d794ac6: Make full backups work while plugin channels are switched on. They include the plugin history and its delivery checkpoint. Registry-only backups are refused unless both switch records read as off, and restoring plugin history remains unsupported.
+- d794ac6: Say why a restore is refused over plugin channels. This covers a backup carrying plugin history, on a space with authentication a preserved store with plugin channels switched on, and a restored store whose server record is on or whose client record is not absent or off. All answer `UNSUPPORTED`. This includes a full restore that was accepted before: one whose restored server record is not on while its client record is on, malformed or deleted is now refused, with reason `plugin-channels-restore-artifact`. `@cotal-ai/core` now exports `readPluginChannelRouteProjection`.
+
+## 0.219.0
+
+### Minor Changes
+
+- 36573cf: Auth readers now accept enabled plugin channel records while maintenance commands keep refusing them with a typed error. The first release containing this change is the minimum release an auth server must run before any space is switched on.
+
+### Patch Changes
+
+- 1f58e59: Advisory lock acquisition now refuses a dangling symbolic link at the lock or reclaim path immediately instead of waiting forever.
+
+## 0.218.0
+
+### Patch Changes
+
+- d71a2aa: Connector event emitters now refuse startup when a principal subject record is behind its thread log, before another frame can freeze or publish. The refusal names both positions and the supported recovery choices.
+- 8097574: Cotal can update and remove declared agent apps through the enrolled account's background service.
+  
+  Updates and removals use only maker procedures cached with the connector. Cotal records its own verified installs before allowing removal and checks the resulting state and version after every change.
+
 ## 0.217.0
 
 ### Minor Changes

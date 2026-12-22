@@ -1,4 +1,5 @@
 import type { SurfaceState, SurfaceWord } from "./model.js";
+import { SPACE_ACCESS_ACTION_REFUSAL } from "../../bin/daemon/account-state.js";
 
 // Every word and sentence the main screen, the tray and a space row show for Working, Reconnecting and Needs you
 // lives in this file, so the wording can be changed in one edit.
@@ -65,6 +66,7 @@ export function spacesNeedYouTitle(count: number, working: boolean): string {
 
 /** What a space row says, by the sentence the row's state or saved refusal gives it. */
 export const ROW_COPY = {
+  spaceAccessUnconfirmed: "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.",
   spaceOwnerMustAllow: "The space owner needs to allow this computer to start agents in this space. Cotal starts it as soon as they do.",
   starting: `Starting this space. ${KEEPS_TRYING}`,
   keepsStopping: `This space's agent host keeps stopping while it starts. ${KEEPS_TRYING}`,
@@ -76,6 +78,10 @@ export const ROW_COPY = {
   updatingSpace: "Cotal is updating this space. It connects again by itself.",
   connected: "Connected to this space.",
   removed: "Removed on this computer",
+} as const;
+
+export const AGENT_ACTION_COPY = {
+  spaceAccessUnconfirmed: SPACE_ACCESS_ACTION_REFUSAL,
 } as const;
 
 /** The word and the sentence of a space row for each state the daemon reports, apart from `connected`. */

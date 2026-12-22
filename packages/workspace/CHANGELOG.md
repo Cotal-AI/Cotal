@@ -1,5 +1,65 @@
 # @cotal-ai/workspace
 
+## 0.220.0
+
+### Minor Changes
+
+- 1f37847: A delivery credential's plugin channel stream rows now follow the space's plugin channel record, read immediately before the mint. No shipped path switches plugin channels on. A change that adds one must first fence credential issuance and renewal, including a mint already in progress, and must make every other change of that record, a restore included, take the same fence or be refused. `cotal up`, the Manager's renewal and an online `cotal doctor auth --fix` read the record before they mint, and a record that cannot be read stops the mint and keeps the current credential. An offline `doctor auth --fix` and `cotal deliver --dev-mint` read no record.
+  
+  Breaking: `remintDaemonCreds(root, space, store, record, opts?)` takes a required `record` argument, either `{ servers, tls }` or `{ recordUnread: true }`. Any other value renews nothing.
+  
+  The read uses a copy of the delivery credential, without the plugin channel rows, that lives at most 60 seconds and is never stored.
+- 52c5bf2: Provisioned CLI agent credentials now follow the space's protected plugin channel mode when the broker issues them. Spawn, join and provisioned minting stop before issuance when that state cannot be read. Plugin-channel rows refuse credential carry and replacement, carry refuses when it would lose a native deny row, repair advice does not infer flags from plugin rows, and standalone caller issuance refuses while plugin channels are on.
+
+### Patch Changes
+
+- 4fd3bac: Cotal reserves `telemetry.json` and `conversation-device`, the records it keeps in the OS user's Cotal folder, as its own records. Under a redirected Cotal home it now refuses project starts at or below `<Cotal home>/telemetry.json` and `<Cotal home>/conversation-device`. It does the same for `codex-alternate.json`, a record Cotal already kept in its home but had left off its list.
+- Updated dependencies [57572ef]
+  - @cotal-ai/core@0.220.0
+  - @cotal-ai/owner-session@0.220.0
+
+## 0.219.1
+
+### Patch Changes
+
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+  - @cotal-ai/core@0.219.1
+  - @cotal-ai/owner-session@0.219.1
+
+## 0.219.0
+
+### Patch Changes
+
+- 8a68caf: Connector choices now follow installed CLI upgrades whose package path contains a version. Cotal gives pnpm global installs, npx cache entries, and nvm, fnm, or asdf Node installations a stable connector-set identity, and migrates a protected older lineage without restoring removed built-ins or dropping added extensions. An unreadable or ambiguous lineage refuses reconciliation instead of starting from the built-in seed.
+- 1e6a93f: The coding skills now separate a refused step, a step with an unknown outcome and a real hold, and say what to do in each case.
+  
+  This note names what changed. The skills hold the full rules.
+  
+  - **Confirmed refusal** (Unblock Work): fix the missing prerequisite, or authorize a reroute of work that has not started, within its existing scope. A reroute adds no access and does not get around a denied permission.
+  - **Unknown outcome** (Unblock Work): the retry rule is unchanged. Retry only on definitive nonexecution or documented server-side idempotent replay of the same key and payload; otherwise hold and record the outcome as unknown, and fence a second writer.
+  - **Actual hold** (Unblock Work): read its current source and scope. It stops the action it covers and whatever depends on it, no longer the whole lane. Production gates are holds.
+  - **Pickup** (Orchestrate Coding): count a lane as picked up only on evidence from the intended worker: its receipt, or its first expected step in the run. A sent assignment or accepted turn is not pickup. If pickup is not proven before the dispatch turn ends, it becomes the first checkpoint and the wake checks it.
+  - **Closing** (Orchestrate Coding): close a lane only with a terminal workflow outcome and the exact artifact or verdict, including the revision it covers.
+  - **Next wake** (Orchestrate Coding and Unblock Work): in any harness, read the wake back. It must be active and next fire in time for the checkpoint; an expired or disabled wake covers nothing. If coverage cannot be confirmed, record the gap and hand it to a named owner who can cover it.
+  - **Cleanup** (all 17 skills): the reminder is one paragraph with the same duties. Cleaning up anything else no longer needed now applies after finished work too, not only after a failure or cancellation.
+- Updated dependencies [36573cf]
+- Updated dependencies [1f58e59]
+  - @cotal-ai/core@0.219.0
+  - @cotal-ai/owner-session@0.219.0
+
+## 0.218.0
+
+### Patch Changes
+
+- 8097574: Cotal can update and remove declared agent apps through the enrolled account's background service.
+  
+  Updates and removals use only maker procedures cached with the connector. Cotal records its own verified installs before allowing removal and checks the resulting state and version after every change.
+- Updated dependencies [d71a2aa]
+- Updated dependencies [8097574]
+  - @cotal-ai/core@0.218.0
+  - @cotal-ai/owner-session@0.218.0
+
 ## 0.217.0
 
 ### Minor Changes

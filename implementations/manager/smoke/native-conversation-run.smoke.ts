@@ -29,7 +29,8 @@ async function main(): Promise<void> {
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { PassThrough } = await import("node:stream");
-  const { SMOKE_BROKER_TOKEN, freePort, killAndAwaitExit, teardownOnSignal } = await import("@cotal-ai/smoke-kit");
+  const { SMOKE_BROKER_TOKEN, freePort, killAndAwaitExit, teardownOnSignal, privateUserHome } = await import("@cotal-ai/smoke-kit");
+  privateUserHome();
   const scratch = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}native-run-`));
   const home = join(scratch, "home"), hostRoot = join(scratch, "host"), managerRoot = join(scratch, "manager");
   for (const dir of [home, hostRoot, managerRoot]) mkdirSync(join(dir, ".cotal"), { recursive: true });

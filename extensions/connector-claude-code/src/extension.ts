@@ -166,6 +166,15 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       win32: { script: "https://claude.ai/install.ps1", binDir: "%USERPROFILE%\\.local\\bin" },
     },
     signIn: { status: ["claude", "auth", "status"], login: ["claude", "auth", "login"] },
+    update: {
+      darwin: { kind: "command", argv: ["claude", "update"] },
+      linux: { kind: "command", argv: ["claude", "update"] },
+      win32: { kind: "command", argv: ["claude", "update"] },
+    },
+    remove: {
+      darwin: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] },
+      linux: { kind: "paths", paths: ["~/.local/bin/claude", "~/.local/share/claude"] },
+    },
   },
   listModels: listClaudeModels,
   resolveModel: resolveClaudeModel,

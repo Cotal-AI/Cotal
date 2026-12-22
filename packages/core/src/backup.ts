@@ -29,6 +29,7 @@ import {
   pluginFanoutDurableConfig,
   taskDurableConfig,
 } from "./streams.js";
+import { projectionReadSubject } from "./plugin-channel-projection.js";
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
 import { readPluginChannelSpaceState, type PluginChannelSpaceSnapshot } from "./plugin-channel-space-state.js";
 import {
@@ -55,6 +56,13 @@ export class JetStreamBackupError extends Error {
   constructor(message: string, readonly code?: number, readonly errCode?: number) {
     super(message);
     this.name = "JetStreamBackupError";
+  }
+}
+
+export class PluginChannelMaintenanceUnsupportedError extends Error {
+  constructor() {
+    super("this release does not support enabled plugin channels");
+    this.name = "PluginChannelMaintenanceUnsupportedError";
   }
 }
 
@@ -112,13 +120,17 @@ function assertBackupStream(space: string, stream: string): string {
   return stream;
 }
 
-/** Read the protected plugin routing state on a maintenance connection without a broad API probe. */
-export async function readPluginMaintenanceState(nc: NatsConnection, space: string): Promise<PluginChannelSpaceSnapshot> {
+/** Read the protected plugin routing state on a maintenance connection without a broad API probe.
+ *  An enabled record is refused unless the caller passes `acceptEnabled`, which says it decides for
+ *  itself what an enabled space means. */
+export async function readPluginMaintenanceState(nc: NatsConnection, space: string, options: { acceptEnabled?: boolean } = {}): Promise<PluginChannelSpaceSnapshot> {
   try {
-    return await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), space);
+    const snapshot = await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), space);
+    if (snapshot.state.enabled && !options.acceptEnabled) throw new PluginChannelMaintenanceUnsupportedError();
+    return snapshot;
   } catch (error) {
     if (isStreamNotFound(error)) return { state: { version: 1, epoch: 0, enabled: false }, revision: 0 };
-    if (error instanceof Error && error.message === "this release does not support enabled plugin channels") throw error;
+    if (error instanceof PluginChannelMaintenanceUnsupportedError) throw error;
     const reason = error instanceof EpEnvelopeError ? "the protected record could not be decoded or was deleted"
       : error instanceof Error ? oneLine(boundedValue(error.message, 200)) : "unknown read failure";
     throw new Error(`could not read plugin channel state in records store ${recordsKvStreamName(space)}: ${reason}`, { cause: error });
@@ -610,8 +622,9 @@ export function backupProfilePermissions(
 ): Record<string, unknown> {
   assertInboxConnId(connId);
   const inbox = `_INBOX_${connId}.>`;
+  // The two switch records: the server's in the records store, the client's in the channel registry.
   if (scope.operation === "plugin-state") return {
-    pub: { allow: [`$JS.API.STREAM.MSG.GET.${recordsKvStreamName(space)}`] },
+    pub: { allow: [`$JS.API.STREAM.MSG.GET.${recordsKvStreamName(space)}`, projectionReadSubject(space)] },
     sub: { allow: [inbox] },
   };
   if (scope.operation === "inspect") {

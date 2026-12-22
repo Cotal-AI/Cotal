@@ -26,6 +26,8 @@ export function canFinishSpaceWithdrawal(hostingIntent: boolean, desired: boolea
 }
 
 export const WITHDRAWAL_NEEDED = "An old registration of this computer is still in this space. Remove the space from this computer to clear it.";
+export const SPACE_ACCESS_UNCONFIRMED = "space-access-unconfirmed";
+export const SPACE_ACCESS_ACTION_REFUSAL = "Cotal couldn't confirm this computer's access to this space, so it can't open or stop this agent from here. The agent keeps running.";
 
 export function validAccountComputerStatus(raw: unknown): raw is AccountComputerStatus {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;

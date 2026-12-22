@@ -4,11 +4,12 @@ import type { AgentConfig } from "./config.js";
 import type { LogicPort } from "./agent-port.js";
 import { CHANNEL_CATCHUP_AGE_MS, afterRecallMark, MAX_INBOX, TAKE_WAIT_MS, TAKE_RETRY_MS, MAX_IN_FLIGHT, MAX_AHEAD, CLASSIFICATION_CAP, FOCUS_EXCLUSION_CAP, IDLESS_READS, PROTECTED_DISPOSITION_CAP, handOver, idlessDigest, ingestDedupKey } from "./agent-inbox-model.js";
 import { InboxCommits, safeAck } from "./agent-inbox-commits.js";
+import { readCommittedEvent } from "./read-committed-event.js";
 import type { AgentInboxDeps, InboxItem, InboxSnapshot, Pending, IdlessTally, IdlessCopy, RecallMark, InboxScope, ExactDrainResult, DeliveryNotice } from "./agent-inbox-model.js";
 import type { AgentInboxHandoffState } from "./agent-handoff.js";
 import { hasPluginRoot as reserved, ROUTING_UNKNOWN } from "./agent-channels.js";
 export { deliveryNoticeOf, afterRecallMark, MAX_INBOX } from "./agent-inbox-model.js";
-export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice } from "./agent-inbox-model.js";
+export type { InboxItem, InboxSnapshot, InboxScope, ExactDrainResult, RecallMark, DeliveryNotice, ReadCommittedEvent } from "./agent-inbox-model.js";
 
 /** Session-local inbox, delivery ownership, attention policy and focus recall. */
 export class AgentInbox {
@@ -100,10 +101,7 @@ export class AgentInbox {
   private handledIdsPrev = new Set<string>();
   /** The acknowledgements of surfaced copies: made, failed, or waiting for the bind. */
   private readonly commits = new InboxCommits({
-    committed: (p) => {
-      this.markHandled(p.item.id, p.pullOnly);
-      this.evictedClassifications.delete(p.item.id);
-    },
+    deferredCommitted: (p) => this.commitRead([p]),
   });
   /** Receive-time classes for the most recently evicted ambient channel IDs. */
   private evictedClassifications = new Map<string, boolean>();
@@ -1006,7 +1004,8 @@ export class AgentInbox {
     const taken = new Set(selected);
     this.inbox = this.inbox.filter((p) => !taken.has(p));
     const automatic = selected.some((p) => !p.pullOnly);
-    this.commits.commitPending(selected);
+    const committed = this.commits.commitPending(selected).committed;
+    this.commitRead(committed);
     const items = selected.map((p) => p.item);
     if (items.length) this._lastInboxDrainedAt = Date.now();
     // Automatic progress is recorded from the SELECTED entries' own classification, not from the
@@ -1042,10 +1041,12 @@ export class AgentInbox {
     }
     this.inbox = this.inbox.filter((p) => !present.has(p.item.recvKey));
     const automatic = selected.some((p) => !p.pullOnly);
-    const failedAckKeys = this.commits.commitPending(selected);
+    const committed = this.commits.commitPending(selected);
+    const failedAckKeys = committed.failedAckKeys;
     const items = selected.map((p) => p.item);
     if (items.length) this._lastInboxDrainedAt = Date.now();
     if (items.length && automatic) this._lastAutomaticDrainedAt = Date.now();
+    const handedOverIds: string[] = [];
     for (const id of requested) {
       // A MINTED key (an id-less delivery) is never handled-authority: its wire id is "", which
       // markHandled already refuses, so skipping it here is the same at-least-once stance rather
@@ -1057,13 +1058,24 @@ export class AgentInbox {
       } else if (!id.startsWith(`${this.recvKeySecret}.`)) {
         this.markHandled(id, pullOnly.get(id) ?? false);
         this.evictedClassifications.delete(id);
+        handedOverIds.push(id);
       }
     }
+    this.commitRead(committed.committed, handedOverIds);
     return {
       items,
       missingKeys: requested.filter((key) => !present.has(key) && !unshown.has(key) && !this.commits.failed(key) && !this.commits.waiting(key)),
       ...(failedAckKeys.length ? { failedAckKeys } : {}),
     };
+  }
+
+  private commitRead(committed: readonly Pending[], handedOverIds: readonly string[] = []): void {
+    for (const p of committed) {
+      this.markHandled(p.item.id, p.pullOnly);
+      this.evictedClassifications.delete(p.item.id);
+    }
+    const event = readCommittedEvent(committed.map((p) => p.item.id), handedOverIds);
+    if (event) this.deps.readCommitted(event);
   }
 
   private inScope(p: Pending, scope: InboxScope): boolean {

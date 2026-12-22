@@ -95,7 +95,12 @@ Conflicting current-folder and selected-root accounts refuse before issuance.
 After a local static space is stopped, its retained broker configuration and validated signing
 trust still resolve file-only fixed-profile minting from its project folder, including when you
 name that space with `--space <space>`. No repeated `--server` or running broker is needed.
-Provisioning and endpoint discovery still require the selected broker.
+Provisioning and endpoint discovery still require the selected broker. `auth mint --provision` reads
+the protected plugin channel state on its provisioner connection before it mints the credential.
+If that read fails, it writes no credential or broker footprint. In this release, standalone endpoint
+caller issuance refuses before writing when plugin channels are on. A file-only mint does not read
+that state. Plugin-channel rows refuse credential carry and replacement. Carry refuses when the
+source denies a native subject that the new credential would not deny in the same direction.
 
 A label takes letters, digits and `_`, since `-` separates the parts of a principal's name. `--role`
 takes letters, digits, `_` and `-`. A label or role with any other character, or an empty one,
@@ -116,8 +121,11 @@ It names the file and `cotal persona show <name> --space <space>` to inspect it.
 of letters, digits, `_` and `-` refuses the same way, naming `cotal persona edit <name> --space <space>`.
 These persona refusals leave the `--out` directory tree unchanged. With
 `--identity` naming an agent credential this space issued, the new credential keeps that
-credential's read channels, post channels and role in place of the persona's, and each flag still
-replaces its own grant. The receipt lists the grants as May read, May post and Role, marking those
+credential's ordinary read channels, post channels and role in place of the persona's, and each flag
+still replaces its own grant. The mint refuses before output publication when the source holds a
+plugin-channel row or would lose a native deny row. A provisioned mint also refuses an existing credential while
+plugin channels are on. A mint from persona or explicit flags writes channels on the current rail.
+The receipt lists the grants as May read, May post and Role, marking those
 carried from `--identity`; JSON has them under `result.grants`, with `fromIdentity` naming the
 carried ones. An empty ACL flag means no explicit entries. The native read-ACL resolver still enforces boot membership.
 Without a matching persona, `--identity` or grant flags, the agent credential has no channel grants
@@ -148,10 +156,11 @@ valid refuses `CONFLICT`, naming its expiry, and so does one that is not a nativ
 `--profile observer` or `--profile admin`; a replacement with another profile than the one it
 replaced warns `REPLACED_PROFILE_CHANGED`. A replacement holds only the grants its persona file,
 `--identity` or grant flags name, not those of the agent credential it replaced. When both are
-agent-profile credentials, the old one names this space's account as issuer, and their grants
-differ, the receipt warns `REPLACED_GRANTS_CHANGED`, naming both and the
+agent-profile credentials, the old one names this space's account as issuer, and their ordinary
+grants differ, the receipt warns `REPLACED_GRANTS_CHANGED`, naming those channels and the
 `--allow-subscribe`, `--allow-publish` and
-`--role` flags that name the replaced ones. With no standing credential under the label, `--replace`
+`--role` flags that name the replaced ones. A standing credential with plugin-channel rows refuses
+replacement before its bytes change. With no standing credential under the label, `--replace`
 mints a new one and warns `NOTHING_REPLACED`. Exported files stay unchanged; the warning names
 `doctor auth --space <space>` to inspect their state and the guidance for each file, and the
 space's root to run it in, since `doctor auth` reads the root it runs in.
@@ -245,6 +254,7 @@ The native agent provisioner creates the new lifecycle's bind-only footprint and
 request rows. No spawn, run or admin capability is added. The ordinary native agent baseline remains;
 this is not a new hand-written permission profile or a managed-seat launch adapter. User-auth/open
 spaces still refuse. The selected broker's required TLS is retained for discovery and provisioning.
+This release also refuses `UNSUPPORTED` before writing an intent when plugin channels are on.
 
 
 ### Issuance records

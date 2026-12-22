@@ -3,10 +3,9 @@
  * stops. A start turns it back on. The marker records that the person stopped it, and only a start
  * that was proven clears it.
  */
-import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { acquireLockAsync, writeSecretFile } from "@cotal-ai/core";
+import { acquireLockAsync } from "@cotal-ai/core";
 import { submitSystemdUnitControl, submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
@@ -16,6 +15,8 @@ import { nativeRun } from "./install-native-run.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan } from "./install.js";
 import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./startup-recovery.js";
+import { clearPersonStop, markPersonStop, personStopped } from "./install-linux-autostart.js";
+export { clearPersonStop, personStopped } from "./install-linux-autostart.js";
 
 /** Start only the recorded, unchanged service. This does not restart an already-running daemon.
  *  `resume` turns automatic start back on. `cotal daemon start`, setup and the app's Start pass it,
@@ -93,23 +94,6 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
   if (resume) clearPersonStop(paths);
   return withRecoveredVersion(plan, recoveredVersion);
   } finally { lock.release(); }
-}
-
-/** The person stopped the service. A disabled unit on its own is not this: a restart can disable one too. */
-function personStopFile(paths: Pick<DaemonPaths, "state">): string {
-  return join(paths.state, "service-stopped-by-you");
-}
-
-export function personStopped(paths: Pick<DaemonPaths, "state">): boolean {
-  return existsSync(personStopFile(paths));
-}
-
-function markPersonStop(paths: Pick<DaemonPaths, "state">): void {
-  writeSecretFile(personStopFile(paths), "stopped\n");
-}
-
-export function clearPersonStop(paths: Pick<DaemonPaths, "state">): void {
-  rmSync(personStopFile(paths), { force: true });
 }
 
 /** A resume whose enable already landed. The marker is gone, so the failure has to say automatic start is back on. */

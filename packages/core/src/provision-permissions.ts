@@ -17,6 +17,7 @@ import { environmentManagerPermissions, isEnvironmentManagerProfile } from "./en
 import { backupProfilePermissions, restoreProfilePermissions } from "./backup.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 import { channelRoute } from "./plugin-channel-route.js";
+import { pluginChannelProjectionSubject } from "./provision-service-permissions.js";
 import { channelHistoryRows, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, boundaryPauserPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
 
@@ -230,7 +231,23 @@ export function permissionsFor(
 
 export type SeeActivation = "not-activated" | "activated";
 
+/** A caller that skips the `MintOpts` type must not take a successful call as this option honored.
+ *  An own property is refused, any accessor is refused without being called, and an inherited value
+ *  is refused when it is not undefined. This covers a plain options object, its accessors and
+ *  inherited values. A Proxy with lying traps, or any object built to defeat the check, is outside it.
+ *  The property is never read, because reading it runs caller code that can change the object. */
+export function refuseRemovedMintOptions(opts: MintOpts): void {
+  for (let holder: object | null = opts; holder !== null; holder = Object.getPrototypeOf(holder) as object | null) {
+    const property = Object.getOwnPropertyDescriptor(holder, "initializePluginChannelState");
+    if (!property) continue;
+    if (holder === opts || !Object.hasOwn(property, "value") || property.value !== undefined)
+      throw new Error("the mint option initializePluginChannelState was removed and nothing replaces it");
+    return;
+  }
+}
+
 function loweredPermissions(profile: Profile, space: string, pr: MintPrincipal, opts: MintOpts, seeActivation: SeeActivation): Record<string, unknown> {
+  refuseRemovedMintOptions(opts);
   const built = profilePermissions(profile, space, pr, opts, seeActivation);
   const lowered = opts.callForbids === undefined ? built : lowerCallForbids(space, built, opts.callForbids);
   return withLegacyPluginChannelDeny(space, lowered, opts.pluginChannelsEnabled);
@@ -273,8 +290,6 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // chosen nonce (untrusted), so a metacharacter here would escalate the inbox grant to every inbox.
   // Assert once, for all profiles (each early-returning profile builds its own inbox from pr.connId).
   assertInboxConnId(pr.connId);
-  if (opts.initializePluginChannelState && profile !== "provisioner")
-    throw new Error("plugin channel state initialization requires the provisioner profile");
   // Extraneous serve-artifact refusal, hoisted ABOVE the profile dispatch: every early-return
   // profile (delivery/supervisor/observer/...) must refuse it too, not just the agent tail, or a
   // misconfigured sensitive mint is silently masked (MintOpts: every other profile refuses it).
@@ -464,7 +479,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "run-mediator") {
     if (!opts.runMediator) throw new Error("permissionsFor: run-mediator requires opts.runMediator for one run and attempt");
     const g = runMediatorGrants(space, opts.runMediator, pr.connId);
-    return { pub: { allow: g.publish }, sub: { allow: g.subscribe } };
+    return { pub: { allow: g.publish, deny: [pluginChannelProjectionSubject(space)] }, sub: { allow: g.subscribe } };
   }
   if (profile === "run-operator") {
     if (!opts.runOperator)

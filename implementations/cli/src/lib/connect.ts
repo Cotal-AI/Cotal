@@ -16,6 +16,7 @@ export {
   classifyPreflightFailure,
   userViewAuth,
   userViewAuthOrExit,
+  userViewAuthOrThrow,
   type UserViewAuth,
   type ConnectFlags,
   type Connection,

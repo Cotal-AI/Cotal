@@ -67,10 +67,11 @@ import {
   saveServiceKeys, startAuthService, type AuthServiceHandle,
 } from "@cotal-ai/auth";
 import { recordMesh, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
-import { assertSmokeTelemetryOff, freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { assertSmokeTelemetryOff, freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN, privateUserHome } from "@cotal-ai/smoke-kit";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { registerAnswer } from "../daemon/register.js";
+privateUserHome();
 
 if (process.platform !== "linux") skipSuite(`daemon-register smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();

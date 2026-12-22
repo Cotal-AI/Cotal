@@ -46,11 +46,12 @@ import {
   assertFactRetentionFloor, IDEMPOTENCY_HORIZON_MS_DEFAULT, RECEIPT_RETENTION_MS_DEFAULT,
   admissionBucket, admissionKey, acceptedBucket, issuedBucket, issuedEvidenceKey, openIssuedStore,
   revocationKey, readRunRevocation, revokeRunAdmission,
+  PluginChannelMaintenanceUnsupportedError, readPluginMaintenanceState,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
-  PLUGIN_CHANNEL_SPACE_STATE_KEY, initializePluginChannelSpaceState, pluginChannelSpaceStateSubject, readPluginChannelSpaceAuthority,
+  PLUGIN_CHANNEL_SPACE_STATE_KEY, pluginChannelSpaceStateSubject, readPluginChannelSpaceAuthority,
   readPluginChannelSpaceState,
 } from "../src/plugin-channel-space-state.js";
 
@@ -67,10 +68,9 @@ const UID = "u".repeat(26);
 const IID = "i".repeat(26);
 const caller: EpCaller = { owner: "u_abc", actor: "worker", uid: UID };
 
-async function checkPluginSpaceState(jsm: Awaited<ReturnType<typeof jetstreamManager>>, kvm: Kvm): Promise<void> {
+async function checkPluginSpaceState(nc: Awaited<ReturnType<typeof connect>>, jsm: Awaited<ReturnType<typeof jetstreamManager>>, kvm: Kvm): Promise<void> {
   const space = `${SPACE}-plugin-state`;
   const read = () => readPluginChannelSpaceAuthority(jsm, space);
-  const initialize = () => initializePluginChannelSpaceState(jsm, space);
   const refuse = async (label: string, query: () => Promise<unknown>) => {
     try { await query(); c(label, false, "did not refuse"); } catch { c(label, true); }
   };
@@ -80,22 +80,26 @@ async function checkPluginSpaceState(jsm: Awaited<ReturnType<typeof jetstreamMan
   c("leader-confirmed missing plugin state is off at epoch zero", missing.revision === 0 && !missing.state.enabled && missing.state.epoch === 0);
   c("plugin state write subject pins the existing records bucket and exact key",
     pluginChannelSpaceStateSubject(space) === `$KV.${recordsBucket(space)}.plugin-channel-space`);
-  const initialized = await initialize();
-  const repeated = await initialize();
+  const first = await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 0, enabled: false }));
   const readBack = await read();
-  c("first-write CAS initializes only off state and never overwrites it",
-    initialized.revision > 0 && initialized.revision === repeated.revision && repeated.revision === readBack.revision &&
+  c("the first written record reads back off at epoch zero and the revision of its write",
+    first.seq > 0 && readBack.revision === first.seq &&
     readBack.state.version === 1 && !readBack.state.enabled && readBack.state.epoch === 0);
   const put = (value: unknown) => kv.put(PLUGIN_CHANNEL_SPACE_STATE_KEY, new TextEncoder().encode(JSON.stringify(value)));
   const epochRevision = await put({ version: 1, epoch: 3, enabled: false });
-  c("trusted reads preserve an off epoch and its broker revision", (await read()).state.epoch === 3 && (await initialize()).revision === epochRevision);
+  const offEpoch = await read();
+  c("trusted reads preserve an off epoch and its broker revision", offEpoch.state.epoch === 3 && offEpoch.revision === epochRevision);
   const enabledRevision = await put({ version: 1, epoch: 4, enabled: true });
   const enabled = await read();
   c("Release B authority reader returns enabled state and its exact broker revision", enabled.state.version === 1 &&
     enabled.state.epoch === 4 && enabled.state.enabled && enabled.revision === enabledRevision);
-  await refuse("dark release refuses enabled state on read", () => readPluginChannelSpaceState(jsm, space));
-  await refuse("dark release initializer refuses to replace enabled state", initialize);
-  c("the off-only initializer leaves enabled state untouched", (await read()).revision === enabledRevision);
+  const enabledState = await readPluginChannelSpaceState(jsm, space);
+  c("the shipped space-state reader returns enabled state and its exact broker revision", enabledState.state.version === 1 &&
+    enabledState.state.epoch === 4 && enabledState.state.enabled && enabledState.revision === enabledRevision);
+  const maintenanceError = await readPluginMaintenanceState(nc, space).then(() => undefined, (error: unknown) => error);
+  c("maintenance reads refuse enabled state with the typed unsupported error and stable operator sentence",
+    maintenanceError instanceof PluginChannelMaintenanceUnsupportedError &&
+    maintenanceError.message === "this release does not support enabled plugin channels", maintenanceError);
   const h = headers();
   h.set("Nats-Expected-Last-Subject-Sequence", String(enabledRevision));
   const ack = await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space),
@@ -113,7 +117,6 @@ async function checkPluginSpaceState(jsm: Awaited<ReturnType<typeof jetstreamMan
   await refuse("corrupt JSON is not interpreted as off", read);
   await kv.delete(PLUGIN_CHANNEL_SPACE_STATE_KEY);
   await refuse("deletion marker is not interpreted as off", read);
-  await refuse("initializer does not resurrect a deleted key", initialize);
   await put({ version: 1, epoch: 6, enabled: true });
   await kv.purge(PLUGIN_CHANNEL_SPACE_STATE_KEY);
   await refuse("purge marker is not interpreted as off", read);
@@ -698,7 +701,7 @@ try {
   const js = jetstream(nc);
   const jsm = await jetstreamManager(nc);
   const kvm = new Kvm(nc);
-  await checkPluginSpaceState(jsm, kvm);
+  await checkPluginSpaceState(nc, jsm, kvm);
 
   // A BARE CALL IS NOT A CELL. These two were `await …; await …; c("is idempotent", true)`, so a
   // mutant that made EITHER call throw ended the run with no assertion name on it — and the FIRST

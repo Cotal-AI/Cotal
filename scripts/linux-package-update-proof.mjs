@@ -1,4 +1,5 @@
-// Moves an installed Linux .deb from N to N+1 through the package's own system worker on a disposable hosted runner,
+// Moves an installed Linux .deb or .rpm, as PROOF_FORMAT names, from N to N+1 through the package's own system worker on a
+// disposable hosted runner (the .rpm inside a Fedora container whose PID 1 is systemd),
 // with the desktop's user service and a hosted Manager running and the app closed, and writes one receipt in three
 // parts: who started the install, which versions then run, and whether the seat and its conversation carried across.
 // Each receipt line is appended as it is said, so a run that is cancelled or killed leaves every line said before it.
@@ -7,9 +8,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { prepareUpdateParticipant } from '../implementations/auth/smoke/update-participant.fixture.ts';
@@ -21,7 +22,7 @@ import {
 } from './deb-package-helpers.mjs';
 import { writeHostedSeatRecorder } from './hosted-consent-diagnostics.mjs';
 import { askSeat, turnAnswer, versionWord } from './hosted-consent-seat.mjs';
-import { authorityWord, bearerFailures, callerPlacesSource, cotalRouteFamiliesSource, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, framePlacesSource, managerReapCauses, consumerOpWord, consumerStreamWord, readerNameWord, receiptFails, refusalWords, requestMessageWord, seatStatusCounter, seatCrashFrame, seatEvents, seatExitWord, seatFaults, seatPinWord, switchWatch, seatWord, timerFired } from './linux-package-update-grade.mjs';
+import { authorityWord, bearerFailures, callerPlacesSource, cotalRouteFamiliesSource, generationWord, gradeReceipt, laterTurnWord, managerLogCounts, framePlacesSource, managerReapCauses, consumerOpWord, consumerStreamWord, readerNameWord, receiptFails, receiptReasonWord, refusalWords, requestMessageWord, seatStatusCounter, seatCrashFrame, seatEvents, seatExitWord, seatFaults, seatPinWord, switchWatch, seatWord, timerFired } from './linux-package-update-grade.mjs';
 
 const routes = ['timer', 'cli', 'app'];
 const readingTimes = [0, 5, 15, 30, 60, 120, 300];
@@ -31,10 +32,33 @@ const scheduled = 'cotal-package-update@scheduled.service';
 const queuedText = 'update-proof:queued';
 const laterText = 'upgrade-proof:after';
 const replyWindowSeconds = 10;
-const updaterFiles = ['/usr/lib/Cotal/package-update', '/usr/lib/Cotal/cotal.sources', '/usr/share/keyrings/cotal-archive.asc',
+// What differs between the two package formats; every step below reads it and none is written twice.
+const formats = {
+  deb: {
+    sourceList: '/usr/lib/Cotal/cotal.sources',
+    file: v => `Cotal_${v}_amd64.deb`,
+    install: file => ['dpkg', '--install', file],
+    query: ['dpkg-query', ['-W', '-f=${db:Status-Status} ${Version}', 'cotal']],
+    installed: ({ stdout }) => { const [status, value] = stdout.trim().split(' '); return status === 'installed' ? value : undefined; },
+    served: 'apt/dists/stable/InRelease',
+  },
+  rpm: {
+    sourceList: '/usr/lib/Cotal/cotal.repo',
+    file: v => `Cotal-${v}-1.x86_64.rpm`,
+    install: file => ['dnf', '-y', 'install', file],
+    // The worker's own read of the installed version (package-update :180).
+    query: ['rpm', ['-q', '--queryformat', '%{VERSION}', 'cotal']],
+    installed: ({ exit, stdout }) => exit === 0 ? stdout.trim() : undefined,
+    served: 'rpm/x86_64/repodata/repomd.xml.asc',
+  },
+};
+// No format is assumed: main() refuses a run whose PROOF_FORMAT names neither, before anything reads `packaged`.
+const format = enumValue(process.env.PROOF_FORMAT, Object.keys(formats));
+const packaged = formats[format];
+const hookFile = '/usr/lib/Cotal/package-update-pre-invoke';
+const updaterFiles = () => ['/usr/lib/Cotal/package-update', hookFile, packaged.sourceList, '/usr/share/keyrings/cotal-archive.asc',
   '/usr/lib/systemd/system/cotal-package-update@.service', `/usr/lib/systemd/system/${timer}`,
   '/usr/share/polkit-1/rules.d/49-cotal-package-update.rules'];
-const receiptReasons = ['', 'available', 'signature', 'locked', 'network', 'metadata', 'install', 'unsupported'];
 // Each counted line is the daemon's own, matched by a fixed part of its text.
 const journalLines = [
   ['generation changed', /installed CLI generation changed to /],
@@ -77,13 +101,24 @@ async function hostedWorkflows(socket) {
 }
 
 async function installedVersion(call) {
-  const result = await call('dpkg-query', ['-W', '-f=${db:Status-Status} ${Version}', 'cotal']);
-  const [status, value] = result.stdout.trim().split(' ');
-  return status === 'installed' ? version(value) : null;
+  const result = await call(...packaged.query);
+  return version(packaged.installed(result)) ?? null;
+}
+
+/** The DNF the rpm worker requires (package-update :259-266): `dnf` resolves to dnf5 and reports a DNF5 version. */
+async function dnfVersion(call) {
+  const resolved = await call('readlink', ['-f', '/usr/bin/dnf']);
+  if (resolved.exit !== 0 || basename(resolved.stdout.trim()) !== 'dnf5') return null;
+  const report = await call(resolved.stdout.trim(), ['--version'], 30_000);
+  return report.exit === 0 ? /^dnf5 version (5\.\d+\.\d+\.\d+)$/.exec(report.stdout.split('\n', 1)[0])?.[1] ?? null : null;
 }
 
 function readReceipt(name) {
   try { return parseJson(readFileSync(join('/var/lib/cotal-package-update', name), 'utf8')); } catch { return undefined; }
+}
+
+function readReceiptText(name) {
+  try { return readFileSync(join('/var/lib/cotal-package-update', name), 'utf8'); } catch { return ''; }
 }
 
 /** One systemd read. It is complete only when the call succeeded and named every property asked for. */
@@ -394,19 +429,70 @@ async function setUp({ route, versions, root, project, env, call, invoke, say, s
   setStage('check unused user unit');
   const initial = await requireCall('read unit load state', call('systemctl', ['--user', 'show', unit, '--property=LoadState']));
   assertRehearsal(/^LoadState=not-found$/m.test(initial.stdout), 'the proof requires an unused user unit');
+  if (format === 'rpm') {
+    setStage('check dnf');
+    const dnf = await dnfVersion(call);
+    say(`dnf: ${dnf ? `dnf5 ${dnf}` : 'not DNF5'}`);
+    assertRehearsal(dnf, 'dnf is not DNF5');
+  }
   setStage('install N');
   const packages = join(process.env.RUNNER_TEMP, 'proof/packages');
-  await requireCall('install N', call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', 'dpkg', '--install', join(packages, `Cotal_${versions.source}_amd64.deb`)], 300_000));
+  await requireCall('install N', call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', ...packaged.install(join(packages, packaged.file(versions.source)))], 300_000));
   const installedBefore = await installedVersion(call);
   say(`package before: ${installedBefore === versions.source ? 'N' : 'other'}`);
-  const missing = updaterFiles.filter(file => !existsSync(file));
+  const missing = updaterFiles().filter(file => !existsSync(file));
   say(`updater files: ${missing.length === 0 ? 'present' : `${missing.length} missing`}`);
   assertRehearsal(installedBefore === versions.source && missing.length === 0, 'N or its updater files are not installed');
+  // apt runs the hook as root before dpkg. The check reads the path itself, never followed: a regular file, uid 0, gid 0, mode
+  // 0644. Then every folder from its parent up to / must be a real folder, not a symlink, owned by uid 0, with no group or other
+  // write bit, since a user who can write a folder above the hook can rename it away and put another in its place. Anything else
+  // is refused. Controls: a symlink to the real hook in this proof's own folder, and a root-owned 0644 copy in a root-owned 0777
+  // folder, whose own file reading is printed beside it, so its refusal can only come from the folder walk. That folder is under
+  // /var/lib, not the proof's temp folder: /tmp is writable by every user, so a copy there would be refused because of /tmp, not
+  // because of its own folder.
+  const fileReading = path => {
+    const hook = lstatSync(path);
+    if (!hook.isFile()) return 'refused';
+    return hook.uid === 0 && hook.gid === 0 && (hook.mode & 0o7777) === 0o644 ? 'root:root 644' : 'other';
+  };
+  const folderReading = path => {
+    for (let folder = dirname(path); ; folder = dirname(folder)) {
+      const entry = lstatSync(folder);
+      if (!entry.isDirectory() || entry.uid !== 0 || (entry.mode & 0o022) !== 0) return 'refused';
+      if (folder === '/') return 'root-only';
+    }
+  };
+  // The whole check: the file, then its folders.
+  const hookReading = path => {
+    const file = fileReading(path);
+    return file === 'root:root 644' && folderReading(path) === 'root-only' ? file : file === 'other' ? 'other' : 'refused';
+  };
+  const hookLink = join(root, 'hook-link');
+  symlinkSync(hookFile, hookLink);
+  const controlFolder = '/var/lib/cotal-proof-hook-control';
+  // mkdir without -p: a folder already there is refused, never reused.
+  await requireCall('make the hook control folder', call('sudo', ['-n', 'mkdir', '--', controlFolder]));
+  let hookCopy, hookWritable;
+  try {
+    await requireCall('open the hook control folder', call('sudo', ['-n', 'chmod', '0777', '--', controlFolder]));
+    await requireCall('copy the hook into the control folder', call('sudo', ['-n', 'install', '-o', 'root', '-g', 'root', '-m', '644', '--', hookFile, join(controlFolder, 'package-update-pre-invoke')]));
+    hookCopy = fileReading(join(controlFolder, 'package-update-pre-invoke'));
+    hookWritable = hookReading(join(controlFolder, 'package-update-pre-invoke'));
+  } finally {
+    await call('sudo', ['-n', 'rm', '-rf', '--', controlFolder]);
+  }
+  // Read after the finally, so a removal that failed shows without masking an earlier error.
+  const controlRemoved = !existsSync(controlFolder);
+  const hookReal = fileReading(hookFile), parents = folderReading(hookFile), hookLinked = hookReading(hookLink);
+  say(`hook file: real=${hookReal} parents=${parents} symlink=${hookLinked} copy=${hookCopy} writable_parent=${hookWritable} control_removed=${controlRemoved ? 1 : 0}`);
+  assertRehearsal(hookReading(hookFile) === 'root:root 644' && hookReal === 'root:root 644' && parents === 'root-only' && hookLinked === 'refused' &&
+    hookCopy === 'root:root 644' && hookWritable === 'refused' && controlRemoved,
+    'the install hook is not a root:root 0644 file in root-only folders, or the check follows a symlink or accepts a writable folder, or the control folder was not removed');
   // The route moves the package; a timer run during the setup would move it too early.
   await requireCall('stop the updater timer', call('sudo', ['-n', 'systemctl', 'stop', timer]));
   setStage('serve the loopback repository');
   participant.server = spawn('python3', ['-m', 'http.server', String(port), '--bind', '127.0.0.1', '--directory', join(process.env.RUNNER_TEMP, 'proof/repository')], { stdio: 'ignore' });
-  const served = await waitFor(() => fetch(`http://127.0.0.1:${port}/apt/dists/stable/InRelease`).then(response => response.ok, () => false), Boolean, 20_000);
+  const served = await waitFor(() => fetch(`http://127.0.0.1:${port}/${packaged.served}`).then(response => response.ok, () => false), Boolean, 20_000);
   assertRehearsal(served, 'the loopback repository did not answer');
   setStage('prepare loopback participant');
   const fixtureReport = {};
@@ -471,7 +557,7 @@ async function readInstall(call, versions, say, ownRun) {
   };
   say(`package after: ${install.packageAfter}`);
   say(`run record: outcome ${install.runOutcome}, before ${install.runBefore}, after ${install.runAfter}, last installed ${install.lastInstalled}`);
-  say(`receipt: phase ${install.receiptPhase}, reason ${enumValue(receipt?.reason, receiptReasons) || 'none'}, from ${install.receiptFrom}, to ${install.receiptTo}`);
+  say(`receipt: phase ${install.receiptPhase}, reason ${receiptReasonWord(readReceiptText('receipt.json'))}, from ${install.receiptFrom}, to ${install.receiptTo}`);
   say(`applied record: ${install.applied}`);
   return install;
 }
@@ -555,6 +641,7 @@ async function main() {
   const route = enumValue(process.env.PROOF_ROUTE, routes);
   const versions = { source: version(process.env.PROOF_SOURCE), target: version(process.env.PROOF_TARGET) };
   assert(route && versions.source && versions.target && versions.source !== versions.target, 'select a route and the two versions');
+  assert(format, 'select the package format');
   const output = join(process.env.RUNNER_TEMP, 'package-update-evidence');
   mkdirSync(output, { mode: 0o700, recursive: true });
   const receipt = join(output, 'receipt.md');
@@ -563,6 +650,7 @@ async function main() {
   let stage = 'initialize the proof';
   const setStage = name => { stage = name; };
   say(`route ${route}`);
+  say(`format ${format}`);
   try {
     const root = mkdtempSync('/tmp/cotal-update-proof-');
     const project = join(root, 'project');

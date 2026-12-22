@@ -3,17 +3,22 @@
  *  nothing else; every command comes from that connector's cached install declaration. */
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import type { Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
 import { runConnectorPersonalSetup, setupProviderAvailable } from "@cotal-ai/cli/connector-setup";
-import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, findMesh, isCommandFailure, loadExtensionsManifest, materializeFromManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { installedVersion, statusReading } from "./agent-app-status.js";
+import { maintainAgentApp, recordAgentAppInstall } from "./agent-app-maintenance.js";
+import type { DaemonPaths } from "./endpoint.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
+import type { SignInAttempt } from "./agent-app-sign-in-attempts.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
 import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
@@ -91,16 +96,33 @@ export function shownLine(raw: string): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 
-interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
+/** How long a stopped run waits, after its child has exited, for the child's output to close. */
+const OUTPUT_GRACE_MS = 1_000;
 
-/** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
- *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. */
-function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
+interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
+
+/** Run a child with no terminal and report each output line. On POSIX it leads its own session, so a script that looks for
+ *  /dev/tty finds none. The first time limit, cancel or lost caller fixes the stop's cause when it comes. If Cotal has not seen
+ *  the child's own exit by then, it kills the child at once: its whole process group on Linux and macOS, and on Windows as
+ *  kill() below does. The run then reports a time limit as timed out and a cancel as cancelled unless the child exited with code
+ *  0; a lost caller sets no flag, and the run reports the code the child exited with, null when a signal ended it, as the kill
+ *  does on Linux and macOS. If Cotal has seen the exit, it sends no signal and the run reports the child's own exit. A child
+ *  whose exit Cotal has not seen yet when the stop comes, for example while the event loop is busy, is still stopped, even if it
+ *  had already exited. Once a stop has come and the child has exited, the run settles when its output closes, or OUTPUT_GRACE_MS
+ *  later with what it has read, whichever is first; with no stop, it settles once the child has exited and closed its output.
+ *  This side of the child's output is never closed: after the settle, output that arrives is read and dropped, so a process the
+ *  child started keeps running and can keep writing. Exported for the smoke only. */
+export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const tail: string[] = [];
-    let timedOut = false, partial = "";
+    // The stop's cause: the first time limit, cancel or lost caller, fixed when it comes.
+    let stoppedBy: "time-limit" | "cancel" | "caller-gone" | undefined;
+    let exited = false, killed = false, settled = false;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    let exitCode: number | null = null;
+    let partial = "";
     let blockedFolder: string | undefined;
     const take = (chunk: Buffer) => {
       const parts = (partial + chunk.toString("utf8")).split(/\r\n|\r|\n/);
@@ -121,6 +143,17 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     };
     child.stdout!.on("data", take); child.stderr!.on("data", take);
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
+    // The first stop fixes its cause. Before Cotal has seen the child's exit, it kills the child at once; after, it sends no
+    // signal. Once a stop has come and the child has exited, in either order, the run settles when its output closes, or
+    // OUTPUT_GRACE_MS later with what it has read: a process the child started can keep the output open for as long as it runs.
+    // The grace path settles through setImmediate, so at least one poll runs after the timer.
+    const armGrace = () => { grace ??= setTimeout(() => setImmediate(() => settle(exitCode)), OUTPUT_GRACE_MS); };
+    const stop = (cause: NonNullable<typeof stoppedBy>) => {
+      if (stoppedBy || settled) return;
+      stoppedBy = cause;
+      if (exited) { armGrace(); return; }
+      killed = true; kill();
+    };
     const kill = () => {
       try {
         if (posixGroup && child.pid) process.kill(-child.pid, "SIGKILL");
@@ -128,22 +161,43 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
         else child.kill("SIGKILL");
       } catch { /* already ended */ }
     };
-    const timer = setTimeout(() => { timedOut = true; kill(); }, opts.timeoutMs);
-    // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in
-    // either, so it stops instead of outliving the app.
+    const timer = setTimeout(() => stop("time-limit"), opts.timeoutMs);
+    // Before Cotal has seen the login's own exit, a cancel kills as the time limit does: the login's process group on Linux and
+    // macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not wait for it, or, when SystemRoot is
+    // unset, kills only the login's own process. The run then settles by the rule above: when the output closes after the
+    // login's exit, or OUTPUT_GRACE_MS after it. Once Cotal has seen that exit, a cancel, like the time limit, signals nothing,
+    // and the run settles with the login's own exit.
+    const cancel = () => stop("cancel");
+    // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in either, so it stops instead
+    // of outliving the app, as the time limit and a cancel stop it: before Cotal has seen the child's own exit by killing its
+    // group, and after that by settling with that exit, as above, while the child's output is left open and read.
     const caller = process.ppid;
-    const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") kill(); } }, 2_000);
-    const settle = () => { clearTimeout(timer); clearInterval(watch); };
-    child.once("error", error => { settle(); reject(error); });
-    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, tail, blockedFolder }); });
+    const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop("caller-gone"); } }, 2_000);
+    // Settles once. The tail is copied, so a line read later does not change what the caller holds, and the line handler is
+    // detached, so a later line is neither kept nor emitted. The read ends stay open, read and dropped, and do not keep the
+    // process alive.
+    const settle = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); clearTimeout(grace); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel);
+      if (partial.trim()) take(Buffer.from("\n"));
+      // A piped stdout or stderr is a net.Socket (lib/internal/child_process.js createSocket), which has unref().
+      for (const stream of [child.stdout, child.stderr] as Socket[]) { stream.off("data", take); stream.on("data", () => undefined); stream.unref(); }
+      const stopped = killed && stoppedBy !== undefined;
+      resolve({ code, timedOut: stopped && stoppedBy === "time-limit", cancelled: stopped && stoppedBy === "cancel" && code !== 0, tail: [...tail], blockedFolder });
+    };
+    child.once("exit", code => { exited = true; exitCode = code; if (stoppedBy) armGrace(); });
+    child.once("error", error => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(grace); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); reject(error); });
+    child.once("close", code => settle(code));
+    if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
   });
 }
 
 /** Run an executable found on `path`, through cmd.exe when Windows finds a batch shim. */
-function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: ApprovalOutput): Promise<Ran> {
+function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: ApprovalOutput, signal?: AbortSignal): Promise<Ran> {
   const env = { ...process.env, PATH: path };
   const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
-  return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...(emit ? { emit } : {}), ...(approval ? { approval } : {}) });
+  return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...(emit ? { emit } : {}), ...(approval ? { approval } : {}), ...(signal ? { signal } : {}) });
 }
 
 async function versionOf(command: string, path: string, timeoutMs = 10_000): Promise<string | undefined> {
@@ -358,9 +412,35 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
   let downloadError = "";
   download.stderr.on("data", (chunk: Buffer) => { downloadError = shownLine(chunk.toString("utf8")) || downloadError; });
   const downloaded = new Promise<number | null>(resolve => { download.once("error", () => resolve(-1)); download.once("close", resolve); });
-  const ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
-  const code = await downloaded;
-  if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
+  const waitForDownload = async () => {
+    const timer = new AbortController();
+    try { return await Promise.race([downloaded, delay(OUTPUT_GRACE_MS, undefined, { signal: timer.signal })]); }
+    finally { timer.abort(); }
+  };
+  let code: number | null | undefined;
+  let ran: Ran;
+  let sent = false;
+  try {
+    ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
+    // The shell reads the end of its script only after curl's output has ended. A shell that ended before that ended by itself.
+    sent = download.stdout.readableEnded;
+  } finally {
+    // Curl runs outside the installer's process group, so stopping the shell does not stop the download.
+    code = await waitForDownload();
+    if (code === undefined) {
+      download.kill("SIGKILL");
+      code = await waitForDownload();
+      if (code === undefined) {
+        download.stdout.destroy();
+        download.stderr.destroy();
+        download.unref();
+      }
+    }
+  }
+  // The installer's own result stands when a stop or another signal ended it, or when it ended by itself before the download did.
+  // Otherwise the download is refused unless curl exited 0. `code` is undefined when curl has not closed, which a process it
+  // started can cause by keeping its error output open, so curl's own exit decides then.
+  if (!ran.timedOut && ran.code !== null && sent && (code ?? download.exitCode) !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
   return ran;
 }
 
@@ -466,7 +546,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
       requireOlderCodexFolder(reported);
       throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: reported } } });
     }
-    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
+    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer ${ran.code === null ? "was stopped before it finished" : `stopped with exit code ${ran.code}`}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
   }
   if (replace) {
     const dir = folder(installer.binDir);
@@ -534,14 +614,26 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
   }
 }
 
-/** Start the harness's own browser sign-in and wait for it to finish, then check it. */
-async function signInAgentApp(name: string, emit: Emit, service: boolean): Promise<AgentApp> {
+/** The sentence for a sign-in a cancel stopped, on the service's reply and the bridge's alike. */
+export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed in.";
+
+/** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
+ *  sign-in for `agent-app-sign-in-cancel`. A cancel that comes before Cotal has seen the login's exit kills the login, as
+ *  run() kills it, and the sign-in refuses as cancelled once run() settles after the login's exit, unless it exited with code
+ *  0, or at once if the login had not started. A login its time limit stopped first fails as timed out. A login whose exit
+ *  Cotal saw before a cancel or its time limit ends on its own exit code. With neither, the sign-in ends once the login has
+ *  exited and closed its output. */
+async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
   const path = await accountPath();
-  const ran = await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path, AGENT_APP_SIGN_IN_TIMEOUT_MS, emit,
-    { url: line => daemonAppApproval(name, line), local: !service });
+  const ran = attempt?.signal.aborted ? undefined : await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path,
+    AGENT_APP_SIGN_IN_TIMEOUT_MS, emit, { url: line => daemonAppApproval(name, line), local: !service }, attempt?.signal);
+  if (!ran || ran.cancelled) {
+    attempt?.stoppedByCancel();
+    throw new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } });
+  }
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `sign-in did not finish within 10 minutes and was stopped`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   return await row(app, path);
@@ -569,6 +661,8 @@ async function setUpChats(name: string, space: string | undefined, emit: Emit): 
 export type AgentAppRequest =
   | { readonly op: "agent-apps"; readonly refresh?: boolean }
   | { readonly op: "agent-app-install"; readonly name: string; readonly replace?: true }
+  | { readonly op: "agent-app-update"; readonly name: string }
+  | { readonly op: "agent-app-remove"; readonly name: string }
   | { readonly op: "agent-app-sign-in"; readonly name: string }
   | { readonly op: "agent-app-setup"; readonly name: string; readonly space?: string };
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
@@ -578,6 +672,11 @@ export type AgentAppResult = ({ readonly apps: readonly AgentApp[]; readonly man
 
 /** Only the authenticated service tells the bridge what its running PATH does not yet find. */
 export type ServiceAppResult = AgentAppResult & { readonly serviceAppPickup?: true; readonly serviceRefreshNeeded?: true; readonly serviceAppDirs?: readonly string[] };
+
+export interface AgentAppMutationContext {
+  readonly paths: DaemonPaths;
+  readonly runningAgents?: (app: string) => Promise<number | undefined>;
+}
 
 /** The new daemon hop must not relay arbitrary child output. Keep only the two existing local
  * browser flows' known authorization addresses. Never accept a callback URL as an approval link. */
@@ -621,7 +720,8 @@ function servicePickup(dirs: readonly string[]) {
 }
 
 /** One host operation core. The bridge may refresh the service after the terminal reply. */
-export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit): Promise<ServiceAppResult> {
+export async function agentAppRequest(req: AgentAppRequest, management: "service" | "local", progress: Emit, mutation?: AgentAppMutationContext,
+  attempt?: SignInAttempt): Promise<ServiceAppResult> {
   if (req.op === "agent-apps") {
     if (management === "local") return { apps: await agentApps(), management };
     if (!req.refresh) return { apps: await agentApps(), management, serviceAppPickup: true };
@@ -631,13 +731,39 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
     const dirs = declared.flatMap((app, i) => apps[i]!.state === "missing" ? [] : serviceAppDirs(app, path));
     return { apps, management, serviceAppPickup: true, ...servicePickup(dirs) };
   }
-  if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service") };
+  if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service", attempt) };
   if (req.op === "agent-app-setup") return { app: await setUpChats(req.name, req.space, progress) };
+  if (req.op === "agent-app-update" || req.op === "agent-app-remove") {
+    if (!mutation) throw new CommandFailure("refused", "UNSUPPORTED", "This agent app operation requires the background service.");
+    const app = declared(req.name);
+    const path = await accountPath();
+    let started = false;
+    const fresh = await maintainAgentApp(app, req.op === "agent-app-update" ? "update" : "remove", {
+      paths: mutation.paths, path,
+      run: (argv, runPath) => { started = true; return runFound(desktopAppBinary(app, argv[0]!), argv.slice(1), runPath, installerTimeoutMs); },
+      rerunInstaller: async (target, runPath) => {
+        const installer = system ? target.install?.installers[system] : undefined;
+        if (!installer) throw new CommandFailure("refused", "UNSUPPORTED", `${target.install?.title ?? target.name} has no installer for this operating system`);
+        started = true;
+        return runInstaller(installer, runPath, management === "local" ? progress : undefined);
+      },
+      fresh: async (_target, runPath) => {
+        const current = await row(app, runPath);
+        if (current.state !== "missing" && !current.version) throw new Error(started ? "installed version unavailable after change" : "installed version unavailable");
+        return current;
+      },
+      runningAgents: mutation.runningAgents ?? (async () => undefined),
+    });
+    return { app: fresh as AgentApp };
+  }
   try {
-    return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
+    const replace = req.op === "agent-app-install" ? req.replace : undefined;
+    const installed = await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, replace);
+    if (!replace && mutation && installed.app.state !== "missing" && installed.app.version) recordAgentAppInstall(mutation.paths, req.name, installed.app.version);
+    return installed;
   } catch (error) {
-    if (management === "local" || error instanceof CommandFailure &&
-        (error.native?.code === "CODEX_REPLACE_REQUIRED" || error.native?.code === "CODEX_REPLACE_FAILED")) throw error;
+    if (isCommandFailure(error) && (management === "local" || mutation ||
+        error.native?.code === "CODEX_REPLACE_REQUIRED" || error.native?.code === "CODEX_REPLACE_FAILED")) throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
   }
 }

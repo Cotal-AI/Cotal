@@ -1,14 +1,14 @@
 /** A service owner's grant-management decision. Like the interactive actor rows, this is local
  * to the space's auth ledger. The embedding separately checks its current membership on every call. */
 import { join } from "node:path";
-import { assertDerivedOwnerToken, assertLifecycleToken, canonicalJson } from "@cotal-ai/core";
+import { assertDerivedOwnerToken, canonicalJson } from "@cotal-ai/core";
 import { mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
-import { findInteractiveActor } from "./ledger.js";
+import { findInteractiveActor, serviceAppointmentPin } from "./ledger.js";
 import { readStoreFile } from "./store-file.js";
 
 export type ServiceAppointment = { owner: string; delegate: string; appointment: string };
 type Ledger = { dir: string; space: string; accountPublicKey: string };
-type Interactive = { actor: "cli" | "web"; uid: string };
+type Interactive = { actor: "cli" | "web"; uid: string; tenure: string };
 type Decision = ServiceAppointment & { ver: 1; space: string; accountPublicKey: string; principal: Interactive; manager: Interactive; allowSelf: boolean };
 
 function pathFor(ctx: Ledger, a: ServiceAppointment) {
@@ -24,9 +24,7 @@ function decision(ctx: Ledger, a: ServiceAppointment, allowSelf: boolean, stored
     // Select once. A second sign-in must neither replace a valid web appointment nor revive a retired one.
     if (pin && pin.actor !== "cli" && pin.actor !== "web") throw new Error("invalid interactive actor");
     const actor = pin?.actor ?? (findInteractiveActor(ctx.dir, person, "cli") ? "cli" : "web");
-    const row = findInteractiveActor(ctx.dir, person, actor);
-    if (!row?.lifecycleUid || row.parent) throw new Error("inactive principal");
-    return { actor, uid: assertLifecycleToken(row.lifecycleUid) };
+    return serviceAppointmentPin(ctx.dir, person, actor);
   };
   return { ver: 1, space: ctx.space, accountPublicKey: ctx.accountPublicKey, owner: a.owner, delegate: a.delegate,
     appointment: a.appointment, principal: interactive(a.owner, stored?.principal), manager: interactive(a.delegate, stored?.manager), allowSelf };

@@ -5,7 +5,7 @@
  * enforces the token-specific invariants (derived owner, `act.scope` as the single capability authority)
  * and resolves the agent's channel ACL server-side, then hands core a `MintPrincipal`.
  */
-import { capabilityRole, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type SeeActivation } from "@cotal-ai/core";
+import { capabilityRole, permissionsFor as corePermissionsFor, mintPermissionsFor, assertDerivedOwnerToken, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts, type PluginChannelSpaceSnapshot, type SeeActivation } from "@cotal-ai/core";
 import { VIEW_REQUIRED_SCOPE } from "./token.js";
 import type { UserTokenSession, ValidatedUserToken } from "./token.js";
 import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
@@ -22,17 +22,33 @@ export const SESSION_EXP = "__cotalSessionExp";
 /** Internal expiry bound for ordinary endpoint callers, stripped before JWT encoding. */
 export const ENDPOINT_CALLER_EXP = "__cotalEndpointCallerExp";
 export const ENDPOINT_CALLER_RECHECK = "__cotalEndpointCallerRecheck";
+export const PLUGIN_CHANNEL_RECHECK = "__cotalPluginChannelRecheck";
+export const PERMISSION_FINALIZE = "__cotalPermissionFinalize";
 export type EndpointCallerResolver = (t: ValidatedUserToken) => Promise<{ capabilities: NonNullable<MintOpts["endpointCapabilities"]>; expiresAt?: number; recheck?: () => Promise<void> }>;
+type PluginChannelState = PluginChannelSpaceSnapshot["state"];
+
+function pluginChannelRecheck(resolve: (space: string) => Promise<PluginChannelState>, space: string,
+  observed: PluginChannelState): () => Promise<void> {
+  return async () => {
+    let current: PluginChannelState;
+    try { current = await resolve(space); }
+    catch (cause) { throw new Error("could not re-read the space's plugin channel state before release; connect again", { cause }); }
+    if (current.enabled !== observed.enabled || current.epoch !== observed.epoch)
+      throw new Error("the space's plugin channel state changed while this connection was being admitted; connect again");
+  };
+}
 
 /** The callout's issuing seam for an eligible user's `manager-caller` view (SPEC 13.15). `mint`
  *  builds the view's permission set for the given `issued` pair, so the evidence is the set that is signed.
  *  Issues a fresh generation, or renews the generation the connection's accepted row already names. */
+export type DeferredPermissions = { permissions: Record<string, unknown>; finalize(release: boolean, beforeCommit?: () => Promise<void>): Promise<void> };
 export type UserCallerIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
   grantOccurrence?: ParentAdmissionEvidence;
+  defer?: boolean;
   mint: (issued: IssuedBinding) => Record<string, unknown>;
-}) => Promise<Record<string, unknown>>;
+}) => Promise<Record<string, unknown> | DeferredPermissions>;
 
 /** The callout's listing seam (SPEC 13.15, "Listing issuance").
  *  `mint` builds the view's set with or without the binding, so
@@ -41,8 +57,26 @@ export type ListingIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
   seeActivation: SeeActivation;
+  defer?: boolean;
   mint: (listing?: ListingBinding) => Record<string, unknown>;
-}) => Promise<Record<string, unknown>>;
+}) => Promise<Record<string, unknown> | DeferredPermissions>;
+
+function deferred(answer: Record<string, unknown> | DeferredPermissions): DeferredPermissions {
+  return "permissions" in answer && "finalize" in answer
+    ? answer as DeferredPermissions
+    : { permissions: answer, finalize: async () => {} };
+}
+
+async function deferredRows(answer: Promise<Record<string, unknown> | DeferredPermissions>): Promise<Record<string, unknown>> {
+  const prepared = deferred(await answer);
+  return { ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize };
+}
+
+async function routedPermissions(resolvePluginChannelState: (space: string) => Promise<PluginChannelState>,
+  project: (enabled: boolean) => Record<string, unknown> | Promise<Record<string, unknown>>, space: string): Promise<Record<string, unknown>> {
+  const observed = await resolvePluginChannelState(space);
+  return { ...(await project(observed.enabled)), [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck(resolvePluginChannelState, space, observed) };
+}
 
 /** The per-agent channel/role ACL a user-mode grant needs — resolved SERVER-SIDE (the spawn ledger /
  *  persona registry, keyed by the authenticated principal), because the user token carries the identity
@@ -112,7 +146,7 @@ export function calloutPermissions(
   issueUserCaller: UserCallerIssuer | undefined,
   resolveEndpointCaller: EndpointCallerResolver | undefined,
   issueListing: ListingIssuer | undefined,
-  resolvePluginChannelState?: (space: string) => Promise<{ enabled: boolean }>,
+  resolvePluginChannelState?: (space: string) => Promise<PluginChannelState>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>>;
 export function calloutPermissions(
   resolveAcl: AclResolver,
@@ -121,11 +155,10 @@ export function calloutPermissions(
   issueUserCaller?: UserCallerIssuer,
   resolveEndpointCaller?: EndpointCallerResolver,
   issueListing?: ListingIssuer,
-  resolvePluginChannelState?: (space: string) => Promise<{ enabled: boolean }>,
+  resolvePluginChannelState?: (space: string) => Promise<PluginChannelState>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>> {
   const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false, resolved?: ResolvedAcl): Record<string, unknown> | Promise<Record<string, unknown>> => {
-    const seeActivation: SeeActivation = "not-activated";
-    const permissionsFor: typeof corePermissionsFor = (profile, space, principal, opts) =>
+    const seeActivation: SeeActivation = "not-activated", permissionsFor: typeof corePermissionsFor = (profile, space, principal, opts) =>
       corePermissionsFor(profile, space, principal, pluginChannelsEnabled ? { ...opts, pluginChannelsEnabled } : opts);
     if (t.act.view === "service-endpoint")
       throw new Error("callout permissions: service-endpoint requires native service authorization; ordinary actor profiles refuse it");
@@ -194,9 +227,11 @@ export function calloutPermissions(
       }
       if (t.act.view === "transfer-writer")
         return permissionsFor("transfer-writer", t.space, principal, { transferWriter: t.act.transferWriter! });
-      if (t.act.view === "channel-purger" && issueListing)
-        return issueListing({ t, connId, seeActivation: "not-activated", mint: listing => permissionsFor("channel-purger", t.space,
-          { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) });
+      if (t.act.view === "channel-purger" && issueListing) {
+        const answer = issueListing({ t, connId, seeActivation: "not-activated", defer: resolvePluginChannelState !== undefined,
+          mint: listing => permissionsFor("channel-purger", t.space, { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) });
+        return resolvePluginChannelState ? deferredRows(answer) : answer;
+      }
       // #4189: the own-DM reader. Its rows name the lifecycle-keyed `dm_` durable of the CURRENT
       // row, which the equality check above already proved is the bearer's lifecycle.
       if (t.act.view === "dm-reader")
@@ -217,9 +252,12 @@ export function calloutPermissions(
         // and the fresh direct-parent grant. The mint still uses only signed act.scope.
         return authorizeManagerCaller(t.owner, instanceId).then(() =>
           (acl.kind === "interactive" || (acl.kind === "managed-agent" && current.has("run") && acl.parentHasRun === true))
-            && issueUserCaller ? issueUserCaller({ t, connId,
-              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) })
-            : issueListing ? issueListing({ t, connId, seeActivation: "not-activated", mint: (listing) => mint(listing ? { listing } : {}) }) : mint());
+            && issueUserCaller ? (resolvePluginChannelState ? deferredRows(issueUserCaller({ t, connId, defer: true,
+              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }))
+              : issueUserCaller({ t, connId, ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }))
+            : issueListing ? (resolvePluginChannelState ? deferredRows(issueListing({ t, connId, seeActivation: "not-activated", defer: true,
+              mint: (listing) => mint(listing ? { listing } : {}) }))
+              : issueListing({ t, connId, seeActivation: "not-activated", mint: (listing) => mint(listing ? { listing } : {}) })) : mint());
       }
       const viewPrincipal = { ...principal, lifecycleUid: t.act.lifecycleUid };
       if (t.act.view === "deployer")
@@ -244,8 +282,11 @@ export function calloutPermissions(
     );
     // The listing generation is decided on the complete set this connection is minted, endpoint
     // caller rights included, so its evidence is that set.
-    const issue = (endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>) =>
-      issueListing ? issueListing({ t, connId, seeActivation, mint: (listing) => mint(endpointCapabilities, listing) }) : mint(endpointCapabilities);
+    function issue(endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>): Record<string, unknown> | Promise<Record<string, unknown>> {
+      if (!issueListing) return mint(endpointCapabilities);
+      const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined, mint: (listing) => mint(endpointCapabilities, listing) });
+      return resolvePluginChannelState ? deferredRows(answer) : answer;
+    }
     if (!resolveEndpointCaller) return issue();
     return resolveEndpointCaller(t).then(async ({ capabilities, expiresAt, recheck }) => ({
       ...(await issue(capabilities)), ...(expiresAt === undefined ? {} : { [ENDPOINT_CALLER_EXP]: expiresAt }),
@@ -253,6 +294,7 @@ export function calloutPermissions(
     }));
   };
   return resolvePluginChannelState
-    ? async (t, connId, readerId) => project(t, connId, readerId, (await resolvePluginChannelState(t.space)).enabled)
+    ? (t, connId, readerId) => routedPermissions(resolvePluginChannelState,
+      enabled => project(t, connId, readerId, enabled), t.space)
     : (t, connId, readerId) => project(t, connId, readerId);
 }
