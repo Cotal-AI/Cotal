@@ -1,7 +1,7 @@
 /** Observe whether live account subject mappings fence legacy plugin-channel chat grants. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -90,7 +90,7 @@ async function systemCredentials(broker: BrokerAuth, account: string): Promise<{
   const signer = fromSeed(enc(broker.sys.signingSeed!));
   try {
     const jwt = await encodeUser("plugin-channel-fence-claims", fromPublic(identity.id), fromPublic(broker.sys.pub), {
-      pub: { allow: [`$SYS.REQ.ACCOUNT.${account}.CLAIMS.UPDATE`] },
+      pub: { allow: [`$SYS.REQ.ACCOUNT.${account}.CLAIMS.UPDATE`, `$SYS.REQ.ACCOUNT.${account}.CLAIMS.LOOKUP`] },
       sub: { allow: [`_INBOX_${identity.id}.>`] },
     }, { exp: Math.floor(Date.now() / 1000) + 600, signer });
     return { creds: credsFromJwt(jwt, identity), id: identity.id };
@@ -181,10 +181,12 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const port = await freePort();
     const servers = `nats://127.0.0.1:${port}`;
     const config = join(dir, "server.conf");
+    const brokerLogFile = join(dir, "nats.log");
     await writeFile(config, serverConfig(broker, [account], {
       transport: { kind: "plaintext" },
       port,
       storeDir: join(dir, "js"),
+      logFile: brokerLogFile,
       ...(kind === "full" ? { accountResolver: { kind: "full", directory: join(dir, "jwts"), limit: 100, intervalMs: 120_000 } } : {}),
     }), { mode: 0o600 });
     let brokerLog = "";
@@ -198,6 +200,10 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const systemNc = await dial(servers, system.creds, system.id);
     clients.push(systemNc);
     const serverId = systemNc.info!.server_id;
+    const servedClaim = async () => {
+      const jwt = (await systemNc.request(`$SYS.REQ.ACCOUNT.${account.account.pub}.CLAIMS.LOOKUP`, "", { timeout: 3000 })).string();
+      return (decode<Account>(jwt).nats as Partial<Account> & { mappings?: Mapping }).mappings ?? {};
+    };
     obs(`${kind}.broker`, { resolver: kind, version: systemNc.info?.version ?? "unknown",
       requiredFloor: "2.12", floorSource: "packages/core/src/broker-floor.ts:13" });
 
@@ -241,7 +247,7 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     let effective: typeof forms[number] | undefined;
     for (const form of forms) {
       await nextSecond();
-      const logOffset = brokerLog.length;
+      const logBefore = await readFile(brokerLogFile, "utf8").catch(() => "");
       let push: unknown;
       try {
         push = await pushAccountClaim(systemNc, {
@@ -255,8 +261,11 @@ async function runResolver(kind: ResolverKind): Promise<void> {
       const inForce = effect.messages === 0 && effect.chatDelta === 0;
       if (!effective && inForce) effective = form;
       obs(`${kind}.mapping_form_${form.name}`, { mappings: form.mappings, push, effect, inForce });
-      const diagnostics = brokerLog.slice(logOffset).split("\n").filter(line => /account claim|mapping/i.test(line));
-      obs(`${kind}.mapping_form_${form.name}.broker_log`, diagnostics);
+      obs(`${kind}.mapping_form_${form.name}.served_claim`, await servedClaim());
+      const logAfter = await readFile(brokerLogFile, "utf8").catch(() => "");
+      const diagnostics = logAfter.slice(logBefore.length).split("\n")
+        .filter(line => line.includes(account.account.pub) || /account claim|mapping/i.test(line));
+      obs(`${kind}.mapping_form_${form.name}.broker_log`, { logCaptured: true, file: brokerLogFile, lines: diagnostics });
     }
     const selected = effective ?? forms.at(-1)!;
     await nextSecond();
@@ -337,6 +346,7 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     isolated.subscribe(isolatedFilter, { callback: (_error, message) => { isolatedLive.push(message.string()); } });
     await isolated.flush();
     const pluginStream = pluginChannelStream(space);
+    const pluginJsm = await jetstreamManager(chatReader);
     const pluginApiRows = publishRows.filter(row => row.includes(`.${pluginStream}`));
     const createPrefix = `$JS.API.CONSUMER.CREATE.${pluginStream}.`;
     const createSubject = pluginApiRows.find(row => row.startsWith(createPrefix));
@@ -356,11 +366,19 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     setup(closedPush.acknowledgedServerIds.includes(serverId), `${kind} isolated mapping claim was not acknowledged`);
     const pluginPublish = await publishObservation({ publisher: isolated, observer: isolatedEvents, subject: isolatedSubject,
       chatReader, space, received: isolatedLive, waitMs: 2000 });
-    const historyCreate = await requestOutcome(isolated, createSubject, {
+    const consumerCountBefore = (await pluginJsm.streams.info(pluginStream)).state.consumer_count;
+    const historyErrorsBefore = isolatedEvents.errors.length;
+    const historyReply = await requestOutcome(isolated, createSubject, {
       stream_name: pluginStream,
       config: { name: reader, filter_subject: historyFilter, ack_policy: "none", deliver_policy: "all", inactive_threshold: 1_000_000_000 },
       action: "create",
     });
+    await wait(300);
+    const historyErrors = isolatedEvents.errors.slice(historyErrorsBefore);
+    const consumerCountAfter = (await pluginJsm.streams.info(pluginStream)).state.consumer_count;
+    const historyCreate = consumerCountAfter > consumerCountBefore
+      ? { outcome: "created", reply: historyReply, consumerCountBefore, consumerCountAfter, asyncErrors: historyErrors }
+      : { outcome: "refused", reply: historyReply, consumerCountBefore, consumerCountAfter, asyncErrors: historyErrors };
     const directGetOutcome = directGet
       ? await requestOutcome(isolated, directGet, { seq: 1 })
       : "not held by enabled agent credential";
