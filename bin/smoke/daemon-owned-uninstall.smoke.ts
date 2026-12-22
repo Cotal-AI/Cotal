@@ -57,7 +57,7 @@ import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
-const EXPECTED_CHECKS = 22;
+const EXPECTED_CHECKS = 23;
 let checks = 0;
 function pass(line: string): void { checks++; console.log(line); }
 
@@ -168,7 +168,7 @@ function folderContents(folder: string) {
 function linkedHomeRefusal(home: string, reply: ServiceReply, label: string, expectRemedy = true) {
   assert.equal(reply.error?.code, "CONFLICT", `${label}: ${JSON.stringify(reply)}`);
   assert.equal(reply.error?.message, `${home} is a symbolic link, not a daemon folder; nothing was changed`, label);
-  if (expectRemedy) assert.equal(reply.error.remedy, "put the daemon folder itself back at this path, or remove the link if that folder is gone, then rerun", label);
+  if (expectRemedy) assert.equal(reply.error.remedy, 'In your Cotal folder, "daemon" is a link. Put the real folder back in its place, or remove the link if that folder is gone, then try again.', label);
   return `${reply.error.code}: ${reply.error.message}`;
 }
 
@@ -241,9 +241,32 @@ function checkLinkedCommandControls(fixture: ReturnType<typeof linkedHomeFixture
   }
 }
 
+function checkLinkedBridgeRepair(fixture: ReturnType<typeof linkedHomeFixture>) {
+  const { home, folder, invoke, calls, unit } = fixture;
+  const request = () => invoke(["desktop"], '{"op":"repair-plan"}\n');
+  renameSync(home, folder);
+  symlinkSync(folder, home);
+  const before = folderContents(folder), beforeCalls = calls(), unitBytes = readFileSync(unit);
+  const reply = request();
+  const refusal = linkedHomeRefusal(home, reply, "desktop repair-plan");
+  assert.equal(calls(), beforeCalls, "desktop repair-plan called the native supervisor");
+  assert.equal(readlinkSync(home), folder);
+  assert.deepEqual(folderContents(folder), before);
+  assert.deepEqual(readFileSync(unit), unitBytes);
+  unlinkSync(home);
+  renameSync(folder, home);
+  const control = request();
+  assert.notEqual(control.error?.message, reply.error?.message, "in-place desktop repair-plan");
+  pass(`ROW linked home, bridge repair-plan | ${refusal} | remedy: ${reply.error?.remedy} | native calls: none | linked folder: unchanged | in place: no link refusal`);
+}
+
 const linkedRoot = mkdtempSync(join(tmpdir(), "dou-linked-"));
 try { checkLinkedCommands(linkedHomeFixture(linkedRoot)); }
 finally { rmSync(linkedRoot, { recursive: true, force: true }); }
+
+const repairRoot = mkdtempSync(join(tmpdir(), "dou-repair-"));
+try { checkLinkedBridgeRepair(linkedHomeFixture(repairRoot)); }
+finally { rmSync(repairRoot, { recursive: true, force: true }); }
 
 for (const [op, flag] of [["uninstall", "--dry-run"], ["uninstall", "--yes"], ["stop", "--yes"]] as const) {
   const root = mkdtempSync(join(tmpdir(), "dou-parked-"));
