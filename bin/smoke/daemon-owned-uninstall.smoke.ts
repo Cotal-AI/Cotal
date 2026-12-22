@@ -3,12 +3,16 @@
  * Predicted new checks with the recording Linux supervisor (<home> is the private default daemon home):
  * ROW uninstall dry run | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | absent home: would-remove
  * ROW real uninstall | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | files: unchanged | intact home: removed | native calls: stop and disable
+ * ROW linked home with its record | 17 subcommands, 21 invocations: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | in place, stop --dry-run: would-stop | stop --yes: stopped, disabled and marked
+ * The linked row drives the shipped CLI, including bridge service, status and setup requests, and checks the folder after each call.
+ * In-place controls omit foreground serve, which stays running, and real uninstall, which removes the fixture and has its own row.
+ * Setup controls have an installed receipt and no answering daemon. CLI setup stops at the missing sign-in; bridge setup stops
+ * at the recording supervisor's failed start, before sign-in or a network request.
  * ROW parked receipt, --dry-run | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: would-remove | receipt: restored
  * ROW parked receipt, --yes | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: removed | receipt: removed
- * ROW linked home with its record | stop --dry-run: would-stop | uninstall --dry-run: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | the same folder in place, stop --dry-run: would-stop
- * That row is before the first parked one: only uninstall refuses the link, and stop reads the record through it as it does in place.
- * In the two parked rows the home is a link to an intact installed home whose receipt an interrupted startup recovery left at
- * service-startup-recovery.json. The control puts that same folder at the home, and uninstall restores the parked receipt there.
+ * ROW parked receipt, stop --yes | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: stopped | receipt: restored
+ * In the parked rows the installed receipt starts at service-startup-recovery.json. It stays there on refusal; in place, it is
+ * restored before stop or uninstall can proceed.
  * R1: default `daemon uninstall --dry-run` reaches planUninstall → recordedUnit → recoveredLinuxUnit without homeRead.
  * The receipt and retained Node were moved with the home. A dangling link at show-environment (install.ts:443) makes
  * verifyLinuxServiceNode's realpath fail ENOENT, then install-service-node.ts:244 detects the link. At fb72fdd5 the catch
@@ -26,7 +30,7 @@
  * R2 and R3 each control with the same receipt-less home without the swap: removed, stop and disable recorded.
  * R4 is R1 with the dangling link made at systemctl show instead, after the unit's source was verified. `--dry-run` refuses symlink
  * CONFLICT with no native writes. Control: absent home without a swap, would-remove.
- * Check total: 21 (12 existing PASS lines, 2 existing ROW lines, 1 linked record ROW line, 2 parked receipt ROW lines and 4 race
+ * Check total: 22 (12 existing PASS lines, 2 existing ROW lines, 1 linked record ROW line, 3 parked receipt ROW lines and 4 race
  * ROW lines).
  */
 import assert from "node:assert/strict";
