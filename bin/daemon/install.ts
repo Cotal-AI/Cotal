@@ -35,7 +35,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, checkRecordedInstallHome, recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -331,7 +331,8 @@ function nativeInstallPlan(service: NativeService, paths: DaemonPaths, daemonHom
 }
 
 /** Everything `install` would do, with no effect: the unit it would write and, on Linux, the linger it needs. It plans as
- *  the dry run does; only applyInstall's own plan, below, reads the home with the lock it took. */
+ *  the dry run does, including hardening a listable recorded default home on Linux. Only applyInstall's own plan reads
+ *  the home with the lock it took. */
 export function planInstall(paths: DaemonPaths, daemonHome: string | undefined): InstallPlan {
   return planInstallRead(paths, daemonHome);
 }
@@ -352,7 +353,9 @@ function planInstallRead(paths: DaemonPaths, daemonHome: string | undefined, hel
   const existing = readReceipt(paths);
   if (existing) {
     const recorded = recordedUnit(paths, daemonHome);
-    if (!recordedDaemonIdentity(recorded).same) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service belongs to another Cotal installation or pins a different Node runtime; nothing was changed", {
+    const checkHome = process.platform === "linux" && held === undefined && daemonHome === undefined
+      ? (state: string) => checkRecordedInstallHome(state, snapshot) : undefined;
+    if (!recordedDaemonIdentity(recorded, undefined, checkHome).same) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service belongs to another Cotal installation or pins a different Node runtime; nothing was changed", {
       remedy: `to replace the recorded service with this installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome, ["--yes"]) + " && " + daemonCommandCopy("install", daemonHome))}`,
     });
     const source = readFileSync(existing.unitPath, "utf8");
@@ -987,9 +990,9 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
   }
 }
 
-function recordedDaemonIdentity({ receipt, plan }: ReturnType<typeof recordedUnit>, expectedArgv?: readonly string[]): { same: boolean; installed: string; installedEntry: string; current: string } {
+function recordedDaemonIdentity({ receipt, plan }: ReturnType<typeof recordedUnit>, expectedArgv?: readonly string[], checkHome?: (state: string) => void): { same: boolean; installed: string; installedEntry: string; current: string } {
   const home = receipt.daemonHome;
-  return recordedSourceIdentity(receipt, plan.mechanism, expectedArgv ?? (() => daemonServeArgv(home)), executable => matchingLinuxServiceNode(home ?? join(homeCotalDir(), "daemon"), executable));
+  return recordedSourceIdentity(receipt, plan.mechanism, expectedArgv ?? (() => daemonServeArgv(home)), executable => matchingLinuxServiceNode(home ?? join(homeCotalDir(), "daemon"), executable, checkHome));
 }
 
 export interface DaemonOwnershipObservation {

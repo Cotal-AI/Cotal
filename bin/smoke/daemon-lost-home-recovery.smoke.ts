@@ -197,7 +197,7 @@
  *        | real install: CONFLICT: <home> was read at mode 0755 and its mode was set to 0700; the surviving daemon source
  *        does not match this installation's protected unit | mode after: 700 | receipt: absent | control, the unit
  *        unchanged: recovered`.
- *    These are the cell's own lines, ten ROW lines, one REMEDY, one CALLS, one DIRECT, one CLASSIFY, four HARDEN, one HELD,
+ *    Including the recorded-home checks above, these are the cell's own lines, twelve ROW lines, one REMEDY, one CALLS, one DIRECT, one CLASSIFY, four HARDEN, one HELD,
  *    one PLAN and six ONE-READ, outside the lock-entry rows below, whose count stays 9;
  *  - what the command's read step leaves unreachable from `cotal daemon install`: a home it cannot list never reaches a
  *    plan. The real install's held read carries no listable flag, since its decision read refuses such a home before the
