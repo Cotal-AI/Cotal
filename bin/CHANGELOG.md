@@ -1,5 +1,25 @@
 # cotal-ai
 
+## 0.221.0
+
+### Patch Changes
+
+- 927dcc8: On Linux and macOS, a stalled agent app installer download no longer keeps Cotal waiting after the installer stops: Cotal gives the download one more second, then stops it. If the installer timed out, was stopped because the app that asked for it closed, or finished before the download did, Cotal reports the installer's own result instead of a failed download.
+- 1f105c0: On Linux app packages, Cotal now says when it can confirm an interrupted update stopped before installing. If it can’t rule out changes to your installation, the result stays unconfirmed.
+- Updated dependencies [d9fa219]
+- Updated dependencies [a2182a8]
+  - @cotal-ai/connector-core@0.221.0
+  - @cotal-ai/auth@0.221.0
+  - @cotal-ai/manager@0.221.0
+  - @cotal-ai/cli@0.221.0
+  - @cotal-ai/delivery@0.221.0
+  - @cotal-ai/registry@0.221.0
+  - @cotal-ai/runtime@0.221.0
+  - @cotal-ai/core@0.221.0
+  - @cotal-ai/owner-session@0.221.0
+  - @cotal-ai/seat@0.221.0
+  - @cotal-ai/workspace@0.221.0
+
 ## 0.220.0
 
 ### Patch Changes

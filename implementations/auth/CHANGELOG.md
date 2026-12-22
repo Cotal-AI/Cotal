@@ -1,5 +1,14 @@
 # @cotal-ai/auth
 
+## 0.221.0
+
+### Patch Changes
+
+- a2182a8: Signing in again now renews access that has expired or is within 30 days of expiring, and keeps the same identity.
+- @cotal-ai/core@0.221.0
+  - @cotal-ai/lang@0.221.0
+  - @cotal-ai/workspace@0.221.0
+
 ## 0.220.0
 
 ### Minor Changes
