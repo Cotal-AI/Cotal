@@ -5088,15 +5088,18 @@ process.stdin.once('data', () => {
                 check("L repeated timeout logs only once, without a startup failure", accessLog.split(ordinaryLog).length === 2
                   && !accessLog.includes(`the Manager for ${ON} did not start`));
                 accessExchange = undefined;
-                await sleep(5_100);
-                assert.equal((await refresh()).state, "answering");
+                await waitAccount(s => s.managers?.some((item: any) => item.space === ON && item.state === "answering" && item.pid === baseline.pid),
+                  "L fresh access is confirmed after the last timed-out exchange ends");
                 accessExchange = "typed-429";
+                const beforeTyped = exchangeReads.length;
                 const limited = await refresh();
-                check("H typed rate limit preserves the previous observation", limited.state === "answering" && limited.accessObservation === undefined);
+                check("H typed rate limit preserves the previous observation", exchangeReads.length > beforeTyped
+                  && limited.state === "answering" && limited.accessObservation === undefined);
                 accessExchange = "legacy-429";
                 await sleep(5_100);
+                const beforeLegacy = exchangeReads.length;
                 const legacyLimited = await refresh();
-                check("I legacy rate-limit text preserves the previous observation", legacyLimited.state === "answering"
+                check("I legacy rate-limit text preserves the previous observation", exchangeReads.length > beforeLegacy && legacyLimited.state === "answering"
                   && legacyLimited.observedAt === limited.observedAt && legacyLimited.accessObservation === undefined);
                 accessExchange = "untyped-429";
                 await sleep(5_100);
