@@ -123,13 +123,14 @@ try {
   let cleanupDroppedListing: (() => Promise<void>) | undefined;
   const issueListing: typeof plane.issueListing = async (args) => {
     const answer = await plane!.issueListing(args);
-    if (!("permissions" in answer) || !("finalize" in answer)) return answer;
+    if (!("permissions" in answer) || typeof answer.finalize !== "function") return answer;
+    const finalize = answer.finalize;
     listingEntered?.();
     await holdListing;
-    cleanupDroppedListing = () => answer.finalize(false);
+    cleanupDroppedListing = () => finalize(false);
     return { permissions: answer.permissions, finalize: async (release) => {
       listingFinalized++;
-      await answer.finalize(release);
+      await finalize(release);
       if (release) await afterListingFinalize?.();
     } };
   };
@@ -370,6 +371,7 @@ try {
   const enteredListingPromise = new Promise<void>(resolve => { enteredListing = resolve; });
   holdListing = new Promise<void>(resolve => { releaseListing = resolve; });
   listingEntered = enteredListing;
+  listingFinalized = 0;
   const deadlineAttempt = attemptMint(mintRaceBearer);
   await enteredListingPromise;
   await wait(2200);
