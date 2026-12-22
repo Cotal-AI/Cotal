@@ -58,7 +58,8 @@ async function main(): Promise<void> {
   const { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, countedAssert, emitSentinel } = await import("@cotal-ai/smoke-kit");
+  const { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, countedAssert, emitSentinel, privateUserHome } = await import("@cotal-ai/smoke-kit");
+  privateUserHome();
   const counted = countedAssert(assertBase);
   const assert: typeof assertBase = counted.assert;
   const { createSpaceAuth, mintCreds, newIdentity, serverConfig, setupSpaceStreams, isReachable, remoteManagerActors, remoteManagerRegistrationProof, registry, eventChannel } = await import("@cotal-ai/core");

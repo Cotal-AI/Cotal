@@ -1,5 +1,35 @@
 # @cotal-ai/auth
 
+## 0.219.1
+
+### Patch Changes
+
+- 9daecd7: Users see no change yet, because nothing calls the new code that closes a space's recorded connections after its plugin channels are switched on.
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+  - @cotal-ai/core@0.219.1
+  - @cotal-ai/workspace@0.219.1
+  - @cotal-ai/lang@0.219.1
+
+## 0.219.0
+
+### Minor Changes
+
+- 36573cf: Auth readers now accept enabled plugin channel records while maintenance commands keep refusing them with a typed error. The first release containing this change is the minimum release an auth server must run before any space is switched on.
+
+### Patch Changes
+
+- 9756b6a: Committing an agent's permanent link, and looking it up, refuse a saved winner record that is damaged.
+- 2a3eb42: The auth package has pure checks for the first step of a cut-agent request: they refuse a malformed body, a field only the authority sets, a space whose cut writes are not enabled, an unset forbid-write marker, and a see, call or manage cut. Each check takes values and returns the parsed request or a refusal that says nothing was stored and why. Nothing calls these checks yet, so no grant, credential, contract row or reply changes.
+- 075b33c: `cotal watch`, `cotal console` and `cotal clean history` on a user-auth space now report a refused, signed-out or unanswered view exchange as a classified refusal (`AUTH_REQUIRED`, `PERMISSION_DENIED` or `DEPENDENCY_UNAVAILABLE`) and exit 2. An exchange that answers 5xx is the dependency outage it is, never a permission denial, so a failed user-auth service is not reported as the service refusing the caller. The exit code changes from 1 to 2. `watch --json` now carries the refusal in its stream's `error` record under its code, ahead of its `end` record, instead of an uncoded `OPERATION_FAILED` record with exit 5. Without `--json`, stderr shows the standard failure report with the same sentence, its code and the space, in place of the single `✗` line. Nothing is purged or observed when the view is refused. The commands mint their views through the throwing form of the exchange, so a refusal leaves through the command kernel; the web dashboard keeps the exiting helper and its current behavior, and `down --preserve-state` is unchanged in this release. `watch` records the refusal code in telemetry and a service refusal keeps its fixed diagnostic; the console and `clean history` are hidden commands, which arm no telemetry, so they record nothing.
+- Updated dependencies [36573cf]
+- Updated dependencies [8a68caf]
+- Updated dependencies [1f58e59]
+- Updated dependencies [1e6a93f]
+  - @cotal-ai/core@0.219.0
+  - @cotal-ai/workspace@0.219.0
+  - @cotal-ai/lang@0.219.0
+
 ## 0.218.0
 
 ### Minor Changes

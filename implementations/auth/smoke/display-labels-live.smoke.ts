@@ -15,7 +15,7 @@ import { decodeJwt } from "jose";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { channelBucket, chatStream, clearChannel, chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, privateUserHome } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
 import { managedActorLedgerDir, ledgerRowFilename } from "../src/ledger.js";
 import { establishIdpSession } from "../src/login.js";
@@ -30,6 +30,7 @@ import { checkPurgerPath } from "./_display-label-purger-path.js";
 import { checkPurgeOfUnknownName } from "./_display-label-unknown.js";
 import { checkFirstSignedInDelete } from "./_display-label-first-delete.js";
 import { brokerDenied, callLabelPurge, checkLabelPurgeCommand } from "./_display-label-purge.js";
+privateUserHome();
 
 const suite = createSuite();
 const run = promisify(execFile);

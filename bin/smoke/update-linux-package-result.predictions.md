@@ -156,3 +156,92 @@ Predicted:
 - The Rust record parse test prints `linux_update_record contract: ran 75 of 75 parse cases, 0 disagree`.
 - cargo lib: 146 passed, 0 failed, as at 528274837c.
 - The crossing: 28 tests, `22 of 22 accepted views compared, 0 unequal`, unchanged.
+
+## The worker's own end before install: lock-wait and stopped
+
+Written before the change and before any run. The base is main 8097574c693d004f63986cac2df1075e86121ca9.
+
+The worker now ends a run it stops before the install stage with outcome failed, changed no, and code `lock-wait` (its lock
+wait ran out) or `stopped` (any other exit, at stage lock, check, download or verify). Both readers accept these records and
+read them as the record says, with no unit read and no proof that the command started the run. A record that never ended stays
+unknown, exit 3, whatever the unit says.
+
+### Shared cases (desktop/src-tauri/installers/linux-update/test/result-cases.json)
+
+parse cases go from 75 to 87:
+
+| case | file | reading |
+| --- | --- | --- |
+| parse: failed lock-wait at the lock | install, ended, failed, lock-wait, stage lock, changed no | valid |
+| parse: failed lock-wait on a check | check, ended, failed, lock-wait, stage lock, changed no | valid |
+| parse: failed stopped at the lock | install, ended, failed, stopped, stage lock, changed no | valid |
+| parse: failed stopped at check | install, ended, failed, stopped, stage check, changed no | valid |
+| parse: failed stopped at download | install, ended, failed, stopped, stage download, changed no | valid |
+| parse: failed stopped at verify | install, ended, failed, stopped, stage verify, changed no | valid |
+| rule lock-wait-at-lock: breach | ended, failed, lock-wait, stage check | unreadable |
+| rule lock-wait-changed-no: breach | ended, failed, lock-wait, stage lock, changed maybe | unreadable |
+| rule stopped-before-install: breach | ended, failed, stopped, stage install, changed maybe | unreadable |
+| rule stopped-changed-no: breach | ended, failed, stopped, stage verify, changed maybe | unreadable |
+| rule stopped-only-failed: breach | ended, refused, stopped, stage check | unreadable |
+| rule stopped-only-ended: breach | running, stopped, stage check, outcome null | unreadable |
+
+failureReasons gains `lock-wait`, `stopped` and `check-incomplete` (10 to 13). failureSentences gains:
+- lock-wait: "The update didn’t start: the updater’s lock stayed held."
+- stopped: "The update stopped before installing. It didn’t change the installed Cotal."
+- check-incomplete: "Cotal couldn’t check for updates."
+
+check-incomplete is the window's word for a check run that ended lock-wait or stopped; no run file carries it.
+
+### R1, R4 and R5 (bin/smoke/update-linux-package-result.smoke.ts)
+
+- EXPECTED_KINDS parse 75 to 87; R1 `COUNT wrong parse=0`.
+- R4 goes from 13 rows to 17:
+
+| row | reading | file | outcome | code | exit | sentence |
+| --- | --- | --- | --- | --- | --- | --- |
+| failed_lock_wait | latest-run-of-mode | parse: failed lock-wait at the lock | failed | OPERATION_FAILED | 5 | lock-wait |
+| failed_stopped | latest-run-of-mode | parse: failed stopped at download | failed | OPERATION_FAILED | 5 | stopped |
+| failed_stopped_check | latest-run-of-mode | parse: failed lock-wait on a check | failed | OPERATION_FAILED | 5 | "Cotal couldn’t check for updates." |
+| unended_waiting (control) | unproven | none | unknown | OPERATION_UNKNOWN | 3 | unconfirmed |
+
+  Predicted `COUNT results rows=17 wrong=0`.
+- R5 compares lock-wait and stopped too: `COUNT sentences compared=` the base's count plus 2, `unequal=0`.
+- The suite stays at 12 cells: 12 passed.
+
+### The entry (bin/smoke/update-linux-package.smoke.ts)
+
+Each cell is a plain install, or a check where named, with automatic installs on and the test-owned state folder. The stand-in
+start copies one run file into runs/ and exits 1, and the unit then reads as failed:
+
+| cell | the run file the start leaves | exit | output |
+| --- | --- | --- | --- |
+| E1 | ended, failed, lock-wait, stage lock, changed no | 5 | "The update didn’t start: the updater’s lock stayed held." |
+| E2 | ended, failed, stopped, stage download, changed no | 5 | "The update stopped before installing. It didn’t change the installed Cotal." |
+| E3 | a check: ended, failed, stopped, stage check, changed no | 5 | "Cotal couldn’t check for updates." |
+| E4 (control) | waiting, stage lock, changed no, ended null | 3 | the unconfirmed sentence |
+| E5 (control) | running, stage check, changed no, ended null | 3 | the unconfirmed sentence |
+| E6 (control) | running, stage install, changed maybe, ended null | 3 | the unconfirmed sentence |
+
+Each makes exactly one start, calls no npm and writes no update record. EXPECTED_CELLS goes from 29 to 35. Predicted, in a
+container with the test-owned state folder: 32 passed, 1 failed (r7, which fails the same way on main), 2 not reached; on a
+host without it: 12 passed, 23 not reached. E4 and E5 each take about 10 s (the entry reads an unended run up to 10 times).
+
+### Older readers
+
+update-linux-runs.ts at v0.215.0, v0.216.0, v0.217.0 and 8097574c reads every new record above as `unrecognized`, and failed
+network at download as valid (shown by parsing each with that tag's own file). An older command line then reads the run as
+unrecognized or unproven: unknown, exit 3. An older window refuses the whole runs folder (linux_update_record.rs check() then
+read_runs) and shows "Cotal couldn’t check the updater." with Install as administrator while any such file is kept. That needs
+a window older than its package's worker, which a normal upgrade does not produce.
+
+### Docs and changeset
+
+docs/cli-installation.mdx, the paragraph on the system updater, gains after "A run the command cannot confirm exits 3.":
+
+"A run that recorded that it gave up waiting for the updater’s lock is reported as "The update didn’t start: the updater’s lock
+stayed held." (exit 5). A run that recorded that it stopped before the install stage is reported as "The update stopped before
+installing. It didn’t change the installed Cotal." (exit 5), and a check that recorded either as "Cotal couldn’t check for
+updates." (exit 5). A run that never recorded its end stays unconfirmed (exit 3), and so does a run read by an app or command
+line older than the updater that wrote it, except that an older app shows that it couldn’t check the updater."
+
+The changeset names "cotal-ai" as a patch.

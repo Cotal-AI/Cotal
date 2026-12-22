@@ -47,7 +47,12 @@ export const LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | nu
   install: "Cotal couldn\u2019t install the update.",
   busy: "Another software update was running, so Cotal didn\u2019t update.",
   unsupported: "The update didn\u2019t start.",
+  "lock-wait": "The update didn\u2019t start: the updater\u2019s lock stayed held.",
+  stopped: "The update stopped before installing. It didn\u2019t change the installed Cotal.",
 };
+
+/** What a check run that recorded its own end before it finished says, whichever of lock-wait or stopped it recorded. */
+export const LINUX_UPDATE_CHECK_INCOMPLETE = "Cotal couldn\u2019t check for updates.";
 
 /** The sentence for each refusal: a worker policy's refusal by its code, and an administrator's refusal of a start, as the
  *  shared cases give them. */
@@ -207,6 +212,9 @@ function resultOfFile(file: RunFile, pointers: LinuxUpdatePointers): LinuxUpdate
         ? { outcome: "refused", code: "LIFECYCLE_BLOCKED", message: sentence } : unconfirmed();
     }
     case "failed": {
+      // A check that recorded its own end before it finished never reached an install, so it says only that it couldn't check.
+      if (file.mode === "check" && (file.code === "lock-wait" || file.code === "stopped"))
+        return { outcome: "failed", code: "OPERATION_FAILED", message: LINUX_UPDATE_CHECK_INCOMPLETE };
       const sentence = LINUX_UPDATE_FAILURE_SENTENCES[file.code ?? ""];
       return sentence ? { outcome: "failed", code: "OPERATION_FAILED", message: sentence } : unconfirmed();
     }

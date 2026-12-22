@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { executionIdentity } from "./execution-identity.js";
@@ -10,18 +10,18 @@ import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWr
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
 import { comparePeerVersions } from "./import-diagnosis.js";
 import { connectorProcessHolds } from "./connector-process-holds.js";
-import { connectorSetKey, retentionEntryKey, retentionKey, windowsRetentionKey } from "./connector-set-key.js";
+import { connectorSetKey, legacyRetentionEntryKey, retentionEntryKey, retentionKey, windowsRetentionKey } from "./connector-set-key.js";
 import { formatBytes, olderSetsSummary, recordSetSizes, setBytes } from "./connector-set-sizes.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
 import { CommandFailure } from "./output.js";
 import { restoreManifestAccess } from "./manifest-access.js";
 // extensions.js imports this module too; both only call each other's functions at run time, never while loading.
-import { CorruptExtensionsManifestError, parseExtensionsManifestBytes } from "./extensions.js";
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
 import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
 import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
+import { rebaseCopiedManifest } from "./connector-manifest-rebase.js";
 export { bindHostedConnectorVersion } from "./hosted-connector-selection.js";
 export { UnreadableConnectorSelection } from "./connector-selection-record.js";
 
@@ -548,11 +548,48 @@ function previousConfig(id: { entry: string; path: string }, prepare?: (path: st
     sets = legacyWindowsSets(id.entry);
     record = readLineage(sets);
   }
-  if (!record) return;
+  if (!record) return previousInstallationConfig(id, prepare);
   const versionDir = join(sets, record.version);
   const mismatch = "invalid previous connector retention selection";
   if (record.entry !== id.entry || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version)) throw new Error(mismatch);
   return selectedRoot(record.root, versionDir, mismatch, prepare);
+}
+
+/** Find state written before known installer version/cache segments became part of the stable install identity. */
+function previousInstallationConfig(id: { entry: string; path: string }, prepare?: (path: string) => void): string | undefined {
+  const installs = dirname(dirname(dirname(id.path)));
+  if (!lstatSync(installs, { throwIfNoEntry: false })) return;
+  ownedAncestors(installs);
+  const candidates: { sets: string; record: Selection }[] = [];
+  for (const key of readdirSync(installs)) {
+    if (key === basename(dirname(dirname(id.path))) || !/^(?:[a-f0-9]{24}|[a-f0-9]{64})$/.test(key)) continue;
+    const sets = join(installs, key, "sets");
+    let candidate: Selection | undefined;
+    try { candidate = readLineage(sets); }
+    catch (error) { throw new Error(`cannot establish connector retention lineage from ${sets}`, { cause: error }); }
+    if (!candidate) continue;
+    if (retentionEntryKey(candidate.entry) !== id.entry) continue;
+    const digest = createHash("sha256").update(legacyRetentionEntryKey(candidate.entry)).digest("hex");
+    if (key !== (key.length === 24 ? digest.slice(0, 24) : digest))
+      throw new Error("invalid previous connector installation lineage");
+    candidates.push({ sets, record: candidate });
+  }
+  if (!candidates.length) return;
+  let newest = candidates[0]!;
+  let newestAmbiguous = false;
+  for (const candidate of candidates.slice(1)) {
+    const order = comparePeerVersions(candidate.record.version, newest.record.version);
+    if (order === undefined) throw new Error(`ambiguous connector retention lineage for ${id.entry}`);
+    if (order === 0) newestAmbiguous = true;
+    if (order === 1) { newest = candidate; newestAmbiguous = false; }
+  }
+  if (newestAmbiguous) throw new Error(`ambiguous connector retention lineage for ${id.entry}`);
+  for (const candidate of candidates) {
+    if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(candidate.record.version))
+      throw new Error("invalid previous connector installation lineage");
+    selectedRoot(candidate.record.root, join(candidate.sets, candidate.record.version), "invalid previous connector installation lineage");
+  }
+  return selectedRoot(newest.record.root, join(newest.sets, newest.record.version), "invalid previous connector installation lineage", prepare);
 }
 
 function legacyWindowsSets(entry: string): string {
@@ -1090,79 +1127,6 @@ export function beginConnectorWrite(downgrade = false): boolean {
       return true;
     } finally { releaseSource(); }
   } finally { release(); }
-}
-
-/**
- * A seeded entry records its spec as an absolute path into the copy it was seeded in (`<copy>/seed/store/...`), and
- * the seed checks that spec against this copy's store. Rewrite those specs to the new copy, so the copy reads as
- * its own and a later check does not take every built-in for damaged.
- *
- * The inventory is read the way the loader reads it. An unreadable file stops the write, as it stops the loader.
- * Bytes the loader would call corrupt are left exactly as they are, so the seed's repair quarantines them byte for
- * byte. Only a spec that is a strict descendant of the source copy changes: compared after normalizing, under either
- * spelling of the config folder (its protected alias or its physical path), without following any link below it.
- */
-function rebaseCopiedManifest(path: string, from: string, to: string): void {
-  // Read it as the loader does, a regular file checked after a nonblocking open, and never through a link. A link
-  // or a non-regular file is not read and is left exactly as copied, for the seed's repair to handle.
-  if (process.platform === "win32" && !lstatSync(path, { throwIfNoEntry: false })?.isFile()) return;
-  let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ELOOP") return;
-    throw error;
-  }
-  let bytes: Buffer | undefined;
-  try { if (fstatSync(fd).isFile()) bytes = readFileSync(fd); }
-  finally { closeSync(fd); }
-  if (!bytes) return;
-  let manifest: ReturnType<typeof parseExtensionsManifestBytes>;
-  try { manifest = parseExtensionsManifestBytes(bytes, path); }
-  catch (error) {
-    if (error instanceof CorruptExtensionsManifestError) return;
-    throw error;
-  }
-  const config = resolve(globalConfigDir());
-  const physical = realpathSync.native(config);
-  const tail = relative(config, from);
-  const sources = [...new Set([from, join(physical, tail)])];
-  let changed = false;
-  const extensions = manifest.extensions.map(entry => {
-    if (typeof entry.spec !== "string" || !isAbsolute(entry.spec)) return entry;
-    const rest = sources.map(source => descendantPart(source, entry.spec as string)).find(part => part !== undefined);
-    // A spec that reaches its target through a link inside the copy (a local extension linked in from elsewhere)
-    // keeps its spelling: its target is not part of the copy.
-    if (rest === undefined || throughLink(from, rest)) return entry;
-    changed = true;
-    return { ...entry, spec: join(to, rest) };
-  });
-  if (!changed) return;
-  const pending = `${path}.${randomBytes(8).toString("hex")}`;
-  writeFileSync(pending, `${JSON.stringify({ ...manifest, extensions }, null, 2)}\n`, { flag: "wx", mode: lstatSync(path).mode & 0o777 });
-  renameSync(pending, path);
-}
-
-/** The part of `path` below `root` when `path` is a strict descendant of it after normalizing (no `..` escape),
- *  compared case-insensitively on Windows. No link is followed: a spec reaching outside through a link below the
- *  copy is spelled outside it and is left as it is. */
-function descendantPart(root: string, path: string): string | undefined {
-  const fold = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
-  const rel = relative(fold(resolve(root)), fold(resolve(path)));
-  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
-  // Keep the spec's own spelling below the root.
-  return resolve(path).slice(resolve(path).length - rel.length);
-}
-
-/** Whether a path below `root` passes through a link, or a part of it is missing, read without following links. */
-function throughLink(root: string, rest: string): boolean {
-  let at = root;
-  for (const part of rest.split(sep).filter(Boolean)) {
-    at = join(at, part);
-    const stat = lstatSync(at, { throwIfNoEntry: false });
-    if (!stat || stat.isSymbolicLink()) return true;
-  }
-  return false;
 }
 
 /** Refuse connector mutations from a Windows process whose loaded generation has been replaced. */

@@ -41,12 +41,13 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv, privateUserHome } from "@cotal-ai/smoke-kit";
 import { peerCredentials } from "@cotal-ai/seat";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { recordMesh, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
+privateUserHome();
 
 if (process.platform !== "linux") skipSuite(`daemon-connect smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();

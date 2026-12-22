@@ -1,5 +1,35 @@
 # @cotal-ai/cli
 
+## 0.219.1
+
+### Patch Changes
+
+- d794ac6: Make full backups work while plugin channels are switched on. They include the plugin history and its delivery checkpoint. Registry-only backups are refused unless both switch records read as off, and restoring plugin history remains unsupported.
+- d794ac6: Let `history clear` and `clean history` run while plugin channels are switched on. They purge ordinary chat and keep plugin channel history.
+- d794ac6: Let `history limit` change limits while plugin channels are switched on. The limits of plugin channel posts stay as they are, and reading limits in that state is refused by name.
+- d794ac6: Say why a restore is refused over plugin channels. This covers a backup carrying plugin history, on a space with authentication a preserved store with plugin channels switched on, and a restored store whose server record is on or whose client record is not absent or off. All answer `UNSUPPORTED`. This includes a full restore that was accepted before: one whose restored server record is not on while its client record is on, malformed or deleted is now refused, with reason `plugin-channels-restore-artifact`. `@cotal-ai/core` now exports `readPluginChannelRouteProjection`.
+- d794ac6: Let `space delete` remove a space while plugin channels are switched on. It deletes the plugin channel history with the other streams, and in static mode an unreadable plugin channel record now refuses with its cause.
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+  - @cotal-ai/core@0.219.1
+  - @cotal-ai/owner-session@0.219.1
+  - @cotal-ai/workspace@0.219.1
+  - @cotal-ai/seat@0.219.1
+
+## 0.219.0
+
+### Patch Changes
+
+- 075b33c: `cotal watch`, `cotal console` and `cotal clean history` on a user-auth space now report a refused, signed-out or unanswered view exchange as a classified refusal (`AUTH_REQUIRED`, `PERMISSION_DENIED` or `DEPENDENCY_UNAVAILABLE`) and exit 2. An exchange that answers 5xx is the dependency outage it is, never a permission denial, so a failed user-auth service is not reported as the service refusing the caller. The exit code changes from 1 to 2. `watch --json` now carries the refusal in its stream's `error` record under its code, ahead of its `end` record, instead of an uncoded `OPERATION_FAILED` record with exit 5. Without `--json`, stderr shows the standard failure report with the same sentence, its code and the space, in place of the single `✗` line. Nothing is purged or observed when the view is refused. The commands mint their views through the throwing form of the exchange, so a refusal leaves through the command kernel; the web dashboard keeps the exiting helper and its current behavior, and `down --preserve-state` is unchanged in this release. `watch` records the refusal code in telemetry and a service refusal keeps its fixed diagnostic; the console and `clean history` are hidden commands, which arm no telemetry, so they record nothing.
+- Updated dependencies [36573cf]
+- Updated dependencies [8a68caf]
+- Updated dependencies [1f58e59]
+- Updated dependencies [1e6a93f]
+  - @cotal-ai/core@0.219.0
+  - @cotal-ai/workspace@0.219.0
+  - @cotal-ai/owner-session@0.219.0
+  - @cotal-ai/seat@0.219.0
+
 ## 0.218.0
 
 ### Patch Changes

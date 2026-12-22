@@ -5,12 +5,13 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EpEnvelopeError, mintLifecycleUid, newIdentity, type RemoteManagerAdminAuthorizationRequest } from "@cotal-ai/core";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { workspaceSecretStore } from "@cotal-ai/workspace";
 import { cotalAuthProvider } from "../src/provider.js";
 import { fetchIdpJwt, saveIdpSession } from "../src/login.js";
 import { pinManagerAuthorityRoute } from "../src/manager-authority-route.js";
 import { withIdpSessionDir } from "../src/session-context.js";
+privateUserHome();
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;

@@ -27,6 +27,8 @@ import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { startAuthService, type AuthServiceHandle } from "../src/service-host.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { checks } from "./_service-custody-fixture.js";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const baseline = process.argv.includes("--baseline"), second = process.argv.includes("--second"), cli = process.argv.includes("--cli"), c = checks(), rid = () => randomBytes(16).toString("hex");
 const ancestryRefusals = process.argv.length === 2 || process.argv.includes("--ancestry-refusals");

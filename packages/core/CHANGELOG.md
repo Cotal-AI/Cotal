@@ -1,5 +1,22 @@
 # @cotal-ai/core
 
+## 0.219.1
+
+### Patch Changes
+
+- d794ac6: Make full backups work while plugin channels are switched on. They include the plugin history and its delivery checkpoint. Registry-only backups are refused unless both switch records read as off, and restoring plugin history remains unsupported.
+- d794ac6: Say why a restore is refused over plugin channels. This covers a backup carrying plugin history, on a space with authentication a preserved store with plugin channels switched on, and a restored store whose server record is on or whose client record is not absent or off. All answer `UNSUPPORTED`. This includes a full restore that was accepted before: one whose restored server record is not on while its client record is on, malformed or deleted is now refused, with reason `plugin-channels-restore-artifact`. `@cotal-ai/core` now exports `readPluginChannelRouteProjection`.
+
+## 0.219.0
+
+### Minor Changes
+
+- 36573cf: Auth readers now accept enabled plugin channel records while maintenance commands keep refusing them with a typed error. The first release containing this change is the minimum release an auth server must run before any space is switched on.
+
+### Patch Changes
+
+- 1f58e59: Advisory lock acquisition now refuses a dangling symbolic link at the lock or reclaim path immediately instead of waiting forever.
+
 ## 0.218.0
 
 ### Patch Changes

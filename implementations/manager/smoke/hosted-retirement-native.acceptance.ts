@@ -211,8 +211,9 @@ import {
 import { registerRemoteManagerAuthority } from "../src/remote-register.js";
 import { managerClusterArtifacts } from "../src/manager-service-contract.js";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../auth/src/lifecycle-registry.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
 import { approveDevice } from "../../auth/smoke/_device-approval.js";
+privateUserHome();
 
 const self = process.argv[1]!;
 const participantHome = mkdtempSync(join(tmpdir(), "cotal-registered-manager-home-"));

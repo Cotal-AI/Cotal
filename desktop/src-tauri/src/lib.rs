@@ -169,6 +169,9 @@ pub enum DesktopRequest {
     },
     #[serde(rename = "agent-app-sign-in")]
     AgentAppSignIn { name: String },
+    /// Cancels a waiting service sign-in by the attempt the service named on its first progress frame.
+    #[serde(rename = "agent-app-sign-in-cancel")]
+    AgentAppSignInCancel { attempt: String },
     #[serde(rename = "agent-app-setup")]
     AgentAppSetup {
         name: String,
@@ -247,6 +250,7 @@ impl DesktopRequest {
             Self::AgentApps { .. } => "agent-apps",
             Self::AgentAppInstall { .. } => "agent-app-install",
             Self::AgentAppSignIn { .. } => "agent-app-sign-in",
+            Self::AgentAppSignInCancel { .. } => "agent-app-sign-in-cancel",
             Self::AgentAppSetup { .. } => "agent-app-setup",
             Self::RepairPlan { .. } => "repair-plan",
             Self::RepairApply { .. } => "repair-apply",
@@ -326,6 +330,12 @@ impl DesktopRequest {
         }
         if let Self::AgentAppSetup { space: Some(space), .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
+        }
+        // Only the attempt form the service mints: 22 characters of A-Z, a-z, 0-9, `_` or `-`.
+        if let Self::AgentAppSignInCancel { attempt } = self {
+            if attempt.len() != 22 || !attempt.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+                return Err("Invalid sign-in attempt.".into());
+            }
         }
         if let Self::AgentAppInstall { name, replace: Some(replace) } = self {
             if name != "codex" || !replace {
@@ -541,6 +551,13 @@ mod tests {
             assert_eq!(DesktopRequest::AgentAppInstall { name: name.into(), replace: None }.validate().is_ok(), valid, "{name}");
             assert_eq!(DesktopRequest::AgentAppSignIn { name: name.into() }.validate().is_ok(), valid, "{name}");
         }
+        // A cancel names only the attempt form the service mints, and waits at least as long as the bridge's 90 s.
+        for (attempt, valid) in [("aaaaaaaaaaaaaaaaaaaaaa", true), ("A0_-zZ9aaaaaaaaaaaaaaa", true), (&"a".repeat(21)[..], false), (&"a".repeat(23)[..], false),
+            ("aaaaaaaaaaaaaaaaaaaaa.", false), ("aaaaaaaaaaaaaaaaaaaaa é", false), ("", false)] {
+            assert_eq!(DesktopRequest::AgentAppSignInCancel { attempt: attempt.into() }.validate().is_ok(), valid, "{attempt}");
+        }
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-app-sign-in-cancel","attempt":"aaaaaaaaaaaaaaaaaaaaaa","name":"claude"}"#).is_err());
+        assert!(DesktopRequest::AgentAppSignInCancel { attempt: "a".repeat(22) }.timeout_seconds() >= 90);
         for (space, idp, valid) in [
             ("team", "https://example.com/api/auth", true),
             ("a b", "https://example.com", false),

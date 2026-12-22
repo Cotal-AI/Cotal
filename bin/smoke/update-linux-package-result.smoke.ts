@@ -18,8 +18,9 @@
  *  R2  RED: each `reconcile` case reads its expected word through reconcileRun;
  *  R3  RED: each `attribution` case reads its expected word, run and newest run through attributeStart;
  *  R4  RED: each reading gives exactly its outcome, error code and exit: installed 0, up to date 0, newer available on a check 0,
- *      refused opted-out, held or unresolved 2, a failure that changed nothing 5, anything unproven 3, an administrator's refusal
- *      PERMISSION_DENIED 2; every row's error code is compared exactly, an absent one included;
+ *      refused opted-out, held or unresolved 2, a failure that changed nothing 5 (a run that recorded its own end before stage
+ *      install, lock-wait or stopped, included, and a check that did says it couldn't check), anything unproven 3, an
+ *      administrator's refusal PERMISSION_DENIED 2; every row's error code is compared exactly, an absent one included;
  *  R5  RED: the entry's sentences for the reading words it uses, its refusal sentences and its refusal remedy equal the shared
  *      cases' `sentences`, `failureSentences`, `refusalSentences` and `refusalRemedies`, word for word;
  *  R6  RED: every well-formed run file with `changed: maybe` is unknown, exit 3, whatever its outcome word;
@@ -65,7 +66,7 @@ import { emitSentinel } from "@cotal-ai/smoke-kit";
 
 const repo = resolve(import.meta.dirname, "../..");
 const EXPECTED_CELLS = 12;
-const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 75, reconcile: 9, attribution: 15 };
+const EXPECTED_KINDS: Readonly<Record<string, number>> = { parse: 87, reconcile: 9, attribution: 15 };
 let passed = 0, failed = 0, unreached = 0;
 const cell = (name: string, ok: boolean): void => { if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`); } };
 const notReached = (name: string, why: string): void => { unreached++; console.log(`  NOT REACHED ${name}: ${why}`); };
@@ -158,13 +159,19 @@ function resultRows(fixture: Fixture): readonly { readonly label: string; readon
     { label: "unreadable", reading: { reading: "unreadable" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "unconfirmed", reading: { reading: "unconfirmed" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
     { label: "administrator_refused", reading: { reading: "administrator-refused" }, outcome: "refused", code: "PERMISSION_DENIED", exit: 2 },
+    // A run that recorded its own end before stage install reads as its record: failed, exit 5. A check that did says only that it
+    // couldn't check. A run that never recorded its end stays unknown.
+    { label: "failed_lock_wait", ...own("parse: failed lock-wait at the lock"), outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "failed_stopped", ...own("parse: failed stopped at download"), outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "failed_stopped_check", ...own("parse: failed lock-wait on a check"), outcome: "failed", code: "OPERATION_FAILED", exit: 5 },
+    { label: "unended_waiting", reading: { reading: "unproven" }, outcome: "unknown", code: "OPERATION_UNKNOWN", exit: 3 },
   ];
 }
 
 /** The pairs R5 compares: the entry's sentence and the shared cases' sentence, for each reading word the entry uses. */
 function sentencePairs(fixture: Fixture, reading: ReadingModule): readonly [string | null | undefined, string | null | undefined][] {
   const words = ["ready", "current", "available", "unconfirmed"];
-  const failures = ["signature", "network", "metadata", "install", "busy", "unsupported"];
+  const failures = ["signature", "network", "metadata", "install", "busy", "unsupported", "lock-wait", "stopped"];
   const refusals = ["opted-out", "held", "unresolved", "administrator-refused"];
   const remedies = ["administrator-refused"];
   return [

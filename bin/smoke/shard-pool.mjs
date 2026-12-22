@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { reapSmokeBrokers, reportReaped } from "./reap-smoke-brokers.mjs";
 import { reapRunCustodians, reportCustodians } from "./reap-seat-custodians.mjs";
 import { hasPostTallyAssertions, parseSentinel } from "./sentinel.mjs";
+import { realUserCotalDir, snapshotUserFolder, userFolderChanges } from "./user-folder-guard.mjs";
 import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 const COHORT = new Map([
@@ -58,6 +59,7 @@ function spawnWithState(bin, args, state) {
 
 export async function runPool(commands, { jobs, runMarker, indices, onStart, keepGoing = false }) {
   const root = mkdtempSync(join(tmpdir(), "csp-"));
+  const userFolder = realUserCotalDir();
   // Corepack otherwise changes its cache when HOME/XDG_CACHE_HOME changes for a suite.
   const corepackHome = process.env.COREPACK_HOME ?? join(
     process.env.XDG_CACHE_HOME ?? process.env.LOCALAPPDATA ?? join(homedir(), ".cache"), "node/corepack",
@@ -112,6 +114,7 @@ export async function runPool(commands, { jobs, runMarker, indices, onStart, kee
     state.TMP = state.TEMP = state.TMPDIR;
     const [bin, ...args] = cmd.split(/\s+/);
     const start = performance.now();
+    const userFolderBefore = snapshotUserFolder(userFolder);
     onStart(cmd);
     console.log(`[pool] start ${cmd}`);
     // Suppress pnpm's own progress rows, which the legacy sentinel reader could count as cells.
@@ -144,7 +147,10 @@ export async function runPool(commands, { jobs, runMarker, indices, onStart, kee
         const sentinel = parseSentinel(out);
         r.cells = sentinel?.cells ?? 0;
         r.skipped = sentinel?.kind === "skipped" ? sentinel.reason : undefined;
-        const reason = r.status !== 0 ? `exit ${r.status}` : !sentinel ? "no sentinel" : hasPostTallyAssertions(out) ? "assertion results after final tally" : sentinel.kind !== "skipped" && sentinel.cells === 0 ? "zero cells" : undefined;
+        // Pooled suites overlap, so a write fails every suite that was running when it happened.
+        const wrote = userFolderChanges(userFolderBefore, snapshotUserFolder(userFolder));
+        const reason = wrote.length > 0 ? `the real user folder changed while it ran: ${wrote.join(", ")}`
+          : r.status !== 0 ? `exit ${r.status}` : !sentinel ? "no sentinel" : hasPostTallyAssertions(out) ? "assertion results after final tally" : sentinel.kind !== "skipped" && sentinel.cells === 0 ? "zero cells" : undefined;
         if (!r.stopped && reason) fail({ cmd, reason, status: r.status || 1 });
         if (r.stopped) r.status = r.status || 1;
         // Reap and record attributable leaks before sweeping the remaining process group.
