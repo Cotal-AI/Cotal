@@ -318,7 +318,7 @@ const listed: { home: string; count: number; after?: { at: number; act: () => vo
 };
 syncBuiltinESMExports();
 const root = mkdtempSync(join(tmpdir(), "lost-home-"));
-const runtime = mkdtempSync("/tmp/cotal-rt-");
+const runtime = mkdtempSync(join(tmpdir(), "cotal-rt-"));
 const home = join(root, "daemon");
 const receipt = join(home, "service-unit.json");
 const native = lostHomeNativeFixture(root, home, join(root, "home"));
@@ -329,7 +329,7 @@ const args = (op: string) => [cli, "daemon", op, "--daemon-home", home];
 function call(op: string, ...flags: string[]) {
   const child = spawnSync(process.execPath, [...args(op), "--json", ...flags], { env, cwd: root, encoding: "utf8", timeout: 20_000 });
   assert.ok(child.stdout, child.stderr || child.error?.message);
-  return JSON.parse(child.stdout) as { result?: { state?: string; recovered?: boolean; pid?: number; startedAt?: string }; error?: { code: string; message?: string; remedy?: string; cause?: { code: string } } };
+  return JSON.parse(child.stdout) as { result?: { state?: string; alreadyInstalled?: boolean; recovered?: boolean; pid?: number; startedAt?: string }; error?: { code: string; message?: string; remedy?: string; cause?: { code: string } } };
 }
 
 function desktop(request: Record<string, unknown>) {
@@ -566,6 +566,35 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
       assert.ok(existsSync(join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName)), "the default unit is written");
       assert.ok(readdirSync(join(defaultHome, "service-node")).length > 0, "the default install retains its Node");
       const afterInstall = readFileSync(native.calls, "utf8").length;
+      const recordedModes = () => {
+        const describe = (reply: ReturnType<typeof call>) => reply.error ? `${reply.error.code}: ${reply.error.message}`
+          : `${reply.result?.state}${reply.result?.alreadyInstalled ? " (already installed)" : ""}`;
+        const dry = callDefault("install", "--dry-run"), dryMode = `0${modeOf(defaultHome)}`;
+        const real = callDefault("install"), realMode = `0${modeOf(defaultHome)}`;
+        return `dry run ${describe(dry)}, mode ${dryMode}; real install ${describe(real)}, mode ${realMode}`;
+      };
+      const recorded755 = "dry run would-install (already installed), mode 0755; real install installed (already installed), mode 0700";
+      const recorded700 = "dry run would-install (already installed), mode 0700; real install installed (already installed), mode 0700";
+      {
+        chmodSync(defaultHome, 0o755);
+        const at755 = recordedModes(), at700 = recordedModes();
+        const line = `ROW recorded default home | 0755: ${at755} | 0700 control: ${at700}`;
+        console.log(`  ${line}`);
+        assert.equal(line, `ROW recorded default home | 0755: ${recorded755} | 0700 control: ${recorded700}`);
+      }
+      {
+        const receipt = readFileSync(defaultReceipt);
+        chmodSync(defaultHome, 0o755);
+        writeFileSync(defaultReceipt, "not a service record\n");
+        const invalid = recordedModes();
+        assert.equal(readFileSync(defaultReceipt, "utf8"), "not a service record\n");
+        writeFileSync(defaultReceipt, receipt);
+        const intact = recordedModes();
+        const line = `ROW recorded default home at 0755 | invalid record: ${invalid} | intact control: ${intact}`;
+        console.log(`  ${line}`);
+        const refused = "CONFLICT: Cotal couldn't read its background service record., mode 0755";
+        assert.equal(line, `ROW recorded default home at 0755 | invalid record: dry run ${refused}; real install ${refused} | intact control: ${recorded755}`);
+      }
       const reset = (withState: boolean) => {
         rmSync(defaultHome, { recursive: true });
         mkdirSync(defaultHome, { mode: 0o755 });
