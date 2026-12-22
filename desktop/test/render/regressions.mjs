@@ -145,6 +145,6 @@ export function regressionCases() {
       assert.equal(await page.locator('#space option[value="acme-team"]').evaluate(el => el.disabled), true, 'native picker must disable connected spaces instead of relying on hidden');
     } },
   ];
-  assert.equal(cases.length, 11);
+  assert.equal(cases.length, 12);
   return cases;
 }
