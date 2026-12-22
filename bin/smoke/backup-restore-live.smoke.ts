@@ -2559,9 +2559,17 @@ async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
     const preserved = readMaintenanceJournal(root);
     assert.ok(preserved?.state === "ready");
     const before = await preservedSequences(stack, false);
+    // The registry-only backup this command refuses to publish: the control's manifest around the
+    // full backup's registry snapshot, which has the same file name.
+    const registryOnly = join(root, `${name}-registry-only`);
+    cpSync(control.dir, registryOnly, { recursive: true });
+    const record = artifact.manifest.streams.find((row) => row.stream === `KV_${channelBucket(space)}`)!;
+    cpSync(join(artifact.dir, record.snapshot), join(registryOnly, record.snapshot));
+    writeFileSync(join(registryOnly, "manifest.json"), JSON.stringify({ ...control.manifest, streams: [record],
+      files: control.manifest.files.map((row) => row.path === record.snapshot ? artifact.manifest.files.find((file) => file.path === record.snapshot)! : row) }));
     let refusedRestores = 0;
-    for (const flags of [[], ["--only", "registry"]]) {
-      refused("plugin-channels-restore-artifact", objection, "backup", "restore", artifact.dir, ...flags);
+    for (const [dir, ...flags] of [[artifact.dir], [artifact.dir, "--only", "registry"], [registryOnly]] as [string, ...string[]][]) {
+      refused("plugin-channels-restore-artifact", objection, "backup", "restore", dir, ...flags);
       const after = readMaintenanceJournal(root);
       assert.ok(after?.state === "ready");
       assert.deepEqual(after.source, preserved.source, "the preserved store is back");
@@ -2569,8 +2577,8 @@ async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
     }
     assert.deepEqual(await preservedSequences(stack, false), before, "no stream of the destination was written");
     const controlRestored = restored(control.dir, "--only", "registry");
-    assert.deepEqual([control.streams.length, refusedRestores, Object.keys(before).length, controlRestored], [1, 2, 12, 1]);
-    console.log(`plugin switch records ${mode} ${name}: registry backup refused, off control backed up=1; restores refused=2, streams compared unchanged=12, off control restored=1`);
+    assert.deepEqual([control.streams.length, refusedRestores, Object.keys(before).length, controlRestored], [1, 3, 12, 1]);
+    console.log(`plugin switch records ${mode} ${name}: registry backup refused, off control backed up=1; restores refused=3, streams compared unchanged=12, off control restored=1`);
   };
   // The check both commands share, on a login that holds the server record read and not the client one.
   const refusedRead = async (authority: SpaceAuth) => {
