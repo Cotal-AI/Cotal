@@ -16,8 +16,9 @@ type PluginSwitchObjection = { readonly record: string } | { readonly refusedRea
 /** Undefined when the server record is not enabled and the channel registry's client record is absent
  *  or off. Epochs are not compared. The client record is absent only when the broker answers that the
  *  key holds no message: a missing registry stream, or any other failed read of it, is never taken as
- *  off. The server record is read as {@link pluginHistoryState} reads it, where a missing records
- *  store counts as off. */
+ *  off. The server record is read as {@link pluginHistoryState} reads it: with the records store
+ *  missing and no other objection, this check reads it as off, and `backup create` then refuses on
+ *  its inventory check before anything is published. */
 export async function pluginSwitchObjection(nc: NatsConnection, space: string): Promise<PluginSwitchObjection | undefined> {
   if (await pluginHistoryState(nc, space, { acceptEnabled: true }) === "enabled") return { record: "the server record says plugin channels are on" };
   try {
