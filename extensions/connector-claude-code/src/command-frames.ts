@@ -55,7 +55,23 @@ export interface ModCompaction { attemptId: string; phase: "started" | "complete
 
 /** The first line of a reader connection. `mod` is the connector version the reader was built
  *  from; `claude` is the version of the Claude Code session it runs in. */
-export interface ModHello { op: "hello"; mod: string; claude: string }
+export interface ModHello { op: "hello"; mod: string; claude: string; session?: string }
+
+export interface ReloadInventory { digest: string; count: number }
+export interface ModReloadArm {
+  op: "reload-arm";
+  id: RequestId;
+  session: string;
+  command: "reload-plugins";
+  args: "";
+  before: ReloadInventory;
+}
+export interface ModReloadHandoff extends Omit<ModReloadArm, "op"> {
+  op: "reload-handoff";
+  outcome: "applied" | "uncertain";
+  after?: ReloadInventory;
+  changed?: boolean;
+}
 
 export interface ModCommand { name: string; description?: string; argumentHint?: string }
 
@@ -112,7 +128,7 @@ export type ModAnswer =
   | { id: RequestId; op: "lost" }
   | { id: RequestId; op: "error"; reason: string };
 
-export type ModFrame = ModHello | ModAnswer;
+export type ModFrame = ModHello | ModReloadArm | ModReloadHandoff | ModAnswer;
 
 /** The longest line the mod side sends, in UTF-8 bytes. A list answer is the largest frame. */
 export const MAX_LINE_BYTES = 1024 * 1024;
@@ -139,6 +155,7 @@ const MAX_OUTPUT = 65536;
 const STREAM_KEY = /^stream:[0-9A-Za-z-]{1,64}:[1-9][0-9]{0,5}$/;
 const MAX_DELTAS = 256;
 const ATTEMPT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const INVENTORY = /^[0-9a-f]{8}$/;
 
 type Fields = Record<string, unknown>;
 
@@ -244,9 +261,23 @@ function policy(f: Fields): void {
 /** One check per `op`; each refuses a frame of that op that breaks a rule. */
 const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
   hello(f) {
-    only(f, ["op", "mod", "claude"]);
+    only(f, ["op", "mod", "claude", "session"]);
     matches(f.mod, VERSION, "mod");
     matches(f.claude, VERSION, "claude");
+    if (Object.hasOwn(f, "session")) matches(f.session, SESSION, "session");
+  },
+  "reload-arm"(f) {
+    only(f, ["op", "id", "session", "command", "args", "before"]);
+    reloadBase(f);
+  },
+  "reload-handoff"(f) {
+    only(f, ["op", "id", "session", "command", "args", "before", "outcome", "after", "changed"]);
+    reloadBase(f);
+    oneOf(f.outcome, ["applied", "uncertain"], "outcome");
+    if (f.outcome === "applied") {
+      inventory(f.after, "after");
+      if (typeof f.changed !== "boolean") refuse("changed is not a boolean");
+    } else if (Object.hasOwn(f, "after") || Object.hasOwn(f, "changed")) refuse("an uncertain handoff carries an after inventory");
   },
   list(f) {
     only(f, ["id", "op", "commands"]);
@@ -385,6 +416,22 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     text(f.reason, "reason", 1, MAX_REASON);
   },
 };
+
+function inventory(value: unknown, field: string): void {
+  if (!isFields(value)) refuse(`${field} is not an inventory`);
+  only(value, ["digest", "count"]);
+  matches(value.digest, INVENTORY, `${field}.digest`);
+  if (!Number.isSafeInteger(value.count) || (value.count as number) < 0 || (value.count as number) > MAX_COMMANDS)
+    refuse(`${field}.count is not a command count`);
+}
+
+function reloadBase(f: Fields): void {
+  matches(f.id, ID, "id");
+  matches(f.session, SESSION, "session");
+  if (f.command !== "reload-plugins") refuse("command is not reload-plugins");
+  if (f.args !== "") refuse("args is not empty");
+  inventory(f.before, "before");
+}
 
 /** Read one line the mod side sent. Throws on anything that is not a valid hello or answer. */
 export function parseModFrame(line: string): ModFrame {

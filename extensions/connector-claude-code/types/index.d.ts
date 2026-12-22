@@ -10,10 +10,39 @@ export type Hold = {
   task?: string;
 };
 
+export type ReloadInventory = { digest: string; count: number };
+export type Reload =
+  | {
+      v: 1;
+      phase: "running";
+      session: string;
+      id: string;
+      route: string;
+      command: "reload-plugins";
+      args: "";
+      before: ReloadInventory;
+      at: number;
+    }
+  | {
+      v: 1;
+      phase: "handoff";
+      session: string;
+      id: string;
+      route: string;
+      command: "reload-plugins";
+      args: "";
+      before: ReloadInventory;
+      at: number;
+      claim: string;
+      after?: ReloadInventory;
+      changed?: boolean;
+    };
+
 declare module 'claude-code' {
   interface PluginState {
     cotal: {
       hold: Hold;
+      reload: { pending?: Reload };
     };
   }
 }
