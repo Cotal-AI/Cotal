@@ -63,6 +63,7 @@ import { pluginChannelStateResolver } from "../src/callout-authority.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import { interactiveRootCredential, RENEWAL_WINDOW_MS } from "../src/root-renewal.js";
+import { appendRenewalIntent, parseRenewalAuditList, pendingRenewalIntents, renewalIntent, rootRenewalAuditKey } from "../src/root-renewal-audit.js";
 import { checkChatPinRotation } from "./root-rotation-pin.cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -254,7 +255,7 @@ try {
     return { actor, uid, root: await plane!.mintConnectCredential({ owner: OWNER, actor, lifecycleUid: uid }) };
   };
   const renewalAudit = async (l: Life): Promise<unknown[]> => {
-    const key = `${lifecycleHeadKey(OWNER, l.actor)}.${l.uid}`;
+    const key = rootRenewalAuditKey({ owner: OWNER, actor: l.actor, lifecycleUid: l.uid });
     const entry = await registryStores(reg).recordsKv.get(key);
     if (!entry || entry.operation !== "PUT") return [];
     const value: unknown = JSON.parse(new TextDecoder().decode(entry.value));
@@ -386,7 +387,7 @@ try {
   await cell("R7 an unreadable renewal audit refuses with the head unmoved", async () => {
     const l = await interactiveLife("renewbadaudit");
     await setRootExpiry(l, Date.now() - 1);
-    const key = `${lifecycleHeadKey(OWNER, l.actor)}.${l.uid}`;
+    const key = rootRenewalAuditKey({ owner: OWNER, actor: l.actor, lifecycleUid: l.uid });
     await registryStores(reg).recordsKv.put(key, enc(JSON.stringify({ not: "a list" })));
     const before = await head(l), root = await rootRows(l), gate = await authKv.get(`gate.${l.uid}`);
     const result = await outcome(() => renewal(l));
@@ -399,7 +400,7 @@ try {
   await cell("R8 an oversized real renewal audit refuses with the old root usable", async () => {
     const l = await interactiveLife("renewoversize");
     await setRootExpiry(l, Date.now() + 24 * 60 * 60 * 1000);
-    const key = `${lifecycleHeadKey(OWNER, l.actor)}.${l.uid}`;
+    const key = rootRenewalAuditKey({ owner: OWNER, actor: l.actor, lifecycleUid: l.uid });
     const maxPayload = authorityNc.info?.max_payload;
     if (!maxPayload) throw new Error("the fixture connection carries no max_payload");
     await registryStores(reg).recordsKv.put(key, enc(JSON.stringify(["x".repeat(maxPayload - 4096)])));
@@ -409,6 +410,43 @@ try {
     check("R8.2 oversized-audit refusal leaves the head and gate unchanged", (await head(l)).revision === before.revision
       && (await authKv.get(`gate.${l.uid}`))?.revision === gate?.revision);
     check("R8.3 the standing old root still connects after the size refusal", await tryConnect(await bearer(l, l.root)) === "connected");
+  });
+
+  await cell("R9 renewal audit recovery distinguishes committed, undecided and superseded-unknown", async () => {
+    const committed = await interactiveLife("recovercommitted");
+    await setRootExpiry(committed, Date.now() + 24 * 60 * 60 * 1000);
+    const h0 = await head(committed), candidate = await stageRoot(committed);
+    const intent = renewalIntent({ owner: OWNER, actor: committed.actor, lifecycleUid: committed.uid,
+      oldCredentialId: committed.root, newCredentialId: candidate, reason: "renewal-with-life-remaining", headRevision: h0.revision, at: Date.now() });
+    await appendRenewalIntent(reg, committed, intent);
+    await headRotateCurrentRootCredential(kvLifecycleTransport(registryStores(reg).recordsKv, authKv), {
+      owner: OWNER, actor: committed.actor, lifecycleUid: committed.uid, from: committed.root,
+      credentialId: candidate, headRevision: h0.revision,
+    });
+    const released = await renewal({ ...committed, root: candidate });
+    const committedAudit = await renewalAudit(committed);
+    check("R9.1 a head-moved unfinished intent is cleaned up before the fresh replacement is released", released === candidate
+      && (await stateOf(committed, committed.root)) === "revoked" && (committedAudit.at(-1) as { outcome?: string }).outcome === "committed", committedAudit);
+
+    const undecided = await interactiveLife("recoverundecided");
+    await setRootExpiry(undecided, Date.now() + 24 * 60 * 60 * 1000);
+    const uh = await head(undecided), uc = await stageRoot(undecided);
+    const ui = renewalIntent({ owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid,
+      oldCredentialId: undecided.root, newCredentialId: uc, reason: "renewal-with-life-remaining", headRevision: uh.revision, at: Date.now() });
+    await appendRenewalIntent(reg, undecided, ui);
+    const refused = await outcome(() => interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg, serialize: async (_o, _a, run) => run() }, {
+      owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid, managerInstance: "smoke",
+    }, false));
+    const undecidedList = await renewalAudit(undecided);
+    check("R9.2 a pinned old head leaves the candidate and intent undecided and releases nothing", refused === "unavailable"
+      && await stateOf(undecided, uc) === "active" && pendingRenewalIntents(undecidedList, undecided).length === 1, undecidedList);
+    const beforeRepeat = JSON.stringify({ list: undecidedList, rows: await rootRows(undecided) });
+    await outcome(() => interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg, serialize: async (_o, _a, run) => run() }, {
+      owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid, managerInstance: "smoke",
+    }, false));
+    check("R9.3 repeating undecided recovery is idempotent", JSON.stringify({ list: await renewalAudit(undecided), rows: await rootRows(undecided) }) === beforeRepeat);
+    check("R9.4 the audit list parser accepts the real retained list", parseRenewalAuditList(undecidedList,
+      rootRenewalAuditKey({ owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid })).length === undecidedList.length);
   });
 
   await cell("T1 a reissue writes one fresh active root row and CASes the head before it returns", async () => {

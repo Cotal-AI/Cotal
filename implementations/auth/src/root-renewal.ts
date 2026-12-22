@@ -130,7 +130,9 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
       });
     } catch (error) {
       if (intent && error instanceof EpEnvelopeError && error.code === "conflict") {
-        await appendRenewalOutcome(deps.barrierRegistry, args, intent, "lost");
+        const state = await reconcileRenewalAudit(deps.barrierRegistry, args);
+        if (state === "undecided")
+          throw new EpEnvelopeError("unavailable", `root renewal for "${args.owner}/${args.actor}" lost while another intent remains undecided; no root is released`);
         return ensureRootCredential(deps.mintRegistry, args, deps.repair);
       }
       throw error;

@@ -27,7 +27,7 @@ export interface RootRenewalAuditEntry {
   reason: RootRenewalReason;
   headRevision: number;
   at: number;
-  outcome?: "committed" | "lost" | "superseded-unknown";
+  outcome?: "committed" | "superseded-unknown";
 }
 
 interface Target { owner: string; actor: string; lifecycleUid: string }
@@ -39,9 +39,9 @@ interface RenewalAuditStore {
   maxPayload(): number | undefined;
 }
 const MAX_APPEND_ATTEMPTS = 4;
-const keyOf = (t: Target): string => `${lifecycleHeadKey(t.owner, t.actor)}.${t.lifecycleUid}`;
+export const rootRenewalAuditKey = (t: Target): string => `${lifecycleHeadKey(t.owner, t.actor)}.${t.lifecycleUid}`;
 
-function parseList(value: unknown, key: string): unknown[] {
+export function parseRenewalAuditList(value: unknown, key: string): unknown[] {
   if (!Array.isArray(value))
     throw new EpEnvelopeError("failed-precondition", `the root-renewal audit ${key} is not a JSON list; renewal writes nothing`);
   return value;
@@ -68,10 +68,12 @@ function fits(store: RenewalAuditStore, value: unknown, streamLimit: number): bo
 }
 
 async function appendStore(store: RenewalAuditStore, target: Target, entry: RootRenewalAuditEntry, reserve?: RootRenewalAuditEntry): Promise<void> {
-  const key = keyOf(target), limit = await store.limit();
+  const key = rootRenewalAuditKey(target), limit = await store.limit();
   for (let attempt = 0; attempt < MAX_APPEND_ATTEMPTS; attempt++) {
     const current = await store.read();
-    const next = [...(current === undefined ? [] : parseList(current.value, key)), entry];
+    const list = current === undefined ? [] : parseRenewalAuditList(current.value, key);
+    if (list.some(existing => JSON.stringify(existing) === JSON.stringify(entry))) return;
+    const next = [...list, entry];
     if (!fits(store, reserve === undefined ? next : [...next, reserve], limit))
       throw new EpEnvelopeError("failed-precondition", `the root-renewal audit ${key} would exceed the records store write limit; renewal writes nothing`);
     try {
@@ -87,7 +89,7 @@ async function appendStore(store: RenewalAuditStore, target: Target, entry: Root
 
 function registryAuditStore(reg: LifecycleRegistry, target: Target): RenewalAuditStore {
   const { jsm, recordsKv, space } = registryStores(reg);
-  const key = keyOf(target);
+  const key = rootRenewalAuditKey(target);
   return {
     read: () => readRecordLeader(jsm, space, key),
     create: async value => { await createRecordEntry(recordsKv, key, value); },
@@ -106,26 +108,26 @@ export function renewalIntent(target: Target & { oldCredentialId: string; newCre
   };
 }
 
-export function renewalOutcome(intent: RootRenewalAuditEntry, outcome: "committed" | "lost" | "superseded-unknown", at: number): RootRenewalAuditEntry {
+export function renewalOutcome(intent: RootRenewalAuditEntry, outcome: "committed" | "superseded-unknown", at: number): RootRenewalAuditEntry {
   return { ...intent, phase: "outcome", at, outcome };
 }
 
 export async function appendRenewalIntent(reg: LifecycleRegistry, target: Target, intent: RootRenewalAuditEntry): Promise<void> {
-  await appendStore(registryAuditStore(reg, target), target, intent, renewalOutcome(intent, "committed", intent.at));
+  await appendStore(registryAuditStore(reg, target), target, intent, renewalOutcome(intent, "superseded-unknown", intent.at));
 }
 
-export async function appendRenewalOutcome(reg: LifecycleRegistry, target: Target, intent: RootRenewalAuditEntry, outcome: "committed" | "lost" | "superseded-unknown"): Promise<void> {
+export async function appendRenewalOutcome(reg: LifecycleRegistry, target: Target, intent: RootRenewalAuditEntry, outcome: "committed" | "superseded-unknown"): Promise<void> {
   await appendStore(registryAuditStore(reg, target), target, renewalOutcome(intent, outcome, Date.now()));
 }
 
-function ownPending(value: unknown, target: Target): RootRenewalAuditEntry[] {
-  const list = parseList(value, keyOf(target));
+export function pendingRenewalIntents(value: unknown, target: Target): RootRenewalAuditEntry[] {
+  const list = parseRenewalAuditList(value, rootRenewalAuditKey(target));
   const outcomes = new Set(list.flatMap((entry): string[] => {
     if (typeof entry !== "object" || entry === null) return [];
     const row = entry as Partial<RootRenewalAuditEntry>;
     return row.v === 1 && row.kind === "root-renewal" && row.phase === "outcome" && row.owner === target.owner
       && row.actor === target.actor && row.lifecycleUid === target.lifecycleUid && typeof row.correlationId === "string"
-      && (row.outcome === "committed" || row.outcome === "lost" || row.outcome === "superseded-unknown") ? [row.correlationId] : [];
+      && (row.outcome === "committed" || row.outcome === "superseded-unknown") ? [row.correlationId] : [];
   }));
   return list.flatMap((entry): RootRenewalAuditEntry[] => {
     if (typeof entry !== "object" || entry === null) return [];
@@ -136,11 +138,10 @@ function ownPending(value: unknown, target: Target): RootRenewalAuditEntry[] {
 
 /** Reconcile only this implementation's unfinished intents; unrecognised list entries stay untouched. */
 export async function reconcileRenewalAudit(reg: LifecycleRegistry, target: Target): Promise<"clear" | "undecided"> {
-  const { jsm, space } = registryStores(reg), key = keyOf(target);
+  const { jsm, space } = registryStores(reg), key = rootRenewalAuditKey(target);
   const current = await readRecordLeader(jsm, space, key);
   if (current === undefined) return "clear";
-  const list = parseList(current.value, key), pending = ownPending(list, target);
-  if (pending.length > 1) return "undecided";
+  const list = parseRenewalAuditList(current.value, key), pending = pendingRenewalIntents(list, target);
   for (const intent of pending) {
     const head = await readLifecycleHeadForOperation(reg, target.owner, target.actor);
     if (head?.mapping.lifecycleUid === target.lifecycleUid && head.mapping.currentCredentialId === intent.newCredentialId) {
@@ -161,6 +162,6 @@ export async function reconcileRenewalAudit(reg: LifecycleRegistry, target: Targ
 
 /** Read the audit key before any interactive root is released. Unreadable is never absence. */
 export async function renewalAuditPending(reg: LifecycleRegistry, target: Target): Promise<boolean> {
-  const { jsm, space } = registryStores(reg), current = await readRecordLeader(jsm, space, keyOf(target));
-  return current === undefined ? false : ownPending(current.value, target).length > 0;
+  const { jsm, space } = registryStores(reg), current = await readRecordLeader(jsm, space, rootRenewalAuditKey(target));
+  return current === undefined ? false : pendingRenewalIntents(current.value, target).length > 0;
 }
