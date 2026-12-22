@@ -186,16 +186,18 @@ async function recordAdmission(registry: LifecycleRegistry, space: string, i: Na
   await recordConnection(registryStores(registry).authKv, { space, token: i.token, connection: i.connection, exp: i.exp });
 }
 
-export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
-  const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry),
-    readRouting = () => pluginChannelStateResolver(deps.recordsJsm, space, refuse)(space);
-  const fileArm = ledgerAuthorizeConnect(dir, links, readRouting);
-  // A chat principal (its alias is in the chat row space) is checked by the chat arm: its active
-  // row, its parent pin and its holder index. Every other principal by the grant-file arm.
-  const connectArm = async (t: ValidatedUserToken): Promise<void> => {
+function authorizeCalloutConnect(deps: CalloutAuthorityDeps, links: LinkReader): (t: ValidatedUserToken) => Promise<void> {
+  const { space, dir, chat, refuse } = deps;
+  const fileArm = ledgerAuthorizeConnect(dir, links, () => pluginChannelStateResolver(deps.recordsJsm, space, refuse)(space));
+  return async (t) => {
     if (chat.isChatPrincipal(t.owner, t.act.actor)) await chat.authorizeConnect(t);
     else await fileArm(t);
   };
+}
+
+export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
+  const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry),
+    connectArm = authorizeCalloutConnect(deps, links), fileArm = ledgerAuthorizeConnect(dir, links, () => pluginChannelStateResolver(deps.recordsJsm, space, refuse)(space));
   // The callout's issuance evidence: create-only natkey row, then the connect authority re-read
   // in the same stream before the minted JWT may leave. For a chat session this re-read is the
   // post-sign fence: its own head and root credential, its parent pin and its holder index.
