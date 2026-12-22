@@ -228,6 +228,18 @@
  *  next app change admitted; with the caller still present, the same stalled download reports the installer time limit. COUNT
  *      installer_download_lost_caller outcome=OPERATION_FAILED stopped=1 curl_gone=1 on_time=1 next_ok=1 control_ok=1
  *  Each download cell adds one check, bringing the Linux total from 261 to 271.
+ *  Five Linux spawn cells run the shipped requests in separate processes with a lowered descriptor limit and no fixture
+ *  error listener. Four exhaust descriptors at the named spawn and release descriptors in the control. The fifth removes
+ *  curl after PATH lookup but before spawn; its control keeps curl in place.
+ *  The status reader rejects, and the same status failure in an app listing reads as unknown. If the shell cannot start,
+ *  the installer reaps its already-started download and the request reports an operation failure. If curl cannot start,
+ *  the request refuses before starting a shell.
+ *      COUNT spawn_emfile_sign_in error=EMFILE survived=1 control=signed-in
+ *      COUNT spawn_emfile_status error=status-did-not-run reading=auth-unknown survived=1 control=in
+ *      COUNT spawn_emfile_shell error=OPERATION_FAILED curl_gone=1 survived=1 control=installed
+ *      COUNT spawn_emfile_curl error=DEPENDENCY_UNAVAILABLE shell_started=0 survived=1 control=installed
+ *      COUNT spawn_enoent_curl error=DEPENDENCY_UNAVAILABLE shell_started=0 survived=1 control=installed
+ *  Each spawn cell adds one check, bringing the Linux total from 271 to 276.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
