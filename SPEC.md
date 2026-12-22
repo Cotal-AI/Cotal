@@ -1703,7 +1703,9 @@ not active at that UID, when the current root row is revoked, or when the issuan
 open. It MUST append an entry to the space's audit record before the head moves, and MUST refuse
 the exchange when that entry cannot be written. A rotation on renewal confers no authority the
 grant row does not carry. A managed agent's root and a service endpoint's root are not rotated by
-this rule.
+this rule. In a policy-enabled space, if the active head names a revoked root, only §15.5 may
+authorize a replacement. The renewal rule MUST NOT rotate that root, regardless of its remaining
+lifetime.
 
 **Connection records.** Before it answers, the callout records every connection it admits in user
 mode, whether or not the space is policy-enabled, as one create-only **connection record**, the key
