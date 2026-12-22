@@ -16,6 +16,7 @@
  *           issues none. The credential it presented is probed: one read succeeds, two other requests are refused.
  *  D2:      the same three space states through `ensureDelivery` and through `cotal up`.
  *  D3:      a record that cannot be read stops each of the three with a named reason and leaves the file's bytes.
+ *  D4:      `remintDaemonCreds` takes two exact `record` shapes and refuses any other before it reads the store.
  *
  * NOT covered here (3b): the membership feed's conn-B PASSIVE source re-read on an incidental reconnect.
  * This exercises the EXPLICIT reload path for both components + the packaged doctor binary.
@@ -302,6 +303,58 @@ async function renewalCells(): Promise<void> {
     readable.row?.ok === true && !readFileSync(path).equals(bytes), readable.row);
 }
 
+/** A refused call reads nothing from the store, so it has no signer to mint with. */
+async function recordShapeCells(): Promise<void> {
+  const b = await startBroker("d-shape");
+  const relay = await recordingRelay(b.port);
+  const root = await stageRoot(b.auth);
+  const dir = spaceMaterialDir(root, b.space);
+  writeFileSync(join(dir, DELIVERY_CREDS_KIND), await mintCreds(b.auth, newIdentity(), "delivery"), { mode: 0o600 });
+  writeFileSync(join(dir, "membership-rw.creds"), await mintCreds(b.auth, newIdentity(), "membership-rw"), { mode: 0o600 });
+  const base = workspaceSecretStore(root);
+  let gets = 0, puts = 0;
+  const store: SecretStore = {
+    get: (key) => { gets++; return base.get(key); },
+    create: (key, value) => base.create(key, value),
+    delete: (key) => base.delete(key),
+    put: (key, value) => { puts++; return base.put(key, value); },
+  };
+  const call = async (record: unknown) => {
+    gets = 0;
+    puts = 0;
+    const mark = relay.seen.length;
+    const results = await remintDaemonCreds(root, b.space, store, record as Parameters<typeof remintDaemonCreds>[3]);
+    return { results, gets, puts, connections: relay.seen.length - mark };
+  };
+  type Outcome = Awaited<ReturnType<typeof call>>;
+  const refused = (o: Outcome) => o.results.length === 2 && o.gets === 0 && o.puts === 0 && o.connections === 0 &&
+    o.results.every((r) => !r.ok && /record must be exactly/.test(r.error ?? ""));
+  const unread = { recordUnread: true };
+  const broker = { servers: relay.servers, tls: false };
+  const cases = [
+    { name: "recordUnread false", bad: [{ recordUnread: false }], control: unread, connections: 0 },
+    { name: "recordUnread inherited", bad: [Object.create(unread)], control: unread, connections: 0 },
+    { name: "recordUnread not a boolean", bad: [{ recordUnread: "true" }, { recordUnread: 1 }], control: unread, connections: 0 },
+    {
+      name: "both shapes, extra keys or no shape",
+      bad: [{ ...unread, ...broker }, { ...unread, extra: 1 }, { ...broker, extra: 1 }, { ...broker, tls: "false" },
+        { servers: broker.servers }, Object.create(broker), {}, undefined],
+      control: broker,
+      connections: 1,
+    },
+  ];
+  for (const { name, bad, control, connections } of cases) {
+    const outcomes: Outcome[] = [];
+    for (const record of bad) outcomes.push(await call(record));
+    check(`D4 record shape, ${name}: ${bad.length} refused for both files with 0 store reads, 0 writes and 0 connections`,
+      outcomes.every(refused), outcomes);
+    const accepted = await call(control);
+    check(`D4 record shape, ${name}, control: the exact shape re-signs 2 files over ${connections} connections`,
+      accepted.results.length === 2 && accepted.results.every((r) => r.ok) && accepted.gets > 0 &&
+      accepted.puts === 2 && accepted.connections === connections, accepted);
+  }
+}
+
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 async function launcherCells(): Promise<void> {
@@ -497,6 +550,7 @@ try {
   check("`cotal doctor auth --fix` does NOT erase the refusal to green (still exit 5)", dFix.code === 5, `code=${dFix.code} ${dFix.out.slice(-250)}`);
 
   await renewalCells();
+  await recordShapeCells();
   await launcherCells();
   await upCells();
 
