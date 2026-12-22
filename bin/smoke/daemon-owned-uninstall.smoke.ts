@@ -49,7 +49,7 @@ import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
-const EXPECTED_CHECKS = 20;
+const EXPECTED_CHECKS = 21;
 let checks = 0;
 function pass(line: string): void { checks++; console.log(line); }
 
@@ -131,21 +131,31 @@ for (const flag of ["--dry-run", "--yes"]) {
     assert.equal(call("install").result?.state, "installed");
     const unit = join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName), unitBytes = readFileSync(unit);
     const parked = "service-startup-recovery.json", receipt = "service-unit.json";
-    renameSync(join(home, receipt), join(home, parked));
+    const dryRun = flag === "--dry-run", linked = `${home} is a symbolic link, not a daemon folder; nothing was changed`;
+    const inPlace = call("stop", "--dry-run");
+    assert.equal(inPlace.result?.state, "would-stop", inPlace.error?.message);
     renameSync(home, folder);
     symlinkSync(folder, home);
+    if (dryRun) {
+      const stop = call("stop", "--dry-run"), uninstall = call("uninstall", "--dry-run");
+      assert.equal(stop.result?.state, "would-stop", stop.error?.message);
+      assert.equal(uninstall.error?.code, "CONFLICT");
+      assert.equal(uninstall.error?.message, linked);
+      pass(`ROW linked home with its record | stop --dry-run: ${stop.result.state} | uninstall --dry-run: ${uninstall.error.code}: ${uninstall.error.message} | the same folder in place, stop --dry-run: ${inPlace.result.state}`);
+    }
+    renameSync(join(folder, receipt), join(folder, parked));
     const contents = () => ({ mode: lstatSync(folder).mode, entries: readdirSync(folder).sort(), parked: readFileSync(join(folder, parked), "utf8") });
     const before = contents(), calls = readFileSync(native.calls, "utf8");
     const refused = call("uninstall", flag);
     assert.equal(refused.error?.code, "CONFLICT");
-    assert.equal(refused.error?.message, `${home} is a symbolic link, not a daemon folder; nothing was changed`);
+    assert.equal(refused.error?.message, linked);
     assert.equal(readFileSync(native.calls, "utf8"), calls, "no native call was recorded");
     assert.deepEqual(contents(), before);
     assert.equal(readlinkSync(home), folder);
     assert.deepEqual(readFileSync(unit), unitBytes);
     unlinkSync(home);
     renameSync(folder, home);
-    const control = call("uninstall", flag), dryRun = flag === "--dry-run";
+    const control = call("uninstall", flag);
     assert.equal(control.result?.state, dryRun ? "would-remove" : "removed", control.error?.message);
     assert.equal(existsSync(join(home, parked)), false);
     if (dryRun) assert.equal(readFileSync(join(home, receipt), "utf8"), before.parked);
