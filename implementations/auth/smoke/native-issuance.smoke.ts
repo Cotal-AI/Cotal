@@ -119,7 +119,7 @@ try {
   const key = await generateSigningKey();
   const issuer = createUserTokenIssuer({ issuer: ISS, key });
   let holdListing: Promise<void> | undefined, listingEntered: (() => void) | undefined;
-  let beforeListingFinalize: (() => Promise<void>) | undefined, listingFinalized = 0;
+  let afterListingFinalize: (() => Promise<void>) | undefined, listingFinalized = 0;
   let cleanupDroppedListing: (() => Promise<void>) | undefined;
   const issueListing: typeof plane.issueListing = async (args) => {
     const answer = await plane!.issueListing(args);
@@ -129,8 +129,17 @@ try {
     cleanupDroppedListing = () => answer.finalize(false);
     return { permissions: answer.permissions, finalize: async (release) => {
       listingFinalized++;
-      if (release) await beforeListingFinalize?.();
       await answer.finalize(release);
+      if (release) await afterListingFinalize?.();
+    } };
+  };
+  let endpointRevoked = false, endpointRecheckCalls = 0;
+  const resolveEndpointCaller: typeof plane.resolveEndpointCaller = async (token) => {
+    const resolved = await plane!.resolveEndpointCaller(token);
+    return { ...resolved, recheck: async () => {
+      endpointRecheckCalls++;
+      await resolved.recheck?.();
+      if (endpointRevoked) throw new Error("fixture endpoint caller authority was revoked");
     } };
   };
   const base = {
@@ -139,7 +148,7 @@ try {
     dataAccount, space, token: { key: issuer.localKeySet(), issuer: ISS },
     authorizeActor: plane.authorizeConnect,
     permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), async () => {}, plane.verifySession,
-      plane.issueUserCaller, plane.resolveEndpointCaller, issueListing, plane.resolvePluginChannelState),
+      plane.issueUserCaller, resolveEndpointCaller, issueListing, plane.resolvePluginChannelState),
     log: (line: string) => { logs.push(line); },
   };
   let threw = "";
@@ -375,23 +384,64 @@ try {
   check("C2 deadline control: without the hold the connect is admitted and finalizes once", deadlineControl.status === "connected" && listingFinalized === 1, deadlineControl);
 
   await setRouting(4, false);
-  beforeListingFinalize = () => setRouting(4, true);
-  const duringCommit = await attemptMint(mintRaceBearer);
-  console.log(`  C2 routing change during deferred commit: ${duringCommit.status}`);
-  check("C2 a routing change during the deferred commit refuses the connection", duringCommit.status === "denied" && duringCommit.reason.includes(ROUTING_CHANGED), duringCommit);
-  beforeListingFinalize = undefined; listingFinalized = 0;
-  const duringCommitControl = await attemptMint(mintRaceBearer);
-  check("C2 commit control: stable routing admits and finalizes once", duringCommitControl.status === "connected" && listingFinalized === 1, duringCommitControl);
+  const commitConnId = `commit${mintLifecycleUid()}`, commitToken = listingAcceptedToken(commitConnId, mintRaceToken.exp);
+  afterListingFinalize = () => setRouting(4, true);
+  const duringCommit = await attemptMint(mintRaceBearer, commitConnId);
+  const committedRow = await readAcceptedRow(setup.nc, space, commitToken).then(row => row, (error: unknown) => error);
+  console.log(`  C2 routing change during deferred commit: ${duringCommit.status}; accepted row: ${committedRow instanceof Error ? "absent" : "present"}`);
+  check("C2 a routing change during the deferred commit refuses after leaving its live accepted row",
+    duringCommit.status === "denied" && duringCommit.reason.includes(ROUTING_CHANGED) && !(committedRow instanceof Error), duringCommit);
+  afterListingFinalize = undefined; listingFinalized = 0;
+  const heldRetry = await attemptMint(mintRaceBearer, commitConnId);
+  check("C2 same-connId retry while changed routing holds is refused with no JWT", heldRetry.status === "denied" && heldRetry.handedOut === 0, heldRetry);
+  await setRouting(4, false);
+  const restoredRetry = await attemptMint(mintRaceBearer, commitConnId);
+  const restoredRow = await readAcceptedRow(setup.nc, space, commitToken);
+  check("C2 same-connId retry after routing is restored releases on the committed generation",
+    restoredRetry.status === "connected" && restoredRetry.handedOut === 1 && !(committedRow instanceof Error) && restoredRow.generation === committedRow.generation,
+    { restoredRetry, committedRow, restoredRow });
+
+  await setRouting(5, false); endpointRevoked = false; endpointRecheckCalls = 0;
+  const endpointConnId = `endpoint${mintLifecycleUid()}`;
+  afterListingFinalize = async () => { endpointRevoked = true; };
+  const endpointDuringCommit = await attemptMint(mintRaceBearer, endpointConnId);
+  const endpointRetry = await attemptMint(mintRaceBearer, endpointConnId);
+  console.log(`  C2 endpoint revocation during deferred commit: ${endpointDuringCommit.status}; retry: ${endpointRetry.status}; checks: ${endpointRecheckCalls}`);
+  check("C2 endpoint-caller revocation during commit refuses it and the same-connId retry",
+    endpointDuringCommit.status === "denied" && endpointDuringCommit.reason.includes("endpoint caller authority was revoked")
+      && endpointRetry.status === "denied" && endpointRetry.handedOut === 0 && endpointRecheckCalls >= 3,
+    { endpointDuringCommit, endpointRetry, endpointRecheckCalls });
+  afterListingFinalize = undefined; endpointRevoked = false; endpointRecheckCalls = 0;
+
+  const expiryRace = await grant("expiry_race"), expiryBearer = await issuer.issue({ owner: OWNER, space, actor: "expiry_race", scope: ["spawn"],
+    lifecycleUid: expiryRace.uid, credentialId: expiryRace.credid, ttlSec: 2 });
+  const expiryToken = await validateUserToken(expiryBearer, { key: issuer.localKeySet(), issuer: ISS, audience: space });
+  afterListingFinalize = async () => { await wait(Math.max(0, expiryToken.exp * 1000 - Date.now() + 50)); };
+  const expiredDuringCommit = await attemptMint(expiryBearer);
+  console.log(`  C2 expiry during deferred commit: ${expiredDuringCommit.status}`);
+  check("C2 expiry during the deferred commit refuses the connection", expiredDuringCommit.status === "denied"
+    && expiredDuringCommit.reason.includes("authority expired before response release"), expiredDuringCommit);
+  afterListingFinalize = undefined;
+
+  await setRouting(6, false);
+  const labelRace = await grant("label_race", ["spawn", "tags"]);
+  const labelBearer = await issuer.issue({ owner: OWNER, space, actor: "label_race", scope: ["spawn", "tags"],
+    lifecycleUid: labelRace.uid, credentialId: labelRace.credid });
+  afterListingFinalize = () => setRouting(6, true);
+  const labelDuringCommit = await attemptMint(labelBearer);
+  check("C2 label-caller beforeRelease path repeats the routing check after commit",
+    labelDuringCommit.status === "denied" && labelDuringCommit.reason.includes(ROUTING_CHANGED), labelDuringCommit);
+  afterListingFinalize = undefined;
 
   const serviceBearer = () => issuer.issueServiceAccess({ witness: serviceWitness, expiresAt: Math.floor(Date.now() / 1000) + 45 });
-  await setRouting(5, false);
-  serviceTransition = () => setRouting(6, true); assignmentReads = 0;
+  await setRouting(7, false);
+  serviceTransition = () => setRouting(8, true); assignmentReads = 0;
   const serviceEpoch = await attemptMint(await serviceBearer());
   check("C3 service arm, epoch raised: the connect is refused after writing one unreleased issuance row, and names the changed state",
     serviceEpoch.status === "denied" && serviceEpoch.handedOut === 0 && serviceEpoch.rows.length === 1 && serviceEpoch.reason.includes(ROUTING_CHANGED), serviceEpoch);
   await control("C3 service arm, epoch raised", await serviceBearer());
-  await setRouting(7, true);
-  serviceTransition = () => setRouting(7, false); assignmentReads = 0;
+  await setRouting(9, true);
+  serviceTransition = () => setRouting(9, false); assignmentReads = 0;
   const serviceEnabled = await attemptMint(await serviceBearer());
   check("C3 service arm, enabled flipped: the connect is refused after writing one unreleased issuance row, and names the changed state",
     serviceEnabled.status === "denied" && serviceEnabled.handedOut === 0 && serviceEnabled.rows.length === 1 && serviceEnabled.reason.includes(ROUTING_CHANGED), serviceEnabled);
@@ -401,10 +451,10 @@ try {
   const readFailed = await attemptMint(mintRaceBearer);
   check("C4 failed second read: the connect is refused after writing one unreleased issuance row, and names the routing-state read",
     readFailed.status === "denied" && readFailed.handedOut === 0 && readFailed.rows.length === 1 && readFailed.reason.includes(ROUTING_READ_FAILED), readFailed);
-  await setRouting(8, false);
+  await setRouting(10, false);
   await control("C4 failed second read", mintRaceBearer);
-  check("C5 every refused connect handed its caller no credential and all sixteen connects were counted",
-    totals.admitted === 8 && totals.refused === 8 && totals.handedOut === 8, totals);
+  check("C5 every refused connect handed its caller no credential and all twenty-three connects were counted",
+    totals.admitted === 9 && totals.refused === 14 && totals.handedOut === 9, totals);
   console.log(JSON.stringify({ mintCheck: totals }));
   hook = undefined; userTransition = undefined; serviceTransition = undefined;
   // ---- N4: refused write and foreign-uid collision both deny ----
