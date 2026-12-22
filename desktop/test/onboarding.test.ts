@@ -238,6 +238,9 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       const statusErrorDetail = () => { const detail = options.statusErrorDetail?.(); return detail ? { detail } : {}; };
       const held = options.serviceControl?.(r);
       const serviceControl = held instanceof Promise ? await held : held;
+      if ((r.op === "agent-stop" || r.op === "agent-terminal") && serviceControl?.error) {
+        return { v: 1, event: "result", ok: false, error: serviceControl.error as Frame["error"] } satisfies Frame;
+      }
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
       if (r.op === "update-policy") { if (options.policyPending) await new Promise(() => {}); if (options.policyHold) await new Promise<void>(resolve => { releasePolicy = resolve; }); if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
@@ -4682,6 +4685,45 @@ test("a space whose agent host exited at start twice in a row says so on its row
       assert.equal(row.querySelector("small")?.textContent, text, `${exitsInARow} exits in a row`);
       assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), buttons);
       assert.doesNotMatch(row.textContent ?? "", /code 1|Manager|restarts/, "the service's own words stay off the row");
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("F–G: an access observation changes only its space row and the two action refusals", async () => {
+  const reason = "space-access-unconfirmed";
+  const rowText = "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.";
+  const actionText = "Cotal couldn't confirm this computer's access to this space, so it can't open or stop this agent from here. The agent keeps running.";
+  const connectors = [{ agent: "codex", state: "available" }];
+  for (const kind of ["refused", "timeout", "answering"] as const) {
+    const account = { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [
+      { space: "team", desired: true, observed: kind === "answering" ? "connected" : "starting",
+        ...(kind === "answering" ? {} : { lastRefusal: kind === "refused" ? reason : "Manager is not answering" }) },
+      { space: "other", desired: true, observed: "connected" },
+    ] };
+    const managers = [{ space: "team", instanceId: "team-instance", state: kind === "answering" ? "answering" : "starting", connectors, hostingIntent: true, restarts: 0,
+      ...(kind === "refused" ? { accessObservation: reason, observedAt: "2020-01-01T00:00:00Z" } : {}) },
+      { space: "other", instanceId: "other-instance", state: "answering", connectors, hostingIntent: true, restarts: 0 }];
+    const agents = [{ space: "team", state: "read", agents: [{ name: "writer", lifecycleUid: "fixture-seat", application: "codex", cwd: "/work", startedAt: "2026-12-01T00:00:00Z", state: "running" }] }];
+    const a = await app({ installed: true, count: 2, homeStatus: { state: "ready", version: "test", account, managers, agents, agentTerminal: true },
+      serviceControl: request => request.op === "agent-stop" || request.op === "agent-terminal" ? { error: kind === "refused"
+        ? { code: "TARGET_UNAVAILABLE", native: { code: "SPACE_ACCESS_UNCONFIRMED" }, message: actionText }
+        : { code: "TARGET_UNAVAILABLE", message: "The Manager for this local agent is not answering." } } : undefined });
+    try {
+      const team = a.doc.querySelector('#connected-spaces [data-space="team"]')!;
+      const other = a.doc.querySelector('#connected-spaces [data-space="other"]')!;
+      assert.match(other.textContent!, /Working/);
+      assert.equal(a.node("sidebar-status-word").textContent, kind === "answering" ? "Working" : "Reconnecting");
+      if (kind === "answering") continue;
+      assert.equal(team.querySelector("small")?.textContent, kind === "refused" ? rowText : "Starting this space. Cotal keeps trying by itself.");
+      assert.deepEqual([...team.querySelectorAll("button")].map(button => button.textContent), ["Remove"]);
+      await a.click("view-running");
+      for (const op of ["agent-terminal", "agent-stop"]) {
+        a.doc.querySelector<HTMLButtonElement>(`#running-agents [data-op="${op}"]`)!.click();
+        await a.push();
+        const text = a.node("running-message").textContent!;
+        if (kind === "refused") assert.equal(text, actionText);
+        else assert.match(text, /TARGET_UNAVAILABLE\s+The Manager for this local agent is not answering\./);
+      }
     } finally { a.dom.window.close(); }
   }
 });

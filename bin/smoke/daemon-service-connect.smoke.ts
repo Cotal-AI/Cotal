@@ -489,6 +489,7 @@ let idpOrigin = "";
 const accountOnly = process.argv.includes("--account-only");
 const startupFailureRepro = process.argv.includes("--account-manager-failure-repro");
 const liveProbeRepro = process.argv.includes("--account-manager-live-probe-repro");
+const accessProbe = process.argv.includes("--account-manager-access-refusal");
 const startupCause = process.argv.find(arg => arg.startsWith("--startup-cause="))?.split("=")[1] ?? "connector-setup-failed";
 const prerequisite = process.argv.find(arg => arg.startsWith("--startup-prerequisite="))?.split("=")[1];
 if (process.argv.includes("--account-custody-repro")) {
@@ -545,6 +546,7 @@ let catalogAuthorityRequests = 0;
 let catalogManagerStarts = 0;
 let tokenGate: ((res: ServerResponse) => Promise<void>) | undefined;
 let exchangeGate: ((view: unknown, res: ServerResponse) => Promise<boolean>) | undefined;
+let accessExchange: "refused" | "unavailable" | "timeout" | "untyped-429" | "typed-429" | undefined;
 const exchangeReads: Array<{ view: unknown; managerInstanceId: unknown }> = [];
 let unsupportedComputerReads = 0;
 let custodyOldFails = false;
@@ -681,6 +683,17 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const request = JSON.parse(Buffer.concat(chunks).toString()) as { view?: unknown; managerInstanceId?: unknown };
       exchangeReads.push({ view: request.view, managerInstanceId: request.managerInstanceId });
       if (await exchangeGate?.(request.view, res)) return;
+      if (accessProbe && request.view === "manager-caller") {
+        if (accessExchange === "timeout") { await new Promise(resolve => res.once("close", resolve)); return; }
+        if (accessExchange) {
+          const status = accessExchange === "refused" ? 401 : accessExchange === "unavailable" ? 503 : 429;
+          res.writeHead(status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "private fixture exchange diagnostic", ...(accessExchange === "typed-429"
+            ? { code: "RATE_LIMITED", retryAfterSeconds: 2, limit: "actor" } : {}) }));
+          return;
+        }
+        chunks.splice(0, chunks.length, Buffer.from(JSON.stringify({ ...request, ttlSec: 10 })));
+      }
     }
     if (Buffer.concat(chunks).toString().includes('"renewStandingBundle"')) standingRenewals++;
     const answer = await fetch(`${catalogTarget}${req.url.slice(`/space/${catalogSpace}`.length)}`, { method: req.method, headers: { "content-type": "application/json" }, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}) });
@@ -3119,7 +3132,8 @@ process.stdin.once('data', () => {
          }));
          return rows.filter(row => row !== undefined);
        };
-       const startDaemon = async (managedHome = explicitHome) => {
+      let accessLog = "";
+      const startDaemon = async (managedHome = explicitHome) => {
         const socket = managedHome ? daemonPathsFor(managedHome, env).socket : paths.socket;
         // A mode that pins PATH in the unit runs the daemon with that PATH, as the native service does,
         // so an application installed into a directory only the terminal has stays unseen until setup refreshes it.
@@ -3134,9 +3148,9 @@ process.stdin.once('data', () => {
          let child = realManagerUnits ? launchReal() : launch();
         let errors = "";
         const attach = () => {
-          child.stdout.on("data", chunk => { if (process.argv.includes("--rollback-busy-repro")) console.log("RB DAEMON STDOUT", String(chunk)); });
+          child.stdout.on("data", chunk => { if (accessProbe) accessLog += String(chunk); if (process.argv.includes("--rollback-busy-repro")) console.log("RB DAEMON STDOUT", String(chunk)); });
           errors = "";
-          child.stderr.on("data", chunk => { errors = (errors + String(chunk)).slice(-4000); if (upgrading) console.log("owned daemon", String(chunk)); });
+          child.stderr.on("data", chunk => { if (accessProbe) accessLog += String(chunk); errors = (errors + String(chunk)).slice(-4000); if (upgrading) console.log("owned daemon", String(chunk)); });
           child.once("exit", code => {
             if (process.argv.includes("--rollback-busy-repro") && code !== 0 && errors.includes("restart the daemon with the restored CLI")) {
               check("RB simulated supervisor restarts only after single recovery clears journal", recoveryRestarts++ === 0 && JSON.parse(readFileSync(join(home, "update-recovery.json"), "utf8")) === null);
@@ -4994,6 +5008,78 @@ process.stdin.once('data', () => {
               check("S0b CLI JSON exposes the same real inventory", inventoryJson.doc.result?.agents?.some((row: any) => row.space === ON && row.state === "read" && row.agents.length === count), inventoryJson);
               const inventoryText = await plainCommand("status");
               check("S0c CLI text names real seat and folder", inventoryText.code === 0 && inventoryText.out.includes("shutdown_seat_0") && inventoryText.out.includes(participant), inventoryText);
+              if (accessProbe) {
+                const lifecycleUid = inventory.agents[0].lifecycleUid;
+                assert.equal(typeof lifecycleUid, "string");
+                const request = { space: ON, lifecycleUid };
+                const refresh = async () => resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 25_000));
+                const row = (status: Record<string, any>) => status.account?.spaces?.find((item: any) => item.space === ON);
+                const waiting = "space-access-unconfirmed";
+                const action = "Cotal couldn't confirm this computer's access to this space, so it can't open or stop this agent from here. The agent keeps running.";
+                const baseline = await refresh();
+                assert.equal(baseline.state, "answering");
+                assert.equal(row(await observed())?.observed, "connected");
+                accessLog = "";
+                accessExchange = "refused";
+                accountRevision++;
+                await waitAccount(s => row(s)?.lastRefusal === waiting
+                  && s.managers?.some((item: any) => item.space === ON && item.accessObservation === waiting), "A account reconciliation reports the access observation");
+                for (let attempt = 0; attempt < 2; attempt++) {
+                  await sleep(5_100);
+                  const again = await refresh();
+                  assert.equal(again.pid, baseline.pid);
+                  assert.equal(again.accessObservation, waiting);
+                  assert.equal(again.state, "starting");
+                }
+                check("A refusal logged once without a startup failure", accessLog.split("\n").filter(line => line.includes("could not confirm this computer's access")).length === 1
+                  && !accessLog.includes(`the Manager for ${ON} did not start`));
+                const exchanges = exchangeReads.length;
+                for (const op of ["agent-terminal", "agent-stop"] as const) {
+                  const result = await exchangeDesktopRequest({ paths }, { ...request, op });
+                  assert.ok(!result.ok);
+                  assert.equal(result.error.message, action);
+                  assert.ok("native" in result.error);
+                  assert.deepEqual(result.error.native, { code: "SPACE_ACCESS_UNCONFIRMED" });
+                }
+                check("E both actions refuse before an exchange and the seat stays running", exchangeReads.length === exchanges
+                  && (await observed()).agents?.some((item: any) => item.space === ON && item.agents?.some((agent: any) => agent.lifecycleUid === lifecycleUid && agent.state === "running")));
+                accessExchange = undefined;
+                await sleep(5_100);
+                const recovered = await refresh();
+                check("C fresh access confirms the same Manager", recovered.state === "answering" && recovered.accessObservation === undefined && recovered.pid === baseline.pid);
+                await waitAccount(s => row(s)?.observed === "connected" && row(s)?.lastRefusal === undefined, "C account row reconnects");
+
+                accessExchange = "unavailable";
+                const unavailable = await refresh();
+                check("B 503 preserves ordinary starting", unavailable.state === "starting" && unavailable.accessObservation === undefined && unavailable.pid === baseline.pid);
+                accessExchange = "refused";
+                await sleep(5_100);
+                assert.equal((await refresh()).accessObservation, waiting);
+                accessExchange = "timeout";
+                await sleep(5_100);
+                const silent = await refresh();
+                check("D deadline clears the earlier access observation", silent.state === "starting" && silent.accessObservation === undefined && silent.pid === baseline.pid);
+                accessExchange = undefined;
+                await sleep(5_100);
+                assert.equal((await refresh()).state, "answering");
+                accessExchange = "typed-429";
+                const limited = await refresh();
+                check("H typed rate limit preserves the previous observation", limited.state === "answering" && limited.accessObservation === undefined);
+                accessExchange = "untyped-429";
+                await sleep(5_100);
+                const throttled = await refresh();
+                check("H untyped rate limit reports unconfirmed access", throttled.state === "starting" && throttled.accessObservation === waiting && throttled.pid === baseline.pid);
+                await waitAccount(s => row(s)?.lastRefusal === waiting, "H account row shows the access reason");
+                accessExchange = undefined;
+                await sleep(5_100);
+                const afterThrottle = await refresh();
+                check("H fresh access clears the untyped rate limit", afterThrottle.state === "answering" && afterThrottle.accessObservation === undefined && afterThrottle.pid === baseline.pid);
+                const terminal = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-terminal" });
+                check("E control permits terminal selection while answering", terminal.ok && "result" in terminal && "argv" in terminal.result);
+                const stopped = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-stop" });
+                check("E control permits Stop while answering", stopped.ok);
+                return;
+              }
               if (process.argv.includes("--desktop-agent-attach-probe")) {
                 const lifecycleUid = inventory.agents[0].lifecycleUid;
                 assert.equal(typeof lifecycleUid, "string");
