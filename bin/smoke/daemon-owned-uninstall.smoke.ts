@@ -3,8 +3,9 @@
  * Predicted new checks with the recording Linux supervisor (<home> is the private default daemon home):
  * ROW uninstall dry run | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | absent home: would-remove
  * ROW real uninstall | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | files: unchanged | intact home: removed | native calls: stop and disable
- * ROW linked home with its record | 17 subcommands, 21 invocations: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | in place, stop --dry-run: would-stop | stop --yes: stopped, disabled and marked
+ * ROW linked home with its record | 17 subcommands, 21 invocations: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: install=directory-read, setup=directory-read, others=none | linked folder: unchanged | in place, stop --dry-run: would-stop | stop --yes: stopped, disabled and marked
  * The linked row drives the shipped CLI, including bridge service, status and setup requests, and checks the folder after each call.
+ * CLI install and setup each read only the systemd user environment. No other CLI case or bridge request calls the supervisor.
  * In-place controls omit foreground serve, which stays running, and real uninstall, which removes the fixture and has its own row.
  * Setup controls have an installed receipt and no answering daemon. CLI setup stops at the missing sign-in; bridge setup stops
  * at the recording supervisor's failed start, before sign-in or a network request.
@@ -195,12 +196,18 @@ function checkLinkedCommands(fixture: ReturnType<typeof linkedHomeFixture>) {
   })));
   renameSync(home, folder);
   symlinkSync(folder, home);
-  const before = folderContents(folder), beforeCalls = calls(), unitBytes = readFileSync(unit);
+  const before = folderContents(folder), unitBytes = readFileSync(unit);
   assert.equal(existsSync(join(folder, "service-stopped-by-you")), false);
+  const reads: string[] = [];
   const refusals = trials.map(({ args, input }) => {
     const label = input === undefined ? args.join(" ") : `${args[0]} ${input.trim()}`;
+    const beforeCalls = calls().length;
     const refusal = linkedHomeRefusal(home, invoke(args, input), label, input === undefined || JSON.parse(input).op !== "status");
-    assert.equal(calls(), beforeCalls, `${label} called the native supervisor`);
+    const operations = calls().slice(beforeCalls).split("\n").filter(Boolean)
+      .map(line => (JSON.parse(line) as { operation: string }).operation);
+    const readsEnvironment = args[0] === "install" || args[0] === "setup";
+    assert.deepEqual(operations, readsEnvironment ? ["directory-read"] : [], `${label}: native supervisor operations`);
+    if (readsEnvironment) reads.push(`${args[0]}=${operations[0]}`);
     assert.equal(readlinkSync(home), folder, label);
     assert.deepEqual(folderContents(folder), before, label);
     assert.deepEqual(readFileSync(unit), unitBytes, label);
@@ -214,7 +221,7 @@ function checkLinkedCommands(fixture: ReturnType<typeof linkedHomeFixture>) {
   try { checkLinkedCommandControls(fixture, trials); }
   finally { writeFileSync(context, native); }
   stoppedInPlace(fixture);
-  pass(`ROW linked home with its record | ${commands.length} subcommands, ${trials.length} invocations: ${refusals[0]} | native calls: none | linked folder: unchanged | in place, stop --dry-run: would-stop | stop --yes: stopped, disabled and marked`);
+  pass(`ROW linked home with its record | ${commands.length} subcommands, ${trials.length} invocations: ${refusals[0]} | native calls: ${reads.sort().join(", ")}, others=none | linked folder: unchanged | in place, stop --dry-run: would-stop | stop --yes: stopped, disabled and marked`);
 }
 
 function checkLinkedCommandControls(fixture: ReturnType<typeof linkedHomeFixture>, trials: readonly {

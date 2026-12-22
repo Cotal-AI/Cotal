@@ -523,7 +523,6 @@ async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service
 async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promise<void> {
   const presentation = presentationOf(args.values);
   const values = args.values as { "dry-run"?: boolean; yes?: boolean; "daemon-home"?: string };
-  const defaultLinux = process.platform === "linux" && values["daemon-home"] === undefined ? resolveTarget(args, op) : undefined;
   if (op === "install" && (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"]))) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
@@ -532,7 +531,7 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
       if (mismatch) throw mismatch;
     }
   }
-  const { paths, home } = defaultLinux ?? resolveTarget(args, op);
+  const { paths, home } = resolveTarget(args, op);
   if (op === "install") {
     // Both paths snapshot the home before reading its contents. A real install compares it again after resuming any prior change.
     const early = process.platform === "linux" ? refuseHome(paths.state, snapshotHome(paths.state)) : undefined;
@@ -634,7 +633,6 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   const waitSeconds = values.wait === undefined ? 900 : Number(values.wait);
   if (values.wait?.trim() === "" || !Number.isInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 86400) throw new CommandFailure("refused", "USAGE_INVALID", "--wait takes whole seconds from 0 to 86400", { remedy: "omit --wait to set up a Manager, or use --no-manager with --wait <seconds> to wait for machine approval" });
   if (values.wait !== undefined && values["no-manager"] !== true) throw new CommandFailure("refused", "USAGE_INVALID", "--wait requires --no-manager; Manager setup never waits for machine approval");
-  const defaultLinux = process.platform === "linux" && values["daemon-home"] === undefined ? resolveTarget(args) : undefined;
   if (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"])) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
@@ -645,7 +643,7 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   }
   let choice = values.idp !== undefined || args.values.cloud === true ? await daemonAccountChoice(args) : undefined;
   let idp = choice?.url;
-  const { paths, home } = defaultLinux ?? resolveTarget(args);
+  const { paths, home } = resolveTarget(args);
   await resumeInterruptedServiceChange(paths, home);
   let newSignIn = values.idp !== undefined || args.values.cloud === true;
   let resumeAccountInstall = false;
