@@ -182,6 +182,8 @@ export async function reconcileRenewalAudit(reg: LifecycleRegistry, target: Targ
   const list = parseRenewalAuditList(current.value, key), pending = pendingRenewalIntents(list, target);
   let undecided = false;
   for (const intent of pending) {
+    const refreshed = await readRecordLeader(jsm, space, key);
+    if (refreshed === undefined || pendingRenewalIntents(refreshed.value, target).every(current => !sameIntent(current, intent))) continue;
     const head = await readLifecycleHeadForOperation(reg, target.owner, target.actor);
     if (head?.mapping.lifecycleUid === target.lifecycleUid && head.mapping.currentCredentialId === intent.newCredentialId) {
       await completeRootRenewalCleanup(reg, target.lifecycleUid, intent.newCredentialId);

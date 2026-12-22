@@ -507,6 +507,74 @@ try {
       await outcome(() => renewal(undecided)) === "unavailable");
   });
 
+  await cell("R9b a post-head scan refusal leaves unfinished audit and the next exchange completes it", async () => {
+    const l = await interactiveLife("recoverscan");
+    await setRootExpiry(l, Date.now() + 24 * 60 * 60 * 1000);
+    const faulty = await openLifecycleRegistry(authorityNc, space);
+    const failed = await outcome(() => interactiveRootCredential({ dir, mintRegistry: faulty, barrierRegistry: faulty,
+      serialize: async (_o, _a, run) => run() }, { owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke" }, true));
+    const moved = await head(l), afterFailure = await renewalAudit(l);
+    const replacement = moved.mapping.currentCredentialId ?? "";
+    check("R9b.1 the scanner-less cleanup refuses after the head moved and writes no outcome", failed === "failed-precondition"
+      && replacement !== l.root && afterFailure.length === 1 && (afterFailure[0] as { phase?: string }).phase === "intent", afterFailure);
+    const released = await interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg,
+      serialize: async (_o, _a, run) => run() }, { owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke" }, false);
+    const recovered = await renewalAudit(l);
+    check("R9b.2 the next ordinary interactive release completes cleanup and writes committed first", released === replacement
+      && await stateOf(l, l.root) === "revoked" && (recovered.at(-1) as { outcome?: string }).outcome === "committed", recovered);
+  });
+
+  await cell("R9c an audit append conflict refuses before the head write and leaves the old root usable", async () => {
+    const l = await interactiveLife("auditconflict");
+    await setRootExpiry(l, Date.now() + 24 * 60 * 60 * 1000);
+    const faulty = await registryWithOwnStores(), key = rootRenewalAuditKey({ owner: OWNER, actor: l.actor, lifecycleUid: l.uid });
+    const kv = registryStores(faulty).recordsKv;
+    let writes = 0;
+    wrapPut(kv, async (name, _run) => {
+      if (name === key) { writes += 1; throw new EpEnvelopeError("conflict", "injected: audit append kept moving"); }
+      return _run();
+    });
+    wrapUpdate(kv, async (name, _run) => {
+      if (name === key) { writes += 1; throw new EpEnvelopeError("conflict", "injected: audit append kept moving"); }
+      return _run();
+    });
+    const before = await head(l), result = await outcome(() => interactiveRootCredential({ dir, mintRegistry: faulty, barrierRegistry: faulty,
+      serialize: async (_o, _a, run) => run() }, { owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke" }, true));
+    check("R9c.1 the repeated audit conflict refuses and stores no intent or outcome", result === "conflict" && writes === 4 && (await renewalAudit(l)).length === 0, { result, writes });
+    check("R9c.2 the conflict leaves the head on the old root and that root connects", (await head(l)).revision === before.revision
+      && (await head(l)).mapping.currentCredentialId === l.root && await tryConnect(await bearer(l, l.root)) === "connected");
+  });
+
+  await cell("R9d a head move between the clean audit read and release is checked again before export", async () => {
+    const l = await interactiveLife("releaseheadrace");
+    await setRootExpiry(l, Date.now() + RENEWAL_WINDOW_MS + 60_000);
+    const racing = await registryWithOwnStores(), target = { owner: OWNER, actor: l.actor, lifecycleUid: l.uid };
+    const head0 = await head(l), candidate = await stageRoot(l);
+    const intent = renewalIntent({ ...target, oldCredentialId: l.root, newCredentialId: candidate,
+      reason: "renewal-with-life-remaining", headRevision: head0.revision, at: Date.now() });
+    const stores = registryStores(racing), auditKey = rootRenewalAuditKey(target);
+    const streamApi = stores.jsm.streams;
+    const realGet = streamApi.getMessage;
+    let injected = false, reads = 0;
+    streamApi.getMessage = async (...call) => {
+      const message = await realGet.apply(streamApi, call);
+      reads += 1;
+      if (!injected && reads === 2) {
+        injected = true;
+        await appendRenewalIntent(reg, target, intent);
+        await headRotateCurrentRootCredential(kvLifecycleTransport(registryStores(reg).recordsKv, authKv), {
+          ...target, from: l.root, credentialId: candidate, headRevision: head0.revision,
+        });
+      }
+      return message;
+    };
+    const released = await interactiveRootCredential({ dir, mintRegistry: racing, barrierRegistry: racing,
+      serialize: async (_o, _a, run) => run() }, { ...target, managerInstance: "smoke" }, false);
+    const audit = await renewalAudit(l);
+    check("R9d.1 the moved head is rechecked and its unfinished intent is recovered before export", injected && released === candidate
+      && await stateOf(l, l.root) === "revoked" && (audit.at(-1) as { outcome?: string }).outcome === "committed", { auditKey, reads, audit });
+  });
+
   await cell("R10 renewal preserves ordinary activation and retirement behavior", async () => {
     const retired = await interactiveLife("renewretired");
     const gate = await observeGate(reg, retired.uid);
