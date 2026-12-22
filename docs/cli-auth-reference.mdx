@@ -99,7 +99,8 @@ Provisioning and endpoint discovery still require the selected broker. `auth min
 the protected plugin channel state on its provisioner connection before it mints the credential.
 If that read fails, it writes no credential or broker footprint. An endpoint caller uses the same
 state read before minting. Its failed read keeps the issuance intent and writes no credential or
-broker footprint.
+broker footprint. A file-only mint does not know whether a space has plugin channels on, so in this
+release it issues as before and is not a supported way to issue for a space with plugin channels on.
 
 A label takes letters, digits and `_`, since `-` separates the parts of a principal's name. `--role`
 takes letters, digits, `_` and `-`. A label or role with any other character, or an empty one,
@@ -120,11 +121,11 @@ It names the file and `cotal persona show <name> --space <space>` to inspect it.
 of letters, digits, `_` and `-` refuses the same way, naming `cotal persona edit <name> --space <space>`.
 These persona refusals leave the `--out` directory tree unchanged. With
 `--identity` naming an agent credential this space issued, the new credential keeps that
-credential's read channels on either channel rail, post channels on either rail and role in place
-of the persona's, and each flag still replaces its own grant. A provisioned mint writes the logical
-channels on the rail selected by the current protected state. A source plugin allow with a native
-deny cannot be reproduced from channel names alone, so `--identity` refuses before output publication
-rather than widen or silently drop it. The receipt lists the grants as May read, May post and Role, marking those
+credential's read channels, post channels and role in place of the persona's, and each flag still
+replaces its own grant. A provisioned mint writes logical plugin channels on the rail selected by
+the current protected state and preserves native channel denies it can represent. It refuses before
+output publication rather than widen or silently drop another-space or unrepresentable denied grants.
+The receipt lists the grants as May read, May post and Role, marking those
 carried from `--identity`; JSON has them under `result.grants`, with `fromIdentity` naming the
 carried ones. An empty ACL flag means no explicit entries. The native read-ACL resolver still enforces boot membership.
 Without a matching persona, `--identity` or grant flags, the agent credential has no channel grants
