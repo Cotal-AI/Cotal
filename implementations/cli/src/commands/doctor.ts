@@ -409,7 +409,7 @@ async function repairDoctorCredentials(root: string, auth: NonNullable<Awaited<R
       if (!held) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "another native renewal owner holds the lease; no daemon credential was re-signed", { target: { root, space: auth.space }, remedy: `the renewal owner re-signs these credentials itself while it runs; for one that holds no key to re-sign, stop the stack with \`${displayCmd()} down\`, then run \`${displayCmd()} doctor auth --fix\`` });
       observed.authority = "lease";
       observed.attempted = true;
-      results = await remintDaemonCreds(root, auth.space, undefined, { preflight: async (creds) => (await probeConnect(target!.server, { creds, tls: target!.tlsRequired })).ok === true });
+      results = await remintDaemonCreds(root, auth.space, undefined, { servers: target.server, tls: target.tlsRequired }, { preflight: async (creds) => (await probeConnect(target!.server, { creds, tls: target!.tlsRequired })).ok === true });
       retain(results);
     } finally {
       let cleanupError: unknown;
@@ -421,7 +421,7 @@ async function repairDoctorCredentials(root: string, auth: NonNullable<Awaited<R
   } else {
     observed.authority = "offline";
     observed.attempted = true;
-    results = await remintDaemonCreds(root, auth.space);
+    results = await remintDaemonCreds(root, auth.space, undefined, { recordUnread: true });
     // No broker answers, so no daemon runs on these files. One that holds no key to re-sign is minted
     // again under a new identity, as `up` mints a missing one, once the store still reads it unparsable.
     const store = workspaceSecretStore(root);

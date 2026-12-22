@@ -129,7 +129,7 @@ try {
   const deliveryId = newIdentity();
   const initialDelivery = await mintCreds(auth, deliveryId, "delivery");
   await mem.put(DELIVERY_KEY, initialDelivery);
-  const results = await remintDaemonCreds(root, space, mem); // root's disk is empty; the signer MUST come from `mem`
+  const results = await remintDaemonCreds(root, space, mem, { recordUnread: true }); // root's disk is empty; the signer MUST come from `mem`
   const delivery = results.find((r) => r.file === DELIVERY_CREDS_KIND);
   check("remintDaemonCreds re-signed the delivery cred from the injected-store signer", delivery?.ok === true, delivery);
   const resigned = mem.map.get(DELIVERY_KEY)!;
@@ -142,7 +142,7 @@ try {
   // renewed). remintDaemonCreds with the WRONG expected space fails every file and leaves the cred
   // byte-for-byte intact.
   const beforeWrong = mem.map.get(DELIVERY_KEY)!;
-  const wrongSpace = await remintDaemonCreds(root, "not-this-space", mem);
+  const wrongSpace = await remintDaemonCreds(root, "not-this-space", mem, { recordUnread: true });
   check("cross-space signer is REFUSED (every file ok:false, none re-signed)", wrongSpace.every((r) => r.ok === false));
   check("the last-good delivery cred is NOT overwritten by a wrong-space signer", mem.map.get(DELIVERY_KEY) === beforeWrong);
   // ---- FINDING-6/6b/doctor regression: NEVER overwrite the last-good with an UNPROVEN cred ----
@@ -163,25 +163,25 @@ try {
   // (1) CONTINUOUS signer (same account A), NO preflight → re-signs (offline authority continuity)
   for (const [label, signer] of [["full", auth], ["stripped", stripSpaceAuth(auth)]] as const) {
     const st = await seed6(signer);
-    check(`a CONTINUOUS ${label} signer re-signs WITHOUT a preflight (offline authority continuity)`, deliveryOf(await remintDaemonCreds(root, space, st))?.ok === true);
+    check(`a CONTINUOUS ${label} signer re-signs WITHOUT a preflight (offline authority continuity)`, deliveryOf(await remintDaemonCreds(root, space, st, { recordUnread: true }))?.ok === true);
   }
   // (2) same-label ALTERNATE account (chain B), NO preflight → REFUSED, last-good preserved (the clobber)
   for (const [label, signer] of [["full", authB], ["stripped", stripSpaceAuth(authB)]] as const) {
     const st = await seed6(signer);
-    const r = await remintDaemonCreds(root, space, st);
+    const r = await remintDaemonCreds(root, space, st, { recordUnread: true });
     check(`a same-label ALTERNATE-account ${label} signer WITHOUT a preflight is REFUSED`, deliveryOf(r)?.ok === false);
     check(`...and does NOT overwrite the last-good (${label})`, st.map.get(DELIVERY_KEY) === lastGoodA);
   }
   // (3) with a preflight, the BROKER proof is authoritative for every candidate (manager-hosted path)
   const stripB = await seed6(stripSpaceAuth(authB));
-  const rej = await remintDaemonCreds(root, space, stripB, { preflight: async () => false });
+  const rej = await remintDaemonCreds(root, space, stripB, { recordUnread: true }, { preflight: async () => false });
   check("a preflight REFUSAL preserves the last-good", deliveryOf(rej)?.ok === false && stripB.map.get(DELIVERY_KEY) === lastGoodA);
-  check("a preflight ACCEPT re-signs (broker-proven renewal)", deliveryOf(await remintDaemonCreds(root, space, stripB, { preflight: async () => true }))?.ok === true);
+  check("a preflight ACCEPT re-signs (broker-proven renewal)", deliveryOf(await remintDaemonCreds(root, space, stripB, { recordUnread: true }, { preflight: async () => true }))?.ok === true);
 
   // The negative: with NO store and an empty disk, the signer is genuinely unreachable → no-auth.
   const emptyRoot = mkdtempSync(join(tmpdir(), "cotal-spaceauth-empty-"));
   try {
-    const noAuth = await remintDaemonCreds(emptyRoot, "any-space"); // FS default over an empty root (no signer → no-auth before validation)
+    const noAuth = await remintDaemonCreds(emptyRoot, "any-space", undefined, { recordUnread: true }); // FS default over an empty root (no signer → no-auth before validation)
     check("no store + empty disk ⇒ no-auth (proves the disk path was truly empty)",
       noAuth.every((r) => r.skipped === "no-auth"), noAuth);
   } finally {
