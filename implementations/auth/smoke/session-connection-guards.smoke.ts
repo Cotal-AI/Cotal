@@ -21,6 +21,7 @@ import { listConnectionRecords } from "../src/connection-records.js";
 import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { grantManagedActor, newActorToken } from "../src/ledger.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
+import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
 import { cutPluginChannelConnections } from "../src/plugin-channel-cut.js";
 import { loadOwnerSecret } from "../src/store.js";
 
@@ -454,7 +455,14 @@ try {
       const listed = reply.json<{ data?: { connections?: Array<{ cid: number; name?: string }> } }>().data?.connections ?? [];
       return listed.filter((c) => planeNames.includes(c.name ?? "")).map((c) => `${c.name} ${c.cid}`);
     };
-    const scanner = makeLedgerScannerOverConnection(admin.nc, a.space);
+    const registry = await openLifecycleRegistry(admin.nc, a.space, makeLedgerScannerOverConnection(admin.nc, a.space));
+    // The bound is the one read of the whole auth bucket's last message.
+    let onBound = () => {};
+    const streams = registryStores(registry).jsm.streams, leaderRead = streams.getMessage.bind(streams);
+    streams.getMessage = (stream, query) => {
+      if ((query as { last_by_subj?: string }).last_by_subj === `$KV.${epAuthBucket(a.space)}.>`) onBound();
+      return leaderRead(stream, query);
+    };
     // The two timing values and the clock are this fixture's own, not product defaults.
     const responseDeadlineMs = 1_500, brokerClockToleranceMs = 500;
     const releaseWindow = responseDeadlineMs + 2_000 + brokerClockToleranceMs;
@@ -466,12 +474,11 @@ try {
       const events: Array<{ name: "bound" | "list" | "evict"; at: number; principal?: string; pairs?: number }> = [];
       const lines: string[] = [], sleeps: number[] = [];
       const note = (name: "bound" | "list" | "evict", extra: { principal?: string; pairs?: number } = {}) => { events.push({ name, at: clock, ...extra }); };
-      const boundReader = { streams: { getMessage: async (stream: string, query: Parameters<typeof jsm.streams.getMessage>[1]) => { note("bound"); return jsm.streams.getMessage(stream, query); } } };
+      onBound = () => note("bound");
       const done = cutPluginChannelConnections({
-        space: a.space, scanner, log: (line) => lines.push(line),
+        space: a.space, registry, log: (line) => lines.push(line),
         ...({ responseDeadlineMs, brokerClockToleranceMs, ...timing } as Required<Timing>),
         sleep: async (ms) => { sleeps.push(ms); clock += ms; await during?.(); },
-        jsm: boundReader as unknown as typeof jsm,
         listRecords: async (...args) => { note("list"); await onList?.(events.filter((e) => e.name === "evict").length); return listConnectionRecords(...args); },
         evict: async (principal, connections) => {
           note("evict", { principal, pairs: connections!.length });
@@ -577,6 +584,19 @@ try {
     check("C9 a verifying request that kicks one pair of a group leaves the whole group unverified with its counts and counts neither pair as cut",
       caughtResult.cut === all - 2 && caughtResult.unverified.length === 1 && group?.principal === late.principal && group.connections.length === 2 &&
       group.reply?.kicked === 1 && group.reply.remaining === 0 && await gone(...pair));
+
+    let rowKey = "";
+    for await (const key of await kv.keys("cred.>")) rowKey ||= key;
+    const stored = (await kv.get(rowKey))!.value;
+    await kv.put(rowKey, JSON.stringify({ ...JSON.parse(new TextDecoder().decode(stored)), serviceCustody: null }));
+    const marked = run();
+    let thrown = "";
+    try { await marked.done; } catch (e) { thrown = (e as Error).message; }
+    await kv.put(rowKey, stored);
+    const restored = await run().done;
+    check("C11 an ordinary lifecycle's row carrying a custody mark makes the call throw, naming the row, with no request sent; with the row restored the same call verifies every pair",
+      thrown.includes(rowKey) && thrown.includes("has no service reservation") && !marked.events.some((e) => e.name === "evict") &&
+      restored.unverified.length === 0 && restored.cut > 0);
   } finally { await cutHost.close(); }
 } finally {
   for (const nc of sockets) await nc.close();

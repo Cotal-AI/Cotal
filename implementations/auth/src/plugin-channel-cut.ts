@@ -15,17 +15,18 @@
  * (callout.ts:382). Until it does, the bound rests on the broker's `auth_timeout`, so pass a
  * response deadline no shorter than that.
  *
- * There is no total deadline. It scans once for the credential rows, then once for every one of
- * those rows (revoked ones included) and once more for each that has records. Each credential with a
- * pair to cut costs two more scans. A scan waits its turn behind the space's other scans, and
- * eviction requests go one at a time.
+ * There is no total deadline. It scans once for the credential rows, reading the UID reservation of
+ * each lifecycle among them, then scans once for every one of those rows (revoked ones included) and
+ * once more for each that has records. Each credential with a pair to cut costs two more scans. A
+ * scan waits its turn behind the space's other scans, and eviction requests go one at a time.
  */
 import { setTimeout as wait } from "node:timers/promises";
-import type { JetStreamManager } from "@nats-io/jetstream";
-import { connectionRecordKey, decodeRecordJson, epAuthBucket, parseLedgerRow, type CredentialLedgerRow, type EvictionResult, type KickTarget } from "@cotal-ai/core";
+import { connectionRecordKey, epAuthBucket, type CredentialLedgerRow, type EvictionResult, type KickTarget } from "@cotal-ai/core";
 import type { makeDeliveryAdminEvictor } from "./barrier-evict.js";
+import { enumerateRootRows } from "./closed-ledger-scans.js";
 import type { listConnectionRecords } from "./connection-records.js";
-import { assertScannerSpace, type AuthLedgerScanner, type RawScanEntry } from "./ledger-scanner.js";
+import { registryScanner, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
+import { assertScannerSpace } from "./ledger-scanner.js";
 
 /** SPEC 15.5 (SPEC.md:11015) starts a verifying scan no earlier than the response deadline plus
  *  2 seconds plus the broker clock tolerance. These are the 2 seconds. */
@@ -40,9 +41,9 @@ const EVICT_GROUP = 256;
 
 interface PluginChannelCut {
   space: string;
-  /** Reads the auth stream; its credential holds `STREAM.MSG.GET` there. */
-  jsm: JetStreamManager;
-  scanner: AuthLedgerScanner;
+  /** The space's registry, opened with a sealed scanner. Its credential holds `STREAM.MSG.GET` on the
+   *  auth and records streams. */
+  registry: LifecycleRegistry;
   listRecords: typeof listConnectionRecords;
   evict: ReturnType<typeof makeDeliveryAdminEvictor>;
   /** SPEC 15.5's response deadline, the callout's own, in milliseconds. */
@@ -65,16 +66,16 @@ interface Unverified extends Group { reply?: EvictionResult }
 /**
  * Cut every recorded connection of the space. A group is returned in `unverified`, with the verifying
  * request's reply, when that reply reports a kick or does not report the group gone. Every group is
- * returned without a reply when the records cannot be read again. It throws for a scanner of another
- * space, a timing value it cannot wait on, or a failed first read or invalid row. It writes nothing
- * itself, so it can be called again.
+ * returned without a reply when the records cannot be read again. It throws for a registry of another
+ * space or without a scanner, a timing value it cannot wait on, or a failed first read or invalid row.
+ * It writes nothing itself, so it can be called again.
  */
 export async function cutPluginChannelConnections(opts: PluginChannelCut): Promise<{ cut: number; unverified: Unverified[] }> {
-  assertScannerSpace(opts.scanner, opts.space);
+  assertScannerSpace(registryScanner(opts.registry), opts.space);
   const windowMs = releaseWindowMs(opts);
   await (opts.sleep ? opts.sleep(windowMs) : wait(windowMs));
   const bound = await authStreamBound(opts);
-  const targets = await recordedTargets(opts, bound, await credentialRows(opts.scanner));
+  const targets = await recordedTargets(opts, bound, await credentialRows(opts.registry));
   const groups = groupsOf(targets);
   await requestEach(opts.evict, groups);
   const unverified = await unverifiedAfter(opts, bound, targets, groups);
@@ -108,40 +109,29 @@ async function unverifiedAfter(opts: PluginChannelCut, bound: number, targets: T
 
 /** The highest sequence stored in the auth stream, by the leader-served `STREAM.MSG.GET` (the bucket
  *  has no Direct Get). A record written after this read is above it. */
-async function authStreamBound({ jsm, space }: PluginChannelCut): Promise<number> {
+async function authStreamBound({ registry }: PluginChannelCut): Promise<number> {
+  const { jsm, space } = registryStores(registry);
   const bucket = epAuthBucket(space);
   const last = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.>` });
   return last?.seq ?? 0;
 }
 
-/** Every `cred.` row of the space, revoked ones included: a revocation closes no connection. */
-async function credentialRows(scanner: AuthLedgerScanner): Promise<CredentialLedgerRow[]> {
-  const rows: CredentialLedgerRow[] = [];
-  for (const entry of await scanner.scanCredentialRoots()) {
-    const expired = entry.markerReason === "MaxAge" && entry.data.length === 0;
-    if (entry.op !== undefined || (entry.markerReason !== undefined && !expired))
-      throw new Error(`plugin channel cut: invalid credential row ${entry.key} carries the marker ${entry.op ?? entry.markerReason}`);
-    if (!expired) rows.push(credentialRow(entry));
-  }
-  return rows;
-}
-
-/** A service root also carries `serviceCustody`, which the ledger row parser does not take. */
-function credentialRow(entry: RawScanEntry): CredentialLedgerRow {
-  const value = decodeRecordJson(entry.data, entry.key) as Record<string, unknown> | null;
-  if (value) delete value.serviceCustody;
-  return parseLedgerRow(new TextEncoder().encode(JSON.stringify(value)), entry.key);
+/** Every live `cred.` row of the space, revoked ones included: a revocation closes no connection. The
+ *  closed enumeration parses each as its lifecycle's reservation says and throws on any other. */
+async function credentialRows(registry: LifecycleRegistry): Promise<CredentialLedgerRow[]> {
+  const { roots, descendants, custody } = await enumerateRootRows(registry);
+  return [...roots, ...descendants, ...custody].map(({ row }) => row);
 }
 
 /** The pairs recorded at or below `bound` under `holders`. The lister names the pairs and the scanner
  *  gives each record's sequence, which the lister does not return. */
 async function recordedTargets(opts: PluginChannelCut, bound: number, holders: CredentialLedgerRow[]): Promise<Target[]> {
-  const targets: Target[] = [];
+  const targets: Target[] = [], scanner = registryScanner(opts.registry);
   for (const holder of holders) {
     const { lifecycleUid, credentialId } = holder;
-    const listed = await opts.listRecords(opts.scanner, lifecycleUid, credentialId, opts.space);
+    const listed = await opts.listRecords(scanner, lifecycleUid, credentialId, opts.space);
     if (listed.length === 0) continue;
-    const sequences = new Map((await opts.scanner.scanConnectionRecords(lifecycleUid, credentialId)).map((e) => [e.key, e.seq]));
+    const sequences = new Map((await scanner.scanConnectionRecords(lifecycleUid, credentialId)).map((e) => [e.key, e.seq]));
     for (const connection of listed) {
       const seq = sequences.get(connectionRecordKey(lifecycleUid, credentialId, connection.serverId, connection.cid));
       if (seq !== undefined && seq <= bound) targets.push({ holder, connection });
