@@ -12,6 +12,9 @@
  * that is entitled to it, or the refusal is compared byte for byte with the one for an attempt that
  * does not exist.
  *
+ * The cells for a lookup that fails run the same handlers over the space's real index rows, with one
+ * lookup made to fail at a time, and show the same call answered once that lookup works again.
+ *
  * The sweep is driven by calling `sweepOnce` on the daemon's own sweeper credential with a clock moved
  * forward, so lifetimes of days are tested in seconds.
  */
@@ -26,10 +29,10 @@ import { Kvm, type KV } from "@nats-io/kv";
 import {
   ARTIFACT_ATTACHMENT_PART_KIND, ARTIFACT_ATTEMPT_ACCEPTED_TTL_MS, ARTIFACTS_ATTESTER_ABSENT_DETAIL, ARTIFACTS_REQUEST_BINDING_ABSENT_DETAIL, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT,
   ARTIFACTS_ATTACH_BEGIN_COMMAND, artifactAttachBucket, artifactPossessBucket, artifactReserveBucket, attachAccept, attachBegin, attachCancel,
-  attachState, canonicalJson, composeSpaceAuth, confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, DEV_OWNER,
+  attachState, canonicalJson, composeSpaceAuth, confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, deprovisionAgent, DEV_OWNER, EpEnvelopeError,
   fetchArtifact, fetchAttempt, idFromCreds, isReachable, listArtifacts, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
   mintMembershipObserverCreds, nativeNkeySigner, newIdentity, provisionAgentDurables, putArtifact, recordsBucket, serverConfig,
-  setupSpaceStreams, signArtifact, type ArtifactAttemptEnd, type ArtifactAttemptStatement, type SecretStore,
+  setupSpaceStreams, signArtifact, type ArtifactAttemptEnd, type ArtifactAttemptStatement, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey,
@@ -37,12 +40,16 @@ import {
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
+import { AttemptVerbs } from "../src/artifact-attempts.js";
+import { ArtifactIndex } from "../src/artifact-index.js";
+import { attemptKey } from "../src/artifact-keys.js";
+import type { ServeScope } from "../src/endpoint-bind.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { DigestLocks } from "../src/artifact-verbs.js";
 import { ArtifactObjects } from "../src/stores/jetstream-store.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 20;
+const EXPECTED_CELLS = 27;
 const { check, finish, passed, failed } = createSuite();
 
 const requireCore = createRequire(new URL("../../../packages/core/package.json", import.meta.url));
@@ -262,6 +269,27 @@ try {
   check("revoking the accepting key's anchor refuses the recipient's read while attest.dm-send still names the key",
     beforeRevoke === "ok" && revoked === FETCH_REFUSED, { beforeRevoke, revoked });
 
+  // ---- the recipient is gone: its read stops, and the sender's view of its own attempt does not change ----
+  await putRecord(`signer.${dmKey.keyId}.status`, { revoked: false });
+  const carol = await agentOf("carol");
+  const b6 = bytesOf(6_000, 31), d6 = sha(b6);
+  await putArtifact(alice.ep, b6, { name: "brief.txt", mediaType: "text/plain" });
+  const toCarol = await attachBegin(alice.ep, { digest: d6, to: carol.end, scope: { dm: {} } });
+  await attachAccept(alice.ep, { attemptId: toCarol.attemptId, statement: dmStatement(toCarol.attemptId, carol.end, dmKey) });
+  const carolBefore = await refusal(fetchAttempt(carol.ep, toCarol.attemptId));
+  const pendingToCarol = await attachBegin(alice.ep, { digest: d6, to: carol.end, scope: { dm: {} } });
+  await deprovisionAgent({ servers, space, targetId: "carol", lifecycleUid: carol.end.lifecycleUid,
+    creds: await mintCreds(auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: "carol", lifecycleUid: carol.end.lifecycleUid } }) });
+  const carolAfter = await refusal(fetchAttempt(carol.ep, toCarol.attemptId));
+  const senderAfter = await refusal(fetchAttempt(alice.ep, toCarol.attemptId));
+  const afterRetire = await attachState(alice.ep, [toCarol.attemptId, pendingToCarol.attemptId]);
+  check("after the recipient's lifecycle is removed neither end reads the attempt, and the sender still reads accepted and pending, so its state never reports the recipient",
+    carolBefore === "ok" && carolAfter === FETCH_REFUSED && senderAfter === FETCH_REFUSED && afterRetire[0] === "accepted" && afterRetire[1] === "pending",
+    { carolBefore, carolAfter, senderAfter, afterRetire });
+  const lateAccept = await refusal(attachAccept(alice.ep, { attemptId: pendingToCarol.attemptId, statement: dmStatement(pendingToCarol.attemptId, carol.end, dmKey) }));
+  check("a trusted statement for a recipient that is no longer current is the collapsed refusal",
+    lateAccept === JSON.stringify({ code: "permission-denied", message: "attach-accept: not authorized for that attempt", outcome: "not-executed" }), lateAccept);
+
   // ---- a Session turn: the owner gives its own seat a turn carrying an attempt ----
   const b3 = bytesOf(9_000, 37), d3 = sha(b3);
   await putArtifact(alice.ep, b3, { name: "diagram.png", mediaType: "image/png" });
@@ -307,6 +335,102 @@ try {
   const kvm = new Kvm(sweeperNc);
   const sweepKv = { attach: await kvm.open(artifactAttachBucket(space)), possess: await kvm.open(artifactPossessBucket(space)), reserve: await kvm.open(artifactReserveBucket(space)) };
   const objects = new ArtifactObjects(dataNc, space, sweeperNc);
+
+  // ---- a lookup that fails is `unavailable`, never a refusal or a state ----
+  const kvmData = new Kvm(dataNc);
+  const attachKv = await kvmData.open(artifactAttachBucket(space));
+  const faults = { caller: false, ends: false, trust: false, row: false, bytes: false };
+  const failing = async <T>(fault: keyof typeof faults, answer: () => T | Promise<T>): Promise<T> => {
+    if (faults[fault]) throw new Error("the read did not answer");
+    return answer();
+  };
+  const faultyAttach = new Proxy(attachKv, { get: (t, p) => {
+    const v = Reflect.get(t, p) as unknown;
+    if (p === "get") return (key: string) => key.startsWith("=t.") ? failing("row", () => t.get(key)) : t.get(key);
+    return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
+  } }) as KV;
+  const faultyObjects = new Proxy(objects, { get: (t, p) => {
+    const v = Reflect.get(t, p) as unknown;
+    if (p === "stat") return (digest: string) => failing("bytes", () => t.stat(digest));
+    return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
+  } }) as ArtifactObjects;
+  const currentOf = new Map([alice, bob].map((a) => [a.end.actor, a.end.lifecycleUid]));
+  const trustRecords = new Map<string, unknown>([
+    ["attest.dm-send", { v: 1, keyIds: [dmKey.keyId] }],
+    [`signer.${dmKey.keyId}.spec`, { keyId: dmKey.keyId, publicKey: dmKey.publicKey, owner: "ai.cotal", roles: ["dm-send"], scope: { "dm-send": [ARTIFACTS_ENDPOINT] },
+      validFrom: now0 - 60_000, validTo: now0 + 30 * 24 * 60 * 60 * 1000 }],
+  ]);
+  let trustDeleted = false;
+  const faultyVerbs = new AttemptVerbs({
+    space, locks: new DigestLocks(), direct: () => false,
+    stores: () => ({ index: new ArtifactIndex({ attach: faultyAttach, possess: attachKv, reserve: attachKv }), objects: faultyObjects }),
+    fenceCaller: async (c, command) => {
+      if (faults.caller) throw new EpEnvelopeError("unavailable", `${command}: the read ACL is unreadable right now; retry`, undefined, "not-executed");
+      if (currentOf.get(c.actor) !== c.uid) throw new EpEnvelopeError("permission-denied", `${command}: not authorized`, undefined, "not-executed");
+      return { owner: c.owner, actor: c.actor, uid: c.uid };
+    },
+    currentLifecycle: (_owner, actor) => failing("ends", () => currentOf.get(actor)),
+    readRecord: (key) => failing("trust", () => {
+      if (trustDeleted) throw new EpEnvelopeError("failed-precondition", `the record ${key} carries a DEL marker`);
+      return trustRecords.has(key) ? { value: trustRecords.get(key) } : undefined;
+    }),
+  });
+  const openScope: ServeScope = { generation: 1, fence: { check: () => {} } } as unknown as ServeScope;
+  const as = (end: ArtifactAttemptEnd, args: Record<string, unknown>) =>
+    ({ subject: { caller: { owner: end.owner, actor: end.actor, uid: end.lifecycleUid } }, request: { args } }) as unknown as EpServeContext;
+  /** Run `call` with one lookup failing. */
+  const during = async (fault: keyof typeof faults, call: () => Promise<unknown>): Promise<string> => {
+    faults[fault] = true;
+    try { return await refusal(call()); } finally { faults[fault] = false; }
+  };
+  const isUnavailable = (r: string) => { const e = r === "ok" ? {} : JSON.parse(r) as { code?: string; outcome?: string }; return e.code === "unavailable" && e.outcome === "not-executed"; };
+  const held = await attachBegin(alice.ep, { digest: d6, to: bob.end, scope: { dm: {} } });
+  const heldStatement = dmStatement(held.attemptId, bob.end, dmKey);
+  const acceptHeld = () => faultyVerbs.accept(openScope)(as(alice.end, { attemptId: held.attemptId, statement: heldStatement }));
+  const cancelAs = (end: ArtifactAttemptEnd) => () => faultyVerbs.cancel(openScope)(as(end, { attemptId: held.attemptId }));
+  const stateAs = (end: ArtifactAttemptEnd) => () => faultyVerbs.state(openScope)(as(end, { attemptIds: [held.attemptId] }));
+  const readHeld = () => faultyVerbs.fetchGate(as(bob.end, {}), "fetch-begin", held.attemptId);
+  const heldState = async () => (await stateAs(alice.end)()).states[0];
+
+  const acceptFaults = { caller: await during("caller", acceptHeld), row: await during("row", acceptHeld), ends: await during("ends", acceptHeld), trust: await during("trust", acceptHeld), bytes: await during("bytes", acceptHeld) };
+  const pendingThrough = await heldState();
+  check("attach-accept with the caller, the row, an end, the trust record or the bytes unreadable is unavailable and not-executed each time, and the attempt stays pending",
+    Object.values(acceptFaults).every(isUnavailable) && pendingThrough === "pending", { acceptFaults, pendingThrough });
+  trustDeleted = true;
+  const deletedTrust = await refusal(acceptHeld());
+  trustDeleted = false;
+  const acceptedAfter = await refusal(acceptHeld());
+  check("a deleted trust record is the collapsed refusal, not unavailable; the same statement is accepted once every lookup answers",
+    /"code":"permission-denied","message":"attach-accept: not authorized for that attempt","outcome":"not-executed"/.test(deletedTrust) && acceptedAfter === "ok" && await heldState() === "accepted",
+    { deletedTrust, acceptedAfter });
+
+  const stateFaults = { caller: await during("caller", stateAs(alice.end)), row: await during("row", stateAs(alice.end)) };
+  const stateBlind = { ends: await during("ends", async () => { if (await heldState() !== "accepted") throw new Error("not accepted"); }),
+    bytes: await during("bytes", async () => { if (await heldState() !== "accepted") throw new Error("not accepted"); }) };
+  const formerAlice = { ...alice.end, lifecycleUid: mintLifecycleUid() };
+  const formerState = await refusal(stateAs(formerAlice)());
+  check("attach-state with the caller or the row unreadable refuses the call as unavailable, reads accepted with the ends or the bytes unreadable, and refuses a caller that is not current",
+    isUnavailable(stateFaults.caller) && isUnavailable(stateFaults.row) && stateBlind.ends === "ok" && stateBlind.bytes === "ok" && /"code":"permission-denied"/.test(formerState),
+    { stateFaults, stateBlind, formerState });
+
+  const readFaults = { caller: await during("caller", readHeld), row: await during("row", readHeld), ends: await during("ends", readHeld), trust: await during("trust", readHeld) };
+  const readAfter = await refusal(readHeld());
+  check("a read by attempt keeps its one refusal whichever lookup fails, and is served once they answer",
+    Object.values(readFaults).every((r) => r === FETCH_REFUSED) && readAfter === "ok", { readFaults, readAfter });
+
+  const cancelFaults = { caller: await during("caller", cancelAs(alice.end)), row: await during("row", cancelAs(alice.end)) };
+  const stillAccepted = await heldState();
+  const cancelFormer = await refusal(cancelAs(formerAlice)());
+  const cancelled = await refusal(cancelAs(alice.end)());
+  const good0 = await attachKv.get(attemptKey(held.attemptId));
+  await attachKv.put(attemptKey(held.attemptId), enc.encode("{not json"));
+  const unparsed = { cancel: await refusal(cancelAs(alice.end)()), state: await refusal(stateAs(alice.end)()) };
+  await attachKv.put(attemptKey(held.attemptId), good0!.value);
+  check("attach-cancel with the caller or the row unreadable is unavailable and changes nothing, a caller that is not current is refused, and a row that does not parse is unavailable, never absent",
+    Object.values(cancelFaults).every(isUnavailable) && stillAccepted === "accepted" && /attach-cancel: not authorized for that attempt/.test(cancelFormer) && cancelled === "ok"
+      && isUnavailable(unparsed.cancel) && isUnavailable(unparsed.state) && await heldState() === "cancelled",
+    { cancelFaults, stillAccepted, cancelFormer, cancelled, unparsed });
+
   const sweep = (offsetMs: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: () => Date.now() + offsetMs });
   const twoDays = 2 * 24 * 60 * 60 * 1000;
   const r1 = await sweep(twoDays);

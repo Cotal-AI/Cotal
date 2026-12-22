@@ -173,8 +173,11 @@ export class ArtifactIndex {
     await this.kv.attach.delete(attachmentIndexKey(digest, channel));
   }
 
-  readAttempt(id: string) {
-    return live<AttemptRow>(this.kv.attach, attemptKey(id));
+  /** An attempt's row. Throws on a row that does not parse, so it never reads as an absent one. */
+  async readAttempt(id: string): Promise<{ value: AttemptRow; revision: number } | undefined> {
+    const e = await this.kv.attach.get(attemptKey(id));
+    if (e === null || e.operation !== "PUT") return undefined;
+    return { value: e.json<AttemptRow>(), revision: e.revision };
   }
 
   /** Write a new attempt row; `false` when the id is taken (never overwritten). */

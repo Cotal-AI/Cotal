@@ -116,13 +116,23 @@ never takes a reply's recipient from a `to` the endpoint names.
 
 The sender can ask what became of its attempts with `attach-state`: `pending`, `accepted`,
 `cancelled` or `lapsed`. Anyone else asking about an attempt, the recipient included, reads
-`refused`.
+`refused`. The answer comes from the stored attempt and its expiry. It does not say whether the
+recipient read the file or is still there, so an attempt can be `accepted` and no longer readable.
 
 An attempt ends when:
 
 - the sender cancels it with `attach-cancel`, or the recipient cancels a turn attempt;
-- its pending day or its 14 accepted days run out;
-- either lifecycle retires, or its bytes are removed.
+- its pending day or its 14 accepted days run out.
+
+It also stops being readable when either lifecycle retires or its bytes are removed.
+
+The daemon keeps an ended attempt's row for 14 days and then deletes it. After that `attach-state`
+answers `refused` for its id and `attach-cancel` is refused, as for an id that never existed. Neither
+answer means that an earlier cancel failed.
+
+When the daemon cannot read something it needs, `attach-accept`, `attach-cancel` and `attach-state`
+answer `unavailable` with the outcome `not-executed`. The attempt is unchanged, and the sender can
+make the same call again. A refusal means the call would not succeed if repeated.
 
 Taking the accepting key out of `attest.<role>` pauses the reads of every attempt it accepted, and
 naming it again resumes them. Revoking the key's anchor stops them while the anchor stays revoked.

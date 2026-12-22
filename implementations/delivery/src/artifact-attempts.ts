@@ -6,7 +6,9 @@
  *  - `attach-accept {attemptId, statement}` moves it to `accepted` on a statement signed by a key the
  *    space trusts for the scope's role (`dm-send` or `turn-admit`, `artifact-attesters.ts`).
  *  - `attach-cancel {attemptId}` withdraws it, for its `from`, and for its `to` on a turn attempt.
- *  - `attach-state {attemptIds}` tells the sender what became of each attempt it opened.
+ *  - `attach-state {attemptIds}` tells the sender what became of each attempt it opened, from the stored
+ *    attempt and its expiry alone. An ended attempt's row is deleted after a retention period
+ *    (`artifact-sweep.ts`), and its id then reads `refused`, as an id that never existed does.
  *  - `fetch-begin` and `fetch-chunk` with `{attempt}` read an accepted attempt's bytes.
  *
  * Every read re-checks, with no cache: the attempt is `accepted` and unexpired; the caller fenced as
@@ -14,6 +16,10 @@
  * is still named in `attest.<role>` and its anchor resolves and is not revoked; for a turn attempt both
  * ends share one owner. Every refusal of an attempt command the caller is not entitled to is one
  * collapsed tuple with no details, whether or not the attempt exists.
+ *
+ * A lookup that fails is not a refusal. `attach-accept`, `attach-cancel` and `attach-state` answer it
+ * `unavailable` with `not-executed`, before any write: it says nothing about the attempt or the caller,
+ * and the attempt stays as it was. A read by attempt still answers its one refusal.
  *
  * An accepted attempt holds its bytes the way a channel attachment does: a hold row under the holder
  * name `=a.<attemptId>` with its digest-index row, so the sweeps keep the bytes while it is live. The
@@ -49,6 +55,8 @@ export const ATTEMPT_REFUSALS = Object.freeze({
   fetch: ARTIFACTS_ATTEMPT_FETCH_REFUSAL,
 });
 const refused = (message: string) => notExecuted("permission-denied", message);
+/** A lookup that did not answer, before any write of the command. */
+const unanswered = (command: string, what: string) => notExecuted("unavailable", `${command}: ${what} could not be read right now; retry`);
 
 /** How far a statement's signing time may sit before the attempt it names was opened. */
 const STATEMENT_SKEW_MS = 60 * 1000;
@@ -100,15 +108,29 @@ export class AttemptVerbs {
     return s;
   }
 
-  /** Whether both recorded lifecycles are still the current ones. A read that fails is `false`. */
+  /** The caller, fenced as current. A caller that is not the current lifecycle gets `denied`; a lookup
+   *  that could not decide it is `unavailable`. */
+  private async callerOf(sctx: EpServeContext, command: string, denied: string): Promise<Caller> {
+    try { return await this.deps.fenceCaller(sctx.subject.caller, command); }
+    catch (e) {
+      if (e instanceof EpEnvelopeError && e.code === "permission-denied") throw refused(denied);
+      throw e instanceof EpEnvelopeError ? notExecuted("unavailable", e.message) : unanswered(command, "your read ACL");
+    }
+  }
+
+  /** The attempt's row, `undefined` when there is none. A read that fails is `unavailable`. */
+  private async rowOf(index: ArtifactIndex, command: string, id: string) {
+    try { return await index.readAttempt(id); }
+    catch { throw unanswered(command, "the attempt"); }
+  }
+
+  /** Whether both recorded lifecycles are still the current ones. Throws when either cannot be read. */
   private async bothCurrent(row: AttemptRow): Promise<boolean> {
-    try {
-      const [from, to] = await Promise.all([
-        this.deps.currentLifecycle(row.from.owner, row.from.actor),
-        this.deps.currentLifecycle(row.to.owner, row.to.actor),
-      ]);
-      return from === row.from.lifecycleUid && to === row.to.lifecycleUid;
-    } catch { return false; }
+    const [from, to] = await Promise.all([
+      this.deps.currentLifecycle(row.from.owner, row.from.actor),
+      this.deps.currentLifecycle(row.to.owner, row.to.actor),
+    ]);
+    return from === row.from.lifecycleUid && to === row.to.lifecycleUid;
   }
 
   /** Whether the attempt's bytes are still the object it was opened on. */
@@ -181,12 +203,10 @@ export class AttemptVerbs {
   /** `attach-accept`: the sender presents the attester's statement. */
   accept = (scope: ServeScope) => async (sctx: EpServeContext): Promise<Record<string, never>> => {
     const args = sctx.request.args as unknown as ArtifactsAttachAcceptInput;
-    let caller: Caller;
-    try { caller = await this.deps.fenceCaller(sctx.subject.caller, "attach-accept"); }
-    catch { throw refused(ATTEMPT_REFUSALS.accept); }
+    const caller = await this.callerOf(sctx, "attach-accept", ATTEMPT_REFUSALS.accept);
     const { index, objects } = this.stores("attach-accept");
     const id = args.attemptId, statement = args.statement;
-    const found = await index.readAttempt(id);
+    const found = await this.rowOf(index, "attach-accept", id);
     if (found === undefined || !sameEnd(found.value.from, caller)) throw refused(ATTEMPT_REFUSALS.accept);
     const digest = statementDigest(statement);
     const now = this.now();
@@ -197,11 +217,15 @@ export class AttemptVerbs {
     if (stateAt(found.value, now) !== "pending") throw refused(ATTEMPT_REFUSALS.accept);
     const row = found.value;
     if (!(await this.statementHolds(row, statement, now))) throw refused(ATTEMPT_REFUSALS.accept);
-    if (!(await this.bothCurrent(row))) throw refused(ATTEMPT_REFUSALS.accept);
+    let current: boolean;
+    try { current = await this.bothCurrent(row); } catch { throw unanswered("attach-accept", "an end of that attempt"); }
+    if (!current) throw refused(ATTEMPT_REFUSALS.accept);
     const fence = writeFence(scope);
     await this.deps.locks.run(row.digest, async () => {
       // The bytes the attempt was opened on, still live: a hold never lands on swept bytes.
-      if ((await this.bytesLive(objects, row)) === undefined) throw refused(ATTEMPT_REFUSALS.accept);
+      let bytes: Awaited<ReturnType<AttemptVerbs["bytesLive"]>>;
+      try { bytes = await this.bytesLive(objects, row); } catch { throw unanswered("attach-accept", "the artifact"); }
+      if (bytes === undefined) throw refused(ATTEMPT_REFUSALS.accept);
       const expiresAt = now + ARTIFACT_ATTEMPT_ACCEPTED_TTL_MS;
       const accepted: AttemptRow = { ...row, state: "accepted", acceptedBy: { keyId: statement.signer.keyId, at: statement.ts }, acceptedAt: now, statementDigest: digest, expiresAt };
       await index.writeHold(accepted, expiresAt, fence.guard);
@@ -224,7 +248,8 @@ export class AttemptVerbs {
   };
 
   /** Whether `statement` accepts `row`: its claims are the attempt's, and its signer is a key the
-   *  space trusts for the attempt's role now, whose signature verifies. */
+   *  space trusts for the attempt's role now, whose signature verifies. Throws `unavailable` when a
+   *  record of that trust could not be read; a deleted or unreadable-as-JSON record is no trust. */
   private async statementHolds(row: AttemptRow, statement: ArtifactAttemptStatement, now: number): Promise<boolean> {
     const role = roleOf(row.scope);
     if (statement.type !== (role === "dm-send" ? "dm-accept" : "turn-admit")) return false;
@@ -232,23 +257,32 @@ export class AttemptVerbs {
     if (!sameEnd(row.from, statement.from) || !sameEnd(row.to, statement.to)) return false;
     if ("turn" in row.scope && (statement.type !== "turn-admit" || statement.runtimeId !== row.scope.turn.runtimeId)) return false;
     if (statement.ts > now || statement.ts < row.createdAt - STATEMENT_SKEW_MS) return false;
+    // The record reader refuses a deletion marker and a value that does not decode with its own error;
+    // any other throw is a read that did not answer.
+    let unread = false;
+    const read: RecordRead = async (key) => {
+      try { return await this.deps.readRecord(key); }
+      catch (e) { if (!(e instanceof EpEnvelopeError)) unread = true; throw e; }
+    };
     try {
-      const anchor = await trustedAnchor(this.deps.readRecord, role, statement.signer.keyId, statement.ts);
+      const anchor = await trustedAnchor(read, role, statement.signer.keyId, statement.ts);
       verifyArtifactSignature(statement as unknown as Record<string, unknown>, anchor);
       return true;
-    } catch { return false; }
+    } catch {
+      if (unread) throw unanswered("attach-accept", "the space's trust in the signer");
+      return false;
+    }
   }
 
   /** `attach-cancel`: only ever removes access. */
   cancel = (scope: ServeScope) => async (sctx: EpServeContext): Promise<Record<string, never>> => {
     const args = sctx.request.args as unknown as ArtifactsAttachCancelInput;
-    let caller: Caller;
-    try { caller = await this.deps.fenceCaller(sctx.subject.caller, "attach-cancel"); }
-    catch { throw refused(ATTEMPT_REFUSALS.cancel); }
+    const caller = await this.callerOf(sctx, "attach-cancel", ATTEMPT_REFUSALS.cancel);
     const { index } = this.stores("attach-cancel");
     const fence = writeFence(scope);
     for (let attempt = 0; attempt < 4; attempt++) {
-      const found = await index.readAttempt(args.attemptId);
+      // Read before the first move, or after a move that lost its compare-and-set and wrote nothing.
+      const found = await this.rowOf(index, "attach-cancel", args.attemptId);
       if (found === undefined) throw refused(ATTEMPT_REFUSALS.cancel);
       const row = found.value;
       const mayCancel = sameEnd(row.from, caller) || ("turn" in row.scope && sameEnd(row.to, caller));
@@ -269,22 +303,17 @@ export class AttemptVerbs {
     await index.deleteAttemptSender(attemptSenderKey({ owner: row.from.owner, actor: row.from.actor, uid: row.from.lifecycleUid }, row.attemptId), guard);
   }
 
-  /** `attach-state`: one entry per id; the attempt's state only for its own sender. */
+  /** `attach-state`: one entry per id; the attempt's state only for its own sender. It never depends on
+   *  whether an end is current or the bytes are live: those decide a read, not the attempt's state. */
   state = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsAttachStateOutput> => {
     const args = sctx.request.args as unknown as ArtifactsAttachStateInput;
-    let caller: Caller | undefined;
-    try { caller = await this.deps.fenceCaller(sctx.subject.caller, "attach-state"); } catch { caller = undefined; }
-    const { index, objects } = this.stores("attach-state");
+    const caller = await this.callerOf(sctx, "attach-state", "attach-state: not authorized");
+    const { index } = this.stores("attach-state");
     const now = this.now();
     const states: ArtifactAttemptState[] = [];
     for (const id of args.attemptIds) {
-      if (caller === undefined) { states.push("refused"); continue; }
-      let found: Awaited<ReturnType<ArtifactIndex["readAttempt"]>>;
-      try { found = await index.readAttempt(validAttemptId(id)); } catch { found = undefined; }
-      if (found === undefined || !sameEnd(found.value.from, caller)) { states.push("refused"); continue; }
-      let s: ArtifactAttemptState = stateAt(found.value, now);
-      if ((s === "pending" || s === "accepted") && (!(await this.bothCurrent(found.value)) || (await this.bytesLive(objects, found.value)) === undefined)) s = "lapsed";
-      states.push(s);
+      const found = await this.rowOf(index, "attach-state", id);
+      states.push(found === undefined || !sameEnd(found.value.from, caller) ? "refused" : stateAt(found.value, now));
     }
     scope.fence.check(scope.generation, "the attach-state reply");
     return { states };
@@ -305,7 +334,9 @@ export class AttemptVerbs {
     if (stateAt(row, now) !== "accepted" || row.acceptedBy === undefined) throw refusal();
     if (!sameEnd(row.from, caller) && !sameEnd(row.to, caller)) throw refusal();
     if ("turn" in row.scope && row.from.owner !== row.to.owner) throw refusal();
-    if (!(await this.bothCurrent(row))) throw refusal();
+    let current: boolean;
+    try { current = await this.bothCurrent(row); } catch { throw refusal(); }
+    if (!current) throw refusal();
     // The anchor's window bound the signing act; its revocation and the space's record bind every read.
     try { await trustedAnchor(this.deps.readRecord, roleOf(row.scope), row.acceptedBy.keyId, row.acceptedBy.at); } catch { throw refusal(); }
     const record = await this.bytesLive(objects, row);
