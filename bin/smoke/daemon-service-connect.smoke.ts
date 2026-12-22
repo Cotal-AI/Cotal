@@ -5049,12 +5049,19 @@ process.stdin.once('data', () => {
                 try {
                   await waitAccount(s => s.managers?.some((item: any) => item.space === ON && item.reason === "the hosted Manager parent IPC probe did not answer"
                     && item.accessObservation === undefined && item.pid === baseline.pid), "J parent observation supersedes the access observation");
+                  const exchangesBefore = exchangeReads.length;
+                  await sleep(5_100);
+                  const stillSuspended = await refresh();
+                  check("J a fresh exchange refusal cannot hide the parent-channel failure", exchangeReads.length > exchangesBefore
+                    && stillSuspended.state === "starting" && stillSuspended.accessObservation === undefined && stillSuspended.pid === baseline.pid);
                   for (const op of ["agent-terminal", "agent-stop"] as const) {
                     const result = await exchangeDesktopRequest({ paths }, { ...request, op });
                     assert.ok(!result.ok);
                     assert.equal(result.error.message, "The Manager for this local agent is not answering.");
                   }
                 } finally { process.kill(baseline.pid, "SIGCONT"); }
+                await waitAccount(s => s.managers?.some((item: any) => item.space === ON && item.accessObservation === waiting
+                  && item.pid === baseline.pid), "J the access observation returns after the parent channel answers");
                 accessExchange = undefined;
                 await sleep(5_100);
                 const recovered = await refresh();
