@@ -107,10 +107,11 @@ export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, bro
  *  channel rows and report success. */
 function isExactRecord(record: unknown): boolean {
   if (typeof record !== "object" || record === null) return false;
-  const keys = Reflect.ownKeys(record).map(String).sort().join();
+  const keys = Reflect.ownKeys(record);
+  const own = (...names: string[]) => keys.length === names.length && names.every((name) => keys.includes(name));
   const { recordUnread, servers, tls } = record as Record<string, unknown>;
-  if (keys === "recordUnread") return recordUnread === true;
-  return keys === "servers,tls" && !("recordUnread" in record) && typeof servers === "string" && typeof tls === "boolean";
+  if (own("recordUnread")) return recordUnread === true;
+  return own("servers", "tls") && !("recordUnread" in record) && typeof servers === "string" && typeof tls === "boolean";
 }
 
 /** Re-sign the daemon creds files for their EXISTING nkeys (a renewal must never swap a daemon's

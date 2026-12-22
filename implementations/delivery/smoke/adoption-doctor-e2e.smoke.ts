@@ -341,7 +341,8 @@ async function recordShapeCells(): Promise<void> {
     {
       name: "both shapes, extra keys or no shape",
       bad: [{ ...unread, ...broker }, { ...unread, extra: 1 }, { ...broker, extra: 1 }, { ...broker, tls: "false" },
-        { servers: broker.servers }, Object.create(broker), Object.assign(Object.create(unread), broker), {}, undefined],
+        { servers: broker.servers }, Object.create(broker), Object.assign(Object.create(unread), broker),
+        Object.assign(Object.create(broker), { "servers,tls": true }), {}, undefined],
       control: broker,
       connections: 1,
     },
