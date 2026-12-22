@@ -8,9 +8,14 @@ app=/usr/lib/Cotal
 key=/usr/share/keyrings/cotal-archive.asc
 mode=${1:-}
 
-# Use the resolved DNF5 binary for every RPM update. DNF4's lock plugin can be bypassed by the updater's plugins=0 setting.
-# Even --version opens a log, so both callers must supply their own scratch directory.
 readonly DNF_UNSUPPORTED=69
+# The rpm updater runs only with DNF5, the one DNF whose lock and exclude decisions the updater has measured. On DNF4 a
+# versionlocked package was offered as newer; its lock is a plugin, which the updater's plugins=0 likely turns off. `dnf` must resolve to a
+# binary named dnf5 whose own version report names DNF5; every dnf call then uses that resolved path, never PATH. Anything
+# else is unsupported, before any lookup.
+# DNF5 opens its log file even for --version, in /var/log when run as root, so every call, this one included, names this
+# run's own folder as its logdir; the folder is deleted with the run.
+# Both callers must supply their own scratch directory.
 rpm_dnf() {
   local binary resolved report
   binary=$(command -v dnf) || return 1

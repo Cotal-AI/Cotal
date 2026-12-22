@@ -92,7 +92,7 @@ fn dnf_status() -> Option<i32> {
     let mut cached = STATUS.lock().ok()?;
     if cached.is_some() { return *cached; }
     // TERM gives the worker a chance to remove its scratch directory before a hard timeout.
-    let status = Command::new("/usr/bin/timeout").args(["--kill-after=2", "5", WORKER, "supported"])
+    let status = Command::new("/usr/bin/timeout").args(["--kill-after=2", "5", "/bin/bash", WORKER, "supported"])
         .env_remove("INVOCATION_ID").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.code();
     if matches!(status, Some(0 | DNF_UNSUPPORTED)) { *cached = status; }
     status
