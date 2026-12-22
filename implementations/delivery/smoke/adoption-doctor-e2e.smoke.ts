@@ -35,7 +35,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import {
   CotalEndpoint, PLUGIN_FANOUT_DURABLE, channelBucket, createSpaceAuth, credsClaims, credsFingerprint,
-  credsFromJwt, isPermissionDenied, isReachable, mintConnectionEvictorCreds, mintCreds, mintMembershipObserverCreds,
+  credsFromJwt, isPermissionDenied, isReachable, meetsBrokerFloor, mintConnectionEvictorCreds, mintCreds, mintMembershipObserverCreds,
   newIdentity, openChannelRegistry, pluginChannelStream, readPluginChannelSpaceState, recordsBucket, serverConfig,
   setupSpaceStreams, type Identity, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
@@ -48,8 +48,11 @@ import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { pickFreePort } from "./_free-port.js";
 
-if (spawnSync("nats-server", ["--version"]).error) {
-  console.log("SKIP adoption-doctor-e2e: no nats-server (2.12 or newer) on PATH");
+const probe = spawnSync("nats-server", ["--version"], { encoding: "utf8" });
+const version = probe.status === 0 ? /\d+\.\d+\.\d+/.exec(probe.stdout)?.[0] : undefined;
+if (version === undefined || !meetsBrokerFloor(version)) {
+  const found = probe.error?.message ?? (version ?? `no version, --version exited ${probe.status}`);
+  console.log(`SKIP adoption-doctor-e2e: needs nats-server 2.12 or newer on PATH (found: ${found})`);
   process.exit(0);
 }
 
