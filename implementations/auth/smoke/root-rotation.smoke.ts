@@ -520,7 +520,7 @@ try {
       serialize: async (_o, _a, run) => run() }, { owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke" }, true));
     const moved = await head(l), afterFailure = await renewalAudit(l);
     const replacement = moved.mapping.currentCredentialId ?? "";
-    check("R9b.1 the scanner-less cleanup refuses after the head moved and writes no outcome", failed === "failed-precondition"
+    check("R9b.1 the fenced scanner cleanup refuses after the head moved and writes no outcome", failed === "failed-precondition"
       && replacement !== l.root && afterFailure.length === 1 && (afterFailure[0] as { phase?: string }).phase === "intent", afterFailure);
     healthy = true;
     const released = await interactiveRootCredential({ dir, mintRegistry: faulty, barrierRegistry: faulty,
