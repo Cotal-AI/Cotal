@@ -20,9 +20,10 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const compact = (text: string): string => text.replace(/\s+/g, "");
 const occurrences = (text: string, needle: string): number => text.split(needle).length - 1;
 const BUNDLED_MESH_AGENT_ARTIFACTS = [
+  "extensions/connector-claude-code/dist/mcp-worker.cjs",
   "extensions/connector-claude-code/dist/mcp.cjs",
   "extensions/connector-claude-code/dist/structured-host.cjs",
-  "extensions/connector-codex/dist/host.js",
+  "extensions/connector-codex/dist/host-worker.js",
   "extensions/connector-codex/dist/personal.js",
   "extensions/connector-hermes/dist/launch.js",
   "extensions/connector-hermes/plugin/cotal/_sidecar/standalone.cjs",
