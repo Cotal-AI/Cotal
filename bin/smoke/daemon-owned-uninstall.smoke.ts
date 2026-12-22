@@ -8,15 +8,16 @@
  * verifyLinuxServiceNode's realpath fail ENOENT, then install-service-node.ts:244 detects the link. At fb72fdd5 the catch
  * at install.ts:453 translates this to a source mismatch. With the recheck it instead reports the symlink CONFLICT,
  * with no native writes and the unit and saved receipt intact. Control: absent home without a swap, would-remove.
- * R2 and R3 call the shipped lock-held applyUninstall entry against a lost home and its surviving unit. The ordinary
- * CLI's unlocked path creates the lock's parent, so it is not used to drive this exact recovery boundary.
- * R2 installs a link to a 0755 marker directory at the recovery's systemctl show (install.ts:455). At fb72fdd5
+ * R2 and R3 run `daemon uninstall --yes` with the home and its retained Node intact, and only the receipt removed.
+ * With no saved receipt, both the plan and the locked read recover the unit; recordedUnit marks it recovered.
+ * R2 swaps the home for a link to a 0755 marker directory at systemctl show (install.ts:455), only after the lock exists. At fb72fdd5
  * stopAndDeregister stops the unit, chmods the target to 0700, then refuses DIR_SYMLINK (:1248–1251). With a fresh read
  * it refuses symlink CONFLICT before stop or chmod. Target, marker, link and unit stay intact.
  * R3 installs the same link at systemctl stop, after the fresh read. At fb72fdd5 the result is the same late refusal
- * and chmod as R2. With the fix the stop still happens; hardenHome sees EEXIST after the absent read and refuses
- * CONFLICT: <home> changed after it was read; nothing was changed. No chmod or disable follows; the unit stays intact.
- * R2 and R3 each control against an absent home without the swap: removed, stop and disable recorded.
+ * and chmod as R2. With the fix the stop still happens; hardenHome's O_NOFOLLOW open rejects the replacement link.
+ * Uninstall reports OPERATION_UNKNOWN: the service was told to stop, then <home> changed; uninstall did not continue
+ * and the unit file was kept. No chmod or disable follows; the unit stays intact.
+ * R2 and R3 each control with the same receipt-less home without the swap: removed, stop and disable recorded.
  * Check total: 17 (12 existing PASS lines, 2 existing ROW lines and 3 race ROW lines).
  */
 import assert from "node:assert/strict";
