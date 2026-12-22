@@ -109,15 +109,9 @@ async function delayedMintProvisionerRelay(upstream: string, delayMs: number) {
     const broker = tcpConnect(Number(new URL(upstream).port), "127.0.0.1");
     sockets.add(client); sockets.add(broker); broker.pipe(client);
     let prefix = Buffer.alloc(0), target = false, classified = false, held: Buffer[] | undefined;
-    client.on("data", (data: Buffer) => {
-      if (!classified) {
-        prefix = Buffer.concat([prefix, data]);
-        if (!prefix.includes("\r\n")) return;
-        classified = true;
-        target = /"name"\s*:\s*"cotal:mint-provisioner"/.test(prefix.toString("utf8"));
-        broker.write(prefix); prefix = Buffer.alloc(0); return;
-      }
-      if (!target || delayed > 0) { if (held) held.push(Buffer.from(data)); else broker.write(data); return; }
+    const forward = (data: Buffer) => {
+      if (!target) { broker.write(data); return; }
+      if (held) { held.push(Buffer.from(data)); return; }
       delayed++; held = [Buffer.from(data)];
       const timer = setTimeout(() => {
         timers.delete(timer);
@@ -125,6 +119,20 @@ async function delayedMintProvisionerRelay(upstream: string, delayMs: number) {
         held = undefined;
       }, delayMs);
       timers.add(timer);
+    };
+    client.on("data", (data: Buffer) => {
+      if (!classified) {
+        prefix = Buffer.concat([prefix, data]);
+        const end = prefix.indexOf("\r\n");
+        if (end < 0) return;
+        classified = true;
+        const connectLine = prefix.subarray(0, end + 2), remainder = prefix.subarray(end + 2);
+        target = /"name"\s*:\s*"cotal:mint-provisioner"/.test(connectLine.toString("utf8"));
+        broker.write(connectLine); prefix = Buffer.alloc(0);
+        if (remainder.length) forward(remainder);
+        return;
+      }
+      forward(data);
     });
     const close = () => { client.destroy(); broker.destroy(); sockets.delete(client); sockets.delete(broker); };
     client.on("error", close); broker.on("error", close); client.on("close", close); broker.on("close", close);
