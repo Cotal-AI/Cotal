@@ -5118,12 +5118,12 @@ process.stdin.once('data', () => {
                 accessExchange = "untyped-429";
                 await sleep(5_100);
                 const throttled = await refresh();
-                check("H untyped rate limit reports unconfirmed access", throttled.state === "starting" && throttled.accessObservation === waiting && throttled.pid === baseline.pid);
+                check("H untyped 429 reports unconfirmed access", throttled.state === "starting" && throttled.accessObservation === waiting && throttled.pid === baseline.pid);
                 await waitAccount(s => row(s)?.lastRefusal === waiting, "H account row shows the access reason");
                 accessExchange = undefined;
                 await sleep(5_100);
                 const afterThrottle = await refresh();
-                check("H fresh access clears the untyped rate limit", afterThrottle.state === "answering" && afterThrottle.accessObservation === undefined && afterThrottle.pid === baseline.pid);
+                check("H fresh access clears the untyped 429", afterThrottle.state === "answering" && afterThrottle.accessObservation === undefined && afterThrottle.pid === baseline.pid);
                 const terminal = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-terminal" });
                 check("E control permits terminal selection while answering", terminal.ok && "result" in terminal && "argv" in terminal.result);
                 const stopped = await exchangeDesktopRequest({ paths }, { ...request, op: "agent-stop" });

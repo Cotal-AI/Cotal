@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-When a space refuses this computer's access check while its agent host is still running, Cotal shows that it is trying again. Stop and Open in Terminal explain why they cannot reach the running agent.
+Cotal can now say that it couldn't confirm this computer's access to a space, and that it is trying again, while the agent host there keeps running. Stop and Open in Terminal then explain why they cannot reach the running agent.
