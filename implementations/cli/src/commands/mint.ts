@@ -12,7 +12,7 @@ import {
   protectedCredentialReference, protectedLocalDirectory, readLocalRecordSource,
   validateCredentialMintArguments, workspaceErrorParts,
   writeResult, type MeshTarget, type OutputWarning, type Report,
-  recordOperationSpace, agentGrants, grantMintFlags, singleUseKeyKey, type AgentGrants,
+  recordOperationSpace, agentGrants, grantMintFlags, singleUseKeyKey, type AgentGrants, type AgentGrantSummary,
 } from "@cotal-ai/workspace";
 
 import { staticMintAuthority } from "../lib/credential-authority.js";
@@ -97,12 +97,12 @@ function heldGrants(standing: string, space: string, account: string): AgentGran
   return grants;
 }
 
-const grantText = (grants: AgentGrants) => `read ${channelList(grants.read)}, post ${channelList(grants.post)} and ${grants.role ? `role ${grants.role}` : "no role"}`;
+const grantText = (grants: AgentGrantSummary) => `read ${channelList(grants.read)}, post ${channelList(grants.post)} and ${grants.role ? `role ${grants.role}` : "no role"}`;
 const sameChannels = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((channel) => b.includes(channel));
 
 /** A replacement holds only the grants its persona file, --identity or grant flags name, not the replaced
  *  credential's, so grants that differ from those are named, with the flags that name the replaced ones. */
-function replacedGrantsChanged(held: AgentGrants | undefined, grants: AgentGrants | null, space: string, name: string): OutputWarning[] {
+function replacedGrantsChanged(held: AgentGrants | undefined, grants: AgentGrantSummary | null, space: string, name: string): OutputWarning[] {
   if (!held || !grants || sameChannels(held.read, grants.read) && sameChannels(held.post, grants.post) && held.role === grants.role) return [];
   return [{ code: "REPLACED_GRANTS_CHANGED", target: { space, name, grants: { read: grants.read, post: grants.post, role: grants.role }, replacedGrants: held }, message: `the credential this replaced held ${grantText(held)}, and this one holds ${grantText(grants)}: a replacement holds only the grants its persona file, --identity or its grant flags name, and \`${grantMintFlags(held).trim()}\` names the replaced ones` }];
 }
@@ -404,7 +404,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
 const channelList = (channels: readonly string[]) => channels.length ? channels.join(", ") : "no channel";
 
 /** The receipt rows for an agent credential's grants, naming those carried from `--identity`. */
-function grantRows(grants: AgentGrants & { fromIdentity: readonly string[] }): [string, string][] {
+function grantRows(grants: AgentGrantSummary & { fromIdentity: readonly string[] }): [string, string][] {
   const carried = (grant: string) => grants.fromIdentity.includes(grant) ? " (carried from --identity)" : "";
   return [["May read", `${channelList(grants.read)}${carried("read")}`], ["May post", `${channelList(grants.post)}${carried("post")}`], ["Role", `${grants.role ?? "none"}${carried("role")}`]];
 }

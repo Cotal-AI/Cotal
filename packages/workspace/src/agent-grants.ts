@@ -34,12 +34,16 @@ export function reportedChannelGrants(nats: NatsUserClaims, space: string, owner
   return { read: channels("sub"), post: channels("pub") };
 }
 
-/** The chat-channel ACLs and role an agent credential carries, plus facts that make remint advice
- *  unsupported without a routing-aware credential reader. */
-export interface AgentGrants {
+/** Logical channel grants used by mint requests and receipts. */
+export interface AgentGrantSummary {
   read: string[];
   post: string[];
   role: string | null;
+}
+
+/** The chat-channel ACLs and role an agent credential carries, plus facts that make remint advice
+ *  unsupported without a routing-aware credential reader. */
+export interface AgentGrants extends AgentGrantSummary {
   hasPluginRow: boolean;
   hasDenyRow: boolean;
 }
@@ -77,7 +81,7 @@ export function agentGrants(nats: { pub?: { allow?: string[]; deny?: string[] };
 /** The `auth mint` flags that give a new key these grants, each led by a space. A new key holds only
  *  the grants its mint names, so both ACL flags are named even when empty and persona defaults
  *  are disabled, including a role the original credential did not hold. */
-export function grantMintFlags(grants: AgentGrants): string {
+export function grantMintFlags(grants: AgentGrantSummary): string {
   const read = grants.read.join(",");
   return ` --allow-subscribe${read.startsWith("-") ? "=" : " "}${shellPath(read)} --allow-publish ${shellPath(grants.post.join(","))}${grants.role ? ` --role ${grants.role}` : ""} --no-persona`;
 }
