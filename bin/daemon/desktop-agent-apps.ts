@@ -3,6 +3,7 @@
  *  nothing else; every command comes from that connector's cached install declaration. */
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import type { Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,20 +97,23 @@ export function shownLine(raw: string): string {
 
 interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
 
-/** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
- *  a script that looks for /dev/tty finds none. A time limit, cancel or lost caller decides one loop turn after it comes: if
- *  Cotal has not seen the child's own exit by then, it kills the child's whole group; once Cotal has seen that exit, it sends no
- *  signal and stops the wait instead, so the run settles with the child's own exit and any process it started keeps running.
- *  Exported for the smoke only. */
+/** Run a child with no terminal and report each output line. On POSIX it leads its own session, so a script that looks for
+ *  /dev/tty finds none. The first time limit, cancel or lost caller fixes the stop's cause when it comes. If Cotal has not
+ *  seen the child's own exit by then, it kills the child's whole group at once and the run reports that stop; if Cotal has
+ *  seen the exit, it sends no signal and the run reports the child's own exit. A command that exits at the same moment as
+ *  its time limit or cancel may be reported as stopped. Once a stop has come, the run settles one loop turn after the
+ *  child's exit, without waiting for its output to close; with no stop, it settles once the child has exited and closed its
+ *  output. This side of the child's output is never closed: after the settle, output that arrives is read and dropped, so a
+ *  process the child started keeps running and can keep writing. Exported for the smoke only. */
 export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const tail: string[] = [];
-    // What stopped the child first: its own exit, its time limit, a cancel, or the app going away. Only the first is kept, so a
-    // cancel or a time limit that comes after the child exited, or a cancel after the time limit fired, does not take that stop
-    // as its own.
-    let stoppedBy: "exit" | "time-limit" | "cancel" | "caller-gone" | undefined;
+    // The stop's cause: the first time limit, cancel or lost caller, fixed when it comes.
+    let stoppedBy: "time-limit" | "cancel" | "caller-gone" | undefined;
+    let exited = false, killed = false, settled = false;
+    let exitCode: number | null = null;
     let partial = "";
     let blockedFolder: string | undefined;
     const take = (chunk: Buffer) => {
@@ -131,32 +135,18 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     };
     child.stdout!.on("data", take); child.stderr!.on("data", take);
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
-    // A stop decides one loop turn after it comes. libuv dispatches a child's exit after every other callback of the poll that
-    // reads it, so the check phase that runs `decide` follows that poll for a stop from a timer (the time limit and the
-    // lost-caller check) and for a cancel from an I/O callback in the same batch. Waiting that turn means an exit the process
-    // had already been told of is seen, and that the output the child wrote before it exited is read before the pipes close: up
-    // to 2 MiB per stream, 32 reads of 64 KiB, against a send buffer of 64 KiB as libuv 1.52 sets it, net.core.wmem_default
-    // under libuv 1.48, and at most twice net.core.wmem_max if the child raises it. A child that raised its own send buffer past
-    // 2 MiB, on a host whose wmem_max allows that, can leave output unread. That bound is for Linux; on macOS and Windows the
-    // stop waits the same turn, with no bound stated. An exit that comes after that poll is not seen, and the stop kills the
-    // group.
-    let pending: NonNullable<typeof stoppedBy> | undefined;
+    // The first stop fixes its cause. Before Cotal has seen the child's exit, it kills the group at once; after, it sends no
+    // signal. Either way the run settles one loop turn after the exit. libuv dispatches a child's exit after every other callback
+    // of the poll that reads it, so that turn reads the output the child wrote before it exited: up to 2 MiB per stream, 32 reads
+    // of 64 KiB, against a send buffer of 64 KiB as libuv 1.52 sets it, net.core.wmem_default under libuv 1.48, and at most
+    // twice net.core.wmem_max if the child raises it. A child that raised its own send buffer past 2 MiB, on a host whose
+    // wmem_max allows that, can leave output unread. That bound is for Linux; on macOS and Windows the run waits the same turn,
+    // with no bound stated.
     const stop = (cause: NonNullable<typeof stoppedBy>) => {
-      if (pending) return;
-      pending = cause;
-      setImmediate(decide);
-    };
-    // Before Cotal has seen the child's own exit, a stop kills its group. After it, the stop signals nothing, since the group may
-    // hold another process the child started: it closes this side of the child's pipes, which ends the wait for their close.
-    const decide = () => {
-      if (settled) return;
-      if (stoppedBy === "exit") { stopWaiting(); return; }
-      stoppedBy ??= pending; kill();
-    };
-    // No fallback: if closing a pipe end throws, the run rejects with that error, and nothing is killed in its place.
-    const stopWaiting = () => {
-      try { for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy(); }
-      catch (error) { settle(); reject(error); }
+      if (stoppedBy || settled) return;
+      stoppedBy = cause;
+      if (exited) { setImmediate(() => settle(exitCode)); return; }
+      killed = true; kill();
     };
     const kill = () => {
       try {
@@ -168,21 +158,31 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     const timer = setTimeout(() => stop("time-limit"), opts.timeoutMs);
     // Before Cotal has seen the login's own exit, a cancel kills as the time limit does: the login's process group on Linux and
     // macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not wait for it, or, when SystemRoot is
-    // unset, kills only the login's own process. The run then settles once the child has exited and closed its output. Once Cotal
-    // has seen that exit, a cancel, like the time limit, signals nothing and closes this side of the pipes, so the run settles
-    // with the login's own exit.
+    // unset, kills only the login's own process. The run then settles one loop turn after the login's exit. Once Cotal has seen
+    // that exit, a cancel, like the time limit, signals nothing, and the run settles with the login's own exit.
     const cancel = () => stop("cancel");
-    if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
-    // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in
-    // either, so it stops instead of outliving the app, as the time limit and a cancel stop it: before Cotal has seen the child's
-    // own exit by killing its group, and after that by closing this side of its pipes once the output already written is read.
+    // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in either, so it stops instead
+    // of outliving the app, as the time limit and a cancel stop it: before Cotal has seen the child's own exit by killing its
+    // group, and after that by settling with that exit, while the child's output is left open and read.
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop("caller-gone"); } }, 2_000);
-    let settled = false;
-    const settle = () => { settled = true; clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); };
-    child.once("exit", () => { stoppedBy ??= "exit"; });
-    child.once("error", error => { settle(); reject(error); });
-    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut: stoppedBy === "time-limit", cancelled: stoppedBy === "cancel" && code !== 0, tail, blockedFolder }); });
+    // Settles once. The tail is copied, so a line read later does not change what the caller holds, and the line handler is
+    // detached, so a later line is neither kept nor emitted. The read ends stay open, read and dropped, and do not keep the
+    // process alive.
+    const settle = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel);
+      if (partial.trim()) take(Buffer.from("\n"));
+      // A piped stdout or stderr is a net.Socket (lib/internal/child_process.js createSocket), which has unref().
+      for (const stream of [child.stdout, child.stderr] as Socket[]) { stream.off("data", take); stream.on("data", () => undefined); stream.unref(); }
+      const stopped = killed && stoppedBy !== undefined;
+      resolve({ code, timedOut: stopped && stoppedBy === "time-limit", cancelled: stopped && stoppedBy === "cancel" && code !== 0, tail: [...tail], blockedFolder });
+    };
+    child.once("exit", code => { exited = true; exitCode = code; if (stoppedBy) setImmediate(() => settle(code)); });
+    child.once("error", error => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); reject(error); });
+    child.once("close", code => settle(code));
+    if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
   });
 }
 
@@ -585,11 +585,10 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
 export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed in.";
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
- *  sign-in for `agent-app-sign-in-cancel`. On a cancel the login is killed, as run() kills it, and, unless the login had already
- *  exited by itself or its time limit had already stopped it, the sign-in refuses as cancelled once the login process has
- *  exited and closed its output, or at once if the login had not started. A login its time limit stopped first fails as timed
- *  out. A login that exited by itself first ends on its own exit code once its output closes, even when a cancel or the time
- *  limit comes in between. */
+ *  sign-in for `agent-app-sign-in-cancel`. A cancel that comes before Cotal has seen the login's exit kills the login, as
+ *  run() kills it, and the sign-in refuses as cancelled once the login has exited, unless it exited with code 0, or at once if
+ *  the login had not started. A login its time limit stopped first fails as timed out. A login that exited before a cancel or
+ *  its time limit ends on its own exit code. With neither, the sign-in ends once the login has exited and closed its output. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;
