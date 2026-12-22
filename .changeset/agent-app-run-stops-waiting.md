@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-When an agent app's command has exited, Cotal has seen it exit, and a process it started still holds its output, a time limit or cancel no longer stops that process. Cotal stops waiting and reports the command's own exit, and that process keeps running after Cotal returns. A process in another session that holds the output no longer keeps the run waiting past the time limit: a version read, for example, ends at its limit and still shows the version the command printed.
+When an agent app's command is stopped by its time limit or a cancel, Cotal no longer waits for its output to close: it reports the stop and returns once the command has exited. If the command had already exited when the limit or cancel came, nothing is stopped, Cotal reports the command's own exit, and a process it started keeps running, even if it keeps writing output; a version read, for example, ends at its limit and still shows the version the command printed. A command that exits at the same moment as its time limit or cancel may be reported as stopped.

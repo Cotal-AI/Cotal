@@ -4,8 +4,9 @@
  *
  * A cancel names the attempt it means, so a cancel aimed at a finished attempt never stops a later one. It is answered only
  * after the named attempt has settled, meaning its request has ended: the provider's login process, if it started, has exited
- * and closed its output, and the change it held is released. It answers with what happened: `cancelled` when a cancel stopped
- * it, `completed` when it ended on its own, and `not-found` for an attempt this worker never started or does not remember.
+ * and, unless the cancel or its time limit stopped it, closed its output, and the change it held is released. It answers with
+ * what happened: `cancelled` when a cancel stopped it, `completed` when it ended on its own, and `not-found` for an attempt
+ * this worker never started or does not remember.
  * A cancel naming an attempt that isn't running stops nothing.
  */
 import { randomBytes } from "node:crypto";
@@ -26,7 +27,7 @@ export interface SignInAttempt {
    *  first thing to stop the login, before the time limit, and the login then ended with anything but exit code 0. */
   readonly stoppedByCancel: () => void;
   /** The caller calls this once, after the sign-in has ended in any way: after the login process, if it started, has exited
-   *  and closed its output, and after the change it held is released. */
+   *  and, unless a cancel or its time limit stopped it, closed its output, and after the change it held is released. */
   readonly settled: () => void;
 }
 

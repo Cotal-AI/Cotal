@@ -37,16 +37,20 @@
  *      naming the held sign-in's own attempt, answers `cancelled` and its login is gone. COUNT
  *      `sign_in_cancel_not_found reply=not-found attempt_matches=1 held_alive=1 control_reply=cancelled control_left=0`.
  *  C8: the shipped run() (desktop-agent-apps.ts) on a stand-in login whose stdout a grandchild in its own session (setsid) keeps
- *      open for about a second after the login's process group is killed, so the child's close comes late. With a 200 ms time
- *      limit, the limit fires first, and the signal is aborted after it and before the close: the run reports timed out and not
- *      cancelled. The control in the same cell, with a 60 s limit, aborts first: the run reports cancelled and not timed out.
- *      One check, so the file's total goes from 241 to 242. COUNT
- *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 abort_before_close=1 control_timed_out=0 control_cancelled=1`.
- *  run() also keeps the login's own exit as a thing that stopped it, so a cancel or time limit after that exit, and before the
- *  close, does not take the stop as its own. A stop decides one loop turn after it arrives, so it sees an exit the loop had
- *  already been told about. Once Cotal has seen the child's own exit, a time limit, cancel or lost caller sends no signal:
- *  run() closes its own ends of the child's pipes and settles with the child's own exit. C9, C10 and C11 add one check each,
- *  and N1, N2, N3, D1 and D2 below one more each, so the file's total is 250.
+ *      open for about a second after the login's process group is killed. With a 200 ms time limit, the limit fires first and
+ *      kills the group; the run settles one loop turn after the login's exit without waiting for the grandchild, so it has
+ *      settled when the signal is aborted at 400 ms: the run reports timed out and not cancelled. The control in the same cell,
+ *      with a 60 s limit, aborts first: the run reports cancelled and not timed out. One check, so the file's total goes from
+ *      241 to 242. COUNT
+ *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 settled_before_abort=1 control_timed_out=0 control_cancelled=1`.
+ *  The first time limit, cancel or lost caller fixes the stop's cause at the moment it comes. If Cotal has not seen the child's
+ *  own exit by then, it kills the child's group at once and the run reports that stop; if Cotal has seen the exit, it sends no
+ *  signal and the run reports the child's own exit. Once a stop has come, the run settles one loop turn after the child's
+ *  exit, without waiting for its output to close; with no stop, it settles once the child has exited and closed its output.
+ *  run() never closes its own ends of the child's output: after the settle they are read and dropped, and do not keep the
+ *  process alive. A command that exits at the same moment as its stop may be reported as stopped: D1 and D2 are that
+ *  boundary. C9, C10 and C11 add one check each, N1, N2, N3, D1 and D2 one more each, and R1 to R6 one more each, so the
+ *  file's total is 256.
  *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes its pid to a marker file just
  *      before it exits, and exits 3, with a 60 s limit. 200 ms after the marker is seen, `process.kill(pid, 0)` throws ESRCH: a
  *      zombie still answers it, so the login has been reaped and its exit emitted. The signal is then aborted, before the close.
@@ -97,24 +101,59 @@
  *  D1: inside that callback, before the go file, the cell writes one byte to a socket pair whose other end the cell reads, and
  *      after the zombie wait it returns. The read callback for that byte is an I/O callback in the next poll, in the same batch
  *      as the login's exit and output, and it aborts the signal there, which is where a cancel over the service's socket runs.
- *      The abort is never made from the setImmediate callback itself. D1 does not show the login's output unread at the
- *      cancel: the kernel returns a batch in the order each descriptor was first linked to its ready list, which the cell
- *      does not control, so the output can come before the byte. D2 carries that claim. Inside the byte's read callback,
- *      immediately before the abort, the cell reads the login's state: it is still a zombie, since libuv reaps a child only in
- *      uv__wait_children, from the signal watcher, which runs after every other callback of the batch (libuv 1.52.1
- *      src/unix/linux.c:1538-1547 and :1560-1563, process.c:75-78 and :127-131; the same at 1.48.0, linux.c:1520-1545). The
- *      limit is 60 s. The run reports code 0, not cancelled and not timed out; its last tail line is `codex-cli 9.8.7`; the
- *      holder's file then appears. The control in the same cell is a looping login with the same holder and the same byte; in
- *      that byte's read callback, before the abort, its login has not exited. The run reports cancelled, and the holder's file
- *      never appears in the 3 s that follow. COUNT
- *      `stop_before_exit_seen_cancel code=0 cancelled=0 timed_out=0 zombie_at_stop=1 version_in_tail=1 holder_finished=1 control_alive_at_stop=1 control_cancelled=1 control_holder_finished=0`;
+ *      The abort is never made from the setImmediate callback itself. Inside the byte's read callback, immediately before the
+ *      abort, the cell reads the login's state: it is still a zombie, since libuv reaps a child only in uv__wait_children, from
+ *      the signal watcher, which runs after every other callback of the batch (libuv 1.52.1 src/unix/linux.c:1538-1547 and
+ *      :1560-1563, process.c:75-78 and :127-131; the same at 1.48.0, linux.c:1520-1545). So Cotal has not seen the exit at the
+ *      cancel: the cancel kills the login's group at once, which ends the holder, and the run settles one loop turn after the
+ *      exit is dispatched, with the login's own code 0. A cancel whose login ended with code 0 is not reported as cancelled,
+ *      so the run reports code 0, not cancelled and not timed out. The output the login wrote is read in the poll that
+ *      dispatches the exit, before the settle, so its last tail line is `codex-cli 9.8.7`. D1 makes no claim about lines read
+ *      before the cancel: the kernel returns a batch in the order each descriptor was first linked to its ready list, which the
+ *      cell does not control. The limit is 60 s. The control in the same cell is a looping login with the same holder and the
+ *      same byte; in that byte's read callback, before the abort, its login has not exited. The run reports cancelled, and the
+ *      holder's file never appears in the 3 s that follow. COUNT
+ *      `stop_before_exit_seen_cancel code=0 cancelled=0 timed_out=0 zombie_at_stop=1 version_in_tail=1 holder_finished=0 control_alive_at_stop=1 control_cancelled=1 control_holder_finished=0`;
  *  D2: the same login with a 300 ms limit. The callback also waits, the same bounded way, until the limit is overdue, and
  *      returns; the limit's timer runs in the next timers phase, before the poll that reads the exit. Its fields are read at
- *      the end of that callback, after the overdue wait, the last moment before the timer, with no poll between. The run
- *      reports code 0 and not timed out; its last tail line is `codex-cli 9.8.7`; the holder's file then appears. The control
- *      is the looping login with the same holder and the same wait, whose login has not exited at that moment: the run
- *      reports timed out, and the holder's file never appears in the 3 s that follow. COUNT
- *      `stop_before_exit_seen_limit code=0 timed_out=0 zombie_at_stop=1 limit_overdue_at_stop=1 lines_before_stop=0 version_in_tail=1 holder_finished=1 control_alive_at_stop=1 control_timed_out=1 control_holder_finished=0`.
+ *      the end of that callback, after the overdue wait, the last moment before the timer, with no poll between. Cotal has not
+ *      seen the exit at the limit, so the limit kills the login's group at once, which ends the holder; the run reports timed
+ *      out, with the login's own code 0, and its last tail line is `codex-cli 9.8.7`. The control is the looping login with the
+ *      same holder and the same wait, whose login has not exited at that moment: the run reports timed out, and the holder's
+ *      file never appears in the 3 s that follow. COUNT
+ *      `stop_before_exit_seen_limit code=0 timed_out=1 zombie_at_stop=1 limit_overdue_at_stop=1 lines_before_stop=0 version_in_tail=1 holder_finished=0 control_alive_at_stop=1 control_timed_out=1 control_holder_finished=0`.
+ *  R1 to R6 drive the shipped run() on stand-in logins with a holder `sh -c 'sleep 2; touch <done>' &` in the login's group
+ *  unless named otherwise. Times are printed as notes and are not predicted.
+ *  R1: a stop before the exit is seen. A looping login with a 300 ms limit: the limit kills its group, the run reports timed
+ *      out with no exit code, and the holder's file never appears in the 3 s that follow. The control is a login that exits 0
+ *      at once, with the same limit: the run reports code 0, not timed out, and the holder's file appears. COUNT
+ *      `stop_before_exit_kills timed_out=1 code=null holder_finished=0 control_timed_out=0 control_code=0 control_holder_finished=1`;
+ *  R2: the exit seen before the stop. A login that exits 3 at once, with a 60 s limit; once its pid answers ESRCH, the signal
+ *      is aborted. The run reports code 3, not cancelled and not timed out, and the holder's file appears. The control is a
+ *      looping login aborted 100 ms in: the run reports cancelled, and the holder's file never appears. COUNT
+ *      `exit_seen_before_stop code=3 cancelled=0 timed_out=0 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
+ *  R3: a signal already aborted when run() starts. The login prints `started` and loops. The cancel is made before the login's
+ *      exit can be seen, so it kills the group at once: the run reports cancelled with no exit code, and the holder's file never
+ *      appears. The control is the same login with a signal that is never aborted and a 300 ms limit: the run reports timed out
+ *      and not cancelled. COUNT
+ *      `already_aborted_cancels cancelled=1 code=null holder_finished=0 control_cancelled=0 control_timed_out=1`;
+ *  R4: after the settle, a line is neither kept nor emitted. A login whose holder waits for a file the cell writes after the
+ *      settle, then prints `late line` and touches its file; the login exits 0 at once, with a 300 ms limit. Half a second after
+ *      the holder's file appears, the tail the run returned has no `late line`, and no emitted line is `late line`. The
+ *      control's holder prints `early line` at once, before the login exits, and the login waits 200 ms before it exits: that
+ *      line is in the tail and was emitted. COUNT
+ *      `late_line_dropped late_in_tail=0 late_emitted=0 holder_finished=1 control_early_in_tail=1 control_early_emitted=1`;
+ *  R5: a holder that writes after the settle keeps running and finishes. Its holder waits for a file the cell writes after the
+ *      settle, then writes a line every 100 ms for 2 s, then touches its file; an EXIT trap writes its exit status. The login
+ *      exits 0 at once, with a 300 ms limit. The holder's file appears and its status is 0. The control is a looping login with
+ *      the same holder: the limit kills the group, so the holder's file never appears and no status is written. COUNT
+ *      `writer_survives_settle holder_finished=1 holder_status=0 control_holder_finished=0 control_holder_status=none`;
+ *  R6: the kill path settles without waiting for output a process in another session holds. A looping login starts
+ *      `setsid sh -c 'echo $$ > <pid>; sleep 5' &`, with a 300 ms limit. The cell records the order of two events: the run's
+ *      settle, and the holder's exit, read from its pid. The settle comes first, timed out with no exit code. The control is a
+ *      run with no stop: a login that exits 0 at once with a setsid holder that holds the output for 1 s and a 5 s limit; it
+ *      settles only after the holder has exited, with code 0. COUNT
+ *      `kill_settles_before_holder settled_first=1 timed_out=1 code=null control_settled_first=0 control_code=0`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
