@@ -2,4 +2,4 @@
 "@cotal-ai/auth": patch
 ---
 
-Let interactive actors renew roots near expiry by signing in again without changing their lifecycle.
+Signing in again now renews access that has expired or is within 30 days of expiring, and keeps the same identity.
