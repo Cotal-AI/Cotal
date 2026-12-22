@@ -3,20 +3,22 @@
 use crate::{update_receipt::Receipt, update_view::UpdateView};
 use std::time::SystemTime;
 
-/// The view `snapshot` returns before reading any record: unsupported, carrying the word of the first check `support_word` fails
-/// (an image-based system, or a missing prerequisite); setup-incomplete when every check passes and `state_dir` is false; None
-/// otherwise.
-pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool) -> Option<UpdateView> {
+pub(crate) const DNF_UNSUPPORTED: i32 = 69;
+
+/// The first setup problem, if any. Only a clear answer from the worker overrides the existing RPM prerequisite check.
+pub(crate) fn setup_problem(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool, dnf_status: impl FnOnce() -> Option<i32>)
+    -> Option<(&'static str, Option<&'static str>)> {
+    if let Some(word) = support_word(format, exists) { return Some(("unsupported", Some(word))); }
+    if format == Some("rpm") && dnf_status() == Some(DNF_UNSUPPORTED) { return Some(("unsupported", Some("no-dnf"))); }
+    (!state_dir).then_some(("setup-incomplete", None))
+}
+
+/// The view `snapshot` returns when it cannot read the updater's result record because setup is incomplete or unsupported.
+pub(crate) fn setup_view(format: Option<&str>, exists: impl Fn(&str) -> bool, state_dir: bool, dnf_status: impl FnOnce() -> Option<i32>) -> Option<UpdateView> {
+    let (phase, reason) = setup_problem(format, exists, state_dir, dnf_status)?;
     let mut view = UpdateView::disabled();
-    view.reason = None;
-    if let Some(word) = support_word(format, exists) {
-        view.phase = "unsupported";
-        view.reason = Some(word.into());
-    } else if !state_dir {
-        view.phase = "setup-incomplete";
-    } else {
-        return None;
-    }
+    view.phase = phase;
+    view.reason = reason.map(Into::into);
     Some(view)
 }
 

@@ -7,6 +7,43 @@ state=/var/lib/cotal-package-update
 app=/usr/lib/Cotal
 key=/usr/share/keyrings/cotal-archive.asc
 mode=${1:-}
+
+# Use the resolved DNF5 binary for every RPM update. DNF4's lock plugin can be bypassed by the updater's plugins=0 setting.
+# Even --version opens a log, so both callers must supply their own scratch directory.
+readonly DNF_UNSUPPORTED=69
+rpm_dnf() {
+  local binary resolved report
+  binary=$(command -v dnf) || return 1
+  resolved=$(readlink -f -- "$binary" 2>/dev/null) || return 1
+  [[ ${resolved##*/} == dnf5 ]] || return "$DNF_UNSUPPORTED"
+  [[ -x $resolved ]] || return 1
+  report=$(timeout "$@" -k 5 30 env -u LANGUAGE -u LANG LC_ALL=C "$resolved" --setopt="logdir=$work" --version 2>/dev/null) || return 1
+  [[ ${report%%$'\n'*} =~ ^dnf5\ version\ 5\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return "$DNF_UNSUPPORTED"
+  dnf=$resolved
+}
+
+if [[ $mode == supported ]]; then
+  # This is a direct, unprivileged query. The service template passes any instance name through to this script.
+  [[ $EUID != 0 && ! -v INVOCATION_ID ]] || exit 2
+  kind=$(cat "$app/package-format") || exit 1
+  case $kind in deb) exit 0 ;; rpm) ;; *) exit 1 ;; esac
+  umask 077
+  work=''
+  trap 'if [[ -n $work ]]; then rm -rf -- "$work" || exit 1; fi' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+  cd -- "${TMPDIR:-/tmp}" || exit 1
+  work=$(mktemp -d "$PWD/cotal-dnf-support.XXXXXXXX") || exit 1
+  export HOME=$work XDG_CONFIG_HOME=$work/config XDG_CACHE_HOME=$work/cache XDG_DATA_HOME=$work/data XDG_STATE_HOME=$work/state
+  export XDG_RUNTIME_DIR=$work TMPDIR=$work
+  cd -- "$work"
+  # Keep the version process in the app timeout's group so TERM can reach it and the shell can clean up.
+  result=0
+  rpm_dnf --foreground || result=$?
+  exit "$result"
+fi
+
 case $mode in scheduled|check|install|admin-install|enable|disable) ;; *) exit 2 ;; esac
 # systemd sets the unit's invocation id; the run record is named by it, so nothing runs without one.
 [[ ${INVOCATION_ID:-} =~ ^[0-9a-f]{32}$ ]] || exit 1
@@ -269,21 +306,6 @@ apt_policy_candidate() {
   [[ $candidate == '(none)' ]] && { printf none; return 0; }
   version "$candidate" || return 1
   printf '%s' "$candidate"
-}
-
-# The rpm updater runs only with DNF5, the one DNF whose lock and exclude decisions the updater has measured. On DNF4 a
-# versionlocked package was offered as newer; its lock is a plugin, which the updater's plugins=0 likely turns off. `dnf` must resolve to a
-# binary named dnf5 whose own version report names DNF5; every dnf call then uses that resolved path, never PATH. Anything
-# else is unsupported, before any lookup.
-# DNF5 opens its log file even for --version, in /var/log when run as root, so every call, this one included, names this
-# run's own folder as its logdir; the folder is deleted with the run.
-rpm_dnf() {
-  local resolved report
-  resolved=$(readlink -f -- "$(command -v dnf)" 2>/dev/null) || return 1
-  [[ ${resolved##*/} == dnf5 && -x $resolved ]] || return 1
-  report=$(timeout -k 5 30 env -u LANGUAGE -u LANG LC_ALL=C "$resolved" --setopt="logdir=$work" --version 2>/dev/null) || return 1
-  [[ ${report%%$'\n'*} =~ ^dnf5\ version\ 5\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  dnf=$resolved
 }
 
 rpm_candidate() {
