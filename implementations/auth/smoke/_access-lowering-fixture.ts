@@ -262,6 +262,7 @@ export const NON_AGENT_MINTS: Record<Exclude<Profile, "agent">, ProfileMint> = {
   backup: mintOf("backup", { backup: { operation: "inspect", selection: "full" } }),
   restore: mintOf("restore", { restore: { operation: "initiate", stream: `CHAT_${F2_SPACE}` } }),
   delivery: mintOf("delivery"),
+  "delivery-mode-reader": mintOf("delivery-mode-reader"),
   "membership-rw": mintOf("membership-rw"),
   "space-quiescence-reader": mintOf("space-quiescence-reader"),
   probe: mintOf("probe"),

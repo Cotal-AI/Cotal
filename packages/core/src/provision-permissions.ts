@@ -1,4 +1,5 @@
 import { spaceQuiescenceReaderGrants } from "./space-quiescence-resources.js";
+import { deliveryModeReaderPermissions } from "./provision-delivery-mode-reader.js";
 import { eventPayloadStream, eventPayloadSubject } from "./event-payloads.js";
 import { channelPolicy, routesClearOf, routesNotCovered } from "./channel-policy.js";
 import { lowerCallForbids } from "./call-forbid.js";
@@ -40,6 +41,7 @@ export type Profile =
   | "backup"
   | "restore"
   | "delivery"
+  | "delivery-mode-reader" // one-shot read of the plugin channel record before a delivery mint
   // The delivery daemon's artifacts service: the request-path store credential and the lease
   // holder's sweeper. Never issuable to a peer ({@link artifactDataPermissions}).
   | "artifact-data"
@@ -317,6 +319,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (isEnvironmentManagerProfile(profile)) return environmentManagerPermissions(profile, space, pr, opts.environmentManager);
   if (opts.environmentManager) throw new Error(`permissionsFor: environmentManager pins cannot ride ${profile}`);
   if (profile === "delivery") return deliveryPermissions(space, pr, opts.pluginChannelsEnabled); // scoped server-side Plane-3 infra
+  if (profile === "delivery-mode-reader") return deliveryModeReaderPermissions(space, pr.connId);
   if (profile === "artifact-data") return artifactDataPermissions(space, pr);
   if (profile === "artifact-sweeper") return artifactSweeperPermissions(space, pr);
   if (profile === "manager-caller") return managerCallerPermissions(space, pr, opts);

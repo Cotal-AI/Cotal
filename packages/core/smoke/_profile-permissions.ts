@@ -76,6 +76,7 @@ export const PROFILE_MINTS: Record<Profile, () => ProfileMint[]> = {
   backup: via("backup", { backup: { operation: "inspect", selection: "full" } }),
   restore: via("restore", { restore: { operation: "initiate", stream: `CHAT_${SPACE}` } }),
   delivery: via("delivery"),
+  "delivery-mode-reader": via("delivery-mode-reader"),
   "membership-rw": via("membership-rw"),
   "space-quiescence-reader": via("space-quiescence-reader"),
   probe: via("probe"),
