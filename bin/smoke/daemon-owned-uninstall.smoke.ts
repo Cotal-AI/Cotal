@@ -6,9 +6,9 @@
  * Check total: 12 (10 existing checks and these 2 rows).
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -20,10 +20,71 @@ import { managerViaDaemon, openVerified, queryDaemon } from "../daemon/client.js
 import { requestInstalledDaemon } from "../daemon/install.js";
 import { excludeLifetime, holdLifetime } from "../daemon/lifetime.js";
 import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
+import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
+
+for (const dryRun of [true, false]) {
+  const root = mkdtempSync(join(tmpdir(), "dou-home-"));
+  try {
+    const account = join(root, "home"), cotal = join(account, ".cotal"), runtime = join(root, "rt");
+    const home = join(cotal, "daemon"), missing = join(root, "missing");
+    for (const dir of [cotal, runtime]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const native = lostHomeNativeFixture(root, home, account);
+    native.defaultUnit(true);
+    const env = smokeTelemetryEnv({ ...native.env, HOME: account, COTAL_HOME: cotal, XDG_RUNTIME_DIR: runtime,
+      XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"),
+      USER: "probe", LOGNAME: "probe", TMPDIR: root });
+    const unit = join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName);
+    const call = (op: string, ...flags: string[]) => {
+      const child = spawnSync(process.execPath, [entry, "daemon", op, "--json", ...flags], { env, cwd: root, encoding: "utf8", timeout: 20_000 });
+      assert.ok(child.stdout, `${op} did not return JSON`);
+      return JSON.parse(child.stdout) as { result?: { state: string }; error?: { code: string; message: string } };
+    };
+    assert.equal(call("install").result?.state, "installed");
+    const savedHome = join(cotal, "saved-daemon");
+    // Keep an intact copy for the real-uninstall control, including its receipt.
+    renameSync(home, savedHome);
+    symlinkSync(missing, home);
+    const calls = () => readFileSync(native.calls, "utf8");
+    const before = calls();
+    const original = readFileSync(unit);
+    const receipt = join(savedHome, "service-unit.json");
+    const originalReceipt = readFileSync(receipt);
+    const link = lstatSync(home, { bigint: true });
+    const flags = [dryRun ? "--dry-run" : "--yes"];
+    const refused = call("uninstall", ...flags);
+    assert.equal(refused.error?.code, "CONFLICT");
+    assert.equal(refused.error?.message, `${home} is a symbolic link, not a daemon folder; nothing was changed`);
+    assert.equal(calls(), before, "no native call was recorded");
+    assert.equal(readlinkSync(home), missing);
+    assert.equal(lstatSync(home, { bigint: true }).ino, link.ino);
+    assert.equal(lstatSync(missing, { throwIfNoEntry: false }), undefined);
+    assert.equal(lstatSync(join(home, "service-repair.lock"), { throwIfNoEntry: false }), undefined);
+    assert.deepEqual(readFileSync(unit), original);
+    assert.deepEqual(readFileSync(receipt), originalReceipt);
+    rmSync(home);
+    const refusal = `${refused.error.code}: ${refused.error.message}`;
+    if (dryRun) {
+      const control = call("uninstall", ...flags);
+      assert.equal(control.result?.state, "would-remove");
+      assert.equal(lstatSync(home, { throwIfNoEntry: false }), undefined);
+      assert.deepEqual(readFileSync(unit), original);
+      console.log(`ROW uninstall dry run | dangling home: ${refusal} | absent home: ${control.result.state}`);
+    } else {
+      renameSync(savedHome, home);
+      const control = call("uninstall", ...flags);
+      assert.equal(control.result?.state, "removed");
+      assert.match(calls().slice(before.length), /"operation":"stop"[\s\S]*"operation":"disable"/);
+      assert.equal(existsSync(unit), false);
+      assert.equal(existsSync(join(home, "service-unit.json")), false);
+      console.log(`ROW real uninstall | dangling home: ${refusal} | native calls: none | files: unchanged | intact home: ${control.result.state} | native calls: stop and disable`);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
 const barrierRoot = mkdtempSync(join(tmpdir(), "dou-lock-"));
 const barrierPath = join(barrierRoot, "daemon.lock");
 const holder = holdLifetime(barrierPath);
@@ -219,3 +280,4 @@ syncBuiltinESMExports();\n`);
     console.log(`Retained ${mode} uninstall fixture: ${root}`);
   }
 }
+console.log("owned uninstall: 12 checks passed");
