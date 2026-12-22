@@ -3635,6 +3635,33 @@ export const scenarios = [
       } else await page.getByText('Terminal opened for writer-1.', { exact: true }).first().waitFor();
     },
   })),
+  {
+    name: 'agent-space-access-unconfirmed',
+    state: { installed: true, signedIn: true, connected: true, agentTerminal: true, agents: [{ ...auditAgents[0], agents: [{ ...auditAgents[0].agents[0], lifecycleUid: 'test-0' }] }] },
+    act: async page => {
+      await page.click('#view-running');
+      await page.evaluate(() => {
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        window.__TAURI_INTERNALS__.invoke = (command, args) => {
+          if (command !== 'daemon_request' || !['agent-stop', 'agent-terminal'].includes(args.request.op)) return invoke(command, args);
+          return Promise.resolve({ v: 1, event: 'result', ok: false, error: window.__ordinaryAgentRefusal
+            ? { code: 'TARGET_UNAVAILABLE', message: 'The Manager for this local agent is not answering.' }
+            : { code: 'TARGET_UNAVAILABLE', native: { code: 'SPACE_ACCESS_UNCONFIRMED' }, message: 'Private fixture diagnostic' } });
+        };
+      });
+    },
+    expect: async page => {
+      const message = page.locator('#running-message');
+      const expected = "Cotal couldn't confirm this computer's access to this space, so it can't open or stop this agent from here. The agent keeps running.";
+      for (const action of ['Open in Terminal', 'Stop']) {
+        await page.getByRole('button', { name: `${action} writer-1`, exact: true }).click();
+        await message.getByText(expected, { exact: true }).waitFor();
+      }
+      await page.evaluate(() => { window.__ordinaryAgentRefusal = true; });
+      await page.getByRole('button', { name: 'Stop writer-1', exact: true }).click();
+      await message.getByText(/TARGET_UNAVAILABLE\s+The Manager for this local agent is not answering/).waitFor();
+    },
+  },
   ...["success", "refused", "exited"].map(outcome => ({
     name: `agent-stop-${outcome}`,
     state: { installed: true, signedIn: true, connected: true, agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 2).map((agent, index) => ({ ...agent, lifecycleUid: `test-${index}` })) }] },
