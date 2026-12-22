@@ -8,7 +8,7 @@ import { generationKey, recordParentAdmission } from "./managed-parent-admission
 import type { JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import {
-  acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, DISPLAY_LABEL_PURGE_SCOPE, listingAcceptedToken, TAGS_CAPABILITY,
+  acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY,
   importNativeSubjectPermissions, mintGeneration, parseServiceSpec, prepareListing, parseServiceStatus, readPluginChannelSpaceState, readSvcRecordLeader, recordSpecKey, recordStatusKey,
   RECORD_KINDS, remoteManagerServePrincipal, serveIssuanceGateKv, SERVICE_ACCESS_TTL_SECONDS, SERVICE_SESSION_ANCHORS_FIELD, writeAcceptedRow,
   type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef, type IssuerSession, type PluginChannelSpaceSnapshot, type SignerAnchor,
@@ -332,12 +332,6 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
           // Path A uses core's release seam: check, activation CAS, then the accepted-row write.
           beforeRelease: async () => { await beforeRelease?.(); await beforeCommit(); },
         }, mint);
-        if (defer) {
-          const required = acceptedReadGrant(space, listingAcceptedToken(connId, t.exp));
-          const rows = importNativeSubjectPermissions(prepared.permissions);
-          if (rows.publish.allow.mode !== "patterns" || !rows.publish.allow.patterns.includes(required))
-            throw new EpEnvelopeError("permission-denied", "listing issuance: this connection name is bound to an earlier issuance that no longer matches; reconnect under a fresh connection name");
-        }
         return prepared;
       };
       if (defer) return deferredIssue(issuer, prepare);
