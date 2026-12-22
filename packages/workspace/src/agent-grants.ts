@@ -37,20 +37,33 @@ export function reportedChannelGrants(nats: NatsUserClaims, space: string, owner
 /** The channel ACLs and role an agent credential carries. */
 export interface AgentGrants { read: string[]; post: string[]; role: string | null }
 
-/** An agent credential's grants, read back from the rows the agent profile mints: the
- *  `chat.*.*.<channel>` subscribe rows are its read ACL, its own `chat.<owner>.<actor>.<channel>`
- *  publish rows its post ACL, and the `svc_<role>` TASK bind row its role. */
-export function agentGrants(nats: { pub?: { allow?: string[] }; sub?: { allow?: string[] } }, space: string): AgentGrants {
+/** An agent credential's grants, read back from the rows the agent profile mints. Chat and plugin
+ *  rail rows both return their logical channel names; native deny rows exclude a plugin row that
+ *  the broker would not admit. The `svc_<role>` TASK bind row carries its role. */
+export function agentGrants(nats: { pub?: { allow?: string[]; deny?: string[] }; sub?: { allow?: string[]; deny?: string[] } }, space: string): AgentGrants {
   const chat = chatSubjectPrefix(space);
   const allowed = (rows: unknown): string[] => Array.isArray(rows) ? rows.filter((row): row is string => typeof row === "string") : [];
-  const channels = (rows: readonly string[], own: boolean) => [...new Set(rows.filter((row) => row.startsWith(chat))
-    .map((row) => row.slice(chat.length).split("."))
-    .filter(([owner, actor]) => own ? owner !== "*" && actor !== "*" : owner === "*" && actor === "*")
-    .map((parts) => parts.slice(2).join(".")).filter(Boolean))];
+  const channels = (direction: "sub" | "pub", own: boolean) => {
+    const rows = allowed(nats[direction]?.allow), deny = allowed(nats[direction]?.deny);
+    const names: string[] = [];
+    for (const row of rows) {
+      if (row.startsWith(chat)) {
+        const parts = row.slice(chat.length).split(".");
+        if ((own ? parts[0] !== "*" && parts[1] !== "*" : parts[0] === "*" && parts[1] === "*") && parts.length > 2)
+          names.push(parts.slice(2).join("."));
+        continue;
+      }
+      const parsed = parseSubject(row);
+      if (parsed?.kind !== PLUGIN_CHANNEL_ROOT || (own ? parsed.owner === "*" || parsed.actor === "*" : parsed.owner !== "*" || parsed.actor !== "*")) continue;
+      const permissions = importNativeSubjectPermissions({ [direction]: { allow: [row], deny } });
+      if (issuedPermitsPattern(direction === "sub" ? permissions.subscribe : permissions.publish, row)) names.push(parsed.rest);
+    }
+    return [...new Set(names)];
+  };
   const task = `$JS.API.CONSUMER.INFO.${taskStream(space)}.svc_`;
   const post = allowed(nats.pub?.allow);
   const role = post.find((row) => row.startsWith(task))?.slice(task.length);
-  return { read: channels(allowed(nats.sub?.allow), false), post: channels(post, true), role: role && /^[A-Za-z0-9_-]+$/.test(role) ? role : null };
+  return { read: channels("sub", false), post: channels("pub", true), role: role && /^[A-Za-z0-9_-]+$/.test(role) ? role : null };
 }
 
 /** The `auth mint` flags that give a new key these grants, each led by a space. A new key holds only

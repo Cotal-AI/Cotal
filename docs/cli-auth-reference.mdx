@@ -120,8 +120,9 @@ It names the file and `cotal persona show <name> --space <space>` to inspect it.
 of letters, digits, `_` and `-` refuses the same way, naming `cotal persona edit <name> --space <space>`.
 These persona refusals leave the `--out` directory tree unchanged. With
 `--identity` naming an agent credential this space issued, the new credential keeps that
-credential's read channels, post channels and role in place of the persona's, and each flag still
-replaces its own grant. The receipt lists the grants as May read, May post and Role, marking those
+credential's read channels on either channel rail, post channels on either rail and role in place
+of the persona's, and each flag still replaces its own grant. A provisioned mint writes those
+logical channels on the rail selected by the current protected state. The receipt lists the grants as May read, May post and Role, marking those
 carried from `--identity`; JSON has them under `result.grants`, with `fromIdentity` naming the
 carried ones. An empty ACL flag means no explicit entries. The native read-ACL resolver still enforces boot membership.
 Without a matching persona, `--identity` or grant flags, the agent credential has no channel grants
@@ -153,7 +154,8 @@ valid refuses `CONFLICT`, naming its expiry, and so does one that is not a nativ
 replaced warns `REPLACED_PROFILE_CHANGED`. A replacement holds only the grants its persona file,
 `--identity` or grant flags name, not those of the agent credential it replaced. When both are
 agent-profile credentials, the old one names this space's account as issuer, and their grants
-differ, the receipt warns `REPLACED_GRANTS_CHANGED`, naming both and the
+differ, the receipt warns `REPLACED_GRANTS_CHANGED`, naming ordinary and plugin channels from both
+channel rails and the
 `--allow-subscribe`, `--allow-publish` and
 `--role` flags that name the replaced ones. With no standing credential under the label, `--replace`
 mints a new one and warns `NOTHING_REPLACED`. Exported files stay unchanged; the warning names
