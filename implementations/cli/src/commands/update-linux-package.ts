@@ -5,8 +5,8 @@ import { CommandFailure, writeResult, type Presentation } from "@cotal-ai/worksp
 import { cliPackageRoot } from "../seed/paths.js";
 import type { CommandResult } from "./update-process.js";
 import { readPointer, readText } from "./update-linux-pointer.js";
-import { attributeStart, resultOf, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
-import { parseRunFile, type RunFile } from "./update-linux-runs.js";
+import { attributeStart, reconcileRun, resultOf, unitStopped, type LinuxUpdatePointers, type LinuxUpdateReading, type LinuxUpdateResult, type StartObservation, type UnitRead } from "./update-linux-reading.js";
+import { parseRunFile, readingOf, type RunFile } from "./update-linux-runs.js";
 import { installMode, installPolicy, mayPrompt, type PackageUpdateMode } from "./update-linux-unit.js";
 
 /** The system updater's state folder, its run records and their bounds (result record v8 §3 and §9). */
@@ -21,7 +21,9 @@ const READ_MS = 5_000;
 const READS = 10;
 
 /** The system updater's units, one instance per mode. */
-const UNIT = (mode: PackageUpdateMode) => `cotal-package-update@${mode}.service`;
+const RUN_MODES = ["check", "install", "admin-install", "scheduled"] as const;
+type RunMode = typeof RUN_MODES[number];
+const UNIT = (mode: RunMode) => `cotal-package-update@${mode}.service`;
 
 /** What `cotal update` finds about the installation it runs from. */
 export type PackageInstall =
@@ -63,7 +65,7 @@ interface UpdaterRuntime {
 }
 
 /** One systemctl read of the selected unit, bounded by {@link READ_MS}; undefined when it fails or times out. */
-function readUnit(rt: UpdaterRuntime, args: readonly string[], mode: PackageUpdateMode): string | undefined {
+function readUnit(rt: UpdaterRuntime, args: readonly string[], mode: RunMode): string | undefined {
   const shown = spawnSync("systemctl", ["--system", "--no-pager", "show", ...args, UNIT(mode)], { env: rt.env, encoding: "utf8", timeout: READ_MS, killSignal: "SIGKILL" });
   return shown.status === 0 && !shown.error ? shown.stdout : undefined;
 }
@@ -104,7 +106,7 @@ function settingUnread(): CommandFailure {
 }
 
 /** The selected unit's state and invocation from one read, so both belong to the same moment; undefined when the read fails. */
-function unitState(rt: UpdaterRuntime, mode: PackageUpdateMode): UnitRead | undefined {
+function unitState(rt: UpdaterRuntime, mode: RunMode): UnitRead | undefined {
   const shown = readUnit(rt, ["--property=ActiveState", "--property=InvocationID"], mode);
   if (shown === undefined) return undefined;
   const value = (key: string) => shown.split("\n").find(line => line.startsWith(`${key}=`))?.slice(key.length + 1).trim();
@@ -127,10 +129,13 @@ function runText(name: string): string | undefined {
   return readText(join(RUNS, name));
 }
 
-/** The last-installed pointer as readPointer read it, with the automatic-install setting, which picks the words for a broken pointer
- *  and the administrator remedy. */
+/** Read the attempted install first, then its proof, in the same order as the worker's gate. */
 function pointers(): LinuxUpdatePointers {
-  return { lastInstalled: readPointer(join(STATE, "last-installed.json")), policy: installPolicy(STATE) };
+  return {
+    lastInstall: readPointer(join(STATE, "last-install.json")),
+    lastInstalled: readPointer(join(STATE, "last-installed.json")),
+    policy: installPolicy(STATE),
+  };
 }
 
 /** The runs as they read now: each file that parses, and the name of each that does not, or undefined when they cannot be listed. */
@@ -148,27 +153,84 @@ function runsNow(): StartObservation["after"] | undefined {
 
 const isRun = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
 
-/** The files a start could be waiting on: the joined invocation's file or new files of the selected mode. */
+/** The files a start could be waiting on. A joined start follows only the invocation it joined. */
 function awaitedFiles(after: StartObservation["after"], before: StartObservation["before"], mode: PackageUpdateMode): RunFile[] {
   const listed = new Set(before.names);
-  const joined = before.unit.activeState === "activating" ? before.unit.invocationId : undefined;
-  return after.files.filter((file): file is RunFile => isRun(file) && (file.run === joined || (!listed.has(`${file.run}.json`) && file.mode === mode)));
+  return after.files.filter((file): file is RunFile => isRun(file) && file.mode === mode && (before.unit.activeState === "activating"
+    ? file.run === before.unit.invocationId : !listed.has(`${file.run}.json`)));
 }
 
-/** Which run the start produced, by name (v8 §9), read up to {@link READS} times while that run has not ended. */
-function attributed(mode: PackageUpdateMode, before: StartObservation["before"], startExit: number): { reading: LinuxUpdateReading; file?: RunFile; runMode: string } {
+interface AttributionReads {
+  runs(): StartObservation["after"] | undefined;
+  unit(mode: RunMode): UnitRead | undefined;
+  pointers(): LinuxUpdatePointers;
+  wait(): void;
+}
+
+/** Unknown records can hide an install; multiple unended records for this mode leave the candidate ambiguous. */
+function canReconcile(after: StartObservation["after"], run: RunFile): boolean {
+  return !after.unreadableNames?.length && after.files.every(file => isRun(file) && readingOf(file, file.run) === "valid"
+    && (file.run === run.run || file.mode !== run.mode || file.state === "ended"));
+}
+
+/** Read the matching record after the unit answers, when this invocation can no longer advance. */
+function reconcileStopped(run: RunFile, unit: UnitRead, mode: PackageUpdateMode, before: StartObservation["before"],
+  attribute: (after: StartObservation["after"]) => LinuxUpdateReading, io: AttributionReads): {
+    reading: LinuxUpdateReading; after?: StartObservation["after"]; retry?: boolean;
+  } {
+  const after = io.runs();
+  if (!after) return { reading: { reading: "unknown" } };
+  const reading = attribute(after);
+  if (reading.reading !== "unproven") return reading.run === run.run ? { reading, after } : { reading: { reading: "unconfirmed" } };
+  const [same, competitor] = awaitedFiles(after, before, mode);
+  if (!same || competitor || same.run !== run.run || !canReconcile(after, same)) return { reading: { reading: "unconfirmed" } };
+  const reconciled = reconcileRun(same, unit);
+  if (reconciled.reading !== "did-not-run") return { reading: reconciled, after };
+  const otherCanRun = RUN_MODES.some(otherMode => {
+    if (otherMode === mode) return false;
+    const answer = io.unit(otherMode);
+    return !answer || !unitStopped(answer);
+  });
+  if (otherCanRun) return { reading: { reading: "unconfirmed" }, retry: true };
+  // An installer could have reached install and died before its unit answered. Use the records left after those answers.
+  const fresh = io.runs();
+  if (!fresh || !canReconcile(fresh, same))
+    return { reading: { reading: "unconfirmed" } };
+  const [waiter, other] = awaitedFiles(fresh, before, mode);
+  if (!waiter || other || waiter.run !== same.run || waiter.started !== same.started || waiter.state !== "waiting")
+    return { reading: { reading: "unconfirmed" } };
+  const installing = fresh.files.some(file => isRun(file) && file.run !== same.run && file.state !== "ended" && file.stage === "install");
+  return { reading: { reading: installing ? "unconfirmed" : "stopped-before-install" }, after: fresh };
+}
+
+/** Which run the start produced. Poll while it or a lock holder can still finish. */
+export function attributed(mode: PackageUpdateMode, before: StartObservation["before"], startExit: number, io: AttributionReads): {
+  reading: LinuxUpdateReading; file?: RunFile; runMode: string; pointers?: LinuxUpdatePointers;
+} {
+  const attribute = (after: StartObservation["after"]) => attributeStart({ mode, before, after, startExit });
+  const result = (reading: LinuxUpdateReading, after: StartObservation["after"]) => {
+    const file = after.files.find((candidate): candidate is RunFile => isRun(candidate) && candidate.run === reading.run);
+    const pointers = io.pointers();
+    const installed = pointers.lastInstalled;
+    const installedRun = installed.reading === "names" ? after.files.find(candidate => isRun(candidate) && candidate.run === installed.run) : undefined;
+    return { reading, file, runMode: mode, pointers: { ...pointers, installedRun } };
+  };
+  const unknown = { reading: { reading: "unknown" }, runMode: mode };
   for (let read = 1; ; read++) {
-    const after = runsNow();
-    if (after === undefined) return { reading: { reading: "unknown" }, runMode: mode };
-    const reading = attributeStart({ mode, before, after, startExit });
-    const awaited = awaitedFiles(after, before, mode);
-    if (reading.reading !== "unproven" || read >= READS || !awaited.some(file => file.state !== "ended")) {
-      const file = after.files.find((candidate): candidate is RunFile => isRun(candidate) && candidate.run === reading.run);
-      const awaitedFile = before.unit.activeState === "activating" ? awaited.find(candidate => candidate.run === before.unit.invocationId)
-        : awaited.length === 1 ? awaited[0] : undefined;
-      return { reading, ...(file ? { file } : {}), runMode: (file ?? awaitedFile)?.mode ?? mode };
+    const after = io.runs();
+    if (!after) return unknown;
+    const reading = attribute(after);
+    const [run, other] = awaitedFiles(after, before, mode);
+    if (reading.reading !== "unproven" || !run || other || run.state === "ended" || !canReconcile(after, run)) return result(reading, after);
+    const unit = io.unit(mode);
+    if (unit?.invocationId === run.run && unitStopped(unit)) {
+      const observed = reconcileStopped(run, unit, mode, before, attribute, io);
+      if (!observed.retry || read >= READS) return result(observed.reading, observed.after ?? after);
+    } else if (unit?.invocationId && unit.invocationId !== run.run) {
+      return result({ reading: "unconfirmed" }, after);
     }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+    if (read >= READS) return result(reading, after);
+    io.wait();
   }
 }
 
@@ -187,8 +249,8 @@ function report(presentation: Presentation, mode: PackageUpdateMode, reading: Li
  * an update starts the unit the machine's automatic-install setting picks, and none while the setting is unread. The selected unit's
  * own definition is read before any start, and a unit already running is joined rather than started. Only the administrator unit
  * may ask for approval. The start's exit status is not the result: the run record is, attributed by name, read with the
- * last-installed pointer and the automatic-install setting. The run files and that pointer go through one bounded read
- * (update-linux-pointer.ts). Every systemctl read is bounded; one that fails or times out starts nothing. Nothing is written, and
+ * pointers and the automatic-install setting. The run files and pointers use the same bounded reader (update-linux-pointer.ts).
+ * Every systemctl read is bounded; one that fails before the start starts nothing. Nothing is written, and
  * none of the CLI's locks is taken.
  */
 export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" | "check", worker: string, presentation: Presentation): void {
@@ -208,9 +270,13 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
   const prompts = mayPrompt(mode);
   const startExit = unit.activeState === "activating" ? 0
     : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
-  const { reading, file, runMode } = attributed(mode, { names, unit }, startExit);
+  const observed = attributed(mode, { names, unit }, startExit, {
+    runs: runsNow, unit: unitMode => unitState(rt, unitMode), pointers,
+    wait: () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000); },
+  });
+  const { reading, file, runMode } = observed;
   if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
-  report(presentation, mode, reading, resultOf(reading, file, pointers(), runMode));
+  report(presentation, mode, reading, resultOf(reading, file, observed.pointers, runMode));
 }
 
 /**
