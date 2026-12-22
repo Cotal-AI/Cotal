@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { homedir } from "node:os";
-import { recordedSourceIdentity, recordedSourceMarked, recordedSystemdArgv } from "./install-identity.js";
+import { recordedSourceIdentity, recordedSourceMarked } from "./install-identity.js";
 import { nativeRun } from "./install-native-run.js";
 import { checkWindowsRecordedUnit } from "./ownership-win32.js";
 import { Worker } from "node:worker_threads";
@@ -34,8 +34,8 @@ import { refuseTemporaryEntry } from "./temporary-copy.js";
 import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy, reloadRecoveredSystemdSource, restoreLinuxLifetime, unitValue } from "./install-linux-repair.js";
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
-import { isLinuxServiceNode, linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { afterHardening, changedHome, classifyHome, hardenHome, heldHome, recoverLinuxServiceNode, refuseHome, renderRecoveredLinuxUnit, repairServiceProgram, sameHome, snapshotHome, type HardenedHome, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
+import { applyDecidedHome, recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -400,48 +400,7 @@ export async function applyInstall(paths: DaemonPaths, daemonHome: string | unde
     finally { lock.release(); }
   }
   // On Linux: this is the read the install decides from, taken after the resume above, which may have written in the home.
-  // It hardens only the folder it read, and only once it has decided to go ahead; the check under the lock compares again.
-  const { hardened, decided } = decideHome(paths, daemonHome, early);
-  try {
-    const lock = acquireLock(join(paths.state, "service-repair.lock"));
-    try { return await applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries, heldHome(paths.state, hardened, lock, decided)); }
-    finally { lock.release(); }
-  } catch (error) { throw afterHardening(paths.state, hardened, error); }
-  finally { closeSync(hardened.fd); }
-}
-
-/** The real install's decision read, refused like the command's, compared with the command's read, and hardened once it
- *  decides to go ahead. A folder another process created first, between the read and the create, is read again. */
-function decideHome(paths: DaemonPaths, daemonHome: string | undefined, early: UsableHome | undefined, again = false): { hardened: HardenedHome; decided: readonly string[] | undefined } {
-  const decision = refuseHome(paths.state, snapshotHome(paths.state));
-  if (early && !sameHome(early, decision))
-    throw new CommandFailure("refused", "CONFLICT", `${paths.state} changed after it was read; resuming an unfinished service change may have written there, and its mode was left as it is`);
-  // First-time Linux setup must confirm the service manager before creating daemon state.
-  if (decision.kind === "absent") planInstallFrom(paths, daemonHome, decision);
-  const decided = decideBeforeLock(paths, daemonHome, decision);
-  const hardened = hardenHome(paths.state, decision);
-  if (hardened) return { hardened, decided };
-  if (again) throw changedHome(paths.state);
-  return decideHome(paths, daemonHome, early, true);
-}
-
-/** From the decision read alone, before the lock: undefined to go ahead without the home's entries, the entries when the
- *  decision used them, or the plan's own refusal, with nothing changed. The home's entries decide only for a surviving unit
- *  whose Node is retained in this home and missing from it; a lone lock a live process holds, or one the lock must judge
- *  itself, is busy, and goes ahead to wait at the lock. */
-function decideBeforeLock(paths: DaemonPaths, daemonHome: string | undefined, decision: UsableHome): readonly string[] | undefined {
-  if (decision.kind === "absent") return [];
-  if (decision.entries.includes("service-unit.json") || decision.entries.includes("service-node")) return undefined;
-  let node: string;
-  try {
-    const source = readLocalRecordSource(join(systemdUserUnitDirectory(), daemonUnitName(daemonHome)), 64 * 1024, true)?.toString("utf8");
-    if (!source) return undefined;
-    node = recordedSystemdArgv(source)[0]!;
-  } catch { return undefined; }
-  if (!isLinuxServiceNode(paths.state, node)) return undefined;
-  if (classifyHome(paths.state, { dryRun: true, snapshot: decision }) === "state")
-    throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed");
-  return decision.entries;
+  return applyDecidedHome(paths, daemonHome, early, (decision) => planInstallFrom(paths, daemonHome, decision), (held) => applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries, held));
 }
 
 async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[], held?: HeldRead): Promise<InstallResult> {

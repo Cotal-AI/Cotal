@@ -1,9 +1,10 @@
 import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { inspectLock, type HeldLock } from "@cotal-ai/core";
+import { acquireLock, inspectLock, type HeldLock } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
-import type { DaemonPaths } from "./endpoint.js";
+import { daemonUnitName, type DaemonPaths } from "./endpoint.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
+import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import type { UnitReceipt } from "./install.js";
 import { isLinuxServiceNode, linuxServiceNodePath, retainLinuxServiceNode, verifyLinuxServiceNode } from "./service-node.js";
 
@@ -132,6 +133,52 @@ export function heldHome(state: string, hardened: HardenedHome, held: HeldLock, 
   if (decided !== undefined && JSON.stringify(entries) !== JSON.stringify([...new Set([...decided, LOCK])].sort()))
     throw afterHardening(state, hardened, changedHome(state));
   return { held, identity: { dev: hardened.dev, ino: hardened.ino }, entries };
+}
+
+/** The real Linux install from its decision read. It hardens only the folder it read, and only once it has decided to go
+ *  ahead; the check under the lock compares again. `plan` plans a home read absent, and `apply` installs under the lock. */
+export async function applyDecidedHome<T>(paths: DaemonPaths, daemonHome: string | undefined, early: UsableHome | undefined, plan: (decision: UsableHome) => void, apply: (held: HeldRead) => Promise<T>): Promise<T> {
+  const { hardened, decided } = decideHome(paths, daemonHome, early, plan);
+  try {
+    const lock = acquireLock(join(paths.state, "service-repair.lock"));
+    try { return await apply(heldHome(paths.state, hardened, lock, decided)); }
+    finally { lock.release(); }
+  } catch (error) { throw afterHardening(paths.state, hardened, error); }
+  finally { closeSync(hardened.fd); }
+}
+
+/** The real install's decision read, refused like the command's, compared with the command's read, and hardened once it
+ *  decides to go ahead. A folder another process created first, between the read and the create, is read again. */
+function decideHome(paths: DaemonPaths, daemonHome: string | undefined, early: UsableHome | undefined, plan: (decision: UsableHome) => void, again = false): { hardened: HardenedHome; decided: readonly string[] | undefined } {
+  const decision = refuseHome(paths.state, snapshotHome(paths.state));
+  if (early && !sameHome(early, decision))
+    throw new CommandFailure("refused", "CONFLICT", `${paths.state} changed after it was read; resuming an unfinished service change may have written there, and its mode was left as it is`);
+  // First-time Linux setup must confirm the service manager before creating daemon state.
+  if (decision.kind === "absent") plan(decision);
+  const decided = decideBeforeLock(paths, daemonHome, decision);
+  const hardened = hardenHome(paths.state, decision);
+  if (hardened) return { hardened, decided };
+  if (again) throw changedHome(paths.state);
+  return decideHome(paths, daemonHome, early, plan, true);
+}
+
+/** From the decision read alone, before the lock: undefined to go ahead without the home's entries, the entries when the
+ *  decision used them, or the plan's own refusal, with nothing changed. The home's entries decide only for a surviving unit
+ *  whose Node is retained in this home and missing from it; a lone lock a live process holds, or one the lock must judge
+ *  itself, is busy, and goes ahead to wait at the lock. */
+function decideBeforeLock(paths: DaemonPaths, daemonHome: string | undefined, decision: UsableHome): readonly string[] | undefined {
+  if (decision.kind === "absent") return [];
+  if (decision.entries.includes("service-unit.json") || decision.entries.includes("service-node")) return undefined;
+  let node: string;
+  try {
+    const source = readLocalRecordSource(join(systemdUserUnitDirectory(), daemonUnitName(daemonHome)), 64 * 1024, true)?.toString("utf8");
+    if (!source) return undefined;
+    node = recordedSystemdArgv(source)[0]!;
+  } catch { return undefined; }
+  if (!isLinuxServiceNode(paths.state, node)) return undefined;
+  if (classifyHome(paths.state, { dryRun: true, snapshot: decision }) === "state")
+    throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed");
+  return decision.entries;
 }
 
 /** The one rule for a home whose retained Node is missing. In the dry run it is lost when absent, empty, or holding only a
