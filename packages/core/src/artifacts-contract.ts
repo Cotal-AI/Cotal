@@ -265,13 +265,13 @@ const PUT_COMMIT_OUTPUT_R4 = closed(["digest", "size", "check"], { digest: DIGES
 /** The revision 4 put rows (SPEC 13.23.5, drafts): `put-begin` and `put-commit` with their revision 4
  *  schemas, and `put-part`. The served table stays at {@link ARTIFACTS_CONTRACT_REVISION} until a
  *  space moves to revision 4; these rows are what that move serves for the put commands. */
-export const ARTIFACTS_PUT_ROWS_R4 = Object.freeze([
+const PUT_ROWS_R4 = [
   { name: ARTIFACTS_PUT_BEGIN_COMMAND, capability: "artifacts.put", input: PUT_BEGIN_INPUT_R4, output: PUT_BEGIN_OUTPUT_R4, targeted: false },
   { name: ARTIFACTS_PUT_PART_COMMAND, capability: "artifacts.put", input: PUT_PART_INPUT, output: PUT_PART_OUTPUT, targeted: false },
   { name: ARTIFACTS_PUT_COMMIT_COMMAND, capability: "artifacts.put", input: PUT_COMMIT_INPUT_R4, output: PUT_COMMIT_OUTPUT_R4, targeted: false },
-]);
+];
 /** The compiled revision 4 put pairs, compiled on first access. */
-export const ARTIFACTS_PUT_CONTRACTS_R4 = serviceContractTable(ARTIFACTS_PUT_ROWS_R4).contracts;
+export const ARTIFACTS_PUT_CONTRACTS_R4 = serviceContractTable(PUT_ROWS_R4).contracts;
 const FETCH_BEGIN_INPUT = closed(["digest", "channel"], { digest: DIGEST, channel: CHANNEL });
 const FETCH_BEGIN_OUTPUT = closed(["name", "mediaType", "size"], { name: NAME, mediaType: MEDIA_TYPE, size: SIZE });
 const FETCH_CHUNK_INPUT = closed(["digest", "channel", "offset"], { digest: DIGEST, channel: CHANNEL, offset: OFFSET, accept: ACCEPT });
