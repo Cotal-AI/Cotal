@@ -5092,12 +5092,13 @@ process.stdin.once('data', () => {
                   "L fresh access is confirmed after the last timed-out exchange ends");
                 accessExchange = "typed-429";
                 const beforeTyped = exchangeReads.length;
+                await sleep(5_100);
                 const limited = await refresh();
                 check("H typed rate limit preserves the previous observation", exchangeReads.length > beforeTyped
                   && limited.state === "answering" && limited.accessObservation === undefined);
                 accessExchange = "legacy-429";
-                await sleep(5_100);
                 const beforeLegacy = exchangeReads.length;
+                await sleep(5_100);
                 const legacyLimited = await refresh();
                 check("I legacy rate-limit text preserves the previous observation", exchangeReads.length > beforeLegacy && legacyLimited.state === "answering"
                   && legacyLimited.observedAt === limited.observedAt && legacyLimited.accessObservation === undefined);
