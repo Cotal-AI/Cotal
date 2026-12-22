@@ -14,7 +14,9 @@ import { rootControlProblem } from "../src/auth-paths.js";
 import { homeRecordEntries } from "../src/cotal-home.js";
 
 const repo = resolve(import.meta.dirname, "../../..");
-const files = execFileSync("git", ["-C", repo, "ls-files", "packages/*/src/**/*.ts", "implementations/*/src/**/*.ts", "extensions/*/src/**/*.ts", "bin/*.ts"], { encoding: "utf8" })
+// `:(glob)` makes `**/` match zero or more folders. A plain pathspec reads `src/**/*.ts` as
+// `src/<anything>/<anything>.ts`, which skips every file directly under `src`.
+const files = execFileSync("git", ["-C", repo, "ls-files", ":(glob)packages/*/src/**/*.ts", ":(glob)implementations/*/src/**/*.ts", ":(glob)extensions/*/src/**/*.ts", ":(glob)bin/**/*.ts"], { encoding: "utf8" })
   .split("\n").filter((f) => f && !f.includes("/smoke/"));
 const literal = /(?:homeCotalDir|userCotalDir)\(\),\s*"([^"]+)"/g;
 const found = new Map<string, string[]>();
