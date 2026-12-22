@@ -185,8 +185,9 @@
  *  S2: installedVersion reads a stand-in still running at the limit, with a separate session holding the output open.
  *      It returns no version about one second after the limit; the no-holder control returns no version on close before the grace ends.
  *      COUNT status_version_running_held version=none at_grace=1 control_version=none control_at_limit=1 holder_left=0
- *  S3: the running service's Codex row reads auth-unknown about one second after the limit when its status output is held open.
- *      The same stub without the holder reads signed-in promptly, and a subsequent sign-in change succeeds while the old holder is alive.
+ *  S3: the running service's Codex row reads auth-unknown at least 15,000 ms and under 18,000 ms from the status command's start
+ *      when its output is held open. Without the holder it reads signed-in in under 3,000 ms from that command's own start,
+ *      and a subsequent sign-in change succeeds while the old holder is alive.
  *      COUNT status_service_held management=service state=auth-unknown at_grace=1 control_state=signed-in control_prompt=1 change_ok=1 holder_left=0
  *  The three Linux cells run concurrently, each kills its 40 s holder by PID and checks cleanup, and each adds one check,
  *  taking the Linux total from 257 to 260.
@@ -861,12 +862,14 @@ async function heldServiceStatus(setsid: string) {
   recordService(target);
   const native = fakeSystemd(target);
   const marker = join(target.dir, "holder.pid");
+  const stamp = join(target.dir, "status-start.ms");
   const bin = join(target.home, ".local", "bin");
   mkdirSync(bin, { recursive: true, mode: 0o700 });
   writeFileSync(join(bin, "codex"), `#!/bin/sh
 case "$1 $2" in
   "--version ") echo "codex-cli 9.8.7";;
-  "login status") if [ ! -f ${JSON.stringify(marker)} ]; then
+  "login status") /usr/bin/date +%s%3N > ${JSON.stringify(stamp)}
+    if [ ! -f ${JSON.stringify(marker)} ]; then
     ${statusHolder(setsid, marker)}
     fi; exit 0;;
   "login ") exit 0;;
@@ -874,7 +877,12 @@ case "$1 $2" in
 esac
 `, { mode: 0o700 });
   const running = launchService(target);
-  const list = () => timedStatusRead(async () => resultOf(await request(target, { op: "agent-apps" })));
+  const list = async () => {
+    rmSync(stamp, { force: true });
+    const value = resultOf(await request(target, { op: "agent-apps" }));
+    const returnedAt = Date.now();
+    return { value, ms: returnedAt - Number(readFileSync(stamp, "utf8").trim()) };
+  };
   const row = (frame: Frame) => (frame.result?.apps as App[] | undefined)?.find(app => app.name === "codex")?.state;
   let held, control, change, left;
   try {
@@ -889,10 +897,12 @@ esac
     try { left = await stopStatusHolder(marker); }
     finally { await running.stop(); }
   }
-  const fields = `status_service_held management=${held.value.result?.management} state=${row(held.value)} at_grace=${Number(atStatusGrace(held.ms))} control_state=${row(control.value)} control_prompt=${Number(control.ms < 3_000)} change_ok=${Number(change.ok === true)} holder_left=${left}`;
+  const heldOnTime = held.ms >= 15_000 && held.ms < 18_000;
+  const controlOnTime = control.ms >= 0 && control.ms < 3_000;
+  const fields = `status_service_held management=${held.value.result?.management} state=${row(held.value)} at_grace=${Number(heldOnTime)} control_state=${row(control.value)} control_prompt=${Number(controlOnTime)} change_ok=${Number(change.ok === true)} holder_left=${left}`;
   console.log(`  COUNT ${fields}`);
-  check(held.value.ok && held.value.result?.management === "service" && row(held.value) === "auth-unknown" && atStatusGrace(held.ms)
-    && control.value.ok && control.value.result?.management === "service" && row(control.value) === "signed-in" && control.ms < 3_000
+  check(held.value.ok && held.value.result?.management === "service" && row(held.value) === "auth-unknown" && heldOnTime
+    && control.value.ok && control.value.result?.management === "service" && row(control.value) === "signed-in" && controlOnTime
     && change.ok && left === 0, `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms, change ${change.error?.code ?? "ok"}`);
 }
 
