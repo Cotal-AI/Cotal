@@ -299,10 +299,8 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     },
     issueListing: async ({ t, connId, mint, seeActivation, defer }) => {
       refuse();
-      const owner = assertDerivedOwnerToken(t.owner);
-      const actor = t.act.actor;
-      const uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid");
-      const source = actorLedgerSource(space, owner, actor, uid);
+      const owner = assertDerivedOwnerToken(t.owner), actor = t.act.actor, uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid"),
+        source = actorLedgerSource(space, owner, actor, uid);
       const labelCaller = (t.act.view === undefined && t.act.scope?.some(scope => scope === TAGS_CAPABILITY || scope === DISPLAY_LABEL_PURGE_SCOPE)) ||
         t.act.view === "channel-purger";
       const credid = labelCaller && !chat.isChatPrincipal(owner, actor) ? t.act.credentialId : undefined;

@@ -67,6 +67,11 @@ function deferred(answer: Record<string, unknown> | DeferredPermissions): Deferr
     : { permissions: answer, finalize: async () => {} };
 }
 
+async function deferredRows(answer: Promise<Record<string, unknown> | DeferredPermissions>): Promise<Record<string, unknown>> {
+  const prepared = deferred(await answer);
+  return { ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize };
+}
+
 async function routedPermissions(resolvePluginChannelState: (space: string) => Promise<PluginChannelState>,
   project: (enabled: boolean) => Record<string, unknown> | Promise<Record<string, unknown>>, space: string): Promise<Record<string, unknown>> {
   const observed = await resolvePluginChannelState(space);
@@ -222,11 +227,11 @@ export function calloutPermissions(
       }
       if (t.act.view === "transfer-writer")
         return permissionsFor("transfer-writer", t.space, principal, { transferWriter: t.act.transferWriter! });
-      if (t.act.view === "channel-purger" && issueListing)
-        return issueListing({ t, connId, seeActivation: "not-activated", defer: true, mint: listing => permissionsFor("channel-purger", t.space,
-          { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) }).then(deferred).then(prepared => ({
-          ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize,
-        }));
+      if (t.act.view === "channel-purger" && issueListing) {
+        const answer = issueListing({ t, connId, seeActivation: "not-activated", defer: resolvePluginChannelState !== undefined,
+          mint: listing => permissionsFor("channel-purger", t.space, { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) });
+        return resolvePluginChannelState ? deferredRows(answer) : answer;
+      }
       // #4189: the own-DM reader. Its rows name the lifecycle-keyed `dm_` durable of the CURRENT
       // row, which the equality check above already proved is the bearer's lifecycle.
       if (t.act.view === "dm-reader")
@@ -247,13 +252,12 @@ export function calloutPermissions(
         // and the fresh direct-parent grant. The mint still uses only signed act.scope.
         return authorizeManagerCaller(t.owner, instanceId).then(() =>
           (acl.kind === "interactive" || (acl.kind === "managed-agent" && current.has("run") && acl.parentHasRun === true))
-            && issueUserCaller ? issueUserCaller({ t, connId, defer: true,
-              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }).then(deferred).then(prepared => ({
-                ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize,
-              }))
-            : issueListing ? issueListing({ t, connId, seeActivation: "not-activated", defer: true, mint: (listing) => mint(listing ? { listing } : {}) }).then(deferred).then(prepared => ({
-              ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize,
-            })) : mint());
+            && issueUserCaller ? (resolvePluginChannelState ? deferredRows(issueUserCaller({ t, connId, defer: true,
+              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }))
+              : issueUserCaller({ t, connId, ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }))
+            : issueListing ? (resolvePluginChannelState ? deferredRows(issueListing({ t, connId, seeActivation: "not-activated", defer: true,
+              mint: (listing) => mint(listing ? { listing } : {}) }))
+              : issueListing({ t, connId, seeActivation: "not-activated", mint: (listing) => mint(listing ? { listing } : {}) })) : mint());
       }
       const viewPrincipal = { ...principal, lifecycleUid: t.act.lifecycleUid };
       if (t.act.view === "deployer")
@@ -280,8 +284,8 @@ export function calloutPermissions(
     // caller rights included, so its evidence is that set.
     const issue = async (endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>) => {
       if (!issueListing) return mint(endpointCapabilities);
-      const prepared = deferred(await issueListing({ t, connId, seeActivation, defer: true, mint: (listing) => mint(endpointCapabilities, listing) }));
-      return { ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize };
+      const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined, mint: (listing) => mint(endpointCapabilities, listing) });
+      return resolvePluginChannelState ? deferredRows(answer) : answer;
     };
     if (!resolveEndpointCaller) return issue();
     return resolveEndpointCaller(t).then(async ({ capabilities, expiresAt, recheck }) => ({
@@ -290,7 +294,6 @@ export function calloutPermissions(
     }));
   };
   return resolvePluginChannelState
-    ? (t, connId, readerId) => routedPermissions(resolvePluginChannelState,
-      enabled => project(t, connId, readerId, enabled), t.space)
+    ? (t, connId, readerId) => routedPermissions(resolvePluginChannelState, enabled => project(t, connId, readerId, enabled), t.space)
     : (t, connId, readerId) => project(t, connId, readerId);
 }

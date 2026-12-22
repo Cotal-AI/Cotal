@@ -247,6 +247,14 @@ class PermissionFinalizer {
   }
 }
 
+async function recheckPermissionMint(plugin: unknown, endpoint: unknown): Promise<void> {
+  for (const [value, invalid] of [[plugin, "callout: invalid plugin channel final check"], [endpoint, "callout: invalid endpoint caller final check"]] as const) {
+    if (value === undefined) continue;
+    if (typeof value !== "function") throw new Error(invalid);
+    await value();
+  }
+}
+
 /** Hooks for distinct connections may run concurrently. Each connection still awaits its own
  *  authority checks and durable issuance before its encrypted response is released. */
 export interface StartAuthCalloutOpts {
@@ -598,14 +606,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       await step(c, "ledger", () => opts.recordIssuance({ userNkey: req.user_nkey, token: validated, connId, iat, exp,
         connection: { serverId: req.server_id.id, cid: req.client_info!.id! },
       }));
-      if (pluginChannelRecheck !== undefined) {
-        if (typeof pluginChannelRecheck !== "function") throw new Error("callout: invalid plugin channel final check");
-        await step(c, "policy", () => pluginChannelRecheck());
-      }
-      if (endpointRecheck !== undefined) {
-        if (typeof endpointRecheck !== "function") throw new Error("callout: invalid endpoint caller final check");
-        await step(c, "policy", () => endpointRecheck());
-      }
+      await step(c, "policy", () => recheckPermissionMint(pluginChannelRecheck, endpointRecheck));
       const sealed = await step(c, "sign", () => seal(c, { jwt: userJwt }));
       if (exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: authority expired before response release");
       opts.beforeRelease?.();
