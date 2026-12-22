@@ -124,7 +124,11 @@ function recoveryRace(race: Race, swap: boolean) {
     assert.equal(invoke([entry, "daemon", "install", "--json"]).result?.state, "installed");
     const unit = join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName);
     const unitBytes = readFileSync(unit), receipt = join(saved, "service-unit.json");
-    renameSync(home, saved);
+    if (race === "R1") renameSync(home, saved);
+    else {
+      mkdirSync(saved);
+      renameSync(join(home, "service-unit.json"), receipt);
+    }
     const receiptBytes = readFileSync(receipt);
     if (race !== "R1") {
       mkdirSync(destination);
@@ -137,11 +141,13 @@ function recoveryRace(race: Race, swap: boolean) {
     const trigger = race === "R1" ? "show-environment" : race === "R2" ? "show" : "stop";
     writeFileSync(join(tools, "systemctl"), `#!${process.execPath}
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 const event = ${JSON.stringify(event)};
 const home = ${JSON.stringify(home)};
-if (${swap} && args.includes(${JSON.stringify(trigger)}) && !existsSync(event)) {
+if (${swap} && args.includes(${JSON.stringify(trigger)}) && !existsSync(event)
+    && (${race !== "R2"} || existsSync(home + '/service-repair.lock'))) {
+  if (${race !== "R1"}) renameSync(home, ${JSON.stringify(join(root, "moved-home"))});
   symlinkSync(${JSON.stringify(destination)}, home);
   const { dev, ino } = lstatSync(home, { bigint: true });
   writeFileSync(event, String(dev) + ':' + String(ino));
@@ -151,12 +157,7 @@ catch (error) { process.exit(error.status ?? 1); }
 `, { mode: 0o700 });
     const before = readFileSync(native.calls, "utf8").length;
     const racedEnv = { ...env, PATH: `${tools}:${env.PATH}` };
-    const reply = race === "R1" ? invoke([entry, "daemon", "uninstall", "--dry-run", "--json"], racedEnv) : invoke(["--input-type=module", "-e", `
-import { applyUninstall } from ${JSON.stringify(pathToFileURL(join(repo, "bin/dist/daemon/install.js")).href)};
-import { daemonPaths } from ${JSON.stringify(pathToFileURL(join(repo, "bin/dist/daemon/endpoint.js")).href)};
-try { console.log(JSON.stringify({ result: await applyUninstall(daemonPaths(), undefined, true) })); }
-catch (error) { console.log(JSON.stringify({ error: { code: error.code, message: error.message } })); }
-`], racedEnv);
+    const reply = invoke([entry, "daemon", "uninstall", race === "R1" ? "--dry-run" : "--yes", "--json"], racedEnv);
     const writes = readFileSync(native.calls, "utf8").slice(before).trim().split("\n").filter(Boolean)
       .map(line => (JSON.parse(line) as { operation: string }).operation)
       .filter(op => ["enable-linger", "daemon-reload", "enable", "disable", "start", "stop", "restart"].includes(op));
@@ -171,8 +172,8 @@ catch (error) { console.log(JSON.stringify({ error: { code: error.code, message:
         assert.equal(lstatSync(destination).mode & 0o777, 0o755);
         assert.equal(readFileSync(join(destination, "marker"), "utf8"), "untouched\n");
       }
-      assert.equal(reply.error?.code, "CONFLICT");
-      assert.equal(reply.error?.message, race === "R3" ? `${home} changed after it was read; nothing was changed`
+      assert.equal(reply.error?.code, race === "R3" ? "OPERATION_UNKNOWN" : "CONFLICT");
+      assert.equal(reply.error?.message, race === "R3" ? `the service was told to stop, then ${home} changed; uninstall did not continue and the unit file was kept`
         : `${home} is a symbolic link, not a daemon folder; nothing was changed`);
       assert.deepEqual(writes, race === "R3" ? ["stop"] : []);
       return `${reply.error.code}: ${reply.error.message} | native writes: ${writes.join(", ") || "none"} | link and files: unchanged${race === "R1" ? "" : " | target mode: 0755"}`;
