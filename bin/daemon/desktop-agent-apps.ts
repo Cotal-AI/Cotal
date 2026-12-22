@@ -163,8 +163,9 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     const timer = setTimeout(() => stop("time-limit"), opts.timeoutMs);
     // Before Cotal has seen the login's own exit, a cancel kills as the time limit does: the login's process group on Linux and
     // macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not wait for it, or, when SystemRoot is
-    // unset, kills only the login's own process. The run then settles once the login has exited, as above. Once Cotal has seen
-    // that exit, a cancel, like the time limit, signals nothing, and the run settles with the login's own exit.
+    // unset, kills only the login's own process. The run then settles by the rule above: when the output closes after the
+    // login's exit, or OUTPUT_GRACE_MS after it. Once Cotal has seen that exit, a cancel, like the time limit, signals nothing,
+    // and the run settles with the login's own exit.
     const cancel = () => stop("cancel");
     // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in either, so it stops instead
     // of outliving the app, as the time limit and a cancel stop it: before Cotal has seen the child's own exit by killing its
@@ -591,10 +592,10 @@ export const SIGN_IN_CANCELLED = "The sign-in was cancelled. Nothing was signed 
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. Through the service, `attempt` names this
  *  sign-in for `agent-app-sign-in-cancel`. A cancel that comes before Cotal has seen the login's exit kills the login, as
- *  run() kills it, and the sign-in refuses as cancelled once the login has exited, unless it exited with code 0, or at once if
- *  the login had not started. A login its time limit stopped first fails as timed out. A login whose exit Cotal saw before a
- *  cancel or its time limit ends on its own exit code. With neither, the sign-in ends once the login has exited and closed its
- *  output. */
+ *  run() kills it, and the sign-in refuses as cancelled once run() settles after the login's exit, unless it exited with code
+ *  0, or at once if the login had not started. A login its time limit stopped first fails as timed out. A login whose exit
+ *  Cotal saw before a cancel or its time limit ends on its own exit code. With neither, the sign-in ends once the login has
+ *  exited and closed its output. */
 async function signInAgentApp(name: string, emit: Emit, service: boolean, attempt?: SignInAttempt): Promise<AgentApp> {
   const app = declared(name);
   const login = app.install?.signIn?.login;

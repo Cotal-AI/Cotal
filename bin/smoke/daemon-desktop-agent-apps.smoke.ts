@@ -58,9 +58,10 @@
  *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes its pid to a marker file just
  *      before it exits, and exits 3, with a 60 s limit. 200 ms after the marker is seen, `process.kill(pid, 0)` throws ESRCH: a
  *      zombie still answers it, so the login has been reaped and its exit emitted. The run is still pending then, since the
- *      setsid holder keeps the output and no stop has come; the signal is then aborted, which settles it. The run reports code
- *      3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted: the run reports
- *      cancelled. COUNT
+ *      setsid holder keeps the output and no stop has come; the signal is then aborted, which signals nothing, and the run
+ *      settles when the holder closes the output, about a second in, before the grace that the abort armed has ended. The
+ *      run reports code 3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted:
+ *      the run reports cancelled. COUNT
  *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 login_gone_before_abort=1 pending_at_abort=1 control_cancelled=1`;
  *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in. The limit comes after the
  *      login's exit, so it signals nothing, and the run waits for the 1 s holder to close the output, or one second after
@@ -161,12 +162,13 @@
  *      exits 0 at once, with a 300 ms limit. The holder's file appears and its status is 0. The control is a looping login with
  *      the same holder: the limit kills the group, so the holder's file never appears and no status is written. COUNT
  *      `writer_survives_settle holder_finished=1 holder_status=0 control_holder_finished=0 control_holder_status=none`;
- *  R6: the kill path settles without waiting for output a process in another session holds. A looping login starts
- *      `setsid sh -c 'trap "touch <exited>" EXIT; sleep 5' &`, with a 300 ms limit. The holder's trap writes its file on EXIT,
- *      before its exit closes the output, and the cell reads whether that file exists in the run's own settle callback, not by
- *      polling. At the settle the holder has not exited, and the run reports timed out with no exit code. The control is a run
- *      with no stop: a login that exits 0 at once with the same holder sleeping 1 s and a 5 s limit; it settles at the close,
- *      after the holder's trap has run, with code 0. The run's own settle time is printed as a note. COUNT
+ *  R6: the kill path settles one second after the login's exit, without waiting for a process in another session that holds
+ *      the output. A looping login starts `setsid sh -c 'trap "touch <exited>" EXIT; sleep 5' &`, with a 300 ms limit. The
+ *      holder's trap writes its file on EXIT, before its exit closes the output, and the cell reads whether that file
+ *      exists in the run's own settle callback, not by polling. At the settle the holder has not exited, and the run
+ *      reports timed out with no exit code. The control is a run with no stop: a login that exits 0 at once with the same
+ *      holder sleeping 1 s and a 5 s limit; it settles at the close, after the holder's trap has run, with code 0. The
+ *      run's own settle time is printed as a note. COUNT
  *      `kill_settles_before_holder holder_exited_at_settle=0 timed_out=1 code=null control_holder_exited_at_settle=1 control_code=0`;
  *  G1: a login with no holder, stopped by its time limit before its exit is seen. It prints `last line`, then sleeps 0.2 s
  *      and exits 0, with a 100 ms limit: the limit kills it while it is alive, after its last line was written. With no
