@@ -95,11 +95,11 @@
  *      `own_exit_cancel_spares_group code=0 cancelled=0 timed_out=0 login_gone_before_abort=1 settled_one_second_after_abort=1 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
  *  N3: the shipped run() on a stand-in login that starts a holder in its own session, `setsid sh -c 'echo $$ > <file>;
  *      sleep 30' &`, and exits 0, with a 300 ms limit. The holder writes its pid, so the cell sees it started. 150 ms in,
- *      the run is still waiting; the limit comes after the exit and signals nothing, and the run settles at least one
- *      second and less than 2.5 s in, not after 30 s, with code 0 and not timed out. The control in the same cell is a
- *      holder in its own session that closes the output after 1 s, with a 5 s limit: the run settles when the output
- *      closes, at least 0.9 s and less than 3 s in, with code 0 and not timed out. The cell then stops the 30 s holder by
- *      its pid. COUNT
+ *      the run is still waiting; the limit comes after the exit and signals nothing, and the run settles one second after
+ *      the limit: at least 1.3 s and less than 2.5 s in, not after 30 s, with code 0 and not timed out. The control in the
+ *      same cell is a holder in its own session that closes the output after 2 s, with a 5 s limit and no stop: the run
+ *      settles when the output closes, at least 1.9 s and less than 4 s in, with code 0 and not timed out. The cell then
+ *      stops the 30 s holder by its pid. COUNT
  *      `own_exit_session_holder code=0 timed_out=0 holder_started=1 pending_before_limit=1 settled_one_second_after_limit=1 control_settled_on_close=1 control_timed_out=0`.
  *  D1 and D2 drive a stop that the loop handles before it has read the login's exit and output. Each accepts that the login had
  *  already exited (it is a zombie at the stop), that Cotal had not seen that exit, and that the stop still kills the login's
