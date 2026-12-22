@@ -121,8 +121,13 @@ of letters, digits, `_` and `-` refuses the same way, naming `cotal persona edit
 These persona refusals leave the `--out` directory tree unchanged. With
 `--identity` naming an agent credential this space issued, the new credential keeps that
 credential's read channels on either channel rail, post channels on either rail and role in place
-of the persona's, and each flag still replaces its own grant. A provisioned mint writes those
-logical channels on the rail selected by the current protected state. The receipt lists the grants as May read, May post and Role, marking those
+of the persona's, and each flag still replaces its own grant. If those carried grants include a
+plugin channel, a file-only mint refuses `--identity carries plugin channels <channels>, and a
+file-only mint would put them on the chat rail where they are not delivered; no credential was
+written`. Its next step is `add --provision so the mint reads the protected plugin channel mode and
+writes those channels on their active rail`. The refusal happens before output publication, including
+an in-place output or replacement. A provisioned mint writes the logical channels on the rail selected
+by the current protected state. The receipt lists the grants as May read, May post and Role, marking those
 carried from `--identity`; JSON has them under `result.grants`, with `fromIdentity` naming the
 carried ones. An empty ACL flag means no explicit entries. The native read-ACL resolver still enforces boot membership.
 Without a matching persona, `--identity` or grant flags, the agent credential has no channel grants

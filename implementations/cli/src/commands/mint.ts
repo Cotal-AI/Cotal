@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import {
-  DEV_OWNER, accountRevocations, acquireLock, agentFilePath, assertValidRole, credsClaims, ensureDirNoSymlink, identityFromCreds,
+  DEV_OWNER, PLUGIN_CHANNEL_ROOT, accountRevocations, acquireLock, agentFilePath, assertValidRole, classifyChannel, credsClaims, ensureDirNoSymlink, identityFromCreds,
   loadAgentFile, mintCreds, mintLifecycleUid, newIdentity, oneLine, principalKey, provisionAgentDurables,
   resolveReadAcl, writeSecretFileAtomic, writeSecretFileCreateOnly,
   type FlagValues, type Identity, type MintOpts, type ParsedArgs, type Profile, type SpaceAuth,
@@ -146,6 +146,9 @@ function assertProvisionedExpiry(creds: string, target: object): void {
     throw new CommandFailure("refused", "USAGE_INVALID", "the credential expired before provisioning and publication could finish", { target, remedy: "use a longer lifetime or a later expiry" });
 }
 
+const carriedPluginChannels = (grants: AgentGrants | undefined): string[] => grants === undefined ? []
+  : [...new Set([...grants.read, ...grants.post].filter((channel) => classifyChannel(channel).kind === PLUGIN_CHANNEL_ROOT))];
+
 async function issueProvisionedMint(args: ProvisionedMintArgs): Promise<string> {
   const creds = await withPluginChannelProvisioner({ space: args.target.space, servers: args.target.server, tls: args.target.tlsRequired, auth: args.auth }, "mint-routing-provisioner", (_provisioner, pluginChannelsEnabled) =>
     mintCreds(args.auth, args.identity, args.profile, { ...args.options, pluginChannelsEnabled }));
@@ -191,6 +194,12 @@ export async function mint(args: ParsedArgs): Promise<void> {
       // An agent credential this space issued keeps its grants when it is minted again.
       const claims = credsClaims(text);
       if (profile === "agent" && claims.name === "agent" && (claims.nats?.issuer_account ?? claims.iss) === auth.account.pub) carried = agentGrants(claims.nats ?? {}, space);
+      const plugins = carriedPluginChannels(carried);
+      if (!values.provision && plugins.length)
+        throw new CommandFailure("refused", "PERMISSION_DENIED", `--identity carries plugin channels ${plugins.join(", ")}, and a file-only mint would put them on the chat rail where they are not delivered; no credential was written`, {
+          target: { ...target, identity: identity.id, pluginChannels: plugins },
+          remedy: "add --provision so the mint reads the protected plugin channel mode and writes those channels on their active rail",
+        });
       // A credential signed now would postdate the revocation, so the broker would accept the key again.
       const revokedAt = accountRevocations(auth.account.jwt)[identity.id];
       if (revokedAt !== undefined)
