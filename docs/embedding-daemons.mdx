@@ -281,8 +281,9 @@ A store holding another space cannot overwrite this space's credentials.
 
 ### Delivery credential shape
 
-A delivery credential carries rows on the plugin channel stream only when the space's plugin channel record says plugin channels are on.
-`record` is required and says how the call knows that.
+The rows a delivery credential carries on the plugin channel stream follow the space's plugin channel record, read immediately before the mint.
+A credential minted before a switch keeps its shape until the switch replaces it.
+`record` is required and says whether the call reads that record.
 
 | `record` | Delivery credential |
 |---|---|
