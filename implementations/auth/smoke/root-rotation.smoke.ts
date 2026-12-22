@@ -559,26 +559,24 @@ try {
     const intent = renewalIntent({ ...target, oldCredentialId: l.root, newCredentialId: candidate,
       reason: "renewal-with-life-remaining", headRevision: head0.revision, at: Date.now() });
     const stores = registryStores(racing), auditKey = rootRenewalAuditKey(target);
-    const streamApi = stores.jsm.streams;
-    const realGet = streamApi.getMessage;
-    let injected = false, reads = 0;
-    streamApi.getMessage = async (...call) => {
-      const message = await realGet.apply(streamApi, call);
-      reads += 1;
-      if (!injected && reads === 2) {
+    const realGet = stores.recordsKv.get.bind(stores.recordsKv);
+    let injected = false, headReads = 0;
+    stores.recordsKv.get = async (...call) => {
+      if (call[0] === lifecycleHeadKey(OWNER, l.actor)) headReads += 1;
+      if (!injected && call[0] === lifecycleHeadKey(OWNER, l.actor) && headReads === 2) {
         injected = true;
         await appendRenewalIntent(reg, target, intent);
         await headRotateCurrentRootCredential(kvLifecycleTransport(registryStores(reg).recordsKv, authKv), {
           ...target, from: l.root, credentialId: candidate, headRevision: head0.revision,
         });
       }
-      return message;
+      return realGet(...call);
     };
     const released = await interactiveRootCredential({ dir, mintRegistry: racing, barrierRegistry: racing,
       serialize: async (_o, _a, run) => run() }, { ...target, managerInstance: "smoke" }, false);
     const audit = await renewalAudit(l);
     check("R9d.1 the moved head is rechecked and its unfinished intent is recovered before export", injected && released === candidate
-      && await stateOf(l, l.root) === "revoked" && (audit.at(-1) as { outcome?: string }).outcome === "committed", { auditKey, reads, audit });
+      && await stateOf(l, l.root) === "revoked" && (audit.at(-1) as { outcome?: string }).outcome === "committed", { auditKey, headReads, audit });
   });
 
   await cell("R9e a head move after the second clean head read cannot be exported before cleanup", async () => {

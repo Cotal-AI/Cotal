@@ -22,7 +22,7 @@
  * the revoke and before the CAS leaves the head on a revoked row: `ensureRootCredential` refuses it, and the
  * next reissue rotates from it and revokes the staged row the crash left.
  *
- * Internal: no package export. The later reissue slice is the only caller.
+ * Internal: no package export. The later reissue slice and interactive renewal are its callers.
  */
 import { EpEnvelopeError, mintLifecycleUid } from "@cotal-ai/core";
 import { agentLinkAdmission, commitAgentLinkAtRootMint } from "./agent-link-authority.js";
