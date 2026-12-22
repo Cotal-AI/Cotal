@@ -229,41 +229,42 @@ async function runResolver(kind: ResolverKind): Promise<void> {
       chatReader, space, received: pluginAtB, waitMs: 300 });
     obs(`${kind}.baseline`, baseline);
 
-    const sourceExact = chatSubject(space, "*", "*", "ext");
-    const sourceTree = chatSubject(space, "*", "*", "ext.>");
+    const sourceExact = `cotal.${space}.chat.*.*.ext`;
+    const sourceTree = `cotal.${space}.chat.*.*.ext.>`;
     const literalDestination = `fence_map.${space}.drop`;
     const documentedRoot = `fence_map.${space}`;
-    const firstMappings: Mapping = { [sourceExact]: [{ subject: literalDestination }], [sourceTree]: [{ subject: literalDestination }] };
-    await nextSecond();
-    const firstClaim = await mappedClaim(broker, auth, firstMappings);
-    let firstAnswer: string;
-    let firstAccepted = false;
-    let activeDestination = literalDestination;
-    let accepted: Awaited<ReturnType<typeof pushAccountClaim>> | undefined;
-    try {
-      accepted = await pushAccountClaim(systemNc, { accountJwt: firstClaim, expectedServerIds: [serverId], maxWaitMs: 3000 });
-      firstAnswer = JSON.stringify(accepted);
-      firstAccepted = true;
-    } catch (error) {
-      firstAnswer = error instanceof Error ? error.message : String(error);
-      const documentedMappings: Mapping = {
-        [sourceExact]: [{ subject: `${documentedRoot}.root` }],
-        [sourceTree]: [{ subject: `${documentedRoot}.>` }],
-      };
+    const forms: Array<{ name: "a" | "b" | "c"; mappings: Mapping }> = [
+      { name: "a", mappings: { [sourceExact]: [{ subject: literalDestination }], [sourceTree]: [{ subject: literalDestination }] } },
+      { name: "b", mappings: { [sourceExact]: [{ subject: `${documentedRoot}.root` }], [sourceTree]: [{ subject: `${documentedRoot}.>` }] } },
+      { name: "c", mappings: { [aPluginSubject]: [{ subject: literalDestination }] } },
+    ];
+    let effective: typeof forms[number] | undefined;
+    for (const form of forms) {
       await nextSecond();
-      accepted = await pushAccountClaim(systemNc, {
-        accountJwt: await mappedClaim(broker, auth, documentedMappings), expectedServerIds: [serverId], maxWaitMs: 3000,
-      });
-      activeDestination = `${documentedRoot}.demo`;
+      const logOffset = brokerLog.length;
+      let push: unknown;
+      try {
+        push = await pushAccountClaim(systemNc, {
+          accountJwt: await mappedClaim(broker, auth, form.mappings), expectedServerIds: [serverId], maxWaitMs: 3000,
+        });
+      } catch (error) {
+        push = error instanceof Error ? error.message : String(error);
+      }
+      const effect = await publishObservation({ publisher: a, observer: aEvents, subject: aPluginSubject,
+        chatReader, space, received: pluginAtB, waitMs: 2000 });
+      const inForce = effect.messages === 0 && effect.chatDelta === 0;
+      if (!effective && inForce) effective = form;
+      obs(`${kind}.mapping_form_${form.name}`, { mappings: form.mappings, push, effect, inForce });
+      const diagnostics = brokerLog.slice(logOffset).split("\n").filter(line => /account claim|mapping/i.test(line));
+      obs(`${kind}.mapping_form_${form.name}.broker_log`, diagnostics);
     }
-    setup(accepted?.acknowledgedServerIds.includes(serverId), `${kind} mapping claim was not acknowledged`);
-    obs(`${kind}.mapping_push`, {
-      firstDestination: literalDestination,
-      firstAnswer,
-      documentedDestination: firstAccepted ? "not tried" : `${documentedRoot}.>`,
-      documentedAnswer: firstAccepted ? "not tried" : accepted,
-      activeDestination,
+    const selected = effective ?? forms.at(-1)!;
+    await nextSecond();
+    const selectedPush = await pushAccountClaim(systemNc, {
+      accountJwt: await mappedClaim(broker, auth, selected.mappings), expectedServerIds: [serverId], maxWaitMs: 3000,
     });
+    setup(selectedPush.acknowledgedServerIds.includes(serverId), `${kind} selected mapping claim was not acknowledged`);
+    obs(`${kind}.selected_form`, { form: selected.name, observedEffective: effective !== undefined, mappings: selected.mappings });
 
     await wait(300);
     obs(`${kind}.live_connections`, {
@@ -278,7 +279,7 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const wEvents = watchConnection(w);
     const fenced = await publishObservation({ publisher: a, observer: aEvents, subject: aPluginSubject,
       chatReader, space, received: pluginAtB, waitMs: 2000 });
-    obs(`${kind}.mapped_publish`, { ...fenced, destinationSubscriber: "none placed", activeDestination });
+    obs(`${kind}.mapped_publish`, { ...fenced, destinationSubscriber: "none placed", selectedForm: selected.name });
 
     const ordinary = await publishObservation({ publisher: a, observer: aEvents, subject: aControlSubject,
       chatReader, space, received: controlAtB, waitMs: 300 });
@@ -288,21 +289,16 @@ async function runResolver(kind: ResolverKind): Promise<void> {
       chatReader, space, received: pluginAtB, waitMs: 2000 });
     obs(`${kind}.product_wide_publisher`, { credential: "operator minted for A's identity", ...widePublish });
 
-    const cId = newIdentity();
-    const cCreds = await mintCreds(auth, cId, "agent", {
-      lifecycleUid: mintLifecycleUid(), allowPublish: [channel], allowSubscribe: [channel],
-    });
-    const c = await dial(servers, cCreds, cId.id);
+    const c = await dial(servers, aCreds, aId.id);
     clients.push(c);
     const cEvents = watchConnection(c), pluginAtC: string[] = [];
     c.subscribe(aPluginSubject, { callback: (_error, message) => { pluginAtC.push(message.string()); } });
-    const cSubject = chatSubject(space, "local", cId.id, channel);
-    b.subscribe(cSubject, { callback: (_error, message) => { pluginAtB.push(message.string()); } });
     await Promise.all([b.flush(), c.flush()]);
     const beforeC = pluginAtC.length;
-    const fresh = await publishObservation({ publisher: c, observer: cEvents, subject: cSubject,
+    const fresh = await publishObservation({ publisher: c, observer: cEvents, subject: aPluginSubject,
       chatReader, space, received: pluginAtB, waitMs: 2000 });
-    obs(`${kind}.fresh_old_shape`, { ...fresh, cMessages: pluginAtC.length - beforeC });
+    obs(`${kind}.fresh_old_shape`, { credential: "fresh connection using A's old-shape credential",
+      ...fresh, cMessages: pluginAtC.length - beforeC });
 
     const revocationLogs: string[] = [];
     const revocationStore = new MemoryStore();
