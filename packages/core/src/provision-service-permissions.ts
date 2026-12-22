@@ -3,7 +3,7 @@
 // endpoint-serve executor, deprovisioner, delivery, membership and connection-evictor profiles.
 // provision-permission-builders.ts re-exports each of them, so import paths are unchanged.
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
-import { pluginChannelSpaceStateSubject } from "./plugin-channel-space-state.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "./plugin-channel-projection.js";
 import { eventPayloadStream } from "./event-payloads.js";
 import { artifactIndexStreamNames } from "./artifact-index-stores.js";
 import { TTL_RECONCILE_CANARY_KEY, ttlBuckets } from "./streams.js";
@@ -17,6 +17,13 @@ import { runSubmissionKey } from "./run-submission.js";
 import { recordsBucket, recordSpecKey, recordStatusKey, recordAtomicKey, RECORD_KINDS, GOVERN_HEAD } from "./endpoint-records.js";
 import { lifecycleHeadKey, uidReservationKey, issuanceGateKey, staticSlotKey, STATIC_SLOT_PREFIX, epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
+
+/** The subject of the channel registry key clients choose their plugin channel route from. Every
+ *  profile that may publish the whole registry denies a direct publish to this one subject. This
+ *  does not make the key safe from them: two other paths to it remain open and are tracked. */
+export function pluginChannelProjectionSubject(space: string): string {
+  return `$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`;
+}
 
 /** The ephemeral PURGER permission set — minted per-purge inside the daemon's
  *  `opPurge` and `cotal history clear`. Isolates the DESTRUCTIVE history-purge grant
@@ -71,7 +78,7 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
  *  power is worse than none — it is the document a reader trusts instead of checking. KV value-writes are
  *  scoped to exactly the two
  *  registries provisioning touches: the read-ACL bucket (`commitAcl`) and the channel registry (seed). */
-export function provisionerPermissions(space: string, pr: MintPrincipal, opts: Pick<MintOpts, "initializePluginChannelState" | "pluginChannelsEnabled" | "dmAddressFence"> = {}): Record<string, unknown> {
+export function provisionerPermissions(space: string, pr: MintPrincipal, opts: Pick<MintOpts, "pluginChannelsEnabled" | "dmAddressFence"> = {}): Record<string, unknown> {
   const CHAT = chatStream(space), DM = dmStream(space), TASK = taskStream(space);
   const INBOX = inboxStream(space), DLV = dlvStream(space);
   // Every non-endpoint KV backing stream the provisioner pre-creates. Endpoint control streams and
@@ -168,7 +175,6 @@ export function provisionerPermissions(space: string, pr: MintPrincipal, opts: P
         // membership-rw cred own those).
         `$KV.${aclBucket(space)}.>`,
         `$KV.${channelBucket(space)}.>`,
-        ...(opts.initializePluginChannelState ? [pluginChannelSpaceStateSubject(space)] : []),
         // ...and READ both: commitAcl read-before-writes the ACL (`kvm.open`, direct=false ⇒ STREAM.MSG.GET);
         // the channel seed read-before-writes defaults (`kvm.create`, direct=true ⇒ DIRECT.GET). Grant both
         // read verbs on both buckets to cover the open/create-path variance — reads of registries it already
@@ -198,6 +204,7 @@ export function provisionerPermissions(space: string, pr: MintPrincipal, opts: P
         `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`,
         `$JS.API.DIRECT.GET.KV_${recordsBucket(space)}.$KV.${recordsBucket(space)}.${STATIC_SLOT_PREFIX}.>`,
       ],
+      deny: [pluginChannelProjectionSubject(space)],
     },
     // Replies only: every stream/consumer/KV-create PubAck and JS API response lands on the per-id inbox.
     // NO chat/inst/dlv/ctl subscription — the provisioner never serves control nor reads any feed.

@@ -17,6 +17,7 @@ import { environmentManagerPermissions, isEnvironmentManagerProfile } from "./en
 import { backupProfilePermissions, restoreProfilePermissions } from "./backup.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 import { channelRoute } from "./plugin-channel-route.js";
+import { pluginChannelProjectionSubject } from "./provision-service-permissions.js";
 import { channelHistoryRows, staticLabelPurgePermissions, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, boundaryPauserPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
 
@@ -273,8 +274,6 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // chosen nonce (untrusted), so a metacharacter here would escalate the inbox grant to every inbox.
   // Assert once, for all profiles (each early-returning profile builds its own inbox from pr.connId).
   assertInboxConnId(pr.connId);
-  if (opts.initializePluginChannelState && profile !== "provisioner")
-    throw new Error("plugin channel state initialization requires the provisioner profile");
   // Extraneous serve-artifact refusal, hoisted ABOVE the profile dispatch: every early-return
   // profile (delivery/supervisor/observer/...) must refuse it too, not just the agent tail, or a
   // misconfigured sensitive mint is silently masked (MintOpts: every other profile refuses it).
@@ -464,7 +463,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "run-mediator") {
     if (!opts.runMediator) throw new Error("permissionsFor: run-mediator requires opts.runMediator for one run and attempt");
     const g = runMediatorGrants(space, opts.runMediator, pr.connId);
-    return { pub: { allow: g.publish }, sub: { allow: g.subscribe } };
+    return { pub: { allow: g.publish, deny: [pluginChannelProjectionSubject(space)] }, sub: { allow: g.subscribe } };
   }
   if (profile === "run-operator") {
     if (!opts.runOperator)

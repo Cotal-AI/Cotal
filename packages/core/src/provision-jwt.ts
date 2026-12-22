@@ -433,8 +433,6 @@ export interface MintOpts {
   dmAddressFence?: { owner: string; actor: string; lifecycleUid: string };
   /** Routing decision from trusted space state. Omission preserves legacy channel grants. */
   pluginChannelsEnabled?: boolean;
-  /** One-shot provisioner mint for creating the disabled channel-routing record. */
-  initializePluginChannelState?: boolean;
   /** Trusted issuance restriction: exclude the tool-payload publish rail when false. */
   eventPayloads?: boolean;
   /** The owner+actor principal to mint for. Omitted ⇒ the no-login dev default (owner `"local"`, actor

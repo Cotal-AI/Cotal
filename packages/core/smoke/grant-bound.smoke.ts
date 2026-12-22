@@ -1,7 +1,7 @@
 /** The delegation bound: a grant is tested against the spawner's evidence at the spawner's own
  *  coordinate, and each part it does not hold is named. Each ceiling here is the evidence an agent
  *  mint records (provision.ts imports the minted permissions verbatim). No broker. */
-import { createSpaceAuth, mintCreds, permissionsFor, type MintOpts } from "../src/provision.js";
+import { createSpaceAuth, mintCreds, permissionsFor, type MintOpts, type Profile } from "../src/provision.js";
 import { mintLifecycleUid, newIdentity } from "../src/index.js";
 import { decodeChannelGrantClaims, projectChannelGrants } from "../src/channel-grants.js";
 import type { IssuanceSeam } from "../src/issued-authority.js";
@@ -9,9 +9,10 @@ import { importNativeSubjectPermissions, issuedPermitsPattern, issuedPermitsSubj
 import { capabilityWithin, grantOverreach, grantParts, issuedSpawnerStanding, type DelegatedGrant, type GrantOverreach } from "../src/grant-bound.js";
 import type { IssuedCaller } from "../src/endpoint-subjects.js";
 import { instanceOnlyManagerCapabilities, operatorInstrumentCapabilities, runCallerCapabilities, type EpCapability } from "../src/endpoint-grants.js";
-import { channelBucket, channelInAllow, chatHistDurable, chatStream, chatSubject, DEV_OWNER, resolveReadAcl, spacePrefix } from "../src/subjects.js";
+import { CHANNEL_DEFAULTS_KEY, channelBucket, channelInAllow, chatHistDurable, chatStream, chatSubject, DEV_OWNER, resolveReadAcl, spacePrefix } from "../src/subjects.js";
 import { lowerPersonaEndpoints } from "../src/persona-endpoints.js";
 import { legacyPluginChannelFilters, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../src/plugin-channel-projection.js";
 import { pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
 import { withLegacyPluginChannelDeny } from "../src/provision-permission-builders.js";
 
@@ -134,9 +135,14 @@ console.log("profile isolation");
   }
   const stateSubject = pluginChannelSpaceStateSubject(space);
   const ordinary = importNativeSubjectPermissions(permissionsFor("provisioner", space, pr, {}));
-  const bootstrap = importNativeSubjectPermissions(permissionsFor("provisioner", space, pr, { initializePluginChannelState: true }));
   ok("ordinary off-space provisioner cannot write the protected routing key", !issuedPermitsSubject(ordinary.publish, stateSubject));
-  ok("initialization mint gains only the exact protected key", issuedPermitsSubject(bootstrap.publish, stateSubject) && !issuedPermitsSubject(bootstrap.publish, `${stateSubject}.other`));
+  // Typecheck half: MintOpts does not declare the option, so tsc fails here if it comes back.
+  // @ts-expect-error initializePluginChannelState is not a mint option
+  const declared: MintOpts = { initializePluginChannelState: true };
+  // Run half: a caller that still passes the name gains nothing from it.
+  const stale = importNativeSubjectPermissions(permissionsFor("provisioner", space, pr, declared));
+  ok("no provisioner mint option adds the server routing record", !issuedPermitsSubject(stale.publish, stateSubject)
+    && issuedPermitsSubject(stale.publish, `$KV.${channelBucket(space)}.${CHANNEL_DEFAULTS_KEY}`));
 
   const teardown = (transferStreams: string[]) =>
     importNativeSubjectPermissions(permissionsFor("teardown", space, pr, { transferStreams })).publish;
@@ -164,6 +170,28 @@ console.log("profile isolation");
     && !issuedPermitsSubject(onReader, `$JS.API.CONSUMER.INFO.${pluginStream}.other`)
     && !issuedPermitsSubject(onReader, `$JS.API.CONSUMER.MSG.NEXT.${pluginStream}.${PLUGIN_FANOUT_DURABLE}`)
     && !issuedPermitsSubject(onReader, `$JS.API.STREAM.MSG.GET.${pluginStream}`));
+}
+
+console.log("plugin channel records");
+{
+  const pr = { owner: caller.owner, actor: caller.actor, connId: caller.actor, lifecycleUid: caller.uid };
+  const record = `$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`;
+  const otherKey = `$KV.${channelBucket(space)}.${CHANNEL_DEFAULTS_KEY}`;
+  const runMediator = { endpoint: "manager", runId: "run-gb", takeoverId: "tk000001", instanceId: "i".repeat(26), epoch: 1 };
+  const profiles: [Profile, MintOpts][] = [["channel-writer", {}], ["channel-purger", {}], ["teardown", {}], ["provisioner", {}], ["run-mediator", { runMediator }]];
+  let denied = 0, allowed = 0;
+  for (const [profile, opts] of profiles) {
+    const [off, on] = [false, true].map(pluginChannelsEnabled =>
+      importNativeSubjectPermissions(permissionsFor(profile, space, pr, { ...opts, pluginChannelsEnabled })).publish);
+    const denies = same([...off!.deny], [record]) && on!.deny.includes(record)
+      && !issuedPermitsSubject(off!, record) && !issuedPermitsSubject(on!, record);
+    const keeps = issuedPermitsSubject(off!, otherKey) && issuedPermitsSubject(on!, otherKey);
+    if (denies) denied++;
+    if (keeps) allowed++;
+    ok(`${profile}: publish is denied on the client routing record, and off state denies that subject only`, denies, off!.deny);
+    ok(`${profile}: control: another key of the channel registry stays publishable`, keeps);
+  }
+  ok("five profiles deny the client routing record and five keep the other key", denied === 5 && allowed === 5, { denied, allowed });
 }
 
 console.log("channel grant projection");

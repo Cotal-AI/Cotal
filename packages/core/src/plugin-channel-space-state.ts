@@ -48,15 +48,3 @@ export async function readPluginChannelSpaceState(jsm: JetStreamManager, space: 
   if (row === undefined) return { state: { ...initialState }, revision: 0 };
   return parsePluginChannelSpaceState(row.value, row.revision);
 }
-
-/** Trusted provisioner only. Create the off record if absent; never overwrite or enable it. */
-export async function initializePluginChannelSpaceState(jsm: JetStreamManager, space: string): Promise<PluginChannelSpaceSnapshot> {
-  const current = await readPluginChannelSpaceState(jsm, space);
-  if (current.revision !== 0) return current;
-  const streamName = `KV_${recordsBucket(space)}`;
-  const data = new TextEncoder().encode(JSON.stringify(initialState));
-  const ack = await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), data, {
-    expect: { streamName, lastSubjectSequence: 0 },
-  });
-  return { state: { ...initialState }, revision: ack.seq };
-}

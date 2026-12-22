@@ -65,6 +65,11 @@ normative shapes are [SPEC Appendix B](../SPEC.md#appendix-b-profile-acls); in b
 | **issuer** | One issuance window: the party holding the space signer mints it for a few minutes to stage and release a credential's evidence, retire the issuances a lifecycle terminal leaves behind, or resolve the evidence a request rides. The auth service, and each callout replica, holds one of its own for the issuance its callout makes on a user-auth connect. It retires that connection before its five-minute credential expires, opens a fresh one only for a later issuance, and closes it with the service. An idle issuer connection can disappear while the space's store, reader and callout connections keep serving. |
 | **run-admitter** | One run's admission record or revocation marker, minted per run for a minute: two exact keys in the admission store and nothing else. |
 
+The channel registry key `=plugin-channel-space` tells clients whether plugin channels are on.
+The `channel-writer`, `channel-purger`, `teardown`, `provisioner` and `run-mediator` profiles can
+publish other registry keys, and a direct publish to that one is refused for them. The record is
+still not safe from them. Two other paths to this key remain open for these profiles and are tracked.
+
 **An agent's channel scope is three verbs**: `subscribe` (reads at boot),
 `allowSubscribe` (read ACL), `allowPublish` (post ACL, default-deny), declared in its
 [agent file](agent-files.mdx) or [manifest](manifest.mdx), minted into its cred. One card
