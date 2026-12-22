@@ -29,6 +29,7 @@ import {
   pluginFanoutDurableConfig,
   taskDurableConfig,
 } from "./streams.js";
+import { projectionReadSubject } from "./plugin-channel-projection.js";
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
 import { readPluginChannelSpaceState, type PluginChannelSpaceSnapshot } from "./plugin-channel-space-state.js";
 import {
@@ -621,8 +622,9 @@ export function backupProfilePermissions(
 ): Record<string, unknown> {
   assertInboxConnId(connId);
   const inbox = `_INBOX_${connId}.>`;
+  // The two switch records: the server's in the records store, the client's in the channel registry.
   if (scope.operation === "plugin-state") return {
-    pub: { allow: [`$JS.API.STREAM.MSG.GET.${recordsKvStreamName(space)}`] },
+    pub: { allow: [`$JS.API.STREAM.MSG.GET.${recordsKvStreamName(space)}`, projectionReadSubject(space)] },
     sub: { allow: [inbox] },
   };
   if (scope.operation === "inspect") {

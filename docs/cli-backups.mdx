@@ -676,7 +676,8 @@ authorities. Every checkpoint carries the source stream's message/first/last seq
 match its snapshot record before mutation; core then derives and validates the only allowed start
 policy. TASK is not a CLI exception: the same core checkpoint API recreates its canonical `DeliverAll`
 WorkQueue durable because acknowledged tasks are absent from retention and NATS forbids a
-start-sequence policy there. Registry-only restore creates every omitted canonical stream and transient
+start-sequence policy there. The login that reads the plugin channel switch records holds two leader
+reads, one on the records store and one on the channel registry, and its own inbox. Registry-only restore creates every omitted canonical stream and transient
 bucket on the isolated target before the normal listener is exposed. It deliberately does not resume
 retained agents or recreate their DM/DLV/TASK/ACL state; their identity material stays retained and
 stopped rather than being reprovisioned into a partial restore.
