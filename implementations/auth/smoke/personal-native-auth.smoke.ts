@@ -4,7 +4,8 @@
  * session are fixtures, not hosted acceptance. */
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ?? "")) {
   await import("@cotal-ai/auth");

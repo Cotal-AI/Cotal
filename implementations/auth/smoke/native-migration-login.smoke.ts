@@ -9,6 +9,8 @@ import { homeCotalDir, readMesh } from "@cotal-ai/workspace";
 import { importAccountComputerSpace } from "../../cli/src/commands/sync.js";
 import { loadIdpSession, saveIdpSession } from "../src/login.js";
 import "../src/commands.js";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const home = mkdtempSync(join(tmpdir(), "cotal-native-login-"));
 chmodSync(home, 0o700);

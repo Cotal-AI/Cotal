@@ -7,10 +7,11 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { connect } from "@nats-io/transport-node";
-import { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, awaitBrokerReady, countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { freePort, SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit, awaitBrokerReady, countedAssert, emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import type { ResolvedService, RemoteRunSubmissionRequest } from "@cotal-ai/core";
 import { encodeUser } from "@nats-io/jwt";
 import { fromSeed, fromPublic } from "@nats-io/nkeys";
+privateUserHome();
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 

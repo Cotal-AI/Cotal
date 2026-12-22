@@ -2782,6 +2782,11 @@ async function pluginHistoryScenario(): Promise<void> {
       const manager = await jetstreamManager(afterRestore);
       assert.equal((await manager.streams.info(history!)).state.messages, 1);
       assert.equal((await manager.streams.info(chatStream(space))).state.messages, 1);
+      // The record still says on, so this stack's delivery daemon consumes the retained post. Its
+      // acknowledgement has to land before the record is written off and the stack stops.
+      let floor: number | string = "none";
+      await waitUntil(async () => (floor = (await manager.consumers.info(history!, PLUGIN_FANOUT_DURABLE)).ack_floor.stream_seq) === 1, "the plugin fan-out ack floor")
+        .catch((cause: unknown) => { throw new Error(`the plugin fan-out ack floor did not reach the retained post at sequence 1; last observed ${floor}`, { cause }); });
       const recordsKv = await openRecordsBucket(afterRestore, space);
       await recordsKv.put(PLUGIN_CHANNEL_SPACE_STATE_KEY, JSON.stringify({ version: 1, epoch: 2, enabled: false }));
     } finally { await afterRestore.close(); }
@@ -2794,7 +2799,7 @@ async function pluginHistoryScenario(): Promise<void> {
       assert.equal(manifest.streams.find(row => row.stream === stream)?.state.messages, 1, stream);
     const checkpoints = JSON.parse(readFileSync(join(artifact, manifest.checkpoints), "utf8")) as PersistentConsumerCheckpoint[];
     const fanout = checkpoints.find(row => row.stream === history && row.name === PLUGIN_FANOUT_DURABLE);
-    assert.equal(fanout?.ackFloorStreamSequence, 0);
+    assert.equal(fanout?.ackFloorStreamSequence, 1);
     assert.equal(fanout?.streamState.messages, 1);
     refusesWith(refusedArtifact, "backup", "restore", artifact, "--plain");
     const registryOnly = join(root, "retained-registry");
@@ -2802,7 +2807,7 @@ async function pluginHistoryScenario(): Promise<void> {
     must("backup", "verify", registryOnly, "--plain");
     const registry = JSON.parse(readFileSync(join(registryOnly, "manifest.json"), "utf8")) as BackupManifest;
     assert.deepEqual(registry.streams.map(row => row.stream), [`KV_${channelBucket(space)}`]);
-    console.log("plugin history: full backup after switch-off kept chat, plugin history and the pending fan-out; registry stayed separate");
+    console.log("plugin history: full backup after switch-off kept chat, plugin history and the fan-out floor at the consumed post; registry stayed separate");
     must("up", "--detach");
     const deletion = JSON.parse(must("space", "delete", space, "--dry-run", "--json").stdout).result;
     assert.equal(deletion.effectAttempted, false);

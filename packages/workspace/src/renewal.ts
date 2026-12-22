@@ -1,12 +1,20 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { types } from "node:util";
+import { jetstreamManager } from "@nats-io/jetstream";
 import {
+  boundedValue,
   credsClaims,
   credsFingerprint,
   credsProblem,
+  dialerFor,
   identityFromCreds,
   mintCreds,
+  oneLine,
+  readPluginChannelSpaceState,
+  standaloneConnectOpts,
   writeSecretFile,
+  type Identity,
   type Profile,
   type SecretStore,
   type SpaceAuth,
@@ -65,6 +73,57 @@ export interface RemintResult {
   fingerprint?: string;
 }
 
+/** The broker a delivery mint reads the space's plugin channel record from. */
+export interface DeliveryBroker {
+  servers: string;
+  tls: boolean;
+}
+
+/** A delivery credential for `identity` in the shape the space's plugin channel record asks for. The
+ *  record is read from the leader over a copy of that credential without the plugin channel rows,
+ *  which lives at most 60 seconds, is held in memory only and is used on a connection closed before
+ *  this returns. A read that fails refuses the mint; it never assumes the space is off. */
+export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, broker: DeliveryBroker): Promise<string> {
+  let enabled: boolean;
+  try {
+    const creds = await mintCreds(auth, identity, "delivery", { expiresInSeconds: 60 });
+    const nc = await dialerFor(broker.servers)({
+      servers: broker.servers, ...standaloneConnectOpts({ creds, tls: broker.tls }), reconnect: false,
+    });
+    try {
+      enabled = (await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), auth.space)).state.enabled;
+    } finally {
+      await nc.close();
+    }
+  } catch (error) {
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE",
+      `delivery credential not issued: the plugin channel record of space "${auth.space}" could not be read (${oneLine(boundedValue((error as Error).message, 200))})`,
+      { cause: error });
+  }
+  return mintCreds(auth, identity, "delivery", { pluginChannelsEnabled: enabled });
+}
+
+/** `record` read once into a value of this module's own, or `undefined` when it is not exactly one of
+ *  the two shapes {@link remintDaemonCreds} takes or reading it throws. A JavaScript caller can pass
+ *  anything and can change it later, and a wrong guess would mint a delivery credential without the
+ *  plugin channel rows and report success. A Proxy is refused because it can claim any own key and
+ *  descriptor, and a value is taken from its descriptor so that no getter runs. */
+function parseRecord(record: unknown): DeliveryBroker | { recordUnread: true } | undefined {
+  try {
+    if (typeof record !== "object" || record === null || types.isProxy(record)) return undefined;
+    const keys = Reflect.ownKeys(record);
+    const own = (...names: string[]) => keys.length === names.length && names.every((name) => keys.includes(name));
+    const value = (name: string): unknown => Object.getOwnPropertyDescriptor(record, name)?.value;
+    if (own("recordUnread")) return value("recordUnread") === true ? { recordUnread: true } : undefined;
+    if (!own("servers", "tls")) return undefined;
+    const servers = value("servers"), tls = value("tls");
+    if ("recordUnread" in record || typeof servers !== "string" || typeof tls !== "boolean") return undefined;
+    return { servers, tls };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Re-sign the daemon creds files for their EXISTING nkeys (a renewal must never swap a daemon's
  *  identity — the daemon side pins it). Reads and writes through the secret-store seam; `store` is
  *  the renewal owner's injection point, SYMMETRIC with the daemon's `runDelivery(args, store?)`.
@@ -97,14 +156,25 @@ export interface RemintResult {
  *  same authority the broker trusts, which the OFFLINE local repair (`doctor auth --fix`) relies on. A
  *  same-label alternate account breaks continuity, so with no preflight it is refused, not clobbered.
  *
+ *  `record` says how the delivery credential's shape is known: the broker to read the space's plugin
+ *  channel record from ({@link mintDeliveryCreds}), or `{ recordUnread: true }` for a caller that
+ *  reads none, whose delivery credential carries no plugin channel rows. It is read once, when the call
+ *  is made. Any other value, or one that throws when read, fails every file before the store is read.
+ *
  *  Structured per-file results, never throws: a failed remint leaves the old cred running toward its
  *  loud expiry and the caller records/reports the failure. */
 export async function remintDaemonCreds(
   root: string,
   expectedSpace: string,
-  store?: SecretStore,
+  store: SecretStore | undefined,
+  record: DeliveryBroker | { recordUnread: true },
   opts?: { preflight?: (creds: string) => Promise<boolean> },
 ): Promise<RemintResult[]> {
+  const shape = parseRecord(record);
+  if (!shape) {
+    const error = "daemon credentials not renewed: record must be exactly { recordUnread: true } or { servers: string, tls: boolean }";
+    return REMINTABLE_DAEMON_CREDS.map(({ kind }) => ({ file: kind, ok: false, error }));
+  }
   const s = store ?? workspaceSecretStore(root);
   // Read + FULLY VALIDATE the SIGNER through the SAME store the daemon creds live in (symmetric with
   // the daemon's `runDelivery(args, store)`) — reading it from the FS while writing the daemon creds
@@ -131,7 +201,10 @@ export async function remintDaemonCreds(
         results.push({ file, ok: false, skipped: "missing-file" });
         continue;
       }
-      const next = await mintCreds(auth, identityFromCreds(current), profile);
+      const identity = identityFromCreds(current);
+      const next = profile === "delivery" && !("recordUnread" in shape)
+        ? await mintDeliveryCreds(auth, identity, shape)
+        : await mintCreds(auth, identity, profile);
       // NEVER overwrite the last-good cred with an UNPROVEN one. A bundle's JWT chain is SELF-bound,
       // not broker-bound (two `createSpaceAuth(space)` calls yield same-named, DIFFERENT-account chains),
       // so `expectedSpace` + full-chain validity is not enough. Proof is one of:

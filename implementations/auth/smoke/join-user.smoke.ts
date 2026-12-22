@@ -14,7 +14,8 @@ import { CotalEndpoint, chatSubject, mintCreds, mintLifecycleUid, newIdentity, p
 import { findMesh, recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, saveIdpSession, startAuthService, type AuthServiceHandle } from "../src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { emitSentinel, killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { emitSentinel, killAndAwaitExit, skipSuite, privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 if (process.platform !== "linux") {
   skipSuite("join-user requires util-linux script for its real terminal");

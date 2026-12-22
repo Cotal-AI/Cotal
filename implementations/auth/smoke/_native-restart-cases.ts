@@ -4,6 +4,7 @@ import { cpSync, existsSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
+// USER_HOME_CALLER_SELECTED: this writes sessions only into the home its caller passes, and its caller chooses the HOME of each child it starts.
 import { loadIdpSession, saveIdpSession } from "../src/login.js";
 import type { ApprovalAuthority } from "./_approval-authority.js";
 

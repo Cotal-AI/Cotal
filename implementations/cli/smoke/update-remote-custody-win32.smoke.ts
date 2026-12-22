@@ -14,7 +14,8 @@ import { createServer as createHttpServer, type IncomingMessage, type Server as 
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { emitSentinel, skipSuite, privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 if (process.platform !== "win32") skipSuite("update remote custody on Windows: Windows required");
 

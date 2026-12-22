@@ -11,7 +11,7 @@ import {
   deliveryLeaseHolderFor,
   type SpaceAuth,
 } from "@cotal-ai/core";
-import { DELIVERY_PROCESS, DELIVERY_CREDS_KIND, DELIVERY_LOGFILE, DELIVERY_PIDFILE, DAEMON_ENDPOINT_BOOTSTRAPS, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, commandIsCotalDelivery, deliveryCredsKey, findCotalRoot, findMesh, getSpaceAuth, listSpaceAccounts, localProcessPath, parsePid, probeLiveness, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord, segmentedKey, stopReservationPath, type LivenessProbe, type LocalProcessContext, type ProcessRecord, type ProcessRecordState, workspaceSecretStore, writePidPair } from "@cotal-ai/workspace";
+import { DELIVERY_PROCESS, DELIVERY_CREDS_KIND, DELIVERY_LOGFILE, DELIVERY_PIDFILE, DAEMON_ENDPOINT_BOOTSTRAPS, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, commandIsCotalDelivery, deliveryCredsKey, findCotalRoot, findMesh, mintDeliveryCreds, getSpaceAuth, listSpaceAccounts, localProcessPath, parsePid, probeLiveness, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord, segmentedKey, stopReservationPath, type LivenessProbe, type LocalProcessContext, type ProcessRecord, type ProcessRecordState, workspaceSecretStore, writePidPair } from "@cotal-ai/workspace";
 import { daemonArgv, displayCmd } from "./self-exec.js";
 import { resolveRuntimeSpace } from "./status.js";
 import { cotalRoot } from "./paths.js";
@@ -275,13 +275,8 @@ export async function ensureDelivery(
     );
     return { running: false };
   }
-  // Mint a scoped delivery cred (used to probe readiness; for a NEW launch it is ALSO the daemon's cred,
-  // written to disk). The daemon process reads the file and never holds the signer (a container mounts it
-  // read-only). A reuse (daemon already up) mints a throwaway probe cred — the running daemon keeps its
-  // own creds file.
   const auth = (await getSpaceAuth(credsStore(), space))!;
   const id = newIdentity();
-  const creds = await mintCreds(auth, id, "delivery");
   const server = o.server ?? DEFAULT_SERVER;
   const delivery = deliveryRecordState(space, cotalRoot(), { probe });
   // Same refusals as the manager: a record nobody can attribute must not be silently reused (a daemon
@@ -299,6 +294,11 @@ export async function ensureDelivery(
         `Cotal will not guess: reusing it would report a daemon that is not there, and starting a second would put two daemons on one fanout.\n` +
         `NEXT: verify the process yourself (\`ps -p <pid>\`). If it is gone, remove \`${delivery.path}\` and re-run. If it is running, use it or stop it.`,
     );
+  // A NEW launch's cred is the daemon's own, written to disk in the shape the space's record asks for;
+  // the daemon reads the file and never holds the signer. A reuse mints a throwaway probe cred that is
+  // never written, and the running daemon keeps its own creds file.
+  const creds = delivery.state === "alive" ? await mintCreds(auth, id, "delivery")
+    : await mintDeliveryCreds(auth, id, { servers: server, tls: o.tls === true });
   let launched: number | undefined;
   let logStart = 0;
   if (delivery.state !== "alive") {

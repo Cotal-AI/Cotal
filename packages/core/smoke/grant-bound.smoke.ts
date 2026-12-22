@@ -1,7 +1,7 @@
 /** The delegation bound: a grant is tested against the spawner's evidence at the spawner's own
  *  coordinate, and each part it does not hold is named. Each ceiling here is the evidence an agent
  *  mint records (provision.ts imports the minted permissions verbatim). No broker. */
-import { createSpaceAuth, mintCreds, permissionsFor, type MintOpts } from "../src/provision.js";
+import { createSpaceAuth, mintConnectionEvictorCreds, mintCreds, mintPublicUserJwt, permissionsFor, provisionAgent, provisionAgentDurables, type DurableProvisioner, type MintOpts, type Profile } from "../src/provision.js";
 import { mintLifecycleUid, newIdentity } from "../src/index.js";
 import { decodeChannelGrantClaims, projectChannelGrants } from "../src/channel-grants.js";
 import type { IssuanceSeam } from "../src/issued-authority.js";
@@ -9,9 +9,10 @@ import { importNativeSubjectPermissions, issuedPermitsPattern, issuedPermitsSubj
 import { capabilityWithin, grantOverreach, grantParts, issuedSpawnerStanding, type DelegatedGrant, type GrantOverreach } from "../src/grant-bound.js";
 import type { IssuedCaller } from "../src/endpoint-subjects.js";
 import { instanceOnlyManagerCapabilities, operatorInstrumentCapabilities, runCallerCapabilities, type EpCapability } from "../src/endpoint-grants.js";
-import { channelBucket, channelInAllow, chatHistDurable, chatStream, chatSubject, DEV_OWNER, resolveReadAcl, spacePrefix } from "../src/subjects.js";
+import { CHANNEL_DEFAULTS_KEY, channelBucket, channelInAllow, chatHistDurable, chatStream, chatSubject, DEV_OWNER, resolveReadAcl, spacePrefix } from "../src/subjects.js";
 import { lowerPersonaEndpoints } from "../src/persona-endpoints.js";
 import { legacyPluginChannelFilters, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../src/plugin-channel-projection.js";
 import { pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
 import { withLegacyPluginChannelDeny } from "../src/provision-permission-builders.js";
 
@@ -134,9 +135,7 @@ console.log("profile isolation");
   }
   const stateSubject = pluginChannelSpaceStateSubject(space);
   const ordinary = importNativeSubjectPermissions(permissionsFor("provisioner", space, pr, {}));
-  const bootstrap = importNativeSubjectPermissions(permissionsFor("provisioner", space, pr, { initializePluginChannelState: true }));
   ok("ordinary off-space provisioner cannot write the protected routing key", !issuedPermitsSubject(ordinary.publish, stateSubject));
-  ok("initialization mint gains only the exact protected key", issuedPermitsSubject(bootstrap.publish, stateSubject) && !issuedPermitsSubject(bootstrap.publish, `${stateSubject}.other`));
 
   const teardown = (transferStreams: string[]) =>
     importNativeSubjectPermissions(permissionsFor("teardown", space, pr, { transferStreams })).publish;
@@ -164,6 +163,94 @@ console.log("profile isolation");
     && !issuedPermitsSubject(onReader, `$JS.API.CONSUMER.INFO.${pluginStream}.other`)
     && !issuedPermitsSubject(onReader, `$JS.API.CONSUMER.MSG.NEXT.${pluginStream}.${PLUGIN_FANOUT_DURABLE}`)
     && !issuedPermitsSubject(onReader, `$JS.API.STREAM.MSG.GET.${pluginStream}`));
+}
+
+console.log("removed mint option");
+{
+  const pr = { owner: caller.owner, actor: caller.actor, connId: caller.actor, lifecycleUid: caller.uid };
+  // Typecheck half: MintOpts does not declare the option, so tsc fails here if it comes back.
+  // @ts-expect-error initializePluginChannelState is not a mint option
+  const declared: MintOpts = { initializePluginChannelState: true };
+  // @ts-expect-error nor with no value: an own name is refused below whatever it holds
+  const unset: MintOpts = { initializePluginChannelState: undefined };
+  // Run half: a caller that still passes the option is refused.
+  const removed = "the mint option initializePluginChannelState was removed and nothing replaces it";
+  const outcome = async (call: () => unknown): Promise<string> => {
+    try { await call(); return "accepted"; } catch (e) { return e instanceof Error ? e.message : String(e); }
+  };
+  const auth = await createSpaceAuth(space);
+  let provisioned = 0;
+  const reach = async () => { provisioned++; };
+  const provisioner: DurableProvisioner = { provisionDmInbox: reach, provisionDlvInbox: reach, commitAcl: reach, reissueAcl: reach, provisionTaskQueue: reach };
+  // Each entry with the options it needs to succeed, so that only the removed option can stop it.
+  const calls: [string, MintOpts, (opts: MintOpts) => unknown][] = [
+    ["permissionsFor provisioner", {}, opts => permissionsFor("provisioner", space, pr, opts)],
+    ["permissionsFor channel-writer", {}, opts => permissionsFor("channel-writer", space, pr, opts)],
+    ["mintCreds provisioner", {}, opts => mintCreds(auth, newIdentity(), "provisioner", opts)],
+    ["mintCreds channel-writer", {}, opts => mintCreds(auth, newIdentity(), "channel-writer", opts)],
+    // Builds its rows without permissionsFor, so only the check on the signing path reaches it.
+    ["mintConnectionEvictorCreds", {}, opts => mintConnectionEvictorCreds(auth, newIdentity(), opts)],
+    ["mintPublicUserJwt presence-keeper", { presenceKeeper: { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid } },
+      opts => mintPublicUserJwt(auth, newIdentity().id, "presence-keeper", opts)],
+    ["provisionAgent", { lifecycleUid: caller.uid }, opts => provisionAgent(provisioner, auth, newIdentity(), opts)],
+    ["provisionAgentDurables", {}, opts => provisionAgentDurables(provisioner, { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid }, opts)],
+  ];
+  for (const [label, base, call] of calls) {
+    const before = provisioned;
+    const refused = await outcome(() => call(Object.assign({}, base, declared)));
+    ok(`${label}: the removed mint option is refused by name`, refused === removed, refused);
+    const valueless = await outcome(() => call(Object.assign({}, base, unset)));
+    ok(`${label}: the removed mint option set to undefined is refused by name`, valueless === removed, valueless);
+    const inherited = await outcome(() => call(Object.assign(Object.create(declared) as MintOpts, base)));
+    ok(`${label}: the removed mint option inherited with a value is refused by name`, inherited === removed, inherited);
+    let reads = 0;
+    const vanishing = Object.defineProperty({ ...base }, "initializePluginChannelState", { configurable: true, enumerable: true,
+      get() { reads++; delete (this as Record<string, unknown>).initializePluginChannelState; return undefined; } }) as MintOpts;
+    const unread = await outcome(() => call(vanishing));
+    ok(`${label}: an own accessor that removes itself is refused by name without being read`,
+      unread === removed && reads === 0, { unread, reads });
+    for (const [kind, installs] of [["would install an own value", true], ["would return undefined", false]] as const) {
+      let gets = 0;
+      const prototype = Object.defineProperty({}, "initializePluginChannelState", { get() {
+        gets++;
+        if (installs) Object.defineProperty(this, "initializePluginChannelState", { value: true });
+        return undefined;
+      } });
+      const got = await outcome(() => call(Object.assign(Object.create(prototype) as MintOpts, base)));
+      ok(`${label}: an inherited accessor that ${kind} is refused by name without being read`,
+        got === removed && gets === 0, { got, gets });
+    }
+    const reached = provisioned - before;
+    const blank = await outcome(() => call(Object.assign(Object.create(unset) as MintOpts, base)));
+    ok(`${label}: control: the name inherited with no value is accepted`, blank === "accepted", blank);
+    const control = await outcome(() => call({ ...base }));
+    ok(`${label}: control: the same call without it is accepted`, control === "accepted", control);
+    if (label.startsWith("provisionAgent"))
+      ok(`${label}: the 6 refused calls reach no provisioner method, and the 2 accepted calls reach 4`,
+        reached === 0 && provisioned - before === 4, { reached, total: provisioned - before });
+  }
+}
+
+console.log("plugin channel records");
+{
+  const pr = { owner: caller.owner, actor: caller.actor, connId: caller.actor, lifecycleUid: caller.uid };
+  const record = `$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`;
+  const otherKey = `$KV.${channelBucket(space)}.${CHANNEL_DEFAULTS_KEY}`;
+  const runMediator = { endpoint: "manager", runId: "run-gb", takeoverId: "tk000001", instanceId: "i".repeat(26), epoch: 1 };
+  const profiles: [Profile, MintOpts][] = [["channel-writer", {}], ["channel-purger", {}], ["teardown", {}], ["provisioner", {}], ["run-mediator", { runMediator }]];
+  let denied = 0, allowed = 0;
+  for (const [profile, opts] of profiles) {
+    const [off, on] = [false, true].map(pluginChannelsEnabled =>
+      importNativeSubjectPermissions(permissionsFor(profile, space, pr, { ...opts, pluginChannelsEnabled })).publish);
+    const denies = same([...off!.deny], [record]) && on!.deny.includes(record)
+      && !issuedPermitsSubject(off!, record) && !issuedPermitsSubject(on!, record);
+    const keeps = issuedPermitsSubject(off!, otherKey) && issuedPermitsSubject(on!, otherKey);
+    if (denies) denied++;
+    if (keeps) allowed++;
+    ok(`${profile}: publish is denied on the client routing record, and off state denies that subject only`, denies, off!.deny);
+    ok(`${profile}: control: another key of the channel registry stays publishable`, keeps);
+  }
+  ok("five profiles deny the client routing record and five keep the other key", denied === 5 && allowed === 5, { denied, allowed });
 }
 
 console.log("channel grant projection");

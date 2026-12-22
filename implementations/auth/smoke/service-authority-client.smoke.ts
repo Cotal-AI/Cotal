@@ -1,5 +1,5 @@
 import nodeAssert from "node:assert/strict";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -12,6 +12,7 @@ import type { SecretStore } from "@cotal-ai/core";
 import { createAccount } from "@nats-io/nkeys";
 import { ServiceAuthorityTransportError, contractDigest, epRequestSubject, serviceEndpointActor, type ServiceAuthorityEnvelope } from "@cotal-ai/core";
 import { postRemoteServiceAuthority, readRemoteServiceAuthorityInfo, serviceAuthorityUrl } from "../src/service-authority-client.js";
+privateUserHome();
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;

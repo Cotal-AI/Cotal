@@ -18,6 +18,7 @@ import { epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js
 import { snapshotAckGrant } from "./backup.js";
 import { legacyPluginChannelFilters, PLUGIN_CHANNEL_ROOT, type ChannelRoute } from "./plugin-channel-route.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
+import { pluginChannelProjectionSubject } from "./provision-service-permissions.js";
 
 /** Fence the legacy reserved subjects and exact legacy history reads in routed spaces. */
 export function withLegacyPluginChannelDeny(space: string, permissions: Record<string, unknown>, enabled?: boolean): Record<string, unknown> {
@@ -443,6 +444,7 @@ export function channelWriterPermissions(space: string, pr: MintPrincipal): Reco
         `$JS.API.STREAM.MSG.GET.${CHKV}`,
         `$JS.API.DIRECT.GET.${CHKV}.>`,
       ],
+      deny: [pluginChannelProjectionSubject(space)],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`] },
   };
@@ -466,6 +468,7 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal, listi
         ...(caller && listing ? [acceptedReadGrant(space, listing.acceptedToken),
           ...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: DISPLAY_LABEL_PURGE }, caller)] : []),
       ],
+      deny: [pluginChannelProjectionSubject(space)],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`, ...(caller ? [epCallerReplyFilter(space, caller)] : [])] },
   };
@@ -536,6 +539,7 @@ export function teardownPermissions(space: string, pr: MintPrincipal, transferSt
         `$JS.API.STREAM.PURGE.${CHAT}`,
         `$KV.${channelBucket(space)}.>`,
       ],
+      deny: [pluginChannelProjectionSubject(space)],
     },
     // Own inbox (connectProbe presence-watch delivery + JS API responses) + the ep reply rail (the
     // ps + any-mode despawn calls reply there). The `ctl.admin.<id>.reply.>` subtree is gone.

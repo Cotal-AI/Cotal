@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { mkSecretDir, writeSecretFile } from "@cotal-ai/core";
-import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, skipSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { pinConnectorConfig, recordMesh, retainConnectorConfig } from "@cotal-ai/workspace";
 import { createHostedManagers } from "../daemon/manager.js";
+privateUserHome();
 
 if (process.platform !== "win32") skipSuite("Windows deferred Manager refusal requires Windows");
 

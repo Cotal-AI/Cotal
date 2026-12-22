@@ -536,7 +536,7 @@ async function suite(): Promise<void> {
   }
 
   // ---- an outside party re-signs one lane's credential ------------------------------------------
-  const reminted = await remintDaemonCreds(root, A);
+  const reminted = await remintDaemonCreds(root, A, undefined, { servers, tls: false });
   check("the stock remint re-signs A's delivery credential in the root store", reminted.some((r) => r.file === DELIVERY_CREDS_KIND && r.ok), reminted);
   const dBefore = (await connz(3)).map((c) => c.cid).sort((x, y) => x - y);
   const dMark = host.text().length;

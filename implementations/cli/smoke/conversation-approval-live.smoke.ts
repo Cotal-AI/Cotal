@@ -4,7 +4,7 @@
  *
  * Run: pnpm smoke:conversation-approval-live
  */
-import "@cotal-ai/smoke-kit";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { rootCertificates, setDefaultCACertificates } from "node:tls";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
+privateUserHome();
 
 const home = mkdtempSync(join(tmpdir(), "cotal-conversation-approval-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];

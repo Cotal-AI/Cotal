@@ -51,7 +51,7 @@
   "implementations/auth/smoke/manager-standing-renewal.smoke.ts": 1,
   "implementations/auth/smoke/native-issuance-composed.smoke.ts": 1,
   "implementations/auth/smoke/native-issuance-lifecycle.smoke.ts": 1,
-  "implementations/auth/smoke/native-issuance.smoke.ts": 1,
+  "implementations/auth/smoke/native-issuance.smoke.ts": 2,
   "implementations/auth/smoke/offline-dm-address.smoke.ts": 2,
   "implementations/auth/smoke/platform-supervisor.smoke.ts": 4,
   "implementations/auth/smoke/quiescence-anycast.smoke.ts": 2,
@@ -277,5 +277,6 @@
   "packages/workspace/src/chat/open-session.ts": 1,
   "packages/workspace/src/control-target.ts": 1,
   "packages/workspace/src/control/connection.ts": 1,
-  "packages/workspace/src/control/manager.ts": 1
+  "packages/workspace/src/control/manager.ts": 1,
+  "packages/workspace/src/renewal.ts": 1
 }

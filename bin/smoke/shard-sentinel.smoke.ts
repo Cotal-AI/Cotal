@@ -35,9 +35,14 @@ const fixtureFiles: Record<string, string> = {
   "stack.mjs": `cotal([${UP_VERB}, "--detach"]);\n`,
   "live.mjs": `throw new Error("OFFLINE CONTROL RAN THE LIVE FIXTURE");\n`,
   "green.mjs": `console.log(${JSON.stringify(SENTINEL)});\n`,
+  // Writes the user folder the shard watches, with HOME unchanged: the fixture's stand-in for a suite
+  // that signs in under COTAL_HOME alone.
+  "user-folder.mjs": `import { mkdirSync, writeFileSync } from "node:fs";\nimport { dirname } from "node:path";\n` +
+    `mkdirSync(dirname(process.env.FIXTURE_USER_FILE), { recursive: true });\n` +
+    `writeFileSync(process.env.FIXTURE_USER_FILE, process.env.FIXTURE_USER_TEXT);\nconsole.log(${JSON.stringify(SENTINEL)});\n`,
 };
 
-function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = []) {
+function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) {
   const dir = mkdtempSync(join(tmpdir(), "cotal-shard-sentinel-"));
   try {
     const names = Object.keys(scripts);
@@ -49,7 +54,7 @@ function runShippedShard(scripts: Record<string, string>, extraArgs: string[] = 
     for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
     const r = spawnSync(process.execPath, [SHARD, "0", "1", ...extraArgs], {
       cwd: dir,
-      env: { ...env, COTAL_CI_SUITES: listPath },
+      env: { ...env, ...extraEnv, COTAL_CI_SUITES: listPath },
       encoding: "utf8",
       timeout: 60_000,
       maxBuffer: 2 * 1024 * 1024,
@@ -128,6 +133,37 @@ check(
   green.out.slice(-400),
 );
 check("the green banner names cells, not only suites", /3 cells/.test(green.out), green.out.slice(-300));
+
+// The user-folder guard, through the shipped runner. A suite that writes the OS user's Cotal folder
+// fails by name; the control leaves an existing entry as it found it and passes. The runner watches
+// a temp home here, so the fixture never writes the real folder of the machine running it.
+const guardHome = mkdtempSync(join(tmpdir(), "cotal-shard-user-folder-"));
+try {
+  const userFile = join(guardHome, ...(process.platform === "win32" ? ["AppData", "Local", "Cotal"] : [".cotal"]), "telemetry.json");
+  const guardEnv = { SMOKE_USER_FOLDER_GUARD_HOME: guardHome, FIXTURE_USER_FILE: userFile, FIXTURE_USER_TEXT: "{}" };
+  const added = runShippedShard({ "smoke:user-folder-write": "node user-folder.mjs" }, [], guardEnv);
+  check(
+    "a suite that adds an entry to the user folder fails by name, naming the entry",
+    !added.timedOut && added.status !== 0
+      && added.out.includes(`FAILED at: pnpm smoke:user-folder-write (wrote the real user folder: new ${userFile})`),
+    added.out.slice(-500),
+  );
+  const kept = runShippedShard({ "smoke:user-folder-same": "node user-folder.mjs" }, [], guardEnv);
+  check(
+    "a suite that leaves an existing user-folder entry as it found it passes",
+    !kept.timedOut && kept.status === 0 && /passed \(1 smokes, 3 cells\)/.test(kept.out),
+    kept.out.slice(-500),
+  );
+  const changed = runShippedShard({ "smoke:user-folder-change": "node user-folder.mjs" }, [], { ...guardEnv, FIXTURE_USER_TEXT: "{\"changed\":true}" });
+  check(
+    "a suite that changes an existing user-folder entry fails by name",
+    !changed.timedOut && changed.status !== 0
+      && changed.out.includes(`FAILED at: pnpm smoke:user-folder-change (wrote the real user folder: changed ${userFile})`),
+    changed.out.slice(-500),
+  );
+} finally {
+  rmSync(guardHome, { recursive: true, force: true });
+}
 
 // #1410: --offline excludes the live-shaped suites by behaviour, names each exclusion, and can
 // never be mistaken for the gate. The live fixture throws if executed, so absence of its text is
@@ -378,7 +414,7 @@ try {
 }
 check("serial and pooled runners refuse a deferred post-tally assertion and certify its awaited control", finalityHeld, finality);
 
-const EXPECTED = 75;
+const EXPECTED = 78;
   check(
     `every cell ran - ${EXPECTED} before this sentinel cell, so a cell that stops existing is not mistaken for one that passed`,
     passed() + failed() === EXPECTED,

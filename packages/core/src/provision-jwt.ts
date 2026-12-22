@@ -15,7 +15,7 @@ import { isEnvironmentManagerProfile, type EnvironmentManagerGrantPin } from "./
 import { credsClaims, isAccountNkey, isUserNkey, type Identity } from "./identity.js";
 import { type BackupPermissionScope, type RestorePermissionScope } from "./backup.js";
 import type { Profile } from "./provision-permissions.js";
-import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, mintPermissionsFor } from "./provision-permissions.js";
+import { INSTRUMENT_PROFILES, connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, mintPermissionsFor, refuseRemovedMintOptions } from "./provision-permissions.js";
 import { withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
 
 
@@ -433,8 +433,6 @@ export interface MintOpts {
   dmAddressFence?: { owner: string; actor: string; lifecycleUid: string };
   /** Routing decision from trusted space state. Omission preserves legacy channel grants. */
   pluginChannelsEnabled?: boolean;
-  /** One-shot provisioner mint for creating the disabled channel-routing record. */
-  initializePluginChannelState?: boolean;
   /** Trusted issuance restriction: exclude the tool-payload publish rail when false. */
   eventPayloads?: boolean;
   /** The owner+actor principal to mint for. Omitted ⇒ the no-login dev default (owner `"local"`, actor
@@ -687,6 +685,8 @@ function userTags(profile: Profile, pr: MintPrincipal): string[] {
  *  — `membership-observer` / `connection-evictor`, which are kinds, not profiles — thread the same
  *  bounded-lifetime policy instead of minting non-expiring $SYS creds. */
 function userValidDates(kind: CredentialKind, opts: MintOpts): { exp?: number } {
+  // Every mint that takes options comes through here before it signs.
+  refuseRemovedMintOptions(opts);
   if (isEnvironmentManagerProfile(kind)) {
     const now = Math.floor(Date.now() / 1000);
     const admissionExpiry = opts.environmentManager?.expiresAt;
@@ -938,6 +938,7 @@ export async function mintPublicUserJwt(
   profile: Profile,
   opts: MintOpts,
 ): Promise<{ jwt: string; exp: number }> {
+  refuseRemovedMintOptions(opts); // before the options are copied below, which reads accessors
   if (!isUserNkey(publicId)) throw new Error("mintPublicUserJwt: publicId must be a user nkey");
   if (!isEnvironmentManagerProfile(profile) && !["remote-manager", "endpoint-serve", "goal-writer", "session-ledger", "session-serving", "retirement-requester", "presence-keeper", "run-driver", "run-mediator", "run-operator", "transfer-reader"].includes(profile))
     throw new Error(`mintPublicUserJwt: profile "${profile}" is not part of the closed remote manager protocol`);
