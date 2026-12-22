@@ -691,7 +691,12 @@ export function cotalToolSpecs(
         const placement = config.turnRelay !== false && config.userAuth && config.managerInstanceId && canSpawn
           ? `\nThis roster shows presence. For this seat, cotal_spawn can only use the launching Manager (${config.managerInstanceId}).`
           : "";
-        if (!roster.length) return ok(`${preface}No one is present in "${config.space}" yet.${placement}`);
+        if (!roster.length) {
+          const empty = presence.live
+            ? `No one is present in "${config.space}" yet.`
+            : `No last-known rows are available, so current presence in "${config.space}" is unknown.`;
+          return ok(`${preface}${empty}${placement}`);
+        }
         // A name two other peers share is not an address, so those rows carry the instance id.
         // The session's own row is not one of them: a DM to its name reaches the other peer.
         const shared = sharedNameIds(roster, { selfId: agent.id });

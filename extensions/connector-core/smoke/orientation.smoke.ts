@@ -569,10 +569,12 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
 
   const emptyRoster = await seat({ managerInstanceId: manager }, []).roster();
   console.log(`managed seat, empty roster: ${JSON.stringify(emptyRoster)}`);
+  assert.match(emptyRoster, /^No one is present in "demo" yet\./);
 
   const failedRead = await seat({ managerInstanceId: manager }).roster();
   console.log(`managed seat, failed read with nothing last known: ${JSON.stringify(failedRead)}`);
-  assert.match(failedRead, /the presence read failed \(endpoint not started\)[\s\S]*No one is present/);
+  assert.match(failedRead, /the presence read failed \(endpoint not started\)[\s\S]*No last-known rows are available, so current presence in "demo" is unknown\./);
+  assert.doesNotMatch(failedRead, /No one is present/);
 
   assert.deepEqual(
     {
