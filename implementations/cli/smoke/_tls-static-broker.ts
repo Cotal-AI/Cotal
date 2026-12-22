@@ -47,9 +47,11 @@ export async function startTlsStaticBroker(auth: SpaceAuth, channels: readonly s
     for (let i = 0; i < 50 && child.exitCode === null && !(await listenerUp(port)); i++) await wait(100);
     if (child.exitCode !== null || !(await listenerUp(port))) throw new Error("the TLS fixture broker did not restart with TLS");
     const server = `nats://127.0.0.1:${port}`;
+    await setupSpaceStreams({ servers: `tls://127.0.0.1:${port}`, space: auth.space, creds: provisioner, pluginChannels: true });
     const operator = await mintCreds(auth, newIdentity(), "operator");
     let readinessError = "no authenticated TLS probe completed";
     await awaitBrokerReady(async () => {
+      let stage = "projection-read";
       const ep = new CotalEndpoint({ space: auth.space, servers: server, tls: true, creds: operator, channels: [],
         consume: false, registerPresence: false, watchPresence: true, readOnce: true,
         card: { name: "tls-readiness", kind: "endpoint" } });
@@ -59,9 +61,10 @@ export async function startTlsStaticBroker(auth: SpaceAuth, channels: readonly s
         const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds: provisioner, tls: true }), reconnect: false, maxReconnectAttempts: 0 });
         try { await readPluginChannelRouteProjection(nc, auth.space); }
         finally { await nc.close(); }
+        stage = "operator-endpoint-start";
         await ep.start();
         return true;
-      } catch (error) { readinessError = rejectionText(error); return false; }
+      } catch (error) { readinessError = `${stage}: ${rejectionText(error)}`; return false; }
       finally { await ep.stop().catch(() => {}); }
     }, { servers: server, attempts: 50, delayMs: 100, output: () => readinessError });
     return {
