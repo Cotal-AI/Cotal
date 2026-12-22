@@ -279,7 +279,8 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -289,11 +290,28 @@ import { fileURLToPath } from "node:url";
 import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 import { acquireLock, inspectLock } from "@cotal-ai/core";
-import { hardenHomeAsRead, listedAsFound, readHomeAsFound, renderRecoveredLinuxUnit } from "../daemon/install-service-node.js";
+import { hardenHome, refuseHome, renderRecoveredLinuxUnit, snapshotHome, unlistableHome, type HomeSnapshot } from "../daemon/install-service-node.js";
 import { refreshedDaemonPath } from "../daemon/install.js";
 import { sourceEditFile } from "../daemon/install-source-edit.js";
 
 if (process.platform !== "linux") skipSuite("daemon lost-home recovery requires Linux");
+// The wrap the direct one-read cell uses: every readdirSync of a descriptor that names `listed.home` is counted, and one
+// planned action runs just after the planned listing. It is installed before anything lists the home.
+const nodeFs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+const realReaddir = nodeFs.readdirSync;
+const listed: { home: string; count: number; after?: { at: number; act: () => void } } = { home: "", count: 0 };
+(nodeFs as { readdirSync: unknown }).readdirSync = (...args: unknown[]) => {
+  let mine = false;
+  if (listed.home && typeof args[0] === "string" && args[0].startsWith("/proc/self/fd/")) {
+    try { mine = readlinkSync(args[0]) === listed.home; } catch { mine = false; }
+  }
+  if (mine) listed.count++;
+  const out = (realReaddir as (...a: unknown[]) => unknown)(...args);
+  const step = mine && listed.after?.at === listed.count ? listed.after : undefined;
+  if (step) { listed.after = undefined; step.act(); }
+  return out;
+};
+syncBuiltinESMExports();
 const root = mkdtempSync(join(tmpdir(), "lost-home-"));
 const runtime = mkdtempSync("/tmp/cotal-rt-");
 const home = join(root, "daemon");
@@ -455,40 +473,44 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
   assert.equal(call("install").result?.recovered, true);
   assert.ok(existsSync(receipt));
 
-  // Startup recovery cannot take the repair lock while another process holds it: it throws the lock's own refusal, the home's
-  // watcher reports no parked receipt during the call, and the receipt is left as it was.
+  // Startup recovery cannot take the repair lock while another process holds it: it throws the lock's own refusal, a child that
+  // counts its own renames shows the receipt was never parked, and the receipt is left as it was. Its control, with no holder,
+  // parks and restores it once each way.
   {
     const before = readFileSync(receipt);
     const parked = join(home, "service-startup-recovery.json");
-    const holder = await holdLock();
-    // Every event the home's watcher reports for the parked name, for the whole call; the probe is the watcher's own control.
-    let parkedEvents = 0, probeSeen = 0;
-    const probe = "watch-probe";
-    const watcher = watch(home, (_event, name) => {
-      if (name === "service-startup-recovery.json") parkedEvents++;
-      if (name === probe) probeSeen = 1;
-    });
-    try {
-      writeFileSync(join(home, probe), "");
-      rmSync(join(home, probe));
-      for (let i = 0; i < 100 && probeSeen === 0; i++) await delay(20);
-      const reconcile = spawn(process.execPath, ["--input-type=module", "-e", `import { withNativeStartupRecoveryReconcile } from ${JSON.stringify(new URL("../dist/daemon/startup-recovery.js", import.meta.url).href)};
-try { await withNativeStartupRecoveryReconcile(async () => "ran", { stateDir: process.argv[1], env: { COTAL_DAEMON_NATIVE_SERVICE: "1" } }); process.stdout.write("ran"); }
-catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? error.message : String(error))); }`, home], { stdio: ["ignore", "pipe", "ignore"] });
+    const reconcileUrl = JSON.stringify(new URL("../dist/daemon/startup-recovery.js", import.meta.url).href);
+    const script = [
+      'import { createRequire, syncBuiltinESMExports } from "node:module";',
+      'const fs = createRequire(process.cwd() + "/reconcile.cjs")("node:fs");',
+      "const real = fs.renameSync; let to = 0, back = 0;",
+      'const parkedName = "/service-startup-recovery.json";',
+      "fs.renameSync = (from, dest) => { if (String(dest).endsWith(parkedName)) to++; if (String(from).endsWith(parkedName)) back++; return real(from, dest); };",
+      "syncBuiltinESMExports();",
+      `const { withNativeStartupRecoveryReconcile } = await import(${reconcileUrl});`,
+      'let message = "ran";',
+      'try { await withNativeStartupRecoveryReconcile(async () => "ran", { stateDir: process.argv[1], env: { COTAL_DAEMON_NATIVE_SERVICE: "1" } }); }',
+      "catch (error) { message = error instanceof Error ? error.message : String(error); }",
+      "process.stdout.write(JSON.stringify({ message, to, back }));",
+    ].join("\n");
+    const reconcile = async () => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script, home], { stdio: ["ignore", "pipe", "ignore"] });
       let out = "";
-      reconcile.stdout!.on("data", (chunk: Buffer) => { out += chunk; });
-      await once(reconcile, "exit");
-      // Let the watcher deliver any event still queued from the call.
-      await delay(200);
-      const message = JSON.parse(out) as string;
-      const expected = `the daemon service lock is held by a live process (pid ${holder.pid}) and did not release within 5s`;
-      console.log(`  STARTUP threw=${message.startsWith(expected) ? 1 : 0} parked_events=${parkedEvents} watch_probe_seen=${probeSeen} parked_after=${existsSync(parked) ? 1 : 0} receipt_same=${readFileSync(receipt).equals(before) ? 1 : 0}`);
-      assert.ok(message.startsWith(expected), `startup recovery throws the lock's own refusal: ${message}`);
-      assert.equal(probeSeen, 1, "the watcher reported the probe file before the call");
-      assert.equal(parkedEvents, 0, "the watcher reported no parked receipt during the call");
-    } finally { watcher.close(); await holder.release(); }
-    assert.equal(existsSync(parked), false, "no parked receipt exists afterwards");
-    assert.ok(readFileSync(receipt).equals(before), "the receipt is byte for byte as before");
+      child.stdout!.on("data", (chunk: Buffer) => { out += chunk; });
+      await once(child, "exit");
+      return JSON.parse(out) as { message: string; to: number; back: number };
+    };
+    const holder = await holdLock();
+    let held: { message: string; to: number; back: number };
+    try { held = await reconcile(); } finally { await holder.release(); }
+    const parkedAfter = existsSync(parked) ? 1 : 0, heldSame = readFileSync(receipt).equals(before) ? 1 : 0;
+    const free = await reconcile();
+    const freeSame = readFileSync(receipt).equals(before) ? 1 : 0;
+    const expected = `the daemon service lock is held by a live process (pid ${holder.pid}) and did not release within 5s`;
+    const line = `STARTUP threw=${held.message.startsWith(expected) ? 1 : 0} renames_to_parked=${held.to} renames_back=${held.back} parked_after=${parkedAfter} receipt_same=${heldSame} | control, no holder: renames_to_parked=${free.to} renames_back=${free.back} receipt_same=${freeSame}`;
+    console.log(`  ${line}`);
+    assert.ok(held.message.startsWith(expected), `startup recovery throws the lock's own refusal: ${held.message}`);
+    assert.equal(line, "STARTUP threw=1 renames_to_parked=0 renames_back=0 parked_after=0 receipt_same=1 | control, no holder: renames_to_parked=1 renames_back=1 receipt_same=1");
   }
 
   const restored = call("status");
@@ -520,7 +542,7 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
   // After the check above, which covers every recovery before it: the default install this cell begins with is a fresh install,
   // which reloads, enables and starts its own unit.
   // The default daemon home, with calls that pass no --daemon-home: an emptied home at 0755 recovers in both, and the real
-  // install's hardening leaves it 0700. Its control holds one unrelated file: both refuse.
+  // install's hardening leaves it 0700. Its control holds one unrelated file: both refuse, before any hardening.
   {
     const defaultHome = join(env.COTAL_HOME, "daemon");
     const defaultReceipt = join(defaultHome, "service-unit.json");
@@ -566,7 +588,7 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
       }
       assert.equal(existsSync(defaultReceipt), false, "a default home at 0755 holding kept.txt: the receipt stays absent");
       assert.equal(keptAfterDry, "755", "the dry run leaves the mode");
-      assert.equal(modeOf(defaultHome), "700", "the real install's hardening leaves the home 0700");
+      assert.equal(modeOf(defaultHome), "755", "the real install refuses before any hardening, and leaves the mode");
       // A home its owner cannot list as found: both paths give the same refusal, with its remedy, and leave the mode. The
       // 0755 row above and the 0500 row below are their controls.
       const atMode = (mode: number) => {
@@ -614,8 +636,176 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
         console.log(`  ${line}`);
         assert.equal(line, "ROW an empty default home at 0500 | dry run: recovered | real install: recovered | receipt: written | mode after the dry run: 500 | mode after the real install: 700");
       }
-      // The dry run's catch consults the classifier and acts on it: the exported renderRecoveredLinuxUnit on the empty default
-      // home, its Node gone, at 0100 and at its control 0755; only the mode differs.
+      // Observed on unchanged product code and kept: a home holding its retained Node at 0755, its receipt removed. The real
+      // install hardens it and recovers; the dry run refuses it, as main's does.
+      {
+        rmSync(defaultHome, { recursive: true, force: true });
+        assert.equal(callDefault("install").result?.recovered, true, "the default home is recovered before the row");
+        rmSync(defaultReceipt);
+        chmodSync(defaultHome, 0o755);
+        const dry = callDefault("install", "--dry-run");
+        const afterDry = modeOf(defaultHome);
+        const real = callDefault("install");
+        const line = `ROW a default home holding its Node at 0755 | dry run: ${refusal(dry)} | real install: ${refusal(real)} | receipt: ${receiptNow()} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`;
+        console.log(`  ${line}`);
+        assert.equal(line, `ROW a default home holding its Node at 0755 | dry run: CONFLICT: ${conflict} | real install: recovered | receipt: written | mode after the dry run: 755 | mode after the real install: 700`);
+      }
+      // A home owned by another account, made and removed inside one user namespace in this run's temp root: both refuse it at
+      // the command's read. Its control is a home this account owns.
+      {
+        const inNamespace = (command: string) => spawnSync("unshare", ["--map-root-user", "--map-auto", "sh", "-c", command], { encoding: "utf8" });
+        const tool = spawnSync("sh", ["-c", "command -v unshare && command -v newuidmap"], { encoding: "utf8" });
+        if (tool.status !== 0) {
+          console.log("  NOT REACHED: unshare or newuidmap is not available");
+          assert.fail("NOT REACHED: unshare or newuidmap is not available");
+        }
+        rmSync(defaultHome, { recursive: true, force: true });
+        mkdirSync(defaultHome, { mode: 0o755 });
+        chmodSync(defaultHome, 0o755);
+        const chown = inNamespace(`chown 1:1 '${defaultHome}'`);
+        const foreign = lstatSync(defaultHome).uid, me = process.geteuid!();
+        if (chown.status !== 0 || foreign === me) {
+          console.log("  NOT REACHED: a chown inside unshare --map-root-user --map-auto is not available");
+          assert.fail(`NOT REACHED: a chown inside unshare --map-root-user --map-auto is not available: ${chown.stderr}`);
+        }
+        let dry: ReturnType<typeof call>, real: ReturnType<typeof call>, afterDry: string, afterReal: string, ownerAfter: number;
+        try {
+          dry = callDefault("install", "--dry-run");
+          afterDry = modeOf(defaultHome);
+          real = callDefault("install");
+          afterReal = modeOf(defaultHome);
+          ownerAfter = lstatSync(defaultHome).uid;
+          assert.equal(readdirSync(defaultHome).length, 0, "the foreign-owned home stays empty");
+        } finally {
+          const removed = inNamespace(`rmdir '${defaultHome}'`);
+          assert.equal(removed.status, 0, `the foreign-owned home is removed inside its namespace: ${removed.stderr}`);
+        }
+        let left = 0;
+        const walk = (dir: string) => {
+          for (const entry of readdirSync(dir)) {
+            const path = join(dir, entry), st = lstatSync(path);
+            if (st.uid !== me) left++;
+            if (st.isDirectory()) walk(path);
+          }
+        };
+        walk(root);
+        mkdirSync(defaultHome, { mode: 0o755 });
+        chmodSync(defaultHome, 0o755);
+        const control = refusal(callDefault("install"));
+        const owned = `CONFLICT: ${defaultHome} is owned by uid ${foreign}, not this account (uid ${me}); nothing was changed`;
+        const line = `ROW an empty default home owned by another account | dry run: ${refusal(dry)} | real install: ${refusal(real)} | receipt: ${receiptNow()} | mode after both: ${afterDry === afterReal ? afterReal : `${afterDry}, ${afterReal}`} | owner after both: ${ownerAfter} | foreign-owned left: ${left} | control, owned by this account: ${control}`;
+        console.log(`  ${line}`);
+        assert.equal(line, `ROW an empty default home owned by another account | dry run: ${owned} | real install: ${owned} | receipt: absent | mode after both: 755 | owner after both: ${foreign} | foreign-owned left: 0 | control, owned by this account: recovered`);
+      }
+      // The remedy names the path as one shell word: run through sh, it sets that folder to 0700. Its control is a plain path.
+      {
+        const quoted = join(root, "a b'c", "daemon"), plain = join(root, "plain", "daemon");
+        mkdirSync(quoted, { recursive: true, mode: 0o700 });
+        chmodSync(quoted, 0o100);
+        const remedy = unlistableHome(quoted, 0o100).remedy!;
+        const command = /^run `(.*)`, then rerun$/.exec(remedy)?.[1];
+        assert.ok(command, `the remedy holds one command: ${remedy}`);
+        const ran = spawnSync("sh", ["-c", command!], { encoding: "utf8" });
+        assert.equal(ran.status, 0, ran.stderr);
+        const after = modeOf(quoted);
+        rmSync(join(root, "a b'c"), { recursive: true });
+        const line = `REMEDY at 0100, a path with a space and a quote | remedy: ${remedy} | run through sh: mode ${after} | control, a plain path: ${unlistableHome(plain, 0o100).remedy}`;
+        console.log(`  ${line}`);
+        assert.equal(line, `REMEDY at 0100, a path with a space and a quote | remedy: run \`chmod 700 '${root}/a b'\\''c/daemon'\`, then rerun | run through sh: mode 700 | control, a plain path: run \`chmod 700 ${plain}\`, then rerun`);
+      }
+      // One read per decision. The dry run's one listing, driven directly through this process's wrap of readdirSync.
+      {
+        const unitPath = join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName);
+        const unit = { rendered: "the unit" };
+        const direct = (remove: boolean) => {
+          atMode(0o700);
+          listed.home = defaultHome; listed.count = 0;
+          if (remove) listed.after = { at: 1, act: () => rmSync(defaultHome, { recursive: true }) };
+          try { return renderRecoveredLinuxUnit(defaultHome, unitPath, () => unit, { dryRun: true }) === unit ? "returns the unit" : "returns something else"; }
+          catch (error) { const e = error as NodeJS.ErrnoException; return `throws ${e.code}${e.syscall ? ` from ${e.syscall}` : ""}`; }
+          finally { listed.home = ""; listed.after = undefined; }
+        };
+        const raced = direct(true), racedCount = listed.count;
+        const plain = direct(false), plainCount = listed.count;
+        const line = `ONE-READ removed after the snapshot's one listing | dry run: ${raced} | listings: ${racedCount} | control, no removal: ${plain} | listings: ${plainCount}`;
+        console.log(`  ${line}`);
+        assert.equal(line, "ONE-READ removed after the snapshot's one listing | dry run: returns the unit | listings: 1 | control, no removal: returns the unit | listings: 1");
+      }
+      // The command's hooked runs: a module the child loads through NODE_OPTIONS wraps one fs function and acts once.
+      {
+        const hookModule = fileURLToPath(new URL("./fixtures/daemon-home-fs-hook.mjs", import.meta.url));
+        const unitPath = join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName);
+        const fired = join(root, "hook-fired");
+        const aside = join(root, "home-aside");
+        const hooked = (plan: Record<string, unknown>, ...flags: string[]) => {
+          rmSync(fired, { force: true });
+          const child = spawnSync(process.execPath, [cli, "daemon", "install", "--json", ...flags], {
+            env: { ...env, NODE_OPTIONS: `--import=${hookModule}`, LOST_HOME_FS_HOOK: JSON.stringify({ cli, home: defaultHome, aside, unit: unitPath, fired, ...plan }) },
+            cwd: root, encoding: "utf8", timeout: 20_000,
+          });
+          assert.ok(child.stdout, child.stderr || child.error?.message);
+          assert.ok(existsSync(fired), `the hook acted: ${JSON.stringify(plan)}`);
+          return JSON.parse(child.stdout) as ReturnType<typeof call>;
+        };
+        const freshRecovery = () => { rmSync(aside, { recursive: true, force: true }); atMode(0o755); };
+        const modeOrAbsent = (path: string) => existsSync(path) ? modeOf(path) : "absent";
+        // The real install's decision read: the home removed just after the decision's listing, the second, after the command's.
+        {
+          freshRecovery();
+          const real = hooked({ fn: "readdirSync", nth: 2, when: "after", act: "remove" });
+          const line = `ONE-READ real install, the home removed after the decision's listing | ${refusal(real)} | home: ${modeOrAbsent(defaultHome)}`;
+          console.log(`  ${line}`);
+          assert.equal(line, `ONE-READ real install, the home removed after the decision's listing | CONFLICT: ${defaultHome} changed after it was read; nothing was changed | home: absent`);
+        }
+        // The decision read against the command's, the swap placed just before the resume's first fs call.
+        {
+          const resumed = `CONFLICT: ${defaultHome} changed after it was read; resuming an unfinished service change may have written there, and its mode was left as it is`;
+          const openEdit = { fn: "openSync", target: join(defaultHome, "service-source-edit.json"), nth: 1, when: "before" };
+          freshRecovery();
+          const replaced = refusal(hooked({ ...openEdit, act: "swap" }));
+          const replacedMode = modeOrAbsent(defaultHome);
+          rmSync(aside, { recursive: true, force: true });
+          rmSync(defaultHome, { recursive: true, force: true });
+          const created = refusal(hooked({ ...openEdit, act: "create" }));
+          const createdMode = modeOrAbsent(defaultHome);
+          freshRecovery();
+          const removed = refusal(hooked({ ...openEdit, act: "remove" }));
+          const removedMode = modeOrAbsent(defaultHome);
+          freshRecovery();
+          const control = refusal(callDefault("install"));
+          const line = `ONE-READ swapped during the resume | a directory replaced: ${replaced} | absent, then a directory: ${created} | a directory, then absent: ${removed} | modes left: ${replacedMode}, ${createdMode}, ${removedMode} | control, no swap: ${control}`;
+          console.log(`  ${line}`);
+          assert.equal(line, `ONE-READ swapped during the resume | a directory replaced: ${resumed} | absent, then a directory: ${resumed} | a directory, then absent: ${resumed} | modes left: 755, 700, absent | control, no swap: recovered`);
+        }
+        // 4c and 4d: the home swapped just before and just after the fchmod of its descriptor.
+        for (const [name, when] of [["4c swapped just before the fchmod", "before"], ["4d swapped just after the fchmod", "after"]] as const) {
+          freshRecovery();
+          const real = hooked({ fn: "fchmodSync", nth: 1, when, act: "swap" });
+          const lockIn = [aside, defaultHome].filter(dir => existsSync(join(dir, "service-repair.lock")));
+          const line = `ONE-READ ${name} | real install: ${refusal(real)} | opened folder: ${modeOrAbsent(aside)} | swapped-in folder: ${modeOrAbsent(defaultHome)} | lock file: ${lockIn.length ? lockIn.join(", ") : "none in either"}`;
+          console.log(`  ${line}`);
+          assert.equal(line, `ONE-READ ${name} | real install: CONFLICT: ${defaultHome} changed after it was read: the folder read there was moved or replaced after its mode was set to 0700 | opened folder: 700 | swapped-in folder: 755 | lock file: none in either`);
+        }
+        rmSync(aside, { recursive: true, force: true });
+        // A refusal after hardening that is not a swap: the surviving unit changed just after the fchmod.
+        {
+          freshRecovery();
+          const source = readFileSync(unitPath);
+          let real: ReturnType<typeof call>, modeAfter: string, receiptAfter: string;
+          try {
+            real = hooked({ fn: "fchmodSync", nth: 1, when: "after", act: "append" });
+            modeAfter = modeOrAbsent(defaultHome);
+            receiptAfter = receiptNow();
+          } finally { writeFileSync(unitPath, source); }
+          freshRecovery();
+          const control = refusal(callDefault("install"));
+          const line = `ONE-READ refused after hardening, the unit changed just after the fchmod | real install: ${refusal(real)} | mode after: ${modeAfter} | receipt: ${receiptAfter} | control, the unit unchanged: ${control}`;
+          console.log(`  ${line}`);
+          assert.equal(line, `ONE-READ refused after hardening, the unit changed just after the fchmod | real install: CONFLICT: ${defaultHome} was read at mode 0755 and its mode was set to 0700; the surviving daemon source does not match this installation's protected unit | mode after: 700 | receipt: absent | control, the unit unchanged: recovered`);
+        }
+      }
+      // The dry run's catch consults the home's one read and acts on it: the exported renderRecoveredLinuxUnit on the empty
+      // default home, its Node gone, at 0100 and at its control 0755; only the mode differs.
       {
         const unitPath = join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName);
         const unit = { rendered: "the unit" };
@@ -629,29 +819,33 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
         };
         const unlistable = direct(0o100), listable = direct(0o755);
         console.log(`  DIRECT dry run at 0100 ${unlistable} | at 0755 ${listable}`);
-        assert.equal(unlistable, "throws DIR_WRONG_MODE", "at 0100 the classifier reads the home not-listable, and the catch rethrows the mode refusal");
-        assert.equal(listable, "returns the unit", "at 0755 the classifier reads the home listable and empty, and only that lets the catch return");
+        assert.equal(unlistable, "throws DIR_WRONG_MODE", "at 0100 the read finds the home not listable, and the catch rethrows the mode refusal");
+        assert.equal(listable, "returns the unit", "at 0755 the read finds the home listable and empty, and only that lets the catch return");
       }
-      // The classifier on its four kinds of path.
+      // The read on its five kinds of path.
       {
         const probe = join(root, "classify");
         rmSync(probe, { recursive: true, force: true });
         const at = (mode: number) => { mkdirSync(probe, { recursive: true }); chmodSync(probe, mode); return probe; };
-        const listable = listedAsFound(at(0o755));
+        const kind = (snapshot: HomeSnapshot) => snapshot.kind;
+        const listable = kind(snapshotHome(at(0o755)));
         chmodSync(probe, 0o700);
-        const unlistable = listedAsFound(at(0o100));
+        const unlistable = kind(snapshotHome(at(0o100)));
         chmodSync(probe, 0o700);
         rmSync(probe, { recursive: true });
-        const missing = listedAsFound(probe);
+        const missing = kind(snapshotHome(probe));
         writeFileSync(probe, "a file\n");
-        let file = "nothing";
-        try { file = listedAsFound(probe); } catch (error) { file = `throws ${(error as NodeJS.ErrnoException).code}`; }
+        const file = kind(snapshotHome(probe));
         rmSync(probe);
-        console.log(`  CLASSIFY 0755: ${listable} | 0100: ${unlistable} | missing: ${missing} | file: ${file}`);
-        assert.deepEqual([listable, unlistable, missing, file], ["listable", "not-listable", "absent", "throws ENOTDIR"]);
+        symlinkSync(join(root, "nowhere"), probe);
+        const dangling = kind(snapshotHome(probe));
+        rmSync(probe);
+        const line = `CLASSIFY 0755: ${listable} | 0100: ${unlistable} | missing: ${missing} | file: ${file} | dangling link: ${dangling}`;
+        console.log(`  ${line}`);
+        assert.equal(line, "CLASSIFY 0755: dir | 0100: not-listable | missing: absent | file: not-directory | dangling link: symlink");
       }
-      // The real install's two steps, driven directly: a swap between the read and the hardening is refused with the swapped-in
-      // folder unchanged, and the controls are hardened, refused at the read, or created.
+      // The real install's read and hardening, driven directly: a swap between the read and the hardening is refused with the
+      // swapped-in folder unchanged, and the controls are hardened, refused at the read, or created.
       {
         const probe = join(root, "harden"), aside = join(root, "harden-aside"), target = join(root, "harden-target");
         const at = (mode: number) => { rmSync(probe, { recursive: true, force: true }); mkdirSync(probe); chmodSync(probe, mode); };
@@ -659,41 +853,47 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
           try { run(); return "returned"; }
           catch (error) { return (error as { code?: string }).code === "CONFLICT" ? "refused" : `throws ${(error as { code?: string }).code}`; }
         };
+        const harden = (path: string) => {
+          const hardened = hardenHome(path, refuseHome(path, snapshotHome(path)));
+          assert.ok(hardened, `${path} is hardened`);
+          closeSync(hardened.fd);
+          return hardened;
+        };
         at(0o755);
-        const readDir = readHomeAsFound(probe);
+        const readDir = refuseHome(probe, snapshotHome(probe));
         renameSync(probe, aside);
         mkdirSync(probe);
         chmodSync(probe, 0o755);
-        const swappedDir = outcome(() => hardenHomeAsRead(probe, readDir));
+        const swappedDir = outcome(() => hardenHome(probe, readDir));
         console.log(`  HARDEN swapped directory: ${swappedDir} | its mode: ${modeOf(probe)}`);
         assert.equal(`${swappedDir} | ${modeOf(probe)}`, "refused | 755", "a directory swapped in after the read is refused, and its mode is unchanged");
         rmSync(aside, { recursive: true });
         at(0o755);
-        const readLink = readHomeAsFound(probe);
+        const readLink = refuseHome(probe, snapshotHome(probe));
         rmSync(probe, { recursive: true });
         mkdirSync(target);
         chmodSync(target, 0o755);
         symlinkSync(target, probe);
-        const swappedLink = outcome(() => hardenHomeAsRead(probe, readLink));
+        const swappedLink = outcome(() => hardenHome(probe, readLink));
         console.log(`  HARDEN swapped symlink: ${swappedLink} | its target's mode: ${modeOf(target)}`);
         assert.equal(`${swappedLink} | ${modeOf(target)}`, "refused | 755", "a symlink swapped in after the read is refused, and its target's mode is unchanged");
         rmSync(probe);
         rmSync(target, { recursive: true });
         at(0o755);
-        hardenHomeAsRead(probe, readHomeAsFound(probe));
+        harden(probe);
         const open755 = modeOf(probe);
         at(0o500);
         const before500 = lstatSync(probe, { bigint: true });
-        hardenHomeAsRead(probe, readHomeAsFound(probe));
+        harden(probe);
         const after500 = lstatSync(probe, { bigint: true });
         const same500 = after500.dev === before500.dev && after500.ino === before500.ino ? "same folder" : "another folder";
         const open500 = modeOf(probe);
         at(0o100);
-        const refused100 = outcome(() => readHomeAsFound(probe));
+        const refused100 = outcome(() => refuseHome(probe, snapshotHome(probe)));
         const mode100 = modeOf(probe);
         chmodSync(probe, 0o700);
         rmSync(probe, { recursive: true });
-        hardenHomeAsRead(probe, readHomeAsFound(probe));
+        harden(probe);
         const created = modeOf(probe);
         rmSync(probe, { recursive: true });
         const controls = `HARDEN 0755: hardened to ${open755} | 0500: hardened to ${open500}, ${same500} | 0100: ${refused100}, mode ${mode100} | missing: created at ${created}`;
@@ -701,13 +901,14 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
         assert.equal(controls, "HARDEN 0755: hardened to 700 | 0500: hardened to 700, same folder | 0100: refused, mode 100 | missing: created at 700");
         const previous = process.umask(0o277);
         let underUmask = "unset";
-        try { hardenHomeAsRead(probe, readHomeAsFound(probe)); underUmask = modeOf(probe); }
+        try { harden(probe); underUmask = modeOf(probe); }
         finally { process.umask(previous); }
         rmSync(probe, { recursive: true });
         console.log(`  HARDEN missing under umask 0277: created at ${underUmask}`);
         assert.equal(underUmask, "700", "a home created under a 0277 umask still ends at 0700");
       }
       // The decision compares the identity again: a held read naming another folder is not lost; naming this one, it is.
+      // The held read carries the one listing under the lock, here the held lock alone, as the real install's would.
       {
         const unitPath = join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName);
         const unit = { rendered: "the unit" };
@@ -716,7 +917,7 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
         try {
           const identity = (path: string) => { const st = lstatSync(path, { bigint: true }); return { dev: st.dev, ino: st.ino }; };
           const direct = (path: string) => {
-            try { return renderRecoveredLinuxUnit(defaultHome, unitPath, () => unit, { held, identity: identity(path) }) === unit ? "returns the unit" : "returns something else"; }
+            try { return renderRecoveredLinuxUnit(defaultHome, unitPath, () => unit, { held, identity: identity(path), entries: ["service-repair.lock"] }) === unit ? "returns the unit" : "returns something else"; }
             catch (error) { return `throws ${String((error as NodeJS.ErrnoException).code)}`; }
           };
           const other = direct(root), own = direct(defaultHome);
