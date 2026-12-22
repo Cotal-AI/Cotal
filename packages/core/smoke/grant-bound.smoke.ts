@@ -196,6 +196,12 @@ console.log("removed mint option");
     ok(`${label}: the removed mint option inherited with a value is refused by name`, inherited === removed, inherited);
     const blank = await outcome(() => call(Object.create(unset) as MintOpts));
     ok(`${label}: control: the name inherited with no value is accepted`, blank === "accepted", blank);
+    let reads = 0;
+    const vanishing = Object.defineProperty({}, "initializePluginChannelState", { configurable: true, enumerable: true,
+      get() { reads++; delete (this as Record<string, unknown>).initializePluginChannelState; return undefined; } }) as MintOpts;
+    const unread = await outcome(() => call(vanishing));
+    ok(`${label}: an own accessor that removes itself is refused by name without being read`,
+      unread === removed && reads === 0, { unread, reads });
     const control = await outcome(() => call({}));
     ok(`${label}: control: the same call without it is accepted`, control === "accepted", control);
   }
