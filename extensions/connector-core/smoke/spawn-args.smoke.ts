@@ -223,13 +223,13 @@ const disagreementReply = await disagreeing.spawn("rev", undefined, { instance: 
 check(
   "user mode: an explicit instance that differs from credential authority is refused before invoke",
   disagreementReply.ok === false && /differs from this credential's instance authority/.test(disagreementReply.error ?? "") &&
-    disagreementReply.error?.includes(authority) === true && /Cotal Cloud.*CLI on the target computer/.test(disagreementReply.error) && callsDisagreeing.length === 0,
+    disagreementReply.error?.includes(`launching Manager (${authority})`) === true && /Cotal Cloud.*CLI on the target computer/.test(disagreementReply.error) && callsDisagreeing.length === 0,
   { reply: disagreementReply, calls: callsDisagreeing },
 );
 
 const otherCatalog = await disagreeing.listPersonas(explicit);
 check("a refused catalog pin identifies the launching Manager without invoking it",
-  !otherCatalog.ok && otherCatalog.error?.includes(authority) === true && callsDisagreeing.length === 0, otherCatalog);
+  !otherCatalog.ok && otherCatalog.error?.includes(`launching Manager (${authority})`) === true && callsDisagreeing.length === 0, otherCatalog);
 
 // A personal connection gets its Manager id from a participation lease, so no Manager launched it.
 const participantUid = "llllllllllllllllllllllllll";
@@ -248,7 +248,7 @@ check(
   "a participant's refused spawn pin names its Manager without calling it the launcher",
   participantSpawn.ok === false && /differs from this credential's instance authority/.test(participantSpawn.error ?? "") &&
     participantSpawn.error?.includes(authority) === true && !/launching Manager/.test(participantSpawn.error) && callsParticipant.length === 0,
-  { reply: participantSpawn, calls: callsParticipant },
+  JSON.stringify({ reply: participantSpawn, calls: callsParticipant }),
 );
 const participantCatalog = await participant.listPersonas(explicit);
 console.log(`participant catalog refusal: ${participantCatalog.error}`);
@@ -256,7 +256,7 @@ check(
   "a participant's refused catalog pin names its Manager without calling it the launcher",
   !participantCatalog.ok && /differs from this credential's instance authority/.test(participantCatalog.error ?? "") &&
     participantCatalog.error?.includes(authority) === true && !/launching Manager/.test(participantCatalog.error) && callsParticipant.length === 0,
-  { reply: participantCatalog, calls: callsParticipant },
+  JSON.stringify({ reply: participantCatalog, calls: callsParticipant }),
 );
 
 // #972: a requested pin that inspect does not record is a refusal, not a successful default-model seat.

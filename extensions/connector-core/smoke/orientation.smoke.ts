@@ -542,11 +542,12 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   const manager = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
   const lifecycleUid = "llllllllllllllllllllllllll";
   const userAuth = { bearerCmd: ["not-executed"], sentinelCreds: "sentinel", owner: "u_x", actor: "caller" };
-  // A real MeshAgent over an endpoint that answers only its identity and the presence read.
-  const seat = (over: Partial<AgentConfig>, rows: unknown[]) => {
+  // A real MeshAgent. With `rows`, its endpoint answers only its identity and the presence read;
+  // without, it keeps its own endpoint, never started, so the read fails and nothing is last known.
+  const seat = (over: Partial<AgentConfig>, rows?: unknown[]) => {
     const config = cfg({ userAuth, lifecycleUid, capabilities: ["spawn"], ...over });
     const agent = new MeshAgent(config);
-    (agent as unknown as { ep: unknown }).ep = {
+    if (rows) (agent as unknown as { ep: unknown }).ep = {
       card: { id: "u_x.caller", name: config.name },
       principal: { owner: "u_x", actor: "caller" },
       readPresence: async () => rows,
@@ -569,9 +570,17 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   const emptyRoster = await seat({ managerInstanceId: manager }, []).roster();
   console.log(`managed seat, empty roster: ${JSON.stringify(emptyRoster)}`);
 
+  const failedRead = await seat({ managerInstanceId: manager }).roster();
+  console.log(`managed seat, failed read with nothing last known: ${JSON.stringify(failedRead)}`);
+  assert.match(failedRead, /the presence read failed \(endpoint not started\)[\s\S]*No one is present/);
+
   assert.deepEqual(
-    { participantPlacement, emptyRosterNamesLauncher: emptyRoster.includes(`launching Manager (${manager})`) },
-    { participantPlacement: "none", emptyRosterNamesLauncher: true },
+    {
+      participantPlacement,
+      emptyRosterNamesLauncher: emptyRoster.includes(`launching Manager (${manager})`),
+      failedReadNamesLauncher: failedRead.includes(`launching Manager (${manager})`),
+    },
+    { participantPlacement: "none", emptyRosterNamesLauncher: true, failedReadNamesLauncher: true },
   );
 }
 
