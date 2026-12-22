@@ -38,7 +38,7 @@ import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, query
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
-import { refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
+import { recoveryHomeAbsent, refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
@@ -86,15 +86,19 @@ export function binVersion(): string { return loadedBinVersion; }
 const peerUid = defaultPeerUid;
 const peerPid = defaultPeerPid;
 
-/** The daemon this invocation targets: the default one, or the one whose state lives in an explicit
- *  `--daemon-home`. The home must already exist as a real private directory for this user, and may
- *  not be the Cotal home itself. Linux install/uninstall may resolve a missing leaf only when its
- *  surviving native service verifies ownership; other operations never create, repair or migrate it. Mesh lookup always stays
- *  the shared Cotal home's registry. */
 interface Target { readonly paths: DaemonPaths; readonly home?: string }
+
+/** Resolve the daemon without following a symbolic link at the default state directory on Linux.
+ *  An explicit `--daemon-home` must be a real private directory owned by this user, separate from the Cotal home.
+ *  Linux install and uninstall can resolve a missing explicit leaf if the surviving service verifies ownership.
+ *  Mesh lookup stays in the shared Cotal home's registry. */
 function target(args: ParsedArgs, recoverMissingHome?: "install" | "uninstall"): Target {
   const raw = (args.values as { "daemon-home"?: string })["daemon-home"];
-  if (raw === undefined) return { paths: daemonPaths() };
+  if (raw === undefined) {
+    const paths = daemonPaths();
+    if (process.platform === "linux") recoveryHomeAbsent(paths.state);
+    return { paths };
+  }
   if (!raw || !isAbsolute(raw)) throw new CommandFailure("refused", "USAGE_INVALID", "--daemon-home needs an absolute directory path");
   let home: string;
   let missing = false;
@@ -529,8 +533,7 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   }
   const { paths, home } = resolveTarget(args, op);
   if (op === "install") {
-    // Both paths read the home once here, before anything else reads it, and refuse a home they cannot use. The dry run
-    // decides from this read; the real install reads again after its resume, which may write there, and compares the two.
+    // Both paths snapshot the home before reading its contents. A real install compares it again after resuming any prior change.
     const early = process.platform === "linux" ? refuseHome(paths.state, snapshotHome(paths.state)) : undefined;
     const dry = values["dry-run"] === true;
     if (!dry && await repairMissingInstalledProgram(paths, home)) {
