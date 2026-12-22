@@ -1,6 +1,6 @@
 # Access rules for every entity
 
-Status: design draft, revision 33, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 34, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Original base: PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
@@ -10,8 +10,10 @@ re-pinned in revision 27, the `AGENT_COMMANDS` range included, are at aa8c6ee6d2
 general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities
 and we have access, and somehow it needs to be general."
 
-Revision 33 compares delegation and admission after a loss of authority against the merged §15.1
-and §15.3 at bed7ef1a. Decision 10 includes what happens when the author regains authority.
+Revision 34 explains whose loss of authority affects an admission, which objects it covers and how
+an authorized writer can admit them again. Decision 10 remains open. Draft the next SPEC change on
+merged §15 (read at bed7ef1a), including its person keys, tag trust and `see` rules. The earlier
+SPEC draft at 00e2cce2 predates those changes.
 Earlier revisions are in the pull request's history. When a space turns scoped discovery on, an agent's
 event posts move to a rail of their own that no channel pattern covers, retained reads under a channel
 pattern and of event channels go through the trusted history reader, and the size bound is on before any
@@ -304,12 +306,36 @@ authority or is retired, the admission supplies no access until an authorized wr
 The proposed reading in decision 10 treats that condition as one of the caps. It distinguishes a
 rule being evaluated again from that rule granting access again.
 
-Under that proposal, the authority records the loss against the affected admission and object as
-part of enforcing the change, including a loss through membership or a persona. A fresh evaluator
-needs the current record of that invalidation, not a reconstruction from the tag and rule audit.
-The record format is still open. Under either reading, if an applicable policy record cannot be
-read and validated, §15.3 withholds every dependent credential and refuses every dependent operation
-at a trusted handler. The evaluator cannot skip the record and proceed on another grant.
+**Proposed admission rule for decision 10.** If the author retires or loses `access` across the
+whole recorded scope, the authority invalidates the whole admission. That includes future matches
+of a pattern, `owner`, `all` or tag selector. If the author loses `access` only over part of the
+scope, the authority records that part against the admission. A loss on Blue leaves Green alone.
+A loss over a name pattern covers later matches of that pattern too. The affected scope is fixed at
+the loss, independent of which objects currently match the admission. Removing and restoring a tag
+cannot clear it. Further losses add to it.
+
+The authority commits the invalidation with the loss. For a loss outside the policy store, such as
+a membership or persona change, it fences affected decisions before the change takes effect and
+keeps them fenced through recovery until the loss is durably recorded and enforced (§15.5). If the
+source cannot support that ordering, the affected admission cannot be enabled. Restoring authority
+does not cancel an outstanding loss. The evaluator reads current policy, including invalidations,
+without reconstructing past authority from the tag and rule audit.
+
+Writing an admission again creates a new rule with a fresh ID. The authority checks the entire new
+write and derives `author`, `authorOwner`, `reach` and `spaceOwnerTags` from the new writer and
+scope. It checks tag trust again. It never edits the old rule's writer or clears its invalidations.
+Removing the old rule requires its own authority and removes its invalidations in the same commit.
+Creation and removal each carry the audit record required by §15.6.
+
+Only the admission author's loss requires a new write under this proposal. A contributing tag
+writer who loses `access` stops supplying that match. Another eligible assignment can still supply
+it. If the writer regains `access` or rejoins under the same person key, a surviving assignment can
+supply the match again. That cannot restore an admission the author invalidated, even when the same
+person wrote both records.
+
+Under either reading, if an applicable policy record cannot be read and validated, §15.3 withholds
+every dependent credential and refuses every dependent operation at a trusted handler. The evaluator
+cannot skip the record and proceed on another grant.
 
 One rule covers everyone who contributes to a grant. The tags plan's author confirmed it on 1 Dec.
 Whoever contributes, as the rule's author or as the recorded writer of a tag the rule requires, must
@@ -1498,7 +1524,10 @@ history of their own entities is an owner decision (12).
 
   Both checks run at admission, at renewal and at restore. Clients count too where a mode needs
   them: a mode that changes what a holder or a sender's client must do is not switched on because
-  every server parses its tokens.
+  every server parses its tokens. Under decision 10's recommendation, both gates cover admission
+  invalidations before any admission can be stored. Invalidations count as §15 policy records and
+  prevent disabling policy until their rule is removed. Restore preserves the rule and its
+  invalidations together.
 - **Servers first.** The registry questions, the daemon's mediation and the evaluator ship dormant
   before any client depends on them and before any writer can store a rule. In that release the
   evaluator serves today's access: the stock baseline, and any base §15 rule already stored. It
@@ -1563,10 +1592,19 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       For a sole admission, withdraw the author's `access`. A fresh evaluator must deny the action.
       Restore `access` and start another fresh evaluator. Under the recommendation in decision 10,
       the action stays denied until an authorized writer writes the admission again. Under the
-      alternative, it is allowed as soon as every cap holds again. Repeat with a person who leaves
-      and rejoins under the same key. An unremoved delegation can apply again, a removed one cannot.
-      With an unreadable applicable record, check that neither a dependent credential nor a dependent
-      operation is released, even with an independent grant.
+      alternative, it is allowed as soon as every cap holds again. When a person leaves and rejoins
+      under the same key, their unremoved admission stays ineffective under the recommendation and
+      can grant again under the alternative. An unremoved delegation can apply again under either
+      reading. A removed one cannot.
+
+      Under the recommendation, withdraw authority over Blue alone and check that Green stays
+      covered. Withdraw it over the whole scope and check a later match, including one added by tag:
+      the old rule grants nothing. Restart between loss and enforcement and confirm the affected
+      paths stay closed. A new authorized write uses the new writer's tag trust. Separately, remove
+      and restore the only contributing tag writer's authority while the author keeps theirs. The
+      surviving assignment supplies the match again. With an unreadable applicable record, check
+      that neither a dependent credential nor a dependent operation is released, even with an
+      independent grant.
    4. **Turning scoped discovery on.** Two sessions of one person of which one declared support, a
       sleeping principal and an open bulk connection, in a space large enough to exceed one eviction
       call. Pass: preview counts match, nothing is reported applied before revocation, a failure
