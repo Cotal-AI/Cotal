@@ -593,6 +593,22 @@ try {
 
     const invalidService = await serveCallerFixture(auth, broker.servers, space, "com.example.invalid-caller");
     try {
+      const occupiedOut = join(dir, "occupied-caller.creds"), occupiedIntent = `${occupiedOut}.issuance.json`;
+      writeFileSync(occupiedOut, "occupied\n", { mode: 0o600 });
+      const occupiedBefore = readFileSync(occupiedOut);
+      const occupied = cli("auth", "mint", "occupied_caller", "--space", space, "--endpoint", invalidService.endpoint,
+        "--out", occupiedOut, "--json");
+      const occupiedCode = await occupied.exited, occupiedText = occupied.output(), occupiedEnvelope = jsonEnvelope(occupiedText);
+      const occupiedUnchanged = readFileSync(occupiedOut).equals(occupiedBefore);
+      check("endpoint caller pre-intent output conflict stays an unchanged refusal",
+        occupiedCode === 2 && occupiedEnvelope.outcome === "refused" && occupiedEnvelope.error?.code === "CONFLICT"
+          && occupiedEnvelope.changed === undefined && occupiedUnchanged && !existsSync(occupiedIntent)
+          && occupiedText.includes("caller output already exists; it was not replaced and no new caller was provisioned")
+          && !occupiedText.includes("remove the retained issuance intent"),
+        cellDetail(occupiedText, { exit: occupiedCode, outcome: occupiedEnvelope.outcome, code: occupiedEnvelope.error?.code,
+          changed: occupiedEnvelope.changed ?? "absent", outputUnchanged: occupiedUnchanged, intentExists: existsSync(occupiedIntent),
+          falseIntentRemedy: occupiedText.includes("remove the retained issuance intent") }));
+
       const invalidOut = join(dir, "invalid-caller.creds");
       const invalid = cli("auth", "mint", "invalid_caller", "--space", space, "--endpoint", invalidService.endpoint,
         "--channels", "ext.>", "--out", invalidOut, "--json");
