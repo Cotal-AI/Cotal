@@ -33,32 +33,44 @@
  *    one of those operations, so the absence is read from a log that records them. Printed: `CALLS default install:
  *    start-class present | default recovery: none`. The CALLS slice covers every recovery call in the cell, the rows below
  *    included;
- *  - in the same cell, a home its owner cannot list as found: the default home removed and recreated empty at mode 0100
- *    (search without read), then at 0300 (write and search without read). The 0755 row above is their control. For each, the
- *    dry run and the real install both refuse with CONFLICT and that message, the receipt stays absent, and the mode is
- *    left as found: 100 / 300 after both. The dry run's read of the home cannot list it, so it is not lost. The real
- *    install's read step classifies the home before any change and refuses a home it cannot list at once, with that
- *    CONFLICT, so its hardening never runs. Printed: `ROW an empty default home at 0100 | dry run: CONFLICT: the surviving
- *    daemon source does not match this installation's protected unit; nothing was changed | real install: CONFLICT: the
- *    surviving daemon source does not match this installation's protected unit; nothing was changed | receipt: absent | mode
- *    after the dry run: 100 | mode after the real install: 100`, and the same with `0300` and the mode 300 after both;
- *  - in the same cell, a home that is not lost and that its owner cannot list: the default home holding its retained Node, at
- *    0300, with its receipt removed. Observed at a8032b62 on unchanged code: the dry run refused with CONFLICT and that
- *    message, while the real install hardened the home to 0700 and recovered. Predicted now: both refuse with CONFLICT and
- *    that message, the receipt stays absent, and the mode is 300 after both. Printed: `ROW a default home holding its Node at
- *    0300 | dry run: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was
- *    changed | real install: CONFLICT: the surviving daemon source does not match this installation's protected unit;
- *    nothing was changed | receipt: absent | mode after the dry run: 300 | mode after the real install: 300`;
- *  - in the same cell, observed at 5791a3db on unchanged code and not a prediction: the default home at mode 000, which has no
- *    search bit, so both paths are refused before any plan. The dry run is refused in readReceipt (install.ts:342, whose open
- *    fails and install-receipt.ts:33 turns into the unreadable-record CONFLICT); the real install is refused in
- *    resumeSourceEdit (install-source-edit.ts:36, its read at :18), before its create; the receipt is absent and the mode
- *    000 after both. Unchanged by this fold: the real install's refusal comes from resumeInterruptedServiceChange, which
- *    runs first in repairMissingInstalledProgram (command.ts:533, install.ts:791) and again at the head of applyInstall
- *    (install.ts:381), both before the new read step. Printed then: `ROW an empty default home at 000 | dry run: CONFLICT:
- *    Cotal couldn't read its background service record. | real install: PERMISSION_DENIED: <root>/home/.cotal/daemon cannot
- *    be read by this account (EACCES), so <root>/home/.cotal/daemon/service-source-edit.json was not read | receipt: absent |
- *    mode after the dry run: 0 | mode after the real install: 0`. The suite keeps this row and asserts that line;
+ *  - in the same cell, a home its owner cannot list as found. Both paths reach one shared refusal from the same read step,
+ *    readHomeAsFound, on Linux, ahead of anything else in either path that reads the home: in the command's install branch
+ *    (command.ts:531), before repairMissingInstalledProgram and before the dry run's planInstall, and again in applyInstall
+ *    in place of its create, for its other callers. The refusal is CONFLICT, names the path and the mode found, and
+ *    tells the owner the command that fixes it; it never changes the mode itself. Its message, for a home <path> found at
+ *    mode <mode>, four octal digits: `<path> has mode <mode> and this account can't list it; run chmod 700 <path> and try
+ *    again; nothing was changed`. The 0755 row above, and the 0500 row below, are their controls. For each, the receipt stays
+ *    absent and the mode is left as found:
+ *      the default home removed and recreated empty at mode 0100 (search without read), then at 0300 (write and search
+ *        without read). Printed: `ROW an empty default home at 0100 | dry run: CONFLICT: <root>/home/.cotal/daemon has mode
+ *        0100 and this account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed |
+ *        real install: CONFLICT: <root>/home/.cotal/daemon has mode 0100 and this account can't list it; run chmod 700
+ *        <root>/home/.cotal/daemon and try again; nothing was changed | receipt: absent | mode after the dry run: 100 | mode
+ *        after the real install: 100`, and the same with `0300` in both messages and the mode 300 after both;
+ *      the default home at mode 000, which has no search bit either. Observed at 5791a3db on unchanged code: the dry run was
+ *        refused in readReceipt (install.ts:342, whose open fails and install-receipt.ts:33 turns into the unreadable-record
+ *        CONFLICT), and the real install in resumeSourceEdit (install-source-edit.ts:36, its read at :18) through
+ *        resumeInterruptedServiceChange (install.ts:791 in repairMissingInstalledProgram, reached from command.ts:533). Printed
+ *        then: `ROW an empty default home at 000 | dry run: CONFLICT: Cotal couldn't read its background service record. |
+ *        real install: PERMISSION_DENIED: <root>/home/.cotal/daemon cannot be read by this account (EACCES), so
+ *        <root>/home/.cotal/daemon/service-source-edit.json was not read | receipt: absent | mode after the dry run: 0 | mode
+ *        after the real install: 0`. Predicted now, with the read step ahead of both: `ROW an empty default home at 000 | dry
+ *        run: CONFLICT: <root>/home/.cotal/daemon has mode 0000 and this account can't list it; run chmod 700
+ *        <root>/home/.cotal/daemon and try again; nothing was changed | real install: CONFLICT: <root>/home/.cotal/daemon has
+ *        mode 0000 and this account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed
+ *        | receipt: absent | mode after the dry run: 0 | mode after the real install: 0`;
+ *      a home that is not lost: the default home holding its retained Node, at 0300, with its receipt removed. Observed at
+ *        a8032b62 on unchanged code: the dry run refused with CONFLICT and the plan's message, while the real install
+ *        hardened the home to 0700 and recovered. Predicted now: `ROW a default home holding its Node at 0300 | dry run:
+ *        CONFLICT: <root>/home/.cotal/daemon has mode 0300 and this account can't list it; run chmod 700
+ *        <root>/home/.cotal/daemon and try again; nothing was changed | real install: CONFLICT: <root>/home/.cotal/daemon has
+ *        mode 0300 and this account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed
+ *        | receipt: absent | mode after the dry run: 300 | mode after the real install: 300`;
+ *    and the positive, in the same cell: the default home removed and recreated empty at 0500 (read and search without
+ *    write), which its owner can list. The dry run answers recovered true and leaves it 0500; the real install opens it,
+ *    hardens it to 0700 through the descriptor, keeps the same folder, and recovers. Printed: `ROW an empty default home at
+ *    0500 | dry run: recovered | real install: recovered | receipt: written | mode after the dry run: 500 | mode after the
+ *    real install: 700`;
  *  - the dry run's catch consults the shared as-found classifier and acts on its answer, which the command cannot show, since
  *    recoveredLinuxUnit's catch (install.ts:505) turns every cause into one CONFLICT. A pair, in one cell, through the shipped,
  *    exported renderRecoveredLinuxUnit with { dryRun: true } on the empty default home, the default unit present and its Node
@@ -72,19 +84,23 @@
  *  - the real install's own read and hardening, on Linux, in two exported steps that applyInstall calls in order in place of
  *    the create: readHomeAsFound(state), which lstats the home and classifies it as a directory it can list (with its device
  *    and inode) or absent, refuses a symlink or anything that is not a directory, and refuses a directory it cannot list at
- *    once, with CONFLICT and that message, before any change; then hardenHomeAsRead(state, read), which for a listable home
+ *    once, with the shared CONFLICT above, before any change; then hardenHomeAsRead(state, read), which for a listable home
  *    opens the path with O_RDONLY | O_DIRECTORY | O_NOFOLLOW, fstats it, refuses with nothing changed if its identity differs
- *    from the read's, and fchmods 0700 on that descriptor, and for an absent home creates the parents as mkSecretDir does and
- *    the leaf without recursion at 0700, reading it again on EEXIST, and returns the identity of the folder it created, so
- *    the decision compares identity in every case. darwin and win32 keep mkSecretDir. Each is driven directly, the swap done
- *    by the cell between the two steps:
+ *    from the read's, and fchmods 0700 on that descriptor. For an absent home it creates the parents as mkSecretDir does and
+ *    the leaf without recursion, reading it again on EEXIST; then it opens the leaf the same way, checks its identity against
+ *    the lstat taken after the create, and fchmods 0700 on the descriptor, so the umask cannot leave it at another mode. It
+ *    returns the identity of the folder it hardened, so the decision compares identity in every case. darwin and win32 keep
+ *    mkSecretDir. Each is driven directly, the swap done by the cell between the two steps:
  *      a home read at 0755, then replaced by another directory at 0755 before the hardening: refused, the swapped-in folder's
  *        mode still 755. Printed: `HARDEN swapped directory: refused | its mode: 755`;
  *      a home read at 0755, then replaced by a symlink to a directory at 0755: refused, the target's mode still 755. Printed:
  *        `HARDEN swapped symlink: refused | its target's mode: 755`;
  *      controls, in the same cell: a home at 0755, read and hardened with no swap, is mode 700 through the descriptor; a home
- *        at 0100 is refused at the read step, its mode still 100; a missing home is created at 0700.
- *        Printed: `HARDEN 0755: hardened to 700 | 0100: refused, mode 100 | missing: created at 700`;
+ *        at 0500 is opened and hardened to 0700 the same way, and is the same folder (device and inode) afterwards; a home at
+ *        0100 is refused at the read step, its mode still 100; a missing home is created at 0700. Printed: `HARDEN 0755:
+ *        hardened to 700 | 0500: hardened to 700, same folder | 0100: refused, mode 100 | missing: created at 700`;
+ *      a missing home created with the process umask set to 0277, which would leave a plain create at 0500: it still ends
+ *        at 0700. The umask is restored after. Printed: `HARDEN missing under umask 0277: created at 700`;
  *  - the real install's read names the folder it read, with the folder's identity, and the decision compares the identity of
  *    the folder at the path now with the one recorded, so a folder swapped in after the read is not counted lost. Through
  *    the shipped, exported renderRecoveredLinuxUnit with a held read, on the default home at 0700 whose single entry is
@@ -101,7 +117,7 @@
  *    that message, as the dry run is. Its control, in the same cell: the same folder with a stale lock (the holder gone)
  *    answers recovered true. Printed: `PLAN with a fake held read on a live lock: CONFLICT: the surviving daemon source does
  *    not match this installation's protected unit; nothing was changed | on a stale lock: recovered`.
- *    These are the cell's own lines, six ROW lines, one CALLS, one DIRECT, one CLASSIFY, three HARDEN, one HELD and one
+ *    These are the cell's own lines, eight ROW lines, one CALLS, one DIRECT, one CLASSIFY, four HARDEN, one HELD and one
  *    PLAN, outside the lock-entry rows below, whose count stays 9;
  *  - the same 0755 shape with an explicit --daemon-home, observed at c66723f2 with the uncommitted change, before this
  *    commit, and not a prediction: an explicit home at 0755 is refused before any plan by unchanged code, target()'s
