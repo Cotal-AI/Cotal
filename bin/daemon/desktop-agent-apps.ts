@@ -97,15 +97,17 @@ export function shownLine(raw: string): string {
 interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
 
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
- *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. Exported for the smoke only. */
+ *  a script that looks for /dev/tty finds none. A time limit, cancel or lost caller before the child's own exit kills its
+ *  whole group; one after that exit sends no signal and stops the wait instead, so the run settles at once with the child's own
+ *  exit and any process it started keeps running. Exported for the smoke only. */
 export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const tail: string[] = [];
     // What stopped the child first: its own exit, its time limit, a cancel, or the app going away. Only the first is kept, so a
-    // cancel or a time limit that comes after the child exited, or a cancel after the time limit fired, and before the child
-    // closed its output, does not take that stop as its own.
+    // cancel or a time limit that comes after the child exited, or a cancel after the time limit fired, does not take that stop
+    // as its own.
     let stoppedBy: "exit" | "time-limit" | "cancel" | "caller-gone" | undefined;
     let partial = "";
     let blockedFolder: string | undefined;
@@ -128,7 +130,17 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     };
     child.stdout!.on("data", take); child.stderr!.on("data", take);
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
-    const stop = (cause: NonNullable<typeof stoppedBy>) => { stoppedBy ??= cause; kill(); };
+    // Before the child's own exit, a stop kills its group. After it, the stop signals nothing, since the group may hold another
+    // process the child started: it closes this side of the child's pipes, which ends the wait for their close.
+    const stop = (cause: NonNullable<typeof stoppedBy>) => {
+      if (stoppedBy === "exit") { stopWaiting(); return; }
+      stoppedBy ??= cause; kill();
+    };
+    // No fallback: a pipe end that will not close rejects the run, and nothing is killed in its place.
+    const stopWaiting = () => {
+      try { for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy(); }
+      catch (error) { settle(); reject(error); }
+    };
     const kill = () => {
       try {
         if (posixGroup && child.pid) process.kill(-child.pid, "SIGKILL");
@@ -137,13 +149,15 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
       } catch { /* already ended */ }
     };
     const timer = setTimeout(() => stop("time-limit"), opts.timeoutMs);
-    // A cancel kills as the time limit does: the login's process group on Linux and macOS; on Windows it starts `taskkill /T /F`
-    // on the login's process tree and does not wait for it, or, when SystemRoot is unset, kills only the login's own process.
-    // The run still settles only once the child has exited and closed its output.
+    // Before the login's own exit, a cancel kills as the time limit does: the login's process group on Linux and macOS; on Windows
+    // it starts `taskkill /T /F` on the login's process tree and does not wait for it, or, when SystemRoot is unset, kills only the
+    // login's own process. The run then settles once the child has exited and closed its output. After that exit, a cancel, like
+    // the time limit, signals nothing and closes this side of the pipes, so the run settles at once with the login's own exit.
     const cancel = () => stop("cancel");
     if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
     // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in
-    // either, so it stops instead of outliving the app.
+    // either, so it stops instead of outliving the app: before the child's own exit by killing its group, after it by no longer
+    // waiting for its output.
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop("caller-gone"); } }, 2_000);
     const settle = () => { clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); };
