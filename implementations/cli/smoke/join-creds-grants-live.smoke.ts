@@ -10,10 +10,10 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   CotalEndpoint, DEV_OWNER, SERVICE_READY, authorizeServeGrant, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject,
-  compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, createSpaceAuth, credsClaims, endpointRegistrationBarrier,
-  epAuthBucket, legacyPluginChannelFilters, mintCreds, mintLifecycleUid, newIdentity, openRecordsBucket, pluginChannelStream,
-  principalKey, provisionEndpointGateOpen, publishContractArtifact, registerServiceInstance, rejectionText, seedChannelRegistry,
-  serveEndpoint, serveIssuanceGateKv, setupSpaceStreams, singleDocumentClosure, standaloneConnectOpts, writeServiceStatus,
+  compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, createSpaceAuth, credsClaims,
+  legacyPluginChannelFilters, mintCreds, mintLifecycleUid, newIdentity, openRecordsBucket, pluginChannelStream,
+  principalKey, publishContractArtifact, registerServiceInstance, rejectionText, seedChannelRegistry,
+  serveEndpoint, setupSpaceStreams, singleDocumentClosure, standaloneConnectOpts, writeServiceStatus,
 } from "@cotal-ai/core";
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -24,6 +24,7 @@ import { bootBroker } from "../../manager/smoke/_boot-broker.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin-channel-projection.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
+import { makeIssuanceGate } from "../../../packages/core/smoke/_issuance-gate.js";
 import { cotalPty, clean, type Pty } from "./_console-pty.js";
 
 const tree = resolve(import.meta.dirname, "../../..");
@@ -66,7 +67,7 @@ function check(name: string, condition: boolean, detail?: string) {
 async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAuth>>, servers: string, space: string, provisioner: string) {
   const endpoint = "com.example.static-issuer", instanceId = mintLifecycleUid(), actor = "static_issuer_service";
   const nc = await connect({ servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
-  const kvm = new Kvm(nc), records = await openRecordsBucket(nc, space), authKv = await kvm.open(epAuthBucket(space));
+  const records = await openRecordsBucket(nc, space), epoch = 1;
   const inputRoot = { type: "object", additionalProperties: false };
   const outputRoot = { type: "object", additionalProperties: false };
   const input = compileContract({ root: inputRoot });
@@ -79,19 +80,19 @@ async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAut
   const store = await contractStoreContext(nc, space);
   for (const value of artifacts) await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
   const authority = { authorize: (name: string, owner: string) => ({ authorized: name === endpoint && owner === DEV_OWNER, revision: 0 }) };
-  await provisionEndpointGateOpen(authKv, { endpoint, instanceId, principal: principalKey(DEV_OWNER, actor).key });
-  const barrier = endpointRegistrationBarrier(authKv, space, { endpoint, instanceId, opId: mintLifecycleUid() });
+  const registrationGate = makeIssuanceGate({ space, endpoint, lifecycleUid: instanceId, processEpoch: epoch, principal: principalKey(DEV_OWNER, actor).key });
+  const barrier = registrationGate.barrier;
   const registration = await registerServiceInstance(records, { space, spec: { endpoint, owner: DEV_OWNER, clusterDigests: [contractDigest(manifest)], protocol: { v: 1 as const } },
     instanceId, registrant: { owner: DEV_OWNER }, authority, barrier, readClusterArtifact: (digest) => byDigest.get(digest) });
-  const observed = await serveIssuanceGateKv(authKv, space, { endpoint, instanceId }).observe();
-  if (!observed) throw new Error("caller fixture serve gate is absent");
-  const grant = await authorizeServeGrant(records, { space, endpoint, instanceId, epoch: observed.processEpoch, holder: { owner: DEV_OWNER }, authority,
-    readProcessEpoch: () => observed.processEpoch, readClusterArtifact: (digest) => byDigest.get(digest) });
-  await writeServiceStatus(records, { endpoint, instanceId, epoch: observed.processEpoch, status: { state: SERVICE_READY, epoch: observed.processEpoch,
-    observedSpecRevision: registration.registrationRevision }, readProcessEpoch: () => observed.processEpoch });
+  const grant = await authorizeServeGrant(records, { space, endpoint, instanceId, epoch, holder: { owner: DEV_OWNER }, authority,
+    readProcessEpoch: () => epoch, readClusterArtifact: (digest) => byDigest.get(digest) });
+  await writeServiceStatus(records, { endpoint, instanceId, epoch, status: { state: SERVICE_READY, epoch,
+    observedSpecRevision: registration.registrationRevision }, readProcessEpoch: () => epoch });
+  const serveGate = makeIssuanceGate({ space, endpoint, lifecycleUid: instanceId, generation: 1, processEpoch: epoch,
+    registrationRevision: registration.registrationRevision, principal: principalKey(DEV_OWNER, actor).key });
   const identity = newIdentity();
   const creds = await mintCreds(auth, identity, "endpoint-serve", { principal: { owner: DEV_OWNER, actor }, endpointServe: grant,
-    serveIssuance: serveIssuanceGateKv(authKv, space, { endpoint, instanceId }) });
+    serveIssuance: serveGate.seam });
   const serveNc = await connect({ servers, ...standaloneConnectOpts({ creds, tls: false }), inboxPrefix: `_INBOX_${identity.id}` });
   const serving = serveEndpoint(serveNc, space, grant, [{ command: "echo", contract: { input, output }, handler: () => ({}) }], { public: true });
   await serving.bound();
