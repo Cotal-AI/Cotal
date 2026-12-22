@@ -73,9 +73,11 @@ export function unlistableHome(state: string, mode: number): CommandFailure {
 }
 
 /** Refuse, before any change, a home that is a symbolic link, not a directory, owned by another account, or one this account
- *  cannot list. */
+ *  cannot list. A link refusal tells the person how to put the original folder back or clear a broken link. */
 export function refuseHome(state: string, snapshot: HomeSnapshot): UsableHome {
-  if (snapshot.kind === "symlink") throw new CommandFailure("refused", "CONFLICT", `${state} is a symbolic link, not a daemon folder; nothing was changed`);
+  if (snapshot.kind === "symlink") throw new CommandFailure("refused", "CONFLICT", `${state} is a symbolic link, not a daemon folder; nothing was changed`, {
+    remedy: "put the daemon folder itself back at this path, or remove the link if that folder is gone, then rerun",
+  });
   if (snapshot.kind === "not-directory") throw new CommandFailure("refused", "CONFLICT", `${state} exists and is not a directory; nothing was changed`);
   if (snapshot.kind === "foreign") throw new CommandFailure("refused", "CONFLICT", `${state} is owned by uid ${snapshot.uid}, not this account (uid ${process.geteuid!()}); nothing was changed`);
   if (snapshot.kind === "not-listable") throw unlistableHome(state, snapshot.mode);
@@ -212,7 +214,7 @@ export function classifyHome(state: string, read: HomeRead): "lost" | "busy" | "
   catch { return "busy"; }
 }
 
-/** Check for absence without following links. An uninspectable path never proves absence. */
+/** Check for absence without following links. Refuse even a broken symbolic link; an uninspectable path never proves absence. */
 export function recoveryHomeAbsent(state: string): boolean {
   let home;
   try { home = lstatSync(state, { throwIfNoEntry: false }); }

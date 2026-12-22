@@ -86,15 +86,19 @@ export function binVersion(): string { return loadedBinVersion; }
 const peerUid = defaultPeerUid;
 const peerPid = defaultPeerPid;
 
-/** The daemon this invocation targets: the default one, or the one whose state lives in an explicit
- *  `--daemon-home`. The home must already exist as a real private directory for this user, and may
- *  not be the Cotal home itself. Linux install/uninstall may resolve a missing leaf only when its
- *  surviving native service verifies ownership; other operations never create, repair or migrate it. Mesh lookup always stays
- *  the shared Cotal home's registry. */
 interface Target { readonly paths: DaemonPaths; readonly home?: string }
+
+/** Resolve the daemon without following a symbolic link at the default state directory on Linux.
+ *  An explicit `--daemon-home` must be a real private directory owned by this user, separate from the Cotal home.
+ *  Linux install and uninstall can resolve a missing explicit leaf if the surviving service verifies ownership.
+ *  Mesh lookup stays in the shared Cotal home's registry. */
 function target(args: ParsedArgs, recoverMissingHome?: "install" | "uninstall"): Target {
   const raw = (args.values as { "daemon-home"?: string })["daemon-home"];
-  if (raw === undefined) return { paths: daemonPaths() };
+  if (raw === undefined) {
+    const paths = daemonPaths();
+    if (process.platform === "linux") recoveryHomeAbsent(paths.state);
+    return { paths };
+  }
   if (!raw || !isAbsolute(raw)) throw new CommandFailure("refused", "USAGE_INVALID", "--daemon-home needs an absolute directory path");
   let home: string;
   let missing = false;
@@ -519,6 +523,7 @@ async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service
 async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promise<void> {
   const presentation = presentationOf(args.values);
   const values = args.values as { "dry-run"?: boolean; yes?: boolean; "daemon-home"?: string };
+  const defaultLinux = process.platform === "linux" && values["daemon-home"] === undefined ? resolveTarget(args, op) : undefined;
   if (op === "install" && (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"]))) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
@@ -527,10 +532,9 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
       if (mismatch) throw mismatch;
     }
   }
-  const { paths, home } = resolveTarget(args, op);
+  const { paths, home } = defaultLinux ?? resolveTarget(args, op);
   if (op === "install") {
-    // Both paths read the home once here, before anything else reads it, and refuse a home they cannot use. The dry run
-    // decides from this read; the real install reads again after its resume, which may write there, and compares the two.
+    // Both paths snapshot the home before reading its contents. A real install compares it again after resuming any prior change.
     const early = process.platform === "linux" ? refuseHome(paths.state, snapshotHome(paths.state)) : undefined;
     const dry = values["dry-run"] === true;
     if (!dry && await repairMissingInstalledProgram(paths, home)) {
@@ -558,8 +562,6 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   }
   const dry = values["dry-run"] === true;
   if (!dry && values.yes !== true && !process.stdout.isTTY) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon uninstall needs --yes outside a terminal; nothing was removed");
-  // Planning can move a parked receipt back inside the home, so uninstall refuses a link there before it plans, dry run included.
-  if (process.platform === "linux") recoveryHomeAbsent(paths.state);
   if (!dry) {
     planUninstall(paths, home);
   }
@@ -632,6 +634,7 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   const waitSeconds = values.wait === undefined ? 900 : Number(values.wait);
   if (values.wait?.trim() === "" || !Number.isInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 86400) throw new CommandFailure("refused", "USAGE_INVALID", "--wait takes whole seconds from 0 to 86400", { remedy: "omit --wait to set up a Manager, or use --no-manager with --wait <seconds> to wait for machine approval" });
   if (values.wait !== undefined && values["no-manager"] !== true) throw new CommandFailure("refused", "USAGE_INVALID", "--wait requires --no-manager; Manager setup never waits for machine approval");
+  const defaultLinux = process.platform === "linux" && values["daemon-home"] === undefined ? resolveTarget(args) : undefined;
   if (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"])) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
@@ -642,7 +645,7 @@ async function setupCommand(args: ParsedArgs): Promise<void> {
   }
   let choice = values.idp !== undefined || args.values.cloud === true ? await daemonAccountChoice(args) : undefined;
   let idp = choice?.url;
-  const { paths, home } = resolveTarget(args);
+  const { paths, home } = defaultLinux ?? resolveTarget(args);
   await resumeInterruptedServiceChange(paths, home);
   let newSignIn = values.idp !== undefined || args.values.cloud === true;
   let resumeAccountInstall = false;

@@ -1202,9 +1202,9 @@ export interface MoveResult {
 }
 
 /** Stop it, disable autostart, erase its service records under lifetime exclusion, remove the unit
- *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration). */
+ *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration).
+ *  The CLI and desktop bridge resolve and validate the daemon home before passing its paths here. */
 export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
-  if (process.platform === "linux") recoveryHomeAbsent(paths.state);
   if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try { return await applyUninstallUnlocked(paths, daemonHome); }
