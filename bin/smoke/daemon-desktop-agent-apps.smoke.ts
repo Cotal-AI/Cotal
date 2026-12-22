@@ -208,7 +208,7 @@ import { linuxManagerHost } from "../daemon/manager-host-linux.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { keysFrom as keysFromData } from "../daemon/agent-app-provider-keys.js";
-import { statusReading } from "../daemon/agent-app-status.js";
+import { installedVersion, statusReading } from "../daemon/agent-app-status.js";
 import { daemonAppApproval, run as runChild } from "../daemon/desktop-agent-apps.js";
 import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
@@ -800,6 +800,107 @@ async function ownExitVersion() {
     check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && settledAtLimit && fresh.ok && control === undefined,
       `C11: ${JSON.stringify({ listed, elapsed, settledAtLimit, fresh })}`);
   } finally { await running.stop(); }
+}
+
+function statusHolder(setsid: string, marker: string): string {
+  return `${setsid} sh -c 'sleep 40' &\nprintf '%s\\n' "$!" > ${JSON.stringify(marker)}`;
+}
+
+function liveStatusHolderPids(marker: string): number[] {
+  if (!existsSync(marker)) return [];
+  const session = Number(readFileSync(marker, "utf8").trim());
+  assert(Number.isSafeInteger(session) && session > 1, "invalid status holder PID");
+  const result = spawnSync("/usr/bin/ps", ["-s", String(session), "-o", "pid=,stat="], { encoding: "utf8" });
+  if (result.status === 1 && !result.stdout.trim() && !result.stderr.trim()) return [];
+  assert.equal(result.status, 0, "could not inspect status holder PIDs");
+  return result.stdout.trim().split("\n").map(line => line.trim().split(/\s+/))
+    .filter(([, state]) => !state!.startsWith("Z")).map(([pid]) => Number(pid));
+}
+
+async function stopStatusHolder(marker: string): Promise<number> {
+  for (const pid of liveStatusHolderPids(marker)) {
+    try { process.kill(pid, "SIGKILL"); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  }
+  for (let attempt = 0; attempt < 20 && liveStatusHolderPids(marker).length; attempt++) await delay(50);
+  return liveStatusHolderPids(marker).length;
+}
+
+async function timedStatusRead<T>(read: () => Promise<T>) {
+  const start = performance.now();
+  const value = await read();
+  return { value, ms: performance.now() - start };
+}
+
+const atStatusGrace = (ms: number) => ms >= 15_950 && ms < 18_000;
+
+async function heldInstalledVersion(setsid: string, running: boolean) {
+  const dir = mkdtempSync(join(root, "held-installed-version-"));
+  const marker = join(dir, "holder.pid");
+  const before = running ? "" : "printf '9.8.7\\n'";
+  const end = running ? "sleep 30" : "exit 0";
+  const read = (name: string, setup: string) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\n[ "$1" = --version ] || exit 2\n${before}\n${setup}\n${end}\n`, { mode: 0o700 });
+    return timedStatusRead(() => installedVersion("codex", file, sys));
+  };
+  let held, control, left;
+  try {
+    [held, control] = await Promise.all([read("held", statusHolder(setsid, marker)), read("control", "")]);
+    assert(liveStatusHolderPids(marker).length, "version holder did not survive until the read returned");
+  } finally { left = await stopStatusHolder(marker); }
+  const controlOnTime = running ? control.ms >= 14_950 && control.ms < 15_750 : control.ms < 1_000;
+  const fields = `status_version_${running ? "running" : "exit"}_held version=${held.value ?? "none"} at_grace=${Number(atStatusGrace(held.ms))} control_version=${control.value ?? "none"} ${running ? "control_at_limit" : "control_prompt"}=${Number(controlOnTime)} holder_left=${left}`;
+  console.log(`  COUNT ${fields}`);
+  check(held.value === undefined && atStatusGrace(held.ms) && control.value === (running ? undefined : "9.8.7") && controlOnTime && left === 0,
+    `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms`);
+}
+
+async function heldServiceStatus(setsid: string) {
+  const target = isolated("held-service-status");
+  recordService(target);
+  const native = fakeSystemd(target);
+  const marker = join(target.dir, "holder.pid");
+  const bin = join(target.home, ".local", "bin");
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  writeFileSync(join(bin, "codex"), `#!/bin/sh
+case "$1 $2" in
+  "--version ") echo "codex-cli 9.8.7";;
+  "login status") if [ ! -f ${JSON.stringify(marker)} ]; then
+    ${statusHolder(setsid, marker)}
+    fi; exit 0;;
+  "login ") exit 0;;
+  *) exit 2;;
+esac
+`, { mode: 0o700 });
+  const running = launchService(target);
+  const list = () => timedStatusRead(async () => resultOf(await request(target, { op: "agent-apps" })));
+  const row = (frame: Frame) => (frame.result?.apps as App[] | undefined)?.find(app => app.name === "codex")?.state;
+  let held, control, change, left;
+  try {
+    native.setState("active");
+    await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
+    held = await list();
+    assert(liveStatusHolderPids(marker).length, "status holder did not survive until the list returned");
+    control = await list();
+    change = resultOf(await request(target, { op: "agent-app-sign-in", name: "codex" }));
+    assert(liveStatusHolderPids(marker).length, "status holder did not survive until the change returned");
+  } finally {
+    try { left = await stopStatusHolder(marker); }
+    finally { await running.stop(); }
+  }
+  const fields = `status_service_held management=${held.value.result?.management} state=${row(held.value)} at_grace=${Number(atStatusGrace(held.ms))} control_state=${row(control.value)} control_prompt=${Number(control.ms < 3_000)} change_ok=${Number(change.ok === true)} holder_left=${left}`;
+  console.log(`  COUNT ${fields}`);
+  check(held.value.ok && held.value.result?.management === "service" && row(held.value) === "auth-unknown" && atStatusGrace(held.ms)
+    && control.value.ok && control.value.result?.management === "service" && row(control.value) === "signed-in" && control.ms < 3_000
+    && change.ok && left === 0, `${fields}; held ${Math.round(held.ms)} ms, control ${Math.round(control.ms)} ms, change ${change.error?.code ?? "ok"}`);
+}
+
+async function heldStatusCells() {
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  assert(setsid, "S1–S3 require setsid");
+  const results = await Promise.allSettled([heldInstalledVersion(setsid, false), heldInstalledVersion(setsid, true), heldServiceStatus(setsid)]);
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
 /** Cancelling a waiting sign-in through a running service: C1, C2, C5, C6 and C7 in the header. */
@@ -1665,6 +1766,7 @@ async function standardCells() {
     await signInCancelAfterTimeLimit();
     await ownExitFirst();
     await ownExitVersion();
+    await heldStatusCells();
     await stopAfterOwnExit();
     await stopBeforeExitSeen();
     await stopDecidedWhenItComes();
