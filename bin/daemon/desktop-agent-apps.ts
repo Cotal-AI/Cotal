@@ -438,11 +438,9 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
     }
   }
   // The installer's own result stands when a stop or another signal ended it, or when it ended by itself before the download did.
-  // Otherwise a download that failed by itself is refused. `code` is undefined when curl has not closed, which a process it
+  // Otherwise the download is refused unless curl exited 0. `code` is undefined when curl has not closed, which a process it
   // started can cause by keeping its error output open, so curl's own exit decides then.
-  const curlCode = code ?? download.exitCode;
-  const failed = curlCode === null ? !download.killed : curlCode !== 0;
-  if (!ran.timedOut && ran.code !== null && sent && failed) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
+  if (!ran.timedOut && ran.code !== null && sent && (code ?? download.exitCode) !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
   return ran;
 }
 
