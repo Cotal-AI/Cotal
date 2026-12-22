@@ -26,7 +26,7 @@ import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
 import { adoptInstallerCommands, adoptNativeInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
-import { desktopAppRequest } from "./desktop-app-routing.js";
+import { cancelServiceSignIn, desktopAppRequest } from "./desktop-app-routing.js";
 import { withAppMutation } from "./agent-app-admission.js";
 
 export type DesktopRequest =
@@ -51,6 +51,7 @@ export type DesktopRequest =
   | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start"; readonly space: string }
   | { readonly op: "repair-plan"; readonly space?: string; readonly handover?: RepairHandover }
   | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string; readonly handover?: RepairHandover }
+  | { readonly op: "agent-app-sign-in-cancel"; readonly attempt: string }
   | AgentAppRequest;
 
 /** The app's report of an update handing the service over: the version and the deadline (epoch ms) its native code set. */
@@ -82,6 +83,11 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (Object.keys(o).some(key => !["op", "digest", "consent", "space", "handover"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space)) || typeof o.digest !== "string" || !/^[0-9a-f]{64}$/.test(o.digest)
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])], ...(o.space !== undefined ? { space: o.space } : {}), ...parseHandover(o.handover) };
+  }
+  if (o.op === "agent-app-sign-in-cancel") {
+    if (Object.keys(o).some(key => !["op", "attempt"].includes(key))) throw new Error("unknown operation or field");
+    if (typeof o.attempt !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(o.attempt)) throw new Error("invalid sign-in attempt");
+    return { op: o.op, attempt: o.attempt };
   }
   if (o.op === "agent-app-install" || o.op === "agent-app-update" || o.op === "agent-app-remove") {
     const fields = o.op === "agent-app-install" ? ["op", "name", "replace"] : ["op", "name"];
@@ -863,9 +869,13 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     target = opts.resolveTarget();
     const { paths, home } = target;
     if (req.op === "log") { emit({ v: 1, event: "result", ok: true, result: readServiceLogTail(paths.state) }); return; }
+    if (req.op === "agent-app-sign-in-cancel") {
+      emit({ v: 1, event: "result", ok: true, result: await cancelServiceSignIn({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req.attempt) });
+      return;
+    }
     if (req.op === "agent-apps" || req.op === "agent-app-install" || req.op === "agent-app-update" || req.op === "agent-app-remove" || req.op === "agent-app-sign-in" || req.op === "agent-app-setup") {
       const result = await desktopAppRequest({ paths, home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, req,
-        line => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line }));
+        (line, attempt) => emit({ v: 1, event: "agent-app-progress", ...(req.op === "agent-apps" ? {} : { name: req.name }), line, ...(attempt ? { attempt } : {}) }));
       emit({ v: 1, event: "result", ok: true, result });
       return;
     }

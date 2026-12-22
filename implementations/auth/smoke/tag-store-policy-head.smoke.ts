@@ -496,8 +496,8 @@ function dormancy() {
   assert.deepEqual(names("channel-tag-save-records.ts"), ["nextPolicyRevision"]);
   assert.deepEqual(names("cut-fence-reads.ts"), ["Enforcement", "PolicyHeadState", "ownerKey"]);
   for (const word of ["policy-head", "channel-tag", "tag-store"]) assert.ok(!text.get("service.ts")!.includes(word), `service.ts names no ${word} module`);
-  const readers = files.filter(name => /\bhead\.(owners|cut)\b/.test(text.get(name)!));
-  assert.deepEqual(readers, ["cut-fence-reads.ts"], "only the fence reads read the new fields from a head");
+  const readers = files.filter(name => /\bhead\.(owners|cut)\b/.test(text.get(name)!)).sort();
+  assert.deepEqual(readers, ["cut-agent-request.ts", "cut-fence-reads.ts"], "only the fence reads and the cut request checks read the new fields from a head");
   assert.ok(/\bhead\.(owners|cut)\b/.test(readFileSync(dir + "channel-tag-policy-head.ts", "utf8")), "control: the builders do read them");
   const fenceImport = /["']\.{1,2}\/(?:src\/)?cut-fence-reads\.js["']/;
   assert.deepEqual(files.filter(name => fenceImport.test(text.get(name)!)), [], "no file under src imports the fence reads");
@@ -615,7 +615,7 @@ for (const [name, run] of [
   ["G2 a head with owners gives the same answers, rows and credential bytes as one without", ownersAreInert],
   ["G1 the log refuses a transition that changes owners or cut", logTransitions],
   ["G1 a genesis head carrying owners or cut is refused", genesis],
-  ["No shipped module imports the builders or the fence reads, and only the fence reads read the new fields", dormancy],
+  ["No shipped module imports the builders or the fence reads, and only the fence reads and the cut request checks read the new fields", dormancy],
   ["The head at every count cap with 4096-character channels fits one record, and one step past a bound is refused", sizeBound],
   ["Cut records and builders refuse a policy revision of more than 20 digits", revisionBound],
   ["The one revision helper raises known pairs, beyond 2^53, and refuses a malformed revision", revisionHelper],

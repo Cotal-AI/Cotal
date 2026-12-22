@@ -126,6 +126,7 @@ function workerControl(worker: Worker, version: string, startUpdates: () => void
       }
       case "snapshot": return worker.snapshotStatus(args[0] === true);
       case "cancel-login": return worker.cancelLogin(String(args[0]));
+      case "cancel-agent-app-sign-in": return worker.cancelAgentAppSignIn(String(args[0]));
       case "seats": return worker.generationSeats();
       case "hold-admission": return worker.holdServiceAdmission(String(args[0]), () => false);
       case "prepare-restart": return worker.prepareGenerationRestart(String(args[0]));
