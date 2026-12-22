@@ -1,5 +1,15 @@
 # @cotal-ai/core
 
+## 0.219.0
+
+### Minor Changes
+
+- 36573cf: Auth readers now accept enabled plugin channel records while maintenance commands keep refusing them with a typed error. The first release containing this change is the minimum release an auth server must run before any space is switched on.
+
+### Patch Changes
+
+- 1f58e59: Advisory lock acquisition now refuses a dangling symbolic link at the lock or reclaim path immediately instead of waiting forever.
+
 ## 0.218.0
 
 ### Patch Changes

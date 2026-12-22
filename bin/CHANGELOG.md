@@ -1,5 +1,45 @@
 # cotal-ai
 
+## 0.219.0
+
+### Patch Changes
+
+- 28bca63: The background service can now cancel an agent app's sign-in that is waiting for the browser. It names each sign-in when it starts, and a cancel naming that sign-in stops the app's own login and answers whether it was cancelled or had already finished, or that it doesn't know that sign-in, because it never started it or no longer remembers it. A cancel for another sign-in stops nothing.
+  
+  An agent app's installer, its Codex replacement, its update or removal, its sign-in or its version read that exits by itself, while a process it started still holds its output, now reports how it exited once that output closes. Until now, if that process held the output past the time limit, the run was reported as timed out, and a version read showed no version. A process in another session that never closes the output still keeps the run waiting, as before.
+- 1e6a93f: The coding skills now separate a refused step, a step with an unknown outcome and a real hold, and say what to do in each case.
+  
+  This note names what changed. The skills hold the full rules.
+  
+  - **Confirmed refusal** (Unblock Work): fix the missing prerequisite, or authorize a reroute of work that has not started, within its existing scope. A reroute adds no access and does not get around a denied permission.
+  - **Unknown outcome** (Unblock Work): the retry rule is unchanged. Retry only on definitive nonexecution or documented server-side idempotent replay of the same key and payload; otherwise hold and record the outcome as unknown, and fence a second writer.
+  - **Actual hold** (Unblock Work): read its current source and scope. It stops the action it covers and whatever depends on it, no longer the whole lane. Production gates are holds.
+  - **Pickup** (Orchestrate Coding): count a lane as picked up only on evidence from the intended worker: its receipt, or its first expected step in the run. A sent assignment or accepted turn is not pickup. If pickup is not proven before the dispatch turn ends, it becomes the first checkpoint and the wake checks it.
+  - **Closing** (Orchestrate Coding): close a lane only with a terminal workflow outcome and the exact artifact or verdict, including the revision it covers.
+  - **Next wake** (Orchestrate Coding and Unblock Work): in any harness, read the wake back. It must be active and next fire in time for the checkpoint; an expired or disabled wake covers nothing. If coverage cannot be confirmed, record the gap and hand it to a named owner who can cover it.
+  - **Cleanup** (all 17 skills): the reminder is one paragraph with the same duties. Cleaning up anything else no longer needed now applies after finished work too, not only after a failure or cancellation.
+- f0b985b: On Linux, when the desktop app reads the background service's status and no service is running, the reply now says no service is set up, but only when there is no service record, no service unit file and no unit by that name known to the user's service manager, and no service change holds its lock or has left an unfinished record. It takes no lock. It asks the service manager and then checks the service's locks and files, twice, so a service that Cotal sets up, or is setting up, before the last of those checks is not reported missing. A unit that only the service manager knows, added outside Cotal after the last question to it, is not seen.
+- f0b985b: On Linux, after an update on a computer where no background service is set up, the desktop app shows the update as installed instead of waiting for the background service to restart. A service that is set up but not running still shows the restart wait.
+- Updated dependencies [9756b6a]
+- Updated dependencies [2a3eb42]
+- Updated dependencies [695599c]
+- Updated dependencies [36573cf]
+- Updated dependencies [8a68caf]
+- Updated dependencies [1f58e59]
+- Updated dependencies [1e6a93f]
+- Updated dependencies [075b33c]
+  - @cotal-ai/auth@0.219.0
+  - @cotal-ai/connector-core@0.219.0
+  - @cotal-ai/core@0.219.0
+  - @cotal-ai/workspace@0.219.0
+  - @cotal-ai/cli@0.219.0
+  - @cotal-ai/manager@0.219.0
+  - @cotal-ai/delivery@0.219.0
+  - @cotal-ai/registry@0.219.0
+  - @cotal-ai/runtime@0.219.0
+  - @cotal-ai/owner-session@0.219.0
+  - @cotal-ai/seat@0.219.0
+
 ## 0.218.0
 
 ### Patch Changes
