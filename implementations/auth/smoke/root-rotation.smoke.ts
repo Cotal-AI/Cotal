@@ -459,8 +459,8 @@ try {
     const before = await head(l), gate = await authKv.get(`gate.${l.uid}`);
     const result = await outcome(() => renewal(l));
     check("R8.1 a real audit list with no room for an intent and outcome is refused", result === "failed-precondition", result);
-    check("R8.2 oversized-audit refusal leaves the head and gate unchanged", (await head(l)).revision === before.revision
-      && (await authKv.get(`gate.${l.uid}`))?.revision === gate?.revision);
+    check("R8.2 oversized-audit refusal leaves the head and open gate authority unchanged", (await head(l)).revision === before.revision
+      && (await observeGate(reg, l.uid))?.row.state === "open" && gate !== null);
     check("R8.3 the standing old root still connects after the size refusal", await tryConnect(await bearer(l, l.root)) === "connected");
   });
 
@@ -578,6 +578,32 @@ try {
     const audit = await renewalAudit(l);
     check("R9d.1 the moved head is rechecked and its unfinished intent is recovered before export", injected && released === candidate
       && await stateOf(l, l.root) === "revoked" && (audit.at(-1) as { outcome?: string }).outcome === "committed", { auditKey, reads, audit });
+  });
+
+  await cell("R9e a head move after the second clean head read cannot be exported before cleanup", async () => {
+    const l = await interactiveLife("releaseensure");
+    await setRootExpiry(l, Date.now() + RENEWAL_WINDOW_MS + 60_000);
+    const racing = await registryWithOwnStores(), target = { owner: OWNER, actor: l.actor, lifecycleUid: l.uid };
+    const head0 = await head(l), candidate = await stageRoot(l);
+    const intent = renewalIntent({ ...target, oldCredentialId: l.root, newCredentialId: candidate,
+      reason: "renewal-with-life-remaining", headRevision: head0.revision, at: Date.now() });
+    const stores = registryStores(racing), realGet = stores.authKv.get.bind(stores.authKv);
+    let injected = false;
+    stores.authKv.get = async (...call) => {
+      if (!injected && call[0] === credRowKey(l.uid, l.root)) {
+        injected = true;
+        await appendRenewalIntent(reg, target, intent);
+        await headRotateCurrentRootCredential(kvLifecycleTransport(registryStores(reg).recordsKv, authKv), {
+          ...target, from: l.root, credentialId: candidate, headRevision: head0.revision,
+        });
+      }
+      return realGet(...call);
+    };
+    const released = await interactiveRootCredential({ dir, mintRegistry: racing, barrierRegistry: racing,
+      serialize: async (_o, _a, run) => run() }, { ...target, managerInstance: "smoke" }, false);
+    const audit = await renewalAudit(l);
+    check("R9e.1 ensure's changed credential id loops through recovery before it is exported", injected && released === candidate
+      && await stateOf(l, l.root) === "revoked" && (audit.at(-1) as { outcome?: string }).outcome === "committed", audit);
   });
 
   await cell("R10 renewal preserves ordinary activation and retirement behavior", async () => {

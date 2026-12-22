@@ -162,7 +162,8 @@ async function releaseChecked(deps: RenewalDeps, args: InteractiveRootArgs, lock
       continue;
     }
     currentGrant(deps, args);
-    return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+    const credentialId = await ensureRootCredential(deps.mintRegistry, args, deps.repair);
+    if (observed?.mapping.currentCredentialId === undefined || credentialId === observed.mapping.currentCredentialId) return credentialId;
   }
   throw new EpEnvelopeError("unavailable", `the root head for "${args.owner}/${args.actor}" kept moving while renewal cleanup was checked; no root is released`);
 }
