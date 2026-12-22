@@ -76,6 +76,13 @@ A new process group is not a new systemd cgroup. The default `KillMode=control-g
 every member of the cgroup at once. A separate broker unit or `KillMode=process` changes which
 processes systemd stops. Cotal does not configure that separation for you. `Type=simple` alone does not determine the whole recovery policy.
 
+While the recorded broker still runs, foreground `up` restarts a delivery daemon that exits
+unexpectedly. It waits for readiness from the new delivery process before restarting an auth
+service that exited. Each member has its own backoff and five-attempt cap. If delivery cannot
+become ready, for example while the broker is unreachable, the cap ends foreground `up` with a
+nonzero exit so systemd or launchd can restart the stack. A detached `cotal up` has no holder and
+does not restart members.
+
 `OOMPolicy=continue` lets `up` report a broker killed under memory pressure and exit with failure.
 After a broker crash, restart repairs the recorded stack. An authenticated controller stack
 restarts delivery after replacing the broker. The legacy launcher can reuse a running daemon.
