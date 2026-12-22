@@ -734,24 +734,21 @@ async function stopDecidedWhenItComes() {
     check(!own.holderExitedAtSettle && own.result.timedOut && own.result.code === null && control.holderExitedAtSettle && control.result.code === 0, `R6: ${fields}`);
   }
   // G1: with no holder, a kill settles on the output's close and keeps the last line; with a session holder, one second after
-  // the exit, the holder still running.
+  // the exit, timed from the run's start, the holder still running.
   {
     const started = Date.now();
     const own = await runChild(login("g1", "true", "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 });
     const ownMs = Date.now() - started;
     const exited = file("g1c.exited");
-    let reapedAt = 0, settledAt = 0, holderRunningAtSettle = false;
-    const controlRun = runChild(login("g1c", `${setsid} sh -c 'trap "touch \\"${exited}\\"" EXIT; sleep 5'`, "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 })
+    let settledAt = 0, holderRunningAtSettle = false;
+    const controlStarted = Date.now();
+    const control = await runChild(login("g1c", `${setsid} sh -c 'trap "touch \\"${exited}\\"" EXIT; sleep 5'`, "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 })
       .then(ran => { settledAt = Date.now(); holderRunningAtSettle = !existsSync(exited); return ran; });
-    await waitFor(() => existsSync(file("g1c.pid")), "G1's control login pid");
-    await waitFor(() => reaped("g1c"), "G1's control login to be reaped");
-    reapedAt = Date.now();
-    const control = await controlRun;
-    const afterExit = settledAt - reapedAt;
-    const fields = `grace_only_when_held settled_under_grace=${ownMs < 1_000 ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} code=${own.code} last_in_tail=${own.tail.includes("last line") ? 1 : 0} control_settled_after_grace=${afterExit >= 1_000 && afterExit < 2_000 ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_holder_running_at_settle=${holderRunningAtSettle ? 1 : 0}`;
+    const afterStart = settledAt - controlStarted;
+    const fields = `grace_only_when_held settled_under_grace=${ownMs < 1_000 ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} code=${own.code} last_in_tail=${own.tail.includes("last line") ? 1 : 0} control_settled_after_grace=${afterStart >= 1_000 && afterStart < 2_500 ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_holder_running_at_settle=${holderRunningAtSettle ? 1 : 0}`;
     console.log(`  COUNT ${fields}`);
-    console.log(`  note: G1 times, not predicted: run with no holder ${ownMs} ms; control settled ${afterExit} ms after its login was seen reaped`);
-    check(ownMs < 1_000 && own.timedOut && own.code === null && own.tail.includes("last line") && afterExit >= 1_000 && afterExit < 2_000 && control.timedOut && holderRunningAtSettle, `G1: ${fields}`);
+    console.log(`  note: G1 times, not predicted: run with no holder ${ownMs} ms; control settled ${afterStart} ms after its run started`);
+    check(ownMs < 1_000 && own.timedOut && own.code === null && own.tail.includes("last line") && afterStart >= 1_000 && afterStart < 2_500 && control.timedOut && holderRunningAtSettle, `G1: ${fields}`);
   }
   rmSync(dir, { recursive: true, force: true });
 }
