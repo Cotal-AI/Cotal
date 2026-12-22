@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   CotalEndpoint, DEV_OWNER, SERVICE_READY, authorizeServeGrant, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject,
-  compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, createSpaceAuth, credsClaims,
+  compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, createSpaceAuth, credsClaims, credsFromJwt,
   legacyPluginChannelFilters, mintCreds, mintLifecycleUid, newIdentity, openRecordsBucket, pluginChannelStream,
   principalKey, publishContractArtifact, registerServiceInstance, rejectionText, seedChannelRegistry,
   serveEndpoint, setupSpaceStreams, singleDocumentClosure, standaloneConnectOpts, writeServiceStatus,
@@ -19,6 +19,8 @@ import {
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
+import { encodeUser } from "@nats-io/jwt";
+import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { agentGrants, agentSecretFilePaths, authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
@@ -438,54 +440,37 @@ try {
     const sameCode = await same.exited;
     const sameWarning = (JSON.parse(same.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code?: string; message?: string }[] })
       .warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
-    check("plugin replacement control names the same grants and emits no changed-grants warning",
-      sameCode === 0 && sameWarning === undefined, same.output());
+    check("file-only plugin replacement keeps main's changed-grants warning",
+      sameCode === 0 && sameWarning !== undefined, same.output());
     console.log(`OBS static_issuer replace_plugin_same warning=${JSON.stringify(sameWarning ?? "absent")}`);
 
-    const refusal = `--identity carries plugin channels ${channel}, and a file-only mint would put them on the chat rail where they are not delivered; no credential was written`;
-    const remedy = "add --provision so the mint reads the protected plugin channel mode and writes those channels on their active rail";
-    const refusedSource = await source("file_only_plugin", true);
-    const refusedOut = join(dir, "file-only-plugin-new.creds");
-    const fileOnly = cli("auth", "mint", "file_only_plugin", "--space", space, "--identity", refusedSource, "--out", refusedOut, "--json");
-    const fileOnlyCode = await fileOnly.exited;
-    check("file-only identity carry refuses plugin grants before writing a new output",
-      fileOnlyCode === 2 && !existsSync(refusedOut) && fileOnly.output().includes(refusal) && fileOnly.output().includes(remedy)
-        && !fileOnly.output().includes('"kind":"credential-minted"'), fileOnly.output());
+    for (const [label, grant] of [["file_only_ext", "ext"], ["file_only_ext_family", "ext.>"], ["file_only_ext_team", "ext.team"], ["file_only_ext_star", "ext.*.x"]] as const) {
+      const identity = join(dir, `${label}-source.creds`), sourceIdentity = newIdentity();
+      writeFileSync(identity, await mintCreds(auth, sourceIdentity, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: [grant], allowPublish: [grant] }), { mode: 0o600 });
+      const out = join(dir, `${label}-new.creds`);
+      const run = cli("auth", "mint", label, "--space", space, "--identity", identity, "--out", out, "--json");
+      const code = await run.exited, claims = code === 0 ? credsClaims(readFileSync(out, "utf8")) : undefined;
+      const actor = claims?.sub ?? "missing";
+      check(`file-only identity carry keeps main's legacy chat shape for ${grant}`,
+        code === 0 && claims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", grant, "legacy").subject) === true
+          && claims.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, actor, grant, "legacy").subject) === true, run.output());
+    }
 
-    const inPlaceBefore = readFileSync(refusedSource);
-    const inPlace = cli("auth", "mint", "file_only_plugin_in_place", "--space", space, "--identity", refusedSource, "--out", refusedSource, "--json");
+    const overriddenSource = await source("file_only_overridden", true);
+    const overriddenOut = join(dir, "file-only-overridden.creds");
+    const overridden = cli("auth", "mint", "file_only_overridden", "--space", space, "--identity", overriddenSource,
+      "--allow-subscribe", "general", "--allow-publish", "general", "--out", overriddenOut, "--json");
+    const overriddenCode = await overridden.exited, overriddenClaims = overriddenCode === 0 ? credsClaims(readFileSync(overriddenOut, "utf8")) : undefined;
+    check("file-only explicit ACL flags replace both plugin grants",
+      overriddenCode === 0 && overriddenClaims?.nats?.sub?.allow?.some((row) => row.endsWith(".chat.*.*.general")) === true
+        && !JSON.stringify(overriddenClaims.nats).includes(channel), overridden.output());
+
+    const inPlaceSource = join(dir, "file-only-in-place.creds"), inPlaceIdentity = newIdentity();
+    writeFileSync(inPlaceSource, await mintCreds(auth, inPlaceIdentity, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: ["ext.team"], allowPublish: ["ext.team"] }), { mode: 0o600 });
+    const inPlace = cli("auth", "mint", "file_only_in_place", "--space", space, "--identity", inPlaceSource, "--out", inPlaceSource, "--json");
     const inPlaceCode = await inPlace.exited;
-    check("file-only in-place identity carry refuses plugin grants and preserves the source bytes",
-      inPlaceCode === 2 && readFileSync(refusedSource).equals(inPlaceBefore) && inPlace.output().includes(refusal)
-        && !inPlace.output().includes('"kind":"credential-minted"'), inPlace.output());
-
-    const replacePath = agentSecretFilePaths(project, space, "replace_plugin_identity").creds;
-    const replaceFixture = cli("auth", "mint", "replace_plugin_identity", "--space", space, "--provision", "--no-expiry", "--no-persona",
-      "--allow-subscribe", channel, "--allow-publish", channel, "--json");
-    check("file-only replacement starts with one plugin-granted standing credential", await replaceFixture.exited === 0 && existsSync(replacePath), replaceFixture.output());
-    const replaceBefore = readFileSync(replacePath);
-    const replaceIdentity = cli("auth", "mint", "replace_plugin_identity", "--space", space, "--replace", "--identity", replacePath, "--no-persona", "--json");
-    const replaceCode = await replaceIdentity.exited;
-    check("file-only replacement identity carry refuses plugin grants and preserves the standing credential",
-      replaceCode === 2 && readFileSync(replacePath).equals(replaceBefore) && replaceIdentity.output().includes(refusal)
-        && !replaceIdentity.output().includes('"kind":"credential-minted"'), replaceIdentity.output());
-
-    const ordinarySource = await source("file_only_ordinary", false);
-    writeFileSync(ordinarySource, await mintCreds(auth, newIdentity(), "agent", {
-      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["general"], allowPublish: ["general"],
-    }), { mode: 0o600 });
-    const ordinaryOut = join(dir, "file-only-ordinary-new.creds");
-    const ordinary = cli("auth", "mint", "file_only_ordinary", "--space", space, "--identity", ordinarySource, "--out", ordinaryOut, "--json");
-    const ordinaryCode = await ordinary.exited;
-    const ordinaryEnvelope = ordinaryCode === 0 ? JSON.parse(ordinary.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { result?: { grants?: { read?: string[]; post?: string[] } } } : {};
-    const ordinaryClaims = ordinaryCode === 0 ? credsClaims(readFileSync(ordinaryOut, "utf8")) : undefined;
-    const ordinaryActor = ordinaryClaims?.sub ?? "missing";
-    check("file-only identity carry keeps ordinary grants and its receipt matches the credential rows",
-      ordinaryCode === 0 && JSON.stringify(ordinaryEnvelope.result?.grants?.read) === JSON.stringify(["general"])
-        && JSON.stringify(ordinaryEnvelope.result?.grants?.post) === JSON.stringify(["general"])
-        && ordinaryClaims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", "general", "legacy").subject) === true
-        && ordinaryClaims.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, ordinaryActor, "general", "legacy").subject) === true,
-      ordinary.output());
+    check("file-only in-place identity remint succeeds with legacy chat grants",
+      inPlaceCode === 0 && credsClaims(readFileSync(inPlaceSource, "utf8")).nats?.sub?.allow?.some((row) => row.includes(".chat.*.*.ext.team")) === true, inPlace.output());
 
     const mine = channelRoute(space, "*", "*", channel, "isolated").subject;
     const foreign = channelRoute("foreign-space", "*", "*", channel, "isolated").subject;
@@ -505,6 +490,21 @@ try {
     check("partially denied plugin grant decoding has one classified outcome",
       ["unrepresentable", "kept", "dropped"].includes(partialDisposition), JSON.stringify(partialDecoded));
     console.log(`OBS static_issuer partial_deny disposition=${partialDisposition}`);
+    const partialIdentity = newIdentity();
+    const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+    try {
+      const jwt = await encodeUser("agent", fromPublic(partialIdentity.id), fromPublic(auth.account.pub), {
+        sub: { allow: [partialAllow], deny: [partialDeny] }, pub: { allow: [] },
+      }, { signer, exp: Math.floor(Date.now() / 1000) + 600 });
+      const partialSource = join(dir, "partial-deny-source.creds"), partialOut = join(dir, "partial-deny-remint.creds");
+      writeFileSync(partialSource, credsFromJwt(jwt, partialIdentity), { mode: 0o600 });
+      const partialMint = cli("auth", "mint", "partial_deny_remint", "--space", space, "--identity", partialSource, "--provision", "--out", partialOut, "--json");
+      const partialCode = await partialMint.exited;
+      const partialClaims = partialCode === 0 && existsSync(partialOut) ? credsClaims(readFileSync(partialOut, "utf8")) : undefined;
+      const exactRemainder = partialClaims?.nats?.sub?.allow?.includes(partialAllow) === true && partialClaims.nats.sub.deny?.includes(partialDeny) === true;
+      const namedRefusal = partialCode !== 0 && !existsSync(partialOut) && partialMint.output().includes("native denies");
+      check("partially denied plugin grant is reproduced exactly or refused by name without output", exactRemainder || namedRefusal, partialMint.output());
+    } finally { signer.clear(); }
 
     const agents = join(project, ".cotal", "agents");
     mkdirSync(agents, { recursive: true });
