@@ -61,7 +61,6 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     backup: () => one("backup", { backup: { operation: "inspect", selection: "full" } }),
     restore: () => one("restore", { restore: { operation: "initiate", stream: `CHAT_${space}` } }),
     delivery: () => one("delivery"), "membership-rw": () => one("membership-rw"),
-    "delivery-mode-reader": () => one("delivery-mode-reader"),
     "space-quiescence-reader": () => one("space-quiescence-reader"),
     probe: () => one("probe"), "channel-writer": () => one("channel-writer"), "channel-purger": () => one("channel-purger"),
     "static-label-purger": () => one("static-label-purger"),
@@ -274,8 +273,6 @@ export const TRUSTED_PROFILES: readonly Profile[] = Object.freeze([
   // The delivery daemon's artifacts store and sweep credentials: a write plus a body-selected read
   // on the index buckets, so never a peer's.
   "artifact-data", "artifact-sweeper",
-  // A delivery issuer's mode read: a body-selected read of any key of the records bucket, so never a peer's.
-  "delivery-mode-reader",
   "teardown", "issued-store-recreate", "channel-writer", "channel-purger", "static-label-purger", "membership-rw", "deployer", "goal-writer",
   "session-ledger", "session-serving", "run-mediator", "run-operator", "remote-manager",
   "lifecycle-executor", "endpoint-serve-executor", "endpoint-serve", "control-caller-privileged",
