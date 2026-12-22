@@ -248,7 +248,7 @@ exit $code
         check(
           `SDK download ${row.name}: ${row.calls} curl call(s), waits [${row.waits}]`,
           compile.status === 1 && compile.stderr.includes(row.says) && argv.length === row.calls && waited === row.waits &&
-            argv.every((line) => line.includes("--connect-timeout 10 --max-time 120")),
+            argv.every((line) => line.includes("--connect-timeout 10 --max-time 60")),
           { status: compile.status, stderr: compile.stderr, argv, waited },
         );
       }

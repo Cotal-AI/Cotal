@@ -41,10 +41,13 @@ Neither side retries a server's answer. So a 503 is not retried on either side.
 | workspace | no connection (undici's own 10 s connect timeout) | 10 s | 3 × 10 + 2 × 2 = 34 s |
 | workspace | connected, then stalled until the 60 s timeout | 60 s | 3 × 60 + 2 × 2 = 184 s |
 | seat | no connection | up to 120 s | 3 × 10 + 2 × 2 = 34 s |
-| seat | connected, then stalled until `--max-time 120` | 120 s | 3 × 120 + 2 × 2 = 364 s |
+| seat | connected, then stalled until `--max-time 60` | 120 s | 3 × 60 + 2 × 2 = 184 s |
 
-`--connect-timeout` bounds only the connection. A stall after connecting still runs to the 120 s limit on each try. The workspace
+`--connect-timeout` bounds only the connection. A stall after connecting still runs to the 60 s limit on each try. The workspace
 downloads its files in parallel. The seat downloads its two files one after the other, so its worst case is twice the row above.
+
+After review, the seat's limit per try went from 120 s to 60 s, the limit the workspace already had for the same files. The
+Windows job runs both builds, so its downloads take at most 184 + 368 = 552 s of the job's 10 minutes.
 
 ## The tests
 
@@ -70,7 +73,7 @@ package.json with its own gate fragment.
 Every logged URL is `https://nodejs.org/dist/v22.23.3/node-v22.23.3-headers.tar.gz`. Confidence is high for every row except the
 body timeout. That one is medium: it relies on `arrayBuffer()` rejecting with the stream's own error.
 
-Seat: three new rows in packages/seat/smoke/platform.smoke.ts, run through its existing route, the unchanged script with a fake
+Seat: four new rows in packages/seat/smoke/platform.smoke.ts, run through its existing route, the unchanged script with a fake
 `curl.exe` and the win32 preload. That preload also replaces `Atomics.wait` for the retry wait, so the waits are logged, not slept.
 The fake curl logs each call.
 
@@ -89,4 +92,4 @@ The existing seat rows still pass: their expected text is a prefix of the new me
 - No new dependency, and no change to the pinned version, the digests or the URLs.
 - scripts/native-artifact-source.mjs reuses a native build only when its inputs are identical, and both script folders are among
   those inputs. A changed script means a fresh build. So the changed `sourceHashes` doesn't break a reused receipt.
-- The changeset has empty front matter. The workspace script is in the tarball, but no install hook runs it.
+- The changeset names both packages. The workspace script is in the tarball, but no install hook runs it.
