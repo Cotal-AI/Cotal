@@ -507,7 +507,9 @@ async function stopBeforeExitSeen() {
     const started = Date.now();
     const ran = runChild(login(name, loops), [], { env, timeoutMs: limitMs, signal: abort.signal, emit: () => { lines++; } });
     await waitFor(() => existsSync(join(dir, `${name}.pid`)), `${name}'s pid`);
-    const gate = stop === "cancel" ? await trigger(() => abort.abort()) : undefined;
+    // D1's cancel reads the line count where it is made, in the trigger's read callback, and then aborts.
+    let linesAtCancel: number | undefined;
+    const gate = stop === "cancel" ? await trigger(() => { linesAtCancel = lines; abort.abort(); }) : undefined;
     const seen = await new Promise<{ zombie: boolean; running: boolean; overdue: boolean; linesBeforeStop: number }>((resolve, reject) => setImmediate(() => {
       try {
         gate?.send();
@@ -520,7 +522,8 @@ async function stopBeforeExitSeen() {
     }));
     const result = await ran;
     gate?.close();
-    return { result, seen, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
+    const linesBeforeStop = stop === "cancel" ? linesAtCancel ?? -1 : seen.linesBeforeStop;
+    return { result, seen: { ...seen, linesBeforeStop }, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
   };
   for (const stop of ["cancel", "limit"] as const) {
     const label = stop === "cancel" ? "D1" : "D2";
