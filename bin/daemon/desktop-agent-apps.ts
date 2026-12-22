@@ -434,7 +434,7 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
       }
     }
   }
-  if (ran.timedOut || ran.cancelled) return ran;
+  if (ran.timedOut) return ran;
   if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
   return ran;
 }
