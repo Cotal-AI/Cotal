@@ -1,0 +1,97 @@
+import { EpEnvelopeError } from "@cotal-ai/core";
+import { credRowKey, parseLedgerRow, type CredentialLedgerRow } from "./credential-ledger.js";
+import { findInteractiveActor, findManagedActor } from "./ledger.js";
+import {
+  assertOrdinaryRegistryMutation,
+  observeGate,
+  readLifecycleHeadForOperation,
+  registryStores,
+  type LifecycleRegistry,
+} from "./lifecycle-registry.js";
+import { ensureRootCredential } from "./root-credential.js";
+import { rotateRootCredential } from "./root-rotation.js";
+
+const RENEWAL_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+
+interface InteractiveRootArgs {
+  owner: string;
+  actor: string;
+  lifecycleUid: string;
+  managerInstance: string;
+}
+
+interface RenewalDeps {
+  dir: string;
+  mintRegistry: LifecycleRegistry;
+  barrierRegistry: LifecycleRegistry;
+  serialize<T>(owner: string, actor: string, run: () => Promise<T>): Promise<T>;
+  repair?: () => readonly [row: ReturnType<typeof findInteractiveActor>, space: string];
+}
+
+async function rootRow(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<CredentialLedgerRow> {
+  const key = credRowKey(lifecycleUid, credentialId);
+  const entry = await registryStores(reg).authKv.get(key);
+  if (!entry || entry.operation !== "PUT")
+    throw new EpEnvelopeError("failed-precondition", `the current root row ${key} is absent or carries a deletion marker; renewal writes nothing`);
+  return parseLedgerRow(entry.value, key);
+}
+
+function currentGrant(deps: RenewalDeps, args: InteractiveRootArgs): void {
+  const row = findInteractiveActor(deps.dir, args.owner, args.actor);
+  if (!row) {
+    if (findManagedActor(deps.dir, args.owner, args.actor))
+      throw new EpEnvelopeError("permission-denied", `actor "${args.actor}" is managed and cannot rotate its root on interactive renewal`);
+    throw new EpEnvelopeError("permission-denied", `actor "${args.actor}" has no current interactive grant; renewal writes nothing`);
+  }
+  if (row.lifecycleUid !== args.lifecycleUid)
+    throw new EpEnvelopeError("permission-denied", `actor "${args.actor}" is not current at lifecycle ${args.lifecycleUid}; renewal writes nothing`);
+}
+
+async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs): Promise<{ credentialId: string; row: CredentialLedgerRow } | undefined> {
+  currentGrant(deps, args);
+  await assertOrdinaryRegistryMutation(deps.barrierRegistry, args);
+  const head = await readLifecycleHeadForOperation(deps.barrierRegistry, args.owner, args.actor);
+  if (head === undefined || head.mapping.currentCredentialId === undefined) return undefined;
+  if (head.mapping.state !== "active" || head.mapping.lifecycleUid !== args.lifecycleUid)
+    throw new EpEnvelopeError("failed-precondition", `root renewal for "${args.owner}/${args.actor}" requires an ACTIVE head at uid ${args.lifecycleUid}; renewal writes nothing`);
+  const credentialId = head.mapping.currentCredentialId;
+  const row = await rootRow(deps.barrierRegistry, args.lifecycleUid, credentialId);
+  if (row.state !== "active")
+    throw new EpEnvelopeError("permission-denied", `the current root credential for "${args.owner}/${args.actor}" is ${row.state}; renewal writes nothing`);
+  const gate = await observeGate(deps.barrierRegistry, args.lifecycleUid);
+  if (gate?.row.state !== "open")
+    throw new EpEnvelopeError("permission-denied", `root renewal requires an open issuance gate at ${args.lifecycleUid}; renewal writes nothing`);
+  return { credentialId, row };
+}
+
+/**
+ * Return the interactive lifecycle's root, rotating it inside the authority plane's per-alias
+ * serialization when no more than 30 days remain. All renewal-only refusals precede staging.
+ */
+export function interactiveRootCredential(deps: RenewalDeps, args: InteractiveRootArgs, renewal: boolean): Promise<string> {
+  if (!renewal)
+    return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+  return deps.serialize(args.owner, args.actor, async () => {
+    const observed = await renewalPreflight(deps, args);
+    if (observed === undefined)
+      return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+    if (observed.row.exp - Date.now() > RENEWAL_WINDOW_MS)
+      return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+    try {
+      return await rotateRootCredential(deps.barrierRegistry, {
+        owner: args.owner,
+        actor: args.actor,
+        lifecycleUid: args.lifecycleUid,
+        from: observed.credentialId,
+        widening: false,
+        beforeHeadMove: async () => { currentGrant(deps, args); },
+      });
+    } catch (error) {
+      if (error instanceof EpEnvelopeError && error.code === "conflict")
+        return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+      throw error;
+    }
+  });
+}
+
+export { RENEWAL_WINDOW_MS };

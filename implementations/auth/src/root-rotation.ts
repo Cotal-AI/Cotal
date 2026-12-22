@@ -53,6 +53,8 @@ interface RotateArgs {
   /** A pure widening keeps the superseded rows active; any other change revokes them. */
   widening: boolean;
   now?: () => number;
+  /** Renewal revalidates its file grant after staging and before this function moves the head. */
+  beforeHeadMove?: (replacementCredentialId: string) => Promise<void>;
 }
 
 const isRootRow = (row: { sourceChain: readonly string[] }): boolean => row.sourceChain.length === 1 && row.sourceChain[0] === "root";
@@ -156,6 +158,7 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
   try {
     headRevision = await readHeadNamingFrom(reg, args);
     if (!args.widening) await revokeBeforeCas(reg, lifecycleUid, args.from, credentialId);
+    await args.beforeHeadMove?.(credentialId);
   } catch (e) {
     // The CAS call was never made, so the stamp provably did not land, whatever the error was.
     await revokeStaged();

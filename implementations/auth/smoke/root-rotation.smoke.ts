@@ -48,7 +48,7 @@ import {
   calloutPermissions, createCalloutAuth, createUserTokenIssuer, deriveOwnerToken, generateSigningKey,
   grantActor, grantManagedActor, ledgerAclResolver, newActorToken, openAuthAuthorityPlane, startAuthCallout,
 } from "../src/index.js";
-import { credRowKey, enumerateAgentFamily, finalizeAgentMint, markLedgerRowRevoked, stageAgentMint, type CredentialLedgerRow } from "../src/credential-ledger.js";
+import { credRowKey, enumerateAgentFamily, finalizeAgentMint, markLedgerRowRevoked, parseLedgerRow, stageAgentMint, type CredentialLedgerRow } from "../src/credential-ledger.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
 import {
   activateLifecycle, openLifecycleRegistry, readLifecycleHeadForOperation, registryStores, setCurrentRootCredential, type LifecycleRegistry,
@@ -62,6 +62,7 @@ import { openChatAuthorityStore } from "../src/chat-session-store.js";
 import { pluginChannelStateResolver } from "../src/callout-authority.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
+import { interactiveRootCredential, RENEWAL_WINDOW_MS } from "../src/root-renewal.js";
 import { checkChatPinRotation } from "./root-rotation-pin.cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -237,6 +238,21 @@ try {
     return credentialId;
   };
   const stateOf = async (l: Life, credentialId: string) => (await rows(l)).find((r) => r.credentialId === credentialId)?.state;
+  const renewal = (l: Life, serialize: <T>(owner: string, actor: string, run: () => Promise<T>) => Promise<T> = async (_owner, _actor, run) => run()) =>
+    interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg, serialize }, {
+      owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke",
+    }, true);
+  const setRootExpiry = async (l: Life, exp: number): Promise<void> => {
+    const key = credRowKey(l.uid, l.root), entry = await authKv.get(key);
+    if (!entry) throw new Error(`no root row ${key}`);
+    const row = parseLedgerRow(entry.value, key);
+    await authKv.update(key, enc(JSON.stringify({ ...row, exp })), entry.revision);
+  };
+  const interactiveLife = async (actor: string): Promise<Life> => {
+    const uid = mintLifecycleUid();
+    grantActor(dir, { owner: OWNER, actor, scope: [], allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: uid });
+    return { actor, uid, root: await plane!.mintConnectCredential({ owner: OWNER, actor, lifecycleUid: uid }) };
+  };
 
   // Fault injection at the store boundary. A second registry over the same buckets has its own store handles, so
   // a wrapper on them reaches only the calls made through that registry; nothing in shipped code knows of it.
@@ -280,6 +296,58 @@ try {
   const split = (settled: PromiseSettledResult<string>[]) => ({
     won: settled.flatMap((s) => (s.status === "fulfilled" ? [s.value] : [])),
     lost: settled.flatMap((s): unknown[] => (s.status === "rejected" ? [s.reason] : [])),
+  });
+
+  await cell("R renewal rotates only an interactive root inside its threshold and refuses before staging", async () => {
+    const far = await interactiveLife("renewfar");
+    await setRootExpiry(far, Date.now() + RENEWAL_WINDOW_MS + 60_000);
+    const farBefore = await rootRows(far), farId = await renewal(far);
+    check("R1.1 a root above the renewal window is returned unchanged", farId === far.root && (await head(far)).mapping.currentCredentialId === far.root);
+    check("R1.2 the above-window control stages no row", (await rootRows(far)).length === farBefore.length);
+
+    const due = await interactiveLife("renewdue");
+    await setRootExpiry(due, Date.now() + RENEWAL_WINDOW_MS);
+    const dueId = await renewal(due), dueRows = await rootRows(due);
+    check("R2.1 a root at the renewal threshold rotates", dueId !== due.root && (await head(due)).mapping.currentCredentialId === dueId);
+    check("R2.2 the threshold renewal revokes the old root and leaves one active root", dueRows.find(r => r.credentialId === due.root)?.state === "revoked" && activeIds(dueRows) === dueId);
+
+    const expired = await interactiveLife("renewexpired");
+    await setRootExpiry(expired, Date.now() - 1);
+    const expiredId = await renewal(expired);
+    check("R3 an expired interactive root recovers without changing lifecycle", expiredId !== expired.root && (await head(expired)).mapping.lifecycleUid === expired.uid);
+
+    const revoked = await interactiveLife("renewrevoked");
+    await setRootExpiry(revoked, Date.now() - 1);
+    await markLedgerRowRevoked(authKv, credRowKey(revoked.uid, revoked.root));
+    const revokedBefore = await rootRows(revoked), revokedHead = await head(revoked), revokedGate = await authKv.get(`gate.${revoked.uid}`);
+    const refused = await outcome(() => renewal(revoked));
+    check("R4.1 a revoked current root is refused before staging", refused === "permission-denied", refused);
+    check("R4.2 revoked-root refusal leaves rows, head and gate unchanged", JSON.stringify(await rootRows(revoked)) === JSON.stringify(revokedBefore)
+      && (await head(revoked)).revision === revokedHead.revision && (await authKv.get(`gate.${revoked.uid}`))?.revision === revokedGate?.revision);
+
+    const managed = await life("renewmanaged");
+    await setRootExpiry(managed, Date.now() - 1);
+    const managedBefore = await rootRows(managed), managedHead = await head(managed), managedGate = await authKv.get(`gate.${managed.uid}`);
+    const managedRefused = await outcome(() => renewal(managed));
+    check("R5.1 a managed row never renews as interactive", managedRefused === "permission-denied", managedRefused);
+    check("R5.2 managed refusal leaves rows, head and gate unchanged", JSON.stringify(await rootRows(managed)) === JSON.stringify(managedBefore)
+      && (await head(managed)).revision === managedHead.revision && (await authKv.get(`gate.${managed.uid}`))?.revision === managedGate?.revision);
+  });
+
+  await cell("R6 concurrent renewals serialize and converge on one replacement", async () => {
+    const l = await interactiveLife("renewrace");
+    await setRootExpiry(l, Date.now() - 1);
+    const chains = new Map<string, Promise<unknown>>();
+    const serialize = <T>(owner: string, actor: string, run: () => Promise<T>) => {
+      const key = `${owner}.${actor}`, prior = chains.get(key) ?? Promise.resolve();
+      const task = prior.then(run, run), tail = task.then(() => undefined, () => undefined);
+      chains.set(key, tail);
+      return task;
+    };
+    const [a, b] = await Promise.all([renewal(l, serialize), renewal(l, serialize)]);
+    const root = await rootRows(l), stamp = (await head(l)).mapping.currentCredentialId;
+    check("R6.1 both concurrent renewals return the same replacement", a === b && a === stamp, { a, b, stamp });
+    check("R6.2 exactly one replacement row was staged and it is the only active root", root.length === 2 && activeIds(root) === stamp, root.map(r => [r.credentialId, r.state]));
   });
 
   await cell("T1 a reissue writes one fresh active root row and CASes the head before it returns", async () => {
