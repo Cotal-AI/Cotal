@@ -9,8 +9,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  CotalEndpoint, DEV_OWNER, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject, createSpaceAuth, credsClaims, legacyPluginChannelFilters, mintCreds, mintLifecycleUid,
-  newIdentity, pluginChannelStream, rejectionText, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
+  CotalEndpoint, DEV_OWNER, SERVICE_READY, authorizeServeGrant, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject,
+  compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, createSpaceAuth, credsClaims, endpointRegistrationBarrier,
+  epAuthBucket, legacyPluginChannelFilters, mintCreds, mintLifecycleUid, newIdentity, openRecordsBucket, pluginChannelStream,
+  principalKey, provisionEndpointGateOpen, publishContractArtifact, registerServiceInstance, rejectionText, seedChannelRegistry,
+  serveEndpoint, serveIssuanceGateKv, setupSpaceStreams, singleDocumentClosure, standaloneConnectOpts, writeServiceStatus,
 } from "@cotal-ai/core";
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -60,6 +63,41 @@ function check(name: string, condition: boolean, detail?: string) {
   console.log(`  ✓ ${name}`);
 }
 
+async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAuth>>, servers: string, space: string, provisioner: string) {
+  const endpoint = "com.example.static-issuer", instanceId = mintLifecycleUid(), actor = "static-issuer-service";
+  const nc = await connect({ servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+  const kvm = new Kvm(nc), records = await openRecordsBucket(nc, space), authKv = await kvm.open(epAuthBucket(space));
+  const input = compileContract({ root: { type: "object", additionalProperties: false } });
+  const output = compileContract({ root: { type: "object", additionalProperties: false } });
+  const inputRoot = { type: "object", additionalProperties: false };
+  const outputRoot = { type: "object", additionalProperties: false };
+  const document = { urn: endpoint, revision: 1, attributes: [], events: [], commands: [{ name: "echo", class: "ephemeral" as const,
+    targeted: false, capability: "echo", inputDigest: input.closureDigest, outputDigest: output.closureDigest }] };
+  const manifest = { v: 1 as const, root: contractDigest(document), members: [] as string[] };
+  const artifacts = [inputRoot, singleDocumentClosure(inputRoot).manifest, outputRoot, singleDocumentClosure(outputRoot).manifest, document, manifest];
+  const byDigest = new Map(artifacts.map((value) => [contractDigest(value), value]));
+  const store = await contractStoreContext(nc, space);
+  for (const value of artifacts) await publishContractArtifact(store, contractArtifactCanonicalBytes(value));
+  const authority = { authorize: (name: string, owner: string) => ({ authorized: name === endpoint && owner === DEV_OWNER, revision: 0 }) };
+  await provisionEndpointGateOpen(authKv, { endpoint, instanceId, principal: principalKey(DEV_OWNER, actor).key });
+  const barrier = endpointRegistrationBarrier(authKv, space, { endpoint, instanceId, opId: mintLifecycleUid() });
+  const registration = await registerServiceInstance(records, { space, spec: { endpoint, owner: DEV_OWNER, clusterDigests: [contractDigest(manifest)], protocol: { v: 1 as const } },
+    instanceId, registrant: { owner: DEV_OWNER }, authority, barrier, readClusterArtifact: (digest) => byDigest.get(digest) });
+  const observed = await serveIssuanceGateKv(authKv, space, { endpoint, instanceId }).observe();
+  if (!observed) throw new Error("caller fixture serve gate is absent");
+  const grant = await authorizeServeGrant(records, { space, endpoint, instanceId, epoch: observed.processEpoch, holder: { owner: DEV_OWNER }, authority,
+    readProcessEpoch: () => observed.processEpoch, readClusterArtifact: (digest) => byDigest.get(digest) });
+  await writeServiceStatus(records, { endpoint, instanceId, epoch: observed.processEpoch, status: { state: SERVICE_READY, epoch: observed.processEpoch,
+    observedSpecRevision: registration.registrationRevision }, readProcessEpoch: () => observed.processEpoch });
+  const identity = newIdentity();
+  const creds = await mintCreds(auth, identity, "endpoint-serve", { principal: { owner: DEV_OWNER, actor }, endpointServe: grant,
+    serveIssuance: serveIssuanceGateKv(authKv, space, { endpoint, instanceId }) });
+  const serveNc = await connect({ servers, ...standaloneConnectOpts({ creds, tls: false }), inboxPrefix: `_INBOX_${identity.id}` });
+  const serving = serveEndpoint(serveNc, space, grant, [{ command: "echo", contract: { input, output }, handler: () => ({}) }], { public: true });
+  await serving.bound();
+  return { endpoint, close: async () => { await serving.stop(); await serveNc.close(); await nc.close(); } };
+}
+
 const auth = await createSpaceAuth(space);
 const broker = await bootBroker(auth);
 let daemon: CotalEndpoint | undefined;
@@ -77,10 +115,34 @@ try {
   await daemon.markDeliveryLeaseReady(0, lease);
   check("delivery responder has bound and marked its lease ready", true);
 
-  // S1 observes the shipped `cotal auth mint` issuer in all three protected-record states. It is
-  // deliberately green for either complete credential shape: the counts reject a mixed credential,
-  // while the printed shape records whether the issuer followed the state. The absent and later-off
-  // states are controls and must stay legacy.
+  // The endpoint caller writes its local intent before opening the provisioning connection. Drop
+  // the broker as soon as that file appears: the command must distinguish that acknowledged write
+  // from a failure to publish the intent. The missing output is the control for no completed caller.
+  {
+    const service = await serveCallerFixture(auth, broker.servers, space, provisioner);
+    try {
+      const out = join(dir, "caller-after-intent.creds"), intent = `${out}.issuance.json`;
+      const run = cli("auth", "mint", "caller_after_intent", "--space", space, "--endpoint", service.endpoint, "--out", out, "--json");
+      await until(() => existsSync(intent) || run.proc.exitCode !== null);
+      let code: number | null = run.proc.exitCode;
+      if (existsSync(intent) && code === null) {
+        await broker.interrupt(async () => { code = await run.exited; });
+      } else {
+        code = await run.exited;
+      }
+      const text = run.output();
+      const reason = text.includes("the original local issuance intent was written; no caller provisioning was submitted and the intent was retained") ? "intent-written"
+        : text.includes("intent publication was not confirmed") ? "publication-unconfirmed" : "other";
+      check("endpoint caller failure after its intent write has one complete retained-intent outcome",
+        code === 3 && existsSync(intent) && !existsSync(out) && text.includes("OPERATION_UNKNOWN")
+          && (reason === "intent-written" || reason === "publication-unconfirmed"), text);
+      console.log(`OBS static_issuer caller_after_intent reason=${reason} intent=present output=absent provisioning=submission-not-reached`);
+    } finally { await service.close(); }
+  }
+
+  // S1 observes the shipped `cotal auth mint` issuer in all three protected-record states. Its row
+  // counts classify the complete credential shape; the enabled assertion below requires isolated,
+  // while the absent and later-off states are controls and stay legacy.
   {
     const wire = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
     try {
@@ -159,6 +221,81 @@ try {
       check("S1 states select isolated only while enabled", absent === "legacy" && enabled === "isolated" && laterOff === "legacy",
         JSON.stringify({ absent, enabled, laterOff }));
     } finally { await wire.close(); }
+  }
+
+  // An agent remint carries semantic channel grants from both routing rails, then the current
+  // protected state chooses the new credential's rail. Each source also carries `general`, the
+  // ordinary-channel control whose row is the same in both modes.
+  {
+    const channel = "ext.fixture.carried";
+    const setMode = async (enabled: boolean, epoch: number) => {
+      const wire = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+      try {
+        await (await jetstreamManager(wire)).jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch, enabled }));
+        await (await new Kvm(wire).open(channelBucket(space))).put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled, epoch }));
+      } finally { await wire.close(); }
+    };
+    const source = async (label: string, isolated: boolean) => {
+      const file = join(dir, `${label}-source.creds`);
+      writeFileSync(file, await mintCreds(auth, newIdentity(), "agent", {
+        lifecycleUid: mintLifecycleUid(), allowSubscribe: ["general", channel], allowPublish: ["general", channel], pluginChannelsEnabled: isolated,
+      }), { mode: 0o600 });
+      return file;
+    };
+    const shapeOf = (file: string): "legacy" | "isolated" | "missing" => {
+      const claims = credsClaims(readFileSync(file, "utf8"));
+      const actor = claims.sub!;
+      const pub = claims.nats?.pub?.allow ?? [], sub = claims.nats?.sub?.allow ?? [];
+      const has = (mode: "legacy" | "isolated") => pub.includes(channelRoute(space, DEV_OWNER, actor, channel, mode).subject)
+        && sub.includes(channelRoute(space, "*", "*", channel, mode).subject);
+      return has("isolated") ? "isolated" : has("legacy") ? "legacy" : "missing";
+    };
+    const carry = async (label: string, from: "legacy" | "isolated", current: "legacy" | "isolated", epoch: number) => {
+      await setMode(current === "isolated", epoch);
+      const identity = await source(label, from === "isolated");
+      const out = join(dir, `${label}-carried.creds`);
+      const run = cli("auth", "mint", label, "--space", space, "--identity", identity, "--provision", "--no-persona", "--out", out, "--json");
+      const code = await run.exited;
+      const shape = code === 0 && existsSync(out) ? shapeOf(out) : "missing";
+      const grants = code === 0 ? (JSON.parse(run.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { result?: { grants?: { read?: string[]; post?: string[]; fromIdentity?: string[] } } }).result?.grants : undefined;
+      const complete = code === 0 && existsSync(out) && grants?.read?.includes("general") === true && grants.post?.includes("general") === true;
+      check(`grant carry ${from} to ${current}: shipped identity remint has one complete credential outcome`, complete, run.output());
+      console.log(`OBS static_issuer grant_carry from=${from} current=${current} shape=${shape} plugin_read=${grants?.read?.includes(channel) === true} plugin_post=${grants?.post?.includes(channel) === true} carried=${grants?.fromIdentity?.join("/") ?? "none"}`);
+      return { shape, grants };
+    };
+    const sameMode = await carry("carry_isolated", "isolated", "isolated", 4);
+    const routedOff = await carry("carry_isolated_off", "isolated", "legacy", 5);
+    const routedOn = await carry("carry_legacy_on", "legacy", "isolated", 6);
+    check("grant carry observations are never minted on the opposite routing rail",
+      (sameMode.shape === "missing" || sameMode.shape === "isolated")
+        && (routedOff.shape === "missing" || routedOff.shape === "legacy")
+        && (routedOn.shape === "missing" || routedOn.shape === "isolated"),
+      JSON.stringify({ sameMode: sameMode.shape, routedOff: routedOff.shape, routedOn: routedOn.shape }));
+
+    // Replacement warnings read the old credential but never inherit from it. One replacement
+    // deliberately drops the old grants; the control names the same grants explicitly.
+    const mintStanding = async (label: string) => {
+      const run = cli("auth", "mint", label, "--space", space, "--provision", "--no-expiry", "--no-persona",
+        "--allow-subscribe", channel, "--allow-publish", channel, "--json");
+      check(`${label}: enabled-mode replacement fixture is provisioned`, await run.exited === 0, run.output());
+    };
+    await mintStanding("replace_plugin_drop");
+    const dropped = cli("auth", "mint", "replace_plugin_drop", "--space", space, "--replace", "--no-persona", "--json");
+    const droppedCode = await dropped.exited;
+    const droppedWarning = (JSON.parse(dropped.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code?: string; message?: string }[] })
+      .warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
+    check("plugin replacement drop has one successful replacement outcome", droppedCode === 0, dropped.output());
+    console.log(`OBS static_issuer replace_plugin_drop warning=${JSON.stringify(droppedWarning ?? "absent")}`);
+
+    await mintStanding("replace_plugin_same");
+    const same = cli("auth", "mint", "replace_plugin_same", "--space", space, "--replace", "--no-persona",
+      "--allow-subscribe", channel, "--allow-publish", channel, "--json");
+    const sameCode = await same.exited;
+    const sameWarning = (JSON.parse(same.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code?: string; message?: string }[] })
+      .warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
+    check("plugin replacement control has one successful replacement outcome", sameCode === 0, same.output());
+    console.log(`OBS static_issuer replace_plugin_same warning=${JSON.stringify(sameWarning ?? "absent")}`);
+    await setMode(false, 7);
   }
 
   // S4 uses the same shipped command with an unreadable protected record. The later-off control
