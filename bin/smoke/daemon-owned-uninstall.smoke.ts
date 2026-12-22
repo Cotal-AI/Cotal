@@ -5,6 +5,8 @@
  * ROW real uninstall | dangling home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | files: unchanged | intact home: removed | native calls: stop and disable
  * ROW parked receipt, --dry-run | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: would-remove | receipt: restored
  * ROW parked receipt, --yes | linked home: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | native calls: none | linked folder: unchanged | the same folder in place: removed | receipt: removed
+ * ROW linked home with its record | stop --dry-run: would-stop | uninstall --dry-run: CONFLICT: <home> is a symbolic link, not a daemon folder; nothing was changed | the same folder in place, stop --dry-run: would-stop
+ * That row is before the first parked one: only uninstall refuses the link, and stop reads the record through it as it does in place.
  * In the two parked rows the home is a link to an intact installed home whose receipt an interrupted startup recovery left at
  * service-startup-recovery.json. The control puts that same folder at the home, and uninstall restores the parked receipt there.
  * R1: default `daemon uninstall --dry-run` reaches planUninstall → recordedUnit → recoveredLinuxUnit without homeRead.
@@ -24,7 +26,8 @@
  * R2 and R3 each control with the same receipt-less home without the swap: removed, stop and disable recorded.
  * R4 is R1 with the dangling link made at systemctl show instead, after the unit's source was verified. `--dry-run` refuses symlink
  * CONFLICT with no native writes. Control: absent home without a swap, would-remove.
- * Check total: 20 (12 existing PASS lines, 2 existing ROW lines, 2 parked receipt ROW lines and 4 race ROW lines).
+ * Check total: 21 (12 existing PASS lines, 2 existing ROW lines, 1 linked record ROW line, 2 parked receipt ROW lines and 4 race
+ * ROW lines).
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
