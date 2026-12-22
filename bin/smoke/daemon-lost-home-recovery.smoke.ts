@@ -46,9 +46,9 @@
  *    <root>/home/.cotal/daemon has mode 0100 and this account can't list it; nothing was changed | remedy: run
  *    `chmod 700 <root>/home/.cotal/daemon`, then rerun | real install: CONFLICT: <root>/home/.cotal/daemon has mode 0100 and
  *    this account can't list it; nothing was changed | remedy: run `chmod 700 <root>/home/.cotal/daemon`, then rerun |
- *    receipt: absent | mode after the dry run: 100 | mode after the real install: 100. Every row prints `| remedy: ` and the remedy after each
- *    refusal. The 0755 row above, and the 0500 row below, are their controls. For each, the receipt stays absent and the
- *    mode is left as found:
+ *    receipt: absent | mode after the dry run: 100 | mode after the real install: 100. Every row prints `| remedy: ` and
+ *    the remedy after each refusal. The 0755 row above, and the 0500 row below, are their controls. For each, the receipt
+ *    stays absent and the mode is left as found:
  *      the default home removed and recreated empty at mode 0100 (search without read), then at 0300 (write and search
  *        without read). Printed: `ROW an empty default home at 0100 | dry run: CONFLICT: M(0100) | remedy: F | real install:
  *        CONFLICT: M(0100) | remedy: F | receipt: absent | mode after the dry run: 100 | mode after the real install: 100`,
