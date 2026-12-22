@@ -99,11 +99,13 @@ try {
         const sub = claims.nats?.sub?.allow ?? [];
         const legacy = channelRoute(space, DEV_OWNER, actor, channel, "legacy");
         const isolated = channelRoute(space, DEV_OWNER, actor, channel, "isolated");
+        const legacyRead = channelRoute(space, "*", "*", channel, "legacy");
+        const isolatedRead = channelRoute(space, "*", "*", channel, "isolated");
         const count = (rows: readonly string[], row: string) => rows.filter((entry) => entry === row).length;
         const history = (route: typeof legacy) => pub.filter((entry) =>
           entry.startsWith(`$JS.API.CONSUMER.CREATE.${route.stream}.`) && entry.endsWith(`.${route.subject}`)).length;
-        const legacyCounts = [count(pub, legacy.subject), count(sub, channelRoute(space, "*", "*", channel, "legacy").subject), history(legacy)];
-        const isolatedCounts = [count(pub, isolated.subject), count(sub, channelRoute(space, "*", "*", channel, "isolated").subject), history(isolated)];
+        const legacyCounts = [count(pub, legacy.subject), count(sub, legacyRead.subject), history(legacyRead)];
+        const isolatedCounts = [count(pub, isolated.subject), count(sub, isolatedRead.subject), history(isolatedRead)];
         const shape = legacyCounts.every((value) => value === 1) && isolatedCounts.every((value) => value === 0) ? "legacy"
           : isolatedCounts.every((value) => value === 1) && legacyCounts.every((value) => value === 0) ? "isolated" : "mixed";
         if (shape === "mixed") {
@@ -115,7 +117,7 @@ try {
             endsWith: `.${route.subject}`,
           });
           console.log(`  S1 ${label}: consumer publish rows ${JSON.stringify(pub.filter((entry) => entry.startsWith("$JS.API.CONSUMER.")).map(redact))}`);
-          console.log(`  S1 ${label}: compared history patterns ${JSON.stringify({ legacy: pattern(legacy), isolated: pattern(isolated) }, (_key, value) => typeof value === "string" ? redact(value) : value)}`);
+          console.log(`  S1 ${label}: compared history patterns ${JSON.stringify({ legacy: pattern(legacyRead), isolated: pattern(isolatedRead) }, (_key, value) => typeof value === "string" ? redact(value) : value)}`);
         }
         check(`S1 ${label}: publish, subscribe and history rows form one complete routing shape`, shape !== "mixed",
           JSON.stringify({ legacyCounts, isolatedCounts }));
