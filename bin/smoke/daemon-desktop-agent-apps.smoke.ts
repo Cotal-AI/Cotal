@@ -92,21 +92,29 @@
  *  `sh -c 'sleep 2; touch <file>' &`. Once the pid is written, the cell blocks the loop in one setImmediate callback: it writes
  *  the go file, then sleeps in 5 ms Atomics.wait steps until /proc/<pid>/stat shows the login as a zombie, failing with the
  *  state it saw after 5 s. While it is blocked, nothing it reads from the login is delivered, so no line has been emitted.
+ *  A control's login has not exited at its stop when its /proc entry exists and its state is not Z; any other state, a sleep,
+ *  a run, a fork-time D or a stop, is still a login that runs. The looping control's blocking wait uses that same test.
  *  D1: inside that callback, before the go file, the cell writes one byte to a socket pair whose other end the cell reads, and
  *      after the zombie wait it returns. The read callback for that byte is an I/O callback in the next poll, in the same batch
  *      as the login's exit and output, and it aborts the signal there, which is where a cancel over the service's socket runs.
- *      The abort is never made from the setImmediate callback itself. The kernel may return the login's output before that
- *      byte in the batch, so D1 makes no claim about lines read before its stop; D2 carries that. The limit is 60 s. The run
- *      reports code 0, not cancelled and not timed out; its last tail line is `codex-cli 9.8.7`; the holder's file then
- *      appears. The control in the same cell is a looping login with the same holder, read as running (not a zombie) when the
- *      same byte is written: the run reports cancelled, and the holder's file never appears in the 3 s that follow. COUNT
- *      `stop_before_exit_seen_cancel code=0 cancelled=0 timed_out=0 zombie_at_stop=1 version_in_tail=1 holder_finished=1 control_running_at_stop=1 control_cancelled=1 control_holder_finished=0`;
+ *      The abort is never made from the setImmediate callback itself. D1 does not show the login's output unread at the
+ *      cancel: the kernel returns a batch in the order each descriptor was first linked to its ready list, which the cell
+ *      does not control, so the output can come before the byte. D2 carries that claim. Inside the byte's read callback,
+ *      immediately before the abort, the cell reads the login's state: it is still a zombie, since libuv reaps a child only in
+ *      uv__wait_children, from the signal watcher, which runs after every other callback of the batch (libuv 1.52.1
+ *      src/unix/linux.c:1538-1547 and :1560-1563, process.c:75-78 and :127-131; the same at 1.48.0, linux.c:1520-1545). The
+ *      limit is 60 s. The run reports code 0, not cancelled and not timed out; its last tail line is `codex-cli 9.8.7`; the
+ *      holder's file then appears. The control in the same cell is a looping login with the same holder and the same byte; in
+ *      that byte's read callback, before the abort, its login has not exited. The run reports cancelled, and the holder's file
+ *      never appears in the 3 s that follow. COUNT
+ *      `stop_before_exit_seen_cancel code=0 cancelled=0 timed_out=0 zombie_at_stop=1 version_in_tail=1 holder_finished=1 control_alive_at_stop=1 control_cancelled=1 control_holder_finished=0`;
  *  D2: the same login with a 300 ms limit. The callback also waits, the same bounded way, until the limit is overdue, and
- *      returns; the limit's timer runs in the next timers phase, before the poll that reads the exit. The run reports code 0
- *      and not timed out; its last tail line is `codex-cli 9.8.7`; the holder's file then appears. The control is the looping
- *      login with the same holder and the same wait: the run reports timed out, and the holder's file never appears in the 3 s
- *      that follow. COUNT
- *      `stop_before_exit_seen_limit code=0 timed_out=0 zombie_at_stop=1 limit_overdue_at_stop=1 lines_before_stop=0 version_in_tail=1 holder_finished=1 control_running_at_stop=1 control_timed_out=1 control_holder_finished=0`.
+ *      returns; the limit's timer runs in the next timers phase, before the poll that reads the exit. Its fields are read at
+ *      the end of that callback, after the overdue wait, the last moment before the timer, with no poll between. The run
+ *      reports code 0 and not timed out; its last tail line is `codex-cli 9.8.7`; the holder's file then appears. The control
+ *      is the looping login with the same holder and the same wait, whose login has not exited at that moment: the run
+ *      reports timed out, and the holder's file never appears in the 3 s that follow. COUNT
+ *      `stop_before_exit_seen_limit code=0 timed_out=0 zombie_at_stop=1 limit_overdue_at_stop=1 lines_before_stop=0 version_in_tail=1 holder_finished=1 control_alive_at_stop=1 control_timed_out=1 control_holder_finished=0`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
