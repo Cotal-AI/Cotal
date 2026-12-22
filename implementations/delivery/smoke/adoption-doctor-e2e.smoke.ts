@@ -33,8 +33,7 @@ import { createConnection, createServer, type AddressInfo, type Socket } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { jetstreamManager } from "@nats-io/jetstream";
-import { connect, credsAuthenticator } from "@nats-io/transport-node";
+import { jetstream } from "@nats-io/jetstream";
 import {
   CotalEndpoint, PLUGIN_FANOUT_DURABLE, createSpaceAuth, credsClaims, credsFingerprint,
   isReachable, meetsBrokerFloor, mintConnectionEvictorCreds, mintCreds, mintMembershipObserverCreds,
@@ -48,6 +47,7 @@ import {
 import { assertSmokeSandboxDown, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin-channel-projection.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
+import { openPluginRecordWriter } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
 import { pickFreePort } from "./_free-port.js";
 
 const probe = spawnSync("nats-server", ["--version"], { encoding: "utf8" });
@@ -129,12 +129,11 @@ const holdsRows = (creds: string, space: string, count: number): boolean =>
 /** Write the space's record the way its auth service would, with the plugin stream and the channel
  *  projection a switched space has. A value that is no record is written as it is. */
 async function writeRecord(servers: string, auth: SpaceAuth, record: { version: number; enabled?: boolean; epoch?: number }): Promise<void> {
-  const id = newIdentity();
-  const creds = await mintCreds(auth, id, "provisioner", { pluginChannelsEnabled: true, initializePluginChannelState: true });
+  const creds = await mintCreds(auth, newIdentity(), "provisioner", { pluginChannelsEnabled: true });
   await setupSpaceStreams({ servers, space: auth.space, creds, pluginChannels: true });
-  const nc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(creds)), inboxPrefix: `_INBOX_${id.id}` });
+  const nc = await openPluginRecordWriter(servers, auth, auth.space);
   try {
-    await (await jetstreamManager(nc)).jetstream().publish(pluginChannelSpaceStateSubject(auth.space), JSON.stringify(record));
+    await jetstream(nc).publish(pluginChannelSpaceStateSubject(auth.space), JSON.stringify(record));
     if (record.enabled !== undefined)
       await (await openChannelRegistry(nc, auth.space)).put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: record.enabled, epoch: record.epoch }));
   } finally {

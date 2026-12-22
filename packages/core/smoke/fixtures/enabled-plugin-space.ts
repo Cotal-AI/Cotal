@@ -10,7 +10,7 @@ import { SMOKE_BROKER_TOKEN, awaitBrokerReady, killAndAwaitExit, teardownOnSigna
 import {
   CotalEndpoint, DEV_OWNER, MEMBERSHIP_FEED_KEY, createSpaceAuth, isReachable, membershipBucket, mintCreds,
   mintLifecycleUid, newIdentity, parsePrincipalKey, principalKey, serverConfig, setupSpaceStreams,
-  standaloneConnectOpts, type ChannelMembership,
+  standaloneConnectOpts, type ChannelMembership, type SpaceAuth,
 } from "../../src/index.js";
 import { openChannelRegistry, writeChannelConfig } from "../../src/channels.js";
 import { recordsBucket } from "../../src/endpoint-records.js";
@@ -28,6 +28,16 @@ export interface EnabledPluginAgentOptions {
   readonly post?: readonly string[];
   /** Deliberately model a credential issued before activation. */
   readonly legacy?: boolean;
+}
+
+/** A connection that writes both plugin channel records: a test-only user whose publish rows are the
+ *  two record subjects and the leader read of each bucket. */
+export function openPluginRecordWriter(servers: string, auth: SpaceAuth, space: string): Promise<NatsConnection> {
+  return openSigned(servers, auth, "plugin_record_writer", {
+    pub: { allow: [pluginChannelSpaceStateSubject(space), `$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`,
+      `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`, projectionReadSubject(space)] },
+    sub: { allow: ["_INBOX_plugin_record_writer.>"] },
+  });
 }
 
 /** A switched-on, disposable local broker. Only tests can seed both enabled records. With
@@ -71,13 +81,7 @@ export async function startEnabledPluginSpace({ switchedOn = true }: { switchedO
     const wire = await connect({ servers, ...standaloneConnectOpts({ creds: provisionerCreds, tls: false }) });
     provisionerWire = wire;
     const jsm = await jetstreamManager(wire);
-    // Both plugin channel records are written by a test-only user whose publish rows are the two
-    // record subjects and the leader read of each bucket.
-    const recordWriter = await openSigned(servers, auth, "plugin_record_writer", {
-      pub: { allow: [pluginChannelSpaceStateSubject(space), `$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`,
-        `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`, projectionReadSubject(space)] },
-      sub: { allow: ["_INBOX_plugin_record_writer.>"] },
-    });
+    const recordWriter = await openPluginRecordWriter(servers, auth, space);
     recordWire = recordWriter;
     const writeAuthority = async (state: unknown) => {
       await jetstream(recordWriter).publish(pluginChannelSpaceStateSubject(space), JSON.stringify(state));
