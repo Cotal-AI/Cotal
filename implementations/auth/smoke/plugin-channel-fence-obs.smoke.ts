@@ -1,0 +1,322 @@
+/** Observe whether live account subject mappings fence legacy plugin-channel chat grants. */
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { decode, encodeAccount, encodeUser, type Account, type ClaimsData } from "@nats-io/jwt";
+import { fromPublic, fromSeed } from "@nats-io/nkeys";
+import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import {
+  chatStream,
+  chatSubject,
+  createBrokerAuth,
+  createSpaceAccountAuth,
+  credsFromJwt,
+  isReachable,
+  mintCreds,
+  mintLifecycleUid,
+  newIdentity,
+  pushAccountClaim,
+  serverConfig,
+  setupSpaceStreams,
+  type BrokerAuth,
+  type Identity,
+  type SpaceAuth,
+} from "@cotal-ai/core";
+import {
+  awaitBrokerReady,
+  emitSentinel,
+  freePort,
+  killAndAwaitExit,
+  SMOKE_BROKER_TOKEN,
+  teardownOnSignal,
+  teardownPathOnSignal,
+} from "@cotal-ai/smoke-kit";
+
+type ResolverKind = "memory" | "full";
+type Mapping = Record<string, Array<{ subject: string; weight?: number }>>;
+type ConnectionObservation = { errors: string[]; disconnects: number };
+
+const NATS_SERVER = process.env.NATS_SERVER_BIN ?? "nats-server";
+const enc = (value: string) => new TextEncoder().encode(value);
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+let observation = 0;
+let setupAssertions = 0;
+
+function obs(name: string, value: unknown): void {
+  console.log(`OBS fence_map ${++observation} ${name}=${JSON.stringify(value)}`);
+}
+
+function setup(ok: unknown, message: string): void {
+  assert.ok(ok, message);
+  setupAssertions += 1;
+}
+
+async function nextSecond(): Promise<void> {
+  const second = Math.floor(Date.now() / 1000);
+  while (Math.floor(Date.now() / 1000) === second) await wait(20);
+}
+
+async function mappedClaim(broker: BrokerAuth, auth: SpaceAuth, mappings?: Mapping): Promise<string> {
+  const claims: ClaimsData<Account> = decode<Account>(auth.account.jwt);
+  const account = fromPublic(claims.sub);
+  const signer = fromSeed(enc(broker.operator.seed));
+  const nats: Partial<Account> & { mappings?: Mapping } = { ...claims.nats, ...(mappings ? { mappings } : {}) };
+  try {
+    return await encodeAccount(claims.name, account, nats, { signer });
+  } finally {
+    account.clear();
+    signer.clear();
+  }
+}
+
+async function systemCredentials(broker: BrokerAuth, account: string): Promise<{ creds: string; id: string }> {
+  const identity = newIdentity();
+  const signer = fromSeed(enc(broker.sys.signingSeed!));
+  try {
+    const jwt = await encodeUser("plugin-channel-fence-claims", fromPublic(identity.id), fromPublic(broker.sys.pub), {
+      pub: { allow: [`$SYS.REQ.ACCOUNT.${account}.CLAIMS.UPDATE`] },
+      sub: { allow: [`_INBOX_${identity.id}.>`] },
+    }, { exp: Math.floor(Date.now() / 1000) + 600, signer });
+    return { creds: credsFromJwt(jwt, identity), id: identity.id };
+  } finally {
+    signer.clear();
+  }
+}
+
+async function wideCredentials(auth: SpaceAuth, destination: string): Promise<{ creds: string; identity: Identity }> {
+  const identity = newIdentity();
+  const signer = fromSeed(enc(auth.account.signingSeed));
+  try {
+    const jwt = await encodeUser("fixture-wide-destination", fromPublic(identity.id), fromPublic(auth.account.pub), {
+      pub: { allow: [destination] },
+      sub: { allow: [destination] },
+    }, { exp: Math.floor(Date.now() / 1000) + 600, signer });
+    return { creds: credsFromJwt(jwt, identity), identity };
+  } finally {
+    signer.clear();
+  }
+}
+
+function watchConnection(nc: NatsConnection): ConnectionObservation {
+  const observed: ConnectionObservation = { errors: [], disconnects: 0 };
+  void (async () => {
+    for await (const event of nc.status()) {
+      if (event.type === "disconnect") observed.disconnects += 1;
+      if (event.type === "error") observed.errors.push(String((event as { error?: unknown }).error ?? event.type));
+    }
+  })().catch(() => {});
+  return observed;
+}
+
+async function dial(servers: string, creds: string, inbox?: string): Promise<NatsConnection> {
+  const nc = await connect({
+    servers,
+    authenticator: credsAuthenticator(enc(creds)),
+    ...(inbox ? { inboxPrefix: `_INBOX_${inbox}` } : {}),
+    reconnect: false,
+    maxReconnectAttempts: 0,
+    timeout: 3000,
+  });
+  await nc.flush();
+  setup(!nc.isClosed(), "credential did not stay connected");
+  return nc;
+}
+
+async function streamMessages(nc: NatsConnection, space: string): Promise<number> {
+  return (await (await jetstreamManager(nc)).streams.info(chatStream(space))).state.messages;
+}
+
+async function publishObservation(args: {
+  publisher: NatsConnection;
+  observer: ConnectionObservation;
+  subject: string;
+  chatReader: NatsConnection;
+  space: string;
+  received: string[];
+  destinationReceived?: string[];
+  waitMs: number;
+}): Promise<{ publish: string; messages: number; chatDelta: number; destinationMessages?: number }> {
+  const beforeMessages = args.received.length;
+  const beforeDestination = args.destinationReceived?.length ?? 0;
+  const beforeErrors = args.observer.errors.length;
+  const beforeStream = await streamMessages(args.chatReader, args.space);
+  let publish = "ok";
+  try {
+    args.publisher.publish(args.subject, enc(`fence-${Date.now()}`));
+    await args.publisher.flush();
+  } catch (error) {
+    publish = error instanceof Error ? error.message : String(error);
+  }
+  await wait(args.waitMs);
+  const asynchronous = args.observer.errors.slice(beforeErrors);
+  if (asynchronous.length) publish = `${publish}; async=${asynchronous.join(" | ")}`;
+  const result = {
+    publish,
+    messages: args.received.length - beforeMessages,
+    chatDelta: (await streamMessages(args.chatReader, args.space)) - beforeStream,
+    ...(args.destinationReceived ? { destinationMessages: args.destinationReceived.length - beforeDestination } : {}),
+  };
+  return result;
+}
+
+async function runResolver(kind: ResolverKind): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), `${SMOKE_BROKER_TOKEN}plugin-fence-${kind}-`));
+  const releasePath = teardownPathOnSignal(dir);
+  const clients: NatsConnection[] = [];
+  let brokerProcess: ChildProcess | undefined;
+  let releaseBroker: (() => void) | undefined;
+  try {
+    const broker = await createBrokerAuth(`plugin-channel-fence-${kind}`);
+    const account = await createSpaceAccountAuth(broker, `plugin-fence-${kind}`);
+    const auth: SpaceAuth = { ...broker, ...account };
+    const space = auth.space;
+    const port = await freePort();
+    const servers = `nats://127.0.0.1:${port}`;
+    const config = join(dir, "server.conf");
+    await writeFile(config, serverConfig(broker, [account], {
+      transport: { kind: "plaintext" },
+      port,
+      storeDir: join(dir, "js"),
+      ...(kind === "full" ? { accountResolver: { kind: "full", directory: join(dir, "jwts"), limit: 100, intervalMs: 120_000 } } : {}),
+    }), { mode: 0o600 });
+    let brokerLog = "";
+    brokerProcess = spawn(NATS_SERVER, ["-c", config], { stdio: ["ignore", "ignore", "pipe"] });
+    releaseBroker = teardownOnSignal(brokerProcess, dir);
+    brokerProcess.stderr!.on("data", (chunk) => { brokerLog = (brokerLog + String(chunk)).slice(-20_000); });
+    await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100, output: () => brokerLog });
+    setup(brokerProcess.pid !== undefined, `${kind} broker did not start`);
+
+    const system = await systemCredentials(broker, account.account.pub);
+    const systemNc = await dial(servers, system.creds, system.id);
+    clients.push(systemNc);
+    const serverId = systemNc.info!.server_id;
+    obs(`${kind}.resolver`, kind);
+    obs(`${kind}.nats_server_version`, systemNc.info?.version ?? "unknown");
+
+    const provisioner = newIdentity();
+    const provisionerCreds = await mintCreds(auth, provisioner, "provisioner");
+    await setupSpaceStreams({ servers, space, creds: provisionerCreds });
+    const chatReader = await dial(servers, provisionerCreds, provisioner.id);
+    clients.push(chatReader);
+
+    const channel = "ext.demo", control = "general";
+    const aId = newIdentity(), bId = newIdentity();
+    const aCreds = await mintCreds(auth, aId, "agent", {
+      lifecycleUid: mintLifecycleUid(), allowPublish: [channel, control], allowSubscribe: [channel, control],
+    });
+    const bCreds = await mintCreds(auth, bId, "agent", {
+      lifecycleUid: mintLifecycleUid(), allowPublish: [channel, control], allowSubscribe: [channel, control],
+    });
+    const a = await dial(servers, aCreds, aId.id), b = await dial(servers, bCreds, bId.id);
+    clients.push(a, b);
+    const aEvents = watchConnection(a), bEvents = watchConnection(b);
+    const aPluginSubject = chatSubject(space, "local", aId.id, channel);
+    const aControlSubject = chatSubject(space, "local", aId.id, control);
+    const pluginAtB: string[] = [], controlAtB: string[] = [];
+    b.subscribe(aPluginSubject, { callback: (_error, message) => pluginAtB.push(message.string()) });
+    b.subscribe(aControlSubject, { callback: (_error, message) => controlAtB.push(message.string()) });
+    await b.flush();
+
+    const baseline = await publishObservation({ publisher: a, observer: aEvents, subject: aPluginSubject,
+      chatReader, space, received: pluginAtB, waitMs: 300 });
+    obs(`${kind}.baseline`, baseline);
+
+    const sourceExact = chatSubject(space, "*", "*", "ext");
+    const sourceTree = chatSubject(space, "*", "*", "ext.>");
+    const literalDestination = `fence_map.${space}.drop`;
+    const documentedRoot = `fence_map.${space}`;
+    const firstMappings: Mapping = { [sourceExact]: [{ subject: literalDestination }], [sourceTree]: [{ subject: literalDestination }] };
+    await nextSecond();
+    const firstClaim = await mappedClaim(broker, auth, firstMappings);
+    let firstAnswer: string;
+    let firstAccepted = false;
+    let activeDestination = literalDestination;
+    let accepted: Awaited<ReturnType<typeof pushAccountClaim>> | undefined;
+    try {
+      accepted = await pushAccountClaim(systemNc, { accountJwt: firstClaim, expectedServerIds: [serverId], maxWaitMs: 3000 });
+      firstAnswer = JSON.stringify(accepted);
+      firstAccepted = true;
+    } catch (error) {
+      firstAnswer = error instanceof Error ? error.message : String(error);
+      const documentedMappings: Mapping = {
+        [sourceExact]: [{ subject: `${documentedRoot}.root` }],
+        [sourceTree]: [{ subject: `${documentedRoot}.>` }],
+      };
+      await nextSecond();
+      accepted = await pushAccountClaim(systemNc, {
+        accountJwt: await mappedClaim(broker, auth, documentedMappings), expectedServerIds: [serverId], maxWaitMs: 3000,
+      });
+      activeDestination = `${documentedRoot}.demo`;
+    }
+    setup(accepted?.acknowledgedServerIds.includes(serverId), `${kind} mapping claim was not acknowledged`);
+    obs(`${kind}.mapping_push`, {
+      firstDestination: literalDestination,
+      firstAnswer,
+      documentedDestination: firstAccepted ? "not tried" : `${documentedRoot}.>`,
+      documentedAnswer: firstAccepted ? "not tried" : accepted,
+      activeDestination,
+    });
+
+    await wait(300);
+    obs(`${kind}.live_connections`, {
+      aConnected: !a.isClosed(), bConnected: !b.isClosed(),
+      aDisconnects: aEvents.disconnects, bDisconnects: bEvents.disconnects,
+      aErrors: aEvents.errors, bErrors: bEvents.errors,
+    });
+
+    const wide = await wideCredentials(auth, `${documentedRoot}.>`);
+    const w = await dial(servers, wide.creds, wide.identity.id);
+    clients.push(w);
+    const wEvents = watchConnection(w), destinationAtW: string[] = [];
+    w.subscribe(`${documentedRoot}.>`, { callback: (_error, message) => destinationAtW.push(`${message.subject}:${message.string()}`) });
+    await w.flush();
+    const fenced = await publishObservation({ publisher: a, observer: aEvents, subject: aPluginSubject,
+      chatReader, space, received: pluginAtB, destinationReceived: destinationAtW, waitMs: 2000 });
+    obs(`${kind}.mapped_publish`, { ...fenced, destinationSubscriber: "fixture-wide-destination", activeDestination });
+
+    const ordinary = await publishObservation({ publisher: a, observer: aEvents, subject: aControlSubject,
+      chatReader, space, received: controlAtB, waitMs: 300 });
+    obs(`${kind}.ordinary_control`, ordinary);
+
+    const widePublish = await publishObservation({ publisher: w, observer: wEvents, subject: aPluginSubject,
+      chatReader, space, received: pluginAtB, destinationReceived: destinationAtW, waitMs: 2000 });
+    obs(`${kind}.destination_granted_publisher`, { credential: "fixture-wide-destination", ...widePublish });
+
+    const cId = newIdentity();
+    const cCreds = await mintCreds(auth, cId, "agent", {
+      lifecycleUid: mintLifecycleUid(), allowPublish: [channel], allowSubscribe: [channel],
+    });
+    const c = await dial(servers, cCreds, cId.id);
+    clients.push(c);
+    const cEvents = watchConnection(c), pluginAtC: string[] = [];
+    c.subscribe(aPluginSubject, { callback: (_error, message) => pluginAtC.push(message.string()) });
+    const cSubject = chatSubject(space, "local", cId.id, channel);
+    b.subscribe(cSubject, { callback: (_error, message) => pluginAtB.push(message.string()) });
+    await Promise.all([b.flush(), c.flush()]);
+    const beforeC = pluginAtC.length;
+    const fresh = await publishObservation({ publisher: c, observer: cEvents, subject: cSubject,
+      chatReader, space, received: pluginAtB, destinationReceived: destinationAtW, waitMs: 2000 });
+    obs(`${kind}.fresh_old_shape`, { ...fresh, cMessages: pluginAtC.length - beforeC });
+
+    await nextSecond();
+    const removed = await pushAccountClaim(systemNc, {
+      accountJwt: await mappedClaim(broker, auth), expectedServerIds: [serverId], maxWaitMs: 3000,
+    });
+    setup(removed.acknowledgedServerIds.includes(serverId), `${kind} mapping removal was not acknowledged`);
+    const restored = await publishObservation({ publisher: a, observer: aEvents, subject: aPluginSubject,
+      chatReader, space, received: pluginAtB, waitMs: 300 });
+    obs(`${kind}.mapping_removed`, { push: removed, ...restored });
+  } finally {
+    for (const client of clients.reverse()) await client.close().catch(() => {});
+    if (brokerProcess) await killAndAwaitExit(brokerProcess, "SIGTERM");
+    releaseBroker?.();
+    await rm(dir, { recursive: true, force: true });
+    releasePath();
+  }
+}
+
+for (const resolver of ["memory", "full"] as const) await runResolver(resolver);
+emitSentinel({ passed: setupAssertions, failed: 0 });

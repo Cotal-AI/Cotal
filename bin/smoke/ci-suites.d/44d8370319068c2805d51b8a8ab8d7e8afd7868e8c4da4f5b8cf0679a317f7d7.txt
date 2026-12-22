@@ -1,0 +1,1 @@
+smoke:plugin-channel-fence-obs
