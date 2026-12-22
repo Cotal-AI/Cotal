@@ -30,7 +30,7 @@ export interface RootRenewalAuditEntry {
 }
 
 interface Target { owner: string; actor: string; lifecycleUid: string }
-export interface RenewalAuditStore {
+interface RenewalAuditStore {
   read(): Promise<{ value: unknown; revision: number } | undefined>;
   create(value: unknown): Promise<void>;
   update(value: unknown, revision: number): Promise<void>;
@@ -115,9 +115,6 @@ export async function appendRenewalIntent(reg: LifecycleRegistry, target: Target
 export async function appendRenewalOutcome(reg: LifecycleRegistry, target: Target, intent: RootRenewalAuditEntry, outcome: "committed" | "lost"): Promise<void> {
   await appendStore(registryAuditStore(reg, target), target, renewalOutcome(intent, outcome, Date.now()));
 }
-
-/** Test-only store adapter: production callers use the sealed registry functions above. */
-export const appendRenewalAuditForTest = appendStore;
 
 function ownPending(value: unknown, target: Target): RootRenewalAuditEntry[] {
   const list = parseList(value, keyOf(target));

@@ -502,6 +502,33 @@ function dormancy() {
   const fenceImport = /["']\.{1,2}\/(?:src\/)?cut-fence-reads\.js["']/;
   assert.deepEqual(files.filter(name => fenceImport.test(text.get(name)!)), [], "no file under src imports the fence reads");
   assert.ok(fenceImport.test(readFileSync(fileURLToPath(new URL("./cut-fence-reads.smoke.ts", import.meta.url)), "utf8")), "control: the same search finds the import in the fence reads smoke");
+
+  const repo = fileURLToPath(new URL("../../../", import.meta.url));
+  const shipped: string[] = [];
+  const walk = (path: string) => {
+    let entries;
+    try { entries = readdirSync(path, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const child = `${path}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (!["node_modules", "dist", "smoke", "vendor", ".git", ".internal", "examples"].includes(entry.name)) walk(child);
+      } else if (entry.isFile() && entry.name.endsWith(".ts") && (child.includes("/src/") || child.includes("/bin/"))) shipped.push(child);
+    }
+  };
+  for (const root of ["implementations", "packages", "extensions", "bin"]) walk(`${repo}/${root}`);
+  const relative = (path: string) => path.slice(repo.length + 1);
+  const definitions = new Set([
+    "implementations/auth/src/channel-tag-policy.ts",
+    "implementations/auth/src/channel-tag-store.ts",
+  ]);
+  const opener = /\b(?:openChannelTagPolicyStore|openChannelTagEntryStore|provisionChannelTagPolicyStore)\s*\(/;
+  assert.deepEqual(shipped.filter(path => !definitions.has(relative(path)) && opener.test(readFileSync(path, "utf8"))).map(relative), [],
+    "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
+  assert.deepEqual(shipped.filter(path => /from\s*["'][^"']*cut-fence-reads\.js["']/.test(readFileSync(path, "utf8"))).map(relative), [],
+    "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
+  const renewal = readFileSync(`${repo}/implementations/auth/src/root-renewal.ts`, "utf8");
+  assert.ok(renewal.includes("this stock build has no production path to start tag-policy enablement")
+    && renewal.includes("tag-store-policy-head.smoke.ts"), "root renewal names the stock enablement limit and this census");
 }
 
 const MAX = Number.MAX_SAFE_INTEGER, WIDE = "9".repeat(20), widest = { kind: "agent", id: agentUid(1) } as const;

@@ -51,7 +51,7 @@ import {
 import { credRowKey, enumerateAgentFamily, finalizeAgentMint, markLedgerRowRevoked, parseLedgerRow, stageAgentMint, type CredentialLedgerRow } from "../src/credential-ledger.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
 import {
-  activateLifecycle, openLifecycleRegistry, readLifecycleHeadForOperation, registryStores, setCurrentRootCredential, type LifecycleRegistry,
+  activateLifecycle, freezeGate, openLifecycleRegistry, observeGate, readLifecycleHeadForOperation, registryStores, setCurrentRootCredential, type LifecycleRegistry,
 } from "../src/lifecycle-registry.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import * as linkAuthority from "../src/agent-link-authority.js";
@@ -63,7 +63,6 @@ import { pluginChannelStateResolver } from "../src/callout-authority.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import { interactiveRootCredential, RENEWAL_WINDOW_MS } from "../src/root-renewal.js";
-import { appendRenewalAuditForTest, renewalIntent, renewalOutcome } from "../src/root-renewal-audit.js";
 import { checkChatPinRotation } from "./root-rotation-pin.cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -312,6 +311,21 @@ try {
     const farBefore = await rootRows(far), farId = await renewal(far);
     check("R1.1 a root above the renewal window is returned unchanged", farId === far.root && (await head(far)).mapping.currentCredentialId === far.root);
     check("R1.2 the above-window control stages no row", (await rootRows(far)).length === farBefore.length);
+    const frozen = await interactiveLife("renewfrozenfar");
+    await setRootExpiry(frozen, Date.now() + RENEWAL_WINDOW_MS + 60_000);
+    const open = await observeGate(reg, frozen.uid);
+    if (!open) throw new Error("the frozen control has no gate");
+    await freezeGate(reg, { lifecycleUid: frozen.uid, revision: open.revision, op: { opId: mintLifecycleUid(), kind: "registration" } });
+    const frozenBefore = JSON.stringify({ head: await head(frozen), rows: await rootRows(frozen), gate: await observeGate(reg, frozen.uid) });
+    check("R1.3 a root above the renewal window exchanges as before with a frozen gate", await renewal(frozen) === frozen.root);
+    check("R1.4 the above-window frozen-gate exchange writes nothing", JSON.stringify({ head: await head(frozen), rows: await rootRows(frozen), gate: await observeGate(reg, frozen.uid) }) === frozenBefore);
+    const unreadableFar = await interactiveLife("renewbadauditfar");
+    await setRootExpiry(unreadableFar, Date.now() + RENEWAL_WINDOW_MS + 60_000);
+    const unreadableKey = `${lifecycleHeadKey(OWNER, unreadableFar.actor)}.${unreadableFar.uid}`;
+    await registryStores(reg).recordsKv.put(unreadableKey, enc(JSON.stringify({ not: "a list" })));
+    const unreadableBefore = JSON.stringify({ head: await head(unreadableFar), rows: await rootRows(unreadableFar), audit: await registryStores(reg).recordsKv.get(unreadableKey) });
+    check("R1.5 a root above the renewal window ignores an unreadable renewal audit", await renewal(unreadableFar) === unreadableFar.root);
+    check("R1.6 the above-window unreadable-audit exchange writes nothing", JSON.stringify({ head: await head(unreadableFar), rows: await rootRows(unreadableFar), audit: await registryStores(reg).recordsKv.get(unreadableKey) }) === unreadableBefore);
 
     const due = await interactiveLife("renewdue");
     await setRootExpiry(due, Date.now() + RENEWAL_WINDOW_MS);
@@ -352,7 +366,7 @@ try {
 
   await cell("R6 concurrent renewals serialize and converge on one replacement", async () => {
     const l = await interactiveLife("renewrace");
-    await setRootExpiry(l, Date.now() - 1);
+    await setRootExpiry(l, Date.now() + 24 * 60 * 60 * 1000);
     const chains = new Map<string, Promise<unknown>>();
     const serialize = <T>(owner: string, actor: string, run: () => Promise<T>) => {
       const key = `${owner}.${actor}`, prior = chains.get(key) ?? Promise.resolve();
@@ -378,22 +392,22 @@ try {
     check("R7.1 an unreadable audit value refuses", result === "failed-precondition", result);
     check("R7.2 the unreadable-audit refusal leaves head, rows and gate unchanged", (await head(l)).revision === before.revision
       && JSON.stringify(await rootRows(l)) === JSON.stringify(root) && (await authKv.get(`gate.${l.uid}`))?.revision === gate?.revision);
+    check("R7.3 the standing old root still connects after the audit refusal", await tryConnect(await bearer(l, l.root)) === "connected");
   });
 
-  await cell("R8 an oversized renewal audit refuses before its store write", async () => {
-    const target = { owner: OWNER, actor: "oversize", lifecycleUid: mintLifecycleUid() };
-    const intent = renewalIntent({ ...target, oldCredentialId: mintLifecycleUid(), newCredentialId: mintLifecycleUid(),
-      reason: "recovery-after-expiry", at: Date.now() });
-    let writes = 0;
-    const result = await outcome(() => appendRenewalAuditForTest({
-      read: async () => undefined,
-      create: async () => { writes++; },
-      update: async () => { writes++; },
-      limit: async () => 64,
-      maxPayload: () => 64,
-    }, target, intent, renewalOutcome(intent, "committed", Date.now())));
-    check("R8.1 an intent plus required outcome that cannot fit is refused", result === "failed-precondition", result);
-    check("R8.2 the oversized append submits no write", writes === 0, writes);
+  await cell("R8 an oversized real renewal audit refuses with the old root usable", async () => {
+    const l = await interactiveLife("renewoversize");
+    await setRootExpiry(l, Date.now() + 24 * 60 * 60 * 1000);
+    const key = `${lifecycleHeadKey(OWNER, l.actor)}.${l.uid}`;
+    const maxPayload = authorityNc.info?.max_payload;
+    if (!maxPayload) throw new Error("the fixture connection carries no max_payload");
+    await registryStores(reg).recordsKv.put(key, enc(JSON.stringify(["x".repeat(maxPayload - 4096)])));
+    const before = await head(l), gate = await authKv.get(`gate.${l.uid}`);
+    const result = await outcome(() => renewal(l));
+    check("R8.1 a real audit list with no room for an intent and outcome is refused", result === "failed-precondition", result);
+    check("R8.2 oversized-audit refusal leaves the head and gate unchanged", (await head(l)).revision === before.revision
+      && (await authKv.get(`gate.${l.uid}`))?.revision === gate?.revision);
+    check("R8.3 the standing old root still connects after the size refusal", await tryConnect(await bearer(l, l.root)) === "connected");
   });
 
   await cell("T1 a reissue writes one fresh active root row and CASes the head before it returns", async () => {

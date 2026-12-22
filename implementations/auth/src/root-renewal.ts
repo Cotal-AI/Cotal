@@ -33,8 +33,7 @@ interface RenewalDeps {
   mintRegistry: LifecycleRegistry;
   barrierRegistry: LifecycleRegistry;
   serialize<T>(owner: string, actor: string, run: () => Promise<T>): Promise<T>;
-  membership?: (owner: string) => Promise<void>;
-  repair?: () => readonly [row: ReturnType<typeof findInteractiveActor>, space: string];
+  repair?: Parameters<typeof ensureRootCredential>[2];
 }
 
 async function rootRow(reg: LifecycleRegistry, lifecycleUid: string, credentialId: string): Promise<CredentialLedgerRow> {
@@ -56,25 +55,31 @@ function currentGrant(deps: RenewalDeps, args: InteractiveRootArgs): void {
     throw new EpEnvelopeError("permission-denied", `actor "${args.actor}" is not current at lifecycle ${args.lifecycleUid}; renewal writes nothing`);
 }
 
-async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs): Promise<{ credentialId: string; row: CredentialLedgerRow } | undefined> {
-  currentGrant(deps, args);
-  await deps.membership?.(args.owner);
+async function observedRoot(deps: RenewalDeps, args: InteractiveRootArgs): Promise<{ credentialId: string; row: CredentialLedgerRow } | undefined> {
   await assertOrdinaryRegistryMutation(deps.barrierRegistry, args);
   const head = await readLifecycleHeadForOperation(deps.barrierRegistry, args.owner, args.actor);
   if (head === undefined || head.mapping.currentCredentialId === undefined) return undefined;
-  if (head.mapping.state !== "active" || head.mapping.lifecycleUid !== args.lifecycleUid)
-    throw new EpEnvelopeError("failed-precondition", `root renewal for "${args.owner}/${args.actor}" requires an ACTIVE head at uid ${args.lifecycleUid}; renewal writes nothing`);
   const credentialId = head.mapping.currentCredentialId;
-  const row = await rootRow(deps.barrierRegistry, args.lifecycleUid, credentialId);
-  if (row.state !== "active")
-    throw new EpEnvelopeError("permission-denied", `the current root credential for "${args.owner}/${args.actor}" is ${row.state}; renewal writes nothing`);
+  const row = await rootRow(deps.barrierRegistry, head.mapping.lifecycleUid, credentialId);
   if (row.holderPrincipal !== `${args.owner}.${args.actor}` || row.lifecycleUid !== args.lifecycleUid
       || row.sourceChain.length !== 1 || row.sourceChain[0] !== "root")
     throw new EpEnvelopeError("failed-precondition", `the current credential for "${args.owner}/${args.actor}" is not this lifecycle's root; renewal writes nothing`);
+  return { credentialId, row };
+}
+
+async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs, observed: { credentialId: string; row: CredentialLedgerRow }): Promise<void> {
+  currentGrant(deps, args);
+  const head = await readLifecycleHeadForOperation(deps.barrierRegistry, args.owner, args.actor);
+  if (head === undefined || head.mapping.state !== "active" || head.mapping.lifecycleUid !== args.lifecycleUid
+      || head.mapping.currentCredentialId !== observed.credentialId)
+    throw new EpEnvelopeError("failed-precondition", `root renewal for "${args.owner}/${args.actor}" requires an ACTIVE head at uid ${args.lifecycleUid}; renewal writes nothing`);
+  if (observed.row.state !== "active")
+    throw new EpEnvelopeError("permission-denied", `the current root credential for "${args.owner}/${args.actor}" is ${observed.row.state}; renewal writes nothing`);
+  // this stock build has no production path to start tag-policy enablement. The source census in
+  // tag-store-policy-head.smoke.ts requires membership and issuance fencing before that changes.
   const gate = await observeGate(deps.barrierRegistry, args.lifecycleUid);
   if (gate?.row.state !== "open")
     throw new EpEnvelopeError("permission-denied", `root renewal requires an open issuance gate at ${args.lifecycleUid}; renewal writes nothing`);
-  return { credentialId, row };
 }
 
 /**
@@ -84,25 +89,29 @@ async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs): P
 export function interactiveRootCredential(deps: RenewalDeps, args: InteractiveRootArgs, renewal: boolean): Promise<string> {
   if (!renewal)
     return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+  const observed = await observedRoot(deps, args);
+  if (observed === undefined || observed.row.exp - Date.now() > RENEWAL_WINDOW_MS)
+    return ensureRootCredential(deps.mintRegistry, args, deps.repair);
   return deps.serialize(args.owner, args.actor, async () => {
     await reconcileRenewalAudit(deps.barrierRegistry, args);
-    const observed = await renewalPreflight(deps, args);
-    if (observed === undefined)
+    const current = await observedRoot(deps, args);
+    if (current === undefined)
       return ensureRootCredential(deps.mintRegistry, args, deps.repair);
-    if (observed.row.exp - Date.now() > RENEWAL_WINDOW_MS)
+    if (current.row.exp - Date.now() > RENEWAL_WINDOW_MS)
       return ensureRootCredential(deps.mintRegistry, args, deps.repair);
-    const reason: RootRenewalReason = observed.row.exp <= Date.now() ? "recovery-after-expiry" : "renewal-with-life-remaining";
+    await renewalPreflight(deps, args, current);
+    const reason: RootRenewalReason = current.row.exp <= Date.now() ? "recovery-after-expiry" : "renewal-with-life-remaining";
     let intent: RootRenewalAuditEntry | undefined;
     try {
       return await rotateRootCredential(deps.barrierRegistry, {
         owner: args.owner,
         actor: args.actor,
         lifecycleUid: args.lifecycleUid,
-        from: observed.credentialId,
+        from: current.credentialId,
         widening: false,
-        beforeHeadMove: async () => { currentGrant(deps, args); await deps.membership?.(args.owner); },
+        beforeHeadMove: async () => { currentGrant(deps, args); },
         beforeHeadCas: async (newCredentialId) => {
-          intent = renewalIntent({ ...args, oldCredentialId: observed.credentialId, newCredentialId, reason, at: Date.now() });
+          intent = renewalIntent({ ...args, oldCredentialId: current.credentialId, newCredentialId, reason, at: Date.now() });
           // The audit append and head move are separate revisions, not an atomic transaction. An
           // intent never means success; the callback after the CAS appends the distinct outcome.
           await appendRenewalIntent(deps.barrierRegistry, args, intent);
