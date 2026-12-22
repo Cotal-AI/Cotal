@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 66. 49 commands.
+Cluster `ai.cotal.manager`, revision 67. 51 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -48,6 +48,8 @@ Cluster `ai.cotal.manager`, revision 66. 49 commands.
 | [`input`](#manager-input)                                 | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`interrupt`](#manager-interrupt)                         | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`turn`](#manager-turn)                                   | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`admit-turn`](#manager-admit-turn)                       | `manager.lifecycle`     | ephemeral | owner        |
+| [`release-turn`](#manager-release-turn)                   | `manager.lifecycle`     | ephemeral | owner        |
 | [`turn-participate`](#manager-turn-participate)           | `manager.self`          | ephemeral | self         |
 | [`turn-pending`](#manager-turn-pending)                   | `manager.self`          | ephemeral | self         |
 | [`turn-yield`](#manager-turn-yield)                       | `manager.self`          | ephemeral | self         |
@@ -2608,6 +2610,321 @@ Output schema:
           "minimum": 0
         }
       }
+    }
+  }
+}
+```
+
+### manager admit-turn
+
+Registered declaration:
+
+```json
+{
+  "name": "admit-turn",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:7a471cb275082f649c531c5df30c0a9ecd1f4c1505eb6c9ed2b25406a0449139",
+  "outputDigest": "sha256:f6d1e6aa84810857321db9c6cbb3d25ad687139864b20c3923a9f31d7a0bc1a5"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "requestId",
+    "text",
+    "attempts"
+  ],
+  "properties": {
+    "requestId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16,64}$"
+    },
+    "text": {
+      "type": "string",
+      "maxLength": 262144
+    },
+    "images": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mimeType",
+          "data"
+        ],
+        "properties": {
+          "mimeType": {
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/gif",
+              "image/webp"
+            ]
+          },
+          "data": {
+            "type": "string",
+            "minLength": 4,
+            "pattern": "^[A-Za-z0-9+/]+={0,2}$"
+          }
+        }
+      }
+    },
+    "attempts": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{22}$"
+      }
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "statements"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z2-7]{26}$"
+    },
+    "statements": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "v",
+          "type",
+          "attemptId",
+          "space",
+          "from",
+          "to",
+          "runtimeId",
+          "turnId",
+          "host",
+          "turnDigest",
+          "ts",
+          "signer",
+          "sig"
+        ],
+        "properties": {
+          "v": {
+            "const": 1
+          },
+          "attemptId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{22}$"
+          },
+          "space": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "from": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "owner",
+              "actor",
+              "lifecycleUid"
+            ],
+            "properties": {
+              "owner": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_]+$"
+              },
+              "actor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_]+$"
+              },
+              "lifecycleUid": {
+                "type": "string",
+                "pattern": "^[a-z0-9]{26,32}$"
+              }
+            }
+          },
+          "to": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "owner",
+              "actor",
+              "lifecycleUid"
+            ],
+            "properties": {
+              "owner": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_]+$"
+              },
+              "actor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_]+$"
+              },
+              "lifecycleUid": {
+                "type": "string",
+                "pattern": "^[a-z0-9]{26,32}$"
+              }
+            }
+          },
+          "ts": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "signer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "keyId"
+            ],
+            "properties": {
+              "keyId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_-]+$"
+              }
+            }
+          },
+          "sig": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{86}$"
+          },
+          "type": {
+            "const": "turn-admit"
+          },
+          "runtimeId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9_.:-]+$"
+          },
+          "turnId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[A-Za-z0-9_.:-]+$"
+          },
+          "host": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "instanceId",
+              "epoch"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[A-Za-z0-9_.:-]+$"
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[A-Za-z0-9_.:-]+$"
+              },
+              "epoch": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            }
+          },
+          "turnDigest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### manager release-turn
+
+Registered declaration:
+
+```json
+{
+  "name": "release-turn",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:ee014c0310ecd36438bac2bb9fa834a4cb5e9e6016dfbb18bd66e93d521168b2",
+  "outputDigest": "sha256:bb07c000ec3e9bcc83704aa3223975807f3166f54419c9740547ce655d976c60"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "requestId"
+  ],
+  "properties": {
+    "requestId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16,64}$"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z2-7]{26}$"
     }
   }
 }
