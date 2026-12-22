@@ -174,8 +174,8 @@
  *      timed out with no exit code, and `last line` is in the tail. The control is the same login with a holder in its own
  *      session, `setsid sh -c 'trap "touch <exited>" EXIT; sleep 5' &`, that keeps the output open. The kill does not reach
  *      the holder; the login's exit is seen, and the run settles one second after it: at least 1,000 ms and less than
- *      2,000 ms after the moment the cell sees the login reaped, timed out, and the holder's trap file does not yet exist at
- *      the settle. The settle times are printed as notes. COUNT
+ *      2,500 ms after the run starts, since the limit is 100 ms and the second starts only after the kill, timed out, and
+ *      the holder's trap file does not yet exist at the settle. The settle times are printed as notes. COUNT
  *      `grace_only_when_held settled_under_grace=1 timed_out=1 code=null last_in_tail=1 control_settled_after_grace=1 control_timed_out=1 control_holder_running_at_settle=1`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
