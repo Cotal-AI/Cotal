@@ -135,7 +135,6 @@ try {
     } };
   };
   let endpointRevoked = false, endpointRecheckCalls = 0;
-  let probeNowSeconds: number | undefined;
   const resolveEndpointCaller: typeof plane.resolveEndpointCaller = async (token) => {
     const resolved = await plane!.resolveEndpointCaller(token);
     return { ...resolved, recheck: async () => {
@@ -151,7 +150,6 @@ try {
     authorizeActor: plane.authorizeConnect,
     permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), async () => {}, plane.verifySession,
       plane.issueUserCaller, resolveEndpointCaller, issueListing, plane.resolvePluginChannelState),
-    probeNowSeconds: () => probeNowSeconds ?? Math.floor(Date.now() / 1000),
     log: (line: string) => { logs.push(line); },
   };
   let threw = "";
@@ -432,12 +430,13 @@ try {
   const expiryRace = await grant("expiry_race"), expiryBearer = await issuer.issue({ owner: OWNER, space, actor: "expiry_race", scope: ["spawn"],
     lifecycleUid: expiryRace.uid, credentialId: expiryRace.credid, ttlSec: 2 });
   const expiryToken = await validateUserToken(expiryBearer, { key: issuer.localKeySet(), issuer: ISS, audience: space });
-  afterListingFinalize = async () => { probeNowSeconds = expiryToken.exp; };
+  await wait(Math.max(0, expiryToken.exp * 1000 - Date.now() - 900));
+  afterListingFinalize = async () => { await wait(Math.max(0, expiryToken.exp * 1000 - Date.now() + 25)); };
   const expiredDuringCommit = await attemptMint(expiryBearer);
   console.log(`  C2 expiry during deferred commit: ${expiredDuringCommit.status}`);
   check("C2 expiry during the deferred commit refuses the connection", expiredDuringCommit.status === "denied"
     && expiredDuringCommit.reason.includes("authority expired before response release"), expiredDuringCommit);
-  afterListingFinalize = undefined; probeNowSeconds = undefined;
+  afterListingFinalize = undefined;
 
   await setRouting(6, false);
   const labelRace = await grant("label_race", ["spawn", "tags"]);
