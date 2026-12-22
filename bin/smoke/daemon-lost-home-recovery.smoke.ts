@@ -210,7 +210,8 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, watch, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -218,7 +219,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
-import { listedAsFound, renderRecoveredLinuxUnit } from "../daemon/install-service-node.js";
+import { acquireLock, inspectLock } from "@cotal-ai/core";
+import { hardenHomeAsRead, listedAsFound, readHomeAsFound, renderRecoveredLinuxUnit } from "../daemon/install-service-node.js";
+import { refreshedDaemonPath } from "../daemon/install.js";
+import { sourceEditFile } from "../daemon/install-source-edit.js";
 
 if (process.platform !== "linux") skipSuite("daemon lost-home recovery requires Linux");
 const root = mkdtempSync(join(tmpdir(), "lost-home-"));
@@ -233,7 +237,7 @@ const args = (op: string) => [cli, "daemon", op, "--daemon-home", home];
 function call(op: string, ...flags: string[]) {
   const child = spawnSync(process.execPath, [...args(op), "--json", ...flags], { env, cwd: root, encoding: "utf8", timeout: 20_000 });
   assert.ok(child.stdout, child.stderr || child.error?.message);
-  return JSON.parse(child.stdout) as { result?: { state?: string; recovered?: boolean; pid?: number; startedAt?: string }; error?: { code: string; message?: string; cause?: { code: string } } };
+  return JSON.parse(child.stdout) as { result?: { state?: string; recovered?: boolean; pid?: number; startedAt?: string }; error?: { code: string; message?: string; remedy?: string; cause?: { code: string } } };
 }
 
 function desktop(request: Record<string, unknown>) {
@@ -311,12 +315,13 @@ try {
     assert.ok(existsSync(receipt));
   }
   /** A child that takes service-repair.lock through the shipped acquireLock and keeps it until its stdin ends. */
-  const holdLock = async () => {
+  const holdLock = async (path?: string) => {
     const holder = spawn(process.execPath, ["--input-type=module", "-e", `import { acquireLock } from "@cotal-ai/core";
-const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); process.stdin.resume(); process.stdin.on("end", () => { held.release(); process.exit(0); });`, lockPath],
+const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); process.stdin.resume(); process.stdin.on("end", () => { held.release(); process.exit(0); });`, path ?? lockPath],
       { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["pipe", "pipe", "inherit"] });
     await new Promise<void>((resolve, reject) => { holder.stdout!.once("data", () => resolve()); holder.once("exit", code => reject(new Error(`the lock holder exited ${code}`))); });
-    return { pid: holder.pid!, release: async () => { holder.stdin!.end(); await once(holder, "exit"); } };
+    return { pid: holder.pid!, release: async () => { holder.stdin!.end(); await once(holder, "exit"); },
+      kill: async () => { holder.kill("SIGKILL"); await once(holder, "exit"); } };
   };
   // The home's lock entry: the dry run and the real install side by side, the same outcome from each.
   const lockPath = join(home, "service-repair.lock");
@@ -446,7 +451,7 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
   // After the check above, which covers every recovery before it: the default install this cell begins with is a fresh install,
   // which reloads, enables and starts its own unit.
   // The default daemon home, with calls that pass no --daemon-home: an emptied home at 0755 recovers in both, and the real
-  // install's create leaves it 0700. Its control holds one unrelated file: both refuse.
+  // install's hardening leaves it 0700. Its control holds one unrelated file: both refuse.
   {
     const defaultHome = join(env.COTAL_HOME, "daemon");
     const defaultReceipt = join(defaultHome, "service-unit.json");
@@ -492,38 +497,53 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
       }
       assert.equal(existsSync(defaultReceipt), false, "a default home at 0755 holding kept.txt: the receipt stays absent");
       assert.equal(keptAfterDry, "755", "the dry run leaves the mode");
-      assert.equal(modeOf(defaultHome), "700", "the real install's create leaves the home 0700");
-      // A home its owner cannot list as found, at 0100 and 0300: both refuse; the 0755 row above is their control.
+      assert.equal(modeOf(defaultHome), "700", "the real install's hardening leaves the home 0700");
+      // A home its owner cannot list as found: both paths give the same refusal, with its remedy, and leave the mode. The
+      // 0755 row above and the 0500 row below are their controls.
       const atMode = (mode: number) => {
         rmSync(defaultHome, { recursive: true, force: true });
         mkdirSync(defaultHome, { mode: 0o700 });
         chmodSync(defaultHome, mode);
       };
-      for (const mode of [0o100, 0o300]) {
-        const name = mode.toString(8).padStart(4, "0");
+      const unlistable = (mode: string) => `CONFLICT: ${defaultHome} has mode ${mode} and this account can't list it; nothing was changed | remedy: run \`chmod 700 ${defaultHome}\`, then rerun`;
+      const refusal = (r: ReturnType<typeof call>) => r.result?.recovered === true ? "recovered"
+        : `${r.error?.code}: ${r.error?.message}${r.error?.remedy === undefined ? "" : ` | remedy: ${r.error.remedy}`}`;
+      const receiptNow = () => existsSync(defaultReceipt) ? "written" : "absent";
+      for (const [mode, name, shown] of [[0o100, "0100", "100"], [0o300, "0300", "300"], [0o000, "000", "0"]] as const) {
         atMode(mode);
         const dry = callDefault("install", "--dry-run");
         const afterDry = modeOf(defaultHome);
         const real = callDefault("install");
-        console.log(`  ROW an empty default home at ${name} | dry run: ${said(dry)} | real install: ${said(real)} | receipt: ${existsSync(defaultReceipt) ? "written" : "absent"} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`);
-        for (const [which, answer] of [["dry run", dry], ["real install", real]] as const) {
-          assert.equal(answer.error?.code, "CONFLICT", `an empty default home at ${name}, ${which}: ${JSON.stringify(answer)}`);
-          assert.equal(answer.error?.message, conflict, `an empty default home at ${name}, ${which}`);
-        }
-        assert.equal(existsSync(defaultReceipt), false, `an empty default home at ${name}: the receipt stays absent`);
-        assert.equal(afterDry, mode.toString(8), `an empty default home at ${name}: the dry run leaves the mode`);
-        assert.equal(modeOf(defaultHome), "700", `an empty default home at ${name}: the real install's create leaves the home 0700`);
+        const line = `ROW an empty default home at ${name} | dry run: ${refusal(dry)} | real install: ${refusal(real)} | receipt: ${receiptNow()} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`;
+        console.log(`  ${line}`);
+        const four = mode.toString(8).padStart(4, "0");
+        assert.equal(line, `ROW an empty default home at ${name} | dry run: ${unlistable(four)} | real install: ${unlistable(four)} | receipt: absent | mode after the dry run: ${shown} | mode after the real install: ${shown}`);
+        chmodSync(defaultHome, 0o700);
       }
-      // Observed on unchanged code and kept: at 000 neither path reaches its plan, and they refuse with different codes.
+      // A home that is not lost and that its owner cannot list: its Node retained, its receipt removed, at 0300.
       {
-        atMode(0o000);
+        rmSync(defaultHome, { recursive: true, force: true });
+        assert.equal(callDefault("install").result?.recovered, true, "the default home is recovered before the row");
+        assert.ok(readdirSync(join(defaultHome, "service-node")).length > 0, "the recovered home holds its Node");
+        rmSync(defaultReceipt);
+        chmodSync(defaultHome, 0o300);
         const dry = callDefault("install", "--dry-run");
         const afterDry = modeOf(defaultHome);
         const real = callDefault("install");
-        const line = `ROW an empty default home at 000 | dry run: ${said(dry)} | real install: ${said(real)} | receipt: ${existsSync(defaultReceipt) ? "written" : "absent"} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`;
+        const line = `ROW a default home holding its Node at 0300 | dry run: ${refusal(dry)} | real install: ${refusal(real)} | receipt: ${receiptNow()} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`;
         console.log(`  ${line}`);
-        assert.equal(line, `ROW an empty default home at 000 | dry run: CONFLICT: Cotal couldn't read its background service record. | real install: PERMISSION_DENIED: ${defaultHome} cannot be read by this account (EACCES), so ${defaultReceipt.replace("service-unit.json", "service-source-edit.json")} was not read | receipt: absent | mode after the dry run: 0 | mode after the real install: 0`);
         chmodSync(defaultHome, 0o700);
+        assert.equal(line, `ROW a default home holding its Node at 0300 | dry run: ${unlistable("0300")} | real install: ${unlistable("0300")} | receipt: absent | mode after the dry run: 300 | mode after the real install: 300`);
+      }
+      // The positive: an empty home at 0500, which its owner can list, is hardened through its descriptor and recovered.
+      {
+        atMode(0o500);
+        const dry = callDefault("install", "--dry-run");
+        const afterDry = modeOf(defaultHome);
+        const real = callDefault("install");
+        const line = `ROW an empty default home at 0500 | dry run: ${refusal(dry)} | real install: ${refusal(real)} | receipt: ${receiptNow()} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`;
+        console.log(`  ${line}`);
+        assert.equal(line, "ROW an empty default home at 0500 | dry run: recovered | real install: recovered | receipt: written | mode after the dry run: 500 | mode after the real install: 700");
       }
       // The dry run's catch consults the classifier and acts on it: the exported renderRecoveredLinuxUnit on the empty default
       // home, its Node gone, at 0100 and at its control 0755; only the mode differs.
@@ -560,6 +580,139 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
         rmSync(probe);
         console.log(`  CLASSIFY 0755: ${listable} | 0100: ${unlistable} | missing: ${missing} | file: ${file}`);
         assert.deepEqual([listable, unlistable, missing, file], ["listable", "not-listable", "absent", "throws ENOTDIR"]);
+      }
+      // The real install's two steps, driven directly: a swap between the read and the hardening is refused with the swapped-in
+      // folder unchanged, and the controls are hardened, refused at the read, or created.
+      {
+        const probe = join(root, "harden"), aside = join(root, "harden-aside"), target = join(root, "harden-target");
+        const at = (mode: number) => { rmSync(probe, { recursive: true, force: true }); mkdirSync(probe); chmodSync(probe, mode); };
+        const outcome = (run: () => unknown) => {
+          try { run(); return "returned"; }
+          catch (error) { return (error as { code?: string }).code === "CONFLICT" ? "refused" : `throws ${(error as { code?: string }).code}`; }
+        };
+        at(0o755);
+        const readDir = readHomeAsFound(probe);
+        renameSync(probe, aside);
+        mkdirSync(probe);
+        chmodSync(probe, 0o755);
+        const swappedDir = outcome(() => hardenHomeAsRead(probe, readDir));
+        console.log(`  HARDEN swapped directory: ${swappedDir} | its mode: ${modeOf(probe)}`);
+        assert.equal(`${swappedDir} | ${modeOf(probe)}`, "refused | 755", "a directory swapped in after the read is refused, and its mode is unchanged");
+        rmSync(aside, { recursive: true });
+        at(0o755);
+        const readLink = readHomeAsFound(probe);
+        rmSync(probe, { recursive: true });
+        mkdirSync(target);
+        chmodSync(target, 0o755);
+        symlinkSync(target, probe);
+        const swappedLink = outcome(() => hardenHomeAsRead(probe, readLink));
+        console.log(`  HARDEN swapped symlink: ${swappedLink} | its target's mode: ${modeOf(target)}`);
+        assert.equal(`${swappedLink} | ${modeOf(target)}`, "refused | 755", "a symlink swapped in after the read is refused, and its target's mode is unchanged");
+        rmSync(probe);
+        rmSync(target, { recursive: true });
+        at(0o755);
+        hardenHomeAsRead(probe, readHomeAsFound(probe));
+        const open755 = modeOf(probe);
+        at(0o500);
+        const before500 = lstatSync(probe, { bigint: true });
+        hardenHomeAsRead(probe, readHomeAsFound(probe));
+        const after500 = lstatSync(probe, { bigint: true });
+        const same500 = after500.dev === before500.dev && after500.ino === before500.ino ? "same folder" : "another folder";
+        const open500 = modeOf(probe);
+        at(0o100);
+        const refused100 = outcome(() => readHomeAsFound(probe));
+        const mode100 = modeOf(probe);
+        chmodSync(probe, 0o700);
+        rmSync(probe, { recursive: true });
+        hardenHomeAsRead(probe, readHomeAsFound(probe));
+        const created = modeOf(probe);
+        rmSync(probe, { recursive: true });
+        const controls = `HARDEN 0755: hardened to ${open755} | 0500: hardened to ${open500}, ${same500} | 0100: ${refused100}, mode ${mode100} | missing: created at ${created}`;
+        console.log(`  ${controls}`);
+        assert.equal(controls, "HARDEN 0755: hardened to 700 | 0500: hardened to 700, same folder | 0100: refused, mode 100 | missing: created at 700");
+        const previous = process.umask(0o277);
+        let underUmask = "unset";
+        try { hardenHomeAsRead(probe, readHomeAsFound(probe)); underUmask = modeOf(probe); }
+        finally { process.umask(previous); }
+        rmSync(probe, { recursive: true });
+        console.log(`  HARDEN missing under umask 0277: created at ${underUmask}`);
+        assert.equal(underUmask, "700", "a home created under a 0277 umask still ends at 0700");
+      }
+      // The decision compares the identity again: a held read naming another folder is not lost; naming this one, it is.
+      {
+        const unitPath = join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName);
+        const unit = { rendered: "the unit" };
+        atMode(0o700);
+        const held = acquireLock(join(defaultHome, "service-repair.lock"));
+        try {
+          const identity = (path: string) => { const st = lstatSync(path, { bigint: true }); return { dev: st.dev, ino: st.ino }; };
+          const direct = (path: string) => {
+            try { return renderRecoveredLinuxUnit(defaultHome, unitPath, () => unit, { held, identity: identity(path) }) === unit ? "returns the unit" : "returns something else"; }
+            catch (error) { return `throws ${String((error as NodeJS.ErrnoException).code)}`; }
+          };
+          const other = direct(root), own = direct(defaultHome);
+          console.log(`  HELD read naming another folder ${other} | naming this folder ${own}`);
+          assert.equal(other, "throws ENOENT", "a held read naming another folder is not lost, and the missing Node is rethrown");
+          assert.equal(own, "returns the unit", "a held read naming this folder, its single entry the held lock, is lost");
+        } finally { held.release(); }
+      }
+      // The exported planInstall plans as the dry run does, whatever else it is passed: a fake held read naming a live
+      // holder's nonce is refused, and the same folder with a stale lock recovers.
+      {
+        atMode(0o700);
+        const defaultLock = join(defaultHome, "service-repair.lock");
+        const plan = () => {
+          const child = spawnSync(process.execPath, ["--input-type=module", "-e", `import { lstatSync } from "node:fs";
+import { inspectLock } from "@cotal-ai/core";
+import { planInstall } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)};
+import { daemonPaths } from ${JSON.stringify(new URL("../dist/daemon/endpoint.js", import.meta.url).href)};
+const paths = daemonPaths();
+const lock = inspectLock(process.argv[1]);
+const st = lstatSync(paths.state, { bigint: true });
+const fake = { held: { nonce: lock.state === "active" ? lock.owner.nonce : "none", release() {} }, listable: true, identity: { dev: st.dev, ino: st.ino } };
+try { const p = planInstall(paths, undefined, fake); process.stdout.write(JSON.stringify({ recovered: p.recovered === true })); }
+catch (error) { process.stdout.write(JSON.stringify({ code: error.code, message: error.message })); }`, defaultLock],
+            { env, cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", timeout: 20_000 });
+          assert.ok(child.stdout, child.stderr);
+          const answer = JSON.parse(child.stdout) as { recovered?: boolean; code?: string; message?: string };
+          return answer.recovered ? "recovered" : `${answer.code}: ${answer.message}`;
+        };
+        const holder = await holdLock(defaultLock);
+        let live = "unset";
+        try { live = plan(); } finally { await holder.kill(); }
+        assert.deepEqual(readdirSync(defaultHome), ["service-repair.lock"], "the killed holder leaves its lock behind");
+        assert.equal(inspectLock(defaultLock).state, "stale", "the lock is stale once its holder is gone");
+        const stale = plan();
+        console.log(`  PLAN with a fake held read on a live lock: ${live} | on a stale lock: ${stale}`);
+        assert.equal(live, `CONFLICT: ${conflict}`, "a fake held read naming the live holder is ignored, and the plan refuses as the dry run does");
+        assert.equal(stale, "recovered", "the same folder with a stale lock is recovered");
+      }
+      // An unfinished service change in a home its owner cannot list is refused before it resumes, with nothing changed;
+      // after chmod 700 a rerun resumes and completes it.
+      {
+        rmSync(defaultHome, { recursive: true, force: true });
+        assert.equal(callDefault("install").result?.recovered, true, "the default home is recovered before the row");
+        const recorded = JSON.parse(readFileSync(defaultReceipt, "utf8")) as { unitPath: string };
+        const previousSource = readFileSync(recorded.unitPath, "utf8");
+        const nextSource = refreshedDaemonPath("systemd-user", previousSource, "/opt/cotal-lost-home/bin:/usr/bin:/bin")!;
+        assert.notEqual(nextSource, previousSource, "the change edits the unit's PATH");
+        const editFile = sourceEditFile(defaultHome);
+        writeFileSync(editFile, JSON.stringify({ v: 1, receipt: recorded, previousSource, nextSource }), { mode: 0o600 });
+        writeFileSync(recorded.unitPath, nextSource);
+        const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+        const files = () => [editFile, defaultReceipt, recorded.unitPath].map(file => digest(readFileSync(file))).join(" ");
+        const before = files();
+        chmodSync(defaultHome, 0o100);
+        const real = callDefault("install");
+        const modeAfter = modeOf(defaultHome);
+        chmodSync(defaultHome, 0o700);
+        const unchanged = files() === before ? "unchanged" : "changed";
+        const rerun = callDefault("install");
+        const finished = JSON.parse(readFileSync(defaultReceipt, "utf8")) as { unitSha256: string };
+        const carried = finished.unitSha256 === digest(nextSource) && readFileSync(recorded.unitPath, "utf8") === nextSource ? "the change's new source" : "another source";
+        const line = `ROW a default home at 0100 with an unfinished service change | real install: ${refusal(real)} | change record, receipt and unit: ${unchanged} | mode after: ${modeAfter} | after chmod 700, the real install: ${rerun.result?.state ?? refusal(rerun)} | change record: ${existsSync(editFile) ? "present" : "gone"} | receipt and unit: ${carried}`;
+        console.log(`  ${line}`);
+        assert.equal(line, `ROW a default home at 0100 with an unfinished service change | real install: ${unlistable("0100")} | change record, receipt and unit: unchanged | mode after: 100 | after chmod 700, the real install: installed | change record: gone | receipt and unit: the change's new source`);
       }
       const log = readFileSync(native.calls, "utf8");
       const installCalls = log.slice(atStart, afterInstall), recoveryCalls = log.slice(afterInstall);
