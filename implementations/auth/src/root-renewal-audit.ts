@@ -46,6 +46,17 @@ function parseList(value: unknown, key: string): unknown[] {
   return value;
 }
 
+function parseOwnIntent(value: unknown, target: Target): RootRenewalAuditEntry | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const row = value as Partial<RootRenewalAuditEntry>;
+  if (row.v !== 1 || row.kind !== "root-renewal" || row.phase !== "intent" || typeof row.correlationId !== "string"
+      || row.actingPrincipal !== `${target.owner}.${target.actor}` || row.owner !== target.owner || row.actor !== target.actor
+      || row.lifecycleUid !== target.lifecycleUid || typeof row.oldCredentialId !== "string" || typeof row.newCredentialId !== "string"
+      || (row.reason !== "renewal-with-life-remaining" && row.reason !== "recovery-after-expiry")
+      || typeof row.at !== "number" || !Number.isSafeInteger(row.at) || row.at < 0 || row.outcome !== undefined) return undefined;
+  return row as RootRenewalAuditEntry;
+}
+
 function fits(store: RenewalAuditStore, value: unknown, streamLimit: number): boolean {
   const brokerLimit = store.maxPayload();
   if (brokerLimit === undefined) return false;
@@ -117,10 +128,8 @@ function ownPending(value: unknown, target: Target): RootRenewalAuditEntry[] {
   }));
   return list.flatMap((entry): RootRenewalAuditEntry[] => {
     if (typeof entry !== "object" || entry === null) return [];
-    const row = entry as Partial<RootRenewalAuditEntry>;
-    return row.v === 1 && row.kind === "root-renewal" && row.phase === "intent" && row.owner === target.owner && row.actor === target.actor
-      && row.lifecycleUid === target.lifecycleUid && typeof row.correlationId === "string" && typeof row.newCredentialId === "string"
-      && !outcomes.has(row.correlationId) ? [row as RootRenewalAuditEntry] : [];
+    const row = parseOwnIntent(entry, target);
+    return row !== undefined && !outcomes.has(row.correlationId) ? [row] : [];
   });
 }
 

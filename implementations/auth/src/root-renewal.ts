@@ -66,6 +66,9 @@ async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs): P
   const row = await rootRow(deps.barrierRegistry, args.lifecycleUid, credentialId);
   if (row.state !== "active")
     throw new EpEnvelopeError("permission-denied", `the current root credential for "${args.owner}/${args.actor}" is ${row.state}; renewal writes nothing`);
+  if (row.holderPrincipal !== `${args.owner}.${args.actor}` || row.lifecycleUid !== args.lifecycleUid
+      || row.sourceChain.length !== 1 || row.sourceChain[0] !== "root")
+    throw new EpEnvelopeError("failed-precondition", `the current credential for "${args.owner}/${args.actor}" is not this lifecycle's root; renewal writes nothing`);
   const gate = await observeGate(deps.barrierRegistry, args.lifecycleUid);
   if (gate?.row.state !== "open")
     throw new EpEnvelopeError("permission-denied", `root renewal requires an open issuance gate at ${args.lifecycleUid}; renewal writes nothing`);
