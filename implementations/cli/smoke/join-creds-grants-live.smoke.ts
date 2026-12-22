@@ -19,7 +19,7 @@ import {
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
-import { agentSecretFilePaths, authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
+import { agentGrants, agentSecretFilePaths, authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
@@ -65,8 +65,8 @@ function check(name: string, condition: boolean, detail?: string) {
   console.log(`  ✓ ${name}`);
 }
 
-async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAuth>>, servers: string, space: string) {
-  const endpoint = "com.example.static-issuer", instanceId = mintLifecycleUid(), actor = "static_issuer_service";
+async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAuth>>, servers: string, space: string, endpoint = "com.example.static-issuer") {
+  const instanceId = mintLifecycleUid(), actor = "static_issuer_service";
   const executor = await mintCreds(auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: { endpoint, instanceId } });
   const nc = await connect({ servers, ...standaloneConnectOpts({ creds: executor, tls: false }) });
   const records = await openRecordsBucket(nc, space), epoch = 1;
@@ -104,15 +104,16 @@ async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAut
 async function delayedMintProvisionerRelay(upstream: string, delayMs: number) {
   const sockets = new Set<Socket>();
   const timers = new Set<ReturnType<typeof setTimeout>>();
-  let delayed = 0;
+  let armed = false, connections = 0, delayedConnections = 0;
   const server = createServer((client) => {
     const broker = tcpConnect(Number(new URL(upstream).port), "127.0.0.1");
     sockets.add(client); sockets.add(broker); broker.pipe(client);
-    let prefix = Buffer.alloc(0), target = false, classified = false, held: Buffer[] | undefined;
+    let prefix = Buffer.alloc(0), target = false, classified = false, delayed = false, held: Buffer[] | undefined;
     const forward = (data: Buffer) => {
-      if (!target) { broker.write(data); return; }
+      if (!target || !armed) { broker.write(data); return; }
       if (held) { held.push(Buffer.from(data)); return; }
-      delayed++; held = [Buffer.from(data)];
+      if (!delayed) { delayed = true; delayedConnections++; }
+      held = [Buffer.from(data)];
       const timer = setTimeout(() => {
         timers.delete(timer);
         for (const chunk of held ?? []) broker.write(chunk);
@@ -128,6 +129,7 @@ async function delayedMintProvisionerRelay(upstream: string, delayMs: number) {
         classified = true;
         const connectLine = prefix.subarray(0, end + 2), remainder = prefix.subarray(end + 2);
         target = /"name"\s*:\s*"cotal:mint-provisioner"/.test(connectLine.toString("utf8"));
+        if (target) connections++;
         broker.write(connectLine); prefix = Buffer.alloc(0);
         if (remainder.length) forward(remainder);
         return;
@@ -140,8 +142,38 @@ async function delayedMintProvisionerRelay(upstream: string, delayMs: number) {
   await new Promise<void>((ready, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", ready); });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("the delayed provisioner relay did not bind a TCP port");
-  return { server: `nats://127.0.0.1:${address.port}`, delayed: () => delayed, close: async () => {
+  return { server: `nats://127.0.0.1:${address.port}`, arm: () => { armed = true; }, connections: () => connections,
+    delayedConnections: () => delayedConnections, close: async () => {
     for (const timer of timers) clearTimeout(timer);
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((done) => server.close(() => done()));
+  } };
+}
+
+async function dropNamedConnectionRelay(upstream: string, name: string) {
+  const sockets = new Set<Socket>();
+  let dropped = 0;
+  const server = createServer((client) => {
+    const broker = tcpConnect(Number(new URL(upstream).port), "127.0.0.1");
+    sockets.add(client); sockets.add(broker); broker.pipe(client);
+    let prefix = Buffer.alloc(0), classified = false;
+    client.on("data", (data: Buffer) => {
+      if (classified) { broker.write(data); return; }
+      prefix = Buffer.concat([prefix, data]);
+      if (!prefix.includes("\r\n")) return;
+      classified = true;
+      if (new RegExp(`"name"\\s*:\\s*"cotal:${name}"`).test(prefix.toString("utf8"))) {
+        dropped++; client.resetAndDestroy(); broker.destroy(); return;
+      }
+      broker.write(prefix); prefix = Buffer.alloc(0);
+    });
+    const close = () => { client.destroy(); broker.destroy(); sockets.delete(client); sockets.delete(broker); };
+    client.on("error", close); broker.on("error", close); client.on("close", close); broker.on("close", close);
+  });
+  await new Promise<void>((ready, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", ready); });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("the named-connection relay did not bind a TCP port");
+  return { server: `nats://127.0.0.1:${address.port}`, dropped: () => dropped, close: async () => {
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((done) => server.close(() => done()));
   } };
@@ -227,6 +259,8 @@ try {
       const control = cli("auth", "mint", "expiry_control", "--space", space, "--provision", "--no-persona", "--out", controlFile, "--json");
       const controlCode = await control.exited;
       check("expiry control survives the same delayed provisioning", controlCode === 0 && existsSync(controlFile), control.output());
+      const beforeConnections = relay.connections();
+      relay.arm();
 
       const label = "expiry_race", standingFile = agentSecretFilePaths(project, space, label).creds;
       const standing = cli("auth", "mint", label, "--space", space, "--no-expiry", "--no-persona", "--json");
@@ -236,8 +270,11 @@ try {
       const raceCode = await race.exited;
       const after = readFileSync(standingFile);
       const disposition = after.equals(before) ? "standing-preserved" : (credsClaims(after.toString("utf8")).exp ?? Infinity) * 1000 <= Date.now() ? "expired-published" : "other";
-      check("expiry race has one classified publication outcome", relay.delayed() >= 2 && raceCode !== 0 && disposition !== "other", race.output());
-      console.log(`OBS static_issuer expiry_during_provisioning disposition=${disposition} exit=${raceCode} delayed_connections=${relay.delayed()}`);
+      check("expiry race refuses only for expiry and preserves the standing credential",
+        relay.connections() === beforeConnections + 1 && relay.delayedConnections() === 1 && raceCode === 1 && disposition === "standing-preserved"
+          && race.output().includes("USAGE_INVALID") && race.output().includes("expired before provisioning and publication could finish")
+          && !race.output().includes('"kind":"credential-minted"'), race.output());
+      console.log(`OBS static_issuer expiry_during_provisioning disposition=${disposition} exit=${raceCode} provisioner_connections=${relay.connections() - beforeConnections} delayed_connections=${relay.delayedConnections()}`);
     } finally {
       recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
       await relay.close();
@@ -449,7 +486,72 @@ try {
         && ordinaryClaims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", "general", "legacy").subject) === true
         && ordinaryClaims.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, ordinaryActor, "general", "legacy").subject) === true,
       ordinary.output());
+
+    const mine = channelRoute(space, "*", "*", channel, "isolated").subject;
+    const foreign = channelRoute("foreign-space", "*", "*", channel, "isolated").subject;
+    const foreignDecoded = agentGrants({ sub: { allow: [foreign] }, pub: { allow: [] } }, space);
+    const mineDecoded = agentGrants({ sub: { allow: [mine] }, pub: { allow: [] } }, space);
+    const foreignDisposition = foreignDecoded.read.length === 0 ? "ignored" : foreignDecoded.read.includes(channel) ? "leaked" : "other";
+    check("foreign-space plugin grant decoding has one classified outcome and keeps the same-space control",
+      (foreignDisposition === "ignored" || foreignDisposition === "leaked") && JSON.stringify(mineDecoded.read) === JSON.stringify([channel]),
+      JSON.stringify({ foreignDisposition, foreignDecoded, mineDecoded }));
+    console.log(`OBS static_issuer foreign_plugin_grant disposition=${foreignDisposition}`);
+
+    const partialAllow = channelRoute(space, "*", "*", "ext.slack.>", "isolated").subject;
+    const partialDeny = channelRoute(space, "*", "*", "ext.slack.private", "isolated").subject;
+    const partialDecoded = agentGrants({ sub: { allow: [partialAllow], deny: [partialDeny] }, pub: { allow: [] } }, space);
+    const partialDisposition = (partialDecoded as { unrepresentable?: unknown }).unrepresentable !== undefined ? "unrepresentable"
+      : partialDecoded.read.includes("ext.slack.>") ? "kept" : "dropped";
+    check("partially denied plugin grant decoding has one classified outcome",
+      ["unrepresentable", "kept", "dropped"].includes(partialDisposition), JSON.stringify(partialDecoded));
+    console.log(`OBS static_issuer partial_deny disposition=${partialDisposition}`);
+
+    const agents = join(project, ".cotal", "agents");
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, "plugin_boot.md"), "---\nname: plugin_boot\nsubscribe: [ext.fixture.boot]\nallowSubscribe: ['>']\n---\nPlugin boot fixture.\n");
+    const pluginBootOut = join(dir, "plugin-boot.creds");
+    const pluginBoot = cli("auth", "mint", "plugin_boot", "--space", space, "--provision", "--out", pluginBootOut, "--json");
+    const pluginBootCode = await pluginBoot.exited;
+    const pluginBootDisposition = pluginBootCode === 0 && existsSync(pluginBootOut) ? "minted" : pluginBootCode !== 0 && !existsSync(pluginBootOut) ? "refused" : "split";
+    check("enabled plugin boot mismatch has one complete outcome", pluginBootDisposition !== "split", pluginBoot.output());
+    console.log(`OBS static_issuer plugin_boot_mismatch disposition=${pluginBootDisposition}`);
+    writeFileSync(join(agents, "ordinary_boot.md"), "---\nname: ordinary_boot\nsubscribe: [general]\nallowSubscribe: ['>']\n---\nOrdinary boot control.\n");
+    const ordinaryBootOut = join(dir, "ordinary-boot.creds");
+    const ordinaryBoot = cli("auth", "mint", "ordinary_boot", "--space", space, "--provision", "--out", ordinaryBootOut, "--json");
+    check("ordinary boot pattern remains a successful control", await ordinaryBoot.exited === 0 && existsSync(ordinaryBootOut), ordinaryBoot.output());
+
+    const invalidService = await serveCallerFixture(auth, broker.servers, space, "com.example.invalid-caller");
+    try {
+      const invalidOut = join(dir, "invalid-caller.creds");
+      const invalid = cli("auth", "mint", "invalid_caller", "--space", space, "--endpoint", invalidService.endpoint,
+        "--channels", "ext.>", "--out", invalidOut, "--json");
+      const invalidCode = await invalid.exited, invalidText = invalid.output();
+      const invalidDisposition = invalidText.includes("OPERATION_UNKNOWN") ? "unknown"
+        : invalidText.includes("USAGE_INVALID") || invalidText.includes("PERMISSION_DENIED") ? "refused" : "other";
+      check("invalid endpoint caller plugin pattern has one no-output outcome",
+        invalidCode !== 0 && !existsSync(invalidOut) && (invalidDisposition === "unknown" || invalidDisposition === "refused"), invalidText);
+      console.log(`OBS static_issuer invalid_endpoint_caller disposition=${invalidDisposition}`);
+    } finally { await invalidService.close(); }
     await setMode(false, 7);
+  }
+
+  // A routing provisioner dropped after the command's successful preflight is a dependency
+  // failure, never an input-schema error. The relay classifies the shipped result before the fix.
+  {
+    const relay = await dropNamedConnectionRelay(broker.servers, "mint-routing-provisioner");
+    try {
+      recordMesh({ space, server: relay.server, root: project, mode: "auth", ts: new Date().toISOString() });
+      const out = join(dir, "routing-provisioner-drop.creds");
+      const run = cli("auth", "mint", "routing_provisioner_drop", "--space", space, "--provision", "--no-persona", "--out", out, "--json");
+      const code = await run.exited, text = run.output();
+      const disposition = text.includes("DEPENDENCY_UNAVAILABLE") ? "dependency" : text.includes("SCHEMA_INVALID") ? "schema" : "other";
+      check("routing provisioner drop has one classified no-publication outcome",
+        code !== 0 && relay.dropped() > 0 && !existsSync(out) && (disposition === "dependency" || disposition === "schema"), text);
+      console.log(`OBS static_issuer routing_provisioner_drop disposition=${disposition} dropped=${relay.dropped()}`);
+    } finally {
+      recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
+      await relay.close();
+    }
   }
 
   // S4 uses the same shipped command with an unreadable protected record. The later-off control
