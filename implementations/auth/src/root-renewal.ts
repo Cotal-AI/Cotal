@@ -114,20 +114,20 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
         lifecycleUid: args.lifecycleUid,
         from: current.credentialId,
         widening: false,
-          renewal: {
-            beforeHeadCas: async (newCredentialId, headRevision) => {
-              currentGrant(deps, args);
-              const nextIntent = renewalIntent({ ...args, oldCredentialId: current.credentialId, newCredentialId, reason, headRevision, at: Date.now() });
-              // The audit append and head move are separate revisions, not an atomic transaction. An
-              // intent never means success; the callback after cleanup appends the distinct outcome.
-              await appendRenewalIntent(deps.barrierRegistry, args, nextIntent);
-              intent = nextIntent;
-            },
-            onHeadLoss: async (_newCredentialId, error) => {
-              if (!intent) throw new EpEnvelopeError("internal", "root renewal lost its head CAS without a durable audit intent");
-              await appendRenewalOutcome(deps.barrierRegistry, args, intent, "lost");
-              headLost = error;
-            },
+        renewal: {
+          beforeHeadCas: async (newCredentialId, headRevision) => {
+            currentGrant(deps, args);
+            const nextIntent = renewalIntent({ ...args, oldCredentialId: current.credentialId, newCredentialId, reason, headRevision, at: Date.now() });
+            // The audit append and head move are separate revisions, not an atomic transaction. An
+            // intent never means success; the callback after cleanup appends the distinct outcome.
+            await appendRenewalIntent(deps.barrierRegistry, args, nextIntent);
+            intent = nextIntent;
+          },
+          onHeadLoss: async (_newCredentialId, error) => {
+            if (!intent) throw new EpEnvelopeError("internal", "root renewal lost its head CAS without a durable audit intent");
+            await appendRenewalOutcome(deps.barrierRegistry, args, intent, "lost");
+            headLost = error;
+          },
           beforeRelease: async () => {
             if (!intent) throw new EpEnvelopeError("internal", "root renewal reached its head CAS without an audit intent");
             currentGrant(deps, args);

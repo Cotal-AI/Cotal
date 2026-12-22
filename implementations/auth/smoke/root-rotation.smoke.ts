@@ -64,7 +64,7 @@ import { pluginChannelStateResolver } from "../src/callout-authority.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import { interactiveRootCredential, RENEWAL_WINDOW_MS } from "../src/root-renewal.js";
-import { appendRenewalIntent, appendRenewalOutcome, parseRenewalAuditList, pendingRenewalIntents, renewalIntent, rootRenewalAuditKey } from "../src/root-renewal-audit.js";
+import { appendRenewalIntent, parseRenewalAuditList, pendingRenewalIntents, renewalIntent, rootRenewalAuditKey } from "../src/root-renewal-audit.js";
 import { checkChatPinRotation } from "./root-rotation-pin.cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -389,52 +389,50 @@ try {
       && (audit[0] as { phase?: string }).phase === "intent" && (audit[1] as { outcome?: string }).outcome === "committed", audit);
   });
 
-  await cell("R6b a real cross-registry head loss records lost and releases only after winner cleanup", async () => {
+  await cell("R6b shipped cross-registry renewals record the real head loser and release one cleaned winner", async () => {
     const l = await interactiveLife("renewloss");
     await setRootExpiry(l, Date.now() + 24 * 60 * 60 * 1000);
     const winnerReg = await registryWithOwnStores(), loserReg = await registryWithOwnStores();
-    const winnerReady = deferred(), loserReady = deferred(), letWinnerMove = deferred(), winnerMoved = deferred(), letWinnerClean = deferred();
-    let winnerIntent: ReturnType<typeof renewalIntent> | undefined;
-    let loserIntent: ReturnType<typeof renewalIntent> | undefined;
-    const target = { owner: OWNER, actor: l.actor, lifecycleUid: l.uid };
-    const renewalHooks = (registry: LifecycleRegistry, side: "winner" | "loser") => ({
-      beforeHeadCas: async (newCredentialId: string, headRevision: number) => {
-        const intent = renewalIntent({ ...target, oldCredentialId: l.root, newCredentialId, reason: "renewal-with-life-remaining", headRevision, at: Date.now() });
-        await appendRenewalIntent(registry, target, intent);
-        if (side === "winner") { winnerIntent = intent; winnerReady.resolve(); await letWinnerMove.promise; }
-        else { loserIntent = intent; loserReady.resolve(); await winnerMoved.promise; }
-      },
-      onHeadLoss: async (_newCredentialId: string, error: EpEnvelopeError) => {
-        if (side !== "loser" || !loserIntent) throw error;
-        await appendRenewalOutcome(registry, target, loserIntent, "lost");
-      },
-      beforeRelease: async () => {
-        if (side !== "winner" || !winnerIntent) throw new Error("winner reached release without its intent");
-        winnerMoved.resolve();
-        await letWinnerClean.promise;
-        await appendRenewalOutcome(registry, target, winnerIntent, "committed");
-      },
+    const target = { owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke" };
+    const winnerAppended = deferred(), loserAppended = deferred(), moveWinner = deferred(), winnerMoved = deferred(), finishWinner = deferred();
+    const holdAppend = (registry: LifecycleRegistry, side: "winner" | "loser") => {
+      const kv = registryStores(registry).recordsKv, key = rootRenewalAuditKey(target);
+      const realPut = kv.put.bind(kv), realUpdate = kv.update.bind(kv);
+      const after = async (seq: number) => {
+        if (side === "winner") { winnerAppended.resolve(); await moveWinner.promise; }
+        else { loserAppended.resolve(); await winnerMoved.promise; }
+        return seq;
+      };
+      kv.put = async (...call) => call[0] === key ? after(await realPut(...call)) : realPut(...call);
+      kv.update = async (...call) => call[0] === key ? after(await realUpdate(...call)) : realUpdate(...call);
+    };
+    holdAppend(winnerReg, "winner");
+    holdAppend(loserReg, "loser");
+    let winnerHeadMoved = false;
+    wrapUpdate(registryStores(winnerReg).recordsKv, async (key, run) => {
+      const seq = await run();
+      if (key === lifecycleHeadKey(OWNER, l.actor)) { winnerHeadMoved = true; winnerMoved.resolve(); await finishWinner.promise; }
+      return seq;
     });
     try {
-      const winner = settle(rotate(winnerReg, { ...args(l, l.root, false), renewal: renewalHooks(winnerReg, "winner") }));
-      await within(20_000, winnerReady.promise, "winner intent");
-      const loser = settle(rotate(loserReg, { ...args(l, l.root, false), renewal: renewalHooks(loserReg, "loser") }));
-      await within(20_000, loserReady.promise, "loser intent");
-      letWinnerMove.resolve();
-      await within(20_000, winnerMoved.promise, "winner head move and cleanup");
-      const loserResult = await within(20_000, loser, "loser's real head loss");
-      const releaseAttempt = settle(renewal(l));
-      letWinnerClean.resolve();
-      const [winnerResult, released] = await Promise.all([winner, releaseAttempt]);
+      const winner = settle(interactiveRootCredential({ dir, mintRegistry: winnerReg, barrierRegistry: winnerReg,
+        serialize: async (_o, _a, run) => run() }, target, true));
+      await within(20_000, winnerAppended.promise, "winner shipped audit append");
+      const loser = settle(interactiveRootCredential({ dir, mintRegistry: loserReg, barrierRegistry: loserReg,
+        serialize: async (_o, _a, run) => run() }, target, true));
+      await within(20_000, loserAppended.promise, "loser shipped audit append");
+      moveWinner.resolve();
+      await within(20_000, winnerMoved.promise, "winner shipped head move");
+      finishWinner.resolve();
+      const [winnerResult, loserResult] = await Promise.all([winner, loser]);
       const audit = await renewalAudit(l), roots = await rootRows(l), stamp = (await head(l)).mapping.currentCredentialId;
-      check("R6b.1 one cross-registry renewal wins and the other loses the real head CAS",
-        "id" in winnerResult && "error" in loserResult && loserResult.error instanceof EpEnvelopeError && loserResult.error.code === "conflict", { winnerResult, loserResult });
-      check("R6b.2 the loser takes the winner only through recovery after cleanup", "id" in released && released.id === stamp
-        && audit.some((entry) => (entry as { outcome?: string }).outcome === "lost")
+      check("R6b.1 both shipped callers converge on the winner after one real head loss", winnerHeadMoved
+        && "id" in winnerResult && "id" in loserResult && winnerResult.id === stamp && loserResult.id === stamp, { winnerResult, loserResult, stamp });
+      check("R6b.2 the shipped loser writes lost and returns only after winner cleanup commits", audit.some((entry) => (entry as { outcome?: string }).outcome === "lost")
         && audit.some((entry) => (entry as { outcome?: string }).outcome === "committed") && activeIds(roots) === stamp, audit);
     } finally {
-      letWinnerMove.resolve();
-      letWinnerClean.resolve();
+      moveWinner.resolve();
+      finishWinner.resolve();
     }
   });
 
@@ -510,14 +508,21 @@ try {
   await cell("R9b a post-head scan refusal leaves unfinished audit and the next exchange completes it", async () => {
     const l = await interactiveLife("recoverscan");
     await setRootExpiry(l, Date.now() + 24 * 60 * 60 * 1000);
-    const faulty = await openLifecycleRegistry(authorityNc, space);
+    let healthy = false;
+    const guard = { assertHeld: async () => {
+      const current = await head(l);
+      if (!healthy && current.mapping.currentCredentialId !== l.root)
+        throw new EpEnvelopeError("failed-precondition", "injected: the plane claim was fenced after the head moved");
+    } };
+    const faulty = await openLifecycleRegistry(authorityNc, space, makeLedgerScannerOverConnection(authorityNc, space, undefined, guard));
     const failed = await outcome(() => interactiveRootCredential({ dir, mintRegistry: faulty, barrierRegistry: faulty,
       serialize: async (_o, _a, run) => run() }, { owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke" }, true));
     const moved = await head(l), afterFailure = await renewalAudit(l);
     const replacement = moved.mapping.currentCredentialId ?? "";
     check("R9b.1 the scanner-less cleanup refuses after the head moved and writes no outcome", failed === "failed-precondition"
       && replacement !== l.root && afterFailure.length === 1 && (afterFailure[0] as { phase?: string }).phase === "intent", afterFailure);
-    const released = await interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg,
+    healthy = true;
+    const released = await interactiveRootCredential({ dir, mintRegistry: faulty, barrierRegistry: faulty,
       serialize: async (_o, _a, run) => run() }, { owner: OWNER, actor: l.actor, lifecycleUid: l.uid, managerInstance: "smoke" }, false);
     const recovered = await renewalAudit(l);
     check("R9b.2 the next ordinary interactive release completes cleanup and writes committed first", released === replacement
