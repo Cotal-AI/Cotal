@@ -1,6 +1,6 @@
 import { hostname } from "node:os";
 import { drainAndClose } from "@cotal-ai/core";
-import { pluginHistoryState } from "../lib/plugin-history.js";
+import { pluginHistoryState, pluginSwitchObjection, pluginSwitchRefusal } from "../lib/plugin-history.js";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
@@ -194,11 +194,14 @@ function requireReady(root: string, storeDir: string, named: boolean): Maintenan
 }
 
 async function inspectionConnection(broker: IsolatedBroker, space: string, selected: SpaceBackupSelection, open: boolean): Promise<{ nc: NatsConnection; pluginChannels: boolean }> {
-  if (open) return { nc: await connectIsolatedBroker(broker, broker.initialLogin), pluginChannels: false };
+  // A full open-mode capture reads neither switch record, so its first login is the inspect one.
+  if (open && selected !== "registry") return { nc: await connectIsolatedBroker(broker, broker.initialLogin), pluginChannels: false };
   const stateReader = await connectIsolatedBroker(broker, broker.initialLogin);
   let pluginChannels: boolean;
   try {
-    pluginChannels = await pluginHistoryState(stateReader, space) !== "none";
+    const objection = selected === "registry" ? await pluginSwitchObjection(stateReader, space) : undefined;
+    if (objection) throw pluginSwitchRefusal("backup", space, objection);
+    pluginChannels = !open && await pluginHistoryState(stateReader, space, { acceptEnabled: true }) !== "none";
   } finally { await drainAndClose(stateReader).catch(() => {}); }
   const login = await broker.addLogin({ profile: "backup", scope: { operation: "inspect", selection: selected, pluginChannels } });
   return { nc: await connectIsolatedBroker(broker, login), pluginChannels };
@@ -654,7 +657,9 @@ export async function backup(args: ParsedArgs): Promise<void> {
       writeResult(presentationOf(args.values), { command: "backup create", target, result: { ...observed.published, cleanupConfirmed: observed.cleanupConfirmed }, failure }, backupCreateView);
       return;
     }
-    if (isCommandFailure(error) && !observed.mutationAttempted) throw error;
+    // An unsupported space is only known from the store copy, so its own refusal is kept once that
+    // copy and the partial artifact are gone.
+    if (isCommandFailure(error) && (!observed.mutationAttempted || observed.cleanupConfirmed && error.code === "UNSUPPORTED")) throw error;
     const outcome = !observed.mutationAttempted ? "refused" : observed.cleanupConfirmed ? "failed" : "unknown";
     if (outcome === "failed") {
       const noSpace = noSpaceFailure(error, observed, args, target);
@@ -820,7 +825,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
       auth,
       deadline,
       label: "backup",
-      initialScope: { profile: "backup", scope: ready.mode === "open" ? { operation: "inspect", selection: selected } : { operation: "plugin-state" } },
+      initialScope: { profile: "backup", scope: ready.mode === "open" && selected !== "registry" ? { operation: "inspect", selection: selected } : { operation: "plugin-state" } },
       attemptId,
     });
     recordMaintenanceClaimResources(lock, {

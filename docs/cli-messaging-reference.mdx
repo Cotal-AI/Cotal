@@ -877,6 +877,10 @@ writes nothing, and asks for no `--yes`. `result.kind` is `history-limits`, and 
 `result.streams[]` entry names its stream and the `holds` limit, with `null` for no age or no count.
 After plugin channels are switched off, the local text report notes that plugin history is retained
 separately. The command cannot read its limits, so the JSON list contains only the streams it read.
+While plugin channels are switched on, this read refuses with `UNSUPPORTED` (exit 2) and shows no
+limits, because the command cannot show the limits of the plugin channel streams yet. Setting limits
+still works: it changes the streams above, and the text receipt of a change says that the limits of
+plugin channel posts were not changed.
 
 `--force` is refused. Omit it from history reads, including reads of the current limits. When
 setting limits, use `--yes` to confirm without prompting and keep the target and limit flags.
@@ -1029,7 +1033,8 @@ candidate IDs and refusals in one receipt. Without `--json`, it keeps its earlie
 ## Clearing retained history [#clearing-retained-history]
 
 `history clear` purges ordinary chat history in the space it targets: `--space`, else this
-folder's space, else the selected one. It leaves retained plugin history in place. It takes no channel argument. `--dms` also requests DM
+folder's space, else the selected one. It leaves plugin channel history in place, whether plugin channels are
+switched on or off. It takes no channel argument. `--dms` also requests DM
 history under the existing purger authority. In a terminal, confirmation names the space, broker
 and space-wide scope and defaults to cancellation. Scripts and `--json` require `--yes`. The refusal
 for a missing `--yes` keeps your target, scope and output format in both suggested commands.

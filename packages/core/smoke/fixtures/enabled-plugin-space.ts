@@ -27,8 +27,9 @@ export interface EnabledPluginAgentOptions {
   readonly legacy?: boolean;
 }
 
-/** A switched-on, disposable local broker. Only tests can seed both enabled records. */
-export async function startEnabledPluginSpace() {
+/** A switched-on, disposable local broker. Only tests can seed both enabled records. With
+ *  `switchedOn: false` it is the control space, where plugin channels were never on. */
+export async function startEnabledPluginSpace({ switchedOn = true }: { switchedOn?: boolean } = {}) {
   const port = await pickFreePort();
   const servers = `nats://127.0.0.1:${port}`;
   const space = `plugin-smoke-${randomUUID().slice(0, 8)}`;
@@ -61,16 +62,18 @@ export async function startEnabledPluginSpace() {
   try {
     await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
     const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner", { pluginChannelsEnabled: true, initializePluginChannelState: true });
-    await setupSpaceStreams({ servers, space, creds: provisionerCreds, pluginChannels: true });
+    await setupSpaceStreams({ servers, space, creds: provisionerCreds, pluginChannels: switchedOn });
     const wire = await connect({ servers, ...standaloneConnectOpts({ creds: provisionerCreds, tls: false }) });
     provisionerWire = wire;
     const jsm = await jetstreamManager(wire);
     const writeAuthority = async (state: unknown) => {
       await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify(state));
     };
-    await writeAuthority({ version: 1, enabled: true, epoch: 1 });
     const registry = await openChannelRegistry(wire, space);
-    await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 1 }));
+    if (switchedOn) {
+      await writeAuthority({ version: 1, enabled: true, epoch: 1 });
+      await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 1 }));
+    }
     await writeChannelConfig(registry, hiddenChannel, { deliveryClass: "durable", replay: false });
     await writeChannelConfig(registry, chatChannel, { deliveryClass: "live", replay: true, replayWindow: "1h" });
     const provisioner = endpoint({ creds: provisionerCreds, channels: [], consume: false, registerPresence: false, watchPresence: false,
@@ -131,7 +134,7 @@ export async function startEnabledPluginSpace() {
       await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), new TextEncoder().encode(JSON.stringify({ version: 1, enabled: true, epoch: 2 })));
       await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 2 }));
     };
-    return { servers, space, channel, hiddenChannel, chatChannel, endpoint, mintAgent, mintObserver, mintChannelPurger, seedMembership, startDelivery, removePluginHistory, writeAuthority,
+    return { auth, servers, space, channel, hiddenChannel, chatChannel, endpoint, mintAgent, mintObserver, mintChannelPurger, seedMembership, startDelivery, removePluginHistory, writeAuthority,
       recreatePluginHistoryAtNextEpoch, registry, provisioner, jsm, close };
   } catch (error) {
     await close();
