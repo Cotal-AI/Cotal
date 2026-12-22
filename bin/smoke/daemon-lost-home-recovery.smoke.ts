@@ -2,6 +2,11 @@
  * The shipped install and client against a live daemon, with a recording systemd runner.
  *
  * Predictions, as literals:
+ *  - a recorded default home at 0755 stays at 0755 in the preview and ends at 0700 after install; its 0700 control stays at 0700:
+ *    `ROW recorded default home | 0755: dry run would-install (already installed), mode 0755; real install installed (already installed), mode 0700 | 0700 control: dry run would-install (already installed), mode 0700; real install installed (already installed), mode 0700`;
+ *  - at 0755 an unreadable service record refuses in both forms before any mode change. The intact record is its control:
+ *    `ROW recorded default home at 0755 | invalid record: dry run CONFLICT: Cotal couldn't read its background service record., mode 0755; real install CONFLICT: Cotal couldn't read its background service record., mode 0755 | intact control: dry run would-install (already installed), mode 0755; real install installed (already installed), mode 0700`.
+ *    The recorded-home cells add two checks: the default-home install section has twelve ROW lines, outside the nine lock-entry rows.
  *  - control, the daemon home removed while the service runs: `install --dry-run` answers recovered true, and the real
  *    install answers recovered true and writes the service receipt again;
  *  - the same home holding state but missing its retained service Node copy and its receipt: `install --dry-run` and the
