@@ -546,7 +546,7 @@ let catalogAuthorityRequests = 0;
 let catalogManagerStarts = 0;
 let tokenGate: ((res: ServerResponse) => Promise<void>) | undefined;
 let exchangeGate: ((view: unknown, res: ServerResponse) => Promise<boolean>) | undefined;
-let accessExchange: "refused" | "unavailable" | "timeout" | "untyped-429" | "typed-429" | undefined;
+let accessExchange: "refused" | "unavailable" | "timeout" | "untyped-429" | "legacy-429" | "typed-429" | undefined;
 const exchangeReads: Array<{ view: unknown; managerInstanceId: unknown }> = [];
 let unsupportedComputerReads = 0;
 let custodyOldFails = false;
@@ -688,7 +688,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
         if (accessExchange) {
           const status = accessExchange === "refused" ? 401 : accessExchange === "unavailable" ? 503 : 429;
           res.writeHead(status, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "private fixture exchange diagnostic", ...(accessExchange === "typed-429"
+          res.end(JSON.stringify({ error: accessExchange === "legacy-429" ? "RATE_LIMITED: fixture retry later" : "private fixture exchange diagnostic", ...(accessExchange === "typed-429"
             ? { code: "RATE_LIMITED", retryAfterSeconds: 2, limit: "actor" } : {}) }));
           return;
         }
@@ -5030,6 +5030,7 @@ process.stdin.once('data', () => {
                   assert.equal(again.pid, baseline.pid);
                   assert.equal(again.accessObservation, waiting);
                   assert.equal(again.state, "starting");
+                  assert.match(again.reason, /private fixture exchange diagnostic/);
                 }
                 check("A refusal logged once without a startup failure", accessLog.split("\n").filter(line => line.includes("could not confirm this computer's access")).length === 1
                   && !accessLog.includes(`the Manager for ${ON} did not start`));
@@ -5043,6 +5044,17 @@ process.stdin.once('data', () => {
                 }
                 check("E both actions refuse before an exchange and the seat stays running", exchangeReads.length === exchanges
                   && (await observed()).agents?.some((item: any) => item.space === ON && item.agents?.some((agent: any) => agent.lifecycleUid === lifecycleUid && agent.state === "running")));
+                assert.equal(typeof baseline.pid, "number");
+                process.kill(baseline.pid, "SIGSTOP");
+                try {
+                  await waitAccount(s => s.managers?.some((item: any) => item.space === ON && item.reason === "the hosted Manager parent IPC probe did not answer"
+                    && item.accessObservation === undefined && item.pid === baseline.pid), "J parent observation supersedes the access observation");
+                  for (const op of ["agent-terminal", "agent-stop"] as const) {
+                    const result = await exchangeDesktopRequest({ paths }, { ...request, op });
+                    assert.ok(!result.ok);
+                    assert.equal(result.error.message, "The Manager for this local agent is not answering.");
+                  }
+                } finally { process.kill(baseline.pid, "SIGCONT"); }
                 accessExchange = undefined;
                 await sleep(5_100);
                 const recovered = await refresh();
@@ -5059,12 +5071,26 @@ process.stdin.once('data', () => {
                 await sleep(5_100);
                 const silent = await refresh();
                 check("D deadline clears the earlier access observation", silent.state === "starting" && silent.accessObservation === undefined && silent.pid === baseline.pid);
+                const ordinaryLog = `daemon: the Manager for ${ON} is running, but its status could not be confirmed; trying again`;
+                accessLog = "";
+                // Force another reconciliation of the same desired space, without changing its binding.
+                accountRevision++;
+                await waitAccount(s => row(s)?.lastRefusal === "Manager is not answering" && accessLog.includes(ordinaryLog), "L live timeout is logged as an unconfirmed status");
+                const retryPoll = accountPolls + 2;
+                await waitAccount(() => accountPolls >= retryPoll, "L the account continues polling during the timeout");
+                check("L repeated timeout logs only once, without a startup failure", accessLog.split(ordinaryLog).length === 2
+                  && !accessLog.includes(`the Manager for ${ON} did not start`));
                 accessExchange = undefined;
                 await sleep(5_100);
                 assert.equal((await refresh()).state, "answering");
                 accessExchange = "typed-429";
                 const limited = await refresh();
                 check("H typed rate limit preserves the previous observation", limited.state === "answering" && limited.accessObservation === undefined);
+                accessExchange = "legacy-429";
+                await sleep(5_100);
+                const legacyLimited = await refresh();
+                check("I legacy rate-limit text preserves the previous observation", legacyLimited.state === "answering"
+                  && legacyLimited.observedAt === limited.observedAt && legacyLimited.accessObservation === undefined);
                 accessExchange = "untyped-429";
                 await sleep(5_100);
                 const throttled = await refresh();

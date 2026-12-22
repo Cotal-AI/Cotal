@@ -4701,7 +4701,7 @@ test("F–G: an access observation changes only its space row and the two action
       { space: "other", desired: true, observed: "connected" },
     ] };
     const managers = [{ space: "team", instanceId: "team-instance", state: kind === "answering" ? "answering" : "starting", connectors, hostingIntent: true, restarts: 0,
-      ...(kind === "refused" ? { accessObservation: reason, observedAt: "2020-01-01T00:00:00Z" } : {}) },
+      ...(kind === "refused" ? { accessObservation: reason, observedAt: "2020-01-01T00:00:00Z", reason: "private fixture exchange diagnostic" } : {}) },
       { space: "other", instanceId: "other-instance", state: "answering", connectors, hostingIntent: true, restarts: 0 }];
     const agents = [{ space: "team", state: "read", agents: [{ name: "writer", lifecycleUid: "fixture-seat", application: "codex", cwd: "/work", startedAt: "2026-12-01T00:00:00Z", state: "running" }] }];
     const a = await app({ installed: true, count: 2, homeStatus: { state: "ready", version: "test", account, managers, agents, agentTerminal: true },
@@ -4715,6 +4715,7 @@ test("F–G: an access observation changes only its space row and the two action
       assert.equal(a.node("sidebar-status-word").textContent, kind === "answering" ? "Working" : "Reconnecting");
       if (kind === "answering") continue;
       assert.equal(team.querySelector("small")?.textContent, kind === "refused" ? rowText : "Starting this space. Cotal keeps trying by itself.");
+      assert.doesNotMatch(a.doc.body.textContent ?? "", /private fixture exchange diagnostic/);
       assert.deepEqual([...team.querySelectorAll("button")].map(button => button.textContent), ["Remove"]);
       await a.click("view-running");
       for (const op of ["agent-terminal", "agent-stop"]) {
