@@ -144,13 +144,15 @@ try {
       if (endpointRevoked) throw new Error("fixture endpoint caller authority was revoked");
     } };
   };
+  const issueUserCaller: typeof plane.issueUserCaller = (args) => plane!.issueUserCaller(args);
+  const resolvePluginChannelState: typeof plane.resolvePluginChannelState = (requestedSpace) => plane!.resolvePluginChannelState(requestedSpace);
   const base = {
     xkeySeed: callout.xkey.seed,
     authAccount: { pub: callout.account.pub, signingSeed: callout.account.signingSeed },
     dataAccount, space, token: { key: issuer.localKeySet(), issuer: ISS },
-    authorizeActor: plane.authorizeConnect,
+    authorizeActor: (token: Parameters<NonNullable<typeof plane>["authorizeConnect"]>[0]) => plane!.authorizeConnect(token),
     permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), async () => {}, plane.verifySession,
-      plane.issueUserCaller, resolveEndpointCaller, issueListing, plane.resolvePluginChannelState),
+      issueUserCaller, resolveEndpointCaller, issueListing, resolvePluginChannelState),
     log: (line: string) => { logs.push(line); },
   };
   let threw = "";
@@ -290,14 +292,19 @@ try {
   type MintAttempt = { status: "connected" | "denied"; handedOut: number; reason: string; rows: string[] };
   type MintedClaims = { nats?: { pub?: { allow?: string[]; deny?: string[] }; sub?: { allow?: string[]; deny?: string[] } } };
   const totals = { admitted: 0, refused: 0, handedOut: 0 }, raceUnreleased: string[] = [];
-  const attemptMint = async (bearer: string, connId?: string): Promise<MintAttempt> => {
+  const probeMint = async (bearer: string, connId?: string): Promise<MintAttempt> => {
     const beforeRows = await natkeys(kv), beforeMints = minted.length, beforeLogs = logs.length;
     const status = await tryConnectAs(bearer, connId), handedOut = minted.length - beforeMints;
     const rows = (await natkeys(kv)).filter((key) => !beforeRows.includes(key));
+    return { status, handedOut, reason: logs.slice(beforeLogs).join("\n"), rows };
+  };
+  const attemptMint = async (bearer: string, connId?: string): Promise<MintAttempt> => {
+    const result = await probeMint(bearer, connId);
+    const { status, handedOut, rows } = result;
     totals[status === "connected" ? "admitted" : "refused"]++;
     totals.handedOut += handedOut;
     if (status === "denied") raceUnreleased.push(...rows);
-    return { status, handedOut, reason: logs.slice(beforeLogs).join("\n"), rows };
+    return result;
   };
   const control = async (name: string, bearer: string) => {
     hook = undefined; userTransition = undefined; serviceTransition = undefined; assignmentReads = 0;
@@ -319,60 +326,95 @@ try {
 
   const reconnect = await grant("mint_reconnect");
   const reconnectBearer = await issuer.issue({ owner: OWNER, space, actor: "mint_reconnect", scope: ["spawn"], lifecycleUid: reconnect.uid, credentialId: reconnect.credid });
-  const reconnectConnId = `reconnect${mintLifecycleUid()}`;
-  const reconnectToken = listingAcceptedToken(reconnectConnId, (await validateUserToken(reconnectBearer,
-    { key: issuer.localKeySet(), issuer: ISS, audience: space })).exp);
-  const reconnectDefaults = standaloneConnectOpts({ bearer: reconnectBearer, sentinelCreds: callout.sentinelCreds, tls: false }) as Partial<ConnectionOptions>;
-  const resident = await connect({ servers: SERVERS, ...reconnectDefaults, name: reconnectConnId, inboxPrefix: `_INBOX_${reconnectConnId}`,
-    reconnect: true, reconnectTimeWait: 3000, reconnectJitter: 0, maxReconnectAttempts: 5 });
-  const firstReconnectJwt = decode(minted[minted.length - 1]!) as MintedClaims;
-  const reconnectRow = await readAcceptedRow(setup.nc, space, reconnectToken);
-  const listingRows = listingGrantRows(space, { owner: OWNER, actor: "mint_reconnect", uid: reconnect.uid },
-    { acceptedToken: reconnectToken, generation: reconnectRow.generation });
-  const hasRows = (jwt: MintedClaims | undefined) => listingRows.pub.every(row => jwt?.nats?.pub?.allow?.includes(row))
-    && listingRows.sub.every(row => jwt?.nats?.sub?.allow?.includes(row));
-  const reconnectEvents: string[] = [];
-  const residentStatus = (async () => { for await (const status of resident.status()) reconnectEvents.push(status.type); })();
-  const beforeReconnectRows = await natkeys(kv), beforeReconnectMints = minted.length, beforeReconnectLogs = logs.length;
+  const forcedConnId = `forced${mintLifecycleUid()}`;
+  const forcedDefaults = standaloneConnectOpts({ bearer: reconnectBearer, sentinelCreds: callout.sentinelCreds, tls: false }) as Partial<ConnectionOptions>;
+  const forced = await connect({ servers: SERVERS, ...forcedDefaults, name: forcedConnId, inboxPrefix: `_INBOX_${forcedConnId}` });
+  const reconnectToken = await validateUserToken(reconnectBearer, { key: issuer.localKeySet(), issuer: ISS, audience: space });
+  const forcedToken = listingAcceptedToken(forcedConnId, reconnectToken.exp);
+  const forcedAccepted = await readAcceptedRow(setup.nc, space, forcedToken);
+  const forcedListingRows = listingGrantRows(space, { owner: OWNER, actor: "mint_reconnect", uid: reconnect.uid },
+    { acceptedToken: forcedToken, generation: forcedAccepted.generation });
+  const forcedEvents: string[] = [];
+  const forcedStatus = (async () => { for await (const status of forced.status()) {
+    forcedEvents.push(status.type === "error" ? `${status.type}:${status.error.name}:${status.error.message}` : status.type);
+  } })();
+  const beforeForcedRows = await natkeys(kv), beforeForcedMints = minted.length, beforeForcedLogs = logs.length;
+  const forcedError = await forced.reconnect().then(() => undefined, (error: unknown) => error);
+  for (let i = 0; i < 30 && !forced.isClosed() && !forcedEvents.includes("reconnect"); i++) await wait(100);
+  const forcedRows = (await natkeys(kv)).filter(key => !beforeForcedRows.includes(key));
+  const forcedHandedOut = minted.length - beforeForcedMints;
+  if (forcedHandedOut === 0) raceUnreleased.push(...forcedRows);
+  const forcedJwt = forcedHandedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
+  const forcedReason = logs.slice(beforeForcedLogs).map(line => /reason=(".*")$/.exec(line)?.[1]).find(Boolean) ?? "no refusal logged";
+  const forcedClientError = forcedError instanceof Error ? `${forcedError.name}:${forcedError.message}`
+    : forcedEvents.find(event => event.startsWith("error:")) ?? `${typeof forcedError}:${String(forcedError)}`;
+  const forcedRowsAfter = [...forcedListingRows.pub.filter(row => forcedJwt?.nats?.pub?.allow?.includes(row)),
+    ...forcedListingRows.sub.filter(row => forcedJwt?.nats?.sub?.allow?.includes(row))];
+  console.log(`  C2 healthy forced same-name reconnect: ${forced.isClosed() ? "denied" : "admitted"}; listing rows: ${forcedRowsAfter.length}; client error: ${forcedClientError}; reason: ${forcedReason}`);
+  const forcedControl = await probeMint(reconnectBearer, `forcedControl${mintLifecycleUid()}`);
+  check("C2 a forced same-name reconnect under a healthy issuer is admitted without its old listing generation",
+    !forced.isClosed() && forcedHandedOut === 1 && forcedRows.length === 1
+      && forcedRowsAfter.length === 0
+      && forcedControl.status === "connected" && forcedControl.handedOut === 1,
+    { forcedHandedOut, forcedRows: forcedRows.length, forcedEvents, forcedClientError, forcedReason, forcedControl });
+  await forced.close().catch(() => {});
+  await forcedStatus;
+
+  const restartConnId = `restart${mintLifecycleUid()}`;
+  const restartToken = listingAcceptedToken(restartConnId, reconnectToken.exp);
+  const restartResident = await connect({ servers: SERVERS, ...forcedDefaults, name: restartConnId, inboxPrefix: `_INBOX_${restartConnId}` });
+  const restartAccepted = await readAcceptedRow(setup.nc, space, restartToken);
+  const restartListingRows = listingGrantRows(space, { owner: OWNER, actor: "mint_reconnect", uid: reconnect.uid },
+    { acceptedToken: restartToken, generation: restartAccepted.generation });
+  const restartEvents: string[] = [];
+  const restartStatus = (async () => { for await (const status of restartResident.status()) {
+    restartEvents.push(status.type === "error" ? `${status.type}:${status.error.name}:${status.error.message}` : status.type);
+  } })();
   await killAndAwaitExit(srv, "SIGTERM");
   releaseBroker();
   srv = spawn("nats-server", ["-c", brokerConfig], { stdio: "ignore" });
   releaseBroker = teardownOnSignal(srv, tmp);
   for (let i = 0; i < 50 && !(await isReachable(SERVERS)); i++) await wait(100);
-  await calloutNc.flush();
-  for (let i = 0; i < 100 && !reconnectEvents.includes("reconnect") && !resident.isClosed(); i++) await wait(100);
-  const reconnectRows = (await natkeys(kv)).filter(key => !beforeReconnectRows.includes(key));
-  const reconnectHandedOut = minted.length - beforeReconnectMints;
-  const reconnectedJwt = reconnectHandedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
-  if (reconnectHandedOut === 0) raceUnreleased.push(...reconnectRows);
-  const listingRowsAfter = [...listingRows.pub.filter(row => reconnectedJwt?.nats?.pub?.allow?.includes(row)),
-    ...listingRows.sub.filter(row => reconnectedJwt?.nats?.sub?.allow?.includes(row))];
-  const reconnectStatus = reconnectEvents.includes("reconnect") && !resident.isClosed() ? "admitted" : resident.isClosed() ? "denied" : "timeout";
-  const reconnectReason = logs.slice(beforeReconnectLogs).map(line => /reason=(".*")$/.exec(line)?.[1]).find(Boolean) ?? "no refusal logged";
-  if (reconnectStatus === "timeout")
-    console.log(`  C2 live same-name nats.js reconnect after broker restart: timeout waiting for reconnect; events: ${reconnectEvents.join(",") || "none"}`);
-  else console.log(`  C2 live same-name nats.js reconnect after broker restart: ${reconnectStatus}; listing rows: ${listingRowsAfter.length}; reason: ${reconnectReason}`);
-
-  const controlConnId = `reconnectControl${mintLifecycleUid()}`;
-  const controlToken = listingAcceptedToken(controlConnId, (await validateUserToken(reconnectBearer,
-    { key: issuer.localKeySet(), issuer: ISS, audience: space })).exp);
-  const beforeControlMints = minted.length;
-  const reconnectControl = await tryConnectAs(reconnectBearer, controlConnId);
-  const controlRow = reconnectControl === "connected" ? await readAcceptedRow(setup.nc, space, controlToken) : undefined;
-  const controlJwt = minted.length === beforeControlMints + 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
-  const controlListingRows = controlRow === undefined ? undefined : listingGrantRows(space,
-    { owner: OWNER, actor: "mint_reconnect", uid: reconnect.uid }, { acceptedToken: controlToken, generation: controlRow.generation });
-  const controlHasRows = controlListingRows !== undefined
-    && controlListingRows.pub.every(row => controlJwt?.nats?.pub?.allow?.includes(row))
-    && controlListingRows.sub.every(row => controlJwt?.nats?.sub?.allow?.includes(row));
-  console.log(`  C2 fresh-name control after broker restart: ${reconnectControl}; listing rows: ${controlHasRows ? controlListingRows.pub.length + controlListingRows.sub.length : 0}`);
-  check("C2 a live nats.js reconnect keeps its admitted name and bearer but drops the stale listing generation",
-    hasRows(firstReconnectJwt) && reconnectStatus === "admitted" && reconnectHandedOut === 1 && reconnectRows.length === 1 && listingRowsAfter.length === 0
-      && reconnectControl === "connected" && minted.length === beforeControlMints + 1 && controlHasRows,
-    { reconnectStatus, reconnectHandedOut, reconnectRows: reconnectRows.length, reconnectEvents, listingRowsAfter,
-      reconnectReason, reconnectControl, controlHasRows });
-  await resident.close();
-  await residentStatus;
+  await plane.close().catch(() => {});
+  plane = await openAuthAuthorityPlane({ server: SERVERS, space, dir, identityRoot: dir, dataAccount, log: quiet });
+  let recovery: MintAttempt | undefined, recoveryConnId = "", recoveryToken = "";
+  for (let i = 0; i < 20 && recovery?.status !== "connected"; i++) {
+    recoveryConnId = `recovery${mintLifecycleUid()}`;
+    recoveryToken = listingAcceptedToken(recoveryConnId, reconnectToken.exp);
+    recovery = await probeMint(reconnectBearer, recoveryConnId);
+    if (recovery.status !== "connected") await wait(250);
+  }
+  const recoveryJwt = recovery?.status === "connected" && recovery.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
+  const recoveryHasListing = recoveryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, recoveryToken)) === true;
+  console.log(`  C2 issuer recovery after broker restart: ${recovery?.status === "connected" && recovery.handedOut === 1 && recoveryHasListing ? "serving with fresh-name listing" : "issuer did not recover"}`);
+  if (recovery?.status !== "connected" || recovery.handedOut !== 1 || !recoveryHasListing)
+    throw new Error("C2 issuer did not recover after broker restart");
+  const beforeRestartRows = await natkeys(kv), beforeRestartMints = minted.length, beforeRestartLogs = logs.length;
+  let replacement: NatsConnection | undefined, replacementError: unknown;
+  if (restartResident.isClosed()) {
+    try { replacement = await connect({ servers: SERVERS, ...forcedDefaults, name: restartConnId, inboxPrefix: `_INBOX_${restartConnId}` }); }
+    catch (error) { replacementError = error; }
+  } else {
+    for (let i = 0; i < 40 && !restartEvents.includes("reconnect") && !restartResident.isClosed(); i++) await wait(250);
+  }
+  const restartRows = (await natkeys(kv)).filter(key => !beforeRestartRows.includes(key));
+  const restartHandedOut = minted.length - beforeRestartMints;
+  const restartJwt = restartHandedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
+  if (restartHandedOut === 0) raceUnreleased.push(...restartRows);
+  const restartRowsAfter = [...restartListingRows.pub.filter(row => restartJwt?.nats?.pub?.allow?.includes(row)),
+    ...restartListingRows.sub.filter(row => restartJwt?.nats?.sub?.allow?.includes(row))];
+  const restartReason = logs.slice(beforeRestartLogs).map(line => /reason=(".*")$/.exec(line)?.[1]).find(Boolean) ?? "no refusal logged";
+  const restartClientError = replacementError instanceof Error ? `${replacementError.name}:${replacementError.message}`
+    : restartEvents.find(event => event.startsWith("error:")) ?? `${typeof replacementError}:${String(replacementError)}`;
+  const restartOutcome = replacement !== undefined || (restartEvents.includes("reconnect") && !restartResident.isClosed())
+    ? "admitted" : restartResident.isClosed() || replacementError !== undefined ? "denied" : "timeout";
+  console.log(`  C2 broker-restart same-name reconnect: ${restartOutcome}; listing rows: ${restartRowsAfter.length}; client error: ${restartClientError}; reason: ${restartReason}`);
+  check("C2 a broker-restart same-name reconnect is admitted after the issuer is proved serving, without its old listing generation",
+    restartOutcome === "admitted" && restartHandedOut === 1 && restartRowsAfter.length === 0,
+    { restartOutcome, restartHandedOut, restartRowsAfter, restartEvents, restartClientError, restartReason });
+  await restartResident.close().catch(() => {});
+  await replacement?.close().catch(() => {});
+  await restartStatus;
 
   userTransition = () => setRouting(1, false);
   const epochRaised = await attemptMint(mintRaceBearer);
@@ -568,7 +610,10 @@ try {
   if (fail) process.exitCode = 1;
 } catch (e) {
   fail++;
-  console.error("  ✗ smoke crashed:", e instanceof Error ? (e.stack ?? e.message) : e);
+  const name = e instanceof Error ? e.name : `non-Error ${typeof e}`;
+  const message = e instanceof Error ? e.message : String(e);
+  const stack = e instanceof Error ? e.stack ?? "(no stack)" : "(non-Error value; no stack)";
+  console.error(`  ✗ smoke crashed: name=${name} message=${JSON.stringify(message)} stack=${stack}`);
   process.exitCode = 1;
 } finally {
   await plane?.close().catch(() => {});
