@@ -106,6 +106,17 @@ try {
         const isolatedCounts = [count(pub, isolated.subject), count(sub, channelRoute(space, "*", "*", channel, "isolated").subject), history(isolated)];
         const shape = legacyCounts.every((value) => value === 1) && isolatedCounts.every((value) => value === 0) ? "legacy"
           : isolatedCounts.every((value) => value === 1) && legacyCounts.every((value) => value === 0) ? "isolated" : "mixed";
+        if (shape === "mixed") {
+          const lifecycleUid = /^\s*Lifecycle:\s+(\S+)/m.exec(run.output())?.[1];
+          const redact = (value: string) => value.replaceAll(DEV_OWNER, "<owner>").replaceAll(actor, "<actor>")
+            .replaceAll(lifecycleUid ?? "lifecycle-not-reported", "<uid>");
+          const pattern = (route: typeof legacy) => ({
+            startsWith: `$JS.API.CONSUMER.CREATE.${route.stream}.`,
+            endsWith: `.${route.subject}`,
+          });
+          console.log(`  S1 ${label}: consumer publish rows ${JSON.stringify(pub.filter((entry) => entry.startsWith("$JS.API.CONSUMER.")).map(redact))}`);
+          console.log(`  S1 ${label}: compared history patterns ${JSON.stringify({ legacy: pattern(legacy), isolated: pattern(isolated) }, (_key, value) => typeof value === "string" ? redact(value) : value)}`);
+        }
         check(`S1 ${label}: publish, subscribe and history rows form one complete routing shape`, shape !== "mixed",
           JSON.stringify({ legacyCounts, isolatedCounts }));
         console.log(`  S1 ${label}: ${shape}; legacy rows ${legacyCounts.join("/")}; isolated rows ${isolatedCounts.join("/")}`);
