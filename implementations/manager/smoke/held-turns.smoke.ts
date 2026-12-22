@@ -257,7 +257,7 @@ function present(target: Seat, statement: ArtifactTurnAdmitStatement): boolean {
   const heldId = held.ok ? (held.value as { id: string }).id : "";
   const cancelled = cancelTurn(cancelSeat, heldId);
   const afterCancel = await release(cancelSeat, "request-cancel-001");
-  check("unreadable: command-cancel of a held turn answers cancelled and cancels its attempt; release-turn then answers failed-precondition, never released",
+  check("cancel: command-cancel of a held turn answers cancelled and cancels its attempt; release-turn then answers failed-precondition, never released",
     cancelled === "cancelled" && JSON.stringify(cancelSeat.cancelled) === JSON.stringify([att("cancel", 1)]) && refusal(afterCancel, "failed-precondition")
     && !afterCancel.ok && /never released; it was cancelled/.test(afterCancel.error.message), shown(afterCancel));
 }
