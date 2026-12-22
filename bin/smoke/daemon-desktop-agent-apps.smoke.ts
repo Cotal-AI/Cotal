@@ -402,7 +402,7 @@ async function ownExitFirst() {
     // A zombie still answers signal 0, so ESRCH means Node has reaped the login and emitted its exit.
     let loginGoneBeforeAbort = false;
     try { process.kill(pid, 0); } catch (error) { loginGoneBeforeAbort = (error as NodeJS.ErrnoException).code === "ESRCH"; }
-    const abortBeforeClose = !closed;
+    const pendingAtAbort = !closed;
     abort.abort();
     const own = await ran;
     const early = new AbortController();
@@ -410,9 +410,9 @@ async function ownExitFirst() {
     await delay(100);
     early.abort();
     const control = await second;
-    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
-    check(own.code === 3 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && abortBeforeClose && control.cancelled === true,
-      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, abortBeforeClose, control: { cancelled: control.cancelled } })}`);
+    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} pending_at_abort=${pendingAtAbort ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+    check(own.code === 3 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && pendingAtAbort && control.cancelled === true,
+      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, pendingAtAbort, control: { cancelled: control.cancelled } })}`);
   }
   rmSync(marker, { force: true });
   // C10: the login exits 0 by itself, then its 200 ms limit, before the close.
@@ -692,28 +692,24 @@ async function stopDecidedWhenItComes() {
     console.log(`  COUNT ${fields}`);
     check(finished("r5") && status === "0" && !finished("r5c") && controlStatus === "none", `R5: ${fields}`);
   }
-  // R6: the kill path settles before a session holder exits; with no stop, the run settles after it. Times are notes.
+  // R6: the kill path settles before a session holder exits; with no stop, the run settles after it. The holder's state is
+  // read in the run's own settle callback, through a file its EXIT trap writes before its exit closes the output.
   {
-    const order = async (name: string, holder: string, after: string, timeoutMs: number) => {
-      const events: string[] = [];
+    const atSettle = async (name: string, holderSleep: number, after: string, timeoutMs: number) => {
+      const exited = file(`${name}.exited`);
       const started = Date.now();
-      const ran = runChild(login(name, holder, after), [], { env, timeoutMs }).then(result => { events.push("settle"); return result; });
-      const holderPid = file(`${name}.holder`);
-      const gone = (async () => {
-        const pid = await waitFor(() => existsSync(holderPid) ? Number(readFileSync(holderPid, "utf8")) || undefined : undefined, `${name}'s holder pid`);
-        while (true) { try { process.kill(pid, 0); } catch { break; } await delay(20); }
-        events.push("holder-exit");
-      })();
-      const result = await ran;
-      await gone;
-      return { result, settledFirst: events[0] === "settle", ms: Date.now() - started };
+      let settledMs = -1;
+      let holderExitedAtSettle = false;
+      const result = await runChild(login(name, `${setsid} sh -c 'trap "touch \\"${exited}\\"" EXIT; sleep ${holderSleep}'`, after), [], { env, timeoutMs })
+        .then(ran => { holderExitedAtSettle = existsSync(exited); settledMs = Date.now() - started; return ran; });
+      return { result, holderExitedAtSettle, settledMs };
     };
-    const own = await order("r6", `${setsid} sh -c 'echo $$ > "${file("r6.holder")}"; sleep 5'`, loops, 300);
-    const control = await order("r6c", `${setsid} sh -c 'echo $$ > "${file("r6c.holder")}"; sleep 1'`, "exit 0", 5_000);
-    const fields = `kill_settles_before_holder settled_first=${own.settledFirst ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} code=${own.result.code} control_settled_first=${control.settledFirst ? 1 : 0} control_code=${control.result.code}`;
+    const own = await atSettle("r6", 5, loops, 300);
+    const control = await atSettle("r6c", 1, "exit 0", 5_000);
+    const fields = `kill_settles_before_holder holder_exited_at_settle=${own.holderExitedAtSettle ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} code=${own.result.code} control_holder_exited_at_settle=${control.holderExitedAtSettle ? 1 : 0} control_code=${control.result.code}`;
     console.log(`  COUNT ${fields}`);
-    console.log(`  note: R6 times, not predicted: run with the kill ${own.ms} ms, control ${control.ms} ms`);
-    check(own.settledFirst && own.result.timedOut && own.result.code === null && !control.settledFirst && control.result.code === 0, `R6: ${fields}`);
+    console.log(`  note: R6 settle times, not predicted: run with the kill ${own.settledMs} ms, control ${control.settledMs} ms`);
+    check(!own.holderExitedAtSettle && own.result.timedOut && own.result.code === null && control.holderExitedAtSettle && control.result.code === 0, `R6: ${fields}`);
   }
   rmSync(dir, { recursive: true, force: true });
 }
