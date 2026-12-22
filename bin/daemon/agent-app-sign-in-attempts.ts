@@ -3,9 +3,9 @@
  * own: it remembers only the attempts it ran, and a worker that replaces another starts with none.
  *
  * A cancel names the attempt it means, so a cancel aimed at a finished attempt never stops a later one. It is answered only
- * after the named attempt has settled, meaning its request has ended: the provider's login process, if it started, has exited
- * and closed its output, and the change it held is released. It answers with what happened: `cancelled` when a cancel stopped
- * it, `completed` when it ended on its own, and `not-found` for an attempt this worker never started or does not remember.
+ * after the named attempt has settled, meaning its request has ended: the provider's login process, if it started, has exited,
+ * and the change it held is released. It answers with what happened: `cancelled` when a cancel stopped it, `completed` when it
+ * ended on its own, and `not-found` for an attempt this worker never started or does not remember.
  * A cancel naming an attempt that isn't running stops nothing.
  */
 import { randomBytes } from "node:crypto";
@@ -18,15 +18,15 @@ type Outcome = "cancelled" | "completed";
 
 export interface SignInAttempt {
   readonly attempt: string;
-  /** Aborted by a cancel naming this attempt. On it the run kills the provider's login: its whole process group on Linux and
-   *  macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not wait for it, or, when SystemRoot is
-   *  unset, kills only the login's own process. */
+  /** Aborted by a cancel naming this attempt. If the run has not seen the provider's login exit by then, it kills the login:
+   *  its whole process group on Linux and macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not
+   *  wait for it, or, when SystemRoot is unset, kills only the login's own process. If it has, it signals nothing. */
   readonly signal: AbortSignal;
   /** The sign-in calls this when the abort, not the provider, ended it: the abort came before the login started, or it was the
    *  first thing to stop the login, before the time limit, and the login then ended with anything but exit code 0. */
   readonly stoppedByCancel: () => void;
   /** The caller calls this once, after the sign-in has ended in any way: after the login process, if it started, has exited
-   *  and closed its output, and after the change it held is released. */
+   *  and, when nothing stopped it before its output closed, closed its output, and after the change it held is released. */
   readonly settled: () => void;
 }
 
