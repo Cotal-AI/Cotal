@@ -1112,6 +1112,7 @@
     "smoke:seat-platform": "pnpm --filter @cotal-ai/seat build && tsx packages/seat/smoke/platform.smoke.ts",
     "smoke:seat-peer-credentials": "pnpm --filter @cotal-ai/seat build && tsx packages/seat/smoke/peer-credentials-public.smoke.ts",
     "smoke:seat-native-ci": "tsx bin/smoke/seat-native-ci.smoke.ts",
+    "smoke:workspace-native-sdk-download": "tsx packages/workspace/smoke/native-sdk-download.smoke.ts",
     "smoke:seat-installed-dist": "tsx bin/smoke/seat-installed-dist.smoke.ts",
     "smoke:seat-protocol": "pnpm --filter @cotal-ai/seat build && tsx packages/seat/smoke/protocol.smoke.ts",
     "smoke:seat-lifecycle": "pnpm --filter @cotal-ai/seat build && tsx packages/seat/smoke/lifecycle.smoke.ts && tsx packages/seat/smoke/reap-group-identity.smoke.ts",
