@@ -198,7 +198,12 @@ store until nothing is live and `cotal clean store` has run.
 
 - On a direct store, a link already handed out keeps working until it expires, even after the reader
   loses access. The store also sees each uploader's and reader's network address.
-- On a direct store, an upload is one request, so the per-artifact limit stays at 256 MiB.
+- On a direct store, the store's own declared limits bound an artifact: its largest single upload and
+  its largest object. The daemon adds no per-artifact limit and does not count staged bytes, since it
+  stages none; a lifecycle still holds at most 4 uploads in flight. A store that declares no limits
+  keeps the 256 MiB limit. Uploads in parts, for an artifact past one store request, are built into the
+  daemon but are served only once a space moves to contract revision 4, so a client today still sends
+  one request.
 
 - A reference posted on a second channel for bytes already attached on another channel, and never
   confirmed there, is not logged. Readers on that channel are refused with nothing logged.

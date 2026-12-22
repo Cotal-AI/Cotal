@@ -1,5 +1,5 @@
 /**
- * The direct path's index rows (SPEC 13.23, revision 3). Four key families
+ * The direct path's index rows (SPEC 13.23, revisions 3 and 4). Five key families
  * live in the existing index buckets beside the existing rows, and every key comes from `artifact-keys.ts`:
  *
  *  - upload row, reservation bucket, `=u.<uploadId>`: one direct upload from `put-begin` to its end;
@@ -7,7 +7,10 @@
  *    stage, so the sweep keeps the digest until that upload settles;
  *  - kept pointer, possession bucket, `=k.<digestToken>`: the one durable object a digest is read from,
  *    and its epoch;
- *  - generation, possession bucket, `=g.current`: the storage generation every key of the space is under.
+ *  - generation, possession bucket, `=g.current`: the storage generation every key of the space is under;
+ *  - part list, possession bucket, `=l.<uploadId>_<attempt>.<row>`: the length and SHA-256 of each part
+ *    of an object stored in parts, and each row's first offset, as the commit attempt that prepared it
+ *    read them from the store.
  *
  * Writes follow one rule, because keys are deleted and written again: the expected revision is the one
  * just read with deletion markers visible. A key that never held a message is written at 0, a key
@@ -16,9 +19,9 @@
  * its guard immediately before the publish.
  */
 import type { KV, KvEntry } from "@nats-io/kv";
-import { isCasLoss } from "@cotal-ai/core";
+import { isCasLoss, type ArtifactStorePartCheck } from "@cotal-ai/core";
 import {
-  directGenerationKey, directPointerKey, directPendingKey, directUploadKey, principalDigestKey,
+  directGenerationKey, directPartListKey, directPointerKey, directPendingKey, directUploadKey, principalDigestKey,
 } from "./artifact-keys.js";
 import type { Caller, WriteGuard } from "./artifact-index.js";
 
@@ -50,7 +53,53 @@ export interface UploadRow {
   committedAt?: number;
   /** Epoch ms the row became terminal. */
   endedAt?: number;
+  /** Present on an upload in parts. Its `digest` is the empty string and its `size` 0 until a value is
+   *  declared, at `put-begin` or at the commit's move to `finalizing`. */
+  parts?: PartsState;
 }
+
+/** An upload in parts, as its row records it. */
+export interface PartsState {
+  /** Every part but the last holds this many bytes. Present only when `put-begin` declared `size`. */
+  partSize?: number;
+  /** The store's smallest and largest part, when `put-begin` declared no size and part lengths vary. */
+  minPartSize?: number;
+  maxPartSize?: number;
+  maxParts: number;
+  /** The ceiling when `put-begin` declared no size: its `maxSize`, or else the smaller of the store's
+   *  largest object and its part count times its largest part. */
+  maxSize?: number;
+  /** With a ceiling: the sum of the lengths of every part link issued, a part sent again counted again.
+   *  Every write of it is conditioned on the row's revision, so no two links pass the ceiling together. */
+  issued?: number;
+  /** The store's handle, recorded once the store started the upload. Every store request for the upload
+   *  uses this value, never one a client sent. */
+  handle?: string;
+  /** When the store will end the upload if it is still incomplete, epoch ms, as its start answered. */
+  storeEndsAt?: number;
+  /** Epoch ms after which the upload is aborted whatever its deadline: 7 days after `put-begin`. */
+  endsAt: number;
+  /** The expiry, epoch ms, of each part link issued that may not have expired yet. */
+  links: number[];
+  /** Set by the move to `finalizing`: the digest the first phase settled and what it read. The row's own
+   *  `digest` and `size` keep what `put-begin` declared until the move to `publishing`, so a restore
+   *  leaves the upload as it began. */
+  final?: { digest: string; size: number; count: number; partsDigest: string };
+  /** The commit attempt that prepares the part list rows, set with `final`. */
+  attempt?: string;
+  /** Who works the row now: a commit or a resume, until `until` (epoch ms) at the latest. */
+  hold?: { id: string; until: number };
+  /** The `restoring` state of SPEC 13.23.5 **Undoing a commit**, kept on a `finalizing` row so that every
+   *  reader that treats `finalizing` as live treats it so too. Set by a conditioned write before an undo
+   *  removes anything: the row then only goes back to `open`, and is never completed or committed. */
+  restoring?: boolean;
+  /** Set on a row ended while the store may still hold its upload: each sweep aborts it until the store
+   *  holds no such upload. */
+  abortPending?: boolean;
+}
+
+/** What a pointer to an object stored in parts records about the object's part list. */
+export interface PointerParts { partSize?: number; count: number; partsDigest: string; attempt: string }
 
 export interface PointerRow {
   uploadId: string;
@@ -59,6 +108,8 @@ export interface PointerRow {
   name: string;
   mediaType: string;
   generation: string;
+  /** Present when the object was stored in parts: it is that upload's own object, shared with no other. */
+  parts?: PointerParts;
   /** `claiming`: a removal took the pointer and has not yet checked attachments again; it is resolved to
    *  `kept` or `deleting` before anything is removed. `deleting`: removal owns it. */
   state: "kept" | "claiming" | "deleting";
@@ -155,6 +206,81 @@ export class DirectIndex {
   deleteReservation(digest: string, caller: Caller, revision: number, guard: WriteGuard): Promise<boolean> {
     return deleteAt(this.kv.reserve, principalDigestKey(digest, caller), revision, guard, "the reservation delete");
   }
+
+  /** Write one attempt's part list, create-only: each row holds up to {@link PART_LIST_ROW} parts' lengths
+   *  and SHA-256 values and the offset of its first part. A row already there must hold the same values,
+   *  so a resume repairs a list a stop cut short and never takes another list's values. Returns false
+   *  when a row holds other values. */
+  async writePartList(uploadId: string, attempt: string, parts: readonly ArtifactStorePartCheck[], guard: WriteGuard): Promise<boolean> {
+    let offset = 0;
+    for (let row = 0; row * PART_LIST_ROW < parts.length; row++) {
+      const slice = parts.slice(row * PART_LIST_ROW, (row + 1) * PART_LIST_ROW);
+      const value: PartListRow = { o: offset, p: packParts(slice) };
+      for (const q of slice) offset += q.size;
+      const key = directPartListKey(uploadId, attempt, row);
+      const same = (v: PartListRow | undefined): boolean => v?.o === value.o && v.p === value.p;
+      const r = await readKey<PartListRow>(this.kv.possess, key);
+      if (r.value !== undefined) { if (!same(r.value)) return false; continue; }
+      if ((await writeAt(this.kv.possess, key, r, value, guard, "a part list row")) === undefined) {
+        if (!same((await readKey<PartListRow>(this.kv.possess, key)).value)) return false;
+      }
+    }
+    return true;
+  }
+
+  /** One attempt's part list for `count` parts, each with its offset, or undefined when any row is
+   *  missing or does not parse, or the offsets are not contiguous from 0. */
+  async partList(uploadId: string, attempt: string, count: number): Promise<(ArtifactStorePartCheck & { offset: number })[] | undefined> {
+    const out: (ArtifactStorePartCheck & { offset: number })[] = [];
+    let offset = 0;
+    for (let row = 0; row * PART_LIST_ROW < count; row++) {
+      const r = await readKey<PartListRow>(this.kv.possess, directPartListKey(uploadId, attempt, row));
+      if (r.value === undefined || r.value.o !== offset) return undefined;
+      const parts = unpackParts(r.value.p);
+      if (parts === undefined) return undefined;
+      for (const q of parts) { out.push({ ...q, offset }); offset += q.size; }
+    }
+    return out.length === count ? out : undefined;
+  }
+
+  /** Remove one attempt's part list rows for `count` parts. Idempotent. */
+  async removePartList(uploadId: string, attempt: string, count: number, guard: WriteGuard): Promise<void> {
+    for (let row = 0; row * PART_LIST_ROW < count; row++) {
+      const key = directPartListKey(uploadId, attempt, row);
+      const r = await readKey<PartListRow>(this.kv.possess, key);
+      if (r.value !== undefined) await deleteAt(this.kv.possess, key, r.revision, guard, "a part list row delete");
+    }
+  }
+}
+
+/** Parts per part list row. 64 parts of an 8-byte length and a 32-byte SHA-256 are 2,560 bytes, which
+ *  base64 keeps, with the first part's offset, under the index bucket's 4 KiB row bound. */
+export const PART_LIST_ROW = 64;
+
+/** One part list row: `o`, the offset of its first part; `p`, each part's length as an 8-byte unsigned
+ *  big-endian integer followed by its raw SHA-256, joined in part order, as base64. */
+interface PartListRow { o: number; p: string }
+
+function packParts(parts: readonly ArtifactStorePartCheck[]): string {
+  return Buffer.concat(parts.map((q) => {
+    const b = Buffer.alloc(40);
+    b.writeBigUInt64BE(BigInt(q.size));
+    Buffer.from(q.sha256.slice("sha256:".length), "hex").copy(b, 8);
+    return b;
+  })).toString("base64");
+}
+
+function unpackParts(packed: unknown): ArtifactStorePartCheck[] | undefined {
+  if (typeof packed !== "string") return undefined;
+  const raw = Buffer.from(packed, "base64");
+  if (raw.length === 0 || raw.length % 40 !== 0) return undefined;
+  const out: ArtifactStorePartCheck[] = [];
+  for (let i = 0; i < raw.length; i += 40) {
+    const size = raw.readBigUInt64BE(i);
+    if (size < 1n || size > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+    out.push({ size: Number(size), sha256: `sha256:${raw.subarray(i + 8, i + 40).toString("hex")}` });
+  }
+  return out;
 }
 
 /** The possession row, with the direct path's ordering fields. */

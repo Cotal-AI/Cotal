@@ -26,9 +26,9 @@ import {
   AmbiguousAclAlias, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS,
   assertLifecycleToken, EpEnvelopeError, principalKey,
   type ArtifactsConfirmAttachInput, type ArtifactsFetchBeginInput, type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkInput,
-  type ArtifactsFetchChunkReply, type ArtifactsPinInput, type ArtifactsPutBeginInput, type ArtifactsPutBeginOutput,
-  type ArtifactsPutChunkInput, type ArtifactsPutChunkOutput, type ArtifactsPutCommitInput, type ArtifactsPutCommitOutput,
-  type ArtifactStoreSpace, type EpCaller, type EpServeContext,
+  type ArtifactsFetchChunkReply, type ArtifactsPinInput, type ArtifactsPutBeginInputR4, type ArtifactsPutBeginOutput, type ArtifactsPutBeginOutputR4,
+  type ArtifactsPutChunkInput, type ArtifactsPutChunkOutput, type ArtifactsPutCommitInputR4, type ArtifactsPutCommitOutput, type ArtifactsPutCommitOutputR4,
+  type ArtifactsPutPartInput, type ArtifactsPutPartOutput, type ArtifactStoreSpace, type EpCaller, type EpServeContext,
 } from "@cotal-ai/core";
 import type { ArtifactIndex, Caller, WriteGuard } from "./artifact-index.js";
 import { concreteChannel } from "./artifact-keys.js";
@@ -36,6 +36,7 @@ import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
 import { directFetchChunk, directPutBegin, directPutCommit, DIRECT, type DirectDeps } from "./artifact-direct.js";
+import { directPutPart } from "./artifact-direct-parts.js";
 import type { DirectRecord } from "./artifact-direct-objects.js";
 
 type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted";
@@ -93,6 +94,8 @@ export interface VerbDeps {
   locks: DigestLocks;
   /** The direct path's handles when the installed store takes bytes directly (SPEC 13.23 rev 3). */
   direct?: () => DirectDeps | undefined;
+  /** The contract revision the space's server serves: one per space, 3 until the space moves to 4. */
+  revision?: 3 | 4;
   now?: () => number;
   /** Ordered test barriers: awaited at the named point of a real handler, so a cell holds a verb there
    *  and drives the sweep or a quiesce against it. Absent in a running daemon. */
@@ -122,6 +125,7 @@ export class ArtifactVerbs {
     this.putBegin = fenced(this.putBegin);
     this.putChunk = fenced(this.putChunk);
     this.putCommit = fenced(this.putCommit);
+    this.putPart = fenced(this.putPart);
     this.fetchBegin = fenced(this.fetchBegin);
     this.fetchChunk = fenced(this.fetchChunk);
     this.confirmAttach = fenced(this.confirmAttach);
@@ -141,9 +145,22 @@ export class ArtifactVerbs {
     this.staging.dropAll();
   }
 
-  putBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutBeginOutput> => {
+  private revision(): 3 | 4 { return this.deps.revision ?? 3; }
+
+  putBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutBeginOutput | ArtifactsPutBeginOutputR4> => {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-begin");
-    const args = sctx.request.args as unknown as ArtifactsPutBeginInput;
+    const args = sctx.request.args as unknown as ArtifactsPutBeginInputR4;
+    // A store that takes bytes directly stages nothing here: its own declared limits bound the size, and
+    // neither the per-artifact limit nor the staging bounds of Put apply (SPEC 13.23.5).
+    const direct = this.deps.direct?.();
+    if (direct !== undefined) {
+      this.stores("put-begin");
+      const fence = writeFence(scope);
+      return directPutBegin(direct, caller, args, fence.guard, fence.reply, sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined, this.revision());
+    }
+    // Every other store stages the bytes in this process and hashes them here, so it needs both values now.
+    if (args.size === undefined || args.digest === undefined)
+      throw notExecuted("bad-request", "put-begin: this space's store needs the size and the digest at put-begin; nothing was staged");
     if (args.size > ARTIFACT_MAX_BYTES) throw notExecuted("resource-exhausted", `put-begin: ${args.size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit; nothing was staged`);
     if (args.size === 0) throw notExecuted("bad-request", "put-begin: an artifact holds at least one byte; nothing was staged");
     const over = this.staging.refusal(caller, args.size);
@@ -151,11 +168,6 @@ export class ArtifactVerbs {
     const { objects } = this.stores("put-begin");
     const tooSmall = objects.admits(args.size);
     if (tooSmall !== undefined) throw notExecuted("resource-exhausted", `put-begin: ${tooSmall}; nothing was staged`);
-    const direct = this.deps.direct?.();
-    if (direct !== undefined) {
-      const fence = writeFence(scope);
-      return directPutBegin(direct, caller, args, fence.guard, fence.reply, sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined);
-    }
     scope.fence.check(scope.generation, "staging the upload");
     const uploadId = randomBytes(16).toString("hex");
     this.staging.begin(uploadId, { caller, name: args.name, mediaType: args.mediaType, size: args.size, digest: args.digest, blockBytes: objects.blockBytes });
@@ -185,16 +197,30 @@ export class ArtifactVerbs {
     return { received: s.received };
   };
 
-  putCommit = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutCommitOutput> => {
+  /** `put-part` (revision 4): one signed link for one part of an upload in parts. */
+  putPart = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutPartOutput> => {
+    const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-part");
+    const args = sctx.request.args as unknown as ArtifactsPutPartInput;
+    const direct = this.deps.direct?.();
+    if (direct === undefined) throw notExecuted("failed-precondition", "put-part: this space's store takes no uploads in parts; use put-chunk");
+    const fence = writeFence(scope);
+    return directPutPart(direct, caller, args, fence.guard, fence.reply, sctx.replyFits ? (v) => sctx.replyFits!(v, FETCH_REPLY_CEILING) : undefined);
+  };
+
+  putCommit = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsPutCommitOutput | ArtifactsPutCommitOutputR4> => {
     const caller = await this.deps.fenceCaller(sctx.subject.caller, "put-commit");
-    const args = sctx.request.args as unknown as ArtifactsPutCommitInput;
+    const args = sctx.request.args as unknown as ArtifactsPutCommitInputR4;
     const direct = this.deps.direct?.();
     if (direct !== undefined) {
       const fence = writeFence(scope);
-      const out = await directPutCommit(direct, caller, args.uploadId, fence.guard, (d, work) => this.deps.locks.run(d, work));
+      const out = await directPutCommit(direct, caller, args.uploadId, fence.guard, (d, work) => this.deps.locks.run(d, work), { digest: args.digest, size: args.size });
       fence.reply("the commit reply");
-      return out;
+      // Revision 4 names how the store checked the bytes; a receipt kept from revision 3 was checked whole.
+      if (this.revision() === 4) return "check" in out ? out : { ...out, check: { kind: "sha256" as const } };
+      return { digest: out.digest, size: out.size };
     }
+    if (args.digest !== undefined || args.size !== undefined)
+      throw notExecuted("bad-request", "put-commit: this space's store takes the size and the digest at put-begin only; nothing was committed");
     if (this.staging.own(args.uploadId, caller) === undefined)
       throw notExecuted("not-found", `put-commit: no upload ${args.uploadId} is staged for you; begin a new one`);
     const fence = writeFence(scope);
@@ -232,7 +258,8 @@ export class ArtifactVerbs {
       return { digest, size: s.size };
     }, (e) => e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed");
     fence.reply("the commit reply");
-    return committed;
+    // This store hashed the whole artifact itself.
+    return this.revision() === 4 ? { ...committed, check: { kind: "sha256" as const } } : committed;
   };
 
   /** Fetch's gate and digest answer, re-run on every chunk (S7). Returns the attachment's metadata. */

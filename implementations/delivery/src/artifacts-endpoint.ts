@@ -186,7 +186,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       else if (ownership.kind === "take-over") await takeOver(change);
       const kvmData = new Kvm(data.nc);
       const set = await storeSet(ctx.space, data, sweeper, sweepKv, kvmData, objects);
-      await attachDirect(set, kvmData, ctx.space, direct);
+      await attachDirect(set, kvmData, ctx.space, direct, { guard: (what) => stillOurs(`before ${what} of the store's part probe`), log: ctx.log });
       return {
         install: (scope) => {
           const previous = installed;

@@ -116,7 +116,105 @@ export interface ArtifactStoreDirectAt {
   removeDurable(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
   /** Names only: stage upload ids and durable (digest, uploadId) pairs, with the store's times. */
   inventory(): Promise<{ staged: ArtifactStoreDated<string>[]; durable: ArtifactStoreDated<{ digest: string; uploadId: string }>[] }>;
+  /** Present on a store that takes uploads in parts. */
+  readonly parts?: ArtifactStorePartsAt;
 }
+
+/** One part of an upload in parts, as the store lists it. */
+export interface ArtifactStorePart {
+  /** 1 to the store's part count. */
+  number: number;
+  size: number;
+  /** The SHA-256 the store checked for this part, as `sha256:<hex>`, or undefined when it recorded none. */
+  sha256?: string;
+  /** The store's validator for this part. A completion names it; the daemon never stores it. */
+  etag: string;
+}
+
+/** One part's length and the SHA-256 the store checked for it, as `sha256:<hex>`. */
+export interface ArtifactStorePartCheck { size: number; sha256: string }
+
+/** The object an upload in parts completed into, by the store's own account. */
+export interface ArtifactStorePartsObject {
+  size: number;
+  /** How many parts the completed object holds. */
+  parts: number;
+  /** The checksum type the store reports: `COMPOSITE` when it checked each part. */
+  checksumType?: string;
+  /** The length and the SHA-256 the store recorded for each of the object's parts, in part order, or
+   *  undefined when the store cannot report them. The daemon checks them against the commit's
+   *  `partsDigest` and rebuilds a missing part list row from them. */
+  partChecks?: readonly ArtifactStorePartCheck[];
+}
+
+/** What a store answers when it starts an upload in parts. */
+export interface ArtifactStorePartsStart {
+  handle: string;
+  /** When the store will end this upload, at this key, if it is still incomplete then, in epoch ms; or
+   *  undefined when no rule of the store ends it. */
+  endsAtMs?: number;
+  /** The store's name for the rule that sets `endsAtMs`. */
+  rule?: string;
+}
+
+/** A direct store's uploads in parts under one storage generation. Every upload sits at a key of its
+ *  own for its upload id, outside the keys of uploads in one request. Every mutating call runs `guard`
+ *  immediately before each send. Anything ambiguous throws: a store that did not answer is never read
+ *  as an answer. */
+export interface ArtifactStorePartsAt {
+  /** Start an upload in parts at the key of `uploadId`, with the safe metadata, a SHA-256 check on every
+   *  part and no tags. Returns the store's handle for it and the end the store set for it. */
+  start(uploadId: string, guard: ArtifactStoreGuard): Promise<ArtifactStorePartsStart>;
+  /** A PUT link for part `part` of the upload `handle` names, with the part's SHA-256 and its length
+   *  signed in, so the store refuses any other bytes for it. Signs locally. */
+  partLink(uploadId: string, handle: string, part: number, sha256: string, length: number): Promise<ArtifactStoreLink>;
+  /** The parts the store holds for the upload, in part order, or "absent" when the store holds no such
+   *  upload. A store answers "absent" only once a completion or an abort of the upload has taken effect,
+   *  so an object read after that answer sees a completion that landed. */
+  listParts(uploadId: string, handle: string): Promise<ArtifactStorePart[] | "absent">;
+  /** Complete the upload from exactly these parts. "part-changed" when the store refused because a part
+   *  is not the one named. Anything else throws, a store that did not answer or holds no such upload
+   *  included, because the store may have completed the upload. */
+  complete(uploadId: string, handle: string, parts: readonly { number: number; etag: string; sha256: string }[], guard: ArtifactStoreGuard): Promise<"completed" | "part-changed">;
+  /** Abort the upload. "absent" once the store holds no such upload; "aborted" when this call ended it. */
+  abort(uploadId: string, handle: string, guard: ArtifactStoreGuard): Promise<"aborted" | "absent">;
+  /** The completed object at the key of `uploadId`, or "absent" only when the store proved it absent. */
+  object(uploadId: string): Promise<ArtifactStorePartsObject | "absent">;
+  /** A GET link for one closed range of the completed object. Signs locally. */
+  rangeLink(uploadId: string, offset: number, length: number): Promise<ArtifactStoreLink>;
+  /** Remove the completed object. Idempotent. */
+  remove(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
+  /** Names only: the upload ids of the completed objects under this generation, with the store's times. */
+  inventory(): Promise<ArtifactStoreDated<string>[]>;
+}
+
+/** The limits a store declares for uploads in parts. */
+export interface ArtifactStorePartLimits {
+  readonly minPartBytes: number;
+  readonly maxPartBytes: number;
+  readonly maxParts: number;
+  /** The store ends no upload in parts before it has been incomplete this many days, and ends, with no
+   *  request from the daemon, every one left incomplete longer: the store's abandon age. */
+  readonly abandonAgeDays: number;
+  /** Whether the store answers that it holds no such upload only once a completion it accepted for that
+   *  upload, if any, is readable at the upload's key. A store that does not is offered no parts, because
+   *  the daemon could not tell an ended upload from a completion still landing. */
+  readonly absentAfterCompletion: boolean;
+}
+
+/** What a direct store can hold, as it declares it. The daemon sets no per-artifact limit of its own on
+ *  a store that declares these, and refuses at `put-begin` an artifact past them. */
+export interface ArtifactStoreDirectLimits {
+  /** The largest artifact one upload request carries. */
+  readonly maxSingleBytes: number;
+  /** The largest object the store holds. */
+  readonly maxObjectBytes: number;
+  /** Present on a store that takes uploads in parts. */
+  readonly parts?: ArtifactStorePartLimits;
+}
+
+/** What the part probe found: a capability, never a refusal. */
+export type ArtifactStorePartProbe = { parts: true } | { parts: false; reason: string };
 
 /** The direct facet of a store that takes bytes itself (SPEC 13.23 revision 3). */
 export interface ArtifactStoreDirect {
@@ -124,12 +222,41 @@ export interface ArtifactStoreDirect {
   readonly linkTtlSeconds: number;
   /** Identifies the bound location. Records carry it. */
   readonly configId: string;
+  /** What this store can hold. A store that declares nothing holds an artifact of at most the revision 3
+   *  limit, 256 MiB, in one request, and takes no uploads in parts. */
+  readonly limits?: ArtifactStoreDirectLimits;
   /** The operations under one storage generation, which the daemon allocates. */
   at(generation: string): ArtifactStoreDirectAt;
   /** Run this store's bind-time or daily proof against the bound location. Refuses by name. */
   prove(level: "bind" | "daily", guard: ArtifactStoreGuard): Promise<void>;
+  /** The part probe, run after a passing bind or daily proof, apart from it. It checks that the store
+   *  takes every request an upload in parts needs, each of which must succeed: a start, a part link that
+   *  stores its part, a listing, a completion, a read of the completed object with its per-part record,
+   *  an abort and a listing that shows the aborted upload gone. It checks that the store refuses a part
+   *  whose bytes do not match the SHA-256 signed into its link, and that a part link cannot write outside
+   *  the keys of uploads in parts; a refusal counts only when the store kept nothing and the same request
+   *  with the right bytes, or inside those keys, then succeeds. A failed check answers `parts: false` with
+   *  the reason; the daemon then offers no uploads in parts. */
+  probeParts?(level: "bind" | "daily", guard: ArtifactStoreGuard): Promise<ArtifactStorePartProbe>;
   /** Remove proof objects older than `beforeEpochMs`. Needs no generation. */
   sweepProofs(beforeEpochMs: number, guard: ArtifactStoreGuard): Promise<number>;
+}
+
+/** `sha256:<hex>` over, for each part in part order, its length as an 8-byte unsigned big-endian integer
+ *  followed by its 32-byte SHA-256. The daemon and every store compute a part list's digest with this
+ *  one function. Throws on a length that is not a whole number from 1 to 2^53 - 1 or a malformed SHA-256. */
+export function artifactPartsDigest(parts: readonly ArtifactStorePartCheck[]): string {
+  const h = createHash("sha256");
+  const len = Buffer.alloc(8);
+  for (const p of parts) {
+    const m = /^sha256:([0-9a-f]{64})$/.exec(p.sha256);
+    if (!m) throw new Error("artifactPartsDigest: a part SHA-256 is not sha256:<64 hex>");
+    if (!Number.isSafeInteger(p.size) || p.size < 1) throw new Error("artifactPartsDigest: a part length is not a whole number of at least one byte");
+    len.writeBigUInt64BE(BigInt(p.size));
+    h.update(len);
+    h.update(Buffer.from(m[1]!, "hex"));
+  }
+  return `sha256:${h.digest("hex")}`;
 }
 
 /** The opaque handles a store opens over. The daemon passes what it holds; a store reads only the

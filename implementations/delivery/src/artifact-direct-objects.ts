@@ -5,12 +5,36 @@
  * runs in `artifact-direct-sweep.ts`, so the digest-keyed removal methods refuse.
  */
 import {
-  ARTIFACT_MAX_BYTES, type ArtifactStore, type ArtifactStoreDirect, type ArtifactStoreGuard, type ArtifactStoreRecord, type ArtifactStoreSpace,
+  ARTIFACT_MAX_BYTES, type ArtifactStore, type ArtifactStoreDirect, type ArtifactStoreDirectLimits, type ArtifactStoreGuard, type ArtifactStoreRecord,
+  type ArtifactStoreSpace,
 } from "@cotal-ai/core";
-import type { DirectIndex } from "./artifact-direct-index.js";
+import type { DirectIndex, PointerParts } from "./artifact-direct-index.js";
 
-/** The record `stat` returns on a direct store. */
-export type DirectRecord = ArtifactStoreRecord & { epoch: string; uploadId: string; generation: string };
+/** The record `stat` returns on a direct store. `parts` is set when the object was stored in parts. */
+export type DirectRecord = ArtifactStoreRecord & { epoch: string; uploadId: string; generation: string; parts?: PointerParts };
+
+/** What a direct store can hold. A store that declares no limits holds an artifact of at most the
+ *  revision 3 limit in one request and takes no uploads in parts, as before revision 4. */
+export function directLimits(direct: Pick<ArtifactStoreDirect, "limits">): ArtifactStoreDirectLimits & { declared: boolean } {
+  const l = direct.limits;
+  if (l === undefined) return { maxSingleBytes: ARTIFACT_MAX_BYTES, maxObjectBytes: ARTIFACT_MAX_BYTES, declared: false };
+  return { ...l, declared: true };
+}
+
+/** Why a direct store's declared limits are not usable, or undefined. Checked when a store is bound, so
+ *  a store that declares nonsense refuses by name rather than admitting by accident. */
+export function directLimitsRefusal(direct: Pick<ArtifactStoreDirect, "limits">): string | undefined {
+  const l = direct.limits;
+  if (l === undefined) return undefined;
+  const pos = (n: unknown): boolean => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+  if (!pos(l.maxSingleBytes) || !pos(l.maxObjectBytes)) return "the store's declared upload and object limits are not positive whole numbers of bytes";
+  if (l.maxSingleBytes > l.maxObjectBytes) return "the store declares a single upload larger than its largest object";
+  const p = l.parts;
+  if (p === undefined) return undefined;
+  if (!pos(p.minPartBytes) || !pos(p.maxPartBytes) || !pos(p.maxParts) || !pos(p.abandonAgeDays)) return "the store's declared part limits are not positive whole numbers";
+  if (p.minPartBytes > p.maxPartBytes) return "the store declares a smallest part larger than its largest part";
+  return undefined;
+}
 
 const refuse = (what: string): never => {
   throw new Error(`artifacts: ${what} runs through the direct sweep on a store that takes bytes directly`);
@@ -34,8 +58,12 @@ export class DirectObjects implements ArtifactStoreSpace {
     return d;
   }
 
+  /** The store's own largest object bounds an artifact here, and the daemon adds no limit of its own
+   *  (SPEC 13.23.5). A store that declares none keeps the revision 3 limit. */
   admits(size: number): string | undefined {
-    return size > ARTIFACT_MAX_BYTES ? `${size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit` : undefined;
+    const l = directLimits(this.direct);
+    if (size <= l.maxObjectBytes) return undefined;
+    return l.declared ? `${size} bytes is past the store's largest object of ${l.maxObjectBytes} bytes` : `${size} bytes is over the ${ARTIFACT_MAX_BYTES}-byte artifact limit`;
   }
 
   async stat(digest: string): Promise<DirectRecord | undefined> {
@@ -45,7 +73,7 @@ export class DirectObjects implements ArtifactStoreSpace {
     const v = p.value;
     return {
       digest, size: v.size, blocks: Math.ceil(v.size / this.blockBytes), name: v.name, mediaType: v.mediaType,
-      epoch: v.epoch, uploadId: v.uploadId, generation: v.generation,
+      epoch: v.epoch, uploadId: v.uploadId, generation: v.generation, ...(v.parts !== undefined ? { parts: v.parts } : {}),
     };
   }
 
