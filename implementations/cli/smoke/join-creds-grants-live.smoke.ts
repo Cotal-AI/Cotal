@@ -5,6 +5,7 @@ import { strict as assert } from "node:assert";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect as tcpConnect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -117,29 +118,56 @@ try {
   await daemon.markDeliveryLeaseReady(0, lease);
   check("delivery responder has bound and marked its lease ready", true);
 
-  // The endpoint caller writes its local intent before opening the provisioning connection. Drop
-  // the broker as soon as that file appears: the command must distinguish that acknowledged write
-  // from a failure to publish the intent. The missing output is the control for no completed caller.
+  // The endpoint caller writes its local intent before opening the provisioning connection. A
+  // loopback relay forwards discovery, then drops every new connection once that file appears: the
+  // command must distinguish the acknowledged write from a failure to start the provisioner. The
+  // missing output is the control for no completed caller.
   {
     const service = await serveCallerFixture(auth, broker.servers, space);
+    const sockets = new Set<Socket>();
+    let dropped = 0;
+    let relay: ReturnType<typeof createServer> | undefined;
     try {
       const out = join(dir, "caller-after-intent.creds"), intent = `${out}.issuance.json`;
+      const upstreamPort = Number(new URL(broker.servers).port);
+      relay = createServer((client) => {
+        sockets.add(client);
+        client.once("close", () => sockets.delete(client));
+        client.on("error", () => {});
+        if (existsSync(intent)) {
+          dropped++;
+          client.resetAndDestroy();
+          return;
+        }
+        const upstream = tcpConnect(upstreamPort, "127.0.0.1");
+        sockets.add(upstream);
+        upstream.once("close", () => { sockets.delete(upstream); client.destroy(); });
+        upstream.on("error", () => client.destroy());
+        client.on("close", () => upstream.destroy());
+        client.pipe(upstream).pipe(client);
+      });
+      await new Promise<void>((ready, reject) => {
+        relay!.once("error", reject);
+        relay!.listen(0, "127.0.0.1", ready);
+      });
+      const address = relay.address();
+      if (!address || typeof address === "string") throw new Error("the caller fixture relay did not bind a TCP port");
+      recordMesh({ space, server: `nats://127.0.0.1:${address.port}`, root: project, mode: "auth", ts: new Date().toISOString() });
       const run = cli("auth", "mint", "caller_after_intent", "--space", space, "--endpoint", service.endpoint, "--out", out, "--json");
-      await until(() => existsSync(intent) || run.proc.exitCode !== null);
-      let code: number | null = run.proc.exitCode;
-      if (existsSync(intent) && code === null) {
-        await broker.interrupt(async () => { code = await run.exited; });
-      } else {
-        code = await run.exited;
-      }
+      const code = await run.exited;
       const text = run.output();
       const reason = text.includes("the original local issuance intent was written; no caller provisioning was submitted and the intent was retained") ? "intent-written"
         : text.includes("intent publication was not confirmed") ? "publication-unconfirmed" : "other";
       check("endpoint caller failure after its intent write has one complete retained-intent outcome",
-        code === 3 && existsSync(intent) && !existsSync(out) && text.includes("OPERATION_UNKNOWN")
+        code === 3 && dropped > 0 && existsSync(intent) && !existsSync(out) && text.includes("OPERATION_UNKNOWN")
           && (reason === "intent-written" || reason === "publication-unconfirmed"), text);
-      console.log(`OBS static_issuer caller_after_intent reason=${reason} intent=present output=absent provisioning=submission-not-reached`);
-    } finally { await service.close(); }
+      console.log(`OBS static_issuer caller_after_intent reason=${reason} intent=present output=absent provisioning=submission-not-reached relay_drops=${dropped}`);
+    } finally {
+      recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
+      for (const socket of sockets) socket.destroy();
+      if (relay?.listening) await new Promise<void>((done) => relay!.close(() => done()));
+      await service.close();
+    }
   }
 
   // S1 observes the shipped `cotal auth mint` issuer in all three protected-record states. Its row
@@ -260,7 +288,10 @@ try {
       const code = await run.exited;
       const shape = code === 0 && existsSync(out) ? shapeOf(out) : "missing";
       const grants = code === 0 ? (JSON.parse(run.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { result?: { grants?: { read?: string[]; post?: string[]; fromIdentity?: string[] } } }).result?.grants : undefined;
-      const complete = code === 0 && existsSync(out) && grants?.read?.includes("general") === true && grants.post?.includes("general") === true;
+      const complete = code === 0 && existsSync(out) && shape === current
+        && grants?.read?.includes("general") === true && grants.post?.includes("general") === true
+        && grants.read.includes(channel) && grants.post.includes(channel)
+        && grants.fromIdentity?.includes("read") === true && grants.fromIdentity.includes("post");
       check(`grant carry ${from} to ${current}: shipped identity remint has one complete credential outcome`, complete, run.output());
       console.log(`OBS static_issuer grant_carry from=${from} current=${current} shape=${shape} plugin_read=${grants?.read?.includes(channel) === true} plugin_post=${grants?.post?.includes(channel) === true} carried=${grants?.fromIdentity?.join("/") ?? "none"}`);
       return { shape, grants };
@@ -268,10 +299,8 @@ try {
     const sameMode = await carry("carry_isolated", "isolated", "isolated", 4);
     const routedOff = await carry("carry_isolated_off", "isolated", "legacy", 5);
     const routedOn = await carry("carry_legacy_on", "legacy", "isolated", 6);
-    check("grant carry observations are never minted on the opposite routing rail",
-      (sameMode.shape === "missing" || sameMode.shape === "isolated")
-        && (routedOff.shape === "missing" || routedOff.shape === "legacy")
-        && (routedOn.shape === "missing" || routedOn.shape === "isolated"),
+    check("grant carry uses the current routing rail in all three source/current combinations",
+      sameMode.shape === "isolated" && routedOff.shape === "legacy" && routedOn.shape === "isolated",
       JSON.stringify({ sameMode: sameMode.shape, routedOff: routedOff.shape, routedOn: routedOn.shape }));
 
     // Replacement warnings read the old credential but never inherit from it. One replacement
@@ -286,7 +315,9 @@ try {
     const droppedCode = await dropped.exited;
     const droppedWarning = (JSON.parse(dropped.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code?: string; message?: string }[] })
       .warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
-    check("plugin replacement drop has one successful replacement outcome", droppedCode === 0, dropped.output());
+    check("plugin replacement drop names the held plugin read and post grants",
+      droppedCode === 0 && droppedWarning?.includes(`held read ${channel}, post ${channel}`) === true
+        && droppedWarning.includes(`--allow-subscribe ${channel} --allow-publish ${channel}`), dropped.output());
     console.log(`OBS static_issuer replace_plugin_drop warning=${JSON.stringify(droppedWarning ?? "absent")}`);
 
     await mintStanding("replace_plugin_same");
@@ -295,7 +326,8 @@ try {
     const sameCode = await same.exited;
     const sameWarning = (JSON.parse(same.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code?: string; message?: string }[] })
       .warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
-    check("plugin replacement control has one successful replacement outcome", sameCode === 0, same.output());
+    check("plugin replacement control names the same grants and emits no changed-grants warning",
+      sameCode === 0 && sameWarning === undefined, same.output());
     console.log(`OBS static_issuer replace_plugin_same warning=${JSON.stringify(sameWarning ?? "absent")}`);
     await setMode(false, 7);
   }
