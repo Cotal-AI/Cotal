@@ -16,6 +16,7 @@ import {
   type ModReloadArm, type ModReloadHandoff, type ReloadInventory, type StreamRequest,
 } from "./command-frames.js";
 import { CLAUDE_FLOOR_TEXT as FLOOR_TEXT, claudeReleaseRefusal } from "./claude-release.js";
+import { PLUGIN_RELOAD_SUCCESS } from "./plugin-reload-output.js";
 
 const NO_READER =
   `the command mod is not running in this Claude Code session; it needs Claude Code ${FLOOR_TEXT} or later with mods on ` +
@@ -298,9 +299,7 @@ class CommandSocket implements CommandFeed {
         (frame.after!.digest !== frame.before.digest || frame.after!.count !== frame.before.count)) return void s.end("mismatch\n");
     this.pending.delete(frame.id);
     if (frame.outcome === "applied") {
-      waiting.resolve({ id: frame.id, op: "run", outcome: "started", output: frame.changed
-        ? "Claude Code reloaded its plugins. The command list changed."
-        : "Claude Code reloaded its plugins. The command list is the same as before." });
+      waiting.resolve({ id: frame.id, op: "run", outcome: "started", output: PLUGIN_RELOAD_SUCCESS });
     } else {
       waiting.resolve({ id: frame.id, op: "error", reason: "Claude Code started reloading its plugins, but Cotal could not confirm the result. Check the session." });
     }

@@ -956,9 +956,11 @@ panel or a settings write: `/context`, `/compact`, `/init`, `/security-review`, 
 Before Claude starts it, the mod records the request in the native session state and the command
 socket confirms that it can accept the handoff. A reader without that capability refuses the command
 and says to restart the session. After the reload, the new mod reads Claude's command list and
-compares it with the list from before the run. The output says whether the list changed or is the
-same as before. If the reload started but Cotal cannot confirm that read, the command is `unknown`
-and tells the person to check the session. Cotal never starts the reload a second time.
+compares it with the list from before the run. Whether the list changed or stayed the same, success
+outputs `Claude Code reloaded its active plugins.` The attached path never emits the structured
+session's held or reload-errors output because the attached engine reports neither result. If the
+reload started but Cotal cannot confirm that read, the command is `unknown` and tells the person to
+check the session. Cotal never starts the reload a second time.
 
 The connector starts a queued command only while the seat runs no turn and waits on no dialog, as its
 presence shows. A command reads `started` once Claude started it: a prompt command or a skill once

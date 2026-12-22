@@ -5,6 +5,7 @@ import { StructuredOptions, setStructuredModel, structuredCommands, structuredMo
 import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import { usageOutput } from "./usage-output.js";
+import { PLUGIN_RELOAD_SUCCESS } from "./plugin-reload-output.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
 
 const ACK_MS = 8_000;
@@ -107,7 +108,7 @@ export class StructuredSeat implements CommandDispatcher {
       const row = record(server);
       return row?.name === "cotal" && row.status === "connected";
     })) throw new Error("Claude Code did not confirm the Cotal tool connection after plugin reload.");
-    return { output: reply.error_count === 0 ? "Claude Code reloaded its active plugins." : "Claude Code reported plugin reload errors." };
+    return { output: reply.error_count === 0 ? PLUGIN_RELOAD_SUCCESS : "Claude Code reported plugin reload errors." };
   }
 
   private async compact(): Promise<{ output: string }> {

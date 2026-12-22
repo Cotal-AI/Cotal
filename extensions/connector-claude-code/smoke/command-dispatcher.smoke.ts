@@ -38,7 +38,8 @@ import { createCommandLane, servedCommands } from "../../connector-core/dist/age
 import { createSentStore } from "../../connector-core/dist/sent-store.js";
 import { SteerLane } from "../../connector-core/dist/steer-lane.js";
 import { createModelLane } from "../../connector-core/dist/agent-model.js";
-import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
+import { commandSocketPath, openCommandFeed, type CommandFeed } from "../dist/command-feed.js";
+import { PLUGIN_RELOAD_SUCCESS } from "../dist/plugin-reload-output.js";
 import { steerMessageId } from "../src/agui-map.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
@@ -311,8 +312,8 @@ async function reloading(): Promise<void> {
       command: "reload-plugins", args: "", before, outcome: "applied", after: { digest: "1a2b3c4d", count: 9 }, changed: true });
     check("a changed post-reload list resolves before the replacement hello", handed.code === 0 && handed.stdout === "taken\n", handed);
   }
-  check("a proven changed list uses the required reload output", JSON.stringify(await changed) ===
-    JSON.stringify({ output: "Claude Code reloaded its plugins. The command list changed." }), await changed);
+  check("attached success equals the structured plugin-reload success output", JSON.stringify(await changed) ===
+    JSON.stringify({ output: PLUGIN_RELOAD_SUCCESS }), await changed);
 
   const same = dispatcher.dispatch({ target: "command", name: "reload-plugins", args: "" });
   const sameReq = (await reader.next())!;
@@ -323,8 +324,8 @@ async function reloading(): Promise<void> {
     await reloadControl(req, "reload-handoff", { op: "reload-handoff", id: req.id, session: SESSION,
       command: "reload-plugins", args: "", before, outcome: "applied", after: before, changed: false });
   }
-  check("a proven unchanged list uses the required reload output", JSON.stringify(await same) ===
-    JSON.stringify({ output: "Claude Code reloaded its plugins. The command list is the same as before." }), await same);
+  check("a proven unchanged list uses the same successful reload output", JSON.stringify(await same) ===
+    JSON.stringify({ output: PLUGIN_RELOAD_SUCCESS }), await same);
   const duplicate = await reloadControl(sameReq, "reload-handoff", { op: "reload-handoff", id: sameReq.id, session: SESSION,
     command: "reload-plugins", args: "", before, outcome: "applied", after: before, changed: false });
   check("a duplicate reload handoff is unknown and cannot resolve twice", duplicate.code === 0 && duplicate.stdout === "unknown\n", duplicate);
