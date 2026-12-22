@@ -317,10 +317,9 @@ try {
   // counts classify the complete credential shape; the enabled assertion below requires isolated,
   // while the absent and later-off states are controls and stay legacy.
   {
-    const wire = await openPluginRecordWriter(broker.servers, auth, space);
+    const recordWriter = await openPluginRecordWriter(broker.servers, auth, space);
     try {
-      const jsm = await jetstreamManager(wire);
-      const registry = await new Kvm(wire).open(channelBucket(space));
+      const registry = await new Kvm(recordWriter).open(channelBucket(space));
       const channel = "ext.fixture.static-issuer";
       const mintForState = async (label: string, expected: "legacy" | "isolated") => {
         const file = join(dir, `routing-${label}.creds`);
@@ -367,7 +366,7 @@ try {
         return shape;
       };
       const absent = await mintForState("absent", "legacy");
-      await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 1, enabled: true }));
+      await jetstream(recordWriter).publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 1, enabled: true }));
       await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 1 }));
       const enabled = await mintForState("enabled", "isolated");
       const offlineFile = join(dir, "routing-offline-enabled.creds");
@@ -388,12 +387,12 @@ try {
       }
       console.log(`OBS static_issuer S1 offline_enabled_not_done code=${offlineCode} credential=${existsSync(offlineFile) ? "present" : "absent"} shape=${offlineShape}`);
 
-      await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 2, enabled: false }));
+      await jetstream(recordWriter).publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 2, enabled: false }));
       await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: 2 }));
       const laterOff = await mintForState("later-off", "legacy");
       check("S1 states select isolated only while enabled", absent === "legacy" && enabled === "isolated" && laterOff === "legacy",
         JSON.stringify({ absent, enabled, laterOff }));
-    } finally { await wire.close(); }
+    } finally { await recordWriter.close(); }
   }
 
   // Existing plugin credentials refuse reinterpretation. Fresh persona and flag issuance still
@@ -403,7 +402,7 @@ try {
     const setMode = async (enabled: boolean, epoch: number) => {
       const wire = await openPluginRecordWriter(broker.servers, auth, space);
       try {
-        await (await jetstreamManager(wire)).jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch, enabled }));
+        await jetstream(wire).publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch, enabled }));
         await (await new Kvm(wire).open(channelBucket(space))).put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled, epoch }));
       } finally { await wire.close(); }
     };
@@ -713,7 +712,7 @@ try {
   {
     const wire = await openPluginRecordWriter(broker.servers, auth, space);
     try {
-      await (await jetstreamManager(wire)).jetstream().publish(pluginChannelSpaceStateSubject(space), "not-json");
+      await jetstream(wire).publish(pluginChannelSpaceStateSubject(space), "not-json");
     } finally { await wire.close(); }
     const file = join(dir, "routing-unreadable.creds");
     const run = cli("auth", "mint", "routing_unreadable", "--space", space, "--provision", "--no-persona",
@@ -725,7 +724,7 @@ try {
     console.log(`  S4 unreadable protected record: ${outcome}; exit ${code}; credential file ${existsSync(file) ? "present" : "absent"}`);
     const wire2 = await openPluginRecordWriter(broker.servers, auth, space);
     try {
-      await (await jetstreamManager(wire2)).jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 3, enabled: false }));
+      await jetstream(wire2).publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 3, enabled: false }));
     } finally { await wire2.close(); }
   }
 
