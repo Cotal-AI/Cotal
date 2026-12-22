@@ -1,7 +1,7 @@
 # Access rules for every entity
 
-Status: design draft, revision 32, for the owner's decision. Nothing here is decided unless it is listed
-under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
+Status: design draft, revision 33, for the owner's decision. Nothing here is decided unless it is listed
+under "Decided". Original base: PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
 Code citations are at main 5cd2165efe, those added since revision 7 at 5b7297cb8b and those added in
@@ -10,7 +10,8 @@ re-pinned in revision 27, the `AGENT_COMMANDS` range included, are at aa8c6ee6d2
 general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities
 and we have access, and somehow it needs to be general."
 
-Revision 32 explains what happens when a grant loses a prerequisite and later regains it (§15.3).
+Revision 33 compares delegation and admission after a loss of authority against the merged §15.1
+and §15.3 at bed7ef1a. Decision 10 includes what happens when the author regains authority.
 Earlier revisions are in the pull request's history. When a space turns scoped discovery on, an agent's
 event posts move to a rail of their own that no channel pattern covers, retained reads under a channel
 pattern and of event channels go through the trusted history reader, and the size bound is on before any
@@ -285,10 +286,9 @@ There are three sources.
   originates access to that object. It is not capped by the action, because nobody is passing on
   something held elsewhere. Main already works this way for endpoints: a service owner grants a
   caller without asking the caller's owner. What an admission needs is the authority to admit, which
-  is `access` on the object. A person who controls the object holds it. If the author loses that
-  authority or retires, the admission gives nothing until an authorized writer writes it again
-  (§15.3). Regaining `access` alone does not restore the admission. An agent that may manage Blue
-  and may not message Blue itself can still admit Pat.
+  is `access` on the object. A person who controls the object holds it. An agent that may manage Blue
+  and may not message Blue itself can still admit Pat. If the author loses `access` or retires, the
+  admission stops granting access. Decision 10 covers what happens if the author returns.
 
 **When a source goes away.** A delegation stops giving access when it loses a prerequisite. Another
 source can still justify the same action unless a forbid applies. When the prerequisite returns,
@@ -298,10 +298,18 @@ neither can read through that delegation. If one agent loses the tag the rule re
 writer regains `read`, only the agent still covered can regain access through it. A reconnect alone
 cannot recreate a removed grant.
 
-For each object an admission covers, the authority must be able to tell from durable policy records
-whether the author lost `access` to that object since the admission was written. If it cannot tell,
-the admission grants nothing on that object. Checking only the author's current `access` would miss
-a loss followed by a restoration while the evaluator was offline.
+A person readmitted under the same key is live again. Their remaining rules and assignments apply
+again under the caps of §15.3 (§15.1). For admissions, §15.3 also says: "If the author loses that
+authority or is retired, the admission supplies no access until an authorized writer writes it again."
+The proposed reading in decision 10 treats that condition as one of the caps. It distinguishes a
+rule being evaluated again from that rule granting access again.
+
+Under that proposal, the authority records the loss against the affected admission and object as
+part of enforcing the change, including a loss through membership or a persona. A fresh evaluator
+needs the current record of that invalidation, not a reconstruction from the tag and rule audit.
+The record format is still open. Under either reading, if an applicable policy record cannot be
+read and validated, §15.3 withholds every dependent credential and refuses every dependent operation
+at a trusted handler. The evaluator cannot skip the record and proceed on another grant.
 
 One rule covers everyone who contributes to a grant. The tags plan's author confirmed it on 1 Dec.
 Whoever contributes, as the rule's author or as the recorded writer of a tag the rule requires, must
@@ -1546,10 +1554,19 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       on all her agents except those tagged `paused` while Blue carries that tag, and is refused.
       Bo tries to remove a tag of Ana's that her rule reads, and is refused with no rule ID. Policy
       result and broker result are checked separately. Repeat the two-agent delegation example above
-      with the rule retained, then removed during the gap. Check an independent grant and a forbid
-      in separate runs. For an admission, withdraw and restore the author's `access`, then start a
-      fresh evaluator. Check that the admission grants nothing until an authorized writer writes it
-      again.
+      with the rule retained, then removed during the gap. Only the still-tagged agent regains the
+      delegated read in the first run. Neither regains it in the second. Repeat with an independent
+      read for one agent: that agent keeps it throughout. Add a matching forbid and the read stops
+      even with both sources. Repeat the loss for a required tag's only eligible writer and for one
+      agent's owner, checking only the delegations that depend on each.
+
+      For a sole admission, withdraw the author's `access`. A fresh evaluator must deny the action.
+      Restore `access` and start another fresh evaluator. Under the recommendation in decision 10,
+      the action stays denied until an authorized writer writes the admission again. Under the
+      alternative, it is allowed as soon as every cap holds again. Repeat with a person who leaves
+      and rejoins under the same key. An unremoved delegation can apply again, a removed one cannot.
+      With an unreadable applicable record, check that neither a dependent credential nor a dependent
+      operation is released, even with an independent grant.
    4. **Turning scoped discovery on.** Two sessions of one person of which one declared support, a
       sleeping principal and an open bulk connection, in a space large enough to exceed one eviction
       call. Pass: preview counts match, nothing is reported applied before revocation, a failure
@@ -1828,6 +1845,13 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     one connection. For a compiled action it also puts rows on Bo's agent's credential, which count
     against that credential's size. Recommendation: by her rule alone, as endpoint caller grants work
     on main, with Bo's forbid still winning.
+
+    **If the writer regains authority, does the admission return?** This includes a person readmitted
+    under the same key. Recommendation: require an authorized writer to write the admission again,
+    as §15.3 says. Restoring someone's ability to manage an object then cannot reopen a past invitation
+    by itself. This costs a durable record of the loss and another write. The alternative is to let an
+    unremoved admission grant access again when all its current checks pass, as a delegation can.
+    That avoids recording the loss for this decision but needs a change to the rewrite clause in §15.3.
 12. **A member's view of the history.** A member already sees the current rules on their own agents.
     Should they also read who changed what and when, which today only the space owner reads? History
     reveals past relationships and needs its own retention. The audit trail is one log for the space, so
