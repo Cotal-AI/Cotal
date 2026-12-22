@@ -282,8 +282,8 @@ A store holding another space cannot overwrite this space's credentials.
 ### Delivery credential shape
 
 The rows a delivery credential carries on the plugin channel stream follow the space's plugin channel record, read immediately before the mint.
-No shipped path changes that record.
-A change that adds one must first fence credential issuance and renewal, including a mint already in progress.
+No shipped path switches plugin channels on or off.
+A change that adds such a path must first fence credential issuance and renewal, including a mint already in progress.
 `record` is required and says whether the call reads that record.
 
 | `record` | Delivery credential |
