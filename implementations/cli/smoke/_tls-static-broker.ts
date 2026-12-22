@@ -4,8 +4,9 @@ import { connect as tcpConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
-import { mintCreds, newIdentity, seedChannelRegistry, serverConfig, setupSpaceStreams, type ChannelConfig, type SpaceAuth } from "@cotal-ai/core";
-import { SMOKE_BROKER_TOKEN, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { mintCreds, newIdentity, readPluginChannelRouteProjection, seedChannelRegistry, serverConfig, setupSpaceStreams, standaloneConnectOpts, type ChannelConfig, type SpaceAuth } from "@cotal-ai/core";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { connect as natsConnect } from "@nats-io/transport-node";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -46,8 +47,16 @@ export async function startTlsStaticBroker(auth: SpaceAuth, channels: readonly s
     setDefaultCACertificates([...defaults, readFileSync(certFile, "utf8")]);
     for (let i = 0; i < 50 && child.exitCode === null && !(await listenerUp(port)); i++) await wait(100);
     if (child.exitCode !== null || !(await listenerUp(port))) throw new Error("the TLS fixture broker did not restart with TLS");
+    const server = `nats://127.0.0.1:${port}`;
+    await awaitBrokerReady(async () => {
+      try {
+        const nc = await natsConnect({ servers: server, ...standaloneConnectOpts({ creds: provisioner, tls: true }), reconnect: false, maxReconnectAttempts: 0 });
+        try { await readPluginChannelRouteProjection(nc, auth.space); return true; }
+        finally { await nc.close(); }
+      } catch { return false; }
+    }, { servers: server, attempts: 50, delayMs: 100 });
     return {
-      server: `nats://127.0.0.1:${port}`,
+      server,
       caFile: certFile,
       close: async () => {
         try { await killAndAwaitExit(child); }
