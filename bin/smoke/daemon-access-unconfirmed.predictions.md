@@ -12,6 +12,12 @@ Source baseline: `3ba5e268520bd07dee8a32c533d5a20389491c55`. The fixture uses a 
 | F | Two spaces, with only one affected, versus both answering. | The unaffected row stays Working. The mixed headline follows the existing rule and reads Reconnecting; both answering reads Working. |
 | G | Render the access row and the two action refusals; render the ordinary starting row and refusal as controls. | The row says Cotal could not confirm access and keeps trying; the action shows only the safe sentence. No Sign in or Repair is offered. The ordinary controls keep their existing wording. |
 | H | The exchange returns an untyped 429 with only an error sentence, then succeeds. Control: a typed actor `RATE_LIMITED` 429. | The untyped 429 gives the retrying access observation and account reason until a successful check. The typed 429 preserves the prior answering observation, without this reason. |
+| I | From answering, an older host returns a 429 with only an error sentence naming `RATE_LIMITED`; H's plain untyped 429 is the control. | The recognized rate limit preserves today's answering view and does not create an access observation. |
+| J | While the exchange refuses, briefly suspend the fixture Manager so the parent's own probe fails, then continue it. Control: the same refused exchange while the channel answers. | The new parent observation replaces the access observation; both actions revert to the ordinary not-answering sentence. |
+| K | Read from source: the existing-child start path answers after a refused refresh, then a later parent observation puts it back into `starting`. | The answering timestamp supersedes the earlier refusal; the later observation cannot bring it back. |
+| L | Keep the child alive while the exchange times out (D) and let account reconciliation retry; A's access log is the control. | The ordinary status-unconfirmed log appears once, with no did-not-start line. |
+
+The operator's service status keeps the exchange diagnostic in A. The Desktop detail and row use fixed wording and do not display that diagnostic.
 
 The provider's 401 becomes a structured `ConnectRefusal` with `PERMISSION_DENIED` (`packages/workspace/src/connect.ts:534–555`).
 It reaches `refresh` through the same thrown value (`bin/daemon/manager.ts:706–712,744–760,795–805`). This does not identify a
