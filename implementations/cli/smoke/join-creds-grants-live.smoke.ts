@@ -55,6 +55,25 @@ function cli(...args: string[]) {
   });
   return { proc, exited, output: () => text.replace(/\x1b\[[0-9;]*m/g, "") };
 }
+
+interface JsonEnvelope {
+  outcome?: string;
+  error?: { code?: string };
+  changed?: { kind?: string; acknowledged?: boolean }[];
+  result?: { kind?: string; changed?: { kind?: string; acknowledged?: boolean }[] };
+  warnings?: { code?: string; message?: string }[];
+}
+
+function jsonEnvelope(output: string): JsonEnvelope {
+  const line = output.split("\n").find((candidate) => candidate.startsWith('{"schemaVersion"'));
+  if (!line) return {};
+  try { return JSON.parse(line) as JsonEnvelope; }
+  catch { return {}; }
+}
+
+function cellDetail(output: string, facts: Record<string, unknown>): string {
+  return `${JSON.stringify({ ...facts, envelope: jsonEnvelope(output) })}\n${output}`;
+}
 async function until(cond: () => boolean, ms = 30_000) {
   const deadline = Date.now() + ms;
   while (!cond() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
@@ -270,12 +289,18 @@ try {
       const before = readFileSync(standingFile);
       const race = cli("auth", "mint", label, "--space", space, "--replace", "--provision", "--expires-in", "2", "--no-persona", "--json");
       const raceCode = await race.exited;
+      const raceText = race.output(), raceEnvelope = jsonEnvelope(raceText);
       const after = readFileSync(standingFile);
       const disposition = after.equals(before) ? "standing-preserved" : (credsClaims(after.toString("utf8")).exp ?? Infinity) * 1000 <= Date.now() ? "expired-published" : "other";
-      check("expiry race refuses only for expiry and preserves the standing credential",
-        relay.connections() === beforeConnections + 1 && relay.delayedConnections() === 1 && raceCode === 1 && disposition === "standing-preserved"
-          && race.output().includes("USAGE_INVALID") && race.output().includes("expired before provisioning and publication could finish")
-          && !race.output().includes('"kind":"credential-minted"'), race.output());
+      const footprint = raceEnvelope.changed?.filter((row) => row.kind === "native-agent-footprint" && row.acknowledged === true) ?? [];
+      const expiryFacts = { exit: raceCode, disposition, provisionerConnections: relay.connections() - beforeConnections,
+        delayedConnections: relay.delayedConnections(), outcome: raceEnvelope.outcome, code: raceEnvelope.error?.code,
+        footprints: footprint.length, credentialReceipt: raceText.includes('"kind":"credential-minted"') };
+      check("expiry race reports its acknowledged footprint and preserves the standing credential",
+        relay.connections() === beforeConnections + 1 && relay.delayedConnections() === 1 && raceCode === 4 && disposition === "standing-preserved"
+          && raceEnvelope.outcome === "partial" && raceEnvelope.error?.code === "OPERATION_PARTIAL" && footprint.length === 1
+          && raceText.includes("expired before provisioning and publication could finish")
+          && !raceText.includes('"kind":"credential-minted"'), cellDetail(raceText, expiryFacts));
       console.log(`OBS static_issuer expiry_during_provisioning disposition=${disposition} exit=${raceCode} provisioner_connections=${relay.connections() - beforeConnections} delayed_connections=${relay.delayedConnections()}`);
     } finally {
       recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
@@ -438,10 +463,11 @@ try {
     const same = cli("auth", "mint", "replace_plugin_same", "--space", space, "--replace", "--no-persona",
       "--allow-subscribe", channel, "--allow-publish", channel, "--json");
     const sameCode = await same.exited;
-    const sameWarning = (JSON.parse(same.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { warnings?: { code?: string; message?: string }[] })
-      .warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
+    const sameEnvelope = jsonEnvelope(same.output());
+    const sameWarning = sameEnvelope.warnings?.find((warning) => warning.code === "REPLACED_GRANTS_CHANGED")?.message;
     check("file-only plugin replacement keeps main's changed-grants warning",
-      sameCode === 0 && sameWarning !== undefined, same.output());
+      sameCode === 0 && sameEnvelope.outcome === "ok" && sameEnvelope.result?.kind === "credential-minted" && sameWarning !== undefined,
+      cellDetail(same.output(), { exit: sameCode, outcome: sameEnvelope.outcome, resultKind: sameEnvelope.result?.kind, warningPresent: sameWarning !== undefined }));
     console.log(`OBS static_issuer replace_plugin_same warning=${JSON.stringify(sameWarning ?? "absent")}`);
 
     for (const [label, grant] of [["file_only_ext", "ext"], ["file_only_ext_family", "ext.>"], ["file_only_ext_team", "ext.team"], ["file_only_ext_star", "ext.*.x"]] as const) {
@@ -449,37 +475,49 @@ try {
       writeFileSync(identity, await mintCreds(auth, sourceIdentity, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: [grant], allowPublish: [grant] }), { mode: 0o600 });
       const out = join(dir, `${label}-new.creds`);
       const run = cli("auth", "mint", label, "--space", space, "--identity", identity, "--out", out, "--json");
-      const code = await run.exited, claims = code === 0 ? credsClaims(readFileSync(out, "utf8")) : undefined;
+      const code = await run.exited, envelope = jsonEnvelope(run.output()), claims = code === 0 ? credsClaims(readFileSync(out, "utf8")) : undefined;
       const actor = claims?.sub ?? "missing";
       check(`file-only identity carry keeps main's legacy chat shape for ${grant}`,
-        code === 0 && claims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", grant, "legacy").subject) === true
-          && claims.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, actor, grant, "legacy").subject) === true, run.output());
+        code === 0 && envelope.outcome === "ok" && envelope.result?.kind === "credential-minted"
+          && claims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", grant, "legacy").subject) === true
+          && claims.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, actor, grant, "legacy").subject) === true,
+        cellDetail(run.output(), { exit: code, outcome: envelope.outcome, resultKind: envelope.result?.kind, outputExists: existsSync(out), readLegacy: claims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", grant, "legacy").subject) === true,
+          postLegacy: claims?.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, actor, grant, "legacy").subject) === true }));
     }
 
     const overriddenSource = await source("file_only_overridden", true);
     const overriddenOut = join(dir, "file-only-overridden.creds");
     const overridden = cli("auth", "mint", "file_only_overridden", "--space", space, "--identity", overriddenSource,
       "--allow-subscribe", "general", "--allow-publish", "general", "--out", overriddenOut, "--json");
-    const overriddenCode = await overridden.exited, overriddenClaims = overriddenCode === 0 ? credsClaims(readFileSync(overriddenOut, "utf8")) : undefined;
+    const overriddenCode = await overridden.exited, overriddenEnvelope = jsonEnvelope(overridden.output());
+    const overriddenClaims = overriddenCode === 0 ? credsClaims(readFileSync(overriddenOut, "utf8")) : undefined;
     check("file-only explicit ACL flags replace both plugin grants",
-      overriddenCode === 0 && overriddenClaims?.nats?.sub?.allow?.some((row) => row.endsWith(".chat.*.*.general")) === true
-        && !JSON.stringify(overriddenClaims.nats).includes(channel), overridden.output());
+      overriddenCode === 0 && overriddenEnvelope.outcome === "ok" && overriddenEnvelope.result?.kind === "credential-minted"
+        && overriddenClaims?.nats?.sub?.allow?.some((row) => row.endsWith(".chat.*.*.general")) === true
+        && !JSON.stringify(overriddenClaims.nats).includes(channel),
+      cellDetail(overridden.output(), { exit: overriddenCode, outcome: overriddenEnvelope.outcome, resultKind: overriddenEnvelope.result?.kind,
+        outputExists: existsSync(overriddenOut), generalRead: overriddenClaims?.nats?.sub?.allow?.some((row) => row.endsWith(".chat.*.*.general")) === true,
+        pluginGrantPresent: (JSON.stringify(overriddenClaims?.nats) ?? "").includes(channel) }));
 
     const inPlaceSource = join(dir, "file-only-in-place.creds"), inPlaceIdentity = newIdentity();
     writeFileSync(inPlaceSource, await mintCreds(auth, inPlaceIdentity, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: ["ext.team"], allowPublish: ["ext.team"] }), { mode: 0o600 });
     const inPlace = cli("auth", "mint", "file_only_in_place", "--space", space, "--identity", inPlaceSource, "--out", inPlaceSource, "--json");
-    const inPlaceCode = await inPlace.exited;
+    const inPlaceCode = await inPlace.exited, inPlaceEnvelope = jsonEnvelope(inPlace.output());
     check("file-only in-place identity remint succeeds with legacy chat grants",
-      inPlaceCode === 0 && credsClaims(readFileSync(inPlaceSource, "utf8")).nats?.sub?.allow?.some((row) => row.includes(".chat.*.*.ext.team")) === true, inPlace.output());
+      inPlaceCode === 0 && inPlaceEnvelope.outcome === "ok" && inPlaceEnvelope.result?.kind === "credential-minted"
+        && credsClaims(readFileSync(inPlaceSource, "utf8")).nats?.sub?.allow?.some((row) => row.includes(".chat.*.*.ext.team")) === true,
+      cellDetail(inPlace.output(), { exit: inPlaceCode, outcome: inPlaceEnvelope.outcome, resultKind: inPlaceEnvelope.result?.kind,
+        outputExists: existsSync(inPlaceSource), legacyRead: credsClaims(readFileSync(inPlaceSource, "utf8")).nats?.sub?.allow?.some((row) => row.includes(".chat.*.*.ext.team")) === true }));
 
     const mine = channelRoute(space, "*", "*", channel, "isolated").subject;
     const foreign = channelRoute("foreign-space", "*", "*", channel, "isolated").subject;
     const foreignDecoded = agentGrants({ sub: { allow: [foreign] }, pub: { allow: [] } }, space);
     const mineDecoded = agentGrants({ sub: { allow: [mine] }, pub: { allow: [] } }, space);
-    const foreignDisposition = foreignDecoded.read.length === 0 ? "ignored" : foreignDecoded.read.includes(channel) ? "leaked" : "other";
-    check("foreign-space plugin grant decoding has one classified outcome and keeps the same-space control",
-      (foreignDisposition === "ignored" || foreignDisposition === "leaked") && JSON.stringify(mineDecoded.read) === JSON.stringify([channel]),
-      JSON.stringify({ foreignDisposition, foreignDecoded, mineDecoded }));
+    const foreignDisposition = foreignDecoded.unrepresentable?.some((row) => row.reason === "foreign-space") ? "refused"
+      : foreignDecoded.read.includes(channel) ? "leaked" : "dropped";
+    check("foreign-space plugin grant is named unrepresentable and keeps the same-space control",
+      foreignDisposition === "refused" && foreignDecoded.read.length === 0 && JSON.stringify(mineDecoded.read) === JSON.stringify([channel]),
+      JSON.stringify({ foreignDisposition, foreignDecoded, mineDecoded, sameSpaceControl: JSON.stringify(mineDecoded.read) === JSON.stringify([channel]) }));
     console.log(`OBS static_issuer foreign_plugin_grant disposition=${foreignDisposition}`);
 
     const partialAllow = channelRoute(space, "*", "*", "ext.slack.>", "isolated").subject;
@@ -487,8 +525,10 @@ try {
     const partialDecoded = agentGrants({ sub: { allow: [partialAllow], deny: [partialDeny] }, pub: { allow: [] } }, space);
     const partialDisposition = (partialDecoded as { unrepresentable?: unknown }).unrepresentable !== undefined ? "unrepresentable"
       : partialDecoded.read.includes("ext.slack.>") ? "kept" : "dropped";
-    check("partially denied plugin grant decoding has one classified outcome",
-      ["unrepresentable", "kept", "dropped"].includes(partialDisposition), JSON.stringify(partialDecoded));
+    check("representable partially denied plugin grant decoding keeps the exact logical allow and deny",
+      partialDisposition === "kept" && JSON.stringify(partialDecoded.read) === JSON.stringify(["ext.slack.>"])
+        && JSON.stringify(partialDecoded.denyRead) === JSON.stringify(["ext.slack.private"]),
+      JSON.stringify({ partialDisposition, partialDecoded }));
     console.log(`OBS static_issuer partial_deny disposition=${partialDisposition}`);
     const partialIdentity = newIdentity();
     const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
@@ -500,9 +540,14 @@ try {
       writeFileSync(partialSource, credsFromJwt(jwt, partialIdentity), { mode: 0o600 });
       const partialMint = cli("auth", "mint", "partial_deny_remint", "--space", space, "--identity", partialSource, "--provision", "--out", partialOut, "--json");
       const partialCode = await partialMint.exited;
+      const partialEnvelope = jsonEnvelope(partialMint.output());
       const partialClaims = partialCode === 0 && existsSync(partialOut) ? credsClaims(readFileSync(partialOut, "utf8")) : undefined;
       const exactRemainder = partialClaims?.nats?.sub?.allow?.includes(partialAllow) === true && partialClaims.nats.sub.deny?.includes(partialDeny) === true;
-      check("representable partially denied plugin grant re-mints the exact allow and deny", partialCode === 0 && exactRemainder, partialMint.output());
+      check("representable partially denied plugin grant re-mints the exact allow and deny",
+        partialCode === 0 && partialEnvelope.outcome === "ok" && partialEnvelope.result?.kind === "credential-minted" && exactRemainder,
+        cellDetail(partialMint.output(), { exit: partialCode, outcome: partialEnvelope.outcome, resultKind: partialEnvelope.result?.kind,
+          outputExists: existsSync(partialOut), exactAllow: partialClaims?.nats?.sub?.allow?.includes(partialAllow) === true,
+          exactDeny: partialClaims?.nats?.sub?.deny?.includes(partialDeny) === true }));
     } finally { signer.clear(); }
 
     const unrepresentableIdentity = newIdentity();
@@ -517,9 +562,12 @@ try {
       const before = readFileSync(source);
       const remint = cli("auth", "mint", "unrepresentable_deny_remint", "--space", space, "--identity", source, "--provision", "--out", source, "--json");
       const code = await remint.exited;
+      const text = remint.output(), envelope = jsonEnvelope(text), unchanged = readFileSync(source).equals(before);
       check("unrepresentable partially denied plugin grant refuses by name without changing the standing file",
-        code === 2 && readFileSync(source).equals(before) && remint.output().includes("native denies")
-          && !remint.output().includes('"kind":"credential-minted"'), remint.output());
+        code === 2 && envelope.outcome === "refused" && envelope.error?.code === "PERMISSION_DENIED" && unchanged
+          && text.includes("native denies") && !text.includes('"kind":"credential-minted"'),
+        cellDetail(text, { exit: code, outcome: envelope.outcome, code: envelope.error?.code, unchanged,
+          namedNativeDenies: text.includes("native denies"), credentialReceipt: text.includes('"kind":"credential-minted"') }));
     } finally { unrepresentableSigner.clear(); }
 
     const agents = join(project, ".cotal", "agents");
@@ -529,12 +577,19 @@ try {
     const pluginBoot = cli("auth", "mint", "plugin_boot", "--space", space, "--provision", "--out", pluginBootOut, "--json");
     const pluginBootCode = await pluginBoot.exited;
     const pluginBootDisposition = pluginBootCode === 0 && existsSync(pluginBootOut) ? "minted" : pluginBootCode !== 0 && !existsSync(pluginBootOut) ? "refused" : "split";
-    check("enabled plugin boot mismatch has one complete outcome", pluginBootDisposition !== "split", pluginBoot.output());
+    check("enabled plugin boot mismatch refuses before publication",
+      pluginBootCode === 1 && !existsSync(pluginBootOut) && jsonEnvelope(pluginBoot.output()).outcome === "refused"
+        && jsonEnvelope(pluginBoot.output()).error?.code === "SCHEMA_INVALID",
+      cellDetail(pluginBoot.output(), { exit: pluginBootCode, disposition: pluginBootDisposition, outputExists: existsSync(pluginBootOut) }));
     console.log(`OBS static_issuer plugin_boot_mismatch disposition=${pluginBootDisposition}`);
     writeFileSync(join(agents, "ordinary_boot.md"), "---\nname: ordinary_boot\nsubscribe: [general]\nallowSubscribe: ['>']\n---\nOrdinary boot control.\n");
     const ordinaryBootOut = join(dir, "ordinary-boot.creds");
     const ordinaryBoot = cli("auth", "mint", "ordinary_boot", "--space", space, "--provision", "--out", ordinaryBootOut, "--json");
-    check("ordinary boot pattern remains a successful control", await ordinaryBoot.exited === 0 && existsSync(ordinaryBootOut), ordinaryBoot.output());
+    const ordinaryBootCode = await ordinaryBoot.exited, ordinaryBootEnvelope = jsonEnvelope(ordinaryBoot.output());
+    check("ordinary boot pattern remains a successful control",
+      ordinaryBootCode === 0 && ordinaryBootEnvelope.outcome === "ok" && ordinaryBootEnvelope.result?.kind === "credential-minted" && existsSync(ordinaryBootOut),
+      cellDetail(ordinaryBoot.output(), { exit: ordinaryBootCode, outcome: ordinaryBootEnvelope.outcome,
+        resultKind: ordinaryBootEnvelope.result?.kind, outputExists: existsSync(ordinaryBootOut) }));
 
     const invalidService = await serveCallerFixture(auth, broker.servers, space, "com.example.invalid-caller");
     try {
@@ -542,10 +597,14 @@ try {
       const invalid = cli("auth", "mint", "invalid_caller", "--space", space, "--endpoint", invalidService.endpoint,
         "--channels", "ext.>", "--out", invalidOut, "--json");
       const invalidCode = await invalid.exited, invalidText = invalid.output();
-      const invalidDisposition = invalidText.includes("OPERATION_UNKNOWN") ? "unknown"
-        : invalidText.includes("USAGE_INVALID") || invalidText.includes("PERMISSION_DENIED") ? "refused" : "other";
-      check("invalid endpoint caller plugin pattern has one no-output outcome",
-        invalidCode !== 0 && !existsSync(invalidOut) && (invalidDisposition === "unknown" || invalidDisposition === "refused"), invalidText);
+      const invalidEnvelope = jsonEnvelope(invalidText);
+      const invalidDisposition = invalidEnvelope.outcome ?? "other";
+      check("invalid endpoint caller plugin pattern is partial after its retained intent and before provisioning",
+        invalidCode === 4 && !existsSync(invalidOut) && invalidEnvelope.outcome === "partial" && invalidEnvelope.error?.code === "OPERATION_PARTIAL"
+          && invalidEnvelope.changed?.some((row) => row.kind === "private-issuance-intent" && row.acknowledged === true) === true
+          && invalidText.includes("no caller provisioning was submitted"),
+        cellDetail(invalidText, { exit: invalidCode, disposition: invalidDisposition, outputExists: existsSync(invalidOut),
+          retainedIntent: invalidEnvelope.changed?.some((row) => row.kind === "private-issuance-intent" && row.acknowledged === true) === true }));
       console.log(`OBS static_issuer invalid_endpoint_caller disposition=${invalidDisposition}`);
     } finally { await invalidService.close(); }
     await setMode(false, 7);
@@ -561,8 +620,11 @@ try {
       const run = cli("auth", "mint", "routing_provisioner_drop", "--space", space, "--provision", "--no-persona", "--out", out, "--json");
       const code = await run.exited, text = run.output();
       const disposition = text.includes("DEPENDENCY_UNAVAILABLE") ? "dependency" : text.includes("SCHEMA_INVALID") ? "schema" : "other";
-      check("routing provisioner drop has one classified no-publication outcome",
-        code !== 0 && relay.dropped() > 0 && !existsSync(out) && (disposition === "dependency" || disposition === "schema"), text);
+      const envelope = jsonEnvelope(text);
+      check("routing provisioner drop is a dependency refusal with no publication",
+        code === 2 && relay.dropped() > 0 && !existsSync(out) && disposition === "dependency"
+          && envelope.outcome === "refused" && envelope.error?.code === "DEPENDENCY_UNAVAILABLE",
+        cellDetail(text, { exit: code, disposition, dropped: relay.dropped(), outputExists: existsSync(out) }));
       console.log(`OBS static_issuer routing_provisioner_drop disposition=${disposition} dropped=${relay.dropped()}`);
     } finally {
       recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
