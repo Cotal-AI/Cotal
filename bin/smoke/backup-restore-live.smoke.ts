@@ -2627,7 +2627,7 @@ async function pluginSwitchRecordsCell(open: boolean): Promise<void> {
     assert.equal(beforeOn.streams.length, 1);
     console.log(`plugin switch records ${mode} server-on: registry backup refused, off control backed up=1`);
 
-    // Last, because no command puts the stream back: a preserved store without its channel registry.
+    // A preserved store without its channel registry, removed while the stack is down. Last: nothing after it needs the stream.
     await off();
     const stream = `KV_${channelBucket(space)}`;
     const broker = await startIsolatedBroker({ root, storeDir: join(root, ".cotal", "nats"), space, mode: auth ? "auth" : "open", ...(auth ? { auth } : {}),

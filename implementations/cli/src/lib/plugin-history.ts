@@ -49,8 +49,8 @@ export function pluginRestoreRefusal(cause: "backup history" | "preserved store 
 
 /** The refusal of a registry-only backup, or of a restored store, for a {@link pluginSwitchObjection}.
  *  The registry holds the client record and not the server one, so restoring it alone brings the
- *  client record back without the server record. A refused read says nothing about either record, so
- *  its words name only the login and the subject. */
+ *  client record back without the server record. A refused read says nothing about what the client
+ *  record holds, so its words name only the login and the subject. */
 export function pluginSwitchRefusal(command: "backup" | "restore", space: string, objection: PluginSwitchObjection): CommandFailure {
   const reason = command === "backup" ? "plugin-channels-registry-backup" : "plugin-channels-restore-artifact";
   const outcome = command === "backup" ? "no backup was published" : "nothing was restored";
