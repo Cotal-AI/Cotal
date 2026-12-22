@@ -668,13 +668,14 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
           console.log("  NOT REACHED: a chown inside unshare --map-root-user --map-auto is not available");
           assert.fail(`NOT REACHED: a chown inside unshare --map-root-user --map-auto is not available: ${chown.stderr}`);
         }
-        let dry: ReturnType<typeof call>, real: ReturnType<typeof call>, afterDry: string, afterReal: string, ownerAfter: number;
+        let dry: ReturnType<typeof call>, real: ReturnType<typeof call>, afterDry: string, afterReal: string, ownerAfter: number, receiptAfter: string;
         try {
           dry = callDefault("install", "--dry-run");
           afterDry = modeOf(defaultHome);
           real = callDefault("install");
           afterReal = modeOf(defaultHome);
           ownerAfter = lstatSync(defaultHome).uid;
+          receiptAfter = receiptNow();
           assert.equal(readdirSync(defaultHome).length, 0, "the foreign-owned home stays empty");
         } finally {
           const removed = inNamespace(`rmdir '${defaultHome}'`);
@@ -693,7 +694,7 @@ const held = acquireLock(process.argv[1]); process.stdout.write("held\\n"); proc
         chmodSync(defaultHome, 0o755);
         const control = refusal(callDefault("install"));
         const owned = `CONFLICT: ${defaultHome} is owned by uid ${foreign}, not this account (uid ${me}); nothing was changed`;
-        const line = `ROW an empty default home owned by another account | dry run: ${refusal(dry)} | real install: ${refusal(real)} | receipt: ${receiptNow()} | mode after both: ${afterDry === afterReal ? afterReal : `${afterDry}, ${afterReal}`} | owner after both: ${ownerAfter} | foreign-owned left: ${left} | control, owned by this account: ${control}`;
+        const line = `ROW an empty default home owned by another account | dry run: ${refusal(dry)} | real install: ${refusal(real)} | receipt: ${receiptAfter} | mode after both: ${afterDry === afterReal ? afterReal : `${afterDry}, ${afterReal}`} | owner after both: ${ownerAfter} | foreign-owned left: ${left} | control, owned by this account: ${control}`;
         console.log(`  ${line}`);
         assert.equal(line, `ROW an empty default home owned by another account | dry run: ${owned} | real install: ${owned} | receipt: absent | mode after both: 755 | owner after both: ${foreign} | foreign-owned left: 0 | control, owned by this account: recovered`);
       }
