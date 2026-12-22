@@ -289,7 +289,8 @@ A delivery credential carries rows on the plugin channel stream only when the sp
 | `{ servers, tls }` | Follows the record, read from that broker's leader immediately before the mint. |
 | `{ recordUnread: true }` | Carries no plugin channel rows. On a switched-on space the daemon then cannot deliver plugin channel posts. |
 
-The object must have the keys of one row as its own keys and no others, with values of those types.
+The object must have the keys of one row as its own keys and no others.
+`recordUnread` must be the boolean `true`, `servers` a string and `tls` a boolean.
 For any other value the call reads nothing from the store, and every returned entry has `ok: false`.
 
 With `{ servers, tls }`, the call mints a `delivery-mode-reader` credential for the delivery credential's own nkey.
