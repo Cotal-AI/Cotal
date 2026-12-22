@@ -115,6 +115,7 @@ const finishWithPackedResults = (): void => {
 /** `from` is the root id the reissue supersedes, as the caller read it from the head. `now` is the clock the
  *  rotation reads once per staging attempt, so a counting clock counts the attempts a run took. */
 type RotateArgs = { owner: string; actor: string; lifecycleUid: string; from: string; widening: boolean; now?: () => number; renewal?: {
+  beforeStage: () => Promise<void>;
   beforeHeadCas: (replacementCredentialId: string, headRevision: number) => Promise<void>;
   onHeadLoss: (replacementCredentialId: string, error: EpEnvelopeError) => Promise<void>;
   beforeRelease: (replacementCredentialId: string) => Promise<void>;
@@ -456,11 +457,11 @@ try {
     const maxPayload = authorityNc.info?.max_payload;
     if (!maxPayload) throw new Error("the fixture connection carries no max_payload");
     await registryStores(reg).recordsKv.put(key, enc(JSON.stringify(["x".repeat(maxPayload - 1400)])));
-    const before = await head(l), gate = await authKv.get(`gate.${l.uid}`);
+    const before = await head(l), gate = await authKv.get(`gate.${l.uid}`), rowsBefore = await rootRows(l);
     const result = await outcome(() => renewal(l));
     check("R8.1 a real audit list with no room for an intent and outcome is refused", result === "failed-precondition", result);
-    check("R8.2 oversized-audit refusal leaves the head and open gate authority unchanged", (await head(l)).revision === before.revision
-      && (await observeGate(reg, l.uid))?.row.state === "open" && gate !== null);
+    check("R8.2 oversized-audit refusal happens before staging and leaves head, rows and gate unchanged", (await head(l)).revision === before.revision
+      && JSON.stringify(await rootRows(l)) === JSON.stringify(rowsBefore) && (await authKv.get(`gate.${l.uid}`))?.revision === gate?.revision);
     check("R8.3 the standing old root still connects after the size refusal", await tryConnect(await bearer(l, l.root)) === "connected");
   });
 

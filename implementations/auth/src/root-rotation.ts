@@ -55,6 +55,7 @@ interface RotateArgs {
   now?: () => number;
   /** Renewal-only order around the head CAS. Absent keeps the §15.5 order unchanged. */
   renewal?: {
+    beforeStage: () => Promise<void>;
     beforeHeadCas: (replacementCredentialId: string, headRevision: number) => Promise<void>;
     onHeadLoss: (replacementCredentialId: string, error: EpEnvelopeError) => Promise<void>;
     beforeRelease: (replacementCredentialId: string) => Promise<void>;
@@ -156,6 +157,7 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
   if (!args.widening) registryScanner(reg);
   const linked = await agentLinkAdmission(reg, lifecycleUid) === "bound";
   const now = args.now ?? Date.now;
+  await args.renewal?.beforeStage();
   const credentialId = await stageFinalizedRoot(reg, args, now);
   const revokeStaged = (): Promise<unknown> => markLedgerRowRevoked(registryStores(reg).authKv, credRowKey(lifecycleUid, credentialId));
   let headRevision: number;

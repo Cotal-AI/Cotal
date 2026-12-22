@@ -13,6 +13,7 @@ import { rotateRootCredential } from "./root-rotation.js";
 import {
   appendRenewalIntent,
   appendRenewalOutcome,
+  preflightRenewalAudit,
   readRenewalAudit,
   reconcileRenewalAudit,
   renewalIntent,
@@ -115,6 +116,9 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
         from: current.credentialId,
         widening: false,
         renewal: {
+          beforeStage: () => preflightRenewalAudit(deps.barrierRegistry, {
+            ...args, oldCredentialId: current.credentialId, reason, at: Date.now(),
+          }),
           beforeHeadCas: async (newCredentialId, headRevision) => {
             currentGrant(deps, args);
             const nextIntent = renewalIntent({ ...args, oldCredentialId: current.credentialId, newCredentialId, reason, headRevision, at: Date.now() });

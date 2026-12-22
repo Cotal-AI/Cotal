@@ -157,6 +157,28 @@ export async function appendRenewalIntent(reg: LifecycleRegistry, target: Target
   await appendStore(registryAuditStore(reg, target), target, intent, renewalOutcome(intent, "superseded-unknown", intent.at));
 }
 
+/** Refuse deterministic audit size and parse failures before renewal stages a candidate. */
+export async function preflightRenewalAudit(reg: LifecycleRegistry, target: Target & {
+  oldCredentialId: string; reason: RootRenewalReason; at: number;
+}): Promise<void> {
+  const store = registryAuditStore(reg, target), key = rootRenewalAuditKey(target);
+  let limit: number;
+  try { limit = await store.limit(); }
+  catch (error) { throw new EpEnvelopeError("unavailable", `the root-renewal audit write limit for ${key} could not be read; renewal writes nothing: ${(error as Error)?.message ?? String(error)}`); }
+  let current: Awaited<ReturnType<RenewalAuditStore["read"]>>;
+  try { current = await store.read(); }
+  catch (error) { throw new EpEnvelopeError("unavailable", `the root-renewal audit ${key} could not be read; renewal writes nothing: ${(error as Error)?.message ?? String(error)}`); }
+  const list = current === undefined ? [] : parseRenewalAuditList(current.value, key);
+  const intent: RootRenewalAuditEntry = {
+    v: 1, kind: "root-renewal", phase: "intent", correlationId: "00000000-0000-4000-8000-000000000000",
+    actingPrincipal: `${target.owner}.${target.actor}`, owner: target.owner, actor: target.actor,
+    lifecycleUid: target.lifecycleUid, oldCredentialId: target.oldCredentialId,
+    newCredentialId: "0".repeat(26), reason: target.reason, headRevision: Number.MAX_SAFE_INTEGER, at: target.at,
+  };
+  if (!fits(store, [...list, intent, renewalOutcome(intent, "superseded-unknown", intent.at)], limit))
+    throw new EpEnvelopeError("failed-precondition", `the root-renewal audit ${key} would exceed the records store write limit; renewal writes nothing`);
+}
+
 export async function appendRenewalOutcome(reg: LifecycleRegistry, target: Target, intent: RootRenewalAuditEntry, outcome: "committed" | "lost" | "superseded-unknown"): Promise<void> {
   await appendStore(registryAuditStore(reg, target), target, renewalOutcome(intent, outcome, Date.now()));
 }
