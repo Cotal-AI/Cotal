@@ -35,7 +35,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { listedAsFound, recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead } from "./install-service-node.js";
+import { hardenHomeAsRead, readHomeAsFound, recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -330,8 +330,13 @@ function nativeInstallPlan(service: NativeService, paths: DaemonPaths, daemonHom
   return service.plan(paths, daemonHome, daemonServeArgv(daemonHome), () => serviceApplicationPath());
 }
 
-/** Everything `install` would do, with no effect: the unit it would write and, on Linux, the linger it needs. */
-export function planInstall(paths: DaemonPaths, daemonHome: string | undefined, held?: HeldRead): InstallPlan {
+/** Everything `install` would do, with no effect: the unit it would write and, on Linux, the linger it needs. It plans as
+ *  the dry run does; only applyInstall's own plan, below, reads the home with the lock it took. */
+export function planInstall(paths: DaemonPaths, daemonHome: string | undefined): InstallPlan {
+  return planInstallRead(paths, daemonHome);
+}
+
+function planInstallRead(paths: DaemonPaths, daemonHome: string | undefined, held?: HeldRead): InstallPlan {
   const service = nativeService();
   if (service) {
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = nativeInstallPlan(service, paths, daemonHome);
@@ -384,11 +389,12 @@ export async function applyInstall(paths: DaemonPaths, daemonHome: string | unde
   if (process.platform !== "darwin" && process.platform !== "linux" && process.platform !== "win32") return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries);
   // First-time Linux setup must confirm the service manager before creating daemon state.
   if (process.platform === "linux" && !existsSync(paths.state)) planInstall(paths, daemonHome);
-  // Read the home as found, before the create below changes its mode: whether its owner can list it decides recovery.
-  const listable = listedAsFound(paths.state) !== "not-listable";
-  mkSecretDir(paths.state);
+  // On Linux, read the home as found and harden only that folder, through its descriptor; the plan compares its identity
+  // again. A home this account cannot list is refused here, unchanged. darwin and win32 keep mkSecretDir.
+  if (process.platform !== "linux") mkSecretDir(paths.state);
+  const identity = process.platform === "linux" ? hardenHomeAsRead(paths.state, readHomeAsFound(paths.state)) : undefined;
   const lock = acquireLock(join(paths.state, "service-repair.lock"));
-  try { return await applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries, { held: lock, listable }); }
+  try { return await applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries, identity && { held: lock, identity }); }
   finally { lock.release(); }
 }
 
@@ -410,7 +416,7 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = plan;
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
   }
-  const plan = planInstall(paths, daemonHome, held);
+  const plan = planInstallRead(paths, daemonHome, held);
   if (plan.alreadyInstalled) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
   if (plan.recovered) {
     const receipt = recoveredLinuxUnit(daemonHome, undefined, held ?? { dryRun: true });

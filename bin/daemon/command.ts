@@ -38,7 +38,7 @@ import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, query
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
-import { verifyStartingLinuxServiceNode } from "./install-service-node.js";
+import { readHomeAsFound, verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
@@ -529,6 +529,8 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   }
   const { paths, home } = resolveTarget(args, op);
   if (op === "install") {
+    // Both paths refuse a home this account cannot list before anything else reads it.
+    if (process.platform === "linux") readHomeAsFound(paths.state);
     const dry = values["dry-run"] === true;
     if (!dry && await repairMissingInstalledProgram(paths, home)) {
       const result = { ...planUninstall(paths, home), state: "repaired" };
