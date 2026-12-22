@@ -1,7 +1,7 @@
 /** The delegation bound: a grant is tested against the spawner's evidence at the spawner's own
  *  coordinate, and each part it does not hold is named. Each ceiling here is the evidence an agent
  *  mint records (provision.ts imports the minted permissions verbatim). No broker. */
-import { createSpaceAuth, mintCreds, permissionsFor, type MintOpts, type Profile } from "../src/provision.js";
+import { createSpaceAuth, mintConnectionEvictorCreds, mintCreds, permissionsFor, type MintOpts, type Profile } from "../src/provision.js";
 import { mintLifecycleUid, newIdentity } from "../src/index.js";
 import { decodeChannelGrantClaims, projectChannelGrants } from "../src/channel-grants.js";
 import type { IssuanceSeam } from "../src/issued-authority.js";
@@ -136,13 +136,6 @@ console.log("profile isolation");
   const stateSubject = pluginChannelSpaceStateSubject(space);
   const ordinary = importNativeSubjectPermissions(permissionsFor("provisioner", space, pr, {}));
   ok("ordinary off-space provisioner cannot write the protected routing key", !issuedPermitsSubject(ordinary.publish, stateSubject));
-  // Typecheck half: MintOpts does not declare the option, so tsc fails here if it comes back.
-  // @ts-expect-error initializePluginChannelState is not a mint option
-  const declared: MintOpts = { initializePluginChannelState: true };
-  // Run half: a caller that still passes the name gains nothing from it.
-  const stale = importNativeSubjectPermissions(permissionsFor("provisioner", space, pr, declared));
-  ok("no provisioner mint option adds the server routing record", !issuedPermitsSubject(stale.publish, stateSubject)
-    && issuedPermitsSubject(stale.publish, `$KV.${channelBucket(space)}.${CHANNEL_DEFAULTS_KEY}`));
 
   const teardown = (transferStreams: string[]) =>
     importNativeSubjectPermissions(permissionsFor("teardown", space, pr, { transferStreams })).publish;
@@ -170,6 +163,34 @@ console.log("profile isolation");
     && !issuedPermitsSubject(onReader, `$JS.API.CONSUMER.INFO.${pluginStream}.other`)
     && !issuedPermitsSubject(onReader, `$JS.API.CONSUMER.MSG.NEXT.${pluginStream}.${PLUGIN_FANOUT_DURABLE}`)
     && !issuedPermitsSubject(onReader, `$JS.API.STREAM.MSG.GET.${pluginStream}`));
+}
+
+console.log("removed mint option");
+{
+  const pr = { owner: caller.owner, actor: caller.actor, connId: caller.actor, lifecycleUid: caller.uid };
+  // Typecheck half: MintOpts does not declare the option, so tsc fails here if it comes back.
+  // @ts-expect-error initializePluginChannelState is not a mint option
+  const declared: MintOpts = { initializePluginChannelState: true };
+  // Run half: a caller that still passes the name is refused.
+  const removed = "the mint option initializePluginChannelState was removed and nothing replaces it";
+  const outcome = async (call: () => unknown): Promise<string> => {
+    try { await call(); return "accepted"; } catch (e) { return e instanceof Error ? e.message : String(e); }
+  };
+  const auth = await createSpaceAuth(space);
+  const calls: [string, (opts: MintOpts) => unknown][] = [
+    ["permissionsFor provisioner", opts => permissionsFor("provisioner", space, pr, opts)],
+    ["permissionsFor channel-writer", opts => permissionsFor("channel-writer", space, pr, opts)],
+    ["mintCreds provisioner", opts => mintCreds(auth, newIdentity(), "provisioner", opts)],
+    ["mintCreds channel-writer", opts => mintCreds(auth, newIdentity(), "channel-writer", opts)],
+    // Builds its rows without permissionsFor, so only the check on the signing path reaches it.
+    ["mintConnectionEvictorCreds", opts => mintConnectionEvictorCreds(auth, newIdentity(), opts)],
+  ];
+  for (const [label, call] of calls) {
+    const refused = await outcome(() => call(declared));
+    ok(`${label}: the removed mint option is refused by name`, refused === removed, refused);
+    const control = await outcome(() => call({}));
+    ok(`${label}: control: the same call without it is accepted`, control === "accepted", control);
+  }
 }
 
 console.log("plugin channel records");
