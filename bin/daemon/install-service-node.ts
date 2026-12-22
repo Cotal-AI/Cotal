@@ -12,17 +12,35 @@ export function recoverLinuxServiceNode(state: string, unitPath: string): void {
   if (isLinuxServiceNode(state, node)) retainLinuxServiceNode(state, node);
 }
 
-/** Which plan reads the home: the real install with the lock it holds, or the dry run with none. */
-export type HomeRead = { readonly held: HeldLock } | { readonly dryRun: true };
+/** Which plan reads the home: the real install with the lock it holds, and whether it could list the home as found before its
+ *  create, or the dry run with none. */
+export type HomeRead = HeldRead | { readonly dryRun: true };
+/** The real install's read: the lock it holds, and whether the home was listable as found before its create. */
+export type HeldRead = { readonly held: HeldLock; readonly listable: boolean };
 
-/** Whether the daemon home, read now, holds nothing but its lock. With the held lock, its single entry must be that lock,
- *  which inspectLock reads active with the held nonce. In the dry run it may be absent or empty, or its single entry the
- *  lock, which inspectLock reads stale; a lock a live process holds is not, since the real install could not take it. An
- *  entry inspectLock reads absent, or an inspectLock that throws, is not either. */
+/** Whether this user can list `state` as it is now: EACCES or EPERM is "not-listable", ENOENT is "absent", and any other
+ *  error is thrown as it is. */
+export function listedAsFound(state: string): "listable" | "not-listable" | "absent" {
+  try { readdirSync(state); return "listable"; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM") return "not-listable";
+    if (code === "ENOENT") return "absent";
+    throw error;
+  }
+}
+
+/** Whether the daemon home, read now, holds nothing but its lock. A home its owner cannot list, read now or, for the real
+ *  install, as found before its create, is not. With the held lock, its single entry must be that lock, which inspectLock
+ *  reads active with the held nonce. In the dry run it may be absent or empty, or its single entry the lock, which
+ *  inspectLock reads stale; a lock a live process holds is not, since the real install could not take it. An entry
+ *  inspectLock reads absent, or an inspectLock that throws, is not either. */
 function homeLost(state: string, read: HomeRead): boolean {
-  let entries: string[];
-  try { entries = readdirSync(state); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "dryRun" in read; throw error; }
+  if ("held" in read && !read.listable) return false;
+  const found = listedAsFound(state);
+  if (found === "absent") return "dryRun" in read;
+  if (found === "not-listable") return false;
+  const entries = readdirSync(state);
   if (entries.length === 0) return "dryRun" in read;
   if (entries.length !== 1 || entries[0] !== "service-repair.lock") return false;
   let lock: LockInspection;
@@ -33,7 +51,8 @@ function homeLost(state: string, read: HomeRead): boolean {
 
 /** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`homeRead`), it is also
  *  tolerated when the home holds nothing but its lock, as homeLost reads it; any other entry is state, and it is refused.
- *  In the dry run, a home homeLost counts lost whose only fault is its mode, which checkDir refuses as DIR_WRONG_MODE after
+ *  In the dry run, a home homeLost counts lost whose only fault is a mode that still lets its owner list it as found, which
+ *  checkDir refuses as DIR_WRONG_MODE after
  *  its symlink, type and owner checks, is tolerated too: the real install's create sets that mode to 0700 before its plan.
  *  An explicit --daemon-home at that mode is refused earlier, by the command's target() checkDir, so this reaches only the
  *  default home. */

@@ -140,6 +140,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
+import { listedAsFound, renderRecoveredLinuxUnit } from "../daemon/install-service-node.js";
 
 if (process.platform !== "linux") skipSuite("daemon lost-home recovery requires Linux");
 const root = mkdtempSync(join(tmpdir(), "lost-home-"));
@@ -414,6 +415,67 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
       assert.equal(existsSync(defaultReceipt), false, "a default home at 0755 holding kept.txt: the receipt stays absent");
       assert.equal(keptAfterDry, "755", "the dry run leaves the mode");
       assert.equal(modeOf(defaultHome), "700", "the real install's create leaves the home 0700");
+      // A home its owner cannot list as found, at 0100 and 0300: both refuse; the 0755 row above is their control.
+      const atMode = (mode: number) => {
+        rmSync(defaultHome, { recursive: true, force: true });
+        mkdirSync(defaultHome, { mode: 0o700 });
+        chmodSync(defaultHome, mode);
+      };
+      for (const mode of [0o100, 0o300]) {
+        const name = mode.toString(8).padStart(4, "0");
+        atMode(mode);
+        const dry = callDefault("install", "--dry-run");
+        const afterDry = modeOf(defaultHome);
+        const real = callDefault("install");
+        console.log(`  ROW an empty default home at ${name} | dry run: ${said(dry)} | real install: ${said(real)} | receipt: ${existsSync(defaultReceipt) ? "written" : "absent"} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`);
+        for (const [which, answer] of [["dry run", dry], ["real install", real]] as const) {
+          assert.equal(answer.error?.code, "CONFLICT", `an empty default home at ${name}, ${which}: ${JSON.stringify(answer)}`);
+          assert.equal(answer.error?.message, conflict, `an empty default home at ${name}, ${which}`);
+        }
+        assert.equal(existsSync(defaultReceipt), false, `an empty default home at ${name}: the receipt stays absent`);
+        assert.equal(afterDry, mode.toString(8), `an empty default home at ${name}: the dry run leaves the mode`);
+        assert.equal(modeOf(defaultHome), "700", `an empty default home at ${name}: the real install's create leaves the home 0700`);
+      }
+      // Observed on unchanged code and kept: at 000 neither path reaches its plan, and they refuse with different codes.
+      {
+        atMode(0o000);
+        const dry = callDefault("install", "--dry-run");
+        const afterDry = modeOf(defaultHome);
+        const real = callDefault("install");
+        const line = `ROW an empty default home at 000 | dry run: ${said(dry)} | real install: ${said(real)} | receipt: ${existsSync(defaultReceipt) ? "written" : "absent"} | mode after the dry run: ${afterDry} | mode after the real install: ${modeOf(defaultHome)}`;
+        console.log(`  ${line}`);
+        assert.equal(line, `ROW an empty default home at 000 | dry run: CONFLICT: Cotal couldn't read its background service record. | real install: PERMISSION_DENIED: ${defaultHome} cannot be read by this account (EACCES), so ${defaultReceipt.replace("service-unit.json", "service-source-edit.json")} was not read | receipt: absent | mode after the dry run: 0 | mode after the real install: 0`);
+        chmodSync(defaultHome, 0o700);
+      }
+      // The dry run's half reaches the classifier: the exported renderRecoveredLinuxUnit at 0100, its Node gone.
+      {
+        atMode(0o100);
+        const unitPath = join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName);
+        let thrown = "nothing";
+        try { renderRecoveredLinuxUnit(defaultHome, unitPath, () => undefined, { dryRun: true }); }
+        catch (error) { thrown = String((error as NodeJS.ErrnoException).code); }
+        console.log(`  DIRECT dry run at 0100 throws ${thrown}`);
+        assert.equal(thrown, "DIR_WRONG_MODE", "the dry run's catch reached the classifier and rethrew the mode refusal");
+        chmodSync(defaultHome, 0o700);
+      }
+      // The classifier on its four kinds of path.
+      {
+        const probe = join(root, "classify");
+        rmSync(probe, { recursive: true, force: true });
+        const at = (mode: number) => { mkdirSync(probe, { recursive: true }); chmodSync(probe, mode); return probe; };
+        const listable = listedAsFound(at(0o755));
+        chmodSync(probe, 0o700);
+        const unlistable = listedAsFound(at(0o100));
+        chmodSync(probe, 0o700);
+        rmSync(probe, { recursive: true });
+        const missing = listedAsFound(probe);
+        writeFileSync(probe, "a file\n");
+        let file = "nothing";
+        try { file = listedAsFound(probe); } catch (error) { file = `throws ${(error as NodeJS.ErrnoException).code}`; }
+        rmSync(probe);
+        console.log(`  CLASSIFY 0755: ${listable} | 0100: ${unlistable} | missing: ${missing} | file: ${file}`);
+        assert.deepEqual([listable, unlistable, missing, file], ["listable", "not-listable", "absent", "throws ENOTDIR"]);
+      }
       const log = readFileSync(native.calls, "utf8");
       const installCalls = log.slice(atStart, afterInstall), recoveryCalls = log.slice(afterInstall);
       console.log(`  CALLS default install: ${startClass.test(installCalls) ? "start-class present" : "none"} | default recovery: ${startClass.test(recoveryCalls) ? "start-class present" : "none"}`);
