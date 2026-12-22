@@ -190,7 +190,7 @@ function g1(env: RowCellsEnv): Promise<void> {
     }
     console.log(`    G1 checked ${checked.length} profiles, excluded [${excluded.join(", ")}]`);
     ck.eq("only endpoint-serve, which never mints through permissionsFor, is excluded", excluded, ["endpoint-serve"]);
-    ck.eq("every other profile but observer and admin is checked", checked.length, 48);
+    ck.eq("every other profile but observer and admin is checked", checked.length, 49);
     ck.eq("no checked profile mints with the input", unrefused, []);
     ck.eq("every refusal is a permissionsFor error that names the input", unnamed, []);
     const agentMessage = throws(() => permissionsFor("agent", env.space, env.principal, { ...governed, lifecycleUid: env.uid }));
