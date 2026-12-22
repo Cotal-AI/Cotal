@@ -136,7 +136,7 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
       if (stoppedBy === "exit") { stopWaiting(); return; }
       stoppedBy ??= cause; kill();
     };
-    // No fallback: a pipe end that will not close rejects the run, and nothing is killed in its place.
+    // No fallback: if closing a pipe end throws, the run rejects with that error, and nothing is killed in its place.
     const stopWaiting = () => {
       try { for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy(); }
       catch (error) { settle(); reject(error); }
