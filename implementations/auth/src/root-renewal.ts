@@ -60,6 +60,7 @@ async function observedRoot(deps: RenewalDeps, args: InteractiveRootArgs): Promi
   await assertOrdinaryRegistryMutation(deps.barrierRegistry, args);
   const head = await readLifecycleHeadForOperation(deps.barrierRegistry, args.owner, args.actor);
   if (head === undefined || head.mapping.currentCredentialId === undefined) return undefined;
+  if (head.mapping.state !== "active" || head.mapping.lifecycleUid !== args.lifecycleUid) return undefined;
   const credentialId = head.mapping.currentCredentialId;
   const row = await rootRow(deps.barrierRegistry, head.mapping.lifecycleUid, credentialId);
   if (row.holderPrincipal !== `${args.owner}.${args.actor}` || row.lifecycleUid !== args.lifecycleUid
@@ -87,7 +88,7 @@ async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs, ob
  * Return the interactive lifecycle's root, rotating it inside the authority plane's per-alias
  * serialization when no more than 30 days remain. All renewal-only refusals precede staging.
  */
-export function interactiveRootCredential(deps: RenewalDeps, args: InteractiveRootArgs, renewal: boolean): Promise<string> {
+export async function interactiveRootCredential(deps: RenewalDeps, args: InteractiveRootArgs, renewal: boolean): Promise<string> {
   if (!renewal)
     return releaseAfterRecovery(deps, args);
   const observed = await observedRoot(deps, args);

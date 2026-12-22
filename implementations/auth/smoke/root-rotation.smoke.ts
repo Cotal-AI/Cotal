@@ -324,8 +324,9 @@ try {
     const unreadableKey = `${lifecycleHeadKey(OWNER, unreadableFar.actor)}.${unreadableFar.uid}`;
     await registryStores(reg).recordsKv.put(unreadableKey, enc(JSON.stringify({ not: "a list" })));
     const unreadableBefore = JSON.stringify({ head: await head(unreadableFar), rows: await rootRows(unreadableFar), audit: await registryStores(reg).recordsKv.get(unreadableKey) });
-    check("R1.5 a root above the renewal window ignores an unreadable renewal audit", await renewal(unreadableFar) === unreadableFar.root);
-    check("R1.6 the above-window unreadable-audit exchange writes nothing", JSON.stringify({ head: await head(unreadableFar), rows: await rootRows(unreadableFar), audit: await registryStores(reg).recordsKv.get(unreadableKey) }) === unreadableBefore);
+    check("R1.5 a root above the renewal window refuses an unreadable renewal audit", await outcome(() => renewal(unreadableFar)) === "failed-precondition");
+    check("R1.6 the above-window unreadable-audit refusal writes nothing", JSON.stringify({ head: await head(unreadableFar), rows: await rootRows(unreadableFar), audit: await registryStores(reg).recordsKv.get(unreadableKey) }) === unreadableBefore);
+    check("R1.7 the old root remains usable after the unreadable-audit refusal", await tryConnect(await bearer(unreadableFar, unreadableFar.root)) === "connected");
 
     const due = await interactiveLife("renewdue");
     await setRootExpiry(due, Date.now() + RENEWAL_WINDOW_MS);
