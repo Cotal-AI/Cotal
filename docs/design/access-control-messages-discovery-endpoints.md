@@ -298,6 +298,11 @@ neither can read through that delegation. If one agent loses the tag the rule re
 writer regains `read`, only the agent still covered can regain access through it. A reconnect alone
 cannot recreate a removed grant.
 
+For each object an admission covers, the authority must be able to tell from durable policy records
+whether the author lost `access` to that object since the admission was written. If it cannot tell,
+the admission grants nothing on that object. Checking only the author's current `access` would miss
+a loss followed by a restoration while the evaluator was offline.
+
 One rule covers everyone who contributes to a grant. The tags plan's author confirmed it on 1 Dec.
 Whoever contributes, as the rule's author or as the recorded writer of a tag the rule requires, must
 hold what that kind of grant requires of its author, checked at every evaluation. For a delegation
@@ -1542,8 +1547,9 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       Bo tries to remove a tag of Ana's that her rule reads, and is refused with no rule ID. Policy
       result and broker result are checked separately. Repeat the two-agent delegation example above
       with the rule retained, then removed during the gap. Check an independent grant and a forbid
-      in separate runs. For an admission, restore the author's `access` and check that the admission
-      still grants nothing until an authorized writer writes it again.
+      in separate runs. For an admission, withdraw and restore the author's `access`, then start a
+      fresh evaluator. Check that the admission grants nothing until an authorized writer writes it
+      again.
    4. **Turning scoped discovery on.** Two sessions of one person of which one declared support, a
       sleeping principal and an open bulk connection, in a space large enough to exceed one eviction
       call. Pass: preview counts match, nothing is reported applied before revocation, a failure
