@@ -95,7 +95,11 @@
  *  D1: inside that callback, before the go file, the cell writes one byte to a socket pair whose other end the cell reads, and
  *      after the zombie wait it returns. The read callback for that byte is an I/O callback in the next poll, in the same batch
  *      as the login's exit and output, and it aborts the signal there, which is where a cancel over the service's socket runs.
- *      The abort is never made from the setImmediate callback itself. The limit is 60 s. The run reports code 0, not cancelled and not timed out; its last tail line is `codex-cli 9.8.7`; the holder's file
+ *      The abort is never made from the setImmediate callback itself. That callback reads the emitted line count immediately
+ *      before it aborts, and finds 0: the byte reaches its socket before the go file exists, so its readiness is queued on the
+ *      kernel's ready list before the login's output and its exit, and Linux returns that list in the order it was queued
+ *      (fs/eventpoll.c at v6.8: ep_poll_callback adds to the tail, :1208; ep_start_scan takes the list, :627; ep_send_events
+ *      walks it from the head, :1700), which libuv runs in that order (linux.c:1479-1547 at 1.52.1). The limit is 60 s. The run reports code 0, not cancelled and not timed out; its last tail line is `codex-cli 9.8.7`; the holder's file
  *      then appears. The control in the same cell is a looping login with the same holder, read as running (not a zombie) when
  *      the same byte is written: the run reports cancelled, and the holder's file never appears in the 3 s that follow. COUNT
  *      `stop_before_exit_seen_cancel code=0 cancelled=0 timed_out=0 zombie_at_stop=1 lines_before_stop=0 version_in_tail=1 holder_finished=1 control_running_at_stop=1 control_cancelled=1 control_holder_finished=0`;
