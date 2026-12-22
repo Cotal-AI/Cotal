@@ -36,7 +36,7 @@ import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRep
 import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
-import { applyDecidedHome, checkRecordedInstallHome, recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
+import { applyDecidedHome, checkRecordedInstallHome, recoverLinuxServiceNode, recoveryHomeAbsent, renderRecoveredLinuxUnit, repairServiceProgram, type HeldRead, type HomeRead, type UsableHome } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
@@ -438,18 +438,22 @@ export function withRecoveredVersion(plan: UninstallPlan, recoveredVersion: stri
 /** `homeRead` is given only by the install's own plan, dry run and real; every other caller keeps the absent-home rule. */
 function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: string, homeRead?: HomeRead): UnitReceipt | undefined {
   if (process.platform !== "linux") return undefined;
+  const state = daemonHome ?? join(homeCotalDir(), "daemon");
+  if (homeRead === undefined) recoveryHomeAbsent(state);
   const unitDirectory = systemdUserUnitDirectory();
   const unitPath = join(unitDirectory, daemonUnitName(daemonHome));
   try { lstatSync(unitPath); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   // A name is not authority. Require this installation's exact protected source and loaded fragment.
-  const state = daemonHome ?? join(homeCotalDir(), "daemon");
   let rendered: RenderedUnit;
   try {
     rendered = renderRecoveredLinuxUnit(state, unitPath, node => renderDaemonUnit(unitDirectory, daemonHome, applicationPath, node), homeRead);
     assertSystemdSource(rendered.unitPath, rendered.sha256);
   }
-  catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed"); }
+  catch {
+    if (homeRead === undefined) recoveryHomeAbsent(state);
+    throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed");
+  }
   const names = ["Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload"];
   const read = nativeRun("systemctl", ["--user", "show", rendered.unit, "--all", "--no-pager", ...names.map(name => `--property=${name}`)]);
   const values = new Map<string, string>();
@@ -467,6 +471,7 @@ function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: st
 
 export function lifetimeRepairReceipt(paths: DaemonPaths, home: string | undefined, applicationPath?: string): UnitReceipt | undefined {
   if (process.platform !== "linux") return undefined;
+  recoveryHomeAbsent(paths.state);
   if (!existsSync(unitReceiptFile(paths))) return recoveredLinuxUnit(home, applicationPath);
   const recorded = recordedUnit(paths, home);
   return recordedDaemonIdentity(recorded).same ? recorded.receipt : undefined;
@@ -474,6 +479,7 @@ export function lifetimeRepairReceipt(paths: DaemonPaths, home: string | undefin
 
 export function planServiceReceiptRecovery(paths: DaemonPaths, home: string | undefined, applicationPath?: string): UnitReceipt | undefined {
   if (process.platform !== "linux" && process.platform !== "win32") return undefined;
+  if (process.platform === "linux") recoveryHomeAbsent(paths.state);
   return damagedReceiptRecovery(paths, () => checkDir(paths.state), () => {
     assertNoServiceRepair(paths);
     return process.platform === "win32" ? scheduledTaskService(nativeRun).recoverReceipt(paths, home, daemonServeArgv(home)) : recoveredLinuxUnit(home, applicationPath);
@@ -481,11 +487,13 @@ export function planServiceReceiptRecovery(paths: DaemonPaths, home: string | un
 }
 
 export function restoreServiceReceipt(paths: DaemonPaths, home: string | undefined, digest: string, applicationPath?: string): void {
+  if (process.platform === "linux") recoveryHomeAbsent(paths.state);
   return restoreDamagedReceipt(paths, digest, () => planServiceReceiptRecovery(paths, home, applicationPath), acquireLock);
 }
 
 /** The recorded unit, refused unless this OS runs its mechanism and its source and job are unchanged. */
 export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
+  if (recover && process.platform === "linux") recoveryHomeAbsent(paths.state);
   if (repairing !== true) assertNoServiceRepair(paths, undefined, repairing);
   const service = nativeService(run);
   const saved = readReceipt(paths);
@@ -1198,6 +1206,7 @@ export interface MoveResult {
 /** Stop it, disable autostart, erase its service records under lifetime exclusion, remove the unit
  *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration). */
 export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
+  if (process.platform === "linux") recoveryHomeAbsent(paths.state);
   if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try { return await applyUninstallUnlocked(paths, daemonHome); }

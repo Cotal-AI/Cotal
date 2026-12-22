@@ -1,4 +1,4 @@
-import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { acquireLock, inspectLock, type HeldLock } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
@@ -212,7 +212,17 @@ export function classifyHome(state: string, read: HomeRead): "lost" | "busy" | "
   catch { return "busy"; }
 }
 
-/** A missing service Node copy is tolerated while the home is absent. For the install's own plan (`homeRead`), it is also
+/** Check for absence without following links. An uninspectable path never proves absence. */
+export function recoveryHomeAbsent(state: string): boolean {
+  let home;
+  try { home = lstatSync(state, { throwIfNoEntry: false }); }
+  catch { return false; }
+  if (home?.isSymbolicLink()) refuseHome(state, { kind: "symlink" });
+  return home === undefined;
+}
+
+/** Without a home read, recovery refuses a symbolic link at the daemon home and tolerates a missing service Node copy
+ *  only when the home itself is absent. For the install's own plan (`homeRead`), a missing copy is also
  *  tolerated when classifyHome counts the home lost, from the dry run's one read or the real install's listing under its
  *  lock; any other entry is state, and it is refused. In the dry run, a lost home whose only fault is a mode that still lets
  *  its owner list it, which checkDir refuses as DIR_WRONG_MODE after its symlink, type and owner checks, is tolerated too:
@@ -220,6 +230,7 @@ export function classifyHome(state: string, read: HomeRead): "lost" | "busy" | "
  *  An explicit --daemon-home at that mode is refused earlier, by the command's target() checkDir, so this reaches only the
  *  default home. A recorded default home previews hardening during its separate retained Node check. */
 export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, homeRead?: HomeRead): T {
+  if (homeRead === undefined) recoveryHomeAbsent(state);
   const recoveredSource = readLocalRecordSource(unitPath, 64 * 1024, true)?.toString("utf8");
   if (!recoveredSource) throw new Error("the surviving daemon source could not be read");
   const existingNode = recordedSystemdArgv(recoveredSource)[0]!;
@@ -231,7 +242,7 @@ export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, ren
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       const lost = () => homeRead !== undefined && classifyHome(state, homeRead) === "lost";
-      if (code === "ENOENT" && (homeRead === undefined ? !existsSync(state) : lost())) return rendered;
+      if (code === "ENOENT" && (homeRead === undefined ? recoveryHomeAbsent(state) : lost())) return rendered;
       if (code === "DIR_WRONG_MODE" && homeRead !== undefined && "dryRun" in homeRead && lost()) return rendered;
       throw error;
     }
