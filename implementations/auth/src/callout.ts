@@ -320,6 +320,7 @@ export interface StartAuthCalloutOpts {
   onMint?: (info: { jwt: string; principal: string; exp: number }) => void;
   /** Optional serving-lane fence immediately before sending an ordinary signed response. */
   beforeRelease?: () => void;
+  /** SMOKE-ONLY final expiry clock. */ probeNowSeconds?: () => number;
 }
 
 type CalloutPhase = "verify" | "ledger" | "policy" | "sign";
@@ -470,7 +471,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
 
   const finalCheck = async (c: Callout, exp: number, plugin: unknown, endpoint: unknown): Promise<void> => {
     await step(c, "policy", () => recheckPermissionMint(plugin, endpoint));
-    if (exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: authority expired before response release");
+    if (exp <= (opts.probeNowSeconds?.() ?? Math.floor(Date.now() / 1000))) throw new Error("callout: authority expired before response release");
     opts.beforeRelease?.();
   };
 

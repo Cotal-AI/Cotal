@@ -135,6 +135,7 @@ try {
     } };
   };
   let endpointRevoked = false, endpointRecheckCalls = 0;
+  let probeNowSeconds: number | undefined;
   const resolveEndpointCaller: typeof plane.resolveEndpointCaller = async (token) => {
     const resolved = await plane!.resolveEndpointCaller(token);
     return { ...resolved, recheck: async () => {
@@ -150,6 +151,7 @@ try {
     authorizeActor: plane.authorizeConnect,
     permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), async () => {}, plane.verifySession,
       plane.issueUserCaller, resolveEndpointCaller, issueListing, plane.resolvePluginChannelState),
+    probeNowSeconds: () => probeNowSeconds ?? Math.floor(Date.now() / 1000),
     log: (line: string) => { logs.push(line); },
   };
   let threw = "";
@@ -404,7 +406,9 @@ try {
   check("C2 same-connId retry while changed routing holds is refused with no JWT", heldRetry.status === "denied" && heldRetry.handedOut === 0, heldRetry);
   await setRouting(4, false);
   const restoredRetry = await attemptMint(mintRaceBearer, commitConnId);
-  const restoredRow = await readAcceptedRow(setup.nc, space, commitToken), committedGeneration = committedRow instanceof Error ? undefined : committedRow.generation;
+  const restoredRow = await readAcceptedRow(setup.nc, space, commitToken);
+  const committedGeneration = committedRow && typeof committedRow === "object" && "generation" in committedRow
+    && typeof committedRow.generation === "string" ? committedRow.generation : undefined;
   check("C2 same-connId retry after a committed refusal stays pinned and names a fresh connection",
     restoredRetry.status === "denied" && restoredRetry.handedOut === 0
       && restoredRetry.reason.includes("listing issuance: this connection name is bound to an earlier issuance that no longer matches")
@@ -419,19 +423,21 @@ try {
   console.log(`  C2 endpoint revocation during deferred commit: ${endpointDuringCommit.status}; retry: ${endpointRetry.status}; checks: ${endpointRecheckCalls}`);
   check("C2 endpoint-caller revocation during commit refuses it and the same-connId retry",
     endpointDuringCommit.status === "denied" && endpointDuringCommit.reason.includes("endpoint caller authority was revoked")
-      && endpointRetry.status === "denied" && endpointRetry.handedOut === 0 && endpointRecheckCalls >= 3,
+      && endpointRetry.status === "denied" && endpointRetry.handedOut === 0
+      && endpointRetry.reason.includes("this connection name is bound to an earlier issuance that no longer matches")
+      && endpointRetry.reason.includes("reconnect under a fresh connection name") && endpointRecheckCalls === 1,
     { endpointDuringCommit, endpointRetry, endpointRecheckCalls });
   afterListingFinalize = undefined; endpointRevoked = false; endpointRecheckCalls = 0;
 
   const expiryRace = await grant("expiry_race"), expiryBearer = await issuer.issue({ owner: OWNER, space, actor: "expiry_race", scope: ["spawn"],
     lifecycleUid: expiryRace.uid, credentialId: expiryRace.credid, ttlSec: 2 });
   const expiryToken = await validateUserToken(expiryBearer, { key: issuer.localKeySet(), issuer: ISS, audience: space });
-  afterListingFinalize = async () => { await wait(Math.max(0, expiryToken.exp * 1000 - Date.now() + 50)); };
+  afterListingFinalize = async () => { probeNowSeconds = expiryToken.exp; };
   const expiredDuringCommit = await attemptMint(expiryBearer);
   console.log(`  C2 expiry during deferred commit: ${expiredDuringCommit.status}`);
   check("C2 expiry during the deferred commit refuses the connection", expiredDuringCommit.status === "denied"
     && expiredDuringCommit.reason.includes("authority expired before response release"), expiredDuringCommit);
-  afterListingFinalize = undefined;
+  afterListingFinalize = undefined; probeNowSeconds = undefined;
 
   await setRouting(6, false);
   const labelRace = await grant("label_race", ["spawn", "tags"]);
