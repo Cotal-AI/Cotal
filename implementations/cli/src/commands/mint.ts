@@ -4,7 +4,7 @@ import {
   DEV_OWNER, accountRevocations, acquireLock, agentFilePath, assertValidRole, credsClaims, ensureDirNoSymlink, identityFromCreds,
   loadAgentFile, mintCreds, mintLifecycleUid, newIdentity, oneLine, principalKey, provisionAgentDurables,
   resolveReadAcl, writeSecretFileAtomic, writeSecretFileCreateOnly,
-  type FlagValues, type Identity, type ParsedArgs, type Profile, type SpaceAuth,
+  type FlagValues, type Identity, type MintOpts, type ParsedArgs, type Profile, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
   parseCommaList, CommandFailure, assertExternalCredentialExport, agentCredsKey, agentSecretFilePaths, authDir, codeSpan, credentialMintFlags,
@@ -18,7 +18,7 @@ import {
 import { staticMintAuthority } from "../lib/credential-authority.js";
 import { recordCredentialExport } from "../lib/credential-exports.js";
 import { shellWord } from "../lib/endpoint-errors.js";
-import { withProvisioner } from "../lib/provisioner.js";
+import { withPluginChannelProvisioner, withProvisioner } from "../lib/provisioner.js";
 import { retireMintReadAcl } from "../lib/mint-renewal.js";
 import { noExpiryRecordPath, noExpiryRecordText } from "../lib/no-expiry-record.js";
 import { mintEndpointCaller } from "./mint-endpoint-caller.js";
@@ -221,12 +221,12 @@ export async function mint(args: ParsedArgs): Promise<void> {
     // With no lifetime flag the credential gets the default lifetime; only --no-expiry leaves it unbounded.
     const defaultLifetime = values["expires-in"] === undefined && values["expires-at"] === undefined && !values["no-expiry"];
     const options = { allowSubscribe, allowPublish, role, lifecycleUid, expiresInSeconds: values["expires-in"] !== undefined ? Number(values["expires-in"]) : defaultLifetime ? DEFAULT_LIFETIME_SECONDS : undefined, expiresAt: values["expires-at"] === undefined ? undefined : Number(values["expires-at"]) };
-    const creds = await mintCreds(auth, identity, profile, options);
-    const claims = credsClaims(creds);
-    const checkProvisionedExpiry = () => {
-      if (values.provision && claims.exp !== undefined && Date.now() >= claims.exp * 1000)
+    const checkProvisionedExpiry = (creds: string) => {
+      const exp = credsClaims(creds).exp;
+      if (values.provision && exp !== undefined && Date.now() >= exp * 1000)
         throw new CommandFailure("refused", "USAGE_INVALID", "the credential expired before provisioning and publication could finish", { target, remedy: "use a longer lifetime or a later expiry" });
     };
+    let creds: string;
     if (values.provision) {
       if (!resolvedTarget.auth || resolvedTarget.auth.account.pub !== auth.account.pub) throw new CommandFailure("refused", "CONFLICT", "the broker target and credential signer do not share one account authority", { target });
       const preflight = await preflightTarget(resolvedTarget);
@@ -237,19 +237,30 @@ export async function mint(args: ParsedArgs): Promise<void> {
         const next = offline ? (remedy === undefined ? OFFLINE_MINT : `${remedy}, or ${OFFLINE_MINT}`) : remedy;
         throw new CommandFailure("refused", preflight.kind.includes("creds") || preflight.kind === "stale-auth" ? "AUTH_REQUIRED" : "TARGET_UNAVAILABLE", `${message}; no stale registration was pruned`, { target, ...(next === undefined ? {} : { remedy: next }) });
       }
-      checkProvisionedExpiry();
       if (identitySource !== undefined) {
         renewLock = acquireLock(join(authDir(root), `${identity.id}.mint.lock`), { label: "credential identity", waitMs: 0, onTimeout: () => new CommandFailure("refused", "CONFLICT", "another mint holds this credential identity", { remedy: "wait for that mint to finish, then inspect its result before retrying" }) });
-        await retireMintReadAcl(resolvedTarget, auth, identity.id, identitySource, name, { read: allowSubscribe ?? [], post: allowPublish ?? [], role: role ?? null }, () => { mayHaveProvisioned = true; });
-        checkProvisionedExpiry();
       }
-      mayHaveProvisioned = true;
-      const provisionedIdentity = identity;
-      await provisionForMint(auth, identity, { ...options, lifecycleUid: lifecycleUid! }, resolvedTarget, () => {
-        changed.push({ kind: "native-agent-footprint", identity: provisionedIdentity.id, lifecycleUid, space, acknowledged: true });
-      });
-      checkProvisionedExpiry();
-    }
+      const provisionedIdentity = identity, originalIdentitySource = identitySource;
+      try {
+        // The credential's channel rail is chosen from a leader read before minting. Durable
+        // provisioning keeps its existing second short-lived window after that credential exists.
+        creds = await withPluginChannelProvisioner({ space: resolvedTarget.space, servers: resolvedTarget.server, tls: resolvedTarget.tlsRequired, auth }, "mint-routing-provisioner", (_provisioner, pluginChannelsEnabled) =>
+          mintCreds(auth, identity!, profile, { ...options, pluginChannelsEnabled }));
+        checkProvisionedExpiry(creds);
+        if (originalIdentitySource !== undefined)
+          await retireMintReadAcl(resolvedTarget, auth, identity.id, originalIdentitySource, name, { read: allowSubscribe ?? [], post: allowPublish ?? [], role: role ?? null }, () => { mayHaveProvisioned = true; });
+        await provisionForMint(auth, identity, { ...options, lifecycleUid: lifecycleUid! }, resolvedTarget, () => {
+          mayHaveProvisioned = true;
+        }, () => {
+          changed.push({ kind: "native-agent-footprint", identity: provisionedIdentity.id, lifecycleUid, space, acknowledged: true });
+        });
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("plugin-channel-state-unavailable:"))
+          throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `${error.message}; no credential or broker footprint was minted`, { target, remedy: "repair the protected plugin channel state, then retry the mint", cause: error });
+        throw error;
+      }
+    } else creds = await mintCreds(auth, identity, profile, options);
+    const claims = credsClaims(creds);
     publicationStarted = true;
     if (values.out !== undefined) {
       protectedLocalDirectory(dirname(out));
@@ -308,7 +319,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
       ...(values.replace ? replaceNotes(replaced, standing !== undefined, profile, space, name, root) : []),
       ...replacedGrantsChanged(replacedGrants, grants, space, name),
     ];
-    checkProvisionedExpiry();
+    checkProvisionedExpiry(creds);
     writeResult(presentationOf(values), { command: "auth mint", target: { space, name }, result, warnings }, (data): Report => ({ sections: [
       { title: "Private credential written", blocks: [{ kind: "fields", rows: [["Label", data.name], ["Space", data.space], ["Profile", data.profile], ["Principal", data.principal], ["Lifecycle", data.lifecycleUid ?? "not an agent lifecycle"], ...(data.grants ? grantRows(data.grants) : []), ["Private file", data.output], ...(data.replaced ? [["Replaced", `${data.replaced.state === "expired" ? `a credential that expired at ${expiry(data.replaced.expiresAt ?? undefined)}` : data.replaced.state === "revoked" ? `a credential whose key was revoked at ${expiry(data.replaced.revokedAt ?? undefined)}` : "a credential with no expiry claim"}, key ${data.replaced.publicKey}`]] as [string, string][] : []), ["Expiry", data.noExpiryRecord ? `no expiry claim, as --no-expiry asked; recorded in ${data.noExpiryRecord}` : `${expiry(data.expiresAt ?? undefined)}${data.defaultLifetime ? " (the 24-hour default)" : ""}`], ["Broker footprint", data.provisioned ? "native provisioning acknowledged" : "not provisioned by this command"]] }, { kind: "lines", lines: [{ text: "Credential contents were written privately, not printed. Provisioning is not presence, a joined agent or task completion. Fixed observer/admin profiles do not accept agent ACL overrides.", tone: "hint" }] }] },
     ] }));
@@ -332,8 +343,10 @@ function grantRows(grants: AgentGrants & { fromIdentity: readonly string[] }): [
   return [["May read", `${channelList(grants.read)}${carried("read")}`], ["May post", `${channelList(grants.post)}${carried("post")}`], ["Role", `${grants.role ?? "none"}${carried("role")}`]];
 }
 
-async function provisionForMint(auth: SpaceAuth, identity: Identity, options: { allowSubscribe?: string[]; allowPublish?: string[]; role?: string; lifecycleUid: string; expiresInSeconds?: number; expiresAt?: number }, target: MeshTarget, onProvisioned: () => void): Promise<void> {
+async function provisionForMint(auth: SpaceAuth, identity: Identity, options: MintOpts & { lifecycleUid: string }, target: MeshTarget,
+  onProvisioning: () => void, onProvisioned: () => void): Promise<void> {
   await withProvisioner({ space: target.space, servers: target.server, tls: target.tlsRequired, auth }, "mint-provisioner", async (provisioner) => {
+    onProvisioning();
     await provisionAgentDurables(provisioner, { owner: DEV_OWNER, actor: identity.id, lifecycleUid: options.lifecycleUid }, { ...options, subscribe: options.allowSubscribe });
     onProvisioned();
   });

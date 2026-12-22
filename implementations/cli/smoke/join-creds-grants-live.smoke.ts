@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  CotalEndpoint, DEV_OWNER, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject, createSpaceAuth, credsClaims, mintCreds, mintLifecycleUid,
+  CotalEndpoint, DEV_OWNER, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject, createSpaceAuth, credsClaims, legacyPluginChannelFilters, mintCreds, mintLifecycleUid,
   newIdentity, pluginChannelStream, rejectionText, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
 } from "@cotal-ai/core";
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
@@ -87,7 +87,7 @@ try {
       const jsm = await jetstreamManager(wire);
       const registry = await new Kvm(wire).open(channelBucket(space));
       const channel = "ext.fixture.static-issuer";
-      const mintForState = async (label: string) => {
+      const mintForState = async (label: string, expected: "legacy" | "isolated") => {
         const file = join(dir, `routing-${label}.creds`);
         const run = cli("auth", "mint", `routing_${label.replaceAll("-", "_")}`, "--space", space, "--provision", "--no-persona",
           "--allow-subscribe", channel, "--allow-publish", channel, "--out", file);
@@ -97,6 +97,7 @@ try {
         const actor = claims.sub!;
         const pub = claims.nats?.pub?.allow ?? [];
         const sub = claims.nats?.sub?.allow ?? [];
+        const pubDeny = claims.nats?.pub?.deny ?? [], subDeny = claims.nats?.sub?.deny ?? [];
         const legacy = channelRoute(space, DEV_OWNER, actor, channel, "legacy");
         const isolated = channelRoute(space, DEV_OWNER, actor, channel, "isolated");
         const legacyRead = channelRoute(space, "*", "*", channel, "legacy");
@@ -106,8 +107,14 @@ try {
           entry.startsWith(`$JS.API.CONSUMER.CREATE.${route.stream}.`) && entry.endsWith(`.${route.subject}`)).length;
         const legacyCounts = [count(pub, legacy.subject), count(sub, legacyRead.subject), history(legacyRead)];
         const isolatedCounts = [count(pub, isolated.subject), count(sub, isolatedRead.subject), history(isolatedRead)];
-        const shape = legacyCounts.every((value) => value === 1) && isolatedCounts.every((value) => value === 0) ? "legacy"
-          : isolatedCounts.every((value) => value === 1) && legacyCounts.every((value) => value === 0) ? "isolated" : "mixed";
+        const reserved = legacyPluginChannelFilters(space);
+        const legacyDenyCounts = [
+          ...reserved.map((row) => count(pubDeny, row)),
+          ...reserved.map((row) => count(pubDeny, `$JS.API.CONSUMER.CREATE.${chatStream(space)}.*.${row}`)),
+          ...reserved.map((row) => count(subDeny, row)),
+        ];
+        const shape = legacyCounts.every((value) => value === 1) && isolatedCounts.every((value) => value === 0) && legacyDenyCounts.every((value) => value === 0) ? "legacy"
+          : isolatedCounts.every((value) => value === 1) && legacyCounts.every((value) => value === 0) && legacyDenyCounts.every((value) => value === 1) ? "isolated" : "mixed";
         if (shape === "mixed") {
           const lifecycleUid = /^\s*Lifecycle:\s+(\S+)/m.exec(run.output())?.[1];
           const redact = (value: string) => value.replaceAll(DEV_OWNER, "<owner>").replaceAll(actor, "<actor>")
@@ -119,26 +126,43 @@ try {
           console.log(`  S1 ${label}: consumer publish rows ${JSON.stringify(pub.filter((entry) => entry.startsWith("$JS.API.CONSUMER.")).map(redact))}`);
           console.log(`  S1 ${label}: compared history patterns ${JSON.stringify({ legacy: pattern(legacyRead), isolated: pattern(isolatedRead) }, (_key, value) => typeof value === "string" ? redact(value) : value)}`);
         }
-        check(`S1 ${label}: publish, subscribe and history rows form one complete routing shape`, shape !== "mixed",
-          JSON.stringify({ legacyCounts, isolatedCounts }));
-        console.log(`  S1 ${label}: ${shape}; legacy rows ${legacyCounts.join("/")}; isolated rows ${isolatedCounts.join("/")}`);
+        check(`S1 ${label}: credential has the ${expected} routing shape by row name and count`, shape === expected,
+          JSON.stringify({ expected, shape, legacyCounts, isolatedCounts, legacyDenyCounts }));
+        console.log(`  S1 ${label}: ${shape}; legacy allow rows ${legacyCounts.join("/")}; isolated allow rows ${isolatedCounts.join("/")}; legacy deny rows ${legacyDenyCounts.join("/")}`);
         return shape;
       };
-      const absent = await mintForState("absent");
+      const absent = await mintForState("absent", "legacy");
       await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 1, enabled: true }));
       await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: true, epoch: 1 }));
-      const enabled = await mintForState("enabled");
+      const enabled = await mintForState("enabled", "isolated");
+      const offlineFile = join(dir, "routing-offline-enabled.creds");
+      const offline = cli("auth", "mint", "routing_offline_enabled", "--space", space, "--no-persona",
+        "--allow-subscribe", channel, "--allow-publish", channel, "--out", offlineFile);
+      const offlineCode = await offline.exited;
+      let offlineShape = "no-credential";
+      if (offlineCode === 0 && existsSync(offlineFile)) {
+        const offlineClaims = credsClaims(readFileSync(offlineFile, "utf8"));
+        const offlineActor = offlineClaims.sub!;
+        const offlinePub = offlineClaims.nats?.pub?.allow ?? [], offlineSub = offlineClaims.nats?.sub?.allow ?? [];
+        const legacyPost = channelRoute(space, DEV_OWNER, offlineActor, channel, "legacy").subject;
+        const isolatedPost = channelRoute(space, DEV_OWNER, offlineActor, channel, "isolated").subject;
+        const legacyRead = channelRoute(space, "*", "*", channel, "legacy").subject;
+        const isolatedRead = channelRoute(space, "*", "*", channel, "isolated").subject;
+        offlineShape = offlinePub.includes(legacyPost) && offlineSub.includes(legacyRead) ? "legacy"
+          : offlinePub.includes(isolatedPost) && offlineSub.includes(isolatedRead) ? "isolated" : "mixed";
+      }
+      console.log(`OBS static_issuer S1 offline_enabled_not_done code=${offlineCode} credential=${existsSync(offlineFile) ? "present" : "absent"} shape=${offlineShape}`);
+
       await jsm.jetstream().publish(pluginChannelSpaceStateSubject(space), JSON.stringify({ version: 1, epoch: 2, enabled: false }));
       await registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: 2 }));
-      const laterOff = await mintForState("later-off");
-      check("S1 controls: absent and later-off records mint the legacy shape", absent === "legacy" && laterOff === "legacy",
+      const laterOff = await mintForState("later-off", "legacy");
+      check("S1 states select isolated only while enabled", absent === "legacy" && enabled === "isolated" && laterOff === "legacy",
         JSON.stringify({ absent, enabled, laterOff }));
     } finally { await wire.close(); }
   }
 
   // S4 uses the same shipped command with an unreadable protected record. The later-off control
-  // above wrote its file. This cell rejects a split result and records whether this head stopped
-  // before publication or minted without reading the record.
+  // above wrote its file. The issuer must stop before publishing a credential or broker footprint.
   {
     const wire = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
     try {
@@ -148,8 +172,9 @@ try {
     const run = cli("auth", "mint", "routing_unreadable", "--space", space, "--provision", "--no-persona",
       "--allow-subscribe", "ext.fixture.static-issuer", "--allow-publish", "ext.fixture.static-issuer", "--out", file);
     const code = await run.exited;
-    const outcome = code === 0 && existsSync(file) ? "minted" : code !== 0 && !existsSync(file) ? "stopped" : "split";
-    check("S4 unreadable protected record: shipped auth mint has one complete outcome", outcome !== "split", run.output());
+    const outcome = code !== 0 && !existsSync(file) && /Code: +DEPENDENCY_UNAVAILABLE/.test(run.output()) &&
+      run.output().includes("plugin-channel-state-unavailable:") && run.output().includes("no credential or broker footprint was minted") ? "stopped" : "wrong";
+    check("S4 unreadable protected record: shipped auth mint stops before credential publication", outcome === "stopped", run.output());
     console.log(`  S4 unreadable protected record: ${outcome}; exit ${code}; credential file ${existsSync(file) ? "present" : "absent"}`);
     const wire2 = await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
     try {
