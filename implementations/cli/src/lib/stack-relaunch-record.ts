@@ -1,4 +1,4 @@
-/** The persisted count of a stack's auth member relaunches, `.cotal/auth-relaunch.<space key>.json`. It
+/** The persisted count of one stack member's relaunches. It
  *  outlives the foreground `up` that writes it, so a restarted one keeps counting, and a completed
  *  whole-stack stop removes it. A record that is present and cannot be read is never treated as empty:
  *  it reads as capped, and its bytes are left in place for that stop to remove. */
@@ -12,7 +12,9 @@ export interface RelaunchRecord { v: 1; instanceId: string; attempts: RelaunchAt
 /** `unreadable`: present, and not a readable record of this shape and version. */
 export type RelaunchRecordRead = { kind: "record"; record: RelaunchRecord } | { kind: "unreadable" };
 
-export const authRelaunchRecordPath = (root: string, space: string): string => join(root, ".cotal", `auth-relaunch.${spaceKey(space)}.json`);
+export type RelaunchMember = "auth" | "delivery";
+export const relaunchRecordPath = (root: string, space: string, member: RelaunchMember): string => join(root, ".cotal", `${member}-relaunch.${spaceKey(space)}.json`);
+export const authRelaunchRecordPath = (root: string, space: string): string => relaunchRecordPath(root, space, "auth");
 
 /** The record for `instanceId`. A missing file, or a record of another instance, is an empty record. */
 export function readRelaunchRecord(path: string, instanceId: string): RelaunchRecordRead {
@@ -42,7 +44,11 @@ export function writeRelaunchRecord(path: string, record: RelaunchRecord): void 
   writeSecretFileAtomic(path, `${JSON.stringify(record)}\n`);
 }
 
+export function removeRelaunchRecord(root: string, space: string, member: RelaunchMember): void {
+  rmSync(relaunchRecordPath(root, space, member), { force: true });
+}
+
 /** Remove the relaunch record. A completed whole-stack stop calls this with the stack's other records. */
-export function removeAuthRelaunchRecord(root: string, space: string): void {
-  rmSync(authRelaunchRecordPath(root, space), { force: true });
+export function removeStackRelaunchRecords(root: string, space: string): void {
+  for (const member of ["auth", "delivery"] as const) removeRelaunchRecord(root, space, member);
 }

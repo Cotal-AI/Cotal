@@ -16,13 +16,13 @@
  *    daemon's discovery record names the new pid and its exchange answers /health.
  *  - R4: a stop signal sent while the relaunch waits wins: the `up` exits 143 and no later auth
  *    instance starts.
- *  - R3: an auth member that keeps exiting stops the relaunches, and the `up` exits non-zero.
+ *  - R3: a delivery member whose replacement keeps failing stops the relaunches, and `up` exits non-zero.
  *  - R2 (control): an outside `down --yes` releases the hold with exit 0 and its existing line, and
  *    the stopped auth member is not started again.
  *  - R5 (control): a broker crash still ends the hold with exit 5 and the unchanged repair line.
  *  - R6: while another process holds the stack operation lock, nothing is launched for the dead member;
  *    once it is released, the member is started again.
- *  - R7: with delivery gone, no auth member is launched and no delivery is started.
+ *  - R16-R20: delivery relaunch, delivery-first ordering, readiness refusals and controls.
  *  - R8: a relaunch removes only the dead auth member's own pid pair, never another component's.
  * A relaunch reuses the instance id and its createdAt and records a fresh launchRequestId
  * (service-process.ts:670-673), so every cell grades launch occurrences: one per launchRequestId,
@@ -39,27 +39,41 @@
  */
 import { lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { CotalEndpoint } from "@cotal-ai/core";
 import { acquireMaintenanceLock, maintenancePaths, readMaintenanceLockHolder, releaseMaintenanceLock, spaceKey, userAuthStateDir, type MaintenanceLock } from "@cotal-ai/workspace";
-import { assertSmokeSandboxDown, emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, emitSentinel, privateUserHome, skipSuite } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
-import { cliEntry, killRecorded, processLive, provenGone, revokeAuthScanner, sleep, stackFixture, tsx, until, type Stack } from "./_auth-member-stack.js";
+import { cliEntry, killRecorded, planeClaim, processLive, provenGone, revokeAuthScanner, sleep, stackFixture, tsx, until, type Stack } from "./_auth-member-stack.js";
 import { readStackJournal } from "../src/lib/stack-journal.js";
-import type { ServiceInstance } from "../src/lib/service-instances.js";
+import { serviceInstanceStore, type ServiceInstance, type ServiceInstanceSnapshot } from "../src/lib/service-instances.js";
+import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 
+const { cotalAuthProvider, withIdpSessionDir } = await import("@cotal-ai/auth");
+
+privateUserHome();
 process.env.DO_NOT_TRACK = "1";
 if (process.platform !== "linux") skipSuite("R9 and R14 hang up the foreground up with SIGHUP and a dead auth member is read from Linux process state");
-const CELLS = 18;
+const CELLS = 27;
 const LABELS = {
   relaunched: "R1 a new auth instance runs within 30 s of the auth member's own exit",
   deliveryFirst: "R1 delivery was running before the new auth instance started",
   endpoint: "R1 the relaunched daemon's own discovery record names its pid and its exchange answers /health",
+  authGrantRows: "R1 a fresh connect after auth relaunch keeps the same grant rows",
   stopWins: "R4 a stop signal during the relaunch wait wins: exit 143 and no later auth instance",
-  bounded: "R3 an auth member that keeps exiting is relaunched 5 times, then the foreground up prints the cap line, keeps a capped record and exits 5",
+  bounded: "R3 a delivery member whose replacement keeps failing reaches 5 attempts, then the foreground up prints the cap line, keeps a capped record and exits 5",
   externalDown: "R2 control: an outside down --yes releases the hold with exit 0 and does not start the auth member again",
   brokerCrash: "R5 control: a broker crash still ends the hold with exit 5 and the unchanged repair line",
   lockHeldWaits: "R6 while another operation holds the stack lock, the foreground up launches nothing for the dead auth member",
   lockHeldResumes: "R6 once that lock is released, the foreground up starts the auth member again under a new launch",
-  deliveryDownNoLaunch: "R7 with delivery gone, the foreground up launches no auth member and starts no delivery",
+  deliveryRelaunch: "R16 delivery is relaunched while auth keeps its original process",
+  deliveryFreshReadiness: "R16 delivery readiness is bound to the relaunched process before auth can start",
+  deliveryGrantRows: "R16 a fresh connect after delivery relaunch keeps the same grant rows",
+  orderedRecovery: "R17 delivery relaunches first, then auth, under separate launch requests",
+  orderedGrantRows: "R17 a fresh connect after ordered recovery keeps the same grant rows",
+  deliveryHeldDown: "R18 auth stays down while delivery is held gone under the stack lock, then relaunches after fresh delivery readiness",
+  deliveryGoneRecord: "R19 auth stays down while delivery's record names a gone process, then relaunches after fresh delivery readiness",
+  deliveryOldNotReady: "R20 auth stays down while the old delivery process is live without readiness, then relaunches after that readiness is restored",
+  claimUnchanged: "R18-R20 refusal controls do not reclaim the auth plane claim before admission",
   otherStaleKept: "R8 a relaunch removes only the dead auth member's pid pair and leaves another component's stale pair",
   journalNamesRelaunch: "R13 after a relaunch the stack journal's auth member names the relaunched process",
   hangupInFlight: "R9 after a hangup while a fresh relaunch request is starting, that request's record eventually reads settled, the stack lock is not left with the exited up, and the up exits 129",
@@ -95,16 +109,39 @@ const setupFailed = (label: string, why: string): void => { setupMissed++; notRe
 const gateMissed = (gate: string, why: string): void => { setupMissed++; console.log(`  - SETUP DID NOT HOLD: ${gate} (${why})`); };
 
 /** Launches after `seen` of the original auth instance whose own process was observed running. */
-const relaunchesOf = (stack: Stack, instanceId: string, seen: Set<string>) => stack.occurrences().filter((o) => o.instanceId === instanceId && !seen.has(o.launchRequestId) && o.seenRunning);
+const relaunchesOf = (stack: Stack, instanceId: string, seen: Set<string>) => stack.occurrences().filter((o) => o.definition === "stack-auth" && o.instanceId === instanceId && !seen.has(o.launchRequestId) && o.seenRunning);
+const deliveryRelaunchesOf = (stack: Stack, instanceId: string, seen: Set<string>) => stack.occurrences().filter((o) => o.definition === "stack-delivery" && o.instanceId === instanceId && !seen.has(o.launchRequestId) && o.seenRunning);
 /** Every launch record after `seen`, of any instance, running or not: a transient or refused launch counts. */
-const launchesAfter = (stack: Stack, seen: Set<string>) => stack.occurrences().filter((o) => !seen.has(o.launchRequestId));
+const launchesAfter = (stack: Stack, seen: Set<string>) => stack.occurrences().filter((o) => o.definition === "stack-auth" && !seen.has(o.launchRequestId));
+
+async function freshGrantRows(stack: Stack): Promise<string[] | undefined> {
+  try {
+    const material = await withIdpSessionDir(stack.home, () => cotalAuthProvider.userCredentials({ store: stack.store, dir: stack.authDir, space: stack.space, actor: "cli" }));
+    const endpoint = new CotalEndpoint({ space: stack.space, servers: stack.server, bearer: material.bearer, sentinelCreds: material.sentinelCreds,
+      channels: [], allowSubscribe: material.authority?.grant.allowSubscribe, consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "relaunch-smoke", kind: "endpoint" } });
+    endpoint.on("error", () => {});
+    await endpoint.start();
+    await endpoint.stop();
+    const grant = material.authority?.grant;
+    return grant ? [
+      ...grant.scope.map((row) => `scope:${row}`),
+      ...grant.allowSubscribe.map((row) => `subscribe:${row}`),
+      ...grant.allowPublish.map((row) => `publish:${row}`),
+      `dm-history:${grant.dmHistory}`,
+    ].sort() : undefined;
+  } catch { return undefined; }
+}
+
+const sameGrantRows = (before: string[] | undefined, after: string[] | undefined): boolean =>
+  before !== undefined && after !== undefined && JSON.stringify(before) === JSON.stringify(after);
+
 
 /** The relaunch record the foreground up keeps under the project's .cotal for this stack's auth instance,
  *  found by its file name pattern so the cell does not depend on how the name encodes the space. */
-function relaunchRecordOf(stack: Stack, instanceId?: string): { path: string; attempts: number; capped: boolean } | undefined {
+function relaunchRecordOf(stack: Stack, instanceId?: string, member: "auth" | "delivery" = "auth"): { path: string; attempts: number; capped: boolean } | undefined {
   const dir = join(stack.mesh, ".cotal");
   let names: string[];
-  try { names = readdirSync(dir).filter((name) => /^auth-relaunch\..+\.json$/.test(name)); } catch { return undefined; }
+  try { names = readdirSync(dir).filter((name) => new RegExp(`^${member}-relaunch\\..+\\.json$`).test(name)); } catch { return undefined; }
   for (const name of names) {
     try {
       const value = JSON.parse(readFileSync(join(dir, name), "utf8")) as { instanceId?: unknown; attempts?: unknown; cappedAt?: unknown };
@@ -151,7 +188,8 @@ async function relaunchCells(): Promise<boolean> {
   const owned: { close?: () => Promise<void> } = {};
   let relaunchSeen = false;
   try {
-    const stack = await stacks.open("lever", owned, "full");
+    const stack = await stacks.open("lever", owned, "full", [], { login: true });
+    const grantRowsBefore = await freshGrantRows(stack);
     const first = stack.running("stack-auth")[0];
     stack.observe();
     const seen = new Set(stack.occurrences().map((o) => o.launchRequestId));
@@ -159,7 +197,7 @@ async function relaunchCells(): Promise<boolean> {
     const ended = revoked && await until(() => provenGone(first!), 20_000);
     if (!ended || stack.state.exited) {
       gateMissed(GATES.lever, !revoked ? "no scanner connection was found to revoke" : stack.state.exited ? "the foreground up exited" : "the auth member was not proven gone within 20 s");
-      for (const label of [LABELS.relaunched, LABELS.deliveryFirst, LABELS.endpoint, LABELS.journalNamesRelaunch, LABELS.stopWins]) setupFailed(label, "the lever did not end the auth member");
+      for (const label of [LABELS.relaunched, LABELS.deliveryFirst, LABELS.endpoint, LABELS.authGrantRows, LABELS.journalNamesRelaunch, LABELS.stopWins]) setupFailed(label, "the lever did not end the auth member");
       return false;
     }
     await until(() => relaunchesOf(stack, first!.instanceId, seen).length > 0, 30_000);
@@ -167,7 +205,7 @@ async function relaunchCells(): Promise<boolean> {
     check(LABELS.relaunched, relaunched?.process !== undefined && (relaunched.process.pid !== first!.process!.pid || relaunched.process.token !== first!.process!.token),
       { up: stack.state.exited ? `exited ${stack.state.code}` : "running", launchesAfterLever: launchesAfter(stack, seen).length });
     if (!relaunched?.process) {
-      for (const label of [LABELS.deliveryFirst, LABELS.endpoint, LABELS.journalNamesRelaunch, LABELS.stopWins]) notReached(label, "no relaunch");
+      for (const label of [LABELS.deliveryFirst, LABELS.endpoint, LABELS.authGrantRows, LABELS.journalNamesRelaunch, LABELS.stopWins]) notReached(label, "no relaunch");
       return false;
     }
     relaunchSeen = true;
@@ -186,6 +224,8 @@ async function relaunchCells(): Promise<boolean> {
       return (await fetch(`${info.url.replace(/\/$/, "")}/health`, { signal: AbortSignal.timeout(1_000) }).catch(() => undefined))?.status === 200;
     }, 15_000);
     check(LABELS.endpoint, healthy, { discoveryNamesRelaunchedPid: discovery()?.pid === relaunched.process.pid });
+    const authRows = await freshGrantRows(stack);
+    check(LABELS.authGrantRows, sameGrantRows(grantRowsBefore, authRows), { before: grantRowsBefore ?? "not minted", after: authRows ?? "not minted" });
     const journalAuth = stack.underHome(() => readStackJournal(stack.mesh)?.journal.members.find((m) => m.role === "auth")?.process);
     check(LABELS.journalNamesRelaunch, journalAuth?.pid === relaunched.process.pid && journalAuth.token === relaunched.process.token,
       { journalNamesRelaunched: journalAuth?.pid === relaunched.process.pid, journalNamesFirst: journalAuth?.pid === first!.process!.pid });
@@ -210,35 +250,29 @@ async function relaunchCells(): Promise<boolean> {
 
 /** The relaunches the cap allows before the foreground up gives up. */
 const CAP_RELAUNCHES = 5;
-/** R3: kill every auth member on sight until the up gives up. It must relaunch exactly CAP_RELAUNCHES times,
- *  print the cap line, keep a capped relaunch record, exit 5 and leave the broker running. */
+/** R3: corrupt the private delivery credential after startup, then end delivery. Every replacement
+ *  fails its ordinary startup until the per-member cap ends the foreground hold. */
 async function boundedCell(relaunchSeen: boolean): Promise<void> {
   if (!relaunchSeen) { notReached(LABELS.bounded, "R1 observed no relaunch"); return; }
   const owned: { close?: () => Promise<void> } = {};
   try {
-    const stack = await stacks.open("bounded", owned);
-    const first = stack.running("stack-auth")[0];
-    if (!first?.process) { setupFailed(LABELS.bounded, "no auth member was recorded running"); return; }
+    const stack = await stacks.open("bounded", owned, "full");
+    const first = stack.running("stack-delivery")[0];
+    if (!first?.process) { setupFailed(LABELS.bounded, "no delivery member was recorded running"); return; }
+    const launch = stack.underHome(() => serviceDefinitionStore(stack.space).read("stack-delivery")?.record.value.launch);
+    const credential = launch?.type === "adapter" && typeof launch.options.creds === "string" ? launch.options.creds : undefined;
+    if (!credential) { setupFailed(LABELS.bounded, "the delivery definition named no credential"); return; }
+    writeFileSync(credential, "invalid delivery credential\n", { mode: 0o600 });
     stack.observe();
-    const before = new Set(stack.occurrences().map((o) => o.launchRequestId));
-    // A measured exit is one launch occurrence whose own process was seen running and then proven gone.
-    const killed = new Set<string>(), exits = new Set<string>();
-    const gaveUp = await until(() => {
-      for (const o of stack.occurrences()) {
-        if (o.instanceId !== first.instanceId || !o.process || exits.has(o.launchRequestId)) continue;
-        if (processLive(o.process)) { if (o.seenRunning && !killed.has(o.launchRequestId) && killRecorded(o.process)) killed.add(o.launchRequestId); }
-        else if (o.seenRunning) exits.add(o.launchRequestId);
-      }
-      return stack.state.exited;
-    }, 15 * 60_000);
-    const relaunches = stack.occurrences().filter((o) => o.instanceId === first.instanceId && !before.has(o.launchRequestId)).length;
+    if (!killRecorded(first.process)) { setupFailed(LABELS.bounded, "the initial delivery process could not be ended"); return; }
+    const gaveUp = await until(() => stack.state.exited, 15 * 60_000);
     const brokerUp = stack.running("stack-broker").length === 1;
-    const authLive = stack.occurrences().filter((o) => o.process !== undefined && processLive(o.process)).length;
-    const capLine = /The auth service stopped \d+ times? in \d+ minutes? and was not started again\./.test(stack.io.err);
-    const record = relaunchRecordOf(stack);
-    check(LABELS.bounded, gaveUp && stack.state.code === 5 && relaunches === CAP_RELAUNCHES && capLine && record?.capped === true && brokerUp
-      && !/nats-server exited unexpectedly/.test(stack.io.err) && authLive === 0,
-      { exited: gaveUp, code: stack.state.code, relaunches, measuredExits: exits.size, capLine, cappedRecord: record?.capped ?? "absent", brokerUp, authLive });
+    const deliveryLive = stack.occurrences().filter((o) => o.definition === "stack-delivery" && o.process !== undefined && processLive(o.process)).length;
+    const capLine = /The delivery daemon stopped \d+ times? in \d+ minutes? and was not started again\./.test(stack.io.err);
+    const record = relaunchRecordOf(stack, first.instanceId, "delivery");
+    check(LABELS.bounded, gaveUp && stack.state.code === 5 && record?.attempts === CAP_RELAUNCHES && capLine && record.capped === true && brokerUp
+      && !/nats-server exited unexpectedly/.test(stack.io.err) && deliveryLive === 0,
+      { exited: gaveUp, code: stack.state.code, attempts: record?.attempts ?? "absent", capLine, cappedRecord: record?.capped ?? "absent", brokerUp, deliveryLive });
   } catch (error) { harness("bounded stack", error); }
   finally { await owned.close?.(); }
 }
@@ -256,7 +290,7 @@ async function externalDownCell(): Promise<void> {
     await sleep(5_000);
     stack.observe();
     const later = launchesAfter(stack, before).length;
-    const authLive = stack.occurrences().filter((o) => o.process !== undefined && processLive(o.process)).length;
+    const authLive = stack.occurrences().filter((o) => o.definition === "stack-auth" && o.process !== undefined && processLive(o.process)).length;
     check(LABELS.externalDown, down.code === 0 && stack.state.code === 0 && /Another command completed a stop of this stack/.test(stack.io.err) && later === 0 && authLive === 0,
       { down: down.code, code: stack.state.code, launchesAfterDown: later, authLive });
   } catch (error) { harness("external-down stack", error); }
@@ -309,30 +343,120 @@ async function lockHeldCell(): Promise<void> {
   finally { if (lock) releaseMaintenanceLock(lock); await owned.close?.(); }
 }
 
-/** R7: delivery is gone when the auth member dies. */
+/** R16: delivery alone exits. Auth stays on its original process while delivery relaunches. */
 async function deliveryDownCell(): Promise<void> {
   const owned: { close?: () => Promise<void> } = {};
   try {
-    const stack = await stacks.open("delivery-down", owned, "full");
+    const stack = await stacks.open("delivery-down", owned, "full", [], { login: true });
+    const grantRowsBefore = await freshGrantRows(stack);
     stack.observe();
     const seen = new Set(stack.occurrences().map((o) => o.launchRequestId));
-    const deliveryBefore = new Set(stack.members("stack-delivery").map((m) => m.launchRequestId));
     const delivery = stack.running("stack-delivery")[0], first = stack.running("stack-auth")[0];
-    const deliveryGone = killRecorded(delivery?.process) && await until(() => provenGone(delivery!), 10_000);
-    const revoked = deliveryGone && first !== undefined && await revokeAuthScanner(stack);
-    const ended = revoked && await until(() => provenGone(first!), 20_000);
-    if (!ended) {
-      gateMissed(GATES.deliveryDownLever, !deliveryGone ? "delivery was not proven gone" : !revoked ? "no scanner connection was found to revoke" : "the auth member was not proven gone within 20 s");
-      setupFailed(LABELS.deliveryDownNoLaunch, "the lever did not hold");
+    const deliveryGone = delivery?.process !== undefined && first?.process !== undefined && killRecorded(delivery.process) && await until(() => provenGone(delivery), 10_000);
+    if (!deliveryGone) {
+      gateMissed(GATES.deliveryDownLever, "delivery was not proven gone");
+      for (const label of [LABELS.deliveryRelaunch, LABELS.deliveryFreshReadiness, LABELS.deliveryGrantRows]) setupFailed(label, "the lever did not hold");
       return;
     }
-    await sleep(15_000);
+    await until(() => deliveryRelaunchesOf(stack, delivery.instanceId, seen).some((o) => o.readyAt !== undefined), 60_000);
     stack.observe();
-    const authLaunches = stack.occurrences().filter((o) => !seen.has(o.launchRequestId)).length;
-    const deliveryLaunches = stack.members("stack-delivery").filter((m) => !deliveryBefore.has(m.launchRequestId)).length;
-    check(LABELS.deliveryDownNoLaunch, authLaunches === 0 && deliveryLaunches === 0, { authLaunches, deliveryLaunches, upRunning: !stack.state.exited });
+    const next = deliveryRelaunchesOf(stack, delivery.instanceId, seen)[0];
+    const authNow = stack.running("stack-auth")[0]?.process;
+    const firstAuth = first.process!;
+    check(LABELS.deliveryRelaunch, next?.process !== undefined && authNow?.pid === firstAuth.pid && authNow.token === firstAuth.token,
+      { deliveryRelaunched: next !== undefined, authRestarted: authNow?.pid !== firstAuth.pid || authNow?.token !== firstAuth.token });
+    check(LABELS.deliveryFreshReadiness, next?.readyAt !== undefined && next.process !== undefined,
+      { processBoundReadiness: next?.readyAt !== undefined, upRunning: !stack.state.exited });
+    const afterRows = await freshGrantRows(stack);
+    check(LABELS.deliveryGrantRows, sameGrantRows(grantRowsBefore, afterRows), { before: grantRowsBefore ?? "not minted", after: afterRows ?? "not minted" });
   } catch (error) { harness("delivery-down stack", error); }
   finally { await owned.close?.(); }
+}
+
+/** End both members. The hold must make delivery ready before it launches auth. */
+async function orderedRecoveryCell(): Promise<void> {
+  const owned: { close?: () => Promise<void> } = {};
+  try {
+    const stack = await stacks.open("ordered-recovery", owned, "full", [], { login: true });
+    const grantRowsBefore = await freshGrantRows(stack);
+    stack.observe();
+    const seen = new Set(stack.occurrences().map((o) => o.launchRequestId));
+    const delivery = stack.running("stack-delivery")[0], auth = stack.running("stack-auth")[0];
+    const deliveryGone = delivery?.process !== undefined && killRecorded(delivery.process) && await until(() => provenGone(delivery), 10_000);
+    const authGone = deliveryGone && auth?.process !== undefined && killRecorded(auth.process) && await until(() => provenGone(auth), 10_000);
+    if (!authGone) { setupFailed(LABELS.orderedRecovery, "delivery and auth were not both proven gone"); return; }
+    if (!delivery || !auth) { setupFailed(LABELS.orderedRecovery, "delivery or auth record disappeared"); return; }
+    await until(() => deliveryRelaunchesOf(stack, delivery.instanceId, seen).some((o) => o.readyAt !== undefined) && relaunchesOf(stack, auth.instanceId, seen).some((o) => o.readyAt !== undefined), 90_000);
+    const nextDelivery = deliveryRelaunchesOf(stack, delivery.instanceId, seen)[0], nextAuth = relaunchesOf(stack, auth.instanceId, seen)[0];
+    check(LABELS.orderedRecovery, nextDelivery?.readyAt !== undefined && nextAuth?.firstSeenAt !== undefined && nextDelivery.readyAt <= nextAuth.firstSeenAt,
+      { deliveryReadyBeforeAuthLaunch: nextDelivery?.readyAt !== undefined && nextAuth?.firstSeenAt !== undefined ? nextDelivery.readyAt <= nextAuth.firstSeenAt : false, authLaunches: relaunchesOf(stack, auth.instanceId, seen).length });
+    const orderedRows = await freshGrantRows(stack);
+    check(LABELS.orderedGrantRows, sameGrantRows(grantRowsBefore, orderedRows), { before: grantRowsBefore ?? "not minted", after: orderedRows ?? "not minted" });
+  } catch (error) { harness("ordered recovery stack", error); }
+  finally { await owned.close?.(); }
+}
+
+type DeliveryRefusalShape = "held" | "process-gone" | "old-not-ready";
+
+/** The three required delivery states keep auth down. Restoring fresh process-bound readiness admits it. */
+async function deliveryRefusalCell(shape: DeliveryRefusalShape, label: string): Promise<boolean> {
+  const owned: { close?: () => Promise<void> } = {};
+  let heldLock: MaintenanceLock | undefined;
+  try {
+    const stack = await stacks.open(`delivery-${shape}`, owned, "full", [], { login: true });
+    const grantRowsBefore = await freshGrantRows(stack);
+    stack.observe();
+    const delivery = stack.running("stack-delivery")[0], auth = stack.running("stack-auth")[0];
+    if (!delivery?.process || !auth?.process) { setupFailed(label, "delivery or auth was not running"); return false; }
+    const claimBefore = await planeClaim(stack);
+    if (!claimBefore) { setupFailed(label, "the auth plane claim could not be read"); return false; }
+    const deliveryProcess = delivery.process, deliverySeen = new Set(stack.occurrences().map((o) => o.launchRequestId));
+    let deliveryControl: ServiceInstanceSnapshot | undefined;
+    if (shape !== "old-not-ready") heldLock = acquireMaintenanceLock(stack.mesh, { operation: `hold delivery ${shape} for refusal cell` });
+    if (shape === "held") {
+      const store = stack.underHome(() => serviceInstanceStore(stack.space)), current = store.read(delivery.instanceId);
+      if (!current || !killRecorded(deliveryProcess, "SIGSTOP")) { setupFailed(label, "delivery could not be held"); return false; }
+      deliveryControl = current;
+      stack.underHome(() => store.commit(delivery.instanceId, current, { ...current.record.value, state: "stopped", updatedAt: new Date().toISOString() }));
+    } else if (shape === "process-gone") {
+      const ended = killRecorded(deliveryProcess) && await until(() => provenGone(delivery), 10_000);
+      if (!ended) { setupFailed(label, "delivery was not proven gone"); return false; }
+      const store = stack.underHome(() => serviceInstanceStore(stack.space)), current = store.read(delivery.instanceId);
+      if (!current) { setupFailed(label, "delivery record disappeared"); return false; }
+      deliveryControl = current;
+      stack.underHome(() => store.commit(delivery.instanceId, current, { ...current.record.value, state: "stopped", updatedAt: new Date().toISOString() }));
+    }
+    if (shape === "old-not-ready") {
+      const store = stack.underHome(() => serviceInstanceStore(stack.space)), current = store.read(delivery.instanceId);
+      if (!current) { setupFailed(label, "delivery record disappeared"); return false; }
+      stack.underHome(() => store.commit(delivery.instanceId, current, { ...current.record.value, readiness: "not-checked", adapterReadiness: undefined, updatedAt: new Date().toISOString() }));
+    }
+    if (heldLock) { releaseMaintenanceLock(heldLock); heldLock = undefined; }
+    const authEnded = killRecorded(auth.process) && await until(() => provenGone(auth), 10_000);
+    if (!authEnded) { setupFailed(label, "auth was not proven gone"); return false; }
+    const claimAfterAuthExit = await planeClaim(stack);
+    const seenAuth = new Set(stack.occurrences().map((o) => o.launchRequestId));
+    await sleep(10_000);
+    const refused = relaunchesOf(stack, auth.instanceId, seenAuth).length === 0;
+    const claimDuring = await planeClaim(stack);
+    if (!claimDuring) { setupFailed(label, "the auth plane claim disappeared during refusal"); return false; }
+    if (shape === "held" || shape === "process-gone") {
+      const store = stack.underHome(() => serviceInstanceStore(stack.space)), current = store.read(delivery.instanceId);
+      if (!current || !deliveryControl || shape === "held" && !killRecorded(deliveryProcess)) { setupFailed(label, "delivery could not be prepared for the control"); return false; }
+      if (shape === "held" && !(await until(() => !processLive(deliveryProcess), 10_000))) { setupFailed(label, "held delivery was not proven gone for the control"); return false; }
+      stack.underHome(() => store.commit(delivery.instanceId, current, { ...deliveryControl.record.value, updatedAt: new Date().toISOString() }));
+    }
+    if (shape === "old-not-ready" && !(killRecorded(deliveryProcess) && await until(() => provenGone(delivery), 10_000))) { setupFailed(label, "old delivery process was not proven gone for the control"); return false; }
+    await until(() => deliveryRelaunchesOf(stack, delivery.instanceId, deliverySeen).some((o) => o.readyAt !== undefined) && relaunchesOf(stack, auth.instanceId, seenAuth).some((o) => o.readyAt !== undefined), 90_000);
+    const newDelivery = deliveryRelaunchesOf(stack, delivery.instanceId, deliverySeen)[0], control = relaunchesOf(stack, auth.instanceId, seenAuth)[0];
+    const rows = await freshGrantRows(stack);
+    check(label, refused && newDelivery?.readyAt !== undefined && control?.firstSeenAt !== undefined && newDelivery.readyAt <= control.firstSeenAt && sameGrantRows(grantRowsBefore, rows),
+      { authLaunchesWhileRefused: refused ? 0 : relaunchesOf(stack, auth.instanceId, seenAuth).length, deliveryReadyBeforeAuthControl: newDelivery?.readyAt !== undefined && control?.firstSeenAt !== undefined ? newDelivery.readyAt <= control.firstSeenAt : false, before: grantRowsBefore ?? "not minted", after: rows ?? "not minted" });
+    return claimAfterAuthExit !== undefined
+      && claimBefore.claimId === claimAfterAuthExit.claimId && claimAfterAuthExit.claimId === claimDuring.claimId
+      && claimBefore.generation === claimAfterAuthExit.generation && claimAfterAuthExit.generation === claimDuring.generation;
+  } catch (error) { harness(`${shape} delivery refusal stack`, error); return false; }
+  finally { if (heldLock) releaseMaintenanceLock(heldLock); await owned.close?.(); }
 }
 
 /** R9: a hangup while the relaunch holds the stack lock and its start runs. */
@@ -496,6 +620,13 @@ try {
   await brokerCrashCell();
   await lockHeldCell();
   await deliveryDownCell();
+  await orderedRecoveryCell();
+  const claims = [
+    await deliveryRefusalCell("held", LABELS.deliveryHeldDown),
+    await deliveryRefusalCell("process-gone", LABELS.deliveryGoneRecord),
+    await deliveryRefusalCell("old-not-ready", LABELS.deliveryOldNotReady),
+  ];
+  check(LABELS.claimUnchanged, claims.every(Boolean), { unchanged: claims });
   otherStaleCell();
   await hangupInFlightCell();
   await drainAtExitCell();

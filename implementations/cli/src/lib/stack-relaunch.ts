@@ -1,25 +1,21 @@
-/** A foreground controller `up` on a user stack starts its auth member again after the member ends
- *  itself. Only that member is launched, under its own instance id and a fresh launch, and only when
- *  its exact process is positively dead, this process still holds the same stack, the broker and
- *  delivery were ready and still run as recorded, and no stop, teardown or replacement is pending.
- *  Every condition is read again under the stack operation lock right before the launch, after any
- *  backoff wait. Rapid failures are capped by a record that a restarted foreground `up` reads too. */
+/** Foreground controller member relaunch. Delivery runs before auth. Each member has its own
+ *  persisted backoff and cap, while every admission is read again under the stack lock. */
 import { jitteredBackoffMs } from "@cotal-ai/core";
-import { acquireMaintenanceLock, assertRecordIdentity, AUTH_PIDFILE, canonicalRoot, exitCode, isMaintenanceError, localProcessPath, parsePid, readPidfile, releaseMaintenanceLock, removePidPair, verifyIdentityPin, type MaintenanceLock } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, assertRecordIdentity, AUTH_PIDFILE, canonicalRoot, DELIVERY_PIDFILE, exitCode, isMaintenanceError, localProcessPath, parsePid, readPidfile, releaseMaintenanceLock, removePidPair, verifyIdentityPin, type MaintenanceLock } from "@cotal-ai/workspace";
 import { serviceDefinitionStore, type ServiceDefinitionSnapshot } from "./service-definitions.js";
 import { exitedUnreaped, observeServiceProcess, serviceInstances, type ServiceInstance } from "./service-instances.js";
 import { assertNoServiceUnitAttempts, exitedWithoutStop, retainedStopRequest, settleExitedInstances, startProcessService } from "./service-process.js";
-import { readStackJournal, stackMaintenanceFence, STACK_DEFINITION, writeStackJournal, type StackJournal, type StackMember } from "./stack-journal.js";
+import { readStackJournal, stackMaintenanceFence, STACK_DEFINITION, writeStackJournal, type StackJournal, type StackMember, type StackRole } from "./stack-journal.js";
 import { owningSystemdUnit } from "./systemd-supervision.js";
 import { heldByThisProcess } from "./foreground-hold.js";
-import { authRelaunchRecordPath, readRelaunchRecord, removeAuthRelaunchRecord, writeRelaunchRecord, type RelaunchRecord, type RelaunchRecordRead } from "./auth-relaunch-record.js";
+import { readRelaunchRecord, relaunchRecordPath, removeRelaunchRecord, writeRelaunchRecord, type RelaunchMember, type RelaunchRecord, type RelaunchRecordRead } from "./stack-relaunch-record.js";
 
 /** Relaunches allowed inside the window; a further stop inside it ends the hold. */
-const AUTH_RELAUNCH_MAX_ATTEMPTS = 5;
+const RELAUNCH_MAX_ATTEMPTS = 5;
 /** Relaunches further apart than this are separate events and do not add up to the cap. */
-const AUTH_RELAUNCH_WINDOW_MS = 10 * 60_000;
+const RELAUNCH_WINDOW_MS = 10 * 60_000;
 /** A relaunched member that stays ready this long started properly, so the count starts again. */
-const AUTH_RELAUNCH_STABLE_MS = 5 * 60_000;
+const RELAUNCH_STABLE_MS = 5 * 60_000;
 const BACKOFF_BASE_MS = 1_000, BACKOFF_CAP_MS = 60_000;
 
 /** What the checks under the lock decided: refuse this attempt, end on the cap with what the record
@@ -27,9 +23,9 @@ const BACKOFF_BASE_MS = 1_000, BACKOFF_CAP_MS = 60_000;
 type Admission = { kind: "refused" } | { kind: "capped"; read: RelaunchRecordRead } | { kind: "launch"; definition: ServiceDefinitionSnapshot; value: ServiceInstance; record: RelaunchRecord };
 const REFUSED: Admission = { kind: "refused" };
 
-const recentAttempts = (record: RelaunchRecord, now: number) => record.attempts.filter((a) => now - Date.parse(a.at) < AUTH_RELAUNCH_WINDOW_MS);
+const recentAttempts = (record: RelaunchRecord, now: number) => record.attempts.filter((a) => now - Date.parse(a.at) < RELAUNCH_WINDOW_MS);
 /** A cap holds for the window from when it was reached; a time that does not parse keeps it held. */
-const capHolds = (record: RelaunchRecord, now: number) => record.cappedAt !== undefined && !(now - Date.parse(record.cappedAt) >= AUTH_RELAUNCH_WINDOW_MS);
+const capHolds = (record: RelaunchRecord, now: number) => record.cappedAt !== undefined && !(now - Date.parse(record.cappedAt) >= RELAUNCH_WINDOW_MS);
 const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /** A broker or delivery member that was ready and still runs as recorded: the journal names its process,
@@ -51,49 +47,51 @@ export function previouslyReadyAndRunning(space: string, member: StackMember | u
 const processlessDead = (value: ServiceInstance, read: RelaunchRecordRead, now: number) => value.process === undefined && value.state === "failed"
   && (read.kind === "unreadable" || recentAttempts(read.record, now).at(-1)?.launchRequestId === value.launchRequestId);
 
-function capLine(read: RelaunchRecordRead, now: number, depsUp: boolean): string {
+function capLine(member: RelaunchMember, read: RelaunchRecordRead, now: number, depsUp: boolean): string {
+  const label = member === "auth" ? "auth service" : "delivery daemon";
   const rest = depsUp ? " The rest of the stack is still running." : "";
-  if (read.kind === "unreadable") return `The auth service stopped and was not started again.${rest}\n`;
+  if (read.kind === "unreadable") return `The ${label} stopped and was not started again.${rest}\n`;
   const recent = recentAttempts(read.record, now);
   const first = recent.length ? Date.parse(recent[0]!.at) : now;
   const minutes = Math.max(1, Math.ceil((now - first) / 60_000));
-  return `The auth service stopped ${counted(recent.length + 1, "time", "times")} in ${counted(minutes, "minute", "minutes")} and was not started again.${rest}\n`;
+  return `The ${label} stopped ${counted(recent.length + 1, "time", "times")} in ${counted(minutes, "minute", "minutes")} and was not started again.${rest}\n`;
 }
 
 /** The relaunch half of a foreground hold over `held`, a user stack's journal. `tick` runs from the
  *  hold's one-second check and resolves to an exit code only when the cap ends the hold. */
-export function authRelauncher(root: string, held: StackJournal) {
-  const space = held.space, recordPath = authRelaunchRecordPath(root, space);
+function memberRelauncher(root: string, held: StackJournal, role: RelaunchMember) {
+  const space = held.space, recordPath = relaunchRecordPath(root, space, role);
   let deadline: number | undefined, inFlight: Promise<number | undefined> | undefined, cancelled = false, refusals = 0;
-  const authRow = () => {
-    const member = held.members.find((m) => m.role === "auth");
-    return member?.instanceId ? serviceInstances(space, STACK_DEFINITION.auth).find((row) => row.name === member.instanceId) : undefined;
+  const memberRow = () => {
+    const member = held.members.find((m) => m.role === role);
+    return member?.instanceId ? serviceInstances(space, STACK_DEFINITION[role]).find((row) => row.name === member.instanceId) : undefined;
   };
-  const deps = (journal: StackJournal): boolean => (["broker", "delivery"] as const).every((role) => previouslyReadyAndRunning(space, journal.members.find((m) => m.role === role)));
+  const dependencies: readonly StackRole[] = role === "delivery" ? ["broker"] : ["broker", "delivery"];
+  const deps = (journal: StackJournal): boolean => dependencies.every((dependency) => previouslyReadyAndRunning(space, journal.members.find((m) => m.role === dependency)));
   /** Every condition, under the lock. Returns a refusal, the cap with what the record read, or the launch inputs. */
   const admit = (now: number): Admission => {
     const journal = readStackJournal(root)?.journal;
     if (!journal || journal.operation.id !== held.operation.id || journal.operation.phase !== held.operation.phase) return REFUSED;
     if (!heldByThisProcess(root) || journal.members.some((m) => m.replacement !== undefined) || stackMaintenanceFence(root, journal).fenced) return REFUSED;
-    const member = journal.members.find((m) => m.role === "auth");
-    const definition = serviceDefinitionStore(space).read(STACK_DEFINITION.auth);
+    const member = journal.members.find((m) => m.role === role);
+    const definition = serviceDefinitionStore(space).read(STACK_DEFINITION[role]);
     if (!member?.instanceId || !definition || definition.name !== member.definition) return REFUSED;
     const launch = definition.record.value.launch;
     if (launch.type !== "adapter" || typeof launch.options.root !== "string" || canonicalRoot(launch.options.root) !== canonicalRoot(journal.root)) return REFUSED;
     settleExitedInstances(definition);
-    const value = serviceInstances(space, STACK_DEFINITION.auth).find((r) => r.name === member.instanceId)?.record.value;
+    const value = serviceInstances(space, STACK_DEFINITION[role]).find((r) => r.name === member.instanceId)?.record.value;
     if (!value || value.definitionRevision !== definition.record.revision) return REFUSED;
     if (retainedStopRequest(value) || value.state === "stopping" || value.state === "stopped") return REFUSED;
     const read = readRelaunchRecord(recordPath, value.instanceId);
     if (!exitedWithoutStop(value) && !processlessDead(value, read, now)) return REFUSED;
-    try { assertNoServiceUnitAttempts(space, STACK_DEFINITION.auth); } catch { return REFUSED; }
+    try { assertNoServiceUnitAttempts(space, STACK_DEFINITION[role]); } catch { return REFUSED; }
     if (!deps(journal)) return REFUSED;
-    if (read.kind === "unreadable" || capHolds(read.record, now) || recentAttempts(read.record, now).length >= AUTH_RELAUNCH_MAX_ATTEMPTS) return { kind: "capped", read };
+    if (read.kind === "unreadable" || capHolds(read.record, now) || recentAttempts(read.record, now).length >= RELAUNCH_MAX_ATTEMPTS) return { kind: "capped", read };
     return { kind: "launch", definition, value, record: { v: 1, instanceId: read.record.instanceId, attempts: read.record.attempts } };
   };
   /** Clear only the dead member's own pid pair: its pid, proven gone or reused, removed under its own lock. */
   const clearOwnPidPair = (value: ServiceInstance): boolean => {
-    const path = localProcessPath(AUTH_PIDFILE, { root, space });
+    const path = localProcessPath(role === "auth" ? AUTH_PIDFILE : DELIVERY_PIDFILE, { root, space });
     const raw = readPidfile(path);
     if (raw === undefined) return true;
     if (!value.process || parsePid(raw) !== value.process.pid) return false;
@@ -107,12 +105,12 @@ export function authRelauncher(root: string, held: StackJournal) {
   const nameInJournal = (process_: { pid: number; token: string }) => {
     const snapshot = readStackJournal(root);
     if (!snapshot || snapshot.journal.operation.id !== held.operation.id) return;
-    writeStackJournal(root, snapshot, { ...snapshot.journal, members: snapshot.journal.members.map((m) => m.role === "auth" ? { ...m, process: { pid: process_.pid, token: process_.token } } : m), updatedAt: new Date().toISOString() });
+    writeStackJournal(root, snapshot, { ...snapshot.journal, members: snapshot.journal.members.map((m) => m.role === role ? { ...m, process: { pid: process_.pid, token: process_.token } } : m), updatedAt: new Date().toISOString() });
   };
   const attempt = async (): Promise<number | undefined> => {
     const now = Date.now();
     let lock: MaintenanceLock;
-    try { lock = acquireMaintenanceLock(root, { operation: "foreground up auth relaunch" }); }
+    try { lock = acquireMaintenanceLock(root, { operation: `foreground up ${role} relaunch` }); }
     catch (error) { if (isMaintenanceError(error) && error.code === "lock-held") return undefined; throw error; }
     try {
       const admitted = admit(now);
@@ -122,7 +120,7 @@ export function authRelauncher(root: string, held: StackJournal) {
         // An unreadable record keeps its bytes; a readable one records when the cap was reached.
         if (read.kind === "record" && !capHolds(read.record, now)) writeRelaunchRecord(recordPath, { ...read.record, cappedAt: new Date(now).toISOString() });
         const journal = readStackJournal(root)?.journal;
-        process.stderr.write(capLine(read, now, journal !== undefined && deps(journal)));
+        process.stderr.write(capLine(role, read, now, journal !== undefined && deps(journal)));
         return exitCode("failed", "OPERATION_FAILED");
       }
       if (!clearOwnPidPair(admitted.value)) { refusals++; return undefined; }
@@ -130,12 +128,13 @@ export function authRelauncher(root: string, held: StackJournal) {
       const record = admitted.record;
       record.attempts.push({ launchRequestId: null, at: new Date(now).toISOString() });
       writeRelaunchRecord(recordPath, record);
-      process.stderr.write(`The auth service stopped unexpectedly; starting it again (attempt ${recentAttempts(record, now).length} of ${AUTH_RELAUNCH_MAX_ATTEMPTS}).\n`);
+      const label = role === "auth" ? "auth service" : "delivery daemon";
+      process.stderr.write(`The ${label} stopped unexpectedly; starting it again (attempt ${recentAttempts(record, now).length} of ${RELAUNCH_MAX_ATTEMPTS}).\n`);
       let started: Awaited<ReturnType<typeof startProcessService>> | undefined;
       try { started = await startProcessService(admitted.definition, { instance: admitted.value.instanceId, keepScope: process.platform === "linux" && owningSystemdUnit() !== undefined }); }
       catch { started = undefined; }
       finally {
-        const launched = serviceInstances(space, STACK_DEFINITION.auth).find((r) => r.name === admitted.value.instanceId)?.record.value.launchRequestId;
+        const launched = serviceInstances(space, STACK_DEFINITION[role]).find((r) => r.name === admitted.value.instanceId)?.record.value.launchRequestId;
         record.attempts.at(-1)!.launchRequestId = launched !== admitted.value.launchRequestId ? launched ?? null : null;
         writeRelaunchRecord(recordPath, record);
       }
@@ -147,16 +146,25 @@ export function authRelauncher(root: string, held: StackJournal) {
   /** A member that stayed ready long enough clears the count. Nothing else clears it but a whole-stack stop. */
   const clearIfStable = (value: ServiceInstance, now: number) => {
     const ready = value.adapterReadiness;
-    if (!ready || observeServiceProcess(value) !== "running" || now - Date.parse(ready.observedAt) < AUTH_RELAUNCH_STABLE_MS) return;
+    if (!ready || observeServiceProcess(value) !== "running" || now - Date.parse(ready.observedAt) < RELAUNCH_STABLE_MS) return;
     const read = readRelaunchRecord(recordPath, value.instanceId);
-    if (read.kind === "record" && read.record.attempts.length > 0) removeAuthRelaunchRecord(root, space);
+    if (read.kind === "record" && read.record.attempts.length > 0) removeRelaunchRecord(root, space, role);
+  };
+  const readyNow = (value: ServiceInstance): boolean => {
+    const process_ = value.process, ready = value.adapterReadiness;
+    return value.state === "running" && !retainedStopRequest(value) && process_ !== undefined && ready !== undefined
+      && ready.process.pid === process_.pid && ready.process.token === process_.token
+      && !exitedUnreaped(process_) && assertRecordIdentity(process_).kind === "match";
   };
   function due(): Promise<number | undefined> {
     const now = Date.now();
-    const value = authRow()?.record.value;
+    const value = memberRow()?.record.value;
     if (!value || value.state === "stopping" || value.state === "stopped") return Promise.resolve(undefined);
     const state = observeServiceProcess(value);
-    if (value.process && state === "running") { deadline = undefined; clearIfStable(value, now); return Promise.resolve(undefined); }
+    if (value.process && state === "running") {
+      if (readyNow(value)) { deadline = undefined; clearIfStable(value, now); }
+      return Promise.resolve(undefined);
+    }
     const read = readRelaunchRecord(recordPath, value.instanceId);
     const dead = value.process ? ["gone", "previous-boot", "foreign-pid"].includes(state) : processlessDead(value, read, now);
     if (!dead) return Promise.resolve(undefined);
@@ -185,4 +193,13 @@ export function authRelauncher(root: string, held: StackJournal) {
       try { return due(); } catch { return Promise.resolve(undefined); }
     },
   };
+}
+
+export type StackRelauncher = ReturnType<typeof memberRelauncher>;
+
+/** The foreground hold's ordered relaunchers. Delivery must tick before auth. */
+export function stackRelaunchers(root: string, held: StackJournal): StackRelauncher[] {
+  const member = (role: RelaunchMember) => held.members.some((m) => m.role === role && m.instanceId);
+  return [member("delivery") ? memberRelauncher(root, held, "delivery") : undefined, held.mode === "user" && member("auth") ? memberRelauncher(root, held, "auth") : undefined]
+    .filter((relauncher): relauncher is StackRelauncher => relauncher !== undefined);
 }

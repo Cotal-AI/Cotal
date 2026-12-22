@@ -216,7 +216,7 @@ async function recoveryCells(): Promise<void> {
     const up = await upJson(stack);
     stack.observe();
     check(LABELS.u1a, up.exit === 0 && up.outcome === "ok", { exit: up.exit, outcome: up.outcome, code: up.code });
-    const next = stack.occurrences().find((o) => o.instanceId === s2.auth!.instanceId && !seen.has(o.launchRequestId) && o.seenRunning && o.process !== undefined);
+    const next = stack.occurrences().find((o) => o.definition === "stack-auth" && o.instanceId === s2.auth!.instanceId && !seen.has(o.launchRequestId) && o.seenRunning && o.process !== undefined);
     const newProcess = next?.process !== undefined && (next.process.pid !== s2.auth.process.pid || next.process.token !== s2.auth.process.token) && processLive(next.process);
     check(LABELS.u1b, newProcess, { newLaunch: next !== undefined });
     if (next) await until(() => next.readyAt !== undefined, 15_000);
@@ -275,8 +275,8 @@ async function restartedForegroundCell(stack: Stack, instanceId: string, recover
     stack.observe();
     const seen = new Set(stack.occurrences().map((o) => o.launchRequestId));
     if (!(await revokeAuthScanner(stack)) || !(await until(() => !processLive(recovered), 20_000))) { setupFailed(LABELS.u3c, "the lever did not end the recovered member"); return; }
-    await until(() => stack.occurrences().some((o) => o.instanceId === instanceId && !seen.has(o.launchRequestId) && o.seenRunning), 60_000);
-    const relaunched = stack.occurrences().some((o) => o.instanceId === instanceId && !seen.has(o.launchRequestId) && o.seenRunning);
+    await until(() => stack.occurrences().some((o) => o.definition === "stack-auth" && o.instanceId === instanceId && !seen.has(o.launchRequestId) && o.seenRunning), 60_000);
+    const relaunched = stack.occurrences().some((o) => o.definition === "stack-auth" && o.instanceId === instanceId && !seen.has(o.launchRequestId) && o.seenRunning);
     if (!relaunched) { notReached(LABELS.u3c, "the second foreground up did not relaunch the member"); return; }
     const attempts = attemptsOf();
     check(LABELS.u3c, attempts !== undefined && attempts > afterRecovery, { attemptsAfterRecovery: afterRecovery, attemptsAfterRelaunch: attempts ?? "unreadable" });
@@ -314,7 +314,7 @@ async function refusalCell(label: string, name: string, opts: { code: string; ho
     // belong to the `up` under test. Without a holder every new launch does.
     const holder = opts.holdLives ? stack.holderPid : undefined;
     if (opts.holdLives && holder === undefined) { setupFailed(label, "the holder's pid is not known, so a launch cannot be attributed"); return; }
-    const attributable = stack.occurrences().filter((o) => !seen.has(o.launchRequestId));
+    const attributable = stack.occurrences().filter((o) => o.definition === "stack-auth" && !seen.has(o.launchRequestId));
     const authLaunches = attributable.filter((o) => o.launcher.pid !== holder).length;
     const holderLaunches = attributable.length - authLaunches;
     const deliveryLaunches = stack.members("stack-delivery").filter((m) => !deliveryBefore.has(m.launchRequestId) && m.launcher.pid !== holder).length;
@@ -348,7 +348,7 @@ async function controlCell(): Promise<void> {
     const space = stack.space, server = stack.server;
     const up = await foregroundCliProbe(cliEntry, tsx, stack.mesh, stack.env, ["up", "--no-manager", "--user-auth", "--space", space, "--server", server, "--root", stack.mesh, "--json"], 180_000);
     stack.observe();
-    const fresh = stack.occurrences().some((o) => !seen.has(o.launchRequestId) && o.seenRunning && o.process !== undefined && processLive(o.process));
+    const fresh = stack.occurrences().some((o) => o.definition === "stack-auth" && !seen.has(o.launchRequestId) && o.seenRunning && o.process !== undefined && processLive(o.process));
     check(LABELS.u9, down.code === 0 && up.code === 0 && fresh && !existsSync(relaunchRecord(stack)) && occurrence(stack.members("stack-auth")[0]) !== undefined && occurrence(stack.members("stack-auth")[0]) !== occurrence(s2.auth),
       { down: down.code, up: up.code, freshAuthLaunch: fresh });
   } catch (error) { harness("control stack", error); }

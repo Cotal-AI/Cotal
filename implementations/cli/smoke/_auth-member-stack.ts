@@ -1,6 +1,6 @@
 /** Shared fixture for the auth member suites: a private foreground user-auth controller stack with
- *  its own home, project, stub JWKS IdP and broker port, an occurrence watcher over the auth
- *  member's launches, verified-record kills and the scanner-revocation lever. Every cleanup step is
+ *  its own home, project, stub or live IdP and broker port, an occurrence watcher over auth and
+ *  delivery launches, verified-record kills and the scanner-revocation lever. Every cleanup step is
  *  checked and named in `cleanupFailures`; the scratch folder is kept when any step failed. */
 import { spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
@@ -13,14 +13,18 @@ import { join, resolve } from "node:path";
 import { decode, encodeAccount, encodeUser, type Account } from "@nats-io/jwt";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { connzRequestSubject, credsFromJwt, newIdentity, pushAccountClaim } from "@cotal-ai/core";
-import { getSpaceAuth, readSystemSigningSeed, workspaceSecretStore, type ProcessIdentityRecord } from "@cotal-ai/workspace";
+import { Kvm } from "@nats-io/kv";
+import { connzRequestSubject, credsFromJwt, epAuthBucket, newIdentity, pushAccountClaim } from "@cotal-ai/core";
+import { getSpaceAuth, readSystemSigningSeed, userAuthStateDir, workspaceSecretStore, type ProcessIdentityRecord } from "@cotal-ai/workspace";
+import { authConnectReaderGrants, readPlaneClaim, type PlaneClaimRow } from "@cotal-ai/auth";
+import { openAuthorityClient } from "../../auth/src/authority-client.js";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { observeOwnedChild, ownedBirthLive } from "./_foreground-owned-child.js";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 import { exitedUnreaped, observeServiceProcess, serviceInstances, type ServiceInstance } from "../src/lib/service-instances.js";
 
 export const cliEntry = join(resolve(import.meta.dirname, "../../.."), "bin/cotal.ts");
+const liveUserAuthFixture = join(resolve(import.meta.dirname, "../.."), "auth/smoke/_live-user-auth-fixture.ts");
 export const tsx = import.meta.resolve("tsx");
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(COTAL_|CLAUDE_|ANTHROPIC_|OPENAI_|JCODE_)/i.test(k)));
@@ -44,9 +48,9 @@ export function stackFixture(prefix: string) {
 
 /** The recorded process is proven ended: its PID is dead, names a later process, or is from an earlier boot. */
 export const provenGone = (value: ServiceInstance): boolean => ["gone", "previous-boot", "foreign-pid"].includes(observeServiceProcess(value));
-/** One launch of the auth member: its launchRequestId, the process it recorded, and readiness bound to that process. */
+/** One launch of an observed member: its launchRequestId, process, and process-bound readiness. */
 /** `launcher` is the recorded identity of the process that launched it, which attributes a launch to one controller. */
-export interface Occurrence { instanceId: string; launchRequestId: string; launcher: ProcessIdentityRecord; firstSeenAt: number; deliveryUpAtFirstSeen: boolean; seenRunning: boolean; process?: ProcessIdentityRecord; readyAt?: number }
+export interface Occurrence { definition: "stack-auth" | "stack-delivery"; instanceId: string; launchRequestId: string; launcher: ProcessIdentityRecord; firstSeenAt: number; deliveryUpAtFirstSeen: boolean; seenRunning: boolean; process?: ProcessIdentityRecord; readyAt?: number }
 /** True while the pinned process still runs; an unpinned record is treated as live, so it is never called ended. */
 /** A recorded process that still runs: its start token matches and it has not exited unreaped. */
 export const processLive = (record: ProcessIdentityRecord): boolean => { if (exitedUnreaped(record)) return false; try { return ownedBirthLive(record); } catch { return true; } };
@@ -67,14 +71,14 @@ export async function until(test: () => boolean | Promise<boolean>, ms: number):
  *  receives the stack's close before anything is acquired, so a setup that throws partway is still
  *  closed by its caller. */
 /** `space`: the space name instead of `<prefix>-<name>`. */
-export interface StackOptions { space?: string }
+export interface StackOptions { space?: string; login?: boolean }
 async function openStack(fixture: StackFixture, name: string, owned: { close?: () => Promise<void> }, resolver?: "full", extraArgs: readonly string[] = [], opts: StackOptions = {}) {
   const { base, cleanupFailures } = fixture;
   const root = join(base, name), home = join(root, "home"), mesh = join(root, "project"), machine = join(home, "machine");
   for (const dir of [root, home, mesh, join(home, "xdg"), machine]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const sandbox = recordSmokeSandbox({ root: mesh, cotalHome: machine, xdgConfigHome: join(home, "xdg") });
-  const env = { ...cleanEnv, HOME: home, COTAL_HOME: machine, XDG_CONFIG_HOME: join(home, "xdg"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
-  let idp: ReturnType<typeof createHttpServer> | undefined, child: ChildProcess | undefined, state: ReturnType<typeof observeOwnedChild> | undefined, port: number | undefined;
+  const env = { ...cleanEnv, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, SMOKE_PRIVATE_USER_HOME: home, COTAL_HOME: machine, XDG_CONFIG_HOME: join(home, "xdg"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+  let idp: ReturnType<typeof createHttpServer> | undefined, idpChild: ChildProcess | undefined, idpState: ReturnType<typeof observeOwnedChild> | undefined, child: ChildProcess | undefined, state: ReturnType<typeof observeOwnedChild> | undefined, port: number | undefined;
   const flags = { brokerKilled: false };
   const space = opts.space ?? `${fixture.prefix}-${name}`;
   // Service records live under COTAL_HOME, which only the stack's own environment names.
@@ -89,11 +93,11 @@ async function openStack(fixture: StackFixture, name: string, owned: { close?: (
   let watcher: ReturnType<typeof setInterval> | undefined;
   const observe = (): void => {
     let deliveryUp: boolean;
-    let rows: ServiceInstance[];
-    try { rows = members("stack-auth"); deliveryUp = running("stack-delivery").length > 0; } catch { return; }
-    for (const m of rows) {
+    let rows: Array<{ definition: "stack-auth" | "stack-delivery"; value: ServiceInstance }>;
+    try { rows = (["stack-delivery", "stack-auth"] as const).flatMap((definition) => members(definition).map((value) => ({ definition, value }))); deliveryUp = running("stack-delivery").length > 0; } catch { return; }
+    for (const { definition, value: m } of rows) {
       const known = occurrences.get(m.launchRequestId);
-      const occurrence = known ?? { instanceId: m.instanceId, launchRequestId: m.launchRequestId, launcher: m.launcher, firstSeenAt: Date.now(), deliveryUpAtFirstSeen: deliveryUp, seenRunning: false };
+      const occurrence = known ?? { definition, instanceId: m.instanceId, launchRequestId: m.launchRequestId, launcher: m.launcher, firstSeenAt: Date.now(), deliveryUpAtFirstSeen: deliveryUp, seenRunning: false };
       if (m.process && !occurrence.process) occurrence.process = m.process;
       if (m.process && observeServiceProcess(m) === "running") occurrence.seenRunning = true;
       const ready = m.adapterReadiness;
@@ -123,22 +127,38 @@ async function openStack(fixture: StackFixture, name: string, owned: { close?: (
       const left = (["stack-broker", "stack-auth", "stack-delivery"] as const).flatMap((d) => members(d)).filter((m) => m.process !== undefined && !provenGone(m)).length;
       if (left > 0) fail(`${left} recorded member process(es) not proven gone`);
       const observedLive = [...occurrences.values()].filter((o) => o.process !== undefined && processLive(o.process)).length;
-      if (observedLive > 0) fail(`${observedLive} observed auth process(es) still running`);
+      if (observedLive > 0) fail(`${observedLive} observed member process(es) still running`);
       if (port !== undefined && await portOpen(port)) fail("the broker port still answers");
     } catch (error) { fail(`cleanup threw ${error instanceof Error ? error.name : "non-error"}`); }
-    finally { if (idp?.listening) await new Promise<void>((r) => idp!.close(() => r())); }
+    finally {
+      if (idp?.listening) await new Promise<void>((r) => idp!.close(() => r()));
+      if (idpChild && idpState && !idpState.exited) idpChild.kill("SIGTERM");
+      if (idpState && !(await until(() => idpState!.exited, 10_000))) fail("the live IdP fixture did not exit");
+    }
   };
-  const key = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
-  idp = createHttpServer((req, res) => {
-    if (req.url !== "/auth/jwks") { res.writeHead(404).end(); return; }
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ keys: [{ ...key, kid: "fixture", use: "sig", alg: "EdDSA" }] }));
-  });
-  const listening = once(idp, "listening");
-  idp.listen(0, "127.0.0.1");
-  await listening;
+  let idpUrl: string, idpOutput = "";
+  if (opts.login) {
+    idpChild = spawn(process.execPath, ["--import", tsx, liveUserAuthFixture], { cwd: mesh, env, stdio: ["pipe", "pipe", "pipe"] });
+    idpState = observeOwnedChild(idpChild);
+    idpChild.stdout?.on("data", (chunk: Buffer) => { idpOutput += chunk.toString(); });
+    idpChild.stderr?.resume();
+    const ready = await until(() => /COTAL_LIVE_USER_AUTH_READY /.test(idpOutput), 30_000);
+    const line = idpOutput.split("\n").find((row) => row.startsWith("COTAL_LIVE_USER_AUTH_READY "));
+    if (!ready || !line) throw new Error("live user-auth fixture did not become ready");
+    idpUrl = (JSON.parse(line.slice("COTAL_LIVE_USER_AUTH_READY ".length)) as { idp: string }).idp;
+  } else {
+    const key = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" });
+    idp = createHttpServer((req, res) => {
+      if (req.url !== "/auth/jwks") { res.writeHead(404).end(); return; }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ keys: [{ ...key, kid: "fixture", use: "sig", alg: "EdDSA" }] }));
+    });
+    const listening = once(idp, "listening");
+    idp.listen(0, "127.0.0.1");
+    await listening;
+    idpUrl = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/auth`;
+  }
   port = await freePort();
   const server = `nats://127.0.0.1:${port}`;
-  const idpUrl = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/auth`;
   const created = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["space", "create", space, "--root", mesh]);
   if (created.code !== 0) throw new Error("space create refused");
   child = spawn(process.execPath, ["--import", tsx, cliEntry, "up", "--foreground", "--no-manager", "--user-auth", "--idp", idpUrl, "--space", space, "--server", server, ...(resolver ? ["--account-resolver", resolver] : []), ...extraArgs],
@@ -154,10 +174,19 @@ async function openStack(fixture: StackFixture, name: string, owned: { close?: (
     return /Operation: +up completed/.test(io.out);
   }, 120_000);
   if (!up) throw new Error("foreground up did not complete within 120 s");
+  if (opts.login) {
+    idpChild!.stdin?.write("login\n");
+    const loggedIn = await until(() => /COTAL_LIVE_USER_AUTH_LOGIN /.test(idpOutput), 30_000);
+    const line = idpOutput.split("\n").find((row) => row.startsWith("COTAL_LIVE_USER_AUTH_LOGIN "));
+    if (!loggedIn || !line) throw new Error("live user-auth fixture did not complete login");
+    const { sub } = JSON.parse(line.slice("COTAL_LIVE_USER_AUTH_LOGIN ".length)) as { sub: string };
+    const granted = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["actor", "grant", "cli", "--sub", sub, "--scope", "spawn", "--allow-subscribe", "general", "--allow-publish", "general", "--space", space]);
+    if (granted.code !== 0) throw new Error("fixture actor grant refused");
+  }
   const owner = child;
   observe();
   watcher = setInterval(observe, 100);
-  return { occurrences: () => [...occurrences.values()], observe, holderPid: owner.pid, mesh, env, sandbox, port, server, space, io, state: held, members, running, underHome, flags,
+  return { occurrences: () => [...occurrences.values()], observe, holderPid: owner.pid, mesh, home: machine, env, sandbox, port, server, space, authDir: userAuthStateDir(mesh, space), store: workspaceSecretStore(mesh), io, state: held, members, running, underHome, flags,
     /** Signal the foreground up through its owned handle, only while it has not exited. */
     signal: (sig: NodeJS.Signals): boolean => !held.exited && owner.kill(sig),
     /** Run `read` synchronously inside the owned handle's exit event, before any later event or timer.
@@ -165,6 +194,16 @@ async function openStack(fixture: StackFixture, name: string, owned: { close?: (
     onExit: (read: (code: number | null) => void): boolean => { if (held.exited) return false; owner.once("exit", (code) => read(code)); return true; } };
 }
 export type Stack = Awaited<ReturnType<typeof openStack>>;
+
+/** Read the real broker-held auth plane claim through a temporary data-account client. */
+export async function planeClaim(stack: Stack): Promise<PlaneClaimRow | undefined> {
+  const auth = await getSpaceAuth(stack.store, stack.space), signingSeed = auth?.account.signingSeed;
+  if (!auth || !signingSeed) return undefined;
+  const client = await openAuthorityClient({ server: stack.server, space: stack.space, dataAccount: { pub: auth.account.pub, signingSeed },
+    label: `claim-observer:${stack.space}`, grants: (id) => authConnectReaderGrants(stack.space, id), log: () => {} });
+  try { return await readPlaneClaim(await new Kvm(client.nc).open(epAuthBucket(stack.space)), stack.space); }
+  finally { await client.close(); }
+}
 
 /** End one recorded process, only while its record's start token still names it. */
 export function killRecorded(process_: ProcessIdentityRecord | undefined, signal: NodeJS.Signals = "SIGKILL"): boolean {
@@ -203,4 +242,3 @@ export async function revokeAuthScanner(stack: Stack): Promise<boolean> {
     return true;
   } finally { await system?.close(); }
 }
-

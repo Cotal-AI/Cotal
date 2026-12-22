@@ -15,8 +15,8 @@ import { exitedUnreaped, observeServiceProcess, serviceInstances, type ServiceIn
 import { exitedWithoutStop, retainedStopRequest, settleExitedInstances, startProcessService, stopProcessService } from "./service-process.js";
 import { stackMaintenanceFence, STACK_DEFINITION, type StackJournalSnapshot, type StackMember } from "./stack-journal.js";
 import { foregroundHolder } from "./foreground-hold.js";
-import { previouslyReadyAndRunning } from "./auth-relaunch.js";
-import { authRelaunchRecordPath, readRelaunchRecord, writeRelaunchRecord } from "./auth-relaunch-record.js";
+import { previouslyReadyAndRunning } from "./stack-relaunch.js";
+import { authRelaunchRecordPath, readRelaunchRecord, writeRelaunchRecord } from "./stack-relaunch-record.js";
 import { userExchangeIssuer } from "../commands/meshes-add.js";
 
 /** What the capture froze, before this `up` wrote anything. */

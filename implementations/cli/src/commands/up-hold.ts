@@ -1,9 +1,9 @@
-/** The foreground hold after the stack's start: it watches the stack's lifetime once a second, starts a
- *  user stack's auth member again when it ends itself, and takes one way out on a stop signal, a
+/** The foreground hold after the stack's start: it watches the stack's lifetime once a second, starts
+ *  delivery and then auth again when they end themselves, and takes one way out on a stop signal, a
  *  hangup, a broker crash or the relaunch cap. */
 import { handOverStartupNotice } from "../lib/interrupt-notice.js";
 import { foregroundStackEnd, hangupForegroundStack } from "../lib/foreground-hold.js";
-import { authRelauncher } from "../lib/auth-relaunch.js";
+import { stackRelaunchers } from "../lib/stack-relaunch.js";
 import { readStackJournal, type StackJournal } from "../lib/stack-journal.js";
 import { stopForegroundStack } from "./stack-down.js";
 
@@ -12,32 +12,37 @@ import { stopForegroundStack } from "./stack-down.js";
 export function holdAfterStart(root: string, space: string, outsideCmd: string[] | undefined, held: StackJournal | void, releaseStart: () => void, releaseRestoreNotice?: () => void): Promise<void> {
   return new Promise<void>((resolveHold) => {
     const observed = held ?? (() => { try { return readStackJournal(root)?.journal; } catch { return undefined; } })();
-    // A user stack's auth member that ends itself is started again by this hold (lib/auth-relaunch.ts).
-    const relauncher = observed?.mode === "user" && observed.members.some((m) => m.role === "auth" && m.instanceId) ? authRelauncher(root, observed) : undefined;
-    let stopping = false;
+    const relaunchers = observed ? stackRelaunchers(root, observed) : [];
+    let stopping = false, ticking = false;
     // Every way out of the hold first stops new relaunch attempts and the lifetime check, at once, then
     // waits for an attempt in flight to settle while the hold record and these signal handlers stay in
     // place. An attempt holds the stack lock until its start settles, bounded by the member's readiness
     // deadline. Only then are the handlers removed and the way out taken, once.
     const drain = (): Promise<unknown> => {
       stopping = true;
-      relauncher?.cancel();
+      for (const relauncher of relaunchers) relauncher.cancel();
       clearInterval(lifetime);
-      return relauncher?.settled() ?? Promise.resolve();
+      return Promise.all(relaunchers.map((relauncher) => relauncher.settled()));
     };
     const release = () => { process.off("SIGINT", interrupt); process.off("SIGTERM", terminate); process.off("SIGHUP", hangup); };
     const end = (code: number) => {
       void drain().then(() => { release(); process.exitCode = code; resolveHold(); });
     };
     const checkLifetime = () => {
-      if (stopping) return;
+      if (stopping || ticking) return;
       const code = foregroundStackEnd(root, observed);
       if (code !== undefined) { end(code); return; }
-      void relauncher?.tick().then((capped) => { if (capped !== undefined && !stopping) end(capped); });
+      ticking = true;
+      void (async () => {
+        for (const relauncher of relaunchers) {
+          const capped = await relauncher.tick();
+          if (capped !== undefined && !stopping) { end(capped); return; }
+        }
+      })().finally(() => { ticking = false; });
     }, lifetime = setInterval(checkLifetime, 1000);
     const stop = (signal: "SIGINT" | "SIGTERM") => {
       if (stopping) return;
-      if (relauncher?.busy()) process.stderr.write("Stop requested; the whole-stack stop runs once the start settles\n");
+      if (relaunchers.some((relauncher) => relauncher.busy())) process.stderr.write("Stop requested; the whole-stack stop runs once the start settles\n");
       void drain().then(() => { release(); return stopForegroundStack(root, signal, false, observed?.space); }).finally(resolveHold);
     };
     const interrupt = () => stop("SIGINT");
