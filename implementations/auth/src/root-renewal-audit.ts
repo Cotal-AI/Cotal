@@ -73,11 +73,24 @@ function parseOwnOutcome(value: unknown, target: Target): RootRenewalAuditEntry 
   return row as RootRenewalAuditEntry;
 }
 
-function sameIntent(a: RootRenewalAuditEntry, b: RootRenewalAuditEntry): boolean {
+type IntentIdentity = Pick<RootRenewalAuditEntry, "correlationId" | "actingPrincipal" | "owner" | "actor" | "lifecycleUid" | "oldCredentialId" | "newCredentialId" | "reason" | "headRevision">;
+
+function sameIntent(a: IntentIdentity, b: IntentIdentity): boolean {
   return a.correlationId === b.correlationId && a.actingPrincipal === b.actingPrincipal
     && a.owner === b.owner && a.actor === b.actor && a.lifecycleUid === b.lifecycleUid
     && a.oldCredentialId === b.oldCredentialId && a.newCredentialId === b.newCredentialId
     && a.reason === b.reason && a.headRevision === b.headRevision;
+}
+
+function sameAuditEntry(a: unknown, b: RootRenewalAuditEntry): boolean {
+  if (b.phase === "intent") return JSON.stringify(a) === JSON.stringify(b);
+  if (typeof a !== "object" || a === null) return false;
+  const row = a as Partial<RootRenewalAuditEntry>;
+  if (row.phase !== "outcome" || row.outcome !== b.outcome || typeof row.correlationId !== "string"
+      || typeof row.actingPrincipal !== "string" || typeof row.owner !== "string" || typeof row.actor !== "string"
+      || typeof row.lifecycleUid !== "string" || typeof row.oldCredentialId !== "string" || typeof row.newCredentialId !== "string"
+      || (row.reason !== "renewal-with-life-remaining" && row.reason !== "recovery-after-expiry") || typeof row.headRevision !== "number") return false;
+  return sameIntent(row as IntentIdentity, b);
 }
 
 function fits(store: RenewalAuditStore, value: unknown, streamLimit: number): boolean {
@@ -98,7 +111,7 @@ async function appendStore(store: RenewalAuditStore, target: Target, entry: Root
     try { current = await store.read(); }
     catch (error) { throw new EpEnvelopeError("unavailable", `the root-renewal audit ${key} could not be read; renewal writes nothing: ${(error as Error)?.message ?? String(error)}`); }
     const list = current === undefined ? [] : parseRenewalAuditList(current.value, key);
-    if (list.some(existing => JSON.stringify(existing) === JSON.stringify(entry))) return;
+    if (list.some(existing => sameAuditEntry(existing, entry))) return;
     const next = [...list, entry];
     if (!fits(store, reserve === undefined ? next : [...next, reserve], limit))
       throw new EpEnvelopeError("failed-precondition", `the root-renewal audit ${key} would exceed the records store write limit; renewal writes nothing`);

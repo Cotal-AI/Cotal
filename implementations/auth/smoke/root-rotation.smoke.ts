@@ -64,7 +64,7 @@ import { pluginChannelStateResolver } from "../src/callout-authority.js";
 import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import { interactiveRootCredential, RENEWAL_WINDOW_MS } from "../src/root-renewal.js";
-import { appendRenewalIntent, parseRenewalAuditList, pendingRenewalIntents, renewalIntent, rootRenewalAuditKey } from "../src/root-renewal-audit.js";
+import { appendRenewalIntent, appendRenewalOutcome, parseRenewalAuditList, pendingRenewalIntents, renewalIntent, rootRenewalAuditKey } from "../src/root-renewal-audit.js";
 import { checkChatPinRotation } from "./root-rotation-pin.cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -114,7 +114,11 @@ const finishWithPackedResults = (): void => {
 
 /** `from` is the root id the reissue supersedes, as the caller read it from the head. `now` is the clock the
  *  rotation reads once per staging attempt, so a counting clock counts the attempts a run took. */
-type RotateArgs = { owner: string; actor: string; lifecycleUid: string; from: string; widening: boolean; now?: () => number };
+type RotateArgs = { owner: string; actor: string; lifecycleUid: string; from: string; widening: boolean; now?: () => number; renewal?: {
+  beforeHeadCas: (replacementCredentialId: string, headRevision: number) => Promise<void>;
+  onHeadLoss: (replacementCredentialId: string, error: EpEnvelopeError) => Promise<void>;
+  beforeRelease: (replacementCredentialId: string) => Promise<void>;
+} };
 type Kv = ReturnType<typeof registryStores>["authKv"];
 
 /** The rotation module, resolved at run time: a build without it fails each cell on its own line. */
@@ -383,6 +387,55 @@ try {
     check("R6.2 exactly one replacement row was staged and it is the only active root", root.length === 2 && activeIds(root) === stamp, root.map(r => [r.credentialId, r.state]));
     check("R6.3 the serialized pair writes exactly one intent and one committed outcome", audit.length === 2
       && (audit[0] as { phase?: string }).phase === "intent" && (audit[1] as { outcome?: string }).outcome === "committed", audit);
+  });
+
+  await cell("R6b a real cross-registry head loss records lost and releases only after winner cleanup", async () => {
+    const l = await interactiveLife("renewloss");
+    await setRootExpiry(l, Date.now() + 24 * 60 * 60 * 1000);
+    const winnerReg = await registryWithOwnStores(), loserReg = await registryWithOwnStores();
+    const winnerReady = deferred(), loserReady = deferred(), letWinnerMove = deferred(), winnerMoved = deferred(), letWinnerClean = deferred();
+    let winnerIntent: ReturnType<typeof renewalIntent> | undefined;
+    let loserIntent: ReturnType<typeof renewalIntent> | undefined;
+    const target = { owner: OWNER, actor: l.actor, lifecycleUid: l.uid };
+    const renewalHooks = (registry: LifecycleRegistry, side: "winner" | "loser") => ({
+      beforeHeadCas: async (newCredentialId: string, headRevision: number) => {
+        const intent = renewalIntent({ ...target, oldCredentialId: l.root, newCredentialId, reason: "renewal-with-life-remaining", headRevision, at: Date.now() });
+        await appendRenewalIntent(registry, target, intent);
+        if (side === "winner") { winnerIntent = intent; winnerReady.resolve(); await letWinnerMove.promise; }
+        else { loserIntent = intent; loserReady.resolve(); await winnerMoved.promise; }
+      },
+      onHeadLoss: async (_newCredentialId: string, error: EpEnvelopeError) => {
+        if (side !== "loser" || !loserIntent) throw error;
+        await appendRenewalOutcome(registry, target, loserIntent, "lost");
+      },
+      beforeRelease: async () => {
+        if (side !== "winner" || !winnerIntent) throw new Error("winner reached release without its intent");
+        winnerMoved.resolve();
+        await letWinnerClean.promise;
+        await appendRenewalOutcome(registry, target, winnerIntent, "committed");
+      },
+    });
+    try {
+      const winner = settle(rotate(winnerReg, { ...args(l, l.root, false), renewal: renewalHooks(winnerReg, "winner") }));
+      await within(20_000, winnerReady.promise, "winner intent");
+      const loser = settle(rotate(loserReg, { ...args(l, l.root, false), renewal: renewalHooks(loserReg, "loser") }));
+      await within(20_000, loserReady.promise, "loser intent");
+      letWinnerMove.resolve();
+      await within(20_000, winnerMoved.promise, "winner head move and cleanup");
+      const loserResult = await within(20_000, loser, "loser's real head loss");
+      const releaseAttempt = settle(renewal(l));
+      letWinnerClean.resolve();
+      const [winnerResult, released] = await Promise.all([winner, releaseAttempt]);
+      const audit = await renewalAudit(l), roots = await rootRows(l), stamp = (await head(l)).mapping.currentCredentialId;
+      check("R6b.1 one cross-registry renewal wins and the other loses the real head CAS",
+        "id" in winnerResult && "error" in loserResult && loserResult.error instanceof EpEnvelopeError && loserResult.error.code === "conflict", { winnerResult, loserResult });
+      check("R6b.2 the loser takes the winner only through recovery after cleanup", "id" in released && released.id === stamp
+        && audit.some((entry) => (entry as { outcome?: string }).outcome === "lost")
+        && audit.some((entry) => (entry as { outcome?: string }).outcome === "committed") && activeIds(roots) === stamp, audit);
+    } finally {
+      letWinnerMove.resolve();
+      letWinnerClean.resolve();
+    }
   });
 
   await cell("R7 an unreadable renewal audit refuses with the head unmoved", async () => {
