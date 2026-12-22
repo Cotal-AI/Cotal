@@ -15,15 +15,15 @@ export function isLinuxServiceNode(state: string, path: string): boolean {
   return dirname(path) === store(state) && /^[a-f0-9]{64}-node$/.test(basename(path));
 }
 
-export function matchingLinuxServiceNode(state: string, path: string): boolean {
+export function matchingLinuxServiceNode(state: string, path: string, checkHome = checkDir): boolean {
   if (!isLinuxServiceNode(state, path)) return false;
-  verifyLinuxServiceNode(state, path);
+  verifyLinuxServiceNode(state, path, checkHome);
   return path === linuxServiceNodePath(state);
 }
 
-export function verifyLinuxServiceNode(state: string, path: string): void {
+export function verifyLinuxServiceNode(state: string, path: string, checkHome = checkDir): void {
   if (!isLinuxServiceNode(state, path) || realpathSync(state) !== state) throw new Error("the retained service Node is outside its owning daemon home");
-  checkDir(state);
+  checkHome(state);
   checkDir(store(state));
   const before = lstatSync(path, { bigint: true });
   if (!before.isFile() || before.uid !== BigInt(process.getuid!()) || (before.mode & 0o7777n) !== 0o700n || before.nlink !== 1n) {

@@ -358,7 +358,8 @@ joins one that is already running, and reports its result. See [update the deskt
 On a Linux app package that has its system updater, `update --self` and `update --check` go to that updater and report the run it
 left. With automatic installs on, the update starts the plain install. With them off, it starts the administrator install, which
 asks for the system's approval. When the setting cannot be read, nothing starts and the update is refused. An update that is
-already running is joined. A run the command cannot confirm exits 3. A run that failed because another software update held the
+already running is joined. A run the command cannot confirm exits 3, and a check it cannot confirm says "Cotal couldn’t check
+for updates.". A run that failed because another software update held the
 package lock, and that changed nothing, is reported as a failure (exit 5) with "Another software update was running, so Cotal
 didn’t update.". A run that recorded that it gave up waiting for the updater’s lock is reported as "The update didn’t start: the
 updater’s lock stayed held." (exit 5). A run that recorded that it stopped before the install stage is reported as "The update
@@ -366,6 +367,24 @@ stopped before installing. It didn’t change the installed Cotal." (exit 5), an
 check for updates." (exit 5). A run that never recorded its end stays unconfirmed (exit 3), and so does a run read by an app or
 command line older than the updater that wrote it, except that an older app shows that it couldn’t check the updater. A Linux app
 runtime without that updater still refuses `update --self` and names the package manager.
+
+A Linux app package installed before it carried the system updater cannot update itself: Settings says this build cannot update
+itself, and `cotal update --self` refuses and changes nothing. Install the newest Cotal package once yourself, with
+`sudo apt install ./<file>.deb` or `sudo dnf install ./<file>.rpm`. If that package carries the updater, installing it turns on
+a daily system timer. From then on, updates install automatically by default, whether or not the app is open. On an RPM system,
+this also needs `dnf` to resolve to `dnf5` and report a DNF5 version (see below). The timer runs once a day, up to an hour after
+midnight at random, and a run missed while the computer was off happens when it starts again. An administrator's mask on the
+timer is kept. If Settings still says this build cannot update itself afterwards, that package has no updater either, and the next
+version is installed the same way.
+
+To turn automatic installs off, switch off **Install updates automatically** in Settings and approve the administrator prompt.
+The setting applies to everyone who uses Cotal on the computer. From a terminal,
+`sudo systemctl start cotal-package-update@disable.service` makes the same change, and starting
+`cotal-package-update@enable.service` turns it back on. With automatic installs off, the daily run still checks and reports a
+newer version, and nothing installs until someone updates.
+
+On RPM systems the updater needs DNF5: `dnf` must resolve to `dnf5` and report a DNF5 version. On a system with DNF4, such as
+CentOS Stream 10, the updater checks and installs nothing, and the update is reported as "The update didn’t start."
 
 When the updater cannot confirm whether its last install finished, it pauses: the plain install, and the scheduled run while
 automatic installs are on, refuse `unresolved` (exit 2) and change nothing. A check, and the scheduled run while automatic

@@ -16,7 +16,7 @@ import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } fr
 import { loadIdpSession } from "@cotal-ai/auth";
 import { readManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
 import type { StaleCleanup, StaleCleanupOutcome } from "./manager-stale-cleanup.js";
-import { canFinishSpaceWithdrawal, WITHDRAWAL_NEEDED } from "./account-state.js";
+import { canFinishSpaceWithdrawal, SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED } from "./account-state.js";
 
 interface RemovalAttempt { recorded: string; current: string; failure?: string }
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number; removalAttempt?: RemovalAttempt }
@@ -347,6 +347,13 @@ async function askForApprovalAgain(services: ServiceConnections, space: string, 
   return result;
 }
 
+function currentManagerRefusal(saved: string | undefined, hosted: HostedManager | undefined, deferred: boolean): string | undefined {
+  if (isManagerStatusScopeRefused(hosted)) return hosted?.lastRefusal;
+  if (saved === undefined && deferred) return hosted?.lastRefusal;
+  if (saved !== SPACE_ACCESS_UNCONFIRMED) return saved;
+  return hosted?.accessObservation ?? (hosted?.state === "starting" ? "Manager is not answering" : undefined);
+}
+
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}, log: (line: string) => void = () => {}) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
   const persist = () => saveAccountSpaces(file, saved, observe);
@@ -473,7 +480,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const deferred = desired && !conflicts.has(space) && hosted?.windowsActivationDeferred === true;
     const removal = !desired && !removed && hosted?.hostingIntent === false && prior?.removalAttempt;
     const progress = removal ? removing.has(space) ? { state: "running" as const } : { state: "failed" as const, reason: removal.failure ?? INTERRUPTED_REMOVAL } : undefined;
-    const lastRefusal = progress?.state === "running" ? undefined : progress?.state === "failed" ? DISCONNECT_REFUSED : statusScopeRefused ? hosted?.lastRefusal : refusals.get(space) ?? (deferred ? hosted.lastRefusal : undefined);
+    const lastRefusal = progress?.state === "running" ? undefined : progress?.state === "failed" ? DISCONNECT_REFUSED : currentManagerRefusal(refusals.get(space), hosted, deferred);
     return { space, desired, observed, ...(!managerOnlyHere && service !== "connected" && service !== "not-requested" ? { machineService: service } : {}),
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
@@ -542,6 +549,9 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
         if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); holds.set(row.slug, signature); log(didNotStart(row.slug)); continue; }
+        if (manager.accessObservation === SPACE_ACCESS_UNCONFIRMED) {
+          refusals.set(row.slug, SPACE_ACCESS_UNCONFIRMED); holds.set(row.slug, signature); continue;
+        }
         if (manager.state !== "answering") throw new Error("Manager is not answering");
         awaitingManager = false;
         if (!manager.connectors?.some(connector => connector.state === "available")) throw new Error("no available application");
@@ -569,8 +579,10 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         refusals.delete(row.slug); conflicts.delete(row.slug); holds.clear(row.slug);
       } catch (error) {
         const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
+        const previous = refusals.get(row.slug);
         refusals.set(row.slug, safe); holds.set(row.slug, signature);
-        if (awaitingManager) log(didNotStart(row.slug));
+        if (awaitingManager && !managers.hasLiveChild(row.slug)) log(didNotStart(row.slug));
+        else if (awaitingManager && previous !== safe) log(`daemon: the Manager for ${isDaemonSpaceName(row.slug) ? row.slug : "a space"} is running, but its status could not be confirmed; trying again`);
         if (awaitingManager && !managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
           failures.set(row.id, managerStartupCode(error));
       }

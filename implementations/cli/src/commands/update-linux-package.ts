@@ -148,22 +148,25 @@ function runsNow(): StartObservation["after"] | undefined {
 
 const isRun = (value: unknown): value is RunFile => !!value && typeof value === "object" && typeof (value as RunFile).run === "string";
 
-/** Whether a run the start could be waiting on, the joined invocation's or a new one of this mode, has not ended yet. */
-function awaitingRun(after: StartObservation["after"], before: StartObservation["before"], mode: PackageUpdateMode): boolean {
+/** The files a start could be waiting on: the joined invocation's file or new files of the selected mode. */
+function awaitedFiles(after: StartObservation["after"], before: StartObservation["before"], mode: PackageUpdateMode): RunFile[] {
   const listed = new Set(before.names);
   const joined = before.unit.activeState === "activating" ? before.unit.invocationId : undefined;
-  return after.files.some(file => isRun(file) && file.state !== "ended" && (file.run === joined || (!listed.has(`${file.run}.json`) && file.mode === mode)));
+  return after.files.filter((file): file is RunFile => isRun(file) && (file.run === joined || (!listed.has(`${file.run}.json`) && file.mode === mode)));
 }
 
 /** Which run the start produced, by name (v8 §9), read up to {@link READS} times while that run has not ended. */
-function attributed(mode: PackageUpdateMode, before: StartObservation["before"], startExit: number): { reading: LinuxUpdateReading; file?: RunFile } {
+function attributed(mode: PackageUpdateMode, before: StartObservation["before"], startExit: number): { reading: LinuxUpdateReading; file?: RunFile; runMode: string } {
   for (let read = 1; ; read++) {
     const after = runsNow();
-    if (after === undefined) return { reading: { reading: "unknown" } };
+    if (after === undefined) return { reading: { reading: "unknown" }, runMode: mode };
     const reading = attributeStart({ mode, before, after, startExit });
-    if (reading.reading !== "unproven" || read >= READS || !awaitingRun(after, before, mode)) {
+    const awaited = awaitedFiles(after, before, mode);
+    if (reading.reading !== "unproven" || read >= READS || !awaited.some(file => file.state !== "ended")) {
       const file = after.files.find((candidate): candidate is RunFile => isRun(candidate) && candidate.run === reading.run);
-      return { reading, ...(file ? { file } : {}) };
+      const awaitedFile = before.unit.activeState === "activating" ? awaited.find(candidate => candidate.run === before.unit.invocationId)
+        : awaited.length === 1 ? awaited[0] : undefined;
+      return { reading, ...(file ? { file } : {}), runMode: (file ?? awaitedFile)?.mode ?? mode };
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
   }
@@ -199,15 +202,15 @@ export function updateThroughSystemUpdater(rt: UpdaterRuntime, request: "self" |
   const names = runNames();
   // An unread listing before a fresh start refuses with nothing started; while a run of this unit is already in progress, the
   // reading of that run is unknown, never a refusal.
-  if (names === undefined && unit.activeState === "activating") return report(presentation, mode, { reading: "unknown" }, resultOf({ reading: "unknown" }));
+  if (names === undefined && unit.activeState === "activating") return report(presentation, mode, { reading: "unknown" }, resultOf({ reading: "unknown" }, undefined, undefined, mode));
   if (names === undefined) throw notStarted();
   // A run of this unit is already in progress: it is joined and reported, and nothing is started (v8 §9 B).
   const prompts = mayPrompt(mode);
   const startExit = unit.activeState === "activating" ? 0
     : rt.spawn("systemctl", ["--system", ...(prompts ? [] : ["--no-ask-password"]), "start", UNIT(mode)], rt.env, prompts).status ?? -1;
-  const { reading, file } = attributed(mode, { names, unit }, startExit);
+  const { reading, file, runMode } = attributed(mode, { names, unit }, startExit);
   if (reading.reading === "unproven" && startFailedQuietly(rt, mode, names, startExit)) throw startFailed();
-  report(presentation, mode, reading, resultOf(reading, file, pointers()));
+  report(presentation, mode, reading, resultOf(reading, file, pointers(), runMode));
 }
 
 /**

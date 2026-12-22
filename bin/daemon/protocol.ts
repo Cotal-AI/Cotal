@@ -264,6 +264,8 @@ export interface HostedManager {
   readonly lastExit?: string;
   readonly logError?: string;
   readonly connection?: ManagerConnection;
+  /** A live Manager's status exchange refused this computer. The service keeps trying. */
+  readonly accessObservation?: "space-access-unconfirmed";
   /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs.
    *  While it is starting or restarting it is present only when every exit counted in `exitsInARow` had this code. */
   readonly startupFailure?: ManagerStartFailureCode;

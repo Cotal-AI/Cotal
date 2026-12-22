@@ -1,6 +1,7 @@
 import { beginActionProgress, progressCopy, waitForAction } from "./action-progress";
 import { renderAgents, shownAgentName, type AgentAction, type LocalAgent, type PendingAgentAction } from "./agents";
-import type { ComputerAccount, Request } from "./model";
+import { DaemonRefusal, type ComputerAccount, type Request } from "./model";
+import { AGENT_ACTION_COPY } from "./surface-copy";
 
 type Running = {
   status: () => Record<string, unknown> | undefined;
@@ -56,7 +57,8 @@ export function runningView({ status, request, refresh, refusalText }: Running) 
     } catch (error) {
       if (pending.get(key)) {
         message.classList.add("error");
-        message.textContent = `${name} (${agent.space}): ${refusalText(error)}`;
+        message.textContent = error instanceof DaemonRefusal && error.native === "SPACE_ACCESS_UNCONFIRMED"
+          ? AGENT_ACTION_COPY.spaceAccessUnconfirmed : `${name} (${agent.space}): ${refusalText(error)}`;
       }
     } finally {
       pending.get(key)?.end();

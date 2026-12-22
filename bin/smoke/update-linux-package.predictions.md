@@ -1,5 +1,29 @@
 # Predictions for bin/smoke/update-linux-package.smoke.ts
 
+## Incomplete Linux package checks
+
+Every unknown check below still exits 3 (`OPERATION_UNKNOWN`) and says “Cotal couldn’t check for updates.” It does not say
+“Cotal couldn’t confirm whether the update finished.” The installer twins keep that latter sentence and exit 3.
+
+| Cell | Inputs and control | Predicted reply and why |
+|---|---|---|
+| C0 (changed) | Start the check with no state folder and no run. | Exit 3, check incomplete. The start is unproven with no named run (`update-linux-package.ts` :208–210, `update-linux-reading.ts` :149–153,235–237). |
+| C4 (changed) | The check start succeeds, but leaves the listable runs folder empty. | Exit 3, check incomplete, by the same no-attribution path as C0. |
+| J1 (changed) | The check instance is activating, and the fixture makes its runs folder unlistable. | Exit 3, check incomplete; no start. `update-linux-package.ts` :199–203 reports unknown for that instance before attribution. |
+| N1 | The check instance is activating and its matching check file stays running at stage check for ten reads. Control: an activating install instance with a matching install-mode file also stays running at stage check. | Both exit 3. The check says check incomplete; the install says unconfirmed. The joined file is not ended, so attribution has no run name, and the read loop exhausts its ten reads (`update-linux-reading.ts` :129–136; `update-linux-package.ts` :151–168). |
+| N2 | The check instance is activating, its runs folder is listable, and no file names its invocation. Control: the install twin with the same missing file. | Both exit 3. The check says check incomplete; the install says unconfirmed. The activation has no matching ended file, so attribution returns unproven and there is nothing to wait for (same source lines as N1). |
+| N3 | One cell, two check starts while only the install instance is activating and has a running install file: (a) the check leaves an ended check run with outcome none; (b) it leaves no run. | (a) Exit 0, “You are up to date.” and neither unknown sentence. (b) Exit 3, check incomplete. The check reads its own instance, and only its new ended check file can be attributed (`update-linux-package.ts` :24,194–210; `update-linux-reading.ts` :136–153,205,235–237). |
+| N4 | The activating check instance reports invocation X, whose file stays running in install mode at stage check; control: the same invocation has no file. | Both exit 3. The file names the run being awaited, so its install mode gives the unconfirmed sentence without check incomplete. With no file, the check instance gives check incomplete (`update-linux-package.ts` :151–168; `update-linux-reading.ts` :129–136,235–237). |
+
+All check-mode routes to the old unconfirmed sentence at this base:
+
+- `update-linux-package.ts` :202 reports unknown before start when the selected check unit is activating and its runs cannot be listed (J1).
+- The report at :210 reaches `resultOf`’s default (`update-linux-reading.ts` :235–237) for an unlistable post-start read (:162), unreadable or unrecognized new files, or unproven attribution. Unproven covers C0, C4, N1, N2, N3(b), an invalid or mismatched activating invocation, a new run that never ends, several new runs of the selected mode, or only a new run of another mode. A definite refusal or a failed start proven to have left nothing uses its own result, not this sentence.
+- `resultOf` :231 also falls back to unconfirmed when a joined or latest reading has no matching file. For an unattributed reading, use the mode of the file the CLI was waiting on: the activating invocation's file, or the sole new file of the selected mode. Use the instance mode when no file names that run (N4 distinguishes the two).
+- `resultOfFile` :197,199,212,219,221 returns unconfirmed for invalid, possibly changed, or non-ended files, unhandled refused or failed codes, or an unhandled outcome. Those branches use the named file’s mode; validation currently excludes some such combinations and ordinary attribution supplies only valid ended files. The `installed`/`unproven` path at :203–204 and :172–179 cannot describe a valid check file (`update-linux-runs.ts` `rulesHold`). The existing ended `lock-wait` and `stopped` check result stays exit 5 (:215–217).
+
+N1–N4 add four cells, bringing the suite total from 35 to 39. P4, D3, E1–E6, R7, C1–C3 and the existing install-mode expectations stay as written.
+
 ## R7: an install unit already activating, whose run has ended installed
 
 Written before the change and before any run.

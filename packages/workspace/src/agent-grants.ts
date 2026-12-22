@@ -34,29 +34,59 @@ export function reportedChannelGrants(nats: NatsUserClaims, space: string, owner
   return { read: channels("sub"), post: channels("pub") };
 }
 
-/** The channel ACLs and role an agent credential carries. */
-export interface AgentGrants { read: string[]; post: string[]; role: string | null }
+/** Logical channel grants used by mint requests and receipts. */
+export interface AgentGrantSummary {
+  read: string[];
+  post: string[];
+  role: string | null;
+}
 
-/** An agent credential's grants, read back from the rows the agent profile mints: the
- *  `chat.*.*.<channel>` subscribe rows are its read ACL, its own `chat.<owner>.<actor>.<channel>`
- *  publish rows its post ACL, and the `svc_<role>` TASK bind row its role. */
-export function agentGrants(nats: { pub?: { allow?: string[] }; sub?: { allow?: string[] } }, space: string): AgentGrants {
+/** The chat-channel ACLs and role an agent credential carries, plus facts that make remint advice
+ *  unsupported without a routing-aware credential reader. */
+export interface AgentGrants extends AgentGrantSummary {
+  hasPluginRow: boolean;
+}
+
+/** An agent credential's chat grants and the rows this release refuses to reinterpret. */
+export function agentGrants(nats: { pub?: { allow?: string[]; deny?: string[] }; sub?: { allow?: string[]; deny?: string[] } }, space: string): AgentGrants {
   const chat = chatSubjectPrefix(space);
   const allowed = (rows: unknown): string[] => Array.isArray(rows) ? rows.filter((row): row is string => typeof row === "string") : [];
-  const channels = (rows: readonly string[], own: boolean) => [...new Set(rows.filter((row) => row.startsWith(chat))
-    .map((row) => row.slice(chat.length).split("."))
-    .filter(([owner, actor]) => own ? owner !== "*" && actor !== "*" : owner === "*" && actor === "*")
-    .map((parts) => parts.slice(2).join(".")).filter(Boolean))];
+  const channels = (direction: "sub" | "pub", own: boolean) => {
+    const rows = allowed(nats[direction]?.allow);
+    const names: string[] = [];
+    for (const row of rows) {
+      if (row.startsWith(chat)) {
+        const parts = row.slice(chat.length).split(".");
+        if ((own ? parts[0] !== "*" && parts[1] !== "*" : parts[0] === "*" && parts[1] === "*") && parts.length > 2)
+          names.push(parts.slice(2).join("."));
+      }
+    }
+    return [...new Set(names)];
+  };
   const task = `$JS.API.CONSUMER.INFO.${taskStream(space)}.svc_`;
   const post = allowed(nats.pub?.allow);
   const role = post.find((row) => row.startsWith(task))?.slice(task.length);
-  return { read: channels(allowed(nats.sub?.allow), false), post: channels(post, true), role: role && /^[A-Za-z0-9_-]+$/.test(role) ? role : null };
+  const permissions = [nats.sub, nats.pub];
+  const rows = permissions.flatMap((permission) => [...allowed(permission?.allow), ...allowed(permission?.deny)]);
+  return {
+    read: channels("sub", false),
+    post: channels("pub", true),
+    role: role && /^[A-Za-z0-9_-]+$/.test(role) ? role : null,
+    hasPluginRow: rows.some((row) => parseSubject(row)?.kind === PLUGIN_CHANNEL_ROOT),
+  };
 }
 
 /** The `auth mint` flags that give a new key these grants, each led by a space. A new key holds only
  *  the grants its mint names, so both ACL flags are named even when empty and persona defaults
  *  are disabled, including a role the original credential did not hold. */
-export function grantMintFlags(grants: AgentGrants): string {
+export function grantMintFlags(grants: AgentGrantSummary): string {
   const read = grants.read.join(",");
   return ` --allow-subscribe${read.startsWith("-") ? "=" : " "}${shellPath(read)} --allow-publish ${shellPath(grants.post.join(","))}${grants.role ? ` --role ${grants.role}` : ""} --no-persona`;
+}
+
+/** Why this release gives no remint flags for a credential containing plugin-channel rows. */
+export function pluginGrantRefusal(grants: AgentGrants): string | undefined {
+  return grants.hasPluginRow
+    ? "this credential holds plugin-channel rows, which this release does not decode into remint flags"
+    : undefined;
 }

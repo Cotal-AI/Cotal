@@ -2,7 +2,7 @@ import { accessSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ls
 import { dirname, join } from "node:path";
 import { acquireLock, inspectLock, type HeldLock } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, readLocalRecordSource, shellPath } from "@cotal-ai/workspace";
-import { daemonUnitName, type DaemonPaths } from "./endpoint.js";
+import { checkDir, daemonUnitName, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
 import { systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import type { UnitReceipt } from "./install.js";
@@ -85,6 +85,17 @@ export function refuseHome(state: string, snapshot: HomeSnapshot): UsableHome {
 /** Whether two reads of the home found the same folder, or both found none. */
 export function sameHome(a: UsableHome, b: UsableHome): boolean {
   return a.kind === "absent" ? b.kind === "absent" : b.kind === "dir" && same(a, b);
+}
+
+/** Preview hardening only for the same listable home the plan read. The Node store keeps its own checks. */
+export function checkRecordedInstallHome(state: string, snapshot?: UsableHome): void {
+  try { checkDir(state); }
+  catch (error) {
+    if (!(error instanceof EndpointRefusal) || error.code !== "DIR_WRONG_MODE") throw error;
+    const read = snapshot ?? snapshotHome(state);
+    const named = lstatSync(state, { bigint: true, throwIfNoEntry: false });
+    if (read.kind !== "dir" || !named?.isDirectory() || named.uid !== BigInt(process.geteuid!()) || !same(read, named)) throw error;
+  }
 }
 
 /** Set the folder a snapshot read to 0700, through a descriptor opened without following a link, only while that descriptor
@@ -207,7 +218,7 @@ export function classifyHome(state: string, read: HomeRead): "lost" | "busy" | "
  *  its owner list it, which checkDir refuses as DIR_WRONG_MODE after its symlink, type and owner checks, is tolerated too:
  *  the real install's hardening sets that mode to 0700 before its plan.
  *  An explicit --daemon-home at that mode is refused earlier, by the command's target() checkDir, so this reaches only the
- *  default home. */
+ *  default home. A recorded default home previews hardening during its separate retained Node check. */
 export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, homeRead?: HomeRead): T {
   const recoveredSource = readLocalRecordSource(unitPath, 64 * 1024, true)?.toString("utf8");
   if (!recoveredSource) throw new Error("the surviving daemon source could not be read");

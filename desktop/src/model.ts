@@ -1,4 +1,4 @@
-import { WITHDRAWAL_NEEDED } from "../../bin/daemon/account-state.js";
+import { SPACE_ACCESS_UNCONFIRMED, WITHDRAWAL_NEEDED } from "../../bin/daemon/account-state.js";
 import { CONNECTION_COPY, ROW_COPY, ROW_STATE, SILENCE_FIX, SURFACE_COPY, spacesNeedYouTitle, surfaceOf, type SurfaceCause } from "./surface-copy.js";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -125,6 +125,7 @@ export function spaceRowRefusal(row: ComputerSpace): (SpaceRowRefusal & { retryi
   if (!saved) return;
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
   if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
+  if (saved === SPACE_ACCESS_UNCONFIRMED) return retrying(ROW_COPY.spaceAccessUnconfirmed);
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
   if (saved === "Manager is not answering") return keepsStopping(row) ? { text: ROW_COPY.keepsStopping, action: "remove", label: "Remove", retrying: true } : retrying(ROW_COPY.starting);
   if (["unreachable", "account space is currently unavailable"].includes(saved)) return retrying(ROW_COPY.unreachable);
@@ -138,8 +139,8 @@ const START_BOUND_MS = 90_000;
 /** What a Manager that is starting is: Reconnecting inside its 90 second bound, or while the network is the reason it is slow, and
  *  Needs you with Repair once it has outlasted the bound for any other reason. The only evidence of a network cause is the
  *  Manager's own `connection` field. */
-export function startOutcome(manager: { state: string; observedAt?: unknown; connection?: unknown }, now: number): { word: SurfaceWord; fix?: "Repair" } {
-  if (manager.state !== "starting" || manager.connection !== undefined) return { word: "Reconnecting" };
+export function startOutcome(manager: { state: string; observedAt?: unknown; connection?: unknown; accessObservation?: unknown }, now: number): { word: SurfaceWord; fix?: "Repair" } {
+  if (manager.state !== "starting" || manager.connection !== undefined || manager.accessObservation === SPACE_ACCESS_UNCONFIRMED) return { word: "Reconnecting" };
   const startedAt = typeof manager.observedAt === "string" ? Date.parse(manager.observedAt) : Number.NaN;
   return Number.isFinite(startedAt) && now - startedAt >= START_BOUND_MS ? { word: "Needs you", fix: "Repair" } : { word: "Reconnecting" };
 }
