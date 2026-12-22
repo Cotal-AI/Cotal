@@ -11035,8 +11035,9 @@ access is unchanged as a result of the change.
 
 **Changed principals.** A cut written by `cut-agent` (§15.8) is a narrowing. The **policy
 revision** rises only with a committed change of rules, tags, memberships, space ownership, the
-forbid-write marker or the plugin route, and with every membership end. The started mark of §15.3, the
-boundaries step 1 of enablement runs (§15.5) and the sweep of a membership end raise nothing. Every revision this
+forbid-write marker or the plugin route, and with every membership end. The started mark of
+§15.3, the boundaries step 1 of enablement runs (§15.5) and the sweep of a membership end raise
+nothing. Every revision this
 section stores or compares is a policy revision, never a store sequence. For a change from
 policy revision R to R', a governed principal is **changed** when one of its decisions differs
 between R and R', or when an allow in its lowered lists at R is not covered by an allow at R' or
