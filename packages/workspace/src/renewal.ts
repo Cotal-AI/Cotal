@@ -102,6 +102,17 @@ export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, bro
   return mintCreds(auth, identity, "delivery", { pluginChannelsEnabled: enabled });
 }
 
+/** Whether `record` is exactly one of the two shapes {@link remintDaemonCreds} takes. A JavaScript
+ *  caller can pass anything, and a wrong guess would mint a delivery credential without the plugin
+ *  channel rows and report success. */
+function isExactRecord(record: unknown): boolean {
+  if (typeof record !== "object" || record === null) return false;
+  const keys = Reflect.ownKeys(record).map(String).sort().join();
+  const { recordUnread, servers, tls } = record as Record<string, unknown>;
+  if (keys === "recordUnread") return recordUnread === true;
+  return keys === "servers,tls" && !("recordUnread" in record) && typeof servers === "string" && typeof tls === "boolean";
+}
+
 /** Re-sign the daemon creds files for their EXISTING nkeys (a renewal must never swap a daemon's
  *  identity — the daemon side pins it). Reads and writes through the secret-store seam; `store` is
  *  the renewal owner's injection point, SYMMETRIC with the daemon's `runDelivery(args, store?)`.
@@ -136,7 +147,8 @@ export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, bro
  *
  *  `record` says how the delivery credential's shape is known: the broker to read the space's plugin
  *  channel record from ({@link mintDeliveryCreds}), or `{ recordUnread: true }` for a caller that
- *  reads none, whose delivery credential carries no plugin channel rows.
+ *  reads none, whose delivery credential carries no plugin channel rows. Any other value fails every
+ *  file before the store is read.
  *
  *  Structured per-file results, never throws: a failed remint leaves the old cred running toward its
  *  loud expiry and the caller records/reports the failure. */
@@ -147,6 +159,10 @@ export async function remintDaemonCreds(
   record: DeliveryBroker | { recordUnread: true },
   opts?: { preflight?: (creds: string) => Promise<boolean> },
 ): Promise<RemintResult[]> {
+  if (!isExactRecord(record)) {
+    const error = "daemon credentials not renewed: record must be exactly { recordUnread: true } or { servers: string, tls: boolean }";
+    return REMINTABLE_DAEMON_CREDS.map(({ kind }) => ({ file: kind, ok: false, error }));
+  }
   const s = store ?? workspaceSecretStore(root);
   // Read + FULLY VALIDATE the SIGNER through the SAME store the daemon creds live in (symmetric with
   // the daemon's `runDelivery(args, store)`) — reading it from the FS while writing the daemon creds
