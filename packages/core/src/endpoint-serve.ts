@@ -44,7 +44,11 @@ import {
 import type { GuardObligation } from "./endpoint-guard.js";
 import { parseDescribeObservation, type DescribeRequestContext } from "./endpoint-describe-observation.js";
 import { carriesStoredProvenance } from "./endpoint-provenance.js";
-import { AGENT_CLUSTER_URN, AGENT_CMD_NATIVE_CONTROLS, AGENT_CMD_TURN_NOW, AGENT_ENDPOINT, turnNowTextContract } from "./agent-endpoint.js";
+import {
+  AGENT_CLUSTER_URN, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_NATIVE_CONTROLS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_TURN_NOW,
+  AGENT_COMMAND_CANCEL_OUTPUT_SCHEMA, AGENT_COMMAND_CANCEL_R18_OUTPUT_SCHEMA, AGENT_COMMAND_STATE_OUTPUT_SCHEMA, AGENT_COMMAND_STATE_R18_OUTPUT_SCHEMA,
+  AGENT_ENDPOINT, AGENT_SENT_ITEM_OUTPUT_SCHEMA, AGENT_SENT_ITEM_R18_OUTPUT_SCHEMA, AGENT_SENT_OUTPUT_SCHEMA, AGENT_SENT_R18_OUTPUT_SCHEMA, turnNowTextContract,
+} from "./agent-endpoint.js";
 import { AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA, type NativeControlsOutput } from "./agent-native-schema.js";
 
 // ---- the serve table ---------------------------------------------------------------------------
@@ -851,6 +855,55 @@ function legacyNativeControls(defs: readonly PrincipalDef[], endpoint: string, c
   };
 }
 
+/** The outputs revision 19 added `held` to, each with its current schema and the one every earlier
+ *  revision shipped. */
+const BEFORE_HELD: ReadonlyArray<readonly [command: string, current: unknown, previous: unknown]> = [
+  [AGENT_CMD_COMMAND_CANCEL, AGENT_COMMAND_CANCEL_OUTPUT_SCHEMA, AGENT_COMMAND_CANCEL_R18_OUTPUT_SCHEMA],
+  [AGENT_CMD_COMMAND_STATE, AGENT_COMMAND_STATE_OUTPUT_SCHEMA, AGENT_COMMAND_STATE_R18_OUTPUT_SCHEMA],
+  [AGENT_CMD_SENT, AGENT_SENT_OUTPUT_SCHEMA, AGENT_SENT_R18_OUTPUT_SCHEMA],
+  [AGENT_CMD_SENT_ITEM, AGENT_SENT_ITEM_OUTPUT_SCHEMA, AGENT_SENT_ITEM_R18_OUTPUT_SCHEMA],
+];
+const beforeHeldOutputs = new Map<string, CompiledContract>();
+
+/** A reply as an earlier revision names it: a `held` turn is `queued`, since it waits and does not
+ *  run, and a cancel ends it as it ends a queued one. */
+function heldAsQueued(data: unknown): unknown {
+  const reply = data as { state?: { kind?: unknown }; items?: unknown };
+  if (reply.state?.kind === "held") return { ...reply, state: { kind: "queued" } };
+  if (Array.isArray(reply.items))
+    return { ...reply, items: reply.items.map((item: { status?: unknown }) => (item.status === "held" ? { ...item, status: "queued" } : item)) };
+  return data;
+}
+
+/** Callers built for revision 18 or earlier still pin the outputs of `command-cancel`,
+ *  `command-state`, `sent` and `sent-item` that name no `held` state. Each is served that output,
+ *  after the reply validates against the current shape, so the projection cannot hide a connector
+ *  fault. */
+function beforeHeld(defs: readonly PrincipalDef[], endpoint: string, cluster: ClusterDocument): PrincipalDef[] {
+  if (endpoint !== AGENT_ENDPOINT || cluster.urn !== AGENT_CLUSTER_URN) return [];
+  const served: PrincipalDef[] = [];
+  for (const [command, currentSchema, previousSchema] of BEFORE_HELD) {
+    const current = defs.find(def => def.command === command);
+    const digests = current?.digests;
+    if (!current || !digests || digests.output !== singleDocumentClosure(currentSchema).closureDigest) continue;
+    const output = beforeHeldOutputs.get(command) ?? compileContract({ root: previousSchema });
+    beforeHeldOutputs.set(command, output);
+    served.push({
+      ...current,
+      digests: { input: digests.input, output: output.closureDigest },
+      validate: { args: current.validate.args, output: output.validate },
+      projectOutput(data) {
+        assertOutputValid(current.validate.output, data);
+        return heldAsQueued(data);
+      },
+    });
+  }
+  return served;
+}
+
+/** The key of a command served under an earlier output pin. */
+const pinKey = (command: string, outputDigest: string | undefined): string => `${command}\u0000${outputDigest ?? ""}`;
+
 function principalPreviousInput(endpoint: string, cluster: ClusterDocument, command: string): CompiledContract | undefined {
   if (endpoint === AGENT_ENDPOINT && cluster.urn === AGENT_CLUSTER_URN && cluster.revision >= 14 && command === AGENT_CMD_TURN_NOW)
     return turnNowTextContract().input;
@@ -888,7 +941,7 @@ export interface EpPrincipalServeHandle {
 function principalServeTable(
   self: EpPrincipal,
   serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
-): { byCommand: Map<string, PrincipalDef>; legacyNative: PrincipalDef | undefined } {
+): { byCommand: Map<string, PrincipalDef>; earlierPins: Map<string, PrincipalDef> } {
   const cluster = parseClusterDocument(serve.cluster);
   const declared = new Map(cluster.commands.map((c) => [c.name, c]));
   for (const c of cluster.commands) {
@@ -945,7 +998,8 @@ function principalServeTable(
     authorities: new Set(EP_PRINCIPAL_AUTHORITIES),
     handler: () => answer,
   });
-  return { byCommand: new Map(defs.map((d) => [d.command, d])), legacyNative: legacyNativeControls(defs, serve.endpoint, cluster) };
+  const earlier = [legacyNativeControls(defs, serve.endpoint, cluster), ...beforeHeld(defs, serve.endpoint, cluster)].filter((d): d is PrincipalDef => d !== undefined);
+  return { byCommand: new Map(defs.map((d) => [d.command, d])), earlierPins: new Map(earlier.map((d) => [pinKey(d.command, d.digests?.output), d])) };
 }
 
 export function servePrincipalRoute(
@@ -955,7 +1009,7 @@ export function servePrincipalRoute(
   serve: { endpoint: string; cluster: ClusterDocument; handlers: EpPrincipalCommandDef[] },
 ): EpPrincipalServeHandle {
   const filter = epPrincipalServeFilter(space, serve.endpoint, self);
-  const { byCommand, legacyNative } = principalServeTable(self, serve);
+  const { byCommand, earlierPins } = principalServeTable(self, serve);
 
   const steps: RouteSteps<ParsedEpPrincipalRequest, EpPrincipalServeContext, PrincipalDef> = {
     parse: (subject) => {
@@ -1010,8 +1064,7 @@ export function servePrincipalRoute(
         },
       };
       const run = runRequest(nc, timed, (parsed, env) => {
-        if (legacyNative && parsed.command === legacyNative.command && env.op.outputDigest === legacyNative.digests?.output) return legacyNative;
-        return byCommand.get(parsed.command);
+        return earlierPins.get(pinKey(parsed.command, env.op.outputDigest)) ?? byCommand.get(parsed.command);
       }, msg).catch(() => { /* runRequest() reports via the reply; never unhandled */ });
       pending.set(run, entry);
       void run.finally(() => pending.delete(run));

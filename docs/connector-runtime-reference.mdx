@@ -367,7 +367,7 @@ A dispatcher may set `reach` (`next-request` or `tool-boundary`) and `as` (`user
 `MeshAgent` emits `command`, and the connector calls `dispatchNextCommand()` while no turn runs. It answers `dispatched`, `failed`, or `empty`.
 At most 8 commands and turns are queued. A queued command has no time bound: it waits until the connector takes it, a caller cancels it, or the agent stops.
 `command-state` reads `queued` while the command waits and `taken` while the harness is being asked to start it. It then reads `started`, `cancelled`, `refused` or `unknown`, and that state is final.
-A turn the seat's Manager admitted with attachments reads `held` until it is released, and `dispatchNextCommand()` never takes it. It counts toward the 8. See [turns with attachments](artifacts.mdx#turns-with-attachments).
+A turn the seat's Manager admitted with attachments reads `held` until it is released, and `dispatchNextCommand()` never takes it. It counts toward the 8. A caller built for agent revision 18 or earlier reads it as `queued`. See [turns with attachments](artifacts.mdx#turns-with-attachments).
 Stopping the agent moves every queued command to `refused` with `unavailable`. A command the harness is still being asked to start stays `taken`, and its outcome leaves with the process.
 The agent remembers the last 32 commands to end, and an older id is `not-found`.
 
