@@ -131,7 +131,7 @@
  *    that message, as the dry run is. Its control, in the same cell: the same folder with a stale lock (the holder gone)
  *    answers recovered true. Printed: `PLAN with a fake held read on a live lock: CONFLICT: the surviving daemon source does
  *    not match this installation's protected unit; nothing was changed | on a stale lock: recovered`.
- *    These are the cell's own lines, nine ROW lines, one CALLS, one DIRECT, one CLASSIFY, four HARDEN, one HELD and one
+ *    These are the cell's own lines, eight ROW lines, one CALLS, one DIRECT, one CLASSIFY, four HARDEN, one HELD and one
  *    PLAN, outside the lock-entry rows below, whose count stays 9;
  *  - what the command's read step leaves unreachable from `cotal daemon install`: a home it cannot list never reaches a
  *    plan. The real install's held read loses its listable flag, since its own read step refuses such a home before the
