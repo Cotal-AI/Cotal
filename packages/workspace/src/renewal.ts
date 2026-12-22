@@ -1,12 +1,19 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { jetstreamManager } from "@nats-io/jetstream";
 import {
+  boundedValue,
   credsClaims,
   credsFingerprint,
   credsProblem,
+  dialerFor,
   identityFromCreds,
   mintCreds,
+  oneLine,
+  readPluginChannelSpaceState,
+  standaloneConnectOpts,
   writeSecretFile,
+  type Identity,
   type Profile,
   type SecretStore,
   type SpaceAuth,
@@ -63,6 +70,36 @@ export interface RemintResult {
    *  merely re-read some file. Present only on `ok`. NEVER persisted: the caller strips it before
    *  writing the renewal record (a stable secret-derived token must not land on disk). */
   fingerprint?: string;
+}
+
+/** The broker a delivery mint reads the space's plugin channel record from. */
+export interface DeliveryBroker {
+  servers: string;
+  tls: boolean;
+}
+
+/** A delivery credential for `identity` in the shape the space's plugin channel record asks for. The
+ *  record is read from the leader over a `delivery-mode-reader` credential for the same nkey, held in
+ *  memory only, on a connection closed before this returns. A read that fails refuses the mint; it
+ *  never assumes the space is off. */
+export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, broker: DeliveryBroker): Promise<string> {
+  let enabled: boolean;
+  try {
+    const creds = await mintCreds(auth, identity, "delivery-mode-reader");
+    const nc = await dialerFor(broker.servers)({
+      servers: broker.servers, ...standaloneConnectOpts({ creds, tls: broker.tls }), reconnect: false,
+    });
+    try {
+      enabled = (await readPluginChannelSpaceState(await jetstreamManager(nc, { checkAPI: false }), auth.space)).state.enabled;
+    } finally {
+      await nc.close();
+    }
+  } catch (error) {
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE",
+      `delivery credential not issued: the plugin channel record of space "${auth.space}" could not be read (${oneLine(boundedValue((error as Error).message, 200))})`,
+      { cause: error });
+  }
+  return mintCreds(auth, identity, "delivery", { pluginChannelsEnabled: enabled });
 }
 
 /** Re-sign the daemon creds files for their EXISTING nkeys (a renewal must never swap a daemon's

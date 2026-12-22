@@ -278,6 +278,20 @@ The older `auth/auth.json` bundle is migration input and the container signer mo
 The required `space` is checked against the signer.
 A store holding another space cannot overwrite this space's credentials.
 
+### Delivery credential shape
+
+A delivery credential carries rows on the plugin channel stream only when the space's plugin channel record says plugin channels are on.
+`cotal up` reads the record from the broker's leader immediately before it writes a delivery credential.
+When that read fails it writes no credential, starts no delivery daemon and reports the reason.
+
+The read mints a `delivery-mode-reader` credential for the delivery credential's own nkey.
+It makes one read on a connection that is closed before the delivery credential is issued.
+That credential is held in memory, is never written to a store, and lives at most 60 seconds.
+It may publish to `$JS.API.STREAM.MSG.GET.KV_cotal_records_<space>` and subscribe to its own inbox.
+For at most 60 seconds it can read any key of the space's records bucket, because the key travels in the request body.
+
+`cotal deliver --dev-mint` signs without reading the record.
+
 ### Candidate validation
 
 A supplied `preflight` proves the broker accepts each candidate before the last good credential is overwritten.
