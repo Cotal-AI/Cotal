@@ -50,12 +50,14 @@
  *    service record. | real install: PERMISSION_DENIED: <root>/home/.cotal/daemon cannot be read by this account (EACCES), so
  *    <root>/home/.cotal/daemon/service-source-edit.json was not read | receipt: absent | mode after the dry run: 0 | mode
  *    after the real install: 0`. The suite keeps this row and asserts that line;
- *  - the dry run's half reaches the shared as-found classifier, which the command cannot show, since recoveredLinuxUnit's catch
- *    (install.ts:505) turns every cause into one CONFLICT: the shipped, exported renderRecoveredLinuxUnit driven directly
- *    with { dryRun: true } on the empty default home at 0100, the default unit present and its Node gone. It throws
- *    DIR_WRONG_MODE, the error its check raised, rethrown because the classifier read the home not-listable; EACCES there
- *    would mean the home's listing escaped without reaching the classifier. Printed: `DIRECT dry run at 0100 throws
- *    DIR_WRONG_MODE`;
+ *  - the dry run's catch consults the shared as-found classifier and acts on its answer, which the command cannot show, since
+ *    recoveredLinuxUnit's catch (install.ts:505) turns every cause into one CONFLICT. A pair, in one cell, through the shipped,
+ *    exported renderRecoveredLinuxUnit with { dryRun: true } on the empty default home, the default unit present and its Node
+ *    gone; only the mode differs. At 0100 it throws DIR_WRONG_MODE: the error its check raised, rethrown because the
+ *    classifier read the home not-listable. At 0755, its control, it returns the rendered unit, with no throw: its check
+ *    raises the same DIR_WRONG_MODE, and only the classifier's answer that the home is listable and empty lets the catch
+ *    return. So a catch that never consults the classifier fails the 0755 half, and one that consults it but ignores
+ *    not-listable fails the 0100 half. Printed: `DIRECT dry run at 0100 throws DIR_WRONG_MODE | at 0755 returns the unit`;
  *  - the classifier itself, listedAsFound, on a 0755 folder, a 0100 folder, a missing path and a regular file in a folder's
  *    place. Printed: `CLASSIFY 0755: listable | 0100: not-listable | missing: absent | file: throws ENOTDIR`.
  *    These are the cell's own lines, five ROW lines, one CALLS, one DIRECT and one CLASSIFY, outside the lock-entry rows below,
