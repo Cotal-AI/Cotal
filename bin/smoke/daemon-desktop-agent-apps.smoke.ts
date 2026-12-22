@@ -43,25 +43,46 @@
  *      One check, so the file's total goes from 241 to 242. COUNT
  *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 abort_before_close=1 control_timed_out=0 control_cancelled=1`.
  *  run() also keeps the login's own exit as a thing that stopped it, so a cancel or time limit after that exit, and before the
- *  close, does not take the stop as its own. C9, C10 and C11 add one check each, so the file's total goes from 242 to 245.
+ *  close, does not take the stop as its own. A time limit, cancel or lost caller after that exit sends no signal: run() closes
+ *  its own ends of the child's pipes and settles at once with the child's own exit. C9, C10 and C11 add one check each, and N1,
+ *  N2 and N3 below one more each, so the file's total is 248.
  *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes its pid to a marker file just
  *      before it exits, and exits 3, with a 60 s limit. 200 ms after the marker is seen, `process.kill(pid, 0)` throws ESRCH: a
  *      zombie still answers it, so the login has been reaped and its exit emitted. The signal is then aborted, before the close.
  *      The run reports code 3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted: the
  *      run reports cancelled. COUNT
  *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 login_gone_before_abort=1 abort_before_close=1 control_cancelled=1`;
- *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in, before the close: the run reports
- *      code 0 and not timed out. The control in the same cell is C8's looping login with the same limit: the run reports timed
- *      out. COUNT `own_exit_before_time_limit code=0 timed_out=0 limit_before_close=1 control_timed_out=1`;
+ *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in: the run has already settled, before
+ *      the 1 s holder closes, and reports code 0 and not timed out. The control in the same cell is C8's looping login with the
+ *      same limit: the run reports timed out. COUNT `own_exit_before_time_limit code=0 timed_out=0 settled_before_holder=1 control_timed_out=1`;
  *  C11: two reads of a running service's `agent-apps`, through the bridge. Read A has only the stand-in `claude` installed. Its
  *      `--version` starts a grandchild in its own session, with setsid's absolute path, that sleeps 20 s and then touches
  *      `$HOME/.held-done`, prints `9.8.7 (Claude Code)` and exits 0. The grandchild holds the output past the 10 s limit of the
- *      service's version read. The cell times the request: `held_past_limit` is 1 only when it took at least 20 s and
- *      `.held-done` exists when the reply arrives, so a holder that does not sleep or does not inherit the output gives a fast
- *      reply and 0. The list shows Claude Code at version 9.8.7. Read B, the control, has the `claude` stand-in removed and a
+ *      service's version read, and the read ends at that limit with the version it read. The cell times the request:
+ *      `settled_at_limit` is 1 only when it took at least 10 s and less than 20 s and `.held-done` is absent when the reply
+ *      arrives, so a holder that does not sleep or does not inherit the output gives a reply under 10 s and 0, and a read that
+ *      waits for the holder gives 20 s and 0. The list shows Claude Code at version 9.8.7. Read B, the control, has the `claude` stand-in removed and a
  *      stand-in `codex` whose `--version` prints `codex-cli 0.1.0` and is still running at the limit. A fresh `agent-apps`
  *      shows no version for it. With no setsid at `/usr/bin/setsid` or `/bin/setsid`, the cell prints NOT REACHED with that
- *      reason and the run fails. COUNT `own_exit_version_held management=service version=9.8.7 held_past_limit=1 control_version=none`.
+ *      reason and the run fails. COUNT `own_exit_version_held management=service version=9.8.7 settled_at_limit=1 control_version=none`.
+ *  N1: the shipped run() on a stand-in login that starts a holder in its own process group, `sh -c 'sleep 2; touch <file>' &`,
+ *      which keeps the login's output, and exits 0, with a 300 ms limit. The run settles at the limit, before the holder's file
+ *      exists, with code 0 and not timed out, and the holder's file then appears, so the limit signalled nothing. The control in
+ *      the same cell is a looping login that starts the same holder, with the same limit: the run reports timed out, and the
+ *      holder's file never appears in the 3 s that follow. COUNT
+ *      `own_exit_limit_spares_group code=0 timed_out=0 settled_before_holder=1 holder_finished=1 control_timed_out=1 control_holder_finished=0`;
+ *  N2: the same login and holder, with a 60 s limit. Once `process.kill(pid, 0)` on the login's pid throws ESRCH, so the login
+ *      has been reaped, the signal is aborted. The run settles within 500 ms of the abort, before the holder's file exists, with
+ *      code 0, not cancelled and not timed out, and the holder's file then appears. The control in the same cell is the looping
+ *      login with the same holder, aborted 100 ms in: the run reports cancelled, and the holder's file never appears in the 3 s
+ *      that follow. COUNT
+ *      `own_exit_cancel_spares_group code=0 cancelled=0 timed_out=0 login_gone_before_abort=1 settled_after_abort=1 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
+ *  N3: the shipped run() on a stand-in login that starts a holder in its own session, `setsid sh -c 'echo $$ > <file>; sleep 30' &`,
+ *      and exits 0, with a 300 ms limit. The holder writes its pid, so the cell sees it started. The run settles within 1.5 s,
+ *      not after 30 s, with code 0 and not timed out. The control in the same cell is a holder in its own session that closes
+ *      the output after 1 s, with a 5 s limit: the run settles when the output closes, at least 0.9 s and less than 3 s in, with
+ *      code 0 and not timed out. The cell then stops the 30 s holder by its pid. COUNT
+ *      `own_exit_session_holder code=0 timed_out=0 holder_started=1 settled_within=1 control_settled_on_close=1 control_timed_out=0`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
