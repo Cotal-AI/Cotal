@@ -66,6 +66,19 @@
  *        <root>/home/.cotal/daemon and try again; nothing was changed | real install: CONFLICT: <root>/home/.cotal/daemon has
  *        mode 0300 and this account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed
  *        | receipt: absent | mode after the dry run: 300 | mode after the real install: 300`;
+ *      a home with an unfinished service change: a fresh default install, then a service-source-edit.json record for a
+ *        change to the unit's PATH, published (the unit file holds the new source) but not yet recorded in the receipt, as
+ *        an interrupted change leaves it, with the home at 0100. Observed at 7e753d04 on unchanged product code, in a
+ *        throwaway copy, and not a prediction: the real install refused with OPERATION_UNKNOWN (`<path> has mode 0100, not
+ *        0700`, from the checkDir before the resume's lock) and the dry run with a different CONFLICT; after chmod 700 the
+ *        real install resumed the change and completed it. Predicted now: the real install gives the shared refusal before
+ *        the change resumes, and the change record, the receipt and the unit file are byte-identical to before (sha256);
+ *        after chmod 700 a rerun of the real install answers installed, the change record is gone, and the receipt and the
+ *        unit both carry the change's new source, as before this fold. The same holds at 0300. Printed: `ROW a default home
+ *        at 0100 with an unfinished service change | real install: CONFLICT: <root>/home/.cotal/daemon has mode 0100 and this
+ *        account can't list it; run chmod 700 <root>/home/.cotal/daemon and try again; nothing was changed | change record,
+ *        receipt and unit: unchanged | mode after: 100 | after chmod 700, the real install: installed | change record: gone |
+ *        receipt and unit: the change's new source`;
  *    and the positive, in the same cell: the default home removed and recreated empty at 0500 (read and search without
  *    write), which its owner can list. The dry run answers recovered true and leaves it 0500; the real install opens it,
  *    hardens it to 0700 through the descriptor, keeps the same folder, and recovers. Printed: `ROW an empty default home at
@@ -117,8 +130,13 @@
  *    that message, as the dry run is. Its control, in the same cell: the same folder with a stale lock (the holder gone)
  *    answers recovered true. Printed: `PLAN with a fake held read on a live lock: CONFLICT: the surviving daemon source does
  *    not match this installation's protected unit; nothing was changed | on a stale lock: recovered`.
- *    These are the cell's own lines, eight ROW lines, one CALLS, one DIRECT, one CLASSIFY, four HARDEN, one HELD and one
+ *    These are the cell's own lines, nine ROW lines, one CALLS, one DIRECT, one CLASSIFY, four HARDEN, one HELD and one
  *    PLAN, outside the lock-entry rows below, whose count stays 9;
+ *  - what the command's read step leaves unreachable from `cotal daemon install`: a home it cannot list never reaches a
+ *    plan. The real install's held read loses its listable flag, since its own read step refuses such a home before the
+ *    lock, and the identity replaces it. The dry run's not-listable arm in homeLost is kept: setup's planInstall
+ *    (setup.ts:390) still reaches it with no read step before it, and so does a home whose mode changes between the
+ *    command's read and its plan. The DIRECT and CLASSIFY lines keep covering it;
  *  - the same 0755 shape with an explicit --daemon-home, observed at c66723f2 with the uncommitted change, before this
  *    commit, and not a prediction: an explicit home at 0755 is refused before any plan by unchanged code, target()'s
  *    checkDir at command.ts:101, mapped to PERMISSION_DENIED (guidance.ts:21). Printed then: `ROW an empty home at 0755 |
