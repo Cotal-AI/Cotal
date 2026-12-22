@@ -130,20 +130,35 @@ const STRUCTURED_PLANS = "a structured launch with the stack plans its --plugin-
 const STRUCTURED_WITH = "a structured launch with the stack names its skills in the init frame";
 const STRUCTURED_WITHOUT = "a structured launch without the stack does not name them";
 
-/** One structured-shape launch: print what its init frame names and answer whether it names the stack. */
-async function structuredLaunch(bin: string, which: string, pluginDirs: string[]): Promise<{ plugin: boolean; skill: boolean; count: number } | { seen: string[] }> {
+/** What an init frame's lists say about the stack. A list the frame lacks leaves its answers undefined. */
+type Named = { plugin?: boolean; skill?: boolean; stackSkills?: number; missing: string[] };
+
+/** One structured-shape launch: print what its init frame names, or answer undefined when none arrived. */
+async function structuredLaunch(bin: string, which: string, pluginDirs: string[]): Promise<Named | undefined> {
   const { init, seen, stderr } = await initFrameOf(bin, [...structuredArgs(), ...pluginDirs]);
   if (!init) {
     console.log(`observed structured launch ${which}: no init frame, frames ${JSON.stringify(seen)}, stderr ${JSON.stringify(stderr)}`);
-    return { seen };
+    return undefined;
   }
-  const plugins = Array.isArray(init.plugins) ? init.plugins.map((plugin) => String(record(plugin)?.name)) : [];
-  const skills = Array.isArray(init.skills) ? init.skills.map(String) : [];
-  const listed = skills.some((name) => name === SKILL || name.endsWith(`:${SKILL}`));
-  const count = skills.filter((name) => name.includes("cstack")).length;
+  const plugins = Array.isArray(init.plugins) ? init.plugins.map((plugin) => String(record(plugin)?.name)) : undefined;
+  const skills = Array.isArray(init.skills) ? init.skills.map(String) : undefined;
+  const skill = skills?.some((name) => name === SKILL || name.endsWith(`:${SKILL}`));
+  const stackSkills = skills?.filter((name) => name.includes("cstack")).length;
+  const saidPlugins = plugins ? `plugins ${JSON.stringify(plugins)}` : "no plugins list";
+  const saidSkills = skills ? `${stackSkills} cstack skills, ${SKILL} ${skill ? "listed" : "not listed"}` : "no skills list";
   const errors = init.plugin_errors === undefined ? "" : `, plugin errors ${JSON.stringify(init.plugin_errors).slice(0, 300)}`;
-  console.log(`observed structured launch ${which}: init frame plugins ${JSON.stringify(plugins)}, ${count} cstack skills, ${SKILL} ${listed ? "listed" : "not listed"}${errors}`);
-  return { plugin: plugins.includes("cstack"), skill: listed, count };
+  console.log(`observed structured launch ${which}: init frame ${saidPlugins}, ${saidSkills}${errors}`);
+  const missing = [...(plugins ? [] : ["plugins"]), ...(skills ? [] : ["skills"])];
+  return { plugin: plugins?.includes("cstack"), skill, stackSkills, missing };
+}
+
+/** A list the init frame carries can disprove the claim. A list it lacks can neither prove nor
+ *  disprove it, so only that and a missing frame are NOT REACHED. */
+function gradeInit(label: string, named: Named | undefined, disproved: boolean): void {
+  if (!named) grade(label, undefined, { reason: "no init frame arrived" });
+  else if (disproved) grade(label, false, named);
+  else if (named.missing.length) grade(label, undefined, { reason: `the init frame has no ${named.missing.join(" or ")} list` });
+  else grade(label, true);
 }
 
 async function structuredPair(bin: string, stacks: LaunchSkillStack[]): Promise<void> {
@@ -158,12 +173,9 @@ async function structuredPair(bin: string, stacks: LaunchSkillStack[]): Promise<
   }
   grade(STRUCTURED_PLANS, planned.join(" ") === `--plugin-dir ${stacks[0]!.root}`, { planned });
   const withStack = await structuredLaunch(bin, "with the stack", planned);
-  if ("seen" in withStack) grade(STRUCTURED_WITH, undefined, { reason: "no init frame arrived" });
-  else if (withStack.plugin && withStack.skill) grade(STRUCTURED_WITH, true);
-  else grade(STRUCTURED_WITH, undefined, { reason: `the init frame does not name the plugin and ${SKILL}` });
+  gradeInit(STRUCTURED_WITH, withStack, withStack?.plugin === false || withStack?.skill === false);
   const control = await structuredLaunch(bin, "without the stack", bare);
-  if ("seen" in control) grade(STRUCTURED_WITHOUT, undefined, { reason: "no init frame arrived" });
-  else grade(STRUCTURED_WITHOUT, !control.plugin && control.count === 0);
+  gradeInit(STRUCTURED_WITHOUT, control, control?.plugin === true || (control?.stackSkills ?? 0) > 0);
 }
 
 try {
