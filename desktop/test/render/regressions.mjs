@@ -124,6 +124,19 @@ export function regressionCases() {
       await row.filter({ hasText: 'The test network is unavailable.' }).waitFor({ timeout: 5000 });
       assert.doesNotMatch(await row.innerText(), /local test Manager reason|cotal daemon status/);
     } },
+    { name: 'account-manager-access-unconfirmed', state: { installed: true, signedIn: true, account: { mode: 'account', hostSupport: 'supported', spaces: [{ space: 'acme-team', desired: true, observed: 'starting', lastRefusal: 'space-access-unconfirmed' }] }, managers: [{ space: 'acme-team', state: 'starting', restarts: 0, accessObservation: 'space-access-unconfirmed', observedAt: '2020-01-01T00:00:00Z' }] }, expect: async page => {
+      const row = page.getByTestId('connected-space-row');
+      assert.equal(await row.locator('.space-state').innerText(), "Cotal couldn't confirm this computer's access to this space. Your agents there keep running. Cotal keeps trying.");
+      assert.equal(await page.locator('#sidebar-status-word').innerText(), 'Reconnecting');
+      assert.equal(await row.getByRole('button', { name: /Sign in|Repair/ }).count(), 0);
+      await page.evaluate(() => {
+        window.__renderState.account.spaces[0].lastRefusal = 'Manager is not answering';
+        delete window.__renderState.managers[0].accessObservation;
+        delete window.__renderState.managers[0].observedAt;
+        window.__pushStatus();
+      });
+      await row.getByText('Starting this space. Cotal keeps trying by itself.', { exact: true }).waitFor();
+    } },
     { name: 'all-spaces-connected', state: { installed: true, signedIn: true, connected: true }, act: page => page.click('#another-space'), expect: async page => {
       assert.equal(await page.locator('#no-other-spaces').textContent(), 'No spaces are available to add.');
       assert.equal(await page.locator('#connect').isDisabled(), true);
@@ -132,6 +145,6 @@ export function regressionCases() {
       assert.equal(await page.locator('#space option[value="acme-team"]').evaluate(el => el.disabled), true, 'native picker must disable connected spaces instead of relying on hidden');
     } },
   ];
-  assert.equal(cases.length, 11);
+  assert.equal(cases.length, 12);
   return cases;
 }
