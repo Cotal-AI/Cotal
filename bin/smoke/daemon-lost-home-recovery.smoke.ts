@@ -449,16 +449,23 @@ catch (error) { process.stdout.write(JSON.stringify(error instanceof Error ? err
         assert.equal(line, `ROW an empty default home at 000 | dry run: CONFLICT: Cotal couldn't read its background service record. | real install: PERMISSION_DENIED: ${defaultHome} cannot be read by this account (EACCES), so ${defaultReceipt.replace("service-unit.json", "service-source-edit.json")} was not read | receipt: absent | mode after the dry run: 0 | mode after the real install: 0`);
         chmodSync(defaultHome, 0o700);
       }
-      // The dry run's half reaches the classifier: the exported renderRecoveredLinuxUnit at 0100, its Node gone.
+      // The dry run's catch consults the classifier and acts on it: the exported renderRecoveredLinuxUnit on the empty default
+      // home, its Node gone, at 0100 and at its control 0755; only the mode differs.
       {
-        atMode(0o100);
         const unitPath = join(env.XDG_CONFIG_HOME, "systemd", "user", native.defaultUnitName);
-        let thrown = "nothing";
-        try { renderRecoveredLinuxUnit(defaultHome, unitPath, () => undefined, { dryRun: true }); }
-        catch (error) { thrown = String((error as NodeJS.ErrnoException).code); }
-        console.log(`  DIRECT dry run at 0100 throws ${thrown}`);
-        assert.equal(thrown, "DIR_WRONG_MODE", "the dry run's catch reached the classifier and rethrew the mode refusal");
-        chmodSync(defaultHome, 0o700);
+        const unit = { rendered: "the unit" };
+        const direct = (mode: number) => {
+          atMode(mode);
+          try {
+            const answer = renderRecoveredLinuxUnit(defaultHome, unitPath, () => unit, { dryRun: true });
+            return answer === unit ? "returns the unit" : "returns something else";
+          } catch (error) { return `throws ${String((error as NodeJS.ErrnoException).code)}`; }
+          finally { chmodSync(defaultHome, 0o700); }
+        };
+        const unlistable = direct(0o100), listable = direct(0o755);
+        console.log(`  DIRECT dry run at 0100 ${unlistable} | at 0755 ${listable}`);
+        assert.equal(unlistable, "throws DIR_WRONG_MODE", "at 0100 the classifier reads the home not-listable, and the catch rethrows the mode refusal");
+        assert.equal(listable, "returns the unit", "at 0755 the classifier reads the home listable and empty, and only that lets the catch return");
       }
       // The classifier on its four kinds of path.
       {
