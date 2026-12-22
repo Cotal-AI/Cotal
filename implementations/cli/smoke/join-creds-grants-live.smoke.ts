@@ -404,6 +404,51 @@ try {
     check("plugin replacement control names the same grants and emits no changed-grants warning",
       sameCode === 0 && sameWarning === undefined, same.output());
     console.log(`OBS static_issuer replace_plugin_same warning=${JSON.stringify(sameWarning ?? "absent")}`);
+
+    const refusal = `--identity carries plugin channels ${channel}, and a file-only mint would put them on the chat rail where they are not delivered; no credential was written`;
+    const remedy = "add --provision so the mint reads the protected plugin channel mode and writes those channels on their active rail";
+    const refusedSource = await source("file_only_plugin", true);
+    const refusedOut = join(dir, "file-only-plugin-new.creds");
+    const fileOnly = cli("auth", "mint", "file_only_plugin", "--space", space, "--identity", refusedSource, "--out", refusedOut, "--json");
+    const fileOnlyCode = await fileOnly.exited;
+    check("file-only identity carry refuses plugin grants before writing a new output",
+      fileOnlyCode === 2 && !existsSync(refusedOut) && fileOnly.output().includes(refusal) && fileOnly.output().includes(remedy)
+        && !fileOnly.output().includes('"kind":"credential-minted"'), fileOnly.output());
+
+    const inPlaceBefore = readFileSync(refusedSource);
+    const inPlace = cli("auth", "mint", "file_only_plugin_in_place", "--space", space, "--identity", refusedSource, "--out", refusedSource, "--json");
+    const inPlaceCode = await inPlace.exited;
+    check("file-only in-place identity carry refuses plugin grants and preserves the source bytes",
+      inPlaceCode === 2 && readFileSync(refusedSource).equals(inPlaceBefore) && inPlace.output().includes(refusal)
+        && !inPlace.output().includes('"kind":"credential-minted"'), inPlace.output());
+
+    const replacePath = agentSecretFilePaths(project, space, "replace_plugin_identity").creds;
+    const replaceFixture = cli("auth", "mint", "replace_plugin_identity", "--space", space, "--provision", "--no-expiry", "--no-persona",
+      "--allow-subscribe", channel, "--allow-publish", channel, "--json");
+    check("file-only replacement starts with one plugin-granted standing credential", await replaceFixture.exited === 0 && existsSync(replacePath), replaceFixture.output());
+    const replaceBefore = readFileSync(replacePath);
+    const replaceIdentity = cli("auth", "mint", "replace_plugin_identity", "--space", space, "--replace", "--identity", replacePath, "--no-persona", "--json");
+    const replaceCode = await replaceIdentity.exited;
+    check("file-only replacement identity carry refuses plugin grants and preserves the standing credential",
+      replaceCode === 2 && readFileSync(replacePath).equals(replaceBefore) && replaceIdentity.output().includes(refusal)
+        && !replaceIdentity.output().includes('"kind":"credential-minted"'), replaceIdentity.output());
+
+    const ordinarySource = await source("file_only_ordinary", false);
+    writeFileSync(ordinarySource, await mintCreds(auth, newIdentity(), "agent", {
+      lifecycleUid: mintLifecycleUid(), allowSubscribe: ["general"], allowPublish: ["general"],
+    }), { mode: 0o600 });
+    const ordinaryOut = join(dir, "file-only-ordinary-new.creds");
+    const ordinary = cli("auth", "mint", "file_only_ordinary", "--space", space, "--identity", ordinarySource, "--out", ordinaryOut, "--json");
+    const ordinaryCode = await ordinary.exited;
+    const ordinaryEnvelope = ordinaryCode === 0 ? JSON.parse(ordinary.output().split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as { result?: { grants?: { read?: string[]; post?: string[] } } } : {};
+    const ordinaryClaims = ordinaryCode === 0 ? credsClaims(readFileSync(ordinaryOut, "utf8")) : undefined;
+    const ordinaryActor = ordinaryClaims?.sub ?? "missing";
+    check("file-only identity carry keeps ordinary grants and its receipt matches the credential rows",
+      ordinaryCode === 0 && JSON.stringify(ordinaryEnvelope.result?.grants?.read) === JSON.stringify(["general"])
+        && JSON.stringify(ordinaryEnvelope.result?.grants?.post) === JSON.stringify(["general"])
+        && ordinaryClaims?.nats?.sub?.allow?.includes(channelRoute(space, "*", "*", "general", "legacy").subject) === true
+        && ordinaryClaims.nats?.pub?.allow?.includes(channelRoute(space, DEV_OWNER, ordinaryActor, "general", "legacy").subject) === true,
+      ordinary.output());
     await setMode(false, 7);
   }
 
