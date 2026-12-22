@@ -558,7 +558,7 @@ try {
   check("workspace agent grants decode the exact read and post subject rows",
     agentRows?.sub?.allow?.includes(`cotal.${space}.chat.*.*.general`) === true && agentRows.sub.allow.includes(`cotal.${space}.chat.*.*.team.>`) &&
       agentRows.pub?.allow?.includes(`cotal.${space}.chat.local.${agentId.id}.general`) === true &&
-      JSON.stringify(decodedGrants) === JSON.stringify({ read: ["general", "team.>"], post: ["general"], role: null }), decodedGrants);
+      JSON.stringify(decodedGrants) === JSON.stringify({ read: ["general", "team.>"], post: ["general"], role: null, hasPluginRow: false }), decodedGrants);
   const asAgent = await run(["whoami", "--creds", agentFile, "--json"]);
   const agentResult = asAgent.envelope?.result;
   check("whoami --creds reports an agent credential's space, profile, principal, lifecycle and channel grants",

@@ -1,5 +1,21 @@
 # @cotal-ai/auth
 
+## 0.220.0
+
+### Minor Changes
+
+- 49f2d19: Connections are refused if a plugin channel setting changes during admission. A retry under an accepted connection name is admitted without listing authority when its recorded generation no longer matches. A connection name with no accepted row receives a new listing generation.
+
+### Patch Changes
+
+- Updated dependencies [1f37847]
+- Updated dependencies [57572ef]
+- Updated dependencies [52c5bf2]
+- Updated dependencies [4fd3bac]
+  - @cotal-ai/workspace@0.220.0
+  - @cotal-ai/core@0.220.0
+  - @cotal-ai/lang@0.220.0
+
 ## 0.219.1
 
 ### Patch Changes

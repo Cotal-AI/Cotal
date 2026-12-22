@@ -75,7 +75,8 @@ export function managerResultError(op: string, error: unknown, log: (message: st
   if (op !== "agent-stop" && op !== "agent-terminal") return managerUnavailable(op, cause);
   const failure = isConnectRefusal(error) ? error.failure() : error;
   if (!isCommandFailure(failure)) return managerUnavailable(op, cause);
-  return { code: failure.code, message: clean(failure.message), ...(failure.remedy ? { remedy: clean(failure.remedy) } : {}) };
+  return { code: failure.code, message: clean(failure.message), ...(failure.remedy ? { remedy: clean(failure.remedy) } : {}),
+    ...(failure.native?.code === "SPACE_ACCESS_UNCONFIRMED" ? { native: { code: failure.native.code } } : {}) };
 }
 
 function managerUnavailable(op: string, cause: string) {
