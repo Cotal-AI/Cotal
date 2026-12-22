@@ -106,7 +106,7 @@ export class AgentSupervision {
       return { ok: false, error: (e as Error).message };
     }
     if (this.config.userAuth && instance !== undefined && this.config.managerInstanceId !== undefined && instance !== this.config.managerInstanceId)
-      return { ok: false, error: `The requested manager instance differs from this credential's instance authority. This seat can only start helpers on its launching Manager (${this.config.managerInstanceId}). For another computer, select it in Cotal Cloud or use the CLI on the target computer.` };
+      return { ok: false, error: `The requested manager instance differs from this credential's instance authority. This seat can only start helpers on its ${this.config.turnRelay === false ? "" : "launching "}Manager (${this.config.managerInstanceId}). For another computer, select it in Cotal Cloud or use the CLI on the target computer.` };
     const args = { name, role, agent: opts?.agent, model: requested || undefined, variant: opts?.variant, launchOptions: opts?.launchOptions, cwd: opts?.cwd, prompt: opts?.prompt, events: opts?.events, runtime: opts?.runtime, join: opts?.join, persona: opts?.persona, callerAcl: { allowSubscribe: this.config.allowSubscribe, allowPublish: this.config.allowPublish }, once: opts?.once };
     // P2 item 2 (2b): spawn is an ACTION — follow the acceptance to the terminal so cotal_spawn
     // stays synchronous (the MCP reply carries the live outcome, not the pre-launch acceptance).
@@ -295,7 +295,7 @@ export class AgentSupervision {
       return { error: { ok: false, error: (e as Error).message } };
     }
     if (this.config.userAuth && this.config.managerInstanceId !== undefined && instanceId !== this.config.managerInstanceId)
-      return { error: { ok: false, error: `The requested manager instance differs from this credential's instance authority. This seat can only use its launching Manager (${this.config.managerInstanceId}) for this operation. Omit instance to use that Manager.` } };
+      return { error: { ok: false, error: `The requested manager instance differs from this credential's instance authority. This seat can only use its ${this.config.turnRelay === false ? "" : "launching "}Manager (${this.config.managerInstanceId}) for this operation. Omit instance to use that Manager.` } };
     return { instanceId };
   }
 

@@ -686,7 +686,12 @@ export function cotalToolSpecs(
         const presence = presenceLiveness(agent, read);
         const preface = presence.live ? "" : `Presence view is NOT LIVE in ${JSON.stringify(config.space)}: ${presence.detail}.\n\n`;
         const roster = read.roster;
-        if (!roster.length) return ok(`${preface}No one is present in "${config.space}" yet.`);
+        // Placement comes from the config, so it holds with no presence row. A conversation's
+        // connection (`turnRelay: false`) has no launching Manager.
+        const placement = config.turnRelay !== false && config.userAuth && config.managerInstanceId && canSpawn
+          ? `\nThis roster shows presence. For this seat, cotal_spawn can only use the launching Manager (${config.managerInstanceId}).`
+          : "";
+        if (!roster.length) return ok(`${preface}No one is present in "${config.space}" yet.${placement}`);
         // A name two other peers share is not an address, so those rows carry the instance id.
         // The session's own row is not one of them: a DM to its name reaches the other peer.
         const shared = sharedNameIds(roster, { selfId: agent.id });
@@ -719,9 +724,6 @@ export function cotalToolSpecs(
           const activity = p.activity ? `: ${presenceText(p.activity)}${age.activitySince === undefined ? "" : ` (set ${formatAge(age.activitySince)} ago)`}` : "";
           return `${statusGlyph(p.status)} ${who} — ${progress}${activity}${attn}${me}${mutedHint}${id}${rosterDescription(p.card.description)}`;
         });
-        const placement = config.userAuth && config.managerInstanceId && canSpawn
-          ? `\nThis roster shows presence. For this seat, cotal_spawn can only use the launching Manager (${config.managerInstanceId}).`
-          : "";
         return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}${placement}`);
       },
     },
