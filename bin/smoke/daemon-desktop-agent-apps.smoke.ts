@@ -385,12 +385,12 @@ async function signInCancelAfterTimeLimit() {
   const login = join(dir, "login");
   writeFileSync(login, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
   const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
-  // The time limit first; the run settles at the login's exit without waiting for the grandchild, before the abort at 400 ms.
+  // The time limit first; the run waits for the grandchild's close or the grace, so it is still pending at the abort at 400 ms.
   const late = new AbortController();
   let closed = false;
   const first = runChild(login, [], { env, timeoutMs: 200, signal: late.signal }).finally(() => { closed = true; });
   await delay(400);
-  const settledBeforeAbort = closed;
+  const pendingAtAbort = !closed;
   late.abort();
   const timed = await first;
   // The control: the abort first, with a time limit far off.
@@ -400,9 +400,9 @@ async function signInCancelAfterTimeLimit() {
   early.abort();
   const control = await second;
   rmSync(dir, { recursive: true, force: true });
-  console.log(`  COUNT sign_in_cancel_after_timeout timed_out=${timed.timedOut ? 1 : 0} cancelled=${timed.cancelled ? 1 : 0} settled_before_abort=${settledBeforeAbort ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
-  check(settledBeforeAbort && timed.timedOut && !timed.cancelled && !control.timedOut && control.cancelled === true,
-    `C8: ${JSON.stringify({ settledBeforeAbort, timed: { timedOut: timed.timedOut, cancelled: timed.cancelled }, control: { timedOut: control.timedOut, cancelled: control.cancelled } })}`);
+  console.log(`  COUNT sign_in_cancel_after_timeout timed_out=${timed.timedOut ? 1 : 0} cancelled=${timed.cancelled ? 1 : 0} pending_at_abort=${pendingAtAbort ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+  check(pendingAtAbort && timed.timedOut && !timed.cancelled && !control.timedOut && control.cancelled === true,
+    `C8: ${JSON.stringify({ pendingAtAbort, timed: { timedOut: timed.timedOut, cancelled: timed.cancelled }, control: { timedOut: control.timedOut, cancelled: control.cancelled } })}`);
 }
 
 /** C9 and C10 in the header: the shipped run() keeps the login's own exit as the first thing that stopped it. The stand-in
@@ -441,12 +441,12 @@ async function ownExitFirst() {
     let closed = false;
     const ran = runChild(login, [], { env: env(0), timeoutMs: 200 }).finally(() => { closed = true; });
     await delay(400);
-    const settledBeforeHolder = closed;
+    const pendingAtCheck = !closed;
     const own = await ran;
     const control = await runChild(looping, [], { env: env(0), timeoutMs: 200 });
-    console.log(`  COUNT own_exit_before_time_limit code=${own.code} timed_out=${own.timedOut ? 1 : 0} settled_before_holder=${settledBeforeHolder ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
-    check(own.code === 0 && !own.timedOut && settledBeforeHolder && control.timedOut,
-      `C10: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, settledBeforeHolder, control: { timedOut: control.timedOut } })}`);
+    console.log(`  COUNT own_exit_before_time_limit code=${own.code} timed_out=${own.timedOut ? 1 : 0} pending_at_check=${pendingAtCheck ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && pendingAtCheck && control.timedOut,
+      `C10: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, pendingAtCheck, control: { timedOut: control.timedOut } })}`);
   }
   rmSync(dir, { recursive: true, force: true });
 }
@@ -492,7 +492,8 @@ async function stopAfterOwnExit() {
     const aborted = Date.now();
     abort.abort();
     const own = await ran;
-    const settledAfterAbort = Date.now() - aborted < 500 && !finished("n2.done");
+    const sinceAbort = Date.now() - aborted;
+    const settledOneSecondAfterAbort = sinceAbort >= 900 && sinceAbort < 2_000 && !finished("n2.done");
     await waitFor(() => finished("n2.done"), "N2's holder");
     const early = new AbortController();
     const second = runChild(login("n2c", groupHolder("n2c.done"), true), [], { env, timeoutMs: 60_000, signal: early.signal });
@@ -500,9 +501,9 @@ async function stopAfterOwnExit() {
     early.abort();
     const control = await second;
     await delay(3_000);
-    console.log(`  COUNT own_exit_cancel_spares_group code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} settled_after_abort=${settledAfterAbort ? 1 : 0} holder_finished=${finished("n2.done") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_holder_finished=${finished("n2c.done") ? 1 : 0}`);
-    check(own.code === 0 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && settledAfterAbort && finished("n2.done") && control.cancelled === true && !finished("n2c.done"),
-      `N2: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, settledAfterAbort, control: { cancelled: control.cancelled } })}`);
+    console.log(`  COUNT own_exit_cancel_spares_group code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} settled_one_second_after_abort=${settledOneSecondAfterAbort ? 1 : 0} holder_finished=${finished("n2.done") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_holder_finished=${finished("n2c.done") ? 1 : 0}`);
+    check(own.code === 0 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && settledOneSecondAfterAbort && finished("n2.done") && control.cancelled === true && !finished("n2c.done"),
+      `N2: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, sinceAbort, control: { cancelled: control.cancelled } })}`);
   }
   // N3: a holder in its own session no longer keeps the run waiting past the limit; one that closes first settles on its close.
   {
@@ -514,7 +515,7 @@ async function stopAfterOwnExit() {
     const pendingBeforeLimit = !closed;
     const own = await ran;
     const elapsed = Date.now() - started;
-    const settledWithin = elapsed >= 300 && elapsed < 1_500;
+    const settledOneSecondAfterLimit = elapsed >= 1_000 && elapsed < 2_500;
     const holderStarted = existsSync(holderPid);
     const controlStarted = Date.now();
     const control = await runChild(login("n3c", `${setsid} sh -c 'sleep 1'`, false), [], { env, timeoutMs: 5_000 });
@@ -522,8 +523,8 @@ async function stopAfterOwnExit() {
     const controlSettledOnClose = controlElapsed >= 900 && controlElapsed < 3_000;
     // The holder leads its own session and group, so its pid names the group, and its sleep goes with it.
     if (holderStarted) { try { process.kill(-Number(readFileSync(holderPid, "utf8")), "SIGKILL"); } catch { /* already ended */ } }
-    console.log(`  COUNT own_exit_session_holder code=${own.code} timed_out=${own.timedOut ? 1 : 0} holder_started=${holderStarted ? 1 : 0} pending_before_limit=${pendingBeforeLimit ? 1 : 0} settled_within=${settledWithin ? 1 : 0} control_settled_on_close=${controlSettledOnClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
-    check(own.code === 0 && !own.timedOut && holderStarted && pendingBeforeLimit && settledWithin && controlSettledOnClose && control.code === 0 && !control.timedOut,
+    console.log(`  COUNT own_exit_session_holder code=${own.code} timed_out=${own.timedOut ? 1 : 0} holder_started=${holderStarted ? 1 : 0} pending_before_limit=${pendingBeforeLimit ? 1 : 0} settled_one_second_after_limit=${settledOneSecondAfterLimit ? 1 : 0} control_settled_on_close=${controlSettledOnClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && holderStarted && pendingBeforeLimit && settledOneSecondAfterLimit && controlSettledOnClose && control.code === 0 && !control.timedOut,
       `N3: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, holderStarted, pendingBeforeLimit, elapsed, controlElapsed, control: { code: control.code, timedOut: control.timedOut } })}`);
   }
   rmSync(dir, { recursive: true, force: true });
@@ -731,6 +732,26 @@ async function stopDecidedWhenItComes() {
     console.log(`  COUNT ${fields}`);
     console.log(`  note: R6 settle times, not predicted: run with the kill ${own.settledMs} ms, control ${control.settledMs} ms`);
     check(!own.holderExitedAtSettle && own.result.timedOut && own.result.code === null && control.holderExitedAtSettle && control.result.code === 0, `R6: ${fields}`);
+  }
+  // G1: with no holder, a kill settles on the output's close and keeps the last line; with a session holder, one second after
+  // the exit, the holder still running.
+  {
+    const started = Date.now();
+    const own = await runChild(login("g1", "true", "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 });
+    const ownMs = Date.now() - started;
+    const exited = file("g1c.exited");
+    let reapedAt = 0, settledAt = 0, holderRunningAtSettle = false;
+    const controlRun = runChild(login("g1c", `${setsid} sh -c 'trap "touch \\"${exited}\\"" EXIT; sleep 5'`, "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 })
+      .then(ran => { settledAt = Date.now(); holderRunningAtSettle = !existsSync(exited); return ran; });
+    await waitFor(() => existsSync(file("g1c.pid")), "G1's control login pid");
+    await waitFor(() => reaped("g1c"), "G1's control login to be reaped");
+    reapedAt = Date.now();
+    const control = await controlRun;
+    const afterExit = settledAt - reapedAt;
+    const fields = `grace_only_when_held settled_under_grace=${ownMs < 1_000 ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} code=${own.code} last_in_tail=${own.tail.includes("last line") ? 1 : 0} control_settled_after_grace=${afterExit >= 1_000 && afterExit < 2_000 ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_holder_running_at_settle=${holderRunningAtSettle ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    console.log(`  note: G1 times, not predicted: run with no holder ${ownMs} ms; control settled ${afterExit} ms after its login was seen reaped`);
+    check(ownMs < 1_000 && own.timedOut && own.code === null && own.tail.includes("last line") && afterExit >= 1_000 && afterExit < 2_000 && control.timedOut && holderRunningAtSettle, `G1: ${fields}`);
   }
   rmSync(dir, { recursive: true, force: true });
 }
