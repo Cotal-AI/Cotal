@@ -29,13 +29,13 @@ import { decode } from "@nats-io/jwt";
 import { createUser } from "@nats-io/nkeys";
 import {
   contractDigest, createEndpointStreams, createSpaceAuth, endpointRegistrationBarrier, epAuthBucket, isReachable,
-  acceptedReadGrant, listingAcceptedToken, readAcceptedRow, registerServiceInstance, serverConfig, serviceEndpointActor,
+  acceptedReadGrant, connectionAcceptedToken, listingAcceptedToken, readAcceptedRow, registerServiceInstance, serverConfig, serviceEndpointActor,
   standaloneConnectOpts, mintLifecycleUid,
   type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import {
   calloutPermissions, createCalloutAuth, createUserTokenIssuer, deriveOwnerToken, generateSigningKey,
-  grantManagedActor, ledgerAclResolver, newActorToken, openAuthAuthorityPlane, startAuthCallout,
+  grantActor, grantManagedActor, ledgerAclResolver, newActorToken, openAuthAuthorityPlane, startAuthCallout,
 } from "../src/index.js";
 import { credRowKey, markLedgerRowRevoked } from "../src/credential-ledger.js";
 import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
@@ -123,7 +123,7 @@ try {
     authAccount: { pub: callout.account.pub, signingSeed: callout.account.signingSeed },
     dataAccount, space, token: { key: issuer.localKeySet(), issuer: ISS },
     authorizeActor: plane.authorizeConnect,
-    permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), plane.authorizeManagerCaller, plane.verifySession,
+    permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), async () => {}, plane.verifySession,
       plane.issueUserCaller, plane.resolveEndpointCaller, plane.issueListing, plane.resolvePluginChannelState),
     log: (line: string) => { logs.push(line); },
   };
@@ -307,14 +307,37 @@ try {
       retry, retriedAccepted: retriedAccepted instanceof Error ? retriedAccepted.message : retriedAccepted,
       hasAcceptedRead: retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) });
 
+  await setRouting(2, false);
+  const callerRow = grantActor(dir, { owner: OWNER, actor: "mint_caller", scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"] });
+  const callerCredid = await plane.mintConnectCredential({ owner: OWNER, actor: "mint_caller", lifecycleUid: callerRow.lifecycleUid! });
+  const callerBearer = await issuer.issue({ owner: OWNER, space, actor: "mint_caller", scope: ["spawn"], view: "manager-caller",
+    managerInstanceId: "m".repeat(32), lifecycleUid: callerRow.lifecycleUid, credentialId: callerCredid });
+  const callerConnId = `caller${mintLifecycleUid()}`, callerAcceptedToken = connectionAcceptedToken(callerConnId);
+  userTransition = () => setRouting(2, true);
+  const callerFlipped = await attemptMint(callerBearer, callerConnId);
+  const refusedCallerAccepted = await readAcceptedRow(setup.nc, space, callerAcceptedToken).then(row => row, (error: unknown) => error);
+  userTransition = undefined;
+  const callerRetry = await attemptMint(callerBearer, callerConnId);
+  const callerRetryJwt = callerRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as { nats?: { pub?: { allow?: string[] } } } : undefined;
+  const retriedCallerAccepted = await readAcceptedRow(setup.nc, space, callerAcceptedToken).then(row => row, (error: unknown) => error);
+  console.log(`  C2 issued caller accepted row after refusal: ${refusedCallerAccepted instanceof Error ? "absent" : "present"}; same-connId retry: ${callerRetry.status}; full issued caller: ${callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)) === true}`);
+  check("C2 issued manager-caller retry: the refusal leaves no accepted row, then the same-connId retry is admitted with its complete post-transition issued generation",
+    callerFlipped.status === "denied" && callerFlipped.handedOut === 0 && refusedCallerAccepted instanceof Error
+      && callerRetry.status === "connected" && callerRetry.handedOut === 1 && !(retriedCallerAccepted instanceof Error)
+      && callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)) === true,
+    { callerFlipped, refusedCallerAccepted: refusedCallerAccepted instanceof Error ? refusedCallerAccepted.message : refusedCallerAccepted,
+      callerRetry, retriedCallerAccepted: retriedCallerAccepted instanceof Error ? retriedCallerAccepted.message : retriedCallerAccepted,
+      hasAcceptedRead: callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)) });
+
   const serviceBearer = () => issuer.issueServiceAccess({ witness: serviceWitness, expiresAt: Math.floor(Date.now() / 1000) + 45 });
-  serviceTransition = () => setRouting(3, true); assignmentReads = 0;
+  await setRouting(3, false);
+  serviceTransition = () => setRouting(4, true); assignmentReads = 0;
   const serviceEpoch = await attemptMint(await serviceBearer());
   check("C3 service arm, epoch raised: the connect is refused after writing one unreleased issuance row, and names the changed state",
     serviceEpoch.status === "denied" && serviceEpoch.handedOut === 0 && serviceEpoch.rows.length === 1 && serviceEpoch.reason.includes(ROUTING_CHANGED), serviceEpoch);
   await control("C3 service arm, epoch raised", await serviceBearer());
-  await setRouting(4, true);
-  serviceTransition = () => setRouting(4, false); assignmentReads = 0;
+  await setRouting(5, true);
+  serviceTransition = () => setRouting(5, false); assignmentReads = 0;
   const serviceEnabled = await attemptMint(await serviceBearer());
   check("C3 service arm, enabled flipped: the connect is refused after writing one unreleased issuance row, and names the changed state",
     serviceEnabled.status === "denied" && serviceEnabled.handedOut === 0 && serviceEnabled.rows.length === 1 && serviceEnabled.reason.includes(ROUTING_CHANGED), serviceEnabled);
@@ -326,8 +349,8 @@ try {
     readFailed.status === "denied" && readFailed.handedOut === 0 && readFailed.rows.length === 1 && readFailed.reason.includes(ROUTING_READ_FAILED), readFailed);
   await setRouting(6, false);
   await control("C4 failed second read", mintRaceBearer);
-  check("C5 every refused connect handed its caller no credential and all ten connects were counted",
-    totals.admitted === 5 && totals.refused === 5 && totals.handedOut === 5, totals);
+  check("C5 every refused connect handed its caller no credential and all twelve connects were counted",
+    totals.admitted === 6 && totals.refused === 6 && totals.handedOut === 6, totals);
   console.log(JSON.stringify({ mintCheck: totals }));
   hook = undefined; userTransition = undefined; serviceTransition = undefined;
   // ---- N4: refused write and foreign-uid collision both deny ----

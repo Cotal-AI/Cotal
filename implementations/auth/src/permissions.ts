@@ -23,6 +23,7 @@ export const SESSION_EXP = "__cotalSessionExp";
 export const ENDPOINT_CALLER_EXP = "__cotalEndpointCallerExp";
 export const ENDPOINT_CALLER_RECHECK = "__cotalEndpointCallerRecheck";
 export const PLUGIN_CHANNEL_RECHECK = "__cotalPluginChannelRecheck";
+export const PERMISSION_FINALIZE = "__cotalPermissionFinalize";
 export type EndpointCallerResolver = (t: ValidatedUserToken) => Promise<{ capabilities: NonNullable<MintOpts["endpointCapabilities"]>; expiresAt?: number; recheck?: () => Promise<void> }>;
 type PluginChannelState = PluginChannelSpaceSnapshot["state"];
 
@@ -40,12 +41,14 @@ function pluginChannelRecheck(resolve: (space: string) => Promise<PluginChannelS
 /** The callout's issuing seam for an eligible user's `manager-caller` view (SPEC 13.15). `mint`
  *  builds the view's permission set for the given `issued` pair, so the evidence is the set that is signed.
  *  Issues a fresh generation, or renews the generation the connection's accepted row already names. */
+export type DeferredPermissions = { permissions: Record<string, unknown>; finalize(release: boolean): Promise<void> };
 export type UserCallerIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
   grantOccurrence?: ParentAdmissionEvidence;
+  defer?: boolean;
   mint: (issued: IssuedBinding) => Record<string, unknown>;
-}) => Promise<Record<string, unknown>>;
+}) => Promise<Record<string, unknown> | DeferredPermissions>;
 
 /** The callout's listing seam (SPEC 13.15, "Listing issuance").
  *  `mint` builds the view's set with or without the binding, so
@@ -54,8 +57,21 @@ export type ListingIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
   seeActivation: SeeActivation;
+  defer?: boolean;
   mint: (listing?: ListingBinding) => Record<string, unknown>;
-}) => Promise<Record<string, unknown>>;
+}) => Promise<Record<string, unknown> | DeferredPermissions>;
+
+function deferred(answer: Record<string, unknown> | DeferredPermissions): DeferredPermissions {
+  return "permissions" in answer && "finalize" in answer
+    ? answer as DeferredPermissions
+    : { permissions: answer, finalize: async () => {} };
+}
+
+async function routedPermissions(resolvePluginChannelState: (space: string) => Promise<PluginChannelState>,
+  project: (enabled: boolean) => Record<string, unknown> | Promise<Record<string, unknown>>, space: string): Promise<Record<string, unknown>> {
+  const observed = await resolvePluginChannelState(space);
+  return { ...(await project(observed.enabled)), [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck(resolvePluginChannelState, space, observed) };
+}
 
 /** The per-agent channel/role ACL a user-mode grant needs — resolved SERVER-SIDE (the spawn ledger /
  *  persona registry, keyed by the authenticated principal), because the user token carries the identity
@@ -137,8 +153,7 @@ export function calloutPermissions(
   resolvePluginChannelState?: (space: string) => Promise<PluginChannelState>,
 ): (t: ValidatedUserToken, connId: string, readerId: string) => Record<string, unknown> | Promise<Record<string, unknown>> {
   const project = (t: ValidatedUserToken, connId: string, readerId: string, pluginChannelsEnabled = false, resolved?: ResolvedAcl): Record<string, unknown> | Promise<Record<string, unknown>> => {
-    const seeActivation: SeeActivation = "not-activated";
-    const permissionsFor: typeof corePermissionsFor = (profile, space, principal, opts) =>
+    const seeActivation: SeeActivation = "not-activated", permissionsFor: typeof corePermissionsFor = (profile, space, principal, opts) =>
       corePermissionsFor(profile, space, principal, pluginChannelsEnabled ? { ...opts, pluginChannelsEnabled } : opts);
     if (t.act.view === "service-endpoint")
       throw new Error("callout permissions: service-endpoint requires native service authorization; ordinary actor profiles refuse it");
@@ -208,8 +223,10 @@ export function calloutPermissions(
       if (t.act.view === "transfer-writer")
         return permissionsFor("transfer-writer", t.space, principal, { transferWriter: t.act.transferWriter! });
       if (t.act.view === "channel-purger" && issueListing)
-        return issueListing({ t, connId, seeActivation: "not-activated", mint: listing => permissionsFor("channel-purger", t.space,
-          { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) });
+        return issueListing({ t, connId, seeActivation: "not-activated", defer: true, mint: listing => permissionsFor("channel-purger", t.space,
+          { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) }).then(deferred).then(prepared => ({
+          ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize,
+        }));
       // #4189: the own-DM reader. Its rows name the lifecycle-keyed `dm_` durable of the CURRENT
       // row, which the equality check above already proved is the bearer's lifecycle.
       if (t.act.view === "dm-reader")
@@ -230,9 +247,13 @@ export function calloutPermissions(
         // and the fresh direct-parent grant. The mint still uses only signed act.scope.
         return authorizeManagerCaller(t.owner, instanceId).then(() =>
           (acl.kind === "interactive" || (acl.kind === "managed-agent" && current.has("run") && acl.parentHasRun === true))
-            && issueUserCaller ? issueUserCaller({ t, connId,
-              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) })
-            : issueListing ? issueListing({ t, connId, seeActivation: "not-activated", mint: (listing) => mint(listing ? { listing } : {}) }) : mint());
+            && issueUserCaller ? issueUserCaller({ t, connId, defer: true,
+              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) }).then(deferred).then(prepared => ({
+                ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize,
+              }))
+            : issueListing ? issueListing({ t, connId, seeActivation: "not-activated", defer: true, mint: (listing) => mint(listing ? { listing } : {}) }).then(deferred).then(prepared => ({
+              ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize,
+            })) : mint());
       }
       const viewPrincipal = { ...principal, lifecycleUid: t.act.lifecycleUid };
       if (t.act.view === "deployer")
@@ -257,8 +278,11 @@ export function calloutPermissions(
     );
     // The listing generation is decided on the complete set this connection is minted, endpoint
     // caller rights included, so its evidence is that set.
-    const issue = (endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>) =>
-      issueListing ? issueListing({ t, connId, seeActivation, mint: (listing) => mint(endpointCapabilities, listing) }) : mint(endpointCapabilities);
+    const issue = async (endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>) => {
+      if (!issueListing) return mint(endpointCapabilities);
+      const prepared = deferred(await issueListing({ t, connId, seeActivation, defer: true, mint: (listing) => mint(endpointCapabilities, listing) }));
+      return { ...prepared.permissions, [PERMISSION_FINALIZE]: prepared.finalize };
+    };
     if (!resolveEndpointCaller) return issue();
     return resolveEndpointCaller(t).then(async ({ capabilities, expiresAt, recheck }) => ({
       ...(await issue(capabilities)), ...(expiresAt === undefined ? {} : { [ENDPOINT_CALLER_EXP]: expiresAt }),
@@ -266,12 +290,7 @@ export function calloutPermissions(
     }));
   };
   return resolvePluginChannelState
-    ? async (t, connId, readerId) => {
-      const observed = await resolvePluginChannelState(t.space);
-      return {
-        ...(await project(t, connId, readerId, observed.enabled)),
-        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck(resolvePluginChannelState, t.space, observed),
-      };
-    }
+    ? (t, connId, readerId) => routedPermissions(resolvePluginChannelState,
+      enabled => project(t, connId, readerId, enabled), t.space)
     : (t, connId, readerId) => project(t, connId, readerId);
 }

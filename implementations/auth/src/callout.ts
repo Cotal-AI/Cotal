@@ -37,7 +37,7 @@ import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, MANAGER_START_PA
 import type { JWTVerifyGetKey, CryptoKey } from "jose";
 import { expiredBearerPrincipal, validateUserToken, type ValidatedUserToken } from "./token.js";
 import { ConnectLimiter, ConnectRateLimited } from "./connect-limit.js";
-import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
+import { SESSION_EXP, ENDPOINT_CALLER_EXP, ENDPOINT_CALLER_RECHECK, PERMISSION_FINALIZE, PLUGIN_CHANNEL_RECHECK } from "./permissions.js";
 import type { NativeIssuanceRecorder } from "./native-issuance.js";
 import { assertNativeServiceCalloutAuthority, issueNativeServiceCallout, type NativeServiceCalloutAuthority } from "./native-service-callout.js";
 import type { ServiceKeys } from "./store.js";
@@ -226,6 +226,25 @@ export interface CalloutMsg {
   data: Uint8Array;
   headers?: { get(key: string): string | undefined };
   respond(data: Uint8Array): unknown;
+}
+
+class PermissionFinalizer {
+  private value: unknown;
+  set(value: unknown): void { this.value = value; }
+  async release(): Promise<void> {
+    const finalize = this.value;
+    this.value = undefined;
+    if (finalize === undefined) return;
+    if (typeof finalize !== "function") throw new Error("callout: invalid permission finalizer");
+    await finalize(true);
+  }
+  async abort(error: unknown): Promise<unknown> {
+    const finalize = this.value;
+    this.value = undefined;
+    if (typeof finalize !== "function") return error;
+    try { await finalize(false); return error; }
+    catch (cleanup) { return new AggregateError([error, cleanup], "callout permission preparation failed and its abort did not finish"); }
+  }
 }
 
 /** Hooks for distinct connections may run concurrently. Each connection still awaits its own
@@ -493,7 +512,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
 
   // ---- validate the bearer; failures are authenticated denials (signed error response) ----
   async function work(c: Callout): Promise<void> {
-    const { req } = c;
+    const { req } = c, preparedPermissions = new PermissionFinalizer();
     try {
       const bearer = req.connect_opts?.auth_token;
       let validated: ValidatedUserToken;
@@ -549,8 +568,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       // signed deny.
       const readerId = calloutReaderId(req.server_id.id, req.client_info?.id as number);
       const { [SESSION_EXP]: sessionExp, [ENDPOINT_CALLER_EXP]: endpointExp, [ENDPOINT_CALLER_RECHECK]: endpointRecheck,
-        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, ...perms } =
+        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, [PERMISSION_FINALIZE]: permissionFinalize, ...perms } =
         await step(c, "policy", () => opts.permissionsFor(validated, connId, readerId));
+      preparedPermissions.set(permissionFinalize);
       // #2312: a session-caller connection carries EXACTLY the static arm's expiry, the grant's,
       // and only when the permission builder vouched for it from the live session row.
       const exp = validated.act.view === "session-caller" ? sessionExp : endpointExp === undefined ? validated.exp : Math.min(validated.exp, endpointExp as number);
@@ -589,8 +609,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       const sealed = await step(c, "sign", () => seal(c, { jwt: userJwt }));
       if (exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: authority expired before response release");
       opts.beforeRelease?.();
+      await step(c, "policy", () => preparedPermissions.release());
       send(c, sealed, "minted", "", () => opts.onMint?.({ jwt: userJwt, principal: key, exp }));
-    } catch (e) {
+    } catch (caught) { const e = await preparedPermissions.abort(caught);
       if (e === ANSWERED || c.answered) return;
       const { reason, replied } = denialOf(e);
       try {
