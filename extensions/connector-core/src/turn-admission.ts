@@ -12,7 +12,7 @@
  * turn is no longer held, so a release always finds the turn it names.
  */
 import {
-  ADMISSION_LEDGER_MAX, EpEnvelopeError, TURN_HELD_MS, TURN_NOT_RELEASED, admissionKey, attachCancel, attemptReadable,
+  ADMISSION_LEDGER_MAX, EpEnvelopeError, TURN_HELD_MS, TURN_NOT_RELEASED, turnAdmissionKey, attachCancel, attemptReadable,
   type AdmissionAnswer, type AdmissionEntry, type AdmissionFrame, type AdmissionIdentity, type AdmittedTurn, type ArtifactsCaller,
   type CommandState, type EpErrorCode,
 } from "@cotal-ai/core";
@@ -107,7 +107,7 @@ export function createSeatAdmission(o: SeatAdmissionOptions): SeatAdmission {
   }
 
   function admit(identity: AdmissionIdentity, turn: AdmittedTurn): AdmissionAnswer {
-    const key = admissionKey(identity);
+    const key = turnAdmissionKey(identity);
     const known = ledger.get(key);
     if (known) return answer(known.entry);
     if (ledger.size >= ADMISSION_LEDGER_MAX)
@@ -155,7 +155,7 @@ export function createSeatAdmission(o: SeatAdmissionOptions): SeatAdmission {
   }
 
   function release(identity: AdmissionIdentity): Promise<AdmissionAnswer> {
-    const l = ledger.get(admissionKey(identity));
+    const l = ledger.get(turnAdmissionKey(identity));
     if (!l) return Promise.resolve(answer("none"));
     if (l.entry.state !== "held") return Promise.resolve(answer(l.entry));
     const id = l.entry.id;
@@ -164,7 +164,7 @@ export function createSeatAdmission(o: SeatAdmissionOptions): SeatAdmission {
   }
 
   function settled(identity: AdmissionIdentity): AdmissionAnswer {
-    const key = admissionKey(identity);
+    const key = turnAdmissionKey(identity);
     const l = ledger.get(key);
     if (!l) return answer("none");
     if (l.entry.state === "held") l.settled = true;
@@ -177,7 +177,7 @@ export function createSeatAdmission(o: SeatAdmissionOptions): SeatAdmission {
       switch (frame.op) {
         case "admit": return admit(frame.identity, frame.turn);
         case "release": return release(frame.identity);
-        case "ask": return answer(ledger.get(admissionKey(frame.identity))?.entry ?? "none");
+        case "ask": return answer(ledger.get(turnAdmissionKey(frame.identity))?.entry ?? "none");
         case "settled": return settled(frame.identity);
         default: return error("unimplemented", `this seat does not know the admission frame ${JSON.stringify((frame as { op?: unknown }).op)}`);
       }

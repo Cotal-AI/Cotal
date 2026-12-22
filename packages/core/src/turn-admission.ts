@@ -45,7 +45,7 @@ export interface AdmissionIdentity {
 
 /** The ledger key of an operation. Owner, actor, lifecycle and `requestId` all take part, so two
  *  lifecycles of one principal that pick the same `requestId` never share an entry. */
-export function admissionKey(identity: AdmissionIdentity): string {
+export function turnAdmissionKey(identity: AdmissionIdentity): string {
   const { caller, requestId } = identity;
   return JSON.stringify([caller.owner, caller.actor, caller.lifecycleUid, requestId]);
 }
