@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { accountFromCreds, credsClaims, credsRenewalDelayMs, DEFAULT_SERVER, divergentSecretStoreNotice, EpEnvelopeError, inspectCredHealth, mintCreds, parseDaemonStoreAnswer, parseSecretStoreIdentity, rejectionText, REMOTE_MANAGER_IDENTITY_NAMES, requestSafeReconnect, sameSecretStoreIdentity, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, type ControlReply, type CredHealth, type DaemonStoreAnswer, type DeliveryLeaseInfo, type EpServeHandle, type SecretStoreIdentity } from "@cotal-ai/core";
+import { accountFromCreds, credsClaims, credsRenewalDelayMs, DEFAULT_SERVER, divergentSecretStoreNotice, EpEnvelopeError, inspectCredHealth, mintCreds, parseDaemonStoreAnswer, parseSecretStoreIdentity, rejectionText, REMOTE_MANAGER_IDENTITY_NAMES, ReconnectBusyError, requestSafeReconnect, sameSecretStoreIdentity, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, type ControlReply, type CredHealth, type DaemonStoreAnswer, type DeliveryLeaseInfo, type EpServeHandle, type SecretStoreIdentity } from "@cotal-ai/core";
 import { agentSecretKeyForFile, DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, getSpaceAuth, MEMBERSHIP_RW_CREDS_KIND, readDaemonEndpointInstanceId, remintDaemonCreds, renewDaemonEndpoint, spaceMaterialKey, SYSTEM_CREDS_FILES, writeRenewalRecord, type RemintResult, type RenewalRecord } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { credsAuthenticator, RequestError, type NatsConnection } from "@nats-io/transport-node";
@@ -18,6 +18,15 @@ import type { ManagerParts } from "./manager-parts.js";
  * daemon's STRUCTURED per-component failure, never a client-side timeout that the catch below would
  * misrecord as "no delivery-admin responder" (a false negative while the daemon is mid-proof). */
 const DELIVERY_ADMIN_RELOAD_TIMEOUT_MS = 15_000;
+
+/** A standing connection whose renewed credential is not presented yet. */
+interface PendingCredentialPush {
+  readonly duty: string;
+  /** A try found requests in flight for its whole wait. */
+  busy?: boolean;
+  /** The last reason logged for this push. */
+  logged?: string;
+}
 
 /** Pick a `setInterval` period for {@link Manager.renewDaemonCreds} that guarantees at least one
  * tick lands inside every renewal owner's `[renewAt, exp)` window.
@@ -143,7 +152,8 @@ export class CredentialRenewal {
   private remoteStandingRetry?: ReturnType<typeof setTimeout>;
   readonly credentialPushes: Map<NatsConnection, Promise<void>> = new Map<NatsConnection, Promise<void>>();
   supervisorCredentialPush?: Promise<void>;
-  readonly pendingCredentialPushes: Set<NatsConnection> = new Set<NatsConnection>();
+  /** Connections still presenting their old credential, each with its duty and the last reason logged. */
+  readonly pendingCredentialPushes: Map<NatsConnection, PendingCredentialPush> = new Map<NatsConnection, PendingCredentialPush>();
   supervisorCredentialPushPending: boolean = false;
 
   // The Manager members these bodies use, under their Manager names. Each reads or writes through
@@ -365,7 +375,7 @@ export class CredentialRenewal {
       this.credentialPushRetry = undefined;
       if (this.leaseStopping) return;
       void Promise.all([
-        ...[...this.pendingCredentialPushes].map((nc) => this.pushRenewedCreds(nc)),
+        ...[...this.pendingCredentialPushes].map(([nc, { duty }]) => this.pushRenewedCreds(nc, duty)),
         ...(this.supervisorCredentialPushPending ? [this.pushSupervisorCreds()] : []),
       ]);
     }, 1_000);
@@ -393,23 +403,31 @@ export class CredentialRenewal {
   }
 
   /** Retain a busy transport and retry its adopted credential without replaying requests. */
-  private pushRenewedCreds(nc: NatsConnection): Promise<void> {
+  private pushRenewedCreds(nc: NatsConnection, duty: string): Promise<void> {
     const active = this.credentialPushes.get(nc);
     if (active) return active;
-    const push = this.pushRenewedCredsOnce(nc).finally(() => { this.credentialPushes.delete(nc); });
+    const push = this.pushRenewedCredsOnce(nc, duty).finally(() => { this.credentialPushes.delete(nc); });
     this.credentialPushes.set(nc, push);
     return push;
   }
 
-  private async pushRenewedCredsOnce(nc: NatsConnection): Promise<void> {
-    this.pendingCredentialPushes.add(nc);
+  /** The first try waits for a moment with no request in flight. Steady traffic never leaves one, so
+   *  a try after a busy one holds new requests, within their own timeouts, until those in flight end.
+   *  Each reason is logged once per push, not once per try. */
+  private async pushRenewedCredsOnce(nc: NatsConnection, duty: string): Promise<void> {
+    const pending = this.pendingCredentialPushes.get(nc) ?? { duty };
+    this.pendingCredentialPushes.set(nc, pending);
     try {
-      await requestSafeReconnect(nc);
+      await requestSafeReconnect(nc, undefined, { drain: pending.busy });
       this.pendingCredentialPushes.delete(nc);
+      if (pending.logged) console.error(`manager ${duty} connection now presents its renewed credential`);
     } catch (e) {
+      const reason = e instanceof ReconnectBusyError ? "busy" : rejectionText(e);
+      if (pending.logged !== reason) console.error(`! manager ${duty} credential push deferred: ${rejectionText(e)}`);
+      pending.logged = reason;
+      pending.busy ||= e instanceof ReconnectBusyError;
       if (nc.isClosed()) this.pendingCredentialPushes.delete(nc);
-      console.error(`! manager credential push deferred: ${rejectionText(e)}`);
-      if (!nc.isClosed()) this.scheduleCredentialPushRetry();
+      else this.scheduleCredentialPushRetry();
     }
   }
 
@@ -589,7 +607,7 @@ export class CredentialRenewal {
             // catch below, not here — this re-mint already re-checks the issuance gate through
             // the SAME executor a fresh registration would use, so there is no second epoch read
             // to add before re-binding after a re-dial.
-            await this.pushRenewedCreds(s.nc);
+            await this.pushRenewedCreds(s.nc, "endpoint-serve");
             this.scheduleServeRenewal(s.creds);
           }
         } catch (e) {
@@ -608,7 +626,7 @@ export class CredentialRenewal {
             const fresh = await this.withEndpointServeExecutor(({ authKv }) => this.mintAndStageGoalWriter(authKv));
             this.parts.goalWriter.goalWriterCreds = fresh;
             gw.creds = fresh;
-            await this.pushRenewedCreds(gw.nc);
+            await this.pushRenewedCreds(gw.nc, "goal-writer");
           }
         } catch (e) {
           console.error(`! goal-writer renewal: ${rejectionText(e)} - spawn-as-action stops accepting at this cred's expiry unless the manager restarts`);
@@ -629,7 +647,7 @@ export class CredentialRenewal {
             const fresh = await this.withEndpointServeExecutor(({ authKv }) => this.mintAndStageSessionLedger(authKv));
             this.parts.servePlane.sessionLedgerCreds = fresh;
             sw.creds = fresh;
-            await this.pushRenewedCreds(sw.nc);
+            await this.pushRenewedCreds(sw.nc, "session-ledger");
           }
         } catch (e) {
           console.error(`! session-ledger renewal: ${rejectionText(e)} - attach stops establishing sessions at this cred's expiry unless the manager restarts`);
@@ -694,7 +712,7 @@ export class CredentialRenewal {
       this.parts.goalWriter.goalWriterCreds, this.parts.servePlane.sessionLedgerCreds];
     if (!force && current.every((cred) => cred && inspectCredHealth(cred).state === "healthy")) {
       await Promise.all([
-        ...[...this.pendingCredentialPushes].map((nc) => this.pushRenewedCreds(nc)),
+        ...[...this.pendingCredentialPushes].map(([nc, { duty }]) => this.pushRenewedCreds(nc, duty)),
         ...(this.supervisorCredentialPushPending ? [this.pushSupervisorCreds()] : []),
       ]);
       return;
@@ -765,8 +783,8 @@ export class CredentialRenewal {
             await previous.nc.close();
           }
         })().catch((e) => console.error(`! remote manager retired serve drainage after renewal: ${rejectionText(e)}`)),
-        ...(this.parts.goalWriter.goalWriter ? [this.pushRenewedCreds(this.parts.goalWriter.goalWriter.nc)] : []),
-        ...(this.parts.servePlane.sessionLedgerConn ? [this.pushRenewedCreds(this.parts.servePlane.sessionLedgerConn.nc)] : []),
+        ...(this.parts.goalWriter.goalWriter ? [this.pushRenewedCreds(this.parts.goalWriter.goalWriter.nc, "goal-writer")] : []),
+        ...(this.parts.servePlane.sessionLedgerConn ? [this.pushRenewedCreds(this.parts.servePlane.sessionLedgerConn.nc, "session-ledger")] : []),
       ]), remoteStandingTimeLeft(deadline), "remote manager standing reconnect exceeded its 10000ms aggregate budget; adopted transports keep their native reconnect ownership");
     } catch (e) {
       if (replacement) {
