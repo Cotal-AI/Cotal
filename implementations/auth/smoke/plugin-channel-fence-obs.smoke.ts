@@ -21,7 +21,6 @@ import {
   mintMembershipObserverCreds,
   newIdentity,
   pluginChannelStream,
-  pluginChannelSubject,
   pushAccountClaim,
   serverConfig,
   setupSpaceStreams,
@@ -332,12 +331,16 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const isolated = await dial(servers, isolatedCreds, isolatedId.id);
     clients.push(isolated);
     const isolatedEvents = watchConnection(isolated), isolatedLive: string[] = [];
-    const isolatedFilter = pluginChannelSubject(space, "*", "*", channel);
-    const isolatedSubject = pluginChannelSubject(space, "local", isolatedId.id, channel);
+    const isolatedClaims = credsClaims(isolatedCreds).nats;
+    const publishRows = isolatedClaims?.pub?.allow ?? [];
+    const subscribeRows = isolatedClaims?.sub?.allow ?? [];
+    const pluginPrefix = `cotal.${space}.ext.`;
+    const isolatedSubject = publishRows.find(row => row.startsWith(`${pluginPrefix}local.${isolatedId.id}.`));
+    const isolatedFilter = subscribeRows.find(row => row.startsWith(`${pluginPrefix}*.*.`));
+    if (!isolatedSubject || !isolatedFilter) throw new Error("enabled agent credential carries no plugin publish/filter row");
     isolated.subscribe(isolatedFilter, { callback: (_error, message) => { isolatedLive.push(message.string()); } });
     await isolated.flush();
     const pluginStream = pluginChannelStream(space);
-    const publishRows = credsClaims(isolatedCreds).nats?.pub?.allow ?? [];
     const pluginApiRows = publishRows.filter(row => row.includes(`.${pluginStream}`));
     const createPrefix = `$JS.API.CONSUMER.CREATE.${pluginStream}.`;
     const createSubject = pluginApiRows.find(row => row.startsWith(createPrefix));
