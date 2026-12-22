@@ -335,6 +335,8 @@ and the refusal's Next gives the command again with `--on` for each.
 lookup itself is degraded. On a static or open mesh, `stop --on`, `attach --on` and `input --on`
 with an id the registry lists for no manager are refused `TARGET_NOT_FOUND` at once, naming the
 managers that run, as `spawn --on` is.
+The CLI's `--on` selection differs from the `instance` argument of `cotal_spawn`. On a user-auth mesh, a managed seat can use that tool only on the Manager that launched it. To start a helper elsewhere, select the computer in Cotal Cloud or use the CLI on the target computer.
+
 On a **user-auth mesh**, the exchange selects one authorized manager
 for a short-lived `manager-caller` view. `--on` requests a specific instance. Without it, a command
 run from a managed seat's shell selects the manager that launched the seat (`COTAL_MANAGER_INSTANCE`),

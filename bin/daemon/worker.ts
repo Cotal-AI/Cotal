@@ -26,8 +26,11 @@ import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
+import { createSignInAttempts } from "./agent-app-sign-in-attempts.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 import type { ManagerControl } from "./manager-unit.js";
+
+type SignInAttempts = ReturnType<typeof createSignInAttempts>;
 
 const AGENTS_WAIT_PREFIX = /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/;
 const PREPARING_WAIT_REASONS = new Set([
@@ -79,8 +82,10 @@ function managerUnavailable(op: string, cause: string) {
   return { code: "MANAGER_UNAVAILABLE" as const, message: `the daemon could not complete ${op}: ${cause}`, remedy: "read \`cotal daemon status\`, restore the Manager connection if needed, then run the same command again" };
 }
 
-async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers }: WorkerRequestDependencies, write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
+async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: string }, { opts, managers, signIns }: WorkerRequestDependencies,
+  write: (frame: DaemonResponse) => Promise<void>): Promise<void> {
   const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
+  const attempt = req.op === "agent-app-sign-in" ? signIns.begin() : undefined;
   try {
     if (req.appVersion !== opts.version) {
       await write({ ...base, ok: false, error: { code: "CONFLICT", message: "This app and the background service have different versions." } });
@@ -96,13 +101,20 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       if (owner !== true && !(typeof owner === "object" && owner.state === "owned")) {
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The background service could not be confirmed. Nothing was changed.");
       }
-      return agentAppRequest(req, "service", line => { void write({ ...base, ok: true, event: "agent-app-progress", line }); }, {
+      // The first progress frame of a sign-in names its attempt, before the provider's login starts.
+      let named = attempt === undefined;
+      const progress = (line: string) => {
+        void write({ ...base, ok: true, event: "agent-app-progress", line, ...(named ? {} : { attempt: attempt!.attempt }) });
+        named = true;
+      };
+      if (attempt) progress("Starting the sign-in");
+      return agentAppRequest(req, "service", progress, {
         paths: opts.paths,
         runningAgents: async app => {
           const inventory = await managers.agents(false);
           return runningAgentCount(inventory, app);
         },
-      });
+      }, attempt);
     };
     const result = await (req.op === "agent-apps" ? run() : withAppMutation(opts.paths, run));
     await write({ ...base, ok: true, result });
@@ -117,12 +129,26 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
       await write({ ...base, ok: false, error: { code: error.code, message: "The background service could not be confirmed. Nothing was changed." } });
       return;
     }
+    if (attempt && isCommandFailure(error) && error.native?.code === "CANCELLED") {
+      await write({ ...base, ok: false, error: { code: "USAGE_INVALID", message: error.message, detail: { cause: "CANCELLED" } } });
+      return;
+    }
     if (req.op === "agent-app-setup" && isCommandFailure(error) && (error.code === "OPERATION_FAILED" || error.code === "TARGET_NOT_FOUND")) {
       await write({ ...base, ok: false, error: { code: error.code, message: error.message, ...(error.remedy === undefined ? {} : { remedy: error.remedy }) } });
       return;
     }
     await write({ ...base, ok: false, error: { code: "OPERATION_FAILED", message: "The agent app operation could not finish." } });
+  } finally { attempt?.settled(); }
+}
+
+async function cancelAgentAppSignIn(req: { id: string; appVersion: string; attempt: string }, opts: ServeOptions, write: (frame: DaemonResponse) => Promise<void>,
+  signIns: SignInAttempts): Promise<void> {
+  const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
+  if (req.appVersion !== opts.version) {
+    await write({ ...base, ok: false, error: { code: "CONFLICT", message: "This app and the background service have different versions." } });
+    return;
   }
+  await write({ ...base, ok: true, result: await signIns.cancel(req.attempt) });
 }
 
 type IdentityRequest = Extract<WorkerRequest, { op: "login-start" | "login-cancel" | "logout" }>;
@@ -144,6 +170,7 @@ type WorkerRequestDependencies = {
   snapshotStatus: (cachedAgents: boolean) => Promise<DaemonStatus>;
   observeRequest: (error: unknown, space?: string) => void;
   resumed: () => Promise<void>;
+  signIns: SignInAttempts;
 };
 
 function identityRequests({ machineHome, services, counters, notifyStatusWatchers, login, managers, reconciler, account }: WorkerRequestDependencies) {
@@ -257,7 +284,7 @@ async function readAppVersions(req: Extract<WorkerRequest, { op: "agent-app-vers
 }
 
 function workerRequests(deps: WorkerRequestDependencies) {
-  const { opts, machineHome, diskFull, counters, notifyStatusWatchers, managers, reconciler, account, status, snapshotStatus, observeRequest, resumed } = deps;
+  const { opts, machineHome, diskFull, counters, notifyStatusWatchers, managers, reconciler, account, status, snapshotStatus, observeRequest, resumed, signIns } = deps;
   const log = opts.log ?? (() => {});
   const records = join(machineHome, "daemon");
   const handleIdentity = identityRequests(deps);
@@ -269,6 +296,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
     if (req.op === "agent-app-versions") { replyTask(readAppVersions(req, deps, connection)); return; }
+    if (req.op === "agent-app-sign-in-cancel") { replyTask(cancelAgentAppSignIn(req, opts, write, signIns)); return; }
     if ("appVersion" in req) { replyTask(answerAgentApp(req, deps, write)); return; }
     const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {
@@ -395,6 +423,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     if (isDiskFull(error)) observeDiskFull(error, writeDirectory(error, space === undefined ? records : join(records, spaceSegment(space))));
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
+  const signIns = createSignInAttempts();
   const managers = createManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers, log);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
@@ -460,8 +489,9 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     resume() { managers.abortHandoff(); account.resume(); },
     releaseHandoff: managers.abortHandoff,
     handle: workerRequests({ opts, machineHome, services, diskFull, counters, notifyStatusWatchers, login, managers,
-      reconciler, account, status, snapshotStatus, observeRequest, resumed: () => resumed }),
+      reconciler, account, status, snapshotStatus, observeRequest, resumed: () => resumed, signIns }),
     cancelLogin: login.cancel,
+    cancelAgentAppSignIn: signIns.cancel,
     holdServiceAdmission: async (owner: string, isClosed: () => boolean) => {
       await resumed;
       if (isClosed()) throw new Error("the service request connection closed");

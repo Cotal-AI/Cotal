@@ -100,6 +100,14 @@ fn cases() -> Vec<(String, Value, bool, UpdateView)> {
         cases.push((format!("failed run, code {code}, changed nothing"), accepted("failed", Some(code)), false,
             read(&[run_changed(A, "scheduled", 1000, "failed", Some(code), "install", None, "no")])));
     }
+    // A run that recorded its own end before stage install: its lock wait ran out, or it stopped. A check that did either says it
+    // couldn't check.
+    cases.push(("failed run, code lock-wait".into(), accepted("failed", Some("lock-wait")), false,
+        read(&[run_changed(A, "install", 1000, "failed", Some("lock-wait"), "lock", None, "no")])));
+    cases.push(("failed run, code stopped".into(), accepted("failed", Some("stopped")), false,
+        read(&[run_changed(A, "install", 1000, "failed", Some("stopped"), "download", None, "no")])));
+    cases.push(("failed check run, code stopped, reads as couldn't check".into(), accepted("failed", Some("check-incomplete")), false,
+        read(&[run_changed(A, "check", 1000, "failed", Some("stopped"), "check", None, "no")])));
     cases.push(("legacy failed receipt, reason locked".into(), accepted("failed", Some("locked")), false, read(&[legacy("failed", Some("locked"))])));
     for code in ["opted-out", "held"] {
         cases.push((format!("refused run, {code}, reads as the update didn't start"), accepted("failed", Some("refused")), false,

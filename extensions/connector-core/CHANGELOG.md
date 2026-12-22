@@ -1,5 +1,11 @@
 # @cotal-ai/connector-core
 
+## 0.219.0
+
+### Patch Changes
+
+- 695599c: Emit a passive event with wire message ids when an inbox read commits.
+
 ## 0.218.0
 
 ### Patch Changes

@@ -39,9 +39,10 @@ async function assertPluginDeletionState(entry: MeshEntry, space: string, auth: 
   try {
     if (reader.info?.server_id !== serverId || (await observeBrokerConnectionIdentity(reader, { user: identity.id, account: auth.account.pub })).state !== "matched")
       throw new CommandFailure("refused", "CONFLICT", "the state reader did not reach the same authenticated broker; no delete request was submitted", { target });
-    try { await readPluginMaintenanceState(reader, space); }
-    catch {
-      throw new CommandFailure("refused", "CONFLICT", `plugin channel state is unsupported or could not be verified in records store ${codeSpan(`KV_${recordsBucket(space)}`)}; no delete request was submitted`, { target });
+    // Deletion removes the plugin channel stream like any other, so a switched-on space is accepted.
+    try { await readPluginMaintenanceState(reader, space, { acceptEnabled: true }); }
+    catch (error) {
+      throw new CommandFailure("refused", "CONFLICT", `${(error as Error).message}; no delete request was submitted`, { target, remedy: `repair the plugin channel record or the broker's access to it, then inspect the deletion again with ${codeSpan(spaceDeleteCommand(space, " --dry-run"))}` });
     }
   } finally { await reader.close(); }
 }

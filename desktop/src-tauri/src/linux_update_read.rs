@@ -186,6 +186,8 @@ fn latest_view(run: &Run, current: &str, unit: impl FnOnce(&str) -> UnitAnswer) 
         // Every refusal reads the same for now: the window says the update didn't start, whichever policy refused it.
         (Some("refused"), _) => return phase_view("failed", None, Some("refused")),
         (Some("interrupted"), _) => return phase_view("failed", None, Some("interrupted")),
+        // A check that recorded its own end before it finished never reached an install, so it says only that it couldn't check.
+        (Some("failed"), Some("lock-wait" | "stopped")) if run.is_check() => return phase_view("failed", None, Some("check-incomplete")),
         (_, code) => Some(Receipt { phase: "failed".into(), reason: code.map(Into::into), ..proven(run) }),
     };
     match receipt { Some(receipt) => decide(current, receipt, &FAILED_RUN_CODES, || false), None => unreadable() }
@@ -605,6 +607,54 @@ mod tests {
         }
         println!("{} rows read", rows.len());
         assert_eq!(rows.len(), 2);
+    }
+
+    /// An unended run file: waiting at the lock, or running at `stage`, where changed is maybe only at install.
+    fn unended(id: &str, mode: &str, started: u64, state: &str, stage: &str) -> String {
+        let changed = if stage == "install" { "maybe" } else { "no" };
+        let candidate = if state == "waiting" { "null".to_owned() } else { "\"0.207.0\"".to_owned() };
+        format!("{{\"kind\":\"cotal-linux-package-update-run\",\"schema\":1,\"run\":\"{id}\",\"mode\":\"{mode}\",\"started\":{started},\
+\"state\":\"{state}\",\"stage\":\"{stage}\",\"outcome\":null,\"code\":null,\"changed\":\"{changed}\",\"installedBefore\":\"{WINDOW}\",\
+\"candidate\":{candidate},\"installedAfter\":null,\"resolvedBy\":null,\"ended\":null}}")
+    }
+
+    /// B, the newest run, either recorded its own end before stage install (failed lock-wait or stopped, changed no) or never
+    /// ended. A recorded end reads as the record says, and a check's as that it couldn't check, with the unit never asked; a run
+    /// that never ended reads as today. A is the proven install before it; row 8 has last-install name B, the worker's pause.
+    #[test]
+    fn a_run_that_recorded_its_own_end_before_install_reads_as_its_record() {
+        let answer = |state: &str, id: &str| UnitAnswer::Read { active_state: state.into(), invocation_id: id.into() };
+        let inactive = || answer("inactive", "");
+        let ended = |mode: &str, stage: &str, code: &str| run(B, mode, 2000, stage, "failed", Some(code), "no", WINDOW, "0.207.0", None);
+        type Row = (&'static str, String, UnitAnswer, bool, (&'static str, Option<&'static str>, Option<bool>, bool), usize);
+        let rows: Vec<Row> = vec![
+            ("1 install ended lock-wait", ended("install", "lock", "lock-wait"), inactive(), false, ("failed", Some("lock-wait"), None, false), 0),
+            ("2 install ended stopped at download", ended("install", "download", "stopped"), inactive(), false, ("failed", Some("stopped"), None, false), 0),
+            ("3 check ended stopped at check", ended("check", "check", "stopped"), inactive(), false, ("failed", Some("check-incomplete"), None, false), 0),
+            ("4 check ended lock-wait", ended("check", "lock", "lock-wait"), inactive(), false, ("failed", Some("check-incomplete"), None, false), 0),
+            ("5 control: install waiting, not ended", unended(B, "install", 2000, "waiting", "lock"), inactive(), false, ("unconfirmed", None, None, false), 1),
+            ("6 control: install at download, not ended, unit failed", unended(B, "install", 2000, "running", "download"), answer("failed", ""), false,
+                ("unconfirmed", None, None, false), 1),
+            ("7 control: install waiting, its unit running it", unended(B, "install", 2000, "waiting", "lock"), answer("activating", B), false,
+                ("installing", None, None, false), 1),
+            ("8 control: paused, last-install names B, ended stopped at verify", ended("install", "verify", "stopped"), inactive(), true,
+                ("unconfirmed", None, Some(true), true), 0),
+            ("9 control: install ended failed network", ended("install", "download", "network"), inactive(), false, ("failed", Some("network"), None, false), 0),
+        ];
+        for (name, b, given, paused, expected, asks) in &rows {
+            let state = state();
+            put(&state, &format!("runs/{A}.json"), &installed_run(A, 1000, "0.205.0", WINDOW));
+            put(&state, &format!("runs/{B}.json"), b);
+            put(&state, "last-install.json", &pointer(if *paused { B } else { A }));
+            put(&state, "last-installed.json", &pointer(A));
+            let asked = std::cell::RefCell::new(Vec::new());
+            let view = read_view(&state.0, WINDOW, || true, || false, |unit| { asked.borrow_mut().push(unit.to_owned()); given.clone() });
+            let starts = crate::linux_update_decide::resolve_starts(&view);
+            assert_eq!((view.phase, view.reason.as_deref(), view.unresolved, starts), *expected, "{name}");
+            assert_eq!(asked.into_inner().len(), *asks, "{name}: units asked");
+        }
+        println!("{} rows read", rows.len());
+        assert_eq!(rows.len(), 9);
     }
 
     /// A legacy receipt has no changed field, so naming busy proves nothing: it reads with no reason, as an unknown legacy reason

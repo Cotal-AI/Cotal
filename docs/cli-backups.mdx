@@ -392,12 +392,26 @@ identity and reopens the store recorded in the active restore journal. You do no
 
 ## Artifact contents
 
-After an authenticated space switches plugin channels off, a full backup includes the retained
-plugin history and the delivery consumer’s checkpoint. A registry-only backup omits both.
-You can verify a backup containing plugin history, but this release refuses to restore it.
-Keep the original store. Backup creation also refuses a space with plugin channels still enabled.
-If inspection of the previous store finds plugin channels enabled, restore refuses even when
-you select only the registry or the backup contains only the registry.
+In an authenticated space with plugin channels switched on, or switched off with their history
+retained, a full backup includes the plugin history and the delivery consumer’s checkpoint. A
+registry-only backup omits both.
+
+Plugin channels have two switch records: the server's, and the client record in the channel
+registry. In authenticated and open mode, `backup create --only registry` and a restore accept them
+only when the server record is not on and the client record is absent or off. They refuse with
+`UNSUPPORTED` (exit 2) when either record is on, or when the client record cannot be read, is
+malformed or was deleted. A restore checks the store it restored before it commits. This includes a
+full restore. A full backup does not read the client record, so a store whose client record is on,
+malformed or deleted can still be backed up in full, and restoring that backup is refused with
+reason `plugin-channels-restore-artifact`.
+
+You can verify a backup containing plugin history, but this release refuses to restore it, also
+with `--only registry`. On a root that preserved the same space, `backup restore` and
+`up --restore` answer `UNSUPPORTED` (exit 2) before anything is staged. Keep the backup and the
+original store.
+On a space with authentication, if inspection of the previous store finds plugin channels switched
+on, restore refuses with `UNSUPPORTED` too, even when you select only the registry or the backup contains only the registry.
+The preserved store is left as it was, and `cotal up` starts it again.
 
 Full backups retain tool arguments and results in the EVP payload stream. Restore preserves their
 owner and actor subjects without widening payload read permissions. Registry-only restores recreate
@@ -665,7 +679,8 @@ authorities. Every checkpoint carries the source stream's message/first/last seq
 match its snapshot record before mutation; core then derives and validates the only allowed start
 policy. TASK is not a CLI exception: the same core checkpoint API recreates its canonical `DeliverAll`
 WorkQueue durable because acknowledged tasks are absent from retention and NATS forbids a
-start-sequence policy there. Registry-only restore creates every omitted canonical stream and transient
+start-sequence policy there. The login that reads the plugin channel switch records holds two leader
+reads, one on the records store and one on the channel registry, and its own inbox. Registry-only restore creates every omitted canonical stream and transient
 bucket on the isolated target before the normal listener is exposed. It deliberately does not resume
 retained agents or recreate their DM/DLV/TASK/ACL state; their identity material stays retained and
 stopped rather than being reprovisioned into a partial restore.

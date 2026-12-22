@@ -70,6 +70,7 @@ export function workerRequestMutates(request: WorkerRequest): boolean {
     case "connect-check":
     case "login-start":
     case "login-cancel":
+    case "agent-app-sign-in-cancel":
     case "manager-status":
     case "service-status":
     case "spaces":
