@@ -535,4 +535,44 @@ const presence = (id: string, name: string, role?: string, status = "idle") => (
   assert.throws(() => configFromEnv({ ...base, COTAL_ENDPOINTS: "null" }), /COTAL_ENDPOINTS: expected the JSON list the launcher writes/);
 }
 
+// The roster's placement line is about the Manager that launched a seat. A personal connection that
+// holds a participation lease has a Manager id and no launcher; a managed seat keeps its launcher
+// whether or not presence has a row.
+{
+  const manager = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const lifecycleUid = "llllllllllllllllllllllllll";
+  const userAuth = { bearerCmd: ["not-executed"], sentinelCreds: "sentinel", owner: "u_x", actor: "caller" };
+  // A real MeshAgent over an endpoint that answers only its identity and the presence read.
+  const seat = (over: Partial<AgentConfig>, rows: unknown[]) => {
+    const config = cfg({ userAuth, lifecycleUid, capabilities: ["spawn"], ...over });
+    const agent = new MeshAgent(config);
+    (agent as unknown as { ep: unknown }).ep = {
+      card: { id: "u_x.caller", name: config.name },
+      principal: { owner: "u_x", actor: "caller" },
+      readPresence: async () => rows,
+    };
+    const roster = async () => {
+      (agent as unknown as { _connected: boolean })._connected = true;
+      return (await cotalToolSpecs(config).find((s) => s.name === "cotal_roster")!.run(agent, config, {})).text;
+    };
+    return { agent, config, roster };
+  };
+
+  const participant = seat({ turnRelay: false, capabilities: ["spawn", "run"] }, [presence("local.one", "one")]);
+  participant.agent.authorizeNativeTurnParticipation({
+    owner: "u_x", actor: "caller", lifecycleUid, name: participant.config.name,
+    managerInstanceId: manager, expiresAt: Date.now() + 60_000,
+  });
+  const participantPlacement = (await participant.roster()).split("\n").find((line) => line.includes("Manager")) ?? "none";
+  console.log(`participant roster placement line: ${participantPlacement}`);
+
+  const emptyRoster = await seat({ managerInstanceId: manager }, []).roster();
+  console.log(`managed seat, empty roster: ${JSON.stringify(emptyRoster)}`);
+
+  assert.deepEqual(
+    { participantPlacement, emptyRosterNamesLauncher: emptyRoster.includes(`launching Manager (${manager})`) },
+    { participantPlacement: "none", emptyRosterNamesLauncher: true },
+  );
+}
+
 console.log("✓ orientation smoke passed");

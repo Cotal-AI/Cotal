@@ -231,6 +231,34 @@ const otherCatalog = await disagreeing.listPersonas(explicit);
 check("a refused catalog pin identifies the launching Manager without invoking it",
   !otherCatalog.ok && otherCatalog.error?.includes(authority) === true && callsDisagreeing.length === 0, otherCatalog);
 
+// A personal connection gets its Manager id from a participation lease, so no Manager launched it.
+const participantUid = "llllllllllllllllllllllllll";
+const participant = new MeshAgent({ ...cfg, turnRelay: false, lifecycleUid: participantUid, userAuth: { bearerCmd: ["not-executed"], sentinelCreds: "sentinel", owner: "u_x", actor: "cli" } } as AgentConfig);
+(participant as unknown as { ep: unknown }).ep = { card: { name: cfg.name }, principal: { owner: "u_x", actor: "cli" } };
+participant.authorizeNativeTurnParticipation({ owner: "u_x", actor: "cli", lifecycleUid: participantUid, name: cfg.name, managerInstanceId: authority, expiresAt: Date.now() + 60_000 });
+const callsParticipant: Omit<Recorded, "endpoint">[] = [];
+(participant as unknown as { managerInvoke: (command: string, args?: Record<string, unknown>, opts?: Recorded["opts"]) => Promise<unknown> }).managerInvoke = async (command, args, opts) => {
+  callsParticipant.push({ command, args, opts });
+  return { ok: true, data: { name: args?.name, mode: "pty" } };
+};
+(participant as unknown as { _connected: boolean })._connected = true;
+const participantSpawn = await participant.spawn("rev", undefined, { instance: explicit });
+console.log(`participant spawn refusal: ${participantSpawn.error}`);
+check(
+  "a participant's refused spawn pin names its Manager without calling it the launcher",
+  participantSpawn.ok === false && /differs from this credential's instance authority/.test(participantSpawn.error ?? "") &&
+    participantSpawn.error?.includes(authority) === true && !/launching Manager/.test(participantSpawn.error) && callsParticipant.length === 0,
+  { reply: participantSpawn, calls: callsParticipant },
+);
+const participantCatalog = await participant.listPersonas(explicit);
+console.log(`participant catalog refusal: ${participantCatalog.error}`);
+check(
+  "a participant's refused catalog pin names its Manager without calling it the launcher",
+  !participantCatalog.ok && /differs from this credential's instance authority/.test(participantCatalog.error ?? "") &&
+    participantCatalog.error?.includes(authority) === true && !/launching Manager/.test(participantCatalog.error) && callsParticipant.length === 0,
+  { reply: participantCatalog, calls: callsParticipant },
+);
+
 // #972: a requested pin that inspect does not record is a refusal, not a successful default-model seat.
 const dropped = new MeshAgent(cfg);
 record(dropped);
@@ -536,7 +564,7 @@ check(
   partial,
 );
 
-const EXPECTED_CHECKS = 87;
+const EXPECTED_CHECKS = 89;
 if (checks !== EXPECTED_CHECKS) {
   failures++;
   console.log(`SUITE INCOMPLETE: ${checks} of ${EXPECTED_CHECKS} checks`);
