@@ -29,7 +29,7 @@ import { decode } from "@nats-io/jwt";
 import { createUser } from "@nats-io/nkeys";
 import {
   contractDigest, createEndpointStreams, createSpaceAuth, endpointRegistrationBarrier, epAuthBucket, isReachable,
-  acceptedReadGrant, calloutReaderId, connectionAcceptedToken, listingAcceptedToken, readAcceptedRow, registerServiceInstance, serverConfig, serviceEndpointActor,
+  acceptedBucket, acceptedKey, acceptedReadGrant, calloutReaderId, connectionAcceptedToken, listingAcceptedToken, readAcceptedRow, registerServiceInstance, serverConfig, serviceEndpointActor,
   standaloneConnectOpts, legacyPluginChannelFilters, listingGrantRows, mintLifecycleUid,
   type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
@@ -469,9 +469,12 @@ try {
 
   await setRouting(4, false);
   const commitConnId = `commit${mintLifecycleUid()}`, commitToken = listingAcceptedToken(commitConnId, mintRaceToken.exp);
+  const acceptedKv = await new Kvm(setup.nc).open(acceptedBucket(space));
   afterListingFinalize = () => setRouting(4, true);
   const duringCommit = await attemptMint(mintRaceBearer, commitConnId);
   const committedRow = await readAcceptedRow(setup.nc, space, commitToken).then(row => row, (error: unknown) => error);
+  const committedEntry = await acceptedKv.get(acceptedKey(commitToken));
+  const committedBytes = committedEntry === null ? undefined : [...committedEntry.value];
   console.log(`  C2 routing change during deferred commit: ${duringCommit.status}; accepted row: ${committedRow instanceof Error ? "absent" : "present"}`);
   check("C2 a routing change during the deferred commit refuses after leaving its live accepted row",
     duringCommit.status === "denied" && duringCommit.reason.includes(ROUTING_CHANGED) && !(committedRow instanceof Error), duringCommit);
@@ -479,28 +482,31 @@ try {
   const heldRetry = await attemptMint(mintRaceBearer, commitConnId);
   const heldJwt = heldRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
   const heldRow = await readAcceptedRow(setup.nc, space, commitToken);
+  const heldEntry = await acceptedKv.get(acceptedKey(commitToken));
   const committedGeneration = committedRow && typeof committedRow === "object" && "generation" in committedRow
     && typeof committedRow.generation === "string" ? committedRow.generation : undefined;
-  const committedImage = committedGeneration === undefined ? undefined : JSON.stringify(committedRow);
   const heldListingRows = committedGeneration === undefined ? undefined : listingGrantRows(space,
     { owner: OWNER, actor: "mint_race", uid: mintRace.uid }, { acceptedToken: commitToken, generation: committedGeneration });
-  const heldHasListing = heldListingRows !== undefined && [...heldListingRows.pub, ...heldListingRows.sub].some(row =>
-    heldJwt?.nats?.pub?.allow?.includes(row) || heldJwt?.nats?.sub?.allow?.includes(row));
+  const heldHasListing = heldListingRows !== undefined && (heldListingRows.pub.some(row => heldJwt?.nats?.pub?.allow?.includes(row))
+    || heldListingRows.sub.some(row => heldJwt?.nats?.sub?.allow?.includes(row)));
   const heldRouted = routedFilters.every(row => heldJwt?.nats?.pub?.deny?.includes(row) && heldJwt.nats?.sub?.deny?.includes(row));
   check("C2 same-connId retry while changed routing holds is admitted with current routing but no listing rows and leaves its accepted row unchanged",
     heldRetry.status === "connected" && heldRetry.handedOut === 1 && heldRouted && !heldHasListing
-      && JSON.stringify(heldRow) === committedImage,
-    { heldRetry, heldRouted, heldHasListing, committedImage, heldRow });
+      && committedBytes !== undefined && JSON.stringify([...(heldEntry?.value ?? [])]) === JSON.stringify(committedBytes),
+    { heldRetry, heldRouted, heldHasListing, committedBytes, heldBytes: heldEntry && [...heldEntry.value], heldRow });
   await setRouting(4, false);
   const restoredRetry = await attemptMint(mintRaceBearer, commitConnId);
   const restoredRow = await readAcceptedRow(setup.nc, space, commitToken);
+  const restoredEntry = await acceptedKv.get(acceptedKey(commitToken));
   const restoredJwt = restoredRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
-  const restoredHasListing = heldListingRows !== undefined && [...heldListingRows.pub, ...heldListingRows.sub].every(row =>
-    restoredJwt?.nats?.pub?.allow?.includes(row) || restoredJwt?.nats?.sub?.allow?.includes(row));
+  const restoredHasListing = heldListingRows !== undefined
+    && heldListingRows.pub.every(row => restoredJwt?.nats?.pub?.allow?.includes(row))
+    && heldListingRows.sub.every(row => restoredJwt?.nats?.sub?.allow?.includes(row));
   check("C2 restored-routing control admits the same connId with its recorded listing rows and preserves the accepted row",
     restoredRetry.status === "connected" && restoredRetry.handedOut === 1
-      && restoredHasListing && JSON.stringify(restoredRow) === committedImage,
-    { restoredRetry, restoredHasListing, committedImage, restoredRow });
+      && restoredHasListing && committedBytes !== undefined
+      && JSON.stringify([...(restoredEntry?.value ?? [])]) === JSON.stringify(committedBytes),
+    { restoredRetry, restoredHasListing, committedBytes, restoredBytes: restoredEntry && [...restoredEntry.value], restoredRow });
 
   await setRouting(5, false); endpointRevoked = false; endpointRecheckCalls = 0;
   const endpointConnId = `endpoint${mintLifecycleUid()}`;
