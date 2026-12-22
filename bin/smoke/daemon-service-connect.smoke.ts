@@ -546,7 +546,7 @@ let catalogAuthorityRequests = 0;
 let catalogManagerStarts = 0;
 let tokenGate: ((res: ServerResponse) => Promise<void>) | undefined;
 let exchangeGate: ((view: unknown, res: ServerResponse) => Promise<boolean>) | undefined;
-let accessExchange: "refused" | "unavailable" | "timeout" | "untyped-429" | "legacy-429" | "typed-429" | undefined;
+let accessExchange: "refused" | "unavailable" | "timeout" | "untyped-429" | "legacy-429" | "cloud-429" | "typed-429" | undefined;
 const exchangeReads: Array<{ view: unknown; managerInstanceId: unknown }> = [];
 let unsupportedComputerReads = 0;
 let custodyOldFails = false;
@@ -688,7 +688,10 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
         if (accessExchange) {
           const status = accessExchange === "refused" ? 401 : accessExchange === "unavailable" ? 503 : 429;
           res.writeHead(status, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: accessExchange === "legacy-429" ? "RATE_LIMITED: fixture retry later" : "private fixture exchange diagnostic", ...(accessExchange === "typed-429"
+          const error = accessExchange === "legacy-429" ? "RATE_LIMITED: fixture retry later"
+            : accessExchange === "cloud-429" ? "actor cli of owner u_fixture is over its limit of 60 connects a minute - retry in 2s"
+            : "private fixture exchange diagnostic";
+          res.end(JSON.stringify({ error, ...(accessExchange === "typed-429"
             ? { code: "RATE_LIMITED", retryAfterSeconds: 2, limit: "actor" } : {}) }));
           return;
         }
@@ -5054,6 +5057,10 @@ process.stdin.once('data', () => {
                   const stillSuspended = await refresh();
                   check("J a fresh exchange refusal cannot hide the parent-channel failure", exchangeReads.length > exchangesBefore
                     && stillSuspended.state === "starting" && stillSuspended.accessObservation === undefined && stillSuspended.pid === baseline.pid);
+                  const start = await ask(paths.socket, { op: "manager-start", space: ON }, 25_000);
+                  const started = resultOf(start);
+                  check("J start keeps the same child without an access observation", start.ok === true && started.state === "starting"
+                    && started.accessObservation === undefined && started.pid === baseline.pid);
                   for (const op of ["agent-terminal", "agent-stop"] as const) {
                     const result = await exchangeDesktopRequest({ paths }, { ...request, op });
                     assert.ok(!result.ok);
@@ -5102,6 +5109,12 @@ process.stdin.once('data', () => {
                 const legacyLimited = await refresh();
                 check("I legacy rate-limit text preserves the previous observation", exchangeReads.length > beforeLegacy && legacyLimited.state === "answering"
                   && legacyLimited.observedAt === limited.observedAt && legacyLimited.accessObservation === undefined);
+                accessExchange = "cloud-429";
+                const beforeCloud = exchangeReads.length;
+                await sleep(5_100);
+                const cloudLimited = await refresh();
+                check("I Cloud rate-limit text preserves the previous observation", exchangeReads.length > beforeCloud && cloudLimited.state === "answering"
+                  && cloudLimited.observedAt === limited.observedAt && cloudLimited.accessObservation === undefined);
                 accessExchange = "untyped-429";
                 await sleep(5_100);
                 const throttled = await refresh();
