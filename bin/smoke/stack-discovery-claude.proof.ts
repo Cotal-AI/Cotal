@@ -2,9 +2,10 @@
  * REAL-BINARY PROOF: does Claude Code load the coding stack from a `--plugin-dir`, and does it then
  * know `cstack-fix-bug`?
  *
- * The connector adds one `--plugin-dir <stack bundle>` per stack beside its own plugin
- * (extensions/connector-claude-code/src/extension.ts). Claude Code's own plugin loading is the
- * documented door, so this proof watches the binary rather than the argv.
+ * The connector adds one `--plugin-dir <stack bundle>` per stack, beside its own plugin on an
+ * interactive launch (extensions/connector-claude-code/src/extension.ts) and in the launch plan of a
+ * structured seat (structured-launch.ts). Claude Code's own plugin loading is the documented door,
+ * so this proof watches the binary rather than the argv.
  *
  * What it does, with no provider sign-in and nothing outside its own temporary directory:
  *   1. installs `@anthropic-ai/claude-code` into a temporary npm prefix, or uses CLAUDE_PROOF_BIN
@@ -13,6 +14,9 @@
  *      endpoint with a mock token, ends the process once the file has been written, and prints
  *      whether the debug output names the plugin and `cstack-fix-bug`
  *   4. runs the same launch WITHOUT `--plugin-dir` as the control
+ *   5. runs the structured seat's stream-json arguments, with and without the `--plugin-dir` its
+ *      launch plan carries, sends one turn to the same closed endpoint, and prints the plugins and
+ *      skills the session's init frame names (the plan is built only where structured mode runs)
  *
  * WHAT IT CANNOT SHOW. Claude Code lists a session's skills to the model, not to a file, so a debug
  * log that does not name the skill is NOT proof that the session cannot see it: it may only mean
@@ -22,10 +26,14 @@
  * Run: pnpm proof:stack-discovery-claude
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { discardLaunchArtifacts, type LaunchSkillStack } from "@cotal-ai/core";
 import { resolveSkillStacks } from "@cotal-ai/workspace";
+import { claudeControlRequest } from "../../extensions/connector-claude-code/src/claude-initialize.js";
+import { STRUCTURED_PLAN_ENV, buildStructuredLaunch, type StructuredLaunchPlan } from "../../extensions/connector-claude-code/src/structured-launch.js";
+import { record, structuredArgs } from "../../extensions/connector-claude-code/src/structured-transport.js";
 
 const SKILL = "cstack-fix-bug";
 const INSTALL_MS = 300_000;
@@ -74,9 +82,94 @@ async function debugOf(bin: string, args: string[], file: string): Promise<strin
   }
 }
 
+/** The `--plugin-dir` arguments in the plan a structured launch writes for these stacks. */
+function plannedPluginDirs(bin: string, stacks: LaunchSkillStack[]): string[] {
+  const cwd = join(root, "work");
+  process.env.HOME = join(root, "home");
+  process.env.CLAUDE_CONFIG_DIR = join(root, "trust");
+  writeFileSync(join(root, "trust", ".claude.json"), JSON.stringify({ projects: { [realpathSync(cwd)]: { hasTrustDialogAccepted: true } } }));
+  const spec = buildStructuredLaunch({ space: "proof", name: "structured", cwd, events: false, stacks, resolvedBinaries: { claude: bin } }, "unused");
+  try {
+    const plan = JSON.parse(readFileSync(spec.env![STRUCTURED_PLAN_ENV]!, "utf8")) as StructuredLaunchPlan;
+    return plan.args.flatMap((arg, i) => (arg === "--plugin-dir" ? [arg, plan.args[i + 1]!] : []));
+  } finally {
+    discardLaunchArtifacts(spec.artifacts);
+  }
+}
+
+/** Send one turn over stream-json and return the session's init frame, or the frames that came instead. */
+async function initFrameOf(bin: string, args: string[]): Promise<{ init?: Record<string, unknown>; seen: string[]; stderr: string }> {
+  const child = spawn(bin, args, { env: claudeEnv(), cwd: join(root, "work"), stdio: "pipe" });
+  let out = "";
+  let err = "";
+  let closed = false;
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => { out += chunk; });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => { err += chunk; });
+  child.on("close", () => { closed = true; });
+  child.on("error", () => {});
+  child.stdin.on("error", () => {});
+  child.stdin.write(`${JSON.stringify(claudeControlRequest("proof", { subtype: "initialize" }))}\n`);
+  child.stdin.write(`${JSON.stringify({ type: "user", message: { role: "user", content: "x" }, parent_tool_use_id: null })}\n`);
+  const frames = (): Record<string, unknown>[] => out.split("\n").slice(0, -1).flatMap((line) => {
+    try { return [record(JSON.parse(line)) ?? {}]; } catch { return []; }
+  });
+  const isInit = (frame: Record<string, unknown>): boolean => frame.type === "system" && frame.subtype === "init";
+  const end = Date.now() + LOAD_MS;
+  try {
+    while (Date.now() < end && !closed && !frames().some(isInit)) await new Promise((r) => setTimeout(r, 500));
+    const seen = frames().map((frame) => `${String(frame.type)}/${String(frame.subtype)}`).slice(0, 10);
+    return { init: frames().find(isInit), seen, stderr: err.trim().slice(-300) };
+  } finally {
+    child.kill("SIGKILL");
+  }
+}
+
+const STRUCTURED_PLANS = "a structured launch with the stack plans its --plugin-dir";
+const STRUCTURED_WITH = "a structured launch with the stack names its skills in the init frame";
+const STRUCTURED_WITHOUT = "a structured launch without the stack does not name them";
+
+/** One structured-shape launch: print what its init frame names and answer whether it names the stack. */
+async function structuredLaunch(bin: string, which: string, pluginDirs: string[]): Promise<{ plugin: boolean; skill: boolean; count: number } | { seen: string[] }> {
+  const { init, seen, stderr } = await initFrameOf(bin, [...structuredArgs(), ...pluginDirs]);
+  if (!init) {
+    console.log(`observed structured launch ${which}: no init frame, frames ${JSON.stringify(seen)}, stderr ${JSON.stringify(stderr)}`);
+    return { seen };
+  }
+  const plugins = Array.isArray(init.plugins) ? init.plugins.map((plugin) => String(record(plugin)?.name)) : [];
+  const skills = Array.isArray(init.skills) ? init.skills.map(String) : [];
+  const listed = skills.some((name) => name === SKILL || name.endsWith(`:${SKILL}`));
+  const count = skills.filter((name) => name.includes("cstack")).length;
+  const errors = init.plugin_errors === undefined ? "" : `, plugin errors ${JSON.stringify(init.plugin_errors).slice(0, 300)}`;
+  console.log(`observed structured launch ${which}: init frame plugins ${JSON.stringify(plugins)}, ${count} cstack skills, ${SKILL} ${listed ? "listed" : "not listed"}${errors}`);
+  return { plugin: plugins.includes("cstack"), skill: listed, count };
+}
+
+async function structuredPair(bin: string, stacks: LaunchSkillStack[]): Promise<void> {
+  let planned: string[];
+  let bare: string[];
+  try {
+    planned = plannedPluginDirs(bin, stacks);
+    bare = plannedPluginDirs(bin, []);
+  } catch (e) {
+    for (const label of [STRUCTURED_PLANS, STRUCTURED_WITH, STRUCTURED_WITHOUT]) grade(label, undefined, { reason: (e as Error).message.slice(0, 300) });
+    return;
+  }
+  grade(STRUCTURED_PLANS, planned.join(" ") === `--plugin-dir ${stacks[0]!.root}`, { planned });
+  const withStack = await structuredLaunch(bin, "with the stack", planned);
+  if ("seen" in withStack) grade(STRUCTURED_WITH, undefined, { reason: "no init frame arrived" });
+  else if (withStack.plugin && withStack.skill) grade(STRUCTURED_WITH, true);
+  else grade(STRUCTURED_WITH, undefined, { reason: `the init frame does not name the plugin and ${SKILL}` });
+  const control = await structuredLaunch(bin, "without the stack", bare);
+  if ("seen" in control) grade(STRUCTURED_WITHOUT, undefined, { reason: "no init frame arrived" });
+  else grade(STRUCTURED_WITHOUT, !control.plugin && control.count === 0);
+}
+
 try {
-  for (const dir of ["home", "tmp", "config", "work"]) mkdirSync(join(root, dir), { recursive: true });
-  const bundle = resolveSkillStacks("claude", ["coding"])![0]!.root;
+  for (const dir of ["home", "tmp", "config", "trust", "work"]) mkdirSync(join(root, dir), { recursive: true });
+  const stacks = resolveSkillStacks("claude", ["coding"])!;
+  const bundle = stacks[0]!.root;
 
   let bin = process.env.CLAUDE_PROOF_BIN?.trim();
   if (!bin) {
@@ -103,6 +196,7 @@ try {
     grade("claude code accepts the stack bundle as a plugin", undefined, { reason: "no claude binary" });
     grade("a launch with the stack names its skills in the debug output", undefined, { reason: "no claude binary" });
     grade("a launch without the stack does not name them", undefined, { reason: "no claude binary" });
+    for (const label of [STRUCTURED_PLANS, STRUCTURED_WITH, STRUCTURED_WITHOUT]) grade(label, undefined, { reason: "no claude binary" });
   } else {
     try {
       const out = execFileSync(bin, ["plugin", "validate", bundle], { env: claudeEnv(), encoding: "utf8", timeout: LOAD_MS, stdio: ["ignore", "pipe", "pipe"] });
@@ -119,6 +213,7 @@ try {
     else grade("a launch with the stack names its skills in the debug output", undefined,
       { reason: `the debug output does not mention ${SKILL}, which does not show whether the session can see it; settle it with a signed-in run that asks the session to name its skills` });
     grade("a launch without the stack does not name them", !names(control), { bytes: control.length });
+    await structuredPair(bin, stacks);
   }
 } finally {
   rmSync(root, { recursive: true, force: true });
