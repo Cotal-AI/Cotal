@@ -410,14 +410,20 @@ try {
   const freshRouted = routedFilters.every(row => freshJwt?.nats?.pub?.deny?.includes(row) && freshJwt.nats?.sub?.deny?.includes(row));
   console.log(`  C2 stayed switch: accepted row ${refusedAccepted instanceof Error ? "absent" : "present"}; same name ${retry.status}; fresh name ${freshRetry.status}`);
   const retryHasListing = retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true;
-  check("C2 a stayed switch admits the same name without listing rows and admits a fresh name with the routed listing",
-    refusedAccepted instanceof Error && retry.status === "connected" && retry.handedOut === 1 && !retryHasListing
-      && retriedAccepted instanceof Error
+  const retryRouted = routedFilters.every(row => retryJwt?.nats?.pub?.deny?.includes(row) && retryJwt.nats?.sub?.deny?.includes(row));
+  const sameListingShape = retryJwt?.nats?.pub?.allow?.length === freshJwt?.nats?.pub?.allow?.length
+    && retryJwt?.nats?.pub?.deny?.length === freshJwt?.nats?.pub?.deny?.length
+    && retryJwt?.nats?.sub?.allow?.length === freshJwt?.nats?.sub?.allow?.length
+    && retryJwt?.nats?.sub?.deny?.length === freshJwt?.nats?.sub?.deny?.length;
+  check("C2 a stayed switch makes a retry with no accepted row an ordinary current-routing issuance",
+    refusedAccepted instanceof Error && enabledFlipped.rows.length === 1
+      && retry.status === "connected" && retry.handedOut === 1 && retryHasListing && !(retriedAccepted instanceof Error) && retryRouted
       && freshRetry.status === "connected" && freshRetry.handedOut === 1
-      && freshJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, freshToken)) === true && freshRouted,
+      && freshJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, freshToken)) === true && freshRouted && sameListingShape,
     { refusedAccepted: refusedAccepted instanceof Error ? refusedAccepted.message : refusedAccepted,
-      retry, retryHasListing, retriedAccepted: retriedAccepted instanceof Error ? retriedAccepted.message : retriedAccepted,
-      freshRetry, hasAcceptedRead: freshJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, freshToken)), freshRouted });
+      refusedRows: enabledFlipped.rows.length, retry, retryHasListing,
+      retriedAccepted: retriedAccepted instanceof Error ? retriedAccepted.message : retriedAccepted, retryRouted,
+      freshRetry, hasAcceptedRead: freshJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, freshToken)), freshRouted, sameListingShape });
 
   await setRouting(2, false);
   const callerRow = grantActor(dir, { owner: OWNER, actor: "mint_caller", scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"] });
