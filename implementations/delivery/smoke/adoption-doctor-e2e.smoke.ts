@@ -1,5 +1,6 @@
 /**
- * ADOPTION E2E, cross-process (W3 3a): the full product surface end-to-end, not simulation. A real
+ * ADOPTION E2E, cross-process (W3 3a), on a real broker: nats-server 2.12 or newer on PATH, else it skips
+ * with that reason. The full product surface end-to-end, not simulation. A real
  * `cotal deliver` daemon + a real broker + the real manager renewal PRIMITIVES (remintDaemonCreds +
  * requestDeliveryAdmin + writeRenewalRecord, the exact sequence Manager.renewDaemonCreds wires) + the
  * packaged `cotal doctor auth` BINARY reading the record the real daemon's real reply produced.
@@ -10,24 +11,46 @@
  *           ORIGINAL false-green (daemon never re-authenticated, doctor said healthy), now caught.
  *  --fix:   `doctor auth --fix` on the refused state does NOT erase it to green (a local re-sign is no proof).
  *
+ *  D1:      `remintDaemonCreds` issues the plugin stream rows exactly on a switched-on space, after one record
+ *           read over a 60 s `delivery-mode-reader` credential for the same nkey; the form that reads no record
+ *           issues none. The credential it presented is probed: one read succeeds, two other requests are refused.
+ *  D2:      the same three space states through `ensureDelivery` and through `cotal up`.
+ *  D3:      a record that cannot be read stops each of the three with a named reason and leaves the file's bytes.
+ *
  * NOT covered here (3b): the membership feed's conn-B PASSIVE source re-read on an incidental reconnect.
  * This exercises the EXPLICIT reload path for both components + the packaged doctor binary.
  *
  * NOTE: runs the BUILT dist — `pnpm build` first.
- * Run: pnpm smoke:adoption-doctor-e2e   (needs `nats-server` on PATH; local-only; ~40s)
+ * Run: pnpm smoke:adoption-doctor-e2e   (prints one ✓ or ✗ line per check and a final pass count)
  */
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { createConnection, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, createSpaceAuth, credsFingerprint, isReachable, mintConnectionEvictorCreds, mintCreds,
-  mintMembershipObserverCreds, newIdentity, serverConfig, setupSpaceStreams,
+  CotalEndpoint, PLUGIN_FANOUT_DURABLE, channelBucket, createSpaceAuth, credsClaims, credsFingerprint,
+  credsFromJwt, isPermissionDenied, isReachable, mintConnectionEvictorCreds, mintCreds, mintMembershipObserverCreds,
+  newIdentity, openChannelRegistry, pluginChannelStream, readPluginChannelSpaceState, recordsBucket, serverConfig,
+  setupSpaceStreams, type Identity, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
-import { authDir, DELIVERY_CREDS_KIND, remintDaemonCreds, saveSpaceAuth, spaceMaterialDir, writeRenewalRecord } from "@cotal-ai/workspace";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import {
+  authDir, canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, getSpaceAuth,
+  remintDaemonCreds, saveSpaceAuth, spaceMaterialDir, workspaceSecretStore, writeRenewalRecord,
+} from "@cotal-ai/workspace";
+import { assertSmokeSandboxDown, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
+import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../../../packages/core/src/plugin-channel-projection.js";
+import { pluginChannelSpaceStateSubject } from "../../../packages/core/src/plugin-channel-space-state.js";
 import { pickFreePort } from "./_free-port.js";
+
+if (spawnSync("nats-server", ["--version"]).error) {
+  console.log("SKIP adoption-doctor-e2e: no nats-server (2.12 or newer) on PATH");
+  process.exit(0);
+}
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const repoRoot = join(import.meta.dirname, "..", "..", "..");
@@ -52,25 +75,14 @@ async function adminReq(ep: CotalEndpoint, op: string, args: Record<string, unkn
 }
 
 const cleanups: Array<() => void> = [];
-try {
+
+/** A real auth broker for one fresh space, with its streams. It is torn down with the run. */
+async function startBroker(label: string) {
   const port = await pickFreePort();
   const servers = `nats://127.0.0.1:${port}`;
-  const space = `e2e-doc-${randomUUID().slice(0, 8)}`;
+  const space = `${label}-${randomUUID().slice(0, 8)}`;
   const auth = await createSpaceAuth(space);
-  const rogue = await createSpaceAuth(space);
-  const obs = await mintMembershipObserverCreds(auth, newIdentity());
-  const evictor = await mintConnectionEvictorCreds(auth, newIdentity());
-
   const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-  // The CONNECTOR SEED STORE lives under `globalConfigDir()`, so it is the operator's real
-  // `~/.config/cotal` unless XDG_CONFIG_HOME says otherwise. Every `cotal` command here — the
-  // delivery daemon and each `doctor auth` — runs the seed reconcile, which REFUSES outright when
-  // the store's generation is newer than the binary being run. On a box whose store was stamped by
-  // a later release than the tip under test, three cells red with "this cotal X is older than the
-  // seed store's generation Y", which looks exactly like a behaviour red and is not one. Isolated,
-  // the suite grades the code and nothing else.
-  process.env.XDG_CONFIG_HOME = join(dir, "xdg");
-  mkdirSync(process.env.XDG_CONFIG_HOME, { recursive: true });
   writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port, storeDir: join(dir, "js") }));
   const srv = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
   // Owned, so a SIGNALLED run takes the broker and its store dir with it. `cleanups` drains in a
@@ -84,6 +96,344 @@ try {
   for (let i = 0; i < 50; i++) { if (await isReachable(servers)) { up = true; break; } await wait(200); }
   if (!up) throw new Error("nats-server did not come up");
   await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  return { port, servers, space, auth, dir };
+}
+
+// ---- D: the delivery credential follows the space's plugin channel record ----------------------
+
+const STATES = [
+  { name: "never on", record: undefined, rows: 0 },
+  { name: "switched on", record: { version: 1, enabled: true, epoch: 1 }, rows: 8 },
+  { name: "switched off at a later epoch, history kept", record: { version: 1, enabled: false, epoch: 2 }, rows: 0 },
+];
+
+const expectedRows = (space: string, count: number): string[] => {
+  const s = pluginChannelStream(space);
+  return count === 0 ? [] : [
+    `$JS.ACK.${s}.${PLUGIN_FANOUT_DURABLE}.>`, `$JS.API.CONSUMER.CREATE.${s}`, `$JS.API.CONSUMER.CREATE.${s}.>`,
+    `$JS.API.CONSUMER.DELETE.${s}.>`, `$JS.API.CONSUMER.DURABLE.CREATE.${s}.${PLUGIN_FANOUT_DURABLE}`,
+    `$JS.API.CONSUMER.INFO.${s}.>`, `$JS.API.CONSUMER.MSG.NEXT.${s}.>`, `$JS.API.STREAM.INFO.${s}`,
+  ].sort();
+};
+const pluginRows = (creds: string, space: string): string[] =>
+  (credsClaims(creds).nats?.pub?.allow ?? []).filter((row) => row.includes(pluginChannelStream(space))).sort();
+const holdsRows = (creds: string, space: string, count: number): boolean =>
+  JSON.stringify(pluginRows(creds, space)) === JSON.stringify(expectedRows(space, count));
+
+/** Write the space's record the way its auth service would, with the plugin stream and the channel
+ *  projection a switched space has. A value that is no record is written as it is. */
+async function writeRecord(servers: string, auth: SpaceAuth, record: { version: number; enabled?: boolean; epoch?: number }): Promise<void> {
+  const id = newIdentity();
+  const creds = await mintCreds(auth, id, "provisioner", { pluginChannelsEnabled: true, initializePluginChannelState: true });
+  await setupSpaceStreams({ servers, space: auth.space, creds, pluginChannels: true });
+  const nc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(creds)), inboxPrefix: `_INBOX_${id.id}` });
+  try {
+    await (await jetstreamManager(nc)).jetstream().publish(pluginChannelSpaceStateSubject(auth.space), JSON.stringify(record));
+    if (record.enabled !== undefined)
+      await (await openChannelRegistry(nc, auth.space)).put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: record.enabled, epoch: record.epoch }));
+  } finally {
+    await nc.close();
+  }
+}
+
+const jwtClaims = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")) as
+  { sub: string; iat: number; exp?: number; nats?: { pub?: { allow?: string[] }; sub?: { allow?: string[] } } };
+const shortLived = (c: { iat: number; exp?: number }): boolean => c.exp !== undefined && c.exp - c.iat <= 60;
+
+/** A plaintext relay in front of the broker that keeps what each client sent, so a check can read the
+ *  credential a connection presented, what it published and whether it is still open. */
+async function recordingRelay(port: number) {
+  const seen: { sent: string; open: boolean }[] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer((client) => {
+    const upstream = createConnection({ host: "127.0.0.1", port });
+    const row = { sent: "", open: true };
+    seen.push(row);
+    sockets.add(client).add(upstream);
+    client.on("data", (d: Buffer) => { row.sent += d.toString("latin1"); });
+    client.on("close", () => { row.open = false; upstream.destroy(); });
+    upstream.on("close", () => client.destroy());
+    client.on("error", () => {});
+    upstream.on("error", () => {});
+    client.pipe(upstream).pipe(client);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+  return { servers: `nats://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
+}
+
+/** The connections opened since `from` that presented a credential living 60 s or less. */
+const readConnections = (seen: { sent: string; open: boolean }[], from: number) => seen.slice(from).flatMap((row) => {
+  const line = /CONNECT (\{.*\})\r\n/.exec(row.sent)?.[1];
+  const jwt = line ? (JSON.parse(line) as { jwt?: string }).jwt : undefined;
+  if (!jwt) return [];
+  const claims = jwtClaims(jwt);
+  return shortLived(claims) ? [{ row, claims, jwt }] : [];
+});
+const publishesOnlyTheRecordRead = (sent: string, space: string): boolean => {
+  const published = sent.match(/^H?PUB [^\r\n]*/gm) ?? [];
+  const subject = pluginChannelSpaceStateSubject(space);
+  const bucket = subject.split(".")[1]!;
+  return published.length === 1 && published[0]!.startsWith(`PUB $JS.API.STREAM.MSG.GET.KV_${bucket} `) && sent.includes(subject);
+};
+/** Files under `root` that hold a user credential living 60 s or less. */
+const shortLivedOnDisk = (root: string): number => readdirSync(root, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile())
+  .filter((entry) => {
+    let text: string;
+    try { text = readFileSync(join(entry.parentPath, entry.name), "utf8"); }
+    catch (error) {
+      // A running broker renames its store files away between the listing and the read.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+    const jwt = /BEGIN NATS USER JWT-----\s+([\w.-]+)/.exec(text)?.[1];
+    return jwt !== undefined && shortLived(jwtClaims(jwt));
+  }).length;
+
+/** A private workspace holding the space's signer and the daemon's membership material. */
+async function stageRoot(auth: SpaceAuth): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), "cotal-e2e-doc-d-"));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, ".cotal", "auth"), { recursive: true });
+  saveSpaceAuth(authDir(root), auth);
+  const spaceDir = spaceMaterialDir(root, auth.space);
+  mkdirSync(spaceDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(spaceDir, "membership-observer.creds"), await mintMembershipObserverCreds(auth, newIdentity()), { mode: 0o600 });
+  writeFileSync(join(spaceDir, "connection-evictor.creds"), await mintConnectionEvictorCreds(auth, newIdentity()), { mode: 0o600 });
+  writeFileSync(join(spaceDir, "membership.json"), JSON.stringify({ accountId: auth.account.pub }), { mode: 0o600 });
+  return root;
+}
+
+/** What the read credential the renewal presented on the wire can do, rebuilt with the daemon's nkey. */
+async function readCredentialCells(servers: string, space: string, id: Identity, jwt: string | undefined): Promise<void> {
+  const records = `KV_${recordsBucket(space)}`;
+  const granted = jwt ? jwtClaims(jwt).nats : undefined;
+  check("D1 read credential: its rows are MSG.GET on the records stream and its own inbox",
+    JSON.stringify([granted?.pub?.allow, granted?.sub?.allow]) ===
+      JSON.stringify([[`$JS.API.STREAM.MSG.GET.${records}`], [`_INBOX_${id.id}.>`]]), granted);
+  let successes = 0, refusals = 0;
+  if (jwt) {
+    const nc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(credsFromJwt(jwt, id))), inboxPrefix: `_INBOX_${id.id}` });
+    try {
+      const jsm = await jetstreamManager(nc, { checkAPI: false });
+      const denied = (attempt: Promise<unknown>) => attempt.then(() => false, isPermissionDenied);
+      if ((await readPluginChannelSpaceState(jsm, space)).revision > 0) successes++;
+      if (await denied(nc.request(`cotal.${space}.probe`, "", { timeout: 2000 }))) refusals++;
+      const other = channelBucket(space);
+      if (await denied(jsm.streams.getMessage(`KV_${other}`, { last_by_subj: `$KV.${other}.probe` }))) refusals++;
+      const residual = await jsm.streams.getMessage(records, { last_by_subj: `$KV.${recordsBucket(space)}.probe` })
+        .then((row) => `answered (${row ? "a row" : "no row"})`, (e: Error) => `refused (${e.message})`);
+      console.log(`  residual, not counted: a MSG.GET of another records key with this credential was ${residual}`);
+    } finally {
+      await nc.close();
+    }
+  }
+  check("D1 read credential: 1 record read succeeds, 2 refusals (a publish elsewhere, MSG.GET on another bucket's stream)",
+    successes === 1 && refusals === 2, { successes, refusals });
+}
+
+async function renewalCells(): Promise<void> {
+  const b = await startBroker("d-renew");
+  const relay = await recordingRelay(b.port);
+  const root = await stageRoot(b.auth);
+  const id = newIdentity();
+  const path = join(spaceMaterialDir(root, b.space), DELIVERY_CREDS_KIND);
+  writeFileSync(path, await mintCreds(b.auth, id, "delivery", { expiresInSeconds: 300 }), { mode: 0o600 });
+  const base = workspaceSecretStore(root);
+  let mark = 0, openAtWrite = -1;
+  const store: SecretStore = {
+    get: (key) => base.get(key),
+    create: (key, value) => base.create(key, value),
+    delete: (key) => base.delete(key),
+    // The renewal waits on this write, so a read connection it had not closed by now stays open.
+    put: async (key, value) => {
+      await wait(100);
+      openAtWrite = readConnections(relay.seen, mark).filter((c) => c.row.open).length;
+      await base.put(key, value);
+    },
+  };
+  const renew = async (record: { servers: string; tls: boolean } | { recordUnread: true }) => {
+    mark = relay.seen.length;
+    openAtWrite = -1;
+    const results = await remintDaemonCreds(root, b.space, store, record);
+    return { row: results.find((r) => r.file === DELIVERY_CREDS_KIND), reads: readConnections(relay.seen, mark), issued: readFileSync(path, "utf8") };
+  };
+  const read = { servers: relay.servers, tls: false };
+
+  for (const state of STATES) {
+    if (state.record) await writeRecord(b.servers, b.auth, state.record);
+    const { row, reads, issued } = await renew(read);
+    check(`D1 renewal, ${state.name}: the re-signed delivery credential holds ${state.rows} plugin stream rows`,
+      row?.ok === true && holdsRows(issued, b.space, state.rows), { row, rows: pluginRows(issued, b.space) });
+    check(`D1 renewal, ${state.name}: 1 read credential for the same nkey reads only the record, is closed before the write and is in no file`,
+      reads.length === 1 && reads[0]!.claims.sub === id.id && credsClaims(issued).sub === id.id &&
+      publishesOnlyTheRecordRead(reads[0]!.row.sent, b.space) && openAtWrite === 0 && shortLivedOnDisk(root) === 0,
+      { reads: reads.length, openAtWrite, onDisk: shortLivedOnDisk(root) });
+  }
+
+  const last = await renew(read);
+  await readCredentialCells(b.servers, b.space, id, last.reads[0]?.jwt);
+  const tooLong = await mintCreds(b.auth, id, "delivery-mode-reader", { expiresInSeconds: 61 }).then(() => "issued", (e: Error) => e.message);
+  const atCap = await mintCreds(b.auth, id, "delivery-mode-reader", { expiresInSeconds: 60 }).then(() => "issued", (e: Error) => e.message);
+  check("D1 read credential: the mint refuses 61 seconds and issues 60",
+    /cannot live longer than 60 seconds/.test(tooLong) && atCap === "issued", { tooLong, atCap });
+
+  await writeRecord(b.servers, b.auth, { version: 1, enabled: true, epoch: 3 });
+  const before = relay.seen.length;
+  const unread = await renew({ recordUnread: true });
+  check("D1 renewal, record not read, switched on: it re-signs with 0 plugin stream rows over 0 connections",
+    unread.row?.ok === true && holdsRows(unread.issued, b.space, 0) && relay.seen.length === before,
+    { row: unread.row, rows: pluginRows(unread.issued, b.space).length, connections: relay.seen.length - before });
+  const control = await renew(read);
+  check("D1 renewal, record not read, control: the same space read from the broker gives 8 rows",
+    control.row?.ok === true && holdsRows(control.issued, b.space, 8), control.row);
+
+  await writeRecord(b.servers, b.auth, { version: 2 });
+  const bytes = readFileSync(path);
+  const refused = await renew(read);
+  check("D3 renewal: an unreadable record stops the mint with the named reason and leaves the file's bytes",
+    refused.row?.ok === false && /delivery credential not issued/.test(refused.row.error ?? "") && readFileSync(path).equals(bytes), refused.row);
+  await writeRecord(b.servers, b.auth, { version: 1, enabled: false, epoch: 4 });
+  // `iat` has whole seconds, and two re-signs of one nkey within one second can be identical bytes.
+  await wait(1100);
+  const readable = await renew(read);
+  check("D3 renewal, control: with a readable record the same call replaces the file",
+    readable.row?.ok === true && !readFileSync(path).equals(bytes), readable.row);
+}
+
+const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+async function launcherCells(): Promise<void> {
+  const b = await startBroker("d-launch");
+  const relay = await recordingRelay(b.port);
+  const root = await stageRoot(b.auth);
+  writeFileSync(join(spaceMaterialDir(root, b.space), "membership-rw.creds"), await mintCreds(b.auth, newIdentity(), "membership-rw"), { mode: 0o600 });
+  const record = canonicalLocalProcessPath(DELIVERY_PIDFILE, { root, space: b.space });
+  const recordedPid = () => existsSync(record) ? Number(readFileSync(record, "utf8").trim()) : undefined;
+  const stop = async () => {
+    const pid = recordedPid();
+    if (pid === undefined || !alive(pid)) return;
+    process.kill(pid, "SIGTERM");
+    if (!await until(() => !alive(pid), 10_000)) throw new Error(`the delivery daemon ${pid} did not stop`);
+  };
+  cleanups.push(() => { const pid = recordedPid(); if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL"); });
+  const cwd = process.cwd(), entry = process.argv[1]!;
+  process.chdir(root);
+  // The launcher re-execs this entry as the daemon.
+  process.argv[1] = cotalJs;
+  try {
+    const { ensureDelivery } = await import(pathToFileURL(join(repoRoot, "implementations", "cli", "dist", "lib", "delivery-proc.js")).href) as
+      { ensureDelivery: (o: { space: string; server: string }) => Promise<{ running: boolean }> };
+    const launch = () => ensureDelivery({ space: b.space, server: relay.servers });
+    const path = join(root, ".cotal", deliveryCredsKey(b.space, { injected: false, root }));
+
+    for (const state of STATES) {
+      if (state.record) await writeRecord(b.servers, b.auth, state.record);
+      const mark = relay.seen.length;
+      await launch();
+      const reads = readConnections(relay.seen, mark);
+      const issued = readFileSync(path, "utf8");
+      check(`D2 ensureDelivery, ${state.name}: the written credential holds ${state.rows} plugin stream rows`,
+        holdsRows(issued, b.space, state.rows), pluginRows(issued, b.space));
+      check(`D2 ensureDelivery, ${state.name}: 1 read credential for the same nkey reads only the record and is in no file`,
+        reads.length === 1 && reads[0]!.claims.sub === credsClaims(issued).sub && !reads[0]!.row.open &&
+        publishesOnlyTheRecordRead(reads[0]!.row.sent, b.space) && shortLivedOnDisk(root) === 0,
+        { reads: reads.length, onDisk: shortLivedOnDisk(root) });
+      await stop();
+    }
+
+    await writeRecord(b.servers, b.auth, { version: 2 });
+    const bytes = readFileSync(path);
+    const refusal = await launch().then(() => "", (e: Error) => e.message);
+    check("D3 ensureDelivery: an unreadable record stops it with the named reason, the file's bytes unchanged and no daemon started",
+      /delivery credential not issued/.test(refusal) && readFileSync(path).equals(bytes) && !(recordedPid() !== undefined && alive(recordedPid()!)), refusal);
+    await writeRecord(b.servers, b.auth, { version: 1, enabled: false, epoch: 4 });
+    const readable = await launch();
+    check("D3 ensureDelivery, control: with a readable record the same call replaces the file and starts the daemon",
+      readable.running && !readFileSync(path).equals(bytes), readable);
+    await stop();
+  } finally {
+    process.chdir(cwd);
+    process.argv[1] = entry;
+  }
+}
+
+async function upCells(): Promise<void> {
+  const home = mkdtempSync(join(tmpdir(), "cotal-e2e-doc-up-home-"));
+  const root = mkdtempSync(join(tmpdir(), "cotal-e2e-doc-up-root-"));
+  const configDir = join(home, "xdg");
+  let anchor: SmokeSandboxAnchor | undefined;
+  const space = `d-up-${randomUUID().slice(0, 8)}`;
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
+    COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1",
+  };
+  const cli = (cwd: string, ...args: string[]) => {
+    const options = { cwd, env, encoding: "utf8" as const, timeout: 180_000 };
+    assertSmokeSandboxDown(anchor, args, options);
+    const r = spawnSync(process.execPath, [cotalJs, ...args], options);
+    return { status: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+  };
+  const must = (run: { status: number | null; out: string }, what: string) => {
+    if (run.status !== 0) throw new Error(`${what} exited ${run.status}: ${run.out.slice(-1500)}`);
+  };
+  must(cli(home, "space", "create", space, "--root", root, "--json"), "space create");
+  anchor = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
+  cleanups.push(() => {
+    if (cli(root, "down", "--yes", "--json").status !== 0) { console.log(`  ✗ cleanup: down did not stop the stack; its folders stay`); return; }
+    rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+  const server = `nats://127.0.0.1:${await pickFreePort()}`;
+  const path = join(root, ".cotal", deliveryCredsKey(space, { injected: false, root }));
+  const stopDelivery = () => must(cli(root, "service", "stop", "stack-delivery", "--space", space, "--yes", "--json"), "service stop stack-delivery");
+  const up = () => cli(root, "up", "--no-manager", "--json");
+  must(cli(root, "up", "--server", server, "--no-manager", "--json"), "the first up");
+  const auth = (await getSpaceAuth(workspaceSecretStore(root), space))!;
+
+  for (const state of STATES) {
+    if (state.record) {
+      stopDelivery();
+      await writeRecord(server, auth, state.record);
+      must(up(), `up, ${state.name}`);
+    }
+    const issued = readFileSync(path, "utf8");
+    check(`D2 cotal up, ${state.name}: the written credential holds ${state.rows} plugin stream rows and no 60 s credential is in the root`,
+      holdsRows(issued, space, state.rows) && shortLivedOnDisk(root) === 0, pluginRows(issued, space));
+  }
+
+  stopDelivery();
+  await writeRecord(server, auth, { version: 2 });
+  const bytes = readFileSync(path);
+  const refused = up();
+  check("D3 cotal up: an unreadable record stops it with the named reason and leaves the file's bytes",
+    refused.status !== 0 && refused.out.includes("delivery credential not issued") && readFileSync(path).equals(bytes),
+    { status: refused.status, out: refused.out.slice(-800) });
+  await writeRecord(server, auth, { version: 1, enabled: false, epoch: 4 });
+  const readable = up();
+  check("D3 cotal up, control: with a readable record the same command replaces the file",
+    readable.status === 0 && !readFileSync(path).equals(bytes), { status: readable.status, out: readable.out.slice(-800) });
+}
+
+try {
+  const { servers, space, auth, dir } = await startBroker("e2e-doc");
+  const rogue = await createSpaceAuth(space);
+  const obs = await mintMembershipObserverCreds(auth, newIdentity());
+  const evictor = await mintConnectionEvictorCreds(auth, newIdentity());
+
+  // The CONNECTOR SEED STORE lives under `globalConfigDir()`, so it is the operator's real
+  // `~/.config/cotal` unless XDG_CONFIG_HOME says otherwise. Every `cotal` command here — the
+  // delivery daemon and each `doctor auth` — runs the seed reconcile, which REFUSES outright when
+  // the store's generation is newer than the binary being run. On a box whose store was stamped by
+  // a later release than the tip under test, three cells red with "this cotal X is older than the
+  // seed store's generation Y", which looks exactly like a behaviour red and is not one. Isolated,
+  // the suite grades the code and nothing else.
+  process.env.XDG_CONFIG_HOME = join(dir, "xdg");
+  mkdirSync(process.env.XDG_CONFIG_HOME, { recursive: true });
+  process.env.COTAL_HOME = join(dir, "cotal-home");
+  // The daemon `ensureDelivery` starts from this process inherits it.
+  process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
 
   const root = mkdtempSync(join(tmpdir(), "cotal-e2e-doc-root-"));
   mkdirSync(join(root, ".cotal", "auth"), { recursive: true });
@@ -121,7 +471,7 @@ try {
   cleanups.push(() => { void ep.stop?.(); });
 
   // HAPPY
-  const results = await remintDaemonCreds(root, space);
+  const results = await remintDaemonCreds(root, space, undefined, { servers, tls: false });
   const expected: { delivery?: string; membership?: string } = {};
   for (const r of results.filter((x) => x.ok)) { if (r.file === DELIVERY_CREDS_KIND && r.fingerprint) expected.delivery = r.fingerprint; else if (r.fingerprint) expected.membership = r.fingerprint; }
   const okReply = await adminReq(ep, "reloadCreds", { expected });
@@ -145,6 +495,10 @@ try {
 
   const dFix = runDoctor(root, true);
   check("`cotal doctor auth --fix` does NOT erase the refusal to green (still exit 5)", dFix.code === 5, `code=${dFix.code} ${dFix.out.slice(-250)}`);
+
+  await renewalCells();
+  await launcherCells();
+  await upCells();
 
   console.log(`\n${fail ? "✗" : "✓"} E2E DOCTOR-BINARY ${pass}/${pass + fail}`);
 } finally {
