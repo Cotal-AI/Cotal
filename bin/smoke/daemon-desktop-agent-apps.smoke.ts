@@ -53,10 +53,11 @@
  *  file's total is 256.
  *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes its pid to a marker file just
  *      before it exits, and exits 3, with a 60 s limit. 200 ms after the marker is seen, `process.kill(pid, 0)` throws ESRCH: a
- *      zombie still answers it, so the login has been reaped and its exit emitted. The signal is then aborted, before the close.
- *      The run reports code 3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted: the
- *      run reports cancelled. COUNT
- *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 login_gone_before_abort=1 abort_before_close=1 control_cancelled=1`;
+ *      zombie still answers it, so the login has been reaped and its exit emitted. The run is still pending then, since the
+ *      setsid holder keeps the output and no stop has come; the signal is then aborted, which settles it. The run reports code
+ *      3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted: the run reports
+ *      cancelled. COUNT
+ *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 login_gone_before_abort=1 pending_at_abort=1 control_cancelled=1`;
  *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in: the run has already settled, before
  *      the 1 s holder closes, and reports code 0 and not timed out. The control in the same cell is C8's looping login with the
  *      same limit: the run reports timed out. COUNT `own_exit_before_time_limit code=0 timed_out=0 settled_before_holder=1 control_timed_out=1`;
@@ -149,11 +150,12 @@
  *      the same holder: the limit kills the group, so the holder's file never appears and no status is written. COUNT
  *      `writer_survives_settle holder_finished=1 holder_status=0 control_holder_finished=0 control_holder_status=none`;
  *  R6: the kill path settles without waiting for output a process in another session holds. A looping login starts
- *      `setsid sh -c 'echo $$ > <pid>; sleep 5' &`, with a 300 ms limit. The cell records the order of two events: the run's
- *      settle, and the holder's exit, read from its pid. The settle comes first, timed out with no exit code. The control is a
- *      run with no stop: a login that exits 0 at once with a setsid holder that holds the output for 1 s and a 5 s limit; it
- *      settles only after the holder has exited, with code 0. COUNT
- *      `kill_settles_before_holder settled_first=1 timed_out=1 code=null control_settled_first=0 control_code=0`.
+ *      `setsid sh -c 'trap "touch <exited>" EXIT; sleep 5' &`, with a 300 ms limit. The holder's trap writes its file on EXIT,
+ *      before its exit closes the output, and the cell reads whether that file exists in the run's own settle callback, not by
+ *      polling. At the settle the holder has not exited, and the run reports timed out with no exit code. The control is a run
+ *      with no stop: a login that exits 0 at once with the same holder sleeping 1 s and a 5 s limit; it settles at the close,
+ *      after the holder's trap has run, with code 0. The run's own settle time is printed as a note. COUNT
+ *      `kill_settles_before_holder holder_exited_at_settle=0 timed_out=1 code=null control_holder_exited_at_settle=1 control_code=0`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
