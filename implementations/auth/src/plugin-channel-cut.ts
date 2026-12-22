@@ -116,8 +116,12 @@ async function authStreamBound({ registry }: PluginChannelCut): Promise<number> 
   return last?.seq ?? 0;
 }
 
-/** Every live `cred.` row of the space, revoked ones included: a revocation closes no connection. The
- *  closed enumeration parses each as its lifecycle's reservation says and throws on any other. */
+/** Every live `cred.` row of the space, revoked ones included: a revocation closes no connection. All
+ *  three kinds the closed enumeration returns are taken (roots, descendants and service custody
+ *  roots), because a record is keyed by whatever lifecycle and credential id the admitted bearer
+ *  carries (connection-records.ts:24-27), so a kind left out could leave a connection open. The read
+ *  throws on a row it cannot place, such as one with no UID reservation, a custody mark on an ordinary
+ *  lifecycle or a service root of another space, and then nothing is cut. */
 async function credentialRows(registry: LifecycleRegistry): Promise<CredentialLedgerRow[]> {
   const { roots, descendants, custody } = await enumerateRootRows(registry);
   return [...roots, ...descendants, ...custody].map(({ row }) => row);

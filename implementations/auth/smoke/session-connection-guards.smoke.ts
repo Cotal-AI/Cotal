@@ -17,7 +17,11 @@ import { executeEviction } from "../../delivery/src/evict-exec.js";
 import { authDir, connectionEvictorCredsKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import * as core from "@cotal-ai/core";
 import type { NativeIssuance } from "../src/native-issuance.js";
-import { listConnectionRecords } from "../src/connection-records.js";
+import { listConnectionRecords, recordConnection } from "../src/connection-records.js";
+import { bindNativeServiceName } from "../src/native-service-name.js";
+import { acquirePlaneClaim } from "../src/plane-claim.js";
+import { openServiceCustodyHost, runServiceBootstrap, sealServiceBootstrapIntent } from "../src/service-custody.js";
+import type { ValidatedUserToken } from "../src/token.js";
 import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { grantManagedActor, newActorToken } from "../src/ledger.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
@@ -595,8 +599,42 @@ try {
     await kv.put(rowKey, stored);
     const restored = await run().done;
     check("C11 an ordinary lifecycle's row carrying a custody mark makes the call throw, naming the row, with no request sent; with the row restored the same call verifies every pair",
-      thrown.includes(rowKey) && thrown.includes("has no service reservation") && !marked.events.some((e) => e.name === "evict") &&
+      thrown.includes(rowKey) && thrown.includes("has no service reservation") && marked.events.filter((e) => e.name === "evict").length === 0 &&
       restored.unverified.length === 0 && restored.cut > 0);
+
+    // A service root from the shipped custody writer. The writer needs the plane claim, which the auth
+    // service releases on close. The record is written by the callout's own recorder.
+    await cutHost.close();
+    const accountPublicKey = a.accountPublicKey, endpoint = "org.example.cut";
+    const instanceId = mintLifecycleUid(), lifecycleUid = mintLifecycleUid();
+    const actor = core.serviceEndpointActor({ accountPublicKey, space: a.space, owner, endpoint, instanceId });
+    const reservation: core.ServiceUidCustodyV1 = {
+      v: 1, kind: "native-service-uid", native: { accountPublicKey, space: a.space, lifecycleUid },
+      assignment: { owner, actor, endpoint, instanceId, duty: "serve" },
+      creation: { operationId: mintLifecycleUid(), requestDigest: core.contractDigest({ fixture: "cut", lifecycleUid }) },
+    };
+    await bindNativeServiceName(registry, { accountPublicKey, space: a.space }, {
+      v: 1, kind: "service-endpoint-host", requestId: "c".repeat(32), operation: "name-bind",
+      granter: { kind: "operator", auditId: "fixture-verified-claim" },
+      input: { endpoint, owner, expectedRevision: 0, claimReference: "fixture-namespace-claim" },
+    });
+    const tuple = (n: number) => ({ serverId: `NFIXTURE${n}`, cid: n, userNkey: `U${String.fromCharCode(64 + n).repeat(55)}` });
+    const hold = await acquirePlaneClaim({ nc: admin.nc, space: a.space, ledger: tuple(1), records: tuple(2), oracle: async () => { throw new Error("fixture: the auth service did not release the plane claim"); }, log: () => {} });
+    const custody = openServiceCustodyHost({ registry, hold, accountPublicKey }).host;
+    const booted = await runServiceBootstrap(sealServiceBootstrapIntent(custody, { reservation, notAfterMs: Date.now() + 60_000 }));
+    await hold.release();
+    if (booted.kind !== "active") throw new Error(`cut cells: the service bootstrap answered ${JSON.stringify(booted)}`);
+    const identity = newIdentity();
+    const service = await connect({ servers: fx.servers, authenticator: credsAuthenticator(enc(await mintCreds(a.auth, identity, "agent", { principal: { owner, actor }, lifecycleUid }))), inboxPrefix: `_INBOX_${identity.id}`, reconnect: false });
+    sockets.push(service);
+    await recordConnection(registryStores(registry).authKv, { space: a.space, token: { space: a.space, act: { lifecycleUid, credentialId: booted.root.credentialId } } as ValidatedUserToken, connection: pairOf(service), exp: Math.floor(Date.now() / 1000) + 60 });
+    const stamped = (await kv.get(`cred.${lifecycleUid}.${booted.root.credentialId}`))!.json<{ serviceCustody?: unknown }>().serviceCustody !== undefined;
+    const liveBefore = await works(service), serviceRecorded = await recorded();
+    const hosted = run();
+    const hostedResult = await hosted.done;
+    check("C12 the recorded connection of a service root the custody writer wrote is cut: its principal is asked for, it closes and every record is counted",
+      stamped && liveBefore && hosted.events.some((e) => e.principal === `${owner}.${actor}` && e.pairs === 1) &&
+      hostedResult.unverified.length === 0 && hostedResult.cut === serviceRecorded && await gone(service));
   } finally { await cutHost.close(); }
 } finally {
   for (const nc of sockets) await nc.close();
