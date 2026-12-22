@@ -611,7 +611,8 @@ try {
       restored.unverified.length === 0 && restored.cut > 0);
 
     // A service root from the shipped custody writer. The writer needs the plane claim, which the auth
-    // service releases on close. The record is written by the callout's own recorder.
+    // service releases on close. The connection is made with minted credentials, not admitted by the
+    // service callout, and its record is written with `recordConnection`, the call that callout makes.
     await cutHost.close();
     const accountPublicKey = a.accountPublicKey, endpoint = "org.example.cut";
     const instanceId = mintLifecycleUid(), lifecycleUid = mintLifecycleUid();
