@@ -36,9 +36,9 @@ import { mintCensusCells } from "./_mint-census-cells.js";
 import { removalLoginCells } from "./_removal-login-cells.js";
 
 /** The profiles the shared table covers. A profile added to the lifetime table fails the second cell until it is in the table. */
-const EXPECTED_PROFILES = 52;
+const EXPECTED_PROFILES = 53;
 /** One mint per profile, two for remote-manager (supervisor and executor), and the six scoped logins of this stream. */
-const EXPECTED_MINTS = 59;
+const EXPECTED_MINTS = 60;
 /** The one login that writes label rows without an Auth service in front of it (`staticLabelPurgerCreds`). */
 const STATIC_PURGER = "static-label-purger";
 const NON_PROFILE_KINDS = ["membership-observer", "account-census", "connection-evictor"];

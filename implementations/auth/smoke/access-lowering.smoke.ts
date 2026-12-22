@@ -709,7 +709,7 @@ const L7_SITES: readonly (readonly [string, () => Promise<unknown>])[] = [
 
 await cell("L7 no policy, byte-identical credentials", async ck => {
   const profiles = Object.entries(PROFILE_MINTS);
-  ck.eq("every Profile member has a digest", profiles.length, 52);
+  ck.eq("every Profile member has a digest", profiles.length, 53);
   ck.eq("and every call site", L7_SITES.length, 13);
   const digests = new Map<string, string>();
   const put = (key: string, first: string, again: string): void => {
@@ -729,9 +729,9 @@ await cell("L7 no policy, byte-identical credentials", async ck => {
   for (const line of lines) console.log(`    L7 ${line}`);
   console.log(`    L7 ordered sha256 ${sha(lines)}`);
   console.log(`    L7 checked ${lines.length + 1} digests`);
-  ck.eq("52 profiles, 13 sites", lines.length, 65);
+  ck.eq("53 profiles, 13 sites", lines.length, 66);
   const recorded = new Map(L7_RECORDED.map(({ key, digest }): [string, string] => [key, digest]));
-  ck.eq("the recorded table holds 65 distinct keys", recorded.size, 65);
+  ck.eq("the recorded table holds 66 distinct keys", recorded.size, 66);
   const diff = keyedDiff(recorded, digests);
   for (const key of diff.different) console.log(`    L7 different: ${key}`);
   ck.eq("no recorded key is missing", diff.missing, []);
