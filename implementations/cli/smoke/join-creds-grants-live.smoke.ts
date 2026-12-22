@@ -89,7 +89,7 @@ try {
       const channel = "ext.fixture.static-issuer";
       const mintForState = async (label: string) => {
         const file = join(dir, `routing-${label}.creds`);
-        const run = cli("auth", "mint", `routing_${label}`, "--space", space, "--provision", "--no-persona",
+        const run = cli("auth", "mint", `routing_${label.replaceAll("-", "_")}`, "--space", space, "--provision", "--no-persona",
           "--allow-subscribe", channel, "--allow-publish", channel, "--out", file);
         const code = await run.exited;
         check(`S1 ${label}: shipped auth mint writes one credential`, code === 0 && existsSync(file), run.output());
