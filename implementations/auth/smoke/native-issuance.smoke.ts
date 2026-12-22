@@ -333,12 +333,13 @@ try {
     && listingRows.sub.every(row => jwt?.nats?.sub?.allow?.includes(row));
   const reconnectEvents: string[] = [];
   const residentStatus = (async () => { for await (const status of resident.status()) reconnectEvents.push(status.type); })();
-  const beforeReconnectRows = await natkeys(kv), beforeReconnectMints = minted.length;
+  const beforeReconnectRows = await natkeys(kv), beforeReconnectMints = minted.length, beforeReconnectLogs = logs.length;
   await killAndAwaitExit(srv, "SIGTERM");
   releaseBroker();
   srv = spawn("nats-server", ["-c", brokerConfig], { stdio: "ignore" });
   releaseBroker = teardownOnSignal(srv, tmp);
   for (let i = 0; i < 50 && !(await isReachable(SERVERS)); i++) await wait(100);
+  await calloutNc.flush();
   for (let i = 0; i < 100 && !reconnectEvents.includes("reconnect") && !resident.isClosed(); i++) await wait(100);
   const reconnectRows = (await natkeys(kv)).filter(key => !beforeReconnectRows.includes(key));
   const reconnectHandedOut = minted.length - beforeReconnectMints;
@@ -346,11 +347,30 @@ try {
   if (reconnectHandedOut === 0) raceUnreleased.push(...reconnectRows);
   const listingRowsAfter = [...listingRows.pub.filter(row => reconnectedJwt?.nats?.pub?.allow?.includes(row)),
     ...listingRows.sub.filter(row => reconnectedJwt?.nats?.sub?.allow?.includes(row))];
-  const reconnectStatus = reconnectEvents.includes("reconnect") && !resident.isClosed() ? "admitted" : "denied";
-  console.log(`  C2 live same-name nats.js reconnect after broker restart: ${reconnectStatus}; listing rows: ${listingRowsAfter.length}`);
+  const reconnectStatus = reconnectEvents.includes("reconnect") && !resident.isClosed() ? "admitted" : resident.isClosed() ? "denied" : "timeout";
+  const reconnectReason = logs.slice(beforeReconnectLogs).map(line => /reason=(".*")$/.exec(line)?.[1]).find(Boolean) ?? "no refusal logged";
+  if (reconnectStatus === "timeout")
+    console.log(`  C2 live same-name nats.js reconnect after broker restart: timeout waiting for reconnect; events: ${reconnectEvents.join(",") || "none"}`);
+  else console.log(`  C2 live same-name nats.js reconnect after broker restart: ${reconnectStatus}; listing rows: ${listingRowsAfter.length}; reason: ${reconnectReason}`);
+
+  const controlConnId = `reconnectControl${mintLifecycleUid()}`;
+  const controlToken = listingAcceptedToken(controlConnId, (await validateUserToken(reconnectBearer,
+    { key: issuer.localKeySet(), issuer: ISS, audience: space })).exp);
+  const beforeControlMints = minted.length;
+  const reconnectControl = await tryConnectAs(reconnectBearer, controlConnId);
+  const controlRow = reconnectControl === "connected" ? await readAcceptedRow(setup.nc, space, controlToken) : undefined;
+  const controlJwt = minted.length === beforeControlMints + 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
+  const controlListingRows = controlRow === undefined ? undefined : listingGrantRows(space,
+    { owner: OWNER, actor: "mint_reconnect", uid: reconnect.uid }, { acceptedToken: controlToken, generation: controlRow.generation });
+  const controlHasRows = controlListingRows !== undefined
+    && controlListingRows.pub.every(row => controlJwt?.nats?.pub?.allow?.includes(row))
+    && controlListingRows.sub.every(row => controlJwt?.nats?.sub?.allow?.includes(row));
+  console.log(`  C2 fresh-name control after broker restart: ${reconnectControl}; listing rows: ${controlHasRows ? controlListingRows.pub.length + controlListingRows.sub.length : 0}`);
   check("C2 a live nats.js reconnect keeps its admitted name and bearer but drops the stale listing generation",
-    hasRows(firstReconnectJwt) && reconnectStatus === "admitted" && reconnectHandedOut === 1 && reconnectRows.length === 1 && listingRowsAfter.length === 0,
-    { reconnectStatus, reconnectHandedOut, reconnectRows: reconnectRows.length, reconnectEvents, listingRowsAfter });
+    hasRows(firstReconnectJwt) && reconnectStatus === "admitted" && reconnectHandedOut === 1 && reconnectRows.length === 1 && listingRowsAfter.length === 0
+      && reconnectControl === "connected" && minted.length === beforeControlMints + 1 && controlHasRows,
+    { reconnectStatus, reconnectHandedOut, reconnectRows: reconnectRows.length, reconnectEvents, listingRowsAfter,
+      reconnectReason, reconnectControl, controlHasRows });
   await resident.close();
   await residentStatus;
 
