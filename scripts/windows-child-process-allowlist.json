@@ -5,7 +5,7 @@
   "bin/daemon/computer-name.ts": {
     "execFileSync(\"/usr/sbin/scutil\", [\"--get\", key])": "macOS computer name probe."
   },
-  "bin/daemon/install.ts": {
+  "bin/daemon/install-linux-autostart.ts": {
     "spawnSync(\"loginctl\", [...args, \"--no-ask-password\", \"--no-pager\"])": "Linux systemd user service install."
   },
   "bin/daemon/manager-host-linux.ts": {
