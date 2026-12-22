@@ -37,8 +37,8 @@ import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { holdStopRequests } from "./stop-requests.js";
-import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
-import { verifyStartingLinuxServiceNode } from "./install-service-node.js";
+import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstallFrom, planUninstall, recordedUnit, repairMissingInstalledProgram, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
+import { refuseHome, snapshotHome, verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
@@ -529,6 +529,9 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
   }
   const { paths, home } = resolveTarget(args, op);
   if (op === "install") {
+    // Both paths read the home once here, before anything else reads it, and refuse a home they cannot use. The dry run
+    // decides from this read; the real install reads again after its resume, which may write there, and compares the two.
+    const early = process.platform === "linux" ? refuseHome(paths.state, snapshotHome(paths.state)) : undefined;
     const dry = values["dry-run"] === true;
     if (!dry && await repairMissingInstalledProgram(paths, home)) {
       const result = { ...planUninstall(paths, home), state: "repaired" };
@@ -537,7 +540,7 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
       ] }));
       return;
     }
-    const r = dry ? { ...planInstall(paths, home), state: "would-install" as const } : await applyInstall(paths, home);
+    const r = dry ? { ...planInstallFrom(paths, home, early), state: "would-install" as const } : await applyInstall(paths, home, undefined, early);
     const warning = dry ? undefined : linuxAutostartWarning(paths, home);
     const autostart = warning === null ? linuxAutostartUnverified(r.unit, r.user) : warning;
     const linger = warning === null ? "could not be verified" : r.lingerAlready ? "already enabled" : dry ? "would be enabled" : ("lingerEnabled" in r && r.lingerEnabled) ? "enabled by this install" : "not enabled";
