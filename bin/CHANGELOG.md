@@ -1,5 +1,33 @@
 # cotal-ai
 
+## 0.220.0
+
+### Patch Changes
+
+- 13b985c: When an agent app's installer, update, removal, sign-in or version read is stopped by its time limit or a cancel, Cotal no longer waits without limit for that command's output to close: once the command has exited, it waits at most one more second for the output to close, then goes on with the output it has read. If Cotal had already seen the command exit when the limit or cancel came, nothing is stopped, Cotal reports the command's own exit, and a process it started keeps running, even if it keeps writing output; the version read Cotal makes for an app's row, for example, ends one second after its limit and still shows the version the command printed. A command whose exit Cotal has not seen yet when its time limit or a cancel comes, for example while the background service is busy, is still stopped, even if it had already exited. Cotal then reports a time limit as one, and a cancelled sign-in as cancelled unless its login exited with code 0. Sign-in checks and the Manager's app version list also stop waiting for output within one second once the time limit has passed and the command has exited. If Cotal had already seen the command exit when the time limit arrived, it uses that answer. Otherwise, Cotal shows sign-in as unknown or leaves the version unreported. On Windows, the installer that replaces an older standalone Codex runs its own way and is unchanged. On Linux and macOS, Cotal still waits for an installer's download to end before it reports how the installer went.
+- cb77252: On Linux, `cotal daemon install` can restore the background service's record after its daemon folder was deleted or emptied while the service kept running, and `cotal daemon install --dry-run` reports that it would. An emptied folder used to be refused. A daemon folder counts as lost when it is absent or empty, or holds only an entry at its repair lock's path that the lock would take over; anything else is refused, by both. The real install used to set a daemon folder this account can't list to 0700 and go on, except at mode 000 or with an unfinished service change, where the two commands refused it with different errors. Now both refuse it with the same error, leave it as it is, and give the command to fix it. A daemon folder owned by another account is refused by both, too. The dry run reads the daemon folder once, and the real install reads it once to refuse early and once to decide, and checks it again under its lock, each time through a handle that doesn't follow a link, so every decision comes from one read. The real install sets the folder to 0700 only once it has decided to go ahead or to wait for the lock, and if that changed the mode, a refusal after that says so. This doesn't stop another process from changing the folder during an install: the install refuses a change it sees, by the folder's identity and the names in it, and doesn't see one made after its last read.
+- 77d9aaa: Cotal can now say that it couldn't confirm this computer's access to a space, and that it is trying again, while the agent host there keeps running. Stop and Open in Terminal then explain why they cannot reach the running agent.
+- 511f51f: On Linux app packages, `cotal update --check` now says it couldn’t check for updates when the check result is unknown. The exit code stays 3.
+- 6d1a9a0: The Linux install docs now say what to do when a deb or rpm from before the system updater can't update itself: install the newest package once by hand. If that package has the updater, later updates install automatically by default. The docs also say how to turn automatic installs off, and that RPM systems need DNF5.
+- 2fe3196: On Linux, `cotal daemon install --dry-run` now accounts for the permissions that a real install would set on the default daemon folder when the background service is already installed. The preview leaves the folder's permissions unchanged.
+- Updated dependencies [511f51f]
+- Updated dependencies [1f37847]
+- Updated dependencies [49f2d19]
+- Updated dependencies [57572ef]
+- Updated dependencies [52c5bf2]
+- Updated dependencies [4fd3bac]
+  - @cotal-ai/cli@0.220.0
+  - @cotal-ai/workspace@0.220.0
+  - @cotal-ai/manager@0.220.0
+  - @cotal-ai/auth@0.220.0
+  - @cotal-ai/core@0.220.0
+  - @cotal-ai/delivery@0.220.0
+  - @cotal-ai/runtime@0.220.0
+  - @cotal-ai/connector-core@0.220.0
+  - @cotal-ai/registry@0.220.0
+  - @cotal-ai/owner-session@0.220.0
+  - @cotal-ai/seat@0.220.0
+
 ## 0.219.1
 
 ### Patch Changes
