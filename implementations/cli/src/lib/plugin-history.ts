@@ -62,5 +62,5 @@ export function pluginSwitchRefusal(command: "backup" | "restore", space: string
     "run backup create again without --only registry to take a full backup; this release does not restore a full backup that carries plugin history or whose switch records do not both read as off");
   return pluginChannelRefusal(reason, space,
     `restore needs both plugin channel switch records of the restored store to read as off, and ${objection.record}; ${outcome}`,
-    "keep this backup and the store it was taken from; this release cannot restore it");
+    "keep this backup and the store it was taken from; a restore goes ahead only when both records of the restored store read as off");
 }
