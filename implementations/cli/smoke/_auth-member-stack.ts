@@ -50,7 +50,7 @@ export function stackFixture(prefix: string) {
 export const provenGone = (value: ServiceInstance): boolean => ["gone", "previous-boot", "foreign-pid"].includes(observeServiceProcess(value));
 /** One launch of an observed member: its launchRequestId, process, and process-bound readiness. */
 /** `launcher` is the recorded identity of the process that launched it, which attributes a launch to one controller. */
-export interface Occurrence { definition: "stack-auth" | "stack-delivery"; instanceId: string; launchRequestId: string; launcher: ProcessIdentityRecord; firstSeenAt: number; deliveryUpAtFirstSeen: boolean; seenRunning: boolean; process?: ProcessIdentityRecord; readyAt?: number }
+export interface Occurrence { definition: "stack-auth" | "stack-delivery"; instanceId: string; launchRequestId: string; launcher: ProcessIdentityRecord; firstSeenAt: number; deliveryUpAtFirstSeen: boolean; seenRunning: boolean; process?: ProcessIdentityRecord; readyAt?: number; readySeenAt?: number }
 /** True while the pinned process still runs; an unpinned record is treated as live, so it is never called ended. */
 /** A recorded process that still runs: its start token matches and it has not exited unreaped. */
 export const processLive = (record: ProcessIdentityRecord): boolean => { if (exitedUnreaped(record)) return false; try { return ownedBirthLive(record); } catch { return true; } };
@@ -101,7 +101,10 @@ async function openStack(fixture: StackFixture, name: string, owned: { close?: (
       if (m.process && !occurrence.process) occurrence.process = m.process;
       if (m.process && observeServiceProcess(m) === "running") occurrence.seenRunning = true;
       const ready = m.adapterReadiness;
-      if (ready && occurrence.process && ready.process.pid === occurrence.process.pid && ready.process.token === occurrence.process.token) occurrence.readyAt = Date.parse(ready.observedAt);
+      if (ready && occurrence.process && ready.process.pid === occurrence.process.pid && ready.process.token === occurrence.process.token) {
+        occurrence.readyAt = Date.parse(ready.observedAt);
+        occurrence.readySeenAt ??= Date.now();
+      }
       if (!known) occurrences.set(m.launchRequestId, occurrence);
     }
   };

@@ -135,6 +135,16 @@ async function freshGrantRows(stack: Stack): Promise<string[] | undefined> {
 const sameGrantRows = (before: string[] | undefined, after: string[] | undefined): boolean =>
   before !== undefined && after !== undefined && JSON.stringify(before) === JSON.stringify(after);
 
+const processDetail = (process_: { pid: number; token: string } | undefined) => process_ ? { pid: process_.pid, token: process_.token } : null;
+const deliveryEvidence = (stack: Stack, instanceId: string, seen: Set<string>) => {
+  const record = stack.members("stack-delivery").find((row) => row.instanceId === instanceId);
+  const occurrence = record ? stack.occurrences().find((row) => row.definition === "stack-delivery" && row.launchRequestId === record.launchRequestId) : undefined;
+  return { record, occurrence, launches: deliveryRelaunchesOf(stack, instanceId, seen).map((row) => ({
+    launchRequestId: row.launchRequestId, firstSeenAt: row.firstSeenAt, readySeenAt: row.readySeenAt ?? null,
+    process: processDetail(row.process), readyAt: row.readyAt ?? null,
+  })) };
+};
+
 
 /** The relaunch record the foreground up keeps under the project's .cotal for this stack's auth instance,
  *  found by its file name pattern so the cell does not depend on how the name encodes the space. */
@@ -358,15 +368,19 @@ async function deliveryDownCell(): Promise<void> {
       for (const label of [LABELS.deliveryRelaunch, LABELS.deliveryFreshReadiness, LABELS.deliveryGrantRows]) setupFailed(label, "the lever did not hold");
       return;
     }
-    await until(() => deliveryRelaunchesOf(stack, delivery.instanceId, seen).some((o) => o.readyAt !== undefined), 60_000);
+    await until(() => {
+      const { record } = deliveryEvidence(stack, delivery.instanceId, seen), ready = record?.adapterReadiness;
+      return record?.process !== undefined && ready?.process.pid === record.process.pid && ready.process.token === record.process.token;
+    }, 60_000);
     stack.observe();
-    const next = deliveryRelaunchesOf(stack, delivery.instanceId, seen)[0];
+    const evidence = deliveryEvidence(stack, delivery.instanceId, seen), next = evidence.occurrence, ready = evidence.record?.adapterReadiness;
     const authNow = stack.running("stack-auth")[0]?.process;
     const firstAuth = first.process!;
-    check(LABELS.deliveryRelaunch, next?.process !== undefined && authNow?.pid === firstAuth.pid && authNow.token === firstAuth.token,
+    check(LABELS.deliveryRelaunch, evidence.record?.process !== undefined && authNow?.pid === firstAuth.pid && authNow.token === firstAuth.token,
       { deliveryRelaunched: next !== undefined, authRestarted: authNow?.pid !== firstAuth.pid || authNow?.token !== firstAuth.token });
-    check(LABELS.deliveryFreshReadiness, next?.readyAt !== undefined && next.process !== undefined,
-      { processBoundReadiness: next?.readyAt !== undefined, upRunning: !stack.state.exited });
+    const processBound = evidence.record?.process !== undefined && ready?.process.pid === evidence.record.process.pid && ready.process.token === evidence.record.process.token;
+    check(LABELS.deliveryFreshReadiness, processBound,
+      { deliveryLaunchRequestId: evidence.record?.launchRequestId ?? null, deliveryProcess: processDetail(evidence.record?.process), readinessProcess: processDetail(ready?.process), readinessObservedAt: ready?.observedAt ?? null, occurrenceReadySeenAt: next?.readySeenAt ?? null, launches: evidence.launches, upRunning: !stack.state.exited });
     const afterRows = await freshGrantRows(stack);
     check(LABELS.deliveryGrantRows, sameGrantRows(grantRowsBefore, afterRows), { before: grantRowsBefore ?? "not minted", after: afterRows ?? "not minted" });
   } catch (error) { harness("delivery-down stack", error); }
@@ -386,10 +400,19 @@ async function orderedRecoveryCell(): Promise<void> {
     const authGone = deliveryGone && auth?.process !== undefined && killRecorded(auth.process) && await until(() => provenGone(auth), 10_000);
     if (!authGone) { setupFailed(LABELS.orderedRecovery, "delivery and auth were not both proven gone"); return; }
     if (!delivery || !auth) { setupFailed(LABELS.orderedRecovery, "delivery or auth record disappeared"); return; }
-    await until(() => deliveryRelaunchesOf(stack, delivery.instanceId, seen).some((o) => o.readyAt !== undefined) && relaunchesOf(stack, auth.instanceId, seen).some((o) => o.readyAt !== undefined), 90_000);
-    const nextDelivery = deliveryRelaunchesOf(stack, delivery.instanceId, seen)[0], nextAuth = relaunchesOf(stack, auth.instanceId, seen)[0];
-    check(LABELS.orderedRecovery, nextDelivery?.readyAt !== undefined && nextAuth?.firstSeenAt !== undefined && nextDelivery.readyAt <= nextAuth.firstSeenAt,
-      { deliveryReadyBeforeAuthLaunch: nextDelivery?.readyAt !== undefined && nextAuth?.firstSeenAt !== undefined ? nextDelivery.readyAt <= nextAuth.firstSeenAt : false, authLaunches: relaunchesOf(stack, auth.instanceId, seen).length });
+    await until(() => {
+      const deliveryNow = deliveryEvidence(stack, delivery.instanceId, seen), authNow = stack.members("stack-auth").find((row) => row.instanceId === auth.instanceId);
+      const ready = deliveryNow.record?.adapterReadiness;
+      return deliveryNow.record?.process !== undefined && ready?.process.pid === deliveryNow.record.process.pid && ready.process.token === deliveryNow.record.process.token
+        && authNow?.launchRequestId !== auth.launchRequestId && authNow.adapterReadiness !== undefined;
+    }, 90_000);
+    stack.observe();
+    const deliveryNow = deliveryEvidence(stack, delivery.instanceId, seen), authNow = stack.members("stack-auth").find((row) => row.instanceId === auth.instanceId);
+    const nextDelivery = deliveryNow.occurrence, nextAuth = authNow ? stack.occurrences().find((row) => row.definition === "stack-auth" && row.launchRequestId === authNow.launchRequestId) : undefined;
+    const ready = deliveryNow.record?.adapterReadiness, processBound = deliveryNow.record?.process !== undefined && ready?.process.pid === deliveryNow.record.process.pid && ready.process.token === deliveryNow.record.process.token;
+    const ordered = processBound && nextDelivery?.readySeenAt !== undefined && nextAuth?.firstSeenAt !== undefined && nextDelivery.readySeenAt <= nextAuth.firstSeenAt;
+    check(LABELS.orderedRecovery, ordered,
+      { deliveryLaunchRequestId: deliveryNow.record?.launchRequestId ?? null, deliveryProcess: processDetail(deliveryNow.record?.process), readinessProcess: processDetail(ready?.process), readinessObservedAt: ready?.observedAt ?? null, deliveryReadySeenAt: nextDelivery?.readySeenAt ?? null, authLaunches: relaunchesOf(stack, auth.instanceId, seen).map((row) => ({ launchRequestId: row.launchRequestId, firstSeenAt: row.firstSeenAt, process: processDetail(row.process) })), deliveryLaunches: deliveryNow.launches });
     const orderedRows = await freshGrantRows(stack);
     check(LABELS.orderedGrantRows, sameGrantRows(grantRowsBefore, orderedRows), { before: grantRowsBefore ?? "not minted", after: orderedRows ?? "not minted" });
   } catch (error) { harness("ordered recovery stack", error); }
@@ -413,23 +436,25 @@ async function deliveryRefusalCell(shape: DeliveryRefusalShape, label: string): 
     const deliveryProcess = delivery.process, deliverySeen = new Set(stack.occurrences().map((o) => o.launchRequestId));
     let deliveryControl: ServiceInstanceSnapshot | undefined;
     if (shape !== "old-not-ready") heldLock = acquireMaintenanceLock(stack.mesh, { operation: `hold delivery ${shape} for refusal cell` });
+    // The store resolves COTAL_HOME when read or commit runs, so the complete operation belongs
+    // inside underHome. Constructing it there and calling it later reads the suite runner's home.
     if (shape === "held") {
-      const store = stack.underHome(() => serviceInstanceStore(stack.space)), current = store.read(delivery.instanceId);
+      const current = stack.underHome(() => serviceInstanceStore(stack.space).read(delivery.instanceId));
       if (!current || !killRecorded(deliveryProcess, "SIGSTOP")) { setupFailed(label, "delivery could not be held"); return false; }
       deliveryControl = current;
-      stack.underHome(() => store.commit(delivery.instanceId, current, { ...current.record.value, state: "stopped", updatedAt: new Date().toISOString() }));
+      stack.underHome(() => serviceInstanceStore(stack.space).commit(delivery.instanceId, current, { ...current.record.value, readiness: "not-checked", adapterReadiness: undefined, updatedAt: new Date().toISOString() }));
     } else if (shape === "process-gone") {
       const ended = killRecorded(deliveryProcess) && await until(() => provenGone(delivery), 10_000);
       if (!ended) { setupFailed(label, "delivery was not proven gone"); return false; }
-      const store = stack.underHome(() => serviceInstanceStore(stack.space)), current = store.read(delivery.instanceId);
+      const current = stack.underHome(() => serviceInstanceStore(stack.space).read(delivery.instanceId));
       if (!current) { setupFailed(label, "delivery record disappeared"); return false; }
       deliveryControl = current;
-      stack.underHome(() => store.commit(delivery.instanceId, current, { ...current.record.value, state: "stopped", updatedAt: new Date().toISOString() }));
+      stack.underHome(() => serviceInstanceStore(stack.space).commit(delivery.instanceId, current, { ...current.record.value, state: "stopped", updatedAt: new Date().toISOString() }));
     }
     if (shape === "old-not-ready") {
-      const store = stack.underHome(() => serviceInstanceStore(stack.space)), current = store.read(delivery.instanceId);
+      const current = stack.underHome(() => serviceInstanceStore(stack.space).read(delivery.instanceId));
       if (!current) { setupFailed(label, "delivery record disappeared"); return false; }
-      stack.underHome(() => store.commit(delivery.instanceId, current, { ...current.record.value, readiness: "not-checked", adapterReadiness: undefined, updatedAt: new Date().toISOString() }));
+      stack.underHome(() => serviceInstanceStore(stack.space).commit(delivery.instanceId, current, { ...current.record.value, readiness: "not-checked", adapterReadiness: undefined, updatedAt: new Date().toISOString() }));
     }
     if (heldLock) { releaseMaintenanceLock(heldLock); heldLock = undefined; }
     const authEnded = killRecorded(auth.process) && await until(() => provenGone(auth), 10_000);
@@ -441,17 +466,25 @@ async function deliveryRefusalCell(shape: DeliveryRefusalShape, label: string): 
     const claimDuring = await planeClaim(stack);
     if (!claimDuring) { setupFailed(label, "the auth plane claim disappeared during refusal"); return false; }
     if (shape === "held" || shape === "process-gone") {
-      const store = stack.underHome(() => serviceInstanceStore(stack.space)), current = store.read(delivery.instanceId);
+      const current = stack.underHome(() => serviceInstanceStore(stack.space).read(delivery.instanceId));
       if (!current || !deliveryControl || shape === "held" && !killRecorded(deliveryProcess)) { setupFailed(label, "delivery could not be prepared for the control"); return false; }
       if (shape === "held" && !(await until(() => !processLive(deliveryProcess), 10_000))) { setupFailed(label, "held delivery was not proven gone for the control"); return false; }
-      stack.underHome(() => store.commit(delivery.instanceId, current, { ...deliveryControl.record.value, updatedAt: new Date().toISOString() }));
+      stack.underHome(() => serviceInstanceStore(stack.space).commit(delivery.instanceId, current, { ...deliveryControl.record.value, updatedAt: new Date().toISOString() }));
     }
     if (shape === "old-not-ready" && !(killRecorded(deliveryProcess) && await until(() => provenGone(delivery), 10_000))) { setupFailed(label, "old delivery process was not proven gone for the control"); return false; }
-    await until(() => deliveryRelaunchesOf(stack, delivery.instanceId, deliverySeen).some((o) => o.readyAt !== undefined) && relaunchesOf(stack, auth.instanceId, seenAuth).some((o) => o.readyAt !== undefined), 90_000);
-    const newDelivery = deliveryRelaunchesOf(stack, delivery.instanceId, deliverySeen)[0], control = relaunchesOf(stack, auth.instanceId, seenAuth)[0];
+    await until(() => {
+      const deliveryNow = deliveryEvidence(stack, delivery.instanceId, deliverySeen), authNow = stack.members("stack-auth").find((row) => row.instanceId === auth.instanceId);
+      const ready = deliveryNow.record?.adapterReadiness;
+      return deliveryNow.record?.process !== undefined && ready?.process.pid === deliveryNow.record.process.pid && ready.process.token === deliveryNow.record.process.token
+        && authNow?.launchRequestId !== auth.launchRequestId && authNow.adapterReadiness !== undefined;
+    }, 90_000);
+    stack.observe();
+    const deliveryNow = deliveryEvidence(stack, delivery.instanceId, deliverySeen), authNow = stack.members("stack-auth").find((row) => row.instanceId === auth.instanceId);
+    const newDelivery = deliveryNow.occurrence, control = authNow ? stack.occurrences().find((row) => row.definition === "stack-auth" && row.launchRequestId === authNow.launchRequestId) : undefined;
+    const ready = deliveryNow.record?.adapterReadiness, processBound = deliveryNow.record?.process !== undefined && ready?.process.pid === deliveryNow.record.process.pid && ready.process.token === deliveryNow.record.process.token;
     const rows = await freshGrantRows(stack);
-    check(label, refused && newDelivery?.readyAt !== undefined && control?.firstSeenAt !== undefined && newDelivery.readyAt <= control.firstSeenAt && sameGrantRows(grantRowsBefore, rows),
-      { authLaunchesWhileRefused: refused ? 0 : relaunchesOf(stack, auth.instanceId, seenAuth).length, deliveryReadyBeforeAuthControl: newDelivery?.readyAt !== undefined && control?.firstSeenAt !== undefined ? newDelivery.readyAt <= control.firstSeenAt : false, before: grantRowsBefore ?? "not minted", after: rows ?? "not minted" });
+    check(label, refused && processBound && newDelivery?.readySeenAt !== undefined && control?.firstSeenAt !== undefined && newDelivery.readySeenAt <= control.firstSeenAt && sameGrantRows(grantRowsBefore, rows),
+      { authLaunchesWhileRefused: refused ? 0 : relaunchesOf(stack, auth.instanceId, seenAuth).length, deliveryLaunchRequestId: deliveryNow.record?.launchRequestId ?? null, deliveryProcess: processDetail(deliveryNow.record?.process), readinessProcess: processDetail(ready?.process), readinessObservedAt: ready?.observedAt ?? null, deliveryReadySeenAt: newDelivery?.readySeenAt ?? null, authFirstSeenAt: control?.firstSeenAt ?? null, before: grantRowsBefore ?? "not minted", after: rows ?? "not minted" });
     return claimAfterAuthExit !== undefined
       && claimBefore.claimId === claimAfterAuthExit.claimId && claimAfterAuthExit.claimId === claimDuring.claimId
       && claimBefore.generation === claimAfterAuthExit.generation && claimAfterAuthExit.generation === claimDuring.generation;
