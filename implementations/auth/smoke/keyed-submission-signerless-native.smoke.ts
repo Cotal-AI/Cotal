@@ -13,7 +13,7 @@ if (process.argv[2] === "agent-bearer") {
   process.exit(0);
 }
 import nodeAssert from "node:assert/strict";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -39,6 +39,7 @@ import { interruptedRunRecoveryDir, readInterruptedRunRecovery } from "../../man
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { homeCotalDir, recordMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import "../../runtime/src/index.js";
+privateUserHome();
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 

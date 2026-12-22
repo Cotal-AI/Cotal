@@ -19,7 +19,7 @@
  * every launch artifact. Needs dist built (imports the packages by name).
  * Run with: pnpm smoke:stack-connectors
  */
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
@@ -34,6 +34,8 @@ import { piConnector } from "@cotal-ai/pi";
 import { seatSkillsForLine } from "../../extensions/connector-opencode/src/seat-own-env.js";
 import { setupProfile } from "../../extensions/connector-hermes/src/launch.js";
 import { codexStackSkillsRoot } from "../../extensions/connector-codex/src/stack-skills.js";
+import { STRUCTURED_PLAN_ENV, type StructuredLaunchPlan } from "../../extensions/connector-claude-code/src/structured-launch.js";
+import { STRUCTURED_FLOOR } from "../../extensions/connector-claude-code/src/structured-transport.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const { check, finish, passed, failed } = createSuite();
@@ -68,6 +70,9 @@ const argPair = (args: readonly string[], flag: string, val: string): boolean =>
   return false;
 };
 
+const stackPluginArgs = (args: readonly string[]): number =>
+  args.filter((arg, i) => arg === STACK.root && args[i - 1] === "--plugin-dir").length;
+
 /** The resolver every launcher calls before a connector refuses a stack this build does not ship,
  *  in one shape for every harness name. No connector runs here. */
 function resolverRefusesUnknown(label: string, harness: string): void {
@@ -88,6 +93,29 @@ try {
     check("a persona without a stack gets no trace of the bundle", !off.text.includes(SKILLS) && !off.text.includes("cstack"), off.spec.args);
     discardLaunchArtifacts(on.spec.artifacts);
     discardLaunchArtifacts(off.spec.artifacts);
+  }
+  // A structured seat starts Claude Code with the arguments in the plan its controller reads, not
+  // with `spec.args`. The stand-in `claude` only reports a version. Structured mode is Linux only.
+  if (process.platform === "linux") {
+    const stacks = stacksFor("claude", ["coding"]);
+    const claude = join(root, "claude");
+    writeFileSync(claude, `#!/bin/sh\necho '${STRUCTURED_FLOOR} (Claude Code)'\n`, { mode: 0o755 });
+    writeFileSync(join(root, ".claude.json"), JSON.stringify({ projects: { [realpathSync(root)]: { hasTrustDialogAccepted: true } } }));
+    const interactive = built(claudeConnector, { name: "claude-interactive", stacks });
+    const configDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = root;
+    const structured = built(claudeConnector, {
+      name: "claude-structured", stacks, cwd: root, resolvedBinaries: { claude }, launchOptions: { "seat-mode": "structured" },
+    });
+    if (configDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = configDir;
+    const plan = JSON.parse(readFileSync(structured.spec.env![STRUCTURED_PLAN_ENV]!, "utf8")) as StructuredLaunchPlan;
+    const interactiveCount = stackPluginArgs(interactive.spec.args);
+    const structuredCount = stackPluginArgs(plan.args);
+    check(`interactive launch, --plugin-dir arguments naming the stack root: ${interactiveCount}`, interactiveCount === 1);
+    check(`structured launch, --plugin-dir arguments naming the stack root: ${structuredCount}`, structuredCount === 1);
+    discardLaunchArtifacts(interactive.spec.artifacts);
+    discardLaunchArtifacts(structured.spec.artifacts);
   }
   resolverRefusesUnknown("claude code", "claude");
 

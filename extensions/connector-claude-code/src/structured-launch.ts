@@ -4,7 +4,7 @@ import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from "node
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type LaunchOpts, type LaunchSpec, type SeatModeInfo, type SeatModeOpts } from "@cotal-ai/core";
-import { aclEnv, controlEndpoint, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv } from "@cotal-ai/connector-core";
+import { aclEnv, controlEndpoint, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv, stackPluginDirs } from "@cotal-ai/connector-core";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
@@ -93,6 +93,7 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (opts.model) args.push("--model", opts.model);
   if (opts.variant) args.push("--effort", opts.variant);
   if (opts.mcpServersExclusive) args.push("--strict-mcp-config");
+  for (const dir of stackPluginDirs(opts.stacks ?? [])) args.push("--plugin-dir", dir);
   return { bin, args, permissionMode, sharedServers: opts.mcpServers ?? {}, childEnvAllow: opts.envAllow ?? [] };
 }
 

@@ -27,7 +27,8 @@
  *
  * Run: pnpm smoke:session-ledger-local   (pnpm build first; needs nats-server + node on PATH)
  */
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const SUBCOMMAND = process.argv[2] ?? "";
 if (SUBCOMMAND === "auth-service") {

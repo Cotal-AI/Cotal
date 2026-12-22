@@ -1,6 +1,6 @@
 /** Real owned authority and broker; the upstream tool reply is an inert fixture, not Linear data. */
 import nodeAssert from "node:assert/strict";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, privateUserHome } from "@cotal-ai/smoke-kit";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { createServer } from "node:http";
 import { EventEmitter, once } from "node:events";
@@ -26,6 +26,7 @@ import { SERVICE_CALLER_PAYLOAD_FLOOR } from "../../auth/src/service-caller-payl
 import { LINEAR_CAPABILITY, LINEAR_COMMANDS } from "../src/contract.js";
 import { linearUserAuthRequest, serveLinearUserAuth } from "../src/user-auth-serve.js";
 import { LinearUpstream } from "../src/upstream.js";
+privateUserHome();
 
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;

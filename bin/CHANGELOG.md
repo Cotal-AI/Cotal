@@ -1,5 +1,35 @@
 # cotal-ai
 
+## 0.219.1
+
+### Patch Changes
+
+- 8b61765: In the desktop app's Agent apps, a sign-in that the background service runs and names now shows a Cancel button on the app's row and on its own page while it waits for the browser. A sign-in the app runs itself shows no Cancel. When the background service can't cancel it, the app says "This background service can't cancel a sign-in. The sign-in ends when you finish it in your browser, or when it times out."
+- d794ac6: Make full backups work while plugin channels are switched on. They include the plugin history and its delivery checkpoint. Registry-only backups are refused unless both switch records read as off, and restoring plugin history remains unsupported.
+- d794ac6: Let `history clear` and `clean history` run while plugin channels are switched on. They purge ordinary chat and keep plugin channel history.
+- d794ac6: Let `history limit` change limits while plugin channels are switched on. The limits of plugin channel posts stay as they are, and reading limits in that state is refused by name.
+- 3d15cb1: On Linux, an update that stops before it installs anything now says so instead of saying it may have changed the installed version. The system updater records its own end when its wait for the updater's lock runs out, when it is stopped, or when a step fails before the install stage, and the app and `cotal update` report "The update didn't start: the updater's lock stayed held." or "The update stopped before installing. It didn't change the installed Cotal." (exit 5), or for a check "Cotal couldn't check for updates.". A run that never recorded its end is still reported as unconfirmed.
+- d794ac6: Say why a restore is refused over plugin channels. This covers a backup carrying plugin history, on a space with authentication a preserved store with plugin channels switched on, and a restored store whose server record is on or whose client record is not absent or off. All answer `UNSUPPORTED`. This includes a full restore that was accepted before: one whose restored server record is not on while its client record is on, malformed or deleted is now refused, with reason `plugin-channels-restore-artifact`. `@cotal-ai/core` now exports `readPluginChannelRouteProjection`.
+- d794ac6: Let `space delete` remove a space while plugin channels are switched on. It deletes the plugin channel history with the other streams, and in static mode an unreadable plugin channel record now refuses with its cause.
+- Updated dependencies [d794ac6]
+- Updated dependencies [c2fdbad]
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+- Updated dependencies [9daecd7]
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+  - @cotal-ai/core@0.219.1
+  - @cotal-ai/cli@0.219.1
+  - @cotal-ai/connector-core@0.219.1
+  - @cotal-ai/auth@0.219.1
+  - @cotal-ai/delivery@0.219.1
+  - @cotal-ai/manager@0.219.1
+  - @cotal-ai/registry@0.219.1
+  - @cotal-ai/runtime@0.219.1
+  - @cotal-ai/owner-session@0.219.1
+  - @cotal-ai/workspace@0.219.1
+  - @cotal-ai/seat@0.219.1
+
 ## 0.219.0
 
 ### Patch Changes

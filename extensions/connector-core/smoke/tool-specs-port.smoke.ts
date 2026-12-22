@@ -35,7 +35,7 @@ function stubAgent(): { agent: MeshAgent; asked: string[] } {
   const answers = {
     get maxPayload() { asked.push("maxPayload"); return 4096; },
     listEndpoints: async () => (asked.push("listEndpoints"), { reply: { reply: { ok: true } }, page }),
-    describeService: async () => (asked.push("describeService"), service),
+    discoverService: async () => (asked.push("discoverService"), service),
   };
   (agent as unknown as { owner: { endpoint: () => unknown } }).owner.endpoint = () => answers;
   Object.defineProperty(agent, "ep", { get: () => { throw new Error("adapter read agent.ep"); } });
@@ -72,7 +72,7 @@ try {
     const { agent, asked } = stubAgent();
     const reply = text(await tool("cotal_describe").run(agent, cfg, { endpoint: "com.example.orders" }));
     check("3a the surface is described", reply.includes("com.example.orders: owner o, instance i1, epoch 3, 0 commands."), reply);
-    check("3b the surface came through the port", asked.includes("describeService"), asked);
+    check("3b the surface came through the port", asked.includes("discoverService"), asked);
   }
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);

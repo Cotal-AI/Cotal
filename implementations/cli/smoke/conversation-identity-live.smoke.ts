@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rootCertificates, setDefaultCACertificates } from "node:tls";
 import type { AddressInfo } from "node:net";
+import { privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 const home = mkdtempSync(join(tmpdir(), "cotal-conversation-https-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];

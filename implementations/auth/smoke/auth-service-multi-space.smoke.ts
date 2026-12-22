@@ -27,7 +27,8 @@
  * Run: pnpm smoke:auth-service-multi-space [--measure]   (nats-server on PATH, or NATS_SERVER_BIN)
  */
 import assert from "node:assert/strict";
-import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal, privateUserHome } from "@cotal-ai/smoke-kit";
+privateUserHome();
 
 if (process.argv[2] === "__daemon-auth-service") {
   await import("@cotal-ai/auth");

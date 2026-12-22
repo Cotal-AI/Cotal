@@ -29,6 +29,7 @@ import {
   recordsKvStreamName,
   restoreProfilePermissions,
   spaceBackupInventory,
+  subjectMatches,
   taskDurableConfig,
   taskStream,
   validateCanonicalBackupStreamConfig,
@@ -272,6 +273,12 @@ assert.deepEqual(backupPerms.pub.allow, [
 ]);
 assert.ok(!backupPerms.pub.allow.some((subject) => subject.includes("RESTORE") || subject === "$JS.>"));
 
+// The whole plugin-state scope: one leader read on each of the two stores that hold a switch record.
+assert.deepEqual(backupProfilePermissions(space, connId, { operation: "plugin-state" }), {
+  pub: { allow: [`$JS.API.STREAM.MSG.GET.KV_cotal_records_${space}`, `$JS.API.STREAM.MSG.GET.KV_cotal_channels_${space}`] },
+  sub: { allow: [`_INBOX_${connId}.>`] },
+});
+
 const inspectRegistry = backupProfilePermissions(space, connId, {
   operation: "inspect",
   selection: "registry",
@@ -339,6 +346,24 @@ assert.deepEqual(restoreCheckpoint.pub.allow, [
   `$JS.API.CONSUMER.INFO.${dmCheckpoint.stream}.${dmCheckpoint.name}`,
 ]);
 assert.ok(!restoreCheckpoint.pub.allow.some((subject) => subject.includes("MSG.NEXT") || subject.includes("MSG.GET")));
+// Of every backup and restore scope, plugin-state alone may read the channel registry by leader read.
+const clientRecordRead = `$JS.API.STREAM.MSG.GET.KV_cotal_channels_${space}`;
+const registryStream = inventory.registry[0]!;
+const otherScopes = [
+  backupProfilePermissions(space, connId, { operation: "inspect", selection: "full", pluginChannels: true }),
+  backupProfilePermissions(space, connId, { operation: "inspect", selection: "registry" }),
+  backupProfilePermissions(space, connId, { operation: "snapshot", stream: registryStream, deliverSubject: `_INBOX_${connId}.snapshot.attempt1` }),
+  restoreProfilePermissions(space, connId, { operation: "inventory" }),
+  restoreProfilePermissions(space, connId, { operation: "initiate", stream: registryStream }),
+  restoreProfilePermissions(space, connId, { operation: "upload", stream: registryStream, deliverSubject: `$JS.SNAPSHOT.RESTORE.${registryStream}.attempt1` }),
+  restoreProfilePermissions(space, connId, { operation: "validate", stream: registryStream }),
+  restoreProfilePermissions(space, connId, { operation: "checkpoint", checkpoint: dmCheckpoint }),
+  restoreProfilePermissions(space, connId, { operation: "journal" }),
+] as unknown as { pub: { allow: string[] } }[];
+assert.equal(otherScopes.length, 9);
+for (const { pub } of otherScopes) assert.ok(!pub.allow.some((subject) => subjectMatches(subject, clientRecordRead)), pub.allow.join(" "));
+console.log(`plugin-state scope: two reads and the inbox; other backup and restore scopes without the client record read=${otherScopes.length}`);
+
 // The journal read a restore over a newer cut uses names the WFJ stream alone, and only reads it.
 const restoreJournal = restoreProfilePermissions(space, connId, { operation: "journal" }) as { pub: { allow: string[] }; sub: { allow: string[] } };
 assert.deepEqual(restoreJournal.pub.allow, [`$JS.API.STREAM.INFO.${wfjStreamName(space)}`, `$JS.API.STREAM.MSG.GET.${wfjStreamName(space)}`]);

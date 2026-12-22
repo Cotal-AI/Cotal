@@ -1,5 +1,16 @@
 # @cotal-ai/auth
 
+## 0.219.1
+
+### Patch Changes
+
+- 9daecd7: Users see no change yet, because nothing calls the new code that closes a space's recorded connections after its plugin channels are switched on.
+- Updated dependencies [d794ac6]
+- Updated dependencies [d794ac6]
+  - @cotal-ai/core@0.219.1
+  - @cotal-ai/workspace@0.219.1
+  - @cotal-ai/lang@0.219.1
+
 ## 0.219.0
 
 ### Minor Changes

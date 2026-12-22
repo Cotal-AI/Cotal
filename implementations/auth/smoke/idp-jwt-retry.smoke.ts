@@ -5,9 +5,10 @@ import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EpEnvelopeError } from "@cotal-ai/core";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, privateUserHome } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, fetchIdpJwt, IdpLoginCancelled, IdpRateLimitedError, IdpSessionRejectedError, IdpUnreachableError, saveIdpSession } from "@cotal-ai/auth";
 import { homeCotalDir, recordMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+privateUserHome();
 
 const { check, finish } = createSuite();
 const priorTimeout = process.env.COTAL_IDP_TIMEOUT_MS;
