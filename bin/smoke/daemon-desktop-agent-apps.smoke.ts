@@ -110,7 +110,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
@@ -436,8 +436,13 @@ async function stopAfterOwnExit() {
   {
     const holderPid = join(dir, "n3.holder");
     const started = Date.now();
-    const own = await runChild(login("n3", `${setsid} sh -c 'echo $$ > "${holderPid}"; sleep 30'`, false), [], { env, timeoutMs: 300 });
-    const settledWithin = Date.now() - started < 1_500;
+    let closed = false;
+    const ran = runChild(login("n3", `${setsid} sh -c 'echo $$ > "${holderPid}"; sleep 30'`, false), [], { env, timeoutMs: 300 }).finally(() => { closed = true; });
+    await delay(150);
+    const pendingBeforeLimit = !closed;
+    const own = await ran;
+    const elapsed = Date.now() - started;
+    const settledWithin = elapsed >= 300 && elapsed < 1_500;
     const holderStarted = existsSync(holderPid);
     const controlStarted = Date.now();
     const control = await runChild(login("n3c", `${setsid} sh -c 'sleep 1'`, false), [], { env, timeoutMs: 5_000 });
@@ -445,9 +450,88 @@ async function stopAfterOwnExit() {
     const controlSettledOnClose = controlElapsed >= 900 && controlElapsed < 3_000;
     // The holder leads its own session and group, so its pid names the group, and its sleep goes with it.
     if (holderStarted) { try { process.kill(-Number(readFileSync(holderPid, "utf8")), "SIGKILL"); } catch { /* already ended */ } }
-    console.log(`  COUNT own_exit_session_holder code=${own.code} timed_out=${own.timedOut ? 1 : 0} holder_started=${holderStarted ? 1 : 0} settled_within=${settledWithin ? 1 : 0} control_settled_on_close=${controlSettledOnClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
-    check(own.code === 0 && !own.timedOut && holderStarted && settledWithin && controlSettledOnClose && control.code === 0 && !control.timedOut,
-      `N3: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, holderStarted, settledWithin, controlElapsed, control: { code: control.code, timedOut: control.timedOut } })}`);
+    console.log(`  COUNT own_exit_session_holder code=${own.code} timed_out=${own.timedOut ? 1 : 0} holder_started=${holderStarted ? 1 : 0} pending_before_limit=${pendingBeforeLimit ? 1 : 0} settled_within=${settledWithin ? 1 : 0} control_settled_on_close=${controlSettledOnClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && holderStarted && pendingBeforeLimit && settledWithin && controlSettledOnClose && control.code === 0 && !control.timedOut,
+      `N3: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, holderStarted, pendingBeforeLimit, elapsed, controlElapsed, control: { code: control.code, timedOut: control.timedOut } })}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** D1 and D2 in the header: a stop the loop handles before it has read the login's queued exit and output. */
+async function stopBeforeExitSeen() {
+  const dir = mkdtempSync(join(root, "d1-"));
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  const output = join(dir, "output");
+  // 64 lines of 64 bytes, then the version with no newline: 4,111 bytes, which `cat` writes in one write.
+  writeFileSync(output, `${`${"x".repeat(63)}\n`.repeat(64)}codex-cli 9.8.7`);
+  /** A login that writes its pid, starts a same-group holder, waits for `go`, then prints `output` and exits 0, or keeps running. */
+  const login = (name: string, loops: boolean) => {
+    const file = join(dir, name);
+    const after = loops ? "while :; do sleep 0.05; done" : `cat "${output}"\nexit 0`;
+    writeFileSync(file, `#!/bin/sh\nsh -c 'sleep 2; touch "${join(dir, `${name}.done`)}"' &\necho $$ > "${join(dir, `${name}.pid`)}"\nwhile [ ! -e "${join(dir, `${name}.go`)}" ]; do sleep 0.01; done\n${after}\n`, { mode: 0o700 });
+    return file;
+  };
+  const finished = (name: string) => existsSync(join(dir, `${name}.done`));
+  const pidOf = (name: string) => Number(readFileSync(join(dir, `${name}.pid`), "utf8"));
+  const state = (name: string) => { try { return readFileSync(`/proc/${pidOf(name)}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[0] ?? "?"; } catch { return "gone"; } };
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  /** Blocks the loop, waking every 5 ms, until `until` holds; after 5 s it throws with what `seen` reads. */
+  const blockUntil = (until: () => boolean, seen: () => string, what: string) => {
+    const deadline = Date.now() + 5_000;
+    while (!until()) {
+      if (Date.now() > deadline) throw new Error(`${what} not reached: ${seen()} after 5000 ms`);
+      Atomics.wait(sleeper, 0, 0, 5);
+    }
+  };
+  /** A socket pair the cell owns: a byte written to one end reaches the other end's read callback, an I/O callback. */
+  const trigger = async (onByte: () => void) => {
+    const server = createServer();
+    const path = join(dir, `t${Math.random().toString(36).slice(2, 8)}.sock`);
+    await new Promise<void>(resolve => server.listen(path, resolve));
+    const accepted = once(server, "connection") as Promise<[Socket]>;
+    const write = createConnection(path);
+    await once(write, "connect");
+    const [read] = await accepted;
+    read.once("data", onByte);
+    return { send: () => write.write("x"), close: () => { write.destroy(); read.destroy(); server.close(); } };
+  };
+  /** One run, stopped from inside one blocked setImmediate: `stop` is "cancel" (an I/O callback after the block) or "limit". */
+  const drive = async (name: string, loops: boolean, stop: "cancel" | "limit") => {
+    const abort = new AbortController();
+    let lines = 0;
+    const limitMs = stop === "limit" ? 300 : 60_000;
+    const started = Date.now();
+    const ran = runChild(login(name, loops), [], { env, timeoutMs: limitMs, signal: abort.signal, emit: () => { lines++; } });
+    await waitFor(() => existsSync(join(dir, `${name}.pid`)), `${name}'s pid`);
+    const gate = stop === "cancel" ? await trigger(() => abort.abort()) : undefined;
+    const seen = await new Promise<{ zombie: boolean; running: boolean; overdue: boolean; linesBeforeStop: number }>((resolve, reject) => setImmediate(() => {
+      try {
+        gate?.send();
+        if (!loops) writeFileSync(join(dir, `${name}.go`), "");
+        if (loops) blockUntil(() => ["S", "R"].includes(state(name)), () => `state ${state(name)}`, `${name} running`);
+        else blockUntil(() => state(name) === "Z", () => `state ${state(name)}`, `${name} zombie`);
+        if (stop === "limit") blockUntil(() => Date.now() >= started + limitMs + 50, () => `${Date.now() - started} ms`, `${name} limit overdue`);
+        resolve({ zombie: state(name) === "Z", running: ["S", "R"].includes(state(name)), overdue: Date.now() >= started + limitMs, linesBeforeStop: lines });
+      } catch (error) { reject(error); }
+    }));
+    const result = await ran;
+    gate?.close();
+    return { result, seen, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
+  };
+  for (const stop of ["cancel", "limit"] as const) {
+    const label = stop === "cancel" ? "D1" : "D2";
+    const own = await drive(label, false, stop);
+    await waitFor(() => finished(label), `${label}'s holder`);
+    const control = await drive(`${label}c`, true, stop);
+    await delay(3_000);
+    const fields = stop === "cancel"
+      ? `stop_before_exit_seen_cancel code=${own.result.code} cancelled=${own.result.cancelled ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} lines_before_stop=${own.seen.linesBeforeStop} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_running_at_stop=${control.seen.running ? 1 : 0} control_cancelled=${control.result.cancelled ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`
+      : `stop_before_exit_seen_limit code=${own.result.code} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} limit_overdue_at_stop=${own.seen.overdue ? 1 : 0} lines_before_stop=${own.seen.linesBeforeStop} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_running_at_stop=${control.seen.running ? 1 : 0} control_timed_out=${control.result.timedOut ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    const ownOk = own.result.code === 0 && !own.result.cancelled && !own.result.timedOut && own.seen.zombie && own.seen.linesBeforeStop === 0 && own.versionInTail && finished(label)
+      && (stop === "cancel" || own.seen.overdue);
+    const controlOk = control.seen.running && !finished(`${label}c`) && (stop === "cancel" ? control.result.cancelled === true : control.result.timedOut);
+    check(ownOk && controlOk, `${label}: ${fields}`);
   }
   rmSync(dir, { recursive: true, force: true });
 }
@@ -1352,6 +1436,7 @@ async function standardCells() {
     await ownExitFirst();
     await ownExitVersion();
     await stopAfterOwnExit();
+    await stopBeforeExitSeen();
     await foreignOwnerCells();
     await ownedInstall();
     await checkAgainAfterSeat();
