@@ -1,7 +1,7 @@
 /** The delegation bound: a grant is tested against the spawner's evidence at the spawner's own
  *  coordinate, and each part it does not hold is named. Each ceiling here is the evidence an agent
  *  mint records (provision.ts imports the minted permissions verbatim). No broker. */
-import { createSpaceAuth, mintConnectionEvictorCreds, mintCreds, mintPublicUserJwt, permissionsFor, provisionAgent, type DurableProvisioner, type MintOpts, type Profile } from "../src/provision.js";
+import { createSpaceAuth, mintConnectionEvictorCreds, mintCreds, mintPublicUserJwt, permissionsFor, provisionAgent, provisionAgentDurables, type DurableProvisioner, type MintOpts, type Profile } from "../src/provision.js";
 import { mintLifecycleUid, newIdentity } from "../src/index.js";
 import { decodeChannelGrantClaims, projectChannelGrants } from "../src/channel-grants.js";
 import type { IssuanceSeam } from "../src/issued-authority.js";
@@ -193,6 +193,7 @@ console.log("removed mint option");
     ["mintPublicUserJwt presence-keeper", { presenceKeeper: { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid } },
       opts => mintPublicUserJwt(auth, newIdentity().id, "presence-keeper", opts)],
     ["provisionAgent", { lifecycleUid: caller.uid }, opts => provisionAgent(provisioner, auth, newIdentity(), opts)],
+    ["provisionAgentDurables", {}, opts => provisionAgentDurables(provisioner, { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid }, opts)],
   ];
   for (const [label, base, call] of calls) {
     const before = provisioned;
@@ -213,8 +214,8 @@ console.log("removed mint option");
     ok(`${label}: control: the name inherited with no value is accepted`, blank === "accepted", blank);
     const control = await outcome(() => call({ ...base }));
     ok(`${label}: control: the same call without it is accepted`, control === "accepted", control);
-    if (label === "provisionAgent")
-      ok("provisionAgent: the 4 refused calls reach no provisioner method, and the 2 accepted calls reach 4",
+    if (label.startsWith("provisionAgent"))
+      ok(`${label}: the 4 refused calls reach no provisioner method, and the 2 accepted calls reach 4`,
         reached === 0 && provisioned - before === 4, { reached, total: provisioned - before });
   }
 }

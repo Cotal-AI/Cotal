@@ -88,6 +88,7 @@ export async function provisionAgentDurables(
   pr: { owner: string; actor: string; lifecycleUid: string },
   opts: ProvisionOpts = {},
 ): Promise<string[]> {
+  refuseRemovedMintOptions(opts); // before anything is provisioned
   const uid = assertLifecycleToken(pr.lifecycleUid); // hard cut: every provisioned footprint is lifecycle-keyed (SPEC 13.1)
   // An omitted/empty read set means NO channels (it does not mean `general`): a caller that names
   // no channel gets a footprint with no channel membership and, below, a cred with no channel row.
