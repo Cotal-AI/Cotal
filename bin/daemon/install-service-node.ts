@@ -221,8 +221,8 @@ export function recoveryHomeAbsent(state: string): boolean {
   return home === undefined;
 }
 
-/** Without a home read, recovery refuses a symbolic link at the daemon home and tolerates a missing service Node copy
- *  only when the home itself is absent. For the install's own plan (`homeRead`), a missing copy is also
+/** Without a home read, an ENOENT from verification is tolerated only when the home itself is absent. A symbolic
+ *  link there is refused. For the install's own plan (`homeRead`), a missing copy is also
  *  tolerated when classifyHome counts the home lost, from the dry run's one read or the real install's listing under its
  *  lock; any other entry is state, and it is refused. In the dry run, a lost home whose only fault is a mode that still lets
  *  its owner list it, which checkDir refuses as DIR_WRONG_MODE after its symlink, type and owner checks, is tolerated too:
@@ -230,7 +230,6 @@ export function recoveryHomeAbsent(state: string): boolean {
  *  An explicit --daemon-home at that mode is refused earlier, by the command's target() checkDir, so this reaches only the
  *  default home. A recorded default home previews hardening during its separate retained Node check. */
 export function renderRecoveredLinuxUnit<T>(state: string, unitPath: string, render: (node?: string) => T, homeRead?: HomeRead): T {
-  if (homeRead === undefined) recoveryHomeAbsent(state);
   const recoveredSource = readLocalRecordSource(unitPath, 64 * 1024, true)?.toString("utf8");
   if (!recoveredSource) throw new Error("the surviving daemon source could not be read");
   const existingNode = recordedSystemdArgv(recoveredSource)[0]!;
