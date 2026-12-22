@@ -1664,14 +1664,15 @@ lifecycle head's current root credential. A claimless bearer, a revoked, expired
 and an unreadable authority store all DENY the connect. The root credential is
 **incarnation-wide**: ONE `cred.<lifecycleUid>.<credentialId>` row per incarnation, re-stamped
 (the same id) on every exchange for the incarnation's lifetime, never a fresh id per exchange,
-except when rotated under §15.5.
+except when rotated under §15.5 or on renewal.
 Revoking that one row is the per-credential revocation lever and denies EVERY bearer of the
 incarnation at the next connect (deny-new; evicting an already-live connection is the lifecycle
 barriers' job, §13.1). Because the id is incarnation-stable, a crash after the head's current-root
 CAS re-exports the SAME id on the next exchange (that id IS the incarnation's live root, so there
 is nothing unobserved to revoke); the only pre-release crash window is a durable active-but-
 unstamped row, which the head-equality check denies. Rotating an incarnation's root credential is
-exclusively a lifecycle barrier's job, never a bare re-mint, except for the §15.5 rotation below.
+exclusively a lifecycle barrier's job, never a bare re-mint, except for the §15.5 rotation and the
+rotation on renewal below.
 A bearer MAY carry a server-authored
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
@@ -1689,6 +1690,18 @@ exception to the rule that the head's current-root stamp moves only from absent 
 (Appendix D, 2026-07-16). A crash re-export exports the head's current id. Wake or reconnect rotates the same
 way once the §15.5 boundary is confirmed, so a head that names a revoked row never blocks
 `/exchange`.
+
+**Root rotation on renewal.** An interactive actor's root credential is also rotated, by the
+transition above and as a reissue that is not a pure widening, when the actor's own exchange
+presents a fresh identity-provider proof and the current root has at most 30 days of life
+remaining or has expired. The lifecycle UID does not change. Before it stages the replacement and
+again before it moves the head, the authority MUST re-read the actor's grant row and require it
+current for the same owner, actor and lifecycle UID. It MUST refuse when the lifecycle head is
+not active at that UID, when the current root row is revoked, or when the issuance gate is not
+open. It MUST append an entry to the space's audit record before the head moves, and MUST refuse
+the exchange when that entry cannot be written. A rotation on renewal confers no authority the
+grant row does not carry. A managed agent's root and a service endpoint's root are not rotated by
+this rule.
 
 **Connection records.** Before it answers, the callout records every connection it admits in user
 mode, whether or not the space is policy-enabled, as one create-only **connection record**, the key

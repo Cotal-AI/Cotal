@@ -118,13 +118,17 @@ const {
   CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig,
   setupSpaceStreams, principalKey, registry, clearChannel, mintLifecycleUid, eventChannel,
   resolveService, invokeCommand, standaloneConnectOpts, EpEnvelopeError, epAuthBucket,
+  recordsBucket, lifecycleHeadKey,
   mintMembershipObserverCreds, observePlaneLivenessWithCreds, sessionsBucket, sessionLedgerKeyAt, mintSessionId,
 } = await import("@cotal-ai/core");
 const { connect: rawConnect } = await import("@nats-io/transport-node");
 const { Kvm } = await import("@nats-io/kv");
+const { openAuthorityClient } = await import("../src/authority-client.js");
+const { credRowKey, parseLedgerRow } = await import("../src/credential-ledger.js");
 const { createHash } = await import("node:crypto");
 const { decodeJwt } = await import("jose");
-const { agentCredsDir, authDir, userAuthStateDir, saveSpaceAuth, recordMesh, assertUserAuthInfo, workspaceSecretStore, agentLifecycleSecretFilePaths } = await import("@cotal-ai/workspace");
+const { agentCredsDir, authDir, userAuthStateDir, saveSpaceAuth, recordMesh, assertUserAuthInfo, workspaceSecretStore,
+  agentLifecycleSecretFilePaths, loadManagerInstanceIdentity } = await import("@cotal-ai/workspace");
 const {
   cotalAuthProvider, establishIdpSession, fetchIdpJwt, grantActor, loadCalloutAuth, loadAuthServiceInfo,
   actorLedgerDir, managedActorLedgerDir, ledgerRowFilename, deriveOwnerForIdpSubject, loadOwnerSecret, loadPinnedIdp, loadIssuer, loadIdpSession,
@@ -1725,14 +1729,46 @@ try {
   const svc = loadAuthServiceInfo(dir)!;
   const freshIdpJwt = async () =>
     fetchIdpJwt(base, (await establishIdpSession({ dir: home, idpUrl: base, clientId: CLIENT_ID, onPrompt: (p) => approve(p.userCode) })).session.token);
-  const humanViewEx = async (view: string | undefined, ttlSec?: number) => {
+  const humanViewEx = async (view: string | undefined, ttlSec?: number, managerInstanceId?: string) => {
     const res = await fetch(`${svc.url}/exchange`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${svc.cap}` },
-      body: JSON.stringify({ idpToken: await freshIdpJwt(), actor: "cli", ...(view ? { view } : {}), ...(ttlSec ? { ttlSec } : {}) }),
+      body: JSON.stringify({ idpToken: await freshIdpJwt(), actor: "cli", ...(view ? { view } : {}), ...(ttlSec ? { ttlSec } : {}),
+        ...(managerInstanceId ? { managerInstanceId } : {}) }),
     });
     return { status: res.status, body: (await res.json().catch(() => ({}))) as { token?: string; error?: string } };
   };
+  // Root-renewal fixture state is prepared through the real authority store. The exchange itself
+  // stays the ordinary HTTP + IdP path above; shipped source has no clock or test seam.
+  const renewalAdmin = await openAuthorityClient({ server: SERVER, space: SPACE,
+    dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed! }, label: "user-spawn-renewal-fixture",
+    grants: id => ({ publish: [">"], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
+  try {
+    const roots = await new Kvm(renewalAdmin.nc).open(epAuthBucket(SPACE));
+    const heads = await new Kvm(renewalAdmin.nc).open(recordsBucket(SPACE));
+    const base = await humanViewEx(undefined);
+    if (base.status !== 200 || !base.body.token) throw new Error(`renewal precondition exchange failed: ${base.status}`);
+    const baseAct = decodeJwt(base.body.token).act as { lifecycleUid: string; credentialId: string };
+    const rootKey = credRowKey(baseAct.lifecycleUid, baseAct.credentialId), entry = await roots.get(rootKey);
+    if (!entry) throw new Error(`renewal fixture has no root row ${rootKey}`);
+    const row = parseLedgerRow(entry.value, rootKey);
+    await roots.update(rootKey, JSON.stringify({ ...row, exp: Date.now() - 1 }), entry.revision);
+    const headKey = lifecycleHeadKey(OWNER, "cli"), headBefore = await heads.get(headKey), rootBefore = await roots.get(rootKey), gateBefore = await roots.get(`gate.${baseAct.lifecycleUid}`);
+    const refusedView = await humanViewEx("admin");
+    check("root renewal: a view refused before root issuance does not renew an expired root",
+      refusedView.status === 401 && (await heads.get(headKey))?.revision === headBefore?.revision
+        && (await roots.get(rootKey))?.revision === rootBefore?.revision && (await roots.get(`gate.${baseAct.lifecycleUid}`))?.revision === gateBefore?.revision,
+      { status: refusedView.status, error: refusedView.body.error });
+    const managerInstanceId = loadManagerInstanceIdentity(root, SPACE)?.instanceId;
+    if (!managerInstanceId) throw new Error("renewal control-view fixture has no running manager identity");
+    const recovered = await humanViewEx("manager-caller", undefined, managerInstanceId);
+    const recoveredAct = decodeJwt(recovered.body.token ?? "").act as { lifecycleUid?: string; credentialId?: string };
+    const recoveredManager = decodeJwt(recovered.body.token ?? "").act as { view?: string; managerInstanceId?: string };
+    check("root renewal: the first signed-in exchange may be the app's manager control view and recovers at the same lifecycle",
+      recovered.status === 200 && recoveredAct.lifecycleUid === baseAct.lifecycleUid && recoveredAct.credentialId !== baseAct.credentialId
+        && recoveredManager.view === "manager-caller" && recoveredManager.managerInstanceId === managerInstanceId,
+      { status: recovered.status, error: recovered.body.error, act: recoveredManager });
+  } finally { await renewalAdmin.close(); }
   // cli's scope is still [spawn] here — every admin-gated view must refuse naming the gate.
   const deniedView = await humanViewEx("admin");
   check('an admin-view exchange under scope [spawn] refuses 401 naming scope "admin"', deniedView.status === 401 && /needs scope "admin"/.test(deniedView.body.error ?? ""), deniedView);
@@ -1788,6 +1824,9 @@ try {
   // alias's ONE lifecycle (see cliRow0).
   const cliUid = cliRow0.lifecycleUid;
   grantActor(dir, { owner: OWNER, actor: "cli", scope: ["spawn", "admin"], allowSubscribe: ["general"], allowPublish: ["general"], label: "smoke operator", lifecycleUid: cliUid });
+  const renewedAdminView = await humanViewEx("admin");
+  check("root renewal: an elevated view after recovery carries the current renewed root", renewedAdminView.status === 200
+    && typeof renewedAdminView.body.token === "string");
   let viewMints = 0;
   const mintAdminView = async (): Promise<string> => {
     viewMints++;
@@ -2145,7 +2184,8 @@ try {
   // 80/169 -> 82/171: their two telemetry privacy cells.
   // 82/171 -> 84/173: the --plain and human-output reports of that refusal.
   // 84/173 -> 84/174: the signed-in session exchange that the channel purge discovers the Auth service with.
-  const EXPECTED = endpointCliFocus ? 84 : 174;
+  // 174 -> 177: ordinary renewal, refused-view no-movement, and renewed elevated-view coverage.
+  const EXPECTED = endpointCliFocus ? 84 : 177;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
