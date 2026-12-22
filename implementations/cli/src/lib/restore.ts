@@ -1267,7 +1267,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       openRestoreTarget({ ...brokerOptions, initialScope: { profile: "restore", scope: { operation, stream } } }, acceptBroker);
     broker = await startTarget("initiate", wanted[0]);
     await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true, false);
-    if (journal.mode === "auth" && !onlyRegistry) await restoredPluginState(broker, journal.space, "restored");
+    await restoredPluginState(broker, journal.space, "restored");
     // A newer cut can hold state the artifact lacks. Inspect the set-aside store on a private
     // clone before waiving consent, and use both brokers' journals to name rolled-back runs.
     const previousCutNewer = sourceExists && Date.parse(journal.cut.intentAt) > Date.parse(artifact.manifest.createdAt);

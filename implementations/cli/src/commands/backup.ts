@@ -1,6 +1,6 @@
 import { hostname } from "node:os";
 import { drainAndClose } from "@cotal-ai/core";
-import { pluginChannelRefusal, pluginHistoryState } from "../lib/plugin-history.js";
+import { pluginHistoryState, pluginSwitchObjection, pluginSwitchRefusal } from "../lib/plugin-history.js";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { accessSync, constants, existsSync, lstatSync, realpathSync } from "node:fs";
@@ -193,22 +193,15 @@ function requireReady(root: string, storeDir: string, named: boolean): Maintenan
   return record;
 }
 
-/** The registry holds the client switch record and not the server one, so a restore of it alone
- *  would leave plugin channels half on. */
-function registryWhileSwitchedOn(space: string): CommandFailure {
-  return pluginChannelRefusal("plugin-channels-registry-backup", space,
-    "backup create --only registry is not supported while plugin channels are switched on: the registry holds their client switch record without the server record, so a restore of it alone would leave them half on",
-    "run backup create again without --only registry to take a full backup; this release verifies plugin history in a backup but does not restore it");
-}
-
 async function inspectionConnection(broker: IsolatedBroker, space: string, selected: SpaceBackupSelection, open: boolean): Promise<{ nc: NatsConnection; pluginChannels: boolean }> {
-  if (open) return { nc: await connectIsolatedBroker(broker, broker.initialLogin), pluginChannels: false };
+  // A full open-mode capture reads neither switch record, so its first login is the inspect one.
+  if (open && selected !== "registry") return { nc: await connectIsolatedBroker(broker, broker.initialLogin), pluginChannels: false };
   const stateReader = await connectIsolatedBroker(broker, broker.initialLogin);
   let pluginChannels: boolean;
   try {
-    const history = await pluginHistoryState(stateReader, space, { acceptEnabled: true });
-    if (history === "enabled" && selected === "registry") throw registryWhileSwitchedOn(space);
-    pluginChannels = history !== "none";
+    const objection = selected === "registry" ? await pluginSwitchObjection(stateReader, space) : undefined;
+    if (objection) throw pluginSwitchRefusal("backup", space, objection);
+    pluginChannels = !open && await pluginHistoryState(stateReader, space, { acceptEnabled: true }) !== "none";
   } finally { await drainAndClose(stateReader).catch(() => {}); }
   const login = await broker.addLogin({ profile: "backup", scope: { operation: "inspect", selection: selected, pluginChannels } });
   return { nc: await connectIsolatedBroker(broker, login), pluginChannels };
@@ -832,7 +825,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
       auth,
       deadline,
       label: "backup",
-      initialScope: { profile: "backup", scope: ready.mode === "open" ? { operation: "inspect", selection: selected } : { operation: "plugin-state" } },
+      initialScope: { profile: "backup", scope: ready.mode === "open" && selected !== "registry" ? { operation: "inspect", selection: selected } : { operation: "plugin-state" } },
       attemptId,
     });
     recordMaintenanceClaimResources(lock, {

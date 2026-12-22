@@ -394,8 +394,14 @@ identity and reopens the store recorded in the active restore journal. You do no
 
 In an authenticated space with plugin channels switched on, or switched off with their history
 retained, a full backup includes the plugin history and the delivery consumer’s checkpoint. A
-registry-only backup omits both. While plugin channels are switched on,
-`backup create --only registry` refuses with `UNSUPPORTED` (exit 2); create a full backup instead.
+registry-only backup omits both.
+
+Plugin channels have two switch records: the server's, and the client record in the channel
+registry. In authenticated and open mode, `backup create --only registry` and a restore accept them
+only when the server record is not on and the client record is absent or off. They refuse with
+`UNSUPPORTED` (exit 2) when either record is on, or when the client record cannot be read, is
+malformed or was deleted. A restore checks the store it restored before it commits.
+
 You can verify a backup containing plugin history, but this release refuses to restore it, also
 with `--only registry`. On a root that preserved the same space, `backup restore` and
 `up --restore` answer `UNSUPPORTED` (exit 2) before anything is staged. Keep the backup and the
