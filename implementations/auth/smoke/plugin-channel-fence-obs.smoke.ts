@@ -90,7 +90,11 @@ async function systemCredentials(broker: BrokerAuth, account: string): Promise<{
   const signer = fromSeed(enc(broker.sys.signingSeed!));
   try {
     const jwt = await encodeUser("plugin-channel-fence-claims", fromPublic(identity.id), fromPublic(broker.sys.pub), {
-      pub: { allow: [`$SYS.REQ.ACCOUNT.${account}.CLAIMS.UPDATE`, `$SYS.REQ.ACCOUNT.${account}.CLAIMS.LOOKUP`] },
+      pub: { allow: [
+        `$SYS.REQ.ACCOUNT.${account}.CLAIMS.UPDATE`,
+        `$SYS.REQ.ACCOUNT.${account}.CLAIMS.LOOKUP`,
+        `$SYS.REQ.ACCOUNT.${account}.INFO`,
+      ] },
       sub: { allow: [`_INBOX_${identity.id}.>`] },
     }, { exp: Math.floor(Date.now() / 1000) + 600, signer });
     return { creds: credsFromJwt(jwt, identity), id: identity.id };
@@ -200,9 +204,21 @@ async function runResolver(kind: ResolverKind): Promise<void> {
     const systemNc = await dial(servers, system.creds, system.id);
     clients.push(systemNc);
     const serverId = systemNc.info!.server_id;
-    const servedClaim = async () => {
-      const jwt = (await systemNc.request(`$SYS.REQ.ACCOUNT.${account.account.pub}.CLAIMS.LOOKUP`, "", { timeout: 3000 })).string();
-      return (decode<Account>(jwt).nats as Partial<Account> & { mappings?: Mapping }).mappings ?? {};
+    const servedClaim = async (): Promise<unknown> => {
+      try {
+        if (kind === "full") {
+          const jwt = (await systemNc.request(`$SYS.REQ.ACCOUNT.${account.account.pub}.CLAIMS.LOOKUP`, "", { timeout: 3000 })).string();
+          return { source: "claims lookup", mappings: (decode<Account>(jwt).nats as Partial<Account> & { mappings?: Mapping }).mappings ?? {} };
+        }
+        const reply = (await systemNc.request(`$SYS.REQ.ACCOUNT.${account.account.pub}.INFO`, "", { timeout: 3000 })).json<Record<string, unknown>>();
+        const claim = [reply.jwt, reply.claim, (reply.data as Record<string, unknown> | undefined)?.jwt]
+          .find(value => typeof value === "string");
+        if (typeof claim === "string")
+          return { source: "account info", mappings: (decode<Account>(claim).nats as Partial<Account> & { mappings?: Mapping }).mappings ?? {} };
+        return { source: "account info", topLevelKeys: Object.keys(reply).sort() };
+      } catch (error) {
+        return `not served: ${error instanceof Error ? error.message : String(error)}`;
+      }
     };
     obs(`${kind}.broker`, { resolver: kind, version: systemNc.info?.version ?? "unknown",
       requiredFloor: "2.12", floorSource: "packages/core/src/broker-floor.ts:13" });
