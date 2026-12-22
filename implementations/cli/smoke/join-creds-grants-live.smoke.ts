@@ -64,9 +64,10 @@ function check(name: string, condition: boolean, detail?: string) {
   console.log(`  ✓ ${name}`);
 }
 
-async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAuth>>, servers: string, space: string, provisioner: string) {
+async function serveCallerFixture(auth: Awaited<ReturnType<typeof createSpaceAuth>>, servers: string, space: string) {
   const endpoint = "com.example.static-issuer", instanceId = mintLifecycleUid(), actor = "static_issuer_service";
-  const nc = await connect({ servers, ...standaloneConnectOpts({ creds: provisioner, tls: false }) });
+  const executor = await mintCreds(auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: { endpoint, instanceId } });
+  const nc = await connect({ servers, ...standaloneConnectOpts({ creds: executor, tls: false }) });
   const records = await openRecordsBucket(nc, space), epoch = 1;
   const inputRoot = { type: "object", additionalProperties: false };
   const outputRoot = { type: "object", additionalProperties: false };
@@ -120,7 +121,7 @@ try {
   // the broker as soon as that file appears: the command must distinguish that acknowledged write
   // from a failure to publish the intent. The missing output is the control for no completed caller.
   {
-    const service = await serveCallerFixture(auth, broker.servers, space, provisioner);
+    const service = await serveCallerFixture(auth, broker.servers, space);
     try {
       const out = join(dir, "caller-after-intent.creds"), intent = `${out}.issuance.json`;
       const run = cli("auth", "mint", "caller_after_intent", "--space", space, "--endpoint", service.endpoint, "--out", out, "--json");
