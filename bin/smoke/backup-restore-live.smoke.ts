@@ -2327,9 +2327,10 @@ async function pluginStack(space: string, open = false) {
   const writeClient = async (nc: NatsConnection, enabled: boolean, epoch: number) => {
     await jetstream(nc).publish(`$KV.${channelBucket(space)}.${PLUGIN_CHANNEL_PROJECTION_KEY}`, JSON.stringify({ enabled, epoch }));
   };
+  // No shipped code switches plugin channels yet. This follows the order the planned switch takes:
+  // server then client record for on, client then server record for off.
   const switchTo = (enabled: boolean, epoch: number) => seeded(async (nc) => {
-    await writeServer(nc, enabled, epoch);
-    await writeClient(nc, enabled, epoch);
+    for (const write of enabled ? [writeServer, writeClient] : [writeClient, writeServer]) await write(nc, enabled, epoch);
   });
   // Written on purpose: the client record says the opposite of the server record.
   const writeDisagreeingRecords = (serverOn: boolean, epoch: number) => seeded(async (nc) => {
@@ -2998,9 +2999,10 @@ async function pluginSpacePoster(fixture: PluginSpace, switchedOn = true) {
   return Object.assign(post, { stop: () => ep.stop() });
 }
 
+// Client record first, then the server record: the order the planned switch takes for off.
 async function switchPluginChannelsOff(fixture: PluginSpace): Promise<void> {
-  await fixture.writeAuthority({ version: 1, enabled: false, epoch: 2 });
   await fixture.registry.put(PLUGIN_CHANNEL_PROJECTION_KEY, JSON.stringify({ enabled: false, epoch: 2 }));
+  await fixture.writeAuthority({ version: 1, enabled: false, epoch: 2 });
 }
 
 /** Needs nats-server 2.12 or newer on PATH.
