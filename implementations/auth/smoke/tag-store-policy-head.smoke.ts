@@ -528,7 +528,7 @@ function dormancy() {
     "before shipped source can start tag-policy enablement, renewal of an interactive root must apply the membership check and the issuance fence, including rollback and overlap with an older binary");
   const renewal = readFileSync(`${repo}/implementations/auth/src/root-renewal.ts`, "utf8");
   assert.ok(renewal.includes("this stock build has no production path to start tag-policy enablement")
-    && renewal.includes("tag-store-policy-head.smoke.ts"), "root renewal names the stock enablement limit and this census");
+    && renewal.includes("tag-policy census") && renewal.includes("auth smoke tree"), "root renewal names the stock enablement limit and this census");
 }
 
 const MAX = Number.MAX_SAFE_INTEGER, WIDE = "9".repeat(20), widest = { kind: "agent", id: agentUid(1) } as const;

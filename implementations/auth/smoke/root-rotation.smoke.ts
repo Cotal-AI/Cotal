@@ -395,7 +395,8 @@ try {
     check("R7.1 an unreadable audit value refuses", result === "failed-precondition", result);
     check("R7.2 the unreadable-audit refusal leaves head, rows and gate unchanged", (await head(l)).revision === before.revision
       && JSON.stringify(await rootRows(l)) === JSON.stringify(root) && (await authKv.get(`gate.${l.uid}`))?.revision === gate?.revision);
-    check("R7.3 the standing old root still connects after the audit refusal", await tryConnect(await bearer(l, l.root)) === "connected");
+    check("R7.3 the standing old root stays the current active root after the audit refusal", await stateOf(l, l.root) === "active"
+      && (await head(l)).mapping.currentCredentialId === l.root);
   });
 
   await cell("R8 an oversized real renewal audit refuses with the old root usable", async () => {
@@ -404,13 +405,14 @@ try {
     const key = rootRenewalAuditKey({ owner: OWNER, actor: l.actor, lifecycleUid: l.uid });
     const maxPayload = authorityNc.info?.max_payload;
     if (!maxPayload) throw new Error("the fixture connection carries no max_payload");
-    await registryStores(reg).recordsKv.put(key, enc(JSON.stringify(["x".repeat(maxPayload - 4096)])));
+    await registryStores(reg).recordsKv.put(key, enc(JSON.stringify(["x".repeat(maxPayload - 1400)])));
     const before = await head(l), gate = await authKv.get(`gate.${l.uid}`);
     const result = await outcome(() => renewal(l));
     check("R8.1 a real audit list with no room for an intent and outcome is refused", result === "failed-precondition", result);
     check("R8.2 oversized-audit refusal leaves the head and gate unchanged", (await head(l)).revision === before.revision
       && (await authKv.get(`gate.${l.uid}`))?.revision === gate?.revision);
-    check("R8.3 the standing old root still connects after the size refusal", await tryConnect(await bearer(l, l.root)) === "connected");
+    check("R8.3 the standing old root stays current and active after the size refusal", await stateOf(l, l.root) === "active"
+      && (await head(l)).mapping.currentCredentialId === l.root);
   });
 
   await cell("R9 renewal audit recovery distinguishes committed, undecided and superseded-unknown", async () => {

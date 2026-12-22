@@ -77,8 +77,8 @@ async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs, ob
     throw new EpEnvelopeError("failed-precondition", `root renewal for "${args.owner}/${args.actor}" requires an ACTIVE head at uid ${args.lifecycleUid}; renewal writes nothing`);
   if (observed.row.state !== "active")
     throw new EpEnvelopeError("permission-denied", `the current root credential for "${args.owner}/${args.actor}" is ${observed.row.state}; renewal writes nothing`);
-  // this stock build has no production path to start tag-policy enablement. The source census in
-  // tag-store-policy-head.smoke.ts requires membership and issuance fencing before that changes.
+  // this stock build has no production path to start tag-policy enablement. The tag-policy census
+  // in the auth smoke tree requires membership and issuance fencing before that changes.
   const gate = await observeGate(deps.barrierRegistry, args.lifecycleUid);
   if (gate?.row.state !== "open")
     throw new EpEnvelopeError("permission-denied", `root renewal requires an open issuance gate at ${args.lifecycleUid}; renewal writes nothing`);
