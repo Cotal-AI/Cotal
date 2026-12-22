@@ -7,6 +7,7 @@ import type { Socket } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { registry, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type HarnessInstall, type HarnessInstaller } from "@cotal-ai/core";
 import { cliVersion } from "@cotal-ai/cli/version";
@@ -411,9 +412,35 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
   let downloadError = "";
   download.stderr.on("data", (chunk: Buffer) => { downloadError = shownLine(chunk.toString("utf8")) || downloadError; });
   const downloaded = new Promise<number | null>(resolve => { download.once("error", () => resolve(-1)); download.once("close", resolve); });
-  const ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
-  const code = await downloaded;
-  if (code !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
+  const waitForDownload = async () => {
+    const timer = new AbortController();
+    try { return await Promise.race([downloaded, delay(OUTPUT_GRACE_MS, undefined, { signal: timer.signal })]); }
+    finally { timer.abort(); }
+  };
+  let code: number | null | undefined;
+  let ran: Ran;
+  let sent = false;
+  try {
+    ran = await run(shell, [], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}), input: download.stdout });
+    // The shell reads the end of its script only after curl's output has ended. A shell that ended before that ended by itself.
+    sent = download.stdout.readableEnded;
+  } finally {
+    // Curl runs outside the installer's process group, so stopping the shell does not stop the download.
+    code = await waitForDownload();
+    if (code === undefined) {
+      download.kill("SIGKILL");
+      code = await waitForDownload();
+      if (code === undefined) {
+        download.stdout.destroy();
+        download.stderr.destroy();
+        download.unref();
+      }
+    }
+  }
+  // The installer's own result stands when a stop or another signal ended it, or when it ended by itself before the download did.
+  // Otherwise the download is refused unless curl exited 0. `code` is undefined when curl has not closed, which a process it
+  // started can cause by keeping its error output open, so curl's own exit decides then.
+  if (!ran.timedOut && ran.code !== null && sent && (code ?? download.exitCode) !== 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the installer could not be downloaded from ${installer.script}${downloadError ? `: ${downloadError}` : ""}`);
   return ran;
 }
 
@@ -519,7 +546,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
       requireOlderCodexFolder(reported);
       throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: reported } } });
     }
-    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
+    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer ${ran.code === null ? "was stopped before it finished" : `stopped with exit code ${ran.code}`}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
   }
   if (replace) {
     const dir = folder(installer.binDir);
