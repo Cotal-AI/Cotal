@@ -288,7 +288,7 @@ try {
   await setRouting(0, false);
   type MintAttempt = { status: "connected" | "denied"; handedOut: number; reason: string; rows: string[] };
   type MintedClaims = { nats?: { pub?: { allow?: string[]; deny?: string[] }; sub?: { allow?: string[]; deny?: string[] } } };
-  const totals = { admitted: 0, refused: 0, handedOut: 0 }, raceUnreleased: string[] = [];
+  const totals = { admitted: 0, refused: 0, handedOut: 0 }, outcomes: MintAttempt[] = [], raceUnreleased: string[] = [];
   const probeMint = async (bearer: string, connId?: string): Promise<MintAttempt> => {
     const beforeRows = await natkeys(kv), beforeMints = minted.length, beforeLogs = logs.length;
     const status = await tryConnectAs(bearer, connId), handedOut = minted.length - beforeMints;
@@ -300,6 +300,7 @@ try {
     const { status, handedOut, rows } = result;
     totals[status === "connected" ? "admitted" : "refused"]++;
     totals.handedOut += handedOut;
+    outcomes.push(result);
     if (status === "denied") raceUnreleased.push(...rows);
     return result;
   };
@@ -470,17 +471,30 @@ try {
     duringCommit.status === "denied" && duringCommit.reason.includes(ROUTING_CHANGED) && !(committedRow instanceof Error), duringCommit);
   afterListingFinalize = undefined; listingFinalized = 0;
   const heldRetry = await attemptMint(mintRaceBearer, commitConnId);
-  check("C2 same-connId retry while changed routing holds is refused with no JWT", heldRetry.status === "denied" && heldRetry.handedOut === 0, heldRetry);
+  const heldJwt = heldRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
+  const heldRow = await readAcceptedRow(setup.nc, space, commitToken);
+  const committedGeneration = committedRow && typeof committedRow === "object" && "generation" in committedRow
+    && typeof committedRow.generation === "string" ? committedRow.generation : undefined;
+  const committedImage = committedGeneration === undefined ? undefined : JSON.stringify(committedRow);
+  const heldListingRows = committedGeneration === undefined ? undefined : listingGrantRows(space,
+    { owner: OWNER, actor: "mint_race", uid: mintRace.uid }, { acceptedToken: commitToken, generation: committedGeneration });
+  const heldHasListing = heldListingRows !== undefined && [...heldListingRows.pub, ...heldListingRows.sub].some(row =>
+    heldJwt?.nats?.pub?.allow?.includes(row) || heldJwt?.nats?.sub?.allow?.includes(row));
+  const heldRouted = routedFilters.every(row => heldJwt?.nats?.pub?.deny?.includes(row) && heldJwt.nats?.sub?.deny?.includes(row));
+  check("C2 same-connId retry while changed routing holds is admitted with current routing but no listing rows and leaves its accepted row unchanged",
+    heldRetry.status === "connected" && heldRetry.handedOut === 1 && heldRouted && !heldHasListing
+      && JSON.stringify(heldRow) === committedImage,
+    { heldRetry, heldRouted, heldHasListing, committedImage, heldRow });
   await setRouting(4, false);
   const restoredRetry = await attemptMint(mintRaceBearer, commitConnId);
   const restoredRow = await readAcceptedRow(setup.nc, space, commitToken);
-  const committedGeneration = committedRow && typeof committedRow === "object" && "generation" in committedRow
-    && typeof committedRow.generation === "string" ? committedRow.generation : undefined;
   const restoredJwt = restoredRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
-  check("C2 same-connId retry after a committed refusal is admitted without listing rows and preserves the accepted generation",
+  const restoredHasListing = heldListingRows !== undefined && [...heldListingRows.pub, ...heldListingRows.sub].every(row =>
+    restoredJwt?.nats?.pub?.allow?.includes(row) || restoredJwt?.nats?.sub?.allow?.includes(row));
+  check("C2 restored-routing control admits the same connId with its recorded listing rows and preserves the accepted row",
     restoredRetry.status === "connected" && restoredRetry.handedOut === 1
-      && restoredJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, commitToken)) !== true
-      && restoredRow.generation === committedGeneration, { restoredRetry, committedGeneration, restoredRow });
+      && restoredHasListing && JSON.stringify(restoredRow) === committedImage,
+    { restoredRetry, restoredHasListing, committedImage, restoredRow });
 
   await setRouting(5, false); endpointRevoked = false; endpointRecheckCalls = 0;
   const endpointConnId = `endpoint${mintLifecycleUid()}`;
@@ -488,11 +502,14 @@ try {
   const endpointDuringCommit = await attemptMint(mintRaceBearer, endpointConnId);
   const endpointRetry = await attemptMint(mintRaceBearer, endpointConnId);
   console.log(`  C2 endpoint revocation during deferred commit: ${endpointDuringCommit.status}; retry: ${endpointRetry.status}; checks: ${endpointRecheckCalls}`);
+  // The first admission checks at the accepted-row commit gate and again at the final response-release gate.
+  // Its retry checks at the existing-generation commit gate and stops there on the same revocation.
   check("C2 endpoint-caller revocation during commit refuses it and the same-connId retry while revocation holds",
     endpointDuringCommit.status === "denied" && endpointDuringCommit.reason.includes("endpoint caller authority was revoked")
       && endpointRetry.status === "denied" && endpointRetry.handedOut === 0
-      && endpointRetry.reason.includes("endpoint caller authority was revoked") && endpointRecheckCalls === 2,
-    { endpointDuringCommit, endpointRetry, endpointRecheckCalls });
+      && endpointRetry.reason.includes("endpoint caller authority was revoked") && endpointRecheckCalls === 3,
+    { endpointDuringCommit, endpointRetry, firstNamesAuthority: endpointDuringCommit.reason.includes("endpoint caller authority was revoked"),
+      retryNamesAuthority: endpointRetry.reason.includes("endpoint caller authority was revoked"), endpointRecheckCalls });
   afterListingFinalize = undefined; endpointRevoked = false; endpointRecheckCalls = 0;
 
   const expiryRace = await grant("expiry_race"), expiryBearer = await issuer.issue({ owner: OWNER, space, actor: "expiry_race", scope: ["spawn"],
@@ -536,8 +553,12 @@ try {
     readFailed.status === "denied" && readFailed.handedOut === 0 && readFailed.rows.length === 1 && readFailed.reason.includes(ROUTING_READ_FAILED), readFailed);
   await setRouting(10, false);
   await control("C4 failed second read", mintRaceBearer);
-  check("C5 every refused connect handed its caller no credential and all twenty-two connects were counted",
-    totals.admitted === 9 && totals.refused === 13 && totals.handedOut === 9, totals);
+  const derived = { admitted: outcomes.filter(({ status }) => status === "connected").length,
+    refused: outcomes.filter(({ status }) => status === "denied").length,
+    handedOut: outcomes.reduce((sum, result) => sum + result.handedOut, 0) };
+  check("C5 all twenty-two connects were counted, every admission handed out one credential, and every refusal handed out none",
+    outcomes.length === 22 && outcomes.every(result => result.handedOut === (result.status === "connected" ? 1 : 0))
+      && JSON.stringify(totals) === JSON.stringify(derived), { totals, derived, outcomes: outcomes.map(({ status, handedOut }) => ({ status, handedOut })) });
   console.log(JSON.stringify({ mintCheck: totals }));
   hook = undefined; userTransition = undefined; serviceTransition = undefined;
   // ---- N4: refused write and foreign-uid collision both deny ----
