@@ -97,9 +97,10 @@ export function shownLine(raw: string): string {
 interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly cancelled?: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
 
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
- *  a script that looks for /dev/tty finds none. A time limit, cancel or lost caller before the child's own exit kills its
- *  whole group; one after that exit sends no signal and stops the wait instead, so the run settles at once with the child's own
- *  exit and any process it started keeps running. Exported for the smoke only. */
+ *  a script that looks for /dev/tty finds none. A time limit, cancel or lost caller decides one loop turn after it comes: if
+ *  Cotal has not seen the child's own exit by then, it kills the child's whole group; once Cotal has seen that exit, it sends no
+ *  signal and stops the wait instead, so the run settles with the child's own exit and any process it started keeps running.
+ *  Exported for the smoke only. */
 export function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean; signal?: AbortSignal }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
@@ -130,11 +131,26 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
     };
     child.stdout!.on("data", take); child.stderr!.on("data", take);
     if (opts.input) opts.input.pipe(child.stdin!).on("error", () => undefined);
-    // Before the child's own exit, a stop kills its group. After it, the stop signals nothing, since the group may hold another
-    // process the child started: it closes this side of the child's pipes, which ends the wait for their close.
+    // A stop decides one loop turn after it comes. libuv dispatches a child's exit after every other callback of the poll that
+    // reads it, so the check phase that runs `decide` follows that poll for a stop from a timer (the time limit and the lost-caller
+    // check), for the abort of a signal already aborted at start, and for a cancel from an I/O callback in the same batch. Waiting that turn means an exit the process had
+    // already been told of is seen, and that the output the child wrote before it exited is read before the pipes close: up to
+    // 2 MiB per stream, 32 reads of 64 KiB, against a send buffer of 64 KiB as libuv 1.52 sets it, net.core.wmem_default under
+    // libuv 1.48, and at most twice net.core.wmem_max if the child raises it. A child that raised its own send buffer past 2 MiB,
+    // on a host whose wmem_max allows that, can leave output unread. That bound is for Linux; on macOS and Windows the stop waits
+    // the same turn, with no bound stated. An exit that comes after that poll is not seen, and the stop kills the group.
+    let pending: NonNullable<typeof stoppedBy> | undefined;
     const stop = (cause: NonNullable<typeof stoppedBy>) => {
+      if (pending || (stoppedBy !== undefined && stoppedBy !== "exit")) return;
+      pending = cause;
+      setImmediate(decide);
+    };
+    // Before Cotal has seen the child's own exit, a stop kills its group. After it, the stop signals nothing, since the group may
+    // hold another process the child started: it closes this side of the child's pipes, which ends the wait for their close.
+    const decide = () => {
+      if (settled) return;
       if (stoppedBy === "exit") { stopWaiting(); return; }
-      stoppedBy ??= cause; kill();
+      stoppedBy ??= pending; kill();
     };
     // No fallback: if closing a pipe end throws, the run rejects with that error, and nothing is killed in its place.
     const stopWaiting = () => {
@@ -149,18 +165,20 @@ export function run(file: string, args: readonly string[], opts: { env: NodeJS.P
       } catch { /* already ended */ }
     };
     const timer = setTimeout(() => stop("time-limit"), opts.timeoutMs);
-    // Before the login's own exit, a cancel kills as the time limit does: the login's process group on Linux and macOS; on Windows
-    // it starts `taskkill /T /F` on the login's process tree and does not wait for it, or, when SystemRoot is unset, kills only the
-    // login's own process. The run then settles once the child has exited and closed its output. After that exit, a cancel, like
-    // the time limit, signals nothing and closes this side of the pipes, so the run settles at once with the login's own exit.
+    // Before Cotal has seen the login's own exit, a cancel kills as the time limit does: the login's process group on Linux and
+    // macOS; on Windows it starts `taskkill /T /F` on the login's process tree and does not wait for it, or, when SystemRoot is
+    // unset, kills only the login's own process. The run then settles once the child has exited and closed its output. Once Cotal
+    // has seen that exit, a cancel, like the time limit, signals nothing and closes this side of the pipes, so the run settles
+    // with the login's own exit.
     const cancel = () => stop("cancel");
     if (opts.signal?.aborted) cancel(); else opts.signal?.addEventListener("abort", cancel, { once: true });
     // The app waits on this bridge. When the app is gone, nothing waits on the installer or sign-in
-    // either, so it stops instead of outliving the app: before the child's own exit by killing its group, after it by no longer
-    // waiting for its output.
+    // either, so it stops instead of outliving the app, as the time limit and a cancel stop it: before Cotal has seen the child's
+    // own exit by killing its group, and after that by closing this side of its pipes once the output already written is read.
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop("caller-gone"); } }, 2_000);
-    const settle = () => { clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); };
+    let settled = false;
+    const settle = () => { settled = true; clearTimeout(timer); clearInterval(watch); opts.signal?.removeEventListener("abort", cancel); };
     child.once("exit", () => { stoppedBy ??= "exit"; });
     child.once("error", error => { settle(); reject(error); });
     child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut: stoppedBy === "time-limit", cancelled: stoppedBy === "cancel" && code !== 0, tail, blockedFolder }); });
