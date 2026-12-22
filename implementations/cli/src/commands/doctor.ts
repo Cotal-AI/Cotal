@@ -599,8 +599,8 @@ function mintedProfile(profile?: string): string | undefined {
   return profile === "observer" || profile === "admin" ? profile : undefined;
 }
 
-/** The refusal or `auth mint --replace` text for a standing `<label>.creds`. This is the single
- *  guard before any doctor path renders decoded grants as flags. */
+/** The refusal or `auth mint --replace` text for a standing `<label>.creds`. This guards every
+ *  inventory repair path that renders decoded grants as flags; exported-file advice guards itself. */
 function standingReplace(path: string, space?: string, grants?: AgentGrants, profile?: string): { kind: "command" | "refusal"; text: string } | undefined {
   const grantRefusal = grants && pluginGrantRefusal(grants);
   if (grantRefusal) return { kind: "refusal", text: `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement` };

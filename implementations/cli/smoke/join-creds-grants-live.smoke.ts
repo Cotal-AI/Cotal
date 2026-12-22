@@ -520,13 +520,13 @@ try {
     const doctorExported = doctorEnvelope.result?.exported;
     const doctorPluginRows = doctorExported?.filter((row) => row.repair?.includes("this credential holds plugin-channel rows")) ?? [];
     check("doctor names the plugin-row advice refusal without mint flags",
-      doctorCode === 0 && ["ok", "no-op"].includes(doctorEnvelope.outcome ?? "") && doctorPluginRows.length > 0
+      doctorCode === 5 && doctorEnvelope.outcome === "failed" && doctorPluginRows.length > 0
         && doctorPluginRows.every((row) => !row.repair?.includes("--allow-subscribe") && !row.repair?.includes("--allow-publish")),
       cellDetail(doctorText, { exit: doctorCode, outcome: doctorEnvelope.outcome, pluginRefusalRows: doctorPluginRows }));
 
     const inventoryRows = doctorEnvelope.result?.items ?? [];
-    const pluginInventory = inventoryRows.find((row) => row.label === "replace_plugin_drop");
-    const ordinaryInventory = inventoryRows.find((row) => row.label === ordinaryReplaceLabel);
+    const pluginInventory = inventoryRows.find((row) => row.label === "replace_plugin_drop.creds");
+    const ordinaryInventory = inventoryRows.find((row) => row.label === `${onReplaceLabel}.creds`);
     check("doctor unbounded inventory refuses plugin-row flags and keeps ordinary replacement flags",
       pluginInventory?.state === "unbounded" && pluginInventory.repair?.includes("this credential holds plugin-channel rows") === true
         && !pluginInventory.repair.includes("--allow-subscribe") && !pluginInventory.repair.includes("--allow-publish")
@@ -552,8 +552,8 @@ try {
     const revokedDoctor = cli("doctor", "auth", "--space", space, "--json");
     const revokedDoctorCode = await revokedDoctor.exited, revokedDoctorText = revokedDoctor.output(), revokedDoctorEnvelope = jsonEnvelope(revokedDoctorText);
     const revokedRows = revokedDoctorEnvelope.result?.items ?? [];
-    const revokedPluginRow = revokedRows.find((row) => row.label === revokedPluginLabel);
-    const revokedOrdinaryRow = revokedRows.find((row) => row.label === revokedOrdinaryLabel);
+    const revokedPluginRow = revokedRows.find((row) => row.label === `${revokedPluginLabel}.creds`);
+    const revokedOrdinaryRow = revokedRows.find((row) => row.label === `${revokedOrdinaryLabel}.creds`);
     check("doctor revoked inventory refuses plugin-row flags and keeps ordinary replacement flags",
       revokedDoctorCode === 5 && revokedDoctorEnvelope.outcome === "failed" && revokedPluginRow?.state === "revoked"
         && revokedPluginRow.repair?.includes("this credential holds plugin-channel rows") === true
