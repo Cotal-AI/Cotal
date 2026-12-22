@@ -24,7 +24,8 @@ function fixed(value: string | null | undefined, key: string): string {
 }
 
 /** The sentence result-cases.json gives for an accepted view. */
-function expectedSentence(phase: string, reason: string | null): string {
+function expectedSentence(phase: string, reason: string | null, paused: boolean): string {
+  if (paused) return "Automatic updates are paused because Cotal couldn’t confirm whether the last update finished. An administrator can install the update to continue.";
   if (phase === "failed" && (reason === "locked" || reason === "interrupted")) return fixed(contract.sentences.unconfirmed, "sentences.unconfirmed");
   if (phase === "failed") return fixed(contract.failureSentences[reason ?? ""], `failureSentences.${reason}`);
   return fixed(contract.sentences[phase], `sentences.${phase}`);
@@ -65,7 +66,7 @@ for (const { case: name, expect, action, view } of doc.cases) {
     assert.equal(parsed.phase, expect.phase);
     assert.equal(parsed.reason, expect.reason ?? undefined);
     assert.equal(parsed.unresolved, expect.unresolved);
-    compare(rendered(parsed), expectedSentence(expect.phase, expect.reason));
+    compare(rendered(parsed), expectedSentence(expect.phase, expect.reason, expect.unresolved === true && parsed.policy === "on"));
     assert.equal(linuxResolveAction(parsed) !== undefined, action, action ? "the window offers the administrator install" : "the window offers no administrator install");
   });
 }
