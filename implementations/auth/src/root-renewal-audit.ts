@@ -4,8 +4,9 @@ import {
   SERVICE_CALLER_PAYLOAD_OVERHEAD,
   createRecordEntry,
   isCasLoss,
-  lifecycleHeadKey,
   readRecordLeader,
+  recordStatusKey,
+  RECORD_KINDS,
   recordsBucket,
   updateRecordEntry,
   writeRefusal,
@@ -40,7 +41,7 @@ interface RenewalAuditStore {
   maxPayload(): number | undefined;
 }
 const MAX_APPEND_ATTEMPTS = 4;
-export const rootRenewalAuditKey = (t: Target): string => `${lifecycleHeadKey(t.owner, t.actor)}.${t.lifecycleUid}`;
+export const rootRenewalAuditKey = (t: Target): string => recordStatusKey(RECORD_KINDS.lifecycle, [t.owner, t.actor, t.lifecycleUid]);
 
 export function parseRenewalAuditList(value: unknown, key: string): unknown[] {
   if (!Array.isArray(value))

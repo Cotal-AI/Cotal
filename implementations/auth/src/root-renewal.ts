@@ -97,12 +97,12 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
   return deps.serialize(args.owner, args.actor, async () => {
     // An undecided candidate remains eligible at the same old-head pin. This new renewal may
     // proceed; the head CAS admits at most one, and later recovery closes the other honestly.
-    const recovery = await reconcileRenewalAudit(deps.barrierRegistry, args);
+    await reconcileRenewalAudit(deps.barrierRegistry, args);
     const current = await observedRoot(deps, args);
     if (current === undefined)
-      return releaseAfterRecoveryState(deps, args, recovery);
+      return releaseChecked(deps, args, true);
     if (current.row.exp - Date.now() > RENEWAL_WINDOW_MS)
-      return releaseAfterRecoveryState(deps, args, recovery);
+      return releaseChecked(deps, args, true);
     await renewalPreflight(deps, args, current);
     const reason: RootRenewalReason = current.row.exp <= Date.now() ? "recovery-after-expiry" : "renewal-with-life-remaining";
     let intent: RootRenewalAuditEntry | undefined;
@@ -136,29 +136,35 @@ export async function interactiveRootCredential(deps: RenewalDeps, args: Interac
         },
       });
     } catch (error) {
-      if (headLost === error) return releaseAfterRecoveryLocked(deps, args);
+      if (headLost === error) return releaseChecked(deps, args, true);
       throw error;
     }
   });
 }
 
 async function releaseAfterRecovery(deps: RenewalDeps, args: InteractiveRootArgs): Promise<string> {
-  const audit = await readRenewalAudit(deps.barrierRegistry, args);
-  if (!audit || audit.pending.length === 0) return ensureRootCredential(deps.mintRegistry, args, deps.repair);
-  return deps.serialize(args.owner, args.actor, async () => {
-    return releaseAfterRecoveryLocked(deps, args);
-  });
+  return releaseChecked(deps, args, false);
 }
 
-async function releaseAfterRecoveryLocked(deps: RenewalDeps, args: InteractiveRootArgs): Promise<string> {
-  const state = await reconcileRenewalAudit(deps.barrierRegistry, args);
-  return releaseAfterRecoveryState(deps, args, state);
-}
-
-async function releaseAfterRecoveryState(deps: RenewalDeps, args: InteractiveRootArgs, state: "clear" | "undecided"): Promise<string> {
-  if (state === "undecided")
-    throw new EpEnvelopeError("unavailable", `root renewal for "${args.owner}/${args.actor}" has an unfinished intent whose head outcome is undecided; no root is released`);
-  return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+async function releaseChecked(deps: RenewalDeps, args: InteractiveRootArgs, locked: boolean): Promise<string> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = await readLifecycleHeadForOperation(deps.barrierRegistry, args.owner, args.actor);
+    const audit = await readRenewalAudit(deps.barrierRegistry, args);
+    const observed = await readLifecycleHeadForOperation(deps.barrierRegistry, args.owner, args.actor);
+    const sameHead = before === undefined ? observed === undefined : observed?.revision === before.revision
+      && observed.mapping.currentCredentialId === before.mapping.currentCredentialId;
+    if (!sameHead) continue;
+    if (audit && audit.pending.length > 0) {
+      if (!locked) return deps.serialize(args.owner, args.actor, () => releaseChecked(deps, args, true));
+      const state = await reconcileRenewalAudit(deps.barrierRegistry, args);
+      if (state === "undecided")
+        throw new EpEnvelopeError("unavailable", `root renewal for "${args.owner}/${args.actor}" has an unfinished intent whose head outcome is undecided; no root is released`);
+      continue;
+    }
+    currentGrant(deps, args);
+    return ensureRootCredential(deps.mintRegistry, args, deps.repair);
+  }
+  throw new EpEnvelopeError("unavailable", `the root head for "${args.owner}/${args.actor}" kept moving while renewal cleanup was checked; no root is released`);
 }
 
 export { RENEWAL_WINDOW_MS };
