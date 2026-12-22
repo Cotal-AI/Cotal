@@ -171,6 +171,8 @@ console.log("removed mint option");
   // Typecheck half: MintOpts does not declare the option, so tsc fails here if it comes back.
   // @ts-expect-error initializePluginChannelState is not a mint option
   const declared: MintOpts = { initializePluginChannelState: true };
+  // @ts-expect-error nor with no value: the name alone is refused below
+  const unset: MintOpts = { initializePluginChannelState: undefined };
   // Run half: a caller that still passes the name is refused.
   const removed = "the mint option initializePluginChannelState was removed and nothing replaces it";
   const outcome = async (call: () => unknown): Promise<string> => {
@@ -188,6 +190,8 @@ console.log("removed mint option");
   for (const [label, call] of calls) {
     const refused = await outcome(() => call(declared));
     ok(`${label}: the removed mint option is refused by name`, refused === removed, refused);
+    const valueless = await outcome(() => call(unset));
+    ok(`${label}: the removed mint option set to undefined is refused by name`, valueless === removed, valueless);
     const control = await outcome(() => call({}));
     ok(`${label}: control: the same call without it is accepted`, control === "accepted", control);
   }

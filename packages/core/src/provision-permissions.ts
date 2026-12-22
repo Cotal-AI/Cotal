@@ -233,7 +233,7 @@ export type SeeActivation = "not-activated" | "activated";
 
 /** A caller that skips the `MintOpts` type must not take a successful call as this option honored. */
 export function refuseRemovedMintOptions(opts: MintOpts): void {
-  if ((opts as { initializePluginChannelState?: unknown }).initializePluginChannelState !== undefined)
+  if ("initializePluginChannelState" in opts)
     throw new Error("the mint option initializePluginChannelState was removed and nothing replaces it");
 }
 
