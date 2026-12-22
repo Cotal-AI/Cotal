@@ -16,12 +16,12 @@
  *    cell. Set up in this order: a default install, which leaves that unit and its retained Node; then the default home
  *    removed; then recreated empty at mode 0755, owned by this user. `install --dry-run` answers recovered true, and the real
  *    install answers recovered true and writes the receipt. The dry run leaves the home 0755; the real install leaves it 0700,
- *    the mode its own create sets before its plan (install.ts:387 mkSecretDir, which chmods an existing directory to 0700,
+ *    the mode its own create sets before its plan (install.ts:389 mkSecretDir, which chmods an existing directory to 0700,
  *    secret-fs.ts:413-415 and :72-76). Printed: `ROW an empty default home at 0755 | dry run: recovered | real install:
  *    recovered | receipt: written | mode after the dry run: 755 | mode after the real install: 700`. Its control, in the same
  *    cell: the default home removed and recreated at 0755 holding `kept.txt`. The dry run refuses with CONFLICT and that
  *    message: the home is not lost, so renderRecoveredLinuxUnit's catch (install-service-node.ts) does not tolerate the
- *    DIR_WRONG_MODE its check raises, and recoveredLinuxUnit's catch turns that into CONFLICT (install.ts:503), which the
+ *    DIR_WRONG_MODE its check raises, and recoveredLinuxUnit's catch turns that into CONFLICT (install.ts:505), which the
  *    command reports as that CommandFailure (command.ts:1370). The real install refuses the same way, with CONFLICT and that
  *    message, after its create has set the home to 0700, and the receipt stays absent. Printed: `ROW a default home at 0755
  *    holding kept.txt | dry run: CONFLICT: the surviving daemon source does not match this installation's protected unit;
@@ -51,7 +51,7 @@
  *    <root>/home/.cotal/daemon/service-source-edit.json was not read | receipt: absent | mode after the dry run: 0 | mode
  *    after the real install: 0`. The suite keeps this row and asserts that line;
  *  - the dry run's half reaches the shared as-found classifier, which the command cannot show, since recoveredLinuxUnit's catch
- *    (install.ts:503) turns every cause into one CONFLICT: the shipped, exported renderRecoveredLinuxUnit driven directly
+ *    (install.ts:505) turns every cause into one CONFLICT: the shipped, exported renderRecoveredLinuxUnit driven directly
  *    with { dryRun: true } on the empty default home at 0100, the default unit present and its Node gone. It throws
  *    DIR_WRONG_MODE, the error its check raised, rethrown because the classifier read the home not-listable; EACCES there
  *    would mean the home's listing escaped without reaching the classifier. Printed: `DIRECT dry run at 0100 throws
@@ -69,7 +69,7 @@
  *    recovered in both, with the receipt written, or refused in both, with the receipt absent and the home's entries the
  *    same after both as before. The number of rows is asserted as 9:
  *      a directory at service-repair.lock: the dry run refuses with CONFLICT and that message; the real install refuses
- *        before any plan, at acquireLock (install.ts:388), whose owner read refuses a directory there
+ *        before any plan, at acquireLock (install.ts:390), whose owner read refuses a directory there
  *        (packages/core/src/advisory-lock.ts:160-163) with "advisory lock path <home>/service-repair.lock is unreadable
  *        (EISDIR) - remove the stray file or directory there and retry", which the command reports as OPERATION_UNKNOWN
  *        with that message (implementations/cli/src/command.ts:1403, an error that is not a CommandFailure);
@@ -87,7 +87,7 @@
  *        not run in this row: it would wait for the lock and refuse at acquireLock's timeout (advisory-lock.ts:359, the
  *        300 s default, and :370, where it throws), with the home unchanged;
  *      a symlink at service-repair.lock to a path that does not exist: the dry run refuses with CONFLICT and that message,
- *        because inspectLock reads a dangling link as absent; the real install refuses at acquireLock (install.ts:388), where
+ *        because inspectLock reads a dangling link as absent; the real install refuses at acquireLock (install.ts:390), where
  *        refuseDanglingLink (advisory-lock.ts:340-343, called at :330 when the inspection reads absent) throws "advisory lock
  *        path <home>/service-repair.lock is a symbolic link with an unreadable target - remove the stray link there and
  *        retry", which the command reports as OPERATION_UNKNOWN with that message (command.ts:1403); the link stays a
@@ -108,9 +108,9 @@
  *
  * The rule the install's plan follows. A missing retained service Node copy is tolerated when the daemon home is absent, or,
  * for the install's own plan only, when it holds nothing but its lock:
- *  - the real install reads the home at the plan under the lock it holds (install.ts:414), the last read before its own
- *    writes, the Node copy (:416), the lifetime record daemon.lock in the home through restoreLinuxLifetime (:417) and the
- *    receipt (:418). It counts the home lost only if its single entry is the service-repair.lock this command holds:
+ *  - the real install reads the home at the plan under the lock it holds (install.ts:416), the last read before its own
+ *    writes, the Node copy (:418), the lifetime record daemon.lock in the home through restoreLinuxLifetime (:419) and the
+ *    receipt (:420). It counts the home lost only if its single entry is the service-repair.lock this command holds:
  *    inspectLock reads it active with the held lock's nonce. Anything another process adds to the home after that read is
  *    not seen;
  *  - the dry run holds no lock and counts the home lost if it is absent, empty, or its single entry is service-repair.lock
@@ -126,7 +126,7 @@
  * A parked receipt and that read, a source reading not exercised here. Startup recovery creates
  * service-startup-recovery.json at one place, startup-recovery.ts:547, `renameSync(receipt, parked)`, under
  * service-repair.lock taken at :534. Its two put-backs, :474 and :571, only rename an existing parked file back to the
- * receipt. The real install holds that lock from before :414 to after :418, so at :414 a parked receipt is either in the
+ * receipt. The real install holds that lock from before :416 to after :420, so at :416 a parked receipt is either in the
  * home, where it is an entry and is refused, or does not exist.
  * Not run here: a FIFO at the lock path.
  */
