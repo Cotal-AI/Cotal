@@ -502,9 +502,25 @@ try {
       const partialCode = await partialMint.exited;
       const partialClaims = partialCode === 0 && existsSync(partialOut) ? credsClaims(readFileSync(partialOut, "utf8")) : undefined;
       const exactRemainder = partialClaims?.nats?.sub?.allow?.includes(partialAllow) === true && partialClaims.nats.sub.deny?.includes(partialDeny) === true;
-      const namedRefusal = partialCode !== 0 && !existsSync(partialOut) && partialMint.output().includes("native denies");
-      check("partially denied plugin grant is reproduced exactly or refused by name without output", exactRemainder || namedRefusal, partialMint.output());
+      check("representable partially denied plugin grant re-mints the exact allow and deny", partialCode === 0 && exactRemainder, partialMint.output());
     } finally { signer.clear(); }
+
+    const unrepresentableIdentity = newIdentity();
+    const unrepresentableDeny = channelRoute(space, DEV_OWNER, "another_actor", "ext.slack.private", "isolated").subject;
+    const unrepresentableSigner = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+    try {
+      const jwt = await encodeUser("agent", fromPublic(unrepresentableIdentity.id), fromPublic(auth.account.pub), {
+        sub: { allow: [partialAllow], deny: [unrepresentableDeny] }, pub: { allow: [] },
+      }, { signer: unrepresentableSigner, exp: Math.floor(Date.now() / 1000) + 600 });
+      const source = join(dir, "unrepresentable-deny-source.creds");
+      writeFileSync(source, credsFromJwt(jwt, unrepresentableIdentity), { mode: 0o600 });
+      const before = readFileSync(source);
+      const remint = cli("auth", "mint", "unrepresentable_deny_remint", "--space", space, "--identity", source, "--provision", "--out", source, "--json");
+      const code = await remint.exited;
+      check("unrepresentable partially denied plugin grant refuses by name without changing the standing file",
+        code === 2 && readFileSync(source).equals(before) && remint.output().includes("native denies")
+          && !remint.output().includes('"kind":"credential-minted"'), remint.output());
+    } finally { unrepresentableSigner.clear(); }
 
     const agents = join(project, ".cotal", "agents");
     mkdirSync(agents, { recursive: true });
