@@ -7,7 +7,9 @@
  * runs `service start --foreground`, waits for the roster boot, sends SIGINT to the CLI alone and
  * requires exit 130 with the native stop recorded on the instance. A foreground manager whose
  * process group gets SIGTERM, and one whose native child crashes, must leave a record the next start
- * relaunches, and the CLI must not tell the person to kill a process that already exited. A corrupt
+ * relaunches, and the CLI must not tell the person to kill a process that already exited. A
+ * foreground CLI killed after its manager confirmed the stop leaves a record that `manager start`,
+ * `manager stop` and `service remove` each settle from that receipt. A corrupt
  * seat-cap record then fails the native child at boot: the line it logs last names the record and
  * the one step that clears it, the background refusal quotes that line and its log holds it, and a foreground start
  * prints that line on stderr after its Mesh heading and lifetime notice and says its output went
@@ -54,7 +56,7 @@ process.env.XDG_CONFIG_HOME = xdg;
 const { isReachable, parseCommandArgs, registry } = await import("@cotal-ai/core");
 type Command = import("@cotal-ai/core").Command;
 type LocalProcess = import("@cotal-ai/workspace").LocalProcess;
-const { assertRecordIdentity, canonicalLocalProcessPath, findMesh, identityRecord, isCommandFailure, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MAX_IDLE_EXIT_SECONDS, publishServiceIdleExit, readServiceIdleExit, readServiceStopRequest, recordMesh, removeMesh, spaceKey, stopReservationPath, validateServiceAdapterPaths } = await import("@cotal-ai/workspace");
+const { assertRecordIdentity, canonicalLocalProcessPath, findMesh, identityRecord, isCommandFailure, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MAX_IDLE_EXIT_SECONDS, publishServiceIdleExit, readServiceIdleExit, readServiceStopReceipts, readServiceStopRequest, recordMesh, removeMesh, spaceKey, stopReservationPath, validateServiceAdapterPaths } = await import("@cotal-ai/workspace");
 const { managerServiceChild } = await import("../../implementations/manager/src/service-child.js");
 const { serviceInstanceStore, serviceInstances } = await import("../../implementations/cli/src/lib/service-instances.js");
 const { serviceDefinitionStore } = await import("../../implementations/cli/src/lib/service-definitions.js");
@@ -430,6 +432,43 @@ async function interruptedStopAfterReboot(space: string, cutBeforePublication = 
     cotal(["service", "remove", "manager", "--space", space, "--yes"]);
   }
 }
+/** A foreground CLI killed after its Manager confirmed the stop, and before the CLI recorded it, as a
+ *  service manager that kills the whole job leaves it. The receipt is on disk, so the next start, stop
+ *  or remove settles the record from it. */
+async function stopperKilledAfterReceipt(space: string): Promise<void> {
+  const current = () => serviceInstances(space, "manager")[0];
+  const freeze = join(root, "freeze-stopper.cjs");
+  // The stopper freezes itself as it hands the stop over, so it never reads the receipt.
+  writeFileSync(freeze, `const kill = process.kill.bind(process); process.kill = (pid, signal) => { const sent = kill(pid, signal); if (signal === "SIGTERM") kill(process.pid, "SIGSTOP"); return sent; };`);
+  for (const verb of ["start", "stop", "remove"] as const) {
+    const child = spawnProc(process.execPath, ["--require", freeze, "--import", TSX_LOADER, BIN, "manager", "start", "--foreground", "--space", space, "--runtime", "pty"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    started.push(child);
+    const done = new Promise((resolve) => child.once("exit", resolve));
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
+    // The CLI handles a signal only once it has printed its receipt.
+    const ready = () => current()?.record.value.state === "running" && /Owned (?:service )?process running/.test(output);
+    for (let i = 0; i < 600 && child.exitCode === null && !ready(); i++) await sleep(100);
+    const row = current(), pin = row?.record.value.process;
+    assert.ok(row && pin && ready(), `the foreground manager must be running before its CLI is stopped: ${output.slice(-1500)}`);
+    const context = { ...row.record.value, stateDirectory: serviceInstanceStore(space).directory()! };
+    const completed = () => { const request = readServiceStopRequest(context); return request !== undefined && readServiceStopReceipts(context, request).some((entry) => entry.phase === "completed"); };
+    child.kill("SIGTERM");
+    for (let i = 0; i < 300 && !(completed() && assertRecordIdentity(pin).kind !== "match"); i++) await sleep(100);
+    child.kill("SIGKILL");
+    await done;
+    const marker = stopReservationPath(canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space }));
+    check(`a CLI killed before it recorded a confirmed stop leaves the record stopping beside its receipt (${verb})`,
+      completed() && current()?.record.value.state === "stopping" && existsSync(marker), current()?.record.value);
+    const run = cotal(verb === "remove" ? ["service", "remove", "manager", "--space", space, "--yes", "--json"] : ["manager", verb, "--space", space, ...(verb === "stop" ? ["--yes"] : []), "--json"]);
+    const after = current()?.record.value;
+    check(`${verb === "remove" ? "service remove" : `manager ${verb}`} then settles that stop from its receipt`, run.status === 0 && !existsSync(marker)
+      && (verb === "start" ? after?.state === "running" && after.launchRequestId !== row.record.value.launchRequestId
+        : verb === "stop" ? after?.state === "stopped" && after.nativeStop?.nativeStop === "returned" && after.nativeStop.requestId === readServiceStopRequest(context)?.requestId
+        : after === undefined && serviceDefinitionStore(space).read("manager") === undefined), { out: out(run), after });
+    if (verb === "start") cotal(["manager", "stop", "--space", space, "--yes"]);
+  }
+}
 let stackUp = false;
 /** An unreadable instance record a cell plants; teardown removes it so the final down can run. */
 let planted: string | undefined;
@@ -479,6 +518,7 @@ try {
     }
     await interruptedStopAfterReboot(SPACE);
     await interruptedStopAfterReboot(SPACE, true);
+    await stopperKilledAfterReceipt(SPACE);
     await checkForegroundManagerSignal(SPACE);
     await checkForegroundExitWithoutStop(SPACE);
     const add =cotal(["service", "add", "mgr", "--preset", "manager", "--space", SPACE, "--root", root, "--runtime", "pty", "--roster", roster]);
