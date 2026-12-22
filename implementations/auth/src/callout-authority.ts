@@ -8,7 +8,7 @@ import { generationKey, recordParentAdmission } from "./managed-parent-admission
 import type { JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import {
-  acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY,
+  acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, DISPLAY_LABEL_PURGE_SCOPE, listingAcceptedToken, TAGS_CAPABILITY,
   importNativeSubjectPermissions, mintGeneration, parseServiceSpec, prepareListing, parseServiceStatus, readPluginChannelSpaceState, readSvcRecordLeader, recordSpecKey, recordStatusKey,
   RECORD_KINDS, remoteManagerServePrincipal, serveIssuanceGateKv, SERVICE_ACCESS_TTL_SECONDS, SERVICE_SESSION_ANCHORS_FIELD, writeAcceptedRow,
   type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef, type IssuerSession, type PluginChannelSpaceSnapshot, type SignerAnchor,
@@ -162,15 +162,17 @@ export function pluginChannelStateResolver(recordsJsm: JetStreamManager, space: 
 }
 
 async function deferredIssue(issuer: HeldIssuerSession,
-  prepare: (session: IssuerSession) => Promise<{ permissions: Record<string, unknown>; commit(): Promise<void> }>,
+  prepare: (session: IssuerSession, beforeCommit: () => Promise<void>) => Promise<{ permissions: Record<string, unknown>; commit(): Promise<void> }>,
 ): Promise<DeferredPermissions> {
   let answer!: (prepared: DeferredPermissions) => void, reject!: (error: unknown) => void;
   const ready = new Promise<DeferredPermissions>((resolve, refused) => { answer = resolve; reject = refused; });
   let decide!: (release: boolean) => void, decided = false;
   const decision = new Promise<boolean>((resolve) => { decide = resolve; });
+  let finalCheck = async () => {};
   const finished = issuer.run(async (session) => {
-    const prepared = await prepare(session);
-    answer({ permissions: prepared.permissions, finalize: async (release) => {
+    const prepared = await prepare(session, () => finalCheck());
+    answer({ permissions: prepared.permissions, finalize: async (release, beforeCommit) => {
+      finalCheck = beforeCommit ?? finalCheck;
       if (!decided) { decided = true; decide(release); }
       await finished;
     } });
@@ -195,6 +197,27 @@ function authorizeCalloutConnect(deps: CalloutAuthorityDeps, links: LinkReader):
   };
 }
 
+function endpointCallerResolver(deps: CalloutAuthorityDeps, registry: LifecycleRegistry,
+  dataAccount: ServiceKeys["dataAccount"], dir: string, chat: CalloutAuthorityDeps["chat"], refuse: () => void): EndpointCallerResolver {
+  return async (t) => {
+    refuse();
+    if (chat.isChatPrincipal(t.owner, t.act.actor)) return { capabilities: [] };
+    const grantee = { owner: t.owner, actor: t.act.actor, lifecycleUid: assertLifecycleToken(t.act.lifecycleUid ?? "", "caller lifecycleUid") };
+    const effective = await effectiveEndpointCaller(registry, dataAccount.pub, dir, grantee), checkCallerPayload = deps.checkCallerPayload;
+    if (effective.capabilities.length && !checkCallerPayload)
+      throw new EpEnvelopeError("failed-precondition", "endpoint caller rights require actual host payload bootstrap");
+    if (effective.capabilities.length) await checkCallerPayload!();
+    const image = canonicalJson(effective);
+    return { ...effective, ...(effective.expiresAt === undefined ? {} : { expiresAt: Math.min(effective.expiresAt, Math.floor(Date.now() / 1000) + SERVICE_ACCESS_TTL_SECONDS) }), recheck: async () => {
+      refuse();
+      if (effective.capabilities.length) await checkCallerPayload!();
+      refuse();
+      const current = await effectiveEndpointCaller(registry, dataAccount.pub, dir, grantee);
+      if (canonicalJson(current) !== image) throw new EpEnvelopeError("permission-denied", "endpoint caller authority changed before release");
+    } };
+  };
+}
+
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
   const { space, issuer, dir, dataAccount, registry, chat, gate, refuse } = deps, links = registryLinkReader(registry),
     connectArm = authorizeCalloutConnect(deps, links), fileArm = ledgerAuthorizeConnect(dir, links, () => pluginChannelStateResolver(deps.recordsJsm, space, refuse)(space));
@@ -214,26 +237,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
   });
   return {
     links, resolvePluginChannelState: pluginChannelStateResolver(deps.recordsJsm, space, refuse),
-    resolveEndpointCaller: async (t) => {
-      refuse();
-      // A chat session is not an actor grant, so no caller policy can name it: it is minted no
-      // endpoint capability, and the chat arm above is its connect authority.
-      if (chat.isChatPrincipal(t.owner, t.act.actor)) return { capabilities: [] };
-      const grantee = { owner: t.owner, actor: t.act.actor, lifecycleUid: assertLifecycleToken(t.act.lifecycleUid ?? "", "caller lifecycleUid") };
-      const effective = await effectiveEndpointCaller(registry, dataAccount.pub, dir, grantee);
-      const checkCallerPayload = deps.checkCallerPayload;
-      if (effective.capabilities.length && !checkCallerPayload)
-        throw new EpEnvelopeError("failed-precondition", "endpoint caller rights require actual host payload bootstrap");
-      if (effective.capabilities.length) await checkCallerPayload!();
-      const image = canonicalJson(effective);
-      return { ...effective, ...(effective.expiresAt === undefined ? {} : { expiresAt: Math.min(effective.expiresAt, Math.floor(Date.now() / 1000) + SERVICE_ACCESS_TTL_SECONDS) }), recheck: async () => {
-        refuse();
-        if (effective.capabilities.length) await checkCallerPayload!();
-        refuse();
-        const current = await effectiveEndpointCaller(registry, dataAccount.pub, dir, grantee);
-        if (canonicalJson(current) !== image) throw new EpEnvelopeError("permission-denied", "endpoint caller authority changed before release");
-      } };
-    },
+    resolveEndpointCaller: endpointCallerResolver(deps, registry, dataAccount, dir, chat, refuse),
     authorizeConnect: async (t) => {
       refuse();
       await connectArm(t);
@@ -254,7 +258,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner), actor = t.act.actor,
         uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid"), acceptedToken = connectionAcceptedToken(connId);
-      const prepare = async (session: IssuerSession) => {
+      const prepare = async (session: IssuerSession, beforeCommit: () => Promise<void>) => {
         // The row this connection's nonce names, read the way the client reads it.
         const existing = await session.nc.request(acceptedReadGrant(space, acceptedToken), new Uint8Array(0), { timeout: 3000 });
         const code = existing.headers?.code ?? 0;
@@ -272,8 +276,15 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
               version: 1, ref, sources: [actorLedgerSource(space, owner, actor, uid)], permissions: importNativeSubjectPermissions(perms), expiresAt: t.exp,
             });
             await session.store.release(prepared, async () => {});
-            if (grantOccurrence) recordParentAdmission(dir, space, "generation", generationKey(ref), grantOccurrence);
-            await writeAcceptedRow(session.accepted, acceptedToken, ref);
+            try {
+              // Path B's release seam: the authority check sits directly before the accepted-row write.
+              await beforeCommit();
+              if (grantOccurrence) recordParentAdmission(dir, space, "generation", generationKey(ref), grantOccurrence);
+              await writeAcceptedRow(session.accepted, acceptedToken, ref);
+            } catch (error) {
+              await session.store.retire(ref);
+              throw error;
+            }
           } };
         }
         const row = JSON.parse(new TextDecoder().decode(existing.data)) as { version?: unknown; ref?: IssuedAuthorityRef };
@@ -294,7 +305,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       };
       if (defer) return deferredIssue(issuer, prepare);
       return issuer.run(async (session) => {
-        const prepared = await prepare(session);
+        const prepared = await prepare(session, async () => {});
         await prepared.commit();
         return prepared.permissions;
       });
@@ -314,17 +325,24 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
         await authorizeNativeCredential(await deps.reader(), { owner, actor, uid, credid }, Date.now, true);
         await fileArm(t);
       };
-      const prepare = async (session: IssuerSession) => {
+      const prepare = async (session: IssuerSession, beforeCommit: () => Promise<void>) => {
         // The horizon is the bearer's expiry, which bounds every connection minted on it.
         const prepared = await prepareListing(session, {
           space, owner, actor, uid, connId, horizon: t.exp, sources: root ? [source, root] : [source], expiresAt: t.exp, seeActivation,
-          ...(beforeRelease ? { beforeRelease } : {}),
+          // Path A uses core's release seam: check, activation CAS, then the accepted-row write.
+          beforeRelease: async () => { await beforeRelease?.(); await beforeCommit(); },
         }, mint);
+        if (defer) {
+          const required = acceptedReadGrant(space, listingAcceptedToken(connId, t.exp));
+          const rows = importNativeSubjectPermissions(prepared.permissions);
+          if (rows.publish.allow.mode !== "patterns" || !rows.publish.allow.patterns.includes(required))
+            throw new EpEnvelopeError("permission-denied", "listing issuance: the connection's accepted row does not match the current routing state; reconnect under a fresh connection name");
+        }
         return prepared;
       };
       if (defer) return deferredIssue(issuer, prepare);
       return issuer.run(async (session) => {
-        const prepared = await prepare(session);
+        const prepared = await prepare(session, async () => {});
         await prepared.commit();
         return prepared.permissions;
       });

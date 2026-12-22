@@ -231,12 +231,12 @@ export interface CalloutMsg {
 class PermissionFinalizer {
   private value: unknown;
   set(value: unknown): void { this.value = value; }
-  async release(): Promise<void> {
+  async release(beforeCommit: () => Promise<void>): Promise<void> {
     const finalize = this.value;
     this.value = undefined;
     if (finalize === undefined) return;
     if (typeof finalize !== "function") throw new Error("callout: invalid permission finalizer");
-    await finalize(true);
+    await finalize(true, beforeCommit);
   }
   async abort(error: unknown): Promise<unknown> {
     const finalize = this.value;
@@ -253,6 +253,13 @@ async function recheckPermissionMint(plugin: unknown, endpoint: unknown): Promis
     if (typeof value !== "function") throw new Error(invalid);
     await value();
   }
+}
+
+async function preparePermissionRows(opts: StartAuthCalloutOpts, prepared: PermissionFinalizer,
+  token: ValidatedUserToken, connId: string, readerId: string): Promise<Record<string, unknown>> {
+  const { [PERMISSION_FINALIZE]: finalize, ...rows } = await opts.permissionsFor(token, connId, readerId);
+  prepared.set(finalize);
+  return rows;
 }
 
 /** Hooks for distinct connections may run concurrently. Each connection still awaits its own
@@ -461,6 +468,12 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
     return out;
   };
 
+  const finalCheck = async (c: Callout, exp: number, plugin: unknown, endpoint: unknown): Promise<void> => {
+    await step(c, "policy", () => recheckPermissionMint(plugin, endpoint));
+    if (exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: authority expired before response release");
+    opts.beforeRelease?.();
+  };
+
   /** Authenticate a request as it arrives. Shape violations get NO response. */
   function admit(msg: CalloutMsg, arrivedAt: number): Callout | undefined {
     const serverXkey = msg.headers?.get(SERVER_XKEY_HEADER);
@@ -576,9 +589,8 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       // signed deny.
       const readerId = calloutReaderId(req.server_id.id, req.client_info?.id as number);
       const { [SESSION_EXP]: sessionExp, [ENDPOINT_CALLER_EXP]: endpointExp, [ENDPOINT_CALLER_RECHECK]: endpointRecheck,
-        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, [PERMISSION_FINALIZE]: permissionFinalize, ...perms } =
-        await step(c, "policy", () => opts.permissionsFor(validated, connId, readerId));
-      preparedPermissions.set(permissionFinalize);
+        [PLUGIN_CHANNEL_RECHECK]: pluginChannelRecheck, ...perms } =
+        await step(c, "policy", () => preparePermissionRows(opts, preparedPermissions, validated, connId, readerId));
       // #2312: a session-caller connection carries EXACTLY the static arm's expiry, the grant's,
       // and only when the permission builder vouched for it from the live session row.
       const exp = validated.act.view === "session-caller" ? sessionExp : endpointExp === undefined ? validated.exp : Math.min(validated.exp, endpointExp as number);
@@ -606,11 +618,10 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       await step(c, "ledger", () => opts.recordIssuance({ userNkey: req.user_nkey, token: validated, connId, iat, exp,
         connection: { serverId: req.server_id.id, cid: req.client_info!.id! },
       }));
-      await step(c, "policy", () => recheckPermissionMint(pluginChannelRecheck, endpointRecheck));
-      const sealed = await step(c, "sign", () => seal(c, { jwt: userJwt }));
-      if (exp <= Math.floor(Date.now() / 1000)) throw new Error("callout: authority expired before response release");
-      opts.beforeRelease?.();
-      await step(c, "policy", () => preparedPermissions.release());
+      const check = () => finalCheck(c, exp, pluginChannelRecheck, endpointRecheck);
+      await step(c, "policy", () => preparedPermissions.release(check));
+      await check();
+      const sealed = await seal(c, { jwt: userJwt }); // local signing and sealing only; no broker await after the release gate
       send(c, sealed, "minted", "", () => opts.onMint?.({ jwt: userJwt, principal: key, exp }));
     } catch (caught) { const e = await preparedPermissions.abort(caught);
       if (e === ANSWERED || c.answered) return;

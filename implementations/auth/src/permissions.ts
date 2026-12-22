@@ -41,7 +41,7 @@ function pluginChannelRecheck(resolve: (space: string) => Promise<PluginChannelS
 /** The callout's issuing seam for an eligible user's `manager-caller` view (SPEC 13.15). `mint`
  *  builds the view's permission set for the given `issued` pair, so the evidence is the set that is signed.
  *  Issues a fresh generation, or renews the generation the connection's accepted row already names. */
-export type DeferredPermissions = { permissions: Record<string, unknown>; finalize(release: boolean): Promise<void> };
+export type DeferredPermissions = { permissions: Record<string, unknown>; finalize(release: boolean, beforeCommit?: () => Promise<void>): Promise<void> };
 export type UserCallerIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
@@ -294,6 +294,7 @@ export function calloutPermissions(
     }));
   };
   return resolvePluginChannelState
-    ? (t, connId, readerId) => routedPermissions(resolvePluginChannelState, enabled => project(t, connId, readerId, enabled), t.space)
+    ? (t, connId, readerId) => routedPermissions(resolvePluginChannelState,
+      enabled => project(t, connId, readerId, enabled), t.space)
     : (t, connId, readerId) => project(t, connId, readerId);
 }
