@@ -36,38 +36,155 @@
  *      It answers `not-found` with that attempt, and the held sign-in's login is alive. The control in the same cell, a cancel
  *      naming the held sign-in's own attempt, answers `cancelled` and its login is gone. COUNT
  *      `sign_in_cancel_not_found reply=not-found attempt_matches=1 held_alive=1 control_reply=cancelled control_left=0`.
- *  C8: the shipped run() (desktop-agent-apps.ts) on a stand-in login whose stdout a grandchild in its own session (setsid) keeps
- *      open for about a second after the login's process group is killed, so the child's close comes late. With a 200 ms time
- *      limit, the limit fires first, and the signal is aborted after it and before the close: the run reports timed out and not
- *      cancelled. The control in the same cell, with a 60 s limit, aborts first: the run reports cancelled and not timed out.
- *      One check, so the file's total goes from 241 to 242. COUNT
- *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 abort_before_close=1 control_timed_out=0 control_cancelled=1`.
- *  run() also keeps the login's own exit as a thing that stopped it, so a cancel or time limit after that exit, and before the
- *  close, does not take the stop as its own. C9, C10 and C11 add one check each, so the file's total goes from 242 to 245.
+ *  C8: the shipped run() (desktop-agent-apps.ts) on a stand-in login whose stdout a grandchild in its own session (setsid)
+ *      keeps open for about a second from the login's start. With a 200 ms time limit, the limit fires first and kills the
+ *      login's group, which does not reach the grandchild. The login's exit is then seen, and the run settles when the
+ *      grandchild closes the output, about a second in, or one second after that exit, whichever is first. So the run is
+ *      still pending when the signal is aborted at 400 ms; the abort comes after the time limit fixed the stop's cause, so
+ *      it changes nothing: the run reports timed out and not cancelled. The control in the same cell, with a 60 s limit,
+ *      aborts first: the run reports cancelled and not timed out. One check, so the file's total goes from 241 to 242.
+ *      COUNT
+ *      `sign_in_cancel_after_timeout timed_out=1 cancelled=0 pending_at_abort=1 control_timed_out=0 control_cancelled=1`.
+ *  The first time limit, cancel or lost caller fixes the stop's cause at the moment it comes. If Cotal has not seen the
+ *  child's own exit by then, it kills the child's group at once, and the run reports a time limit as timed out and a cancel
+ *  as cancelled unless the child exited with code 0; if Cotal has seen the exit, it sends no signal and the run reports the
+ *  child's own exit. Once a stop has come and the child has exited, the run settles when its output closes, or
+ *  OUTPUT_GRACE_MS (one second) later with what it has read, whichever is first; with no stop, it settles once the child
+ *  has exited and closed its output. run() never closes its own ends of the child's output: after the settle they are read
+ *  and dropped, and do not keep the process alive. A command whose exit Cotal has not seen yet when its stop comes is still
+ *  stopped, even if it had already exited: D1 and D2 show that. D2 reports timed out, and D1, whose login exited 0, reports
+ *  not cancelled. C9, C10 and C11 add one check each, N1, N2, N3, D1 and D2 one more each, R1 to R6 one more each, and G1
+ *  one more, so the file's total is 257.
  *  C9: the shipped run() on a stand-in login that starts `setsid sh -c 'sleep 1' &`, writes its pid to a marker file just
  *      before it exits, and exits 3, with a 60 s limit. 200 ms after the marker is seen, `process.kill(pid, 0)` throws ESRCH: a
- *      zombie still answers it, so the login has been reaped and its exit emitted. The signal is then aborted, before the close.
- *      The run reports code 3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted: the
- *      run reports cancelled. COUNT
- *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 login_gone_before_abort=1 abort_before_close=1 control_cancelled=1`;
- *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in, before the close: the run reports
- *      code 0 and not timed out. The control in the same cell is C8's looping login with the same limit: the run reports timed
- *      out. COUNT `own_exit_before_time_limit code=0 timed_out=0 limit_before_close=1 control_timed_out=1`;
- *  C11: two reads of a running service's `agent-apps`, through the bridge. Read A has only the stand-in `claude` installed. Its
- *      `--version` starts a grandchild in its own session, with setsid's absolute path, that sleeps 20 s and then touches
- *      `$HOME/.held-done`, prints `9.8.7 (Claude Code)` and exits 0. The grandchild holds the output past the 10 s limit of the
- *      service's version read. The cell times the request: `held_past_limit` is 1 only when it took at least 20 s and
- *      `.held-done` exists when the reply arrives, so a holder that does not sleep or does not inherit the output gives a fast
- *      reply and 0. The list shows Claude Code at version 9.8.7. Read B, the control, has the `claude` stand-in removed and a
- *      stand-in `codex` whose `--version` prints `codex-cli 0.1.0` and is still running at the limit. A fresh `agent-apps`
- *      shows no version for it. With no setsid at `/usr/bin/setsid` or `/bin/setsid`, the cell prints NOT REACHED with that
- *      reason and the run fails. COUNT `own_exit_version_held management=service version=9.8.7 held_past_limit=1 control_version=none`.
+ *      zombie still answers it, so the login has been reaped and its exit emitted. The run is still pending then, since the
+ *      setsid holder keeps the output and no stop has come; the signal is then aborted, which signals nothing, and the run
+ *      settles when the holder closes the output, about a second in, before the grace that the abort armed has ended. The
+ *      run reports code 3, not cancelled and not timed out. The control in the same cell is C8's looping login, aborted:
+ *      the run reports cancelled. COUNT
+ *      `sign_in_own_exit_before_cancel code=3 cancelled=0 timed_out=0 login_gone_before_abort=1 pending_at_abort=1 control_cancelled=1`;
+ *  C10: the shipped run() on the same login exiting 0, with a 200 ms limit, checked 400 ms in. The limit comes after the
+ *      login's exit, so it signals nothing, and the run waits for the 1 s holder to close the output, or one second after
+ *      the limit, whichever is first: at 400 ms it is still pending. It then reports code 0 and not timed out. The control
+ *      in the same cell is C8's looping login with the same limit: the run reports timed out. COUNT
+ *      `own_exit_before_time_limit code=0 timed_out=0 pending_at_check=1 control_timed_out=1`;
+ *  C11: two reads of a running service's `agent-apps`, through the bridge. Read A has only the stand-in `claude` installed.
+ *      Its `--version` starts a grandchild in its own session, with setsid's absolute path, that sleeps 20 s and then
+ *      touches `$HOME/.held-done`, prints `9.8.7 (Claude Code)` and exits 0. The grandchild holds the output past the 10 s
+ *      limit of the service's version read. The limit comes after the exit and signals nothing, and the read ends one
+ *      second later with the version it read. The cell times the request: `settled_at_limit` is 1 only when it took at
+ *      least 10 s and less than 20 s and `.held-done` is absent when the reply arrives, so a holder that does not sleep or
+ *      does not inherit the output gives a reply under 10 s and 0, and a read that waits for the holder gives 20 s and 0.
+ *      The list shows Claude Code at version 9.8.7. Read B, the control, has the `claude` stand-in removed and a stand-in
+ *      `codex` whose `--version` prints `codex-cli 0.1.0` and is still running at the limit. A fresh `agent-apps` shows no
+ *      version for it. With no setsid at `/usr/bin/setsid` or `/bin/setsid`, the cell prints NOT REACHED with that reason
+ *      and the run fails. COUNT
+ *      `own_exit_version_held management=service version=9.8.7 settled_at_limit=1 control_version=none`.
+ *  N1: the shipped run() on a stand-in login that starts a holder in its own process group, `sh -c 'sleep 2; touch <file>'
+ *      &`, which keeps the login's output, and exits 0, with a 300 ms limit. The limit comes after the exit and signals
+ *      nothing; the run settles one second after it, before the holder's file exists, with code 0 and not timed out, and
+ *      the holder's file then appears. The control in the same cell is a looping login that starts the same holder, with
+ *      the same limit: the run reports timed out, and the holder's file never appears in the 3 s that follow. COUNT
+ *      `own_exit_limit_spares_group code=0 timed_out=0 settled_before_holder=1 holder_finished=1 control_timed_out=1 control_holder_finished=0`;
+ *  N2: the same login and holder, with a 60 s limit. Once `process.kill(pid, 0)` on the login's pid throws ESRCH, so the
+ *      login has been reaped, the signal is aborted. The abort signals nothing; the run settles at least 900 ms and less
+ *      than 2 s after it, the holder still holding the output, before the holder's file exists, with code 0, not cancelled
+ *      and not timed out, and the holder's file then appears. The control in the same cell is the looping login with the
+ *      same holder, aborted 100 ms in: the run reports cancelled, and the holder's file never appears in the 3 s that
+ *      follow. COUNT
+ *      `own_exit_cancel_spares_group code=0 cancelled=0 timed_out=0 login_gone_before_abort=1 settled_one_second_after_abort=1 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
+ *  N3: the shipped run() on a stand-in login that starts a holder in its own session, `setsid sh -c 'echo $$ > <file>;
+ *      sleep 30' &`, and exits 0, with a 300 ms limit. The holder writes its pid, so the cell sees it started. 150 ms in,
+ *      the run is still waiting; the limit comes after the exit and signals nothing, and the run settles one second after
+ *      the limit: at least 1.3 s and less than 2.5 s in, not after 30 s, with code 0 and not timed out. The control in the
+ *      same cell is a holder in its own session that closes the output after 2 s, with a 5 s limit and no stop: the run
+ *      settles when the output closes, at least 1.9 s and less than 4 s in, with code 0 and not timed out. The cell then
+ *      stops the 30 s holder by its pid. COUNT
+ *      `own_exit_session_holder code=0 timed_out=0 holder_started=1 pending_before_limit=1 settled_one_second_after_limit=1 control_settled_on_close=1 control_timed_out=0`.
+ *  D1 and D2 drive a stop that the loop handles before it has read the login's exit and output. Each accepts that the login had
+ *  already exited (it is a zombie at the stop), that Cotal had not seen that exit, and that the stop still kills the login's
+ *  group. The login writes its pid, waits for a go file, then `cat`s a 4,111-byte file the cell wrote (64 filler lines of 64
+ *  bytes, then `codex-cli 9.8.7` with no newline), which `cat` writes in one write, well under the socket's send buffer (64 KiB
+ *  as libuv sets it), so it can't block, and exits 0. It also starts a holder in its own process group,
+ *  `sh -c 'sleep 2; touch <file>' &`. Once the pid is written, the cell blocks the loop in one setImmediate callback: it writes
+ *  the go file, then sleeps in 5 ms Atomics.wait steps until /proc/<pid>/stat shows the login as a zombie, failing with the
+ *  state it saw after 5 s. While it is blocked, nothing it reads from the login is delivered, so no line has been emitted.
+ *  A control's login has not exited at its stop when its /proc entry exists and its state is not Z; any other state, a sleep,
+ *  a run, a fork-time D or a stop, is still a login that runs. The looping control's blocking wait uses that same test.
+ *  D1: inside that callback, before the go file, the cell writes one byte to a socket pair whose other end the cell reads,
+ *      and after the zombie wait it returns. The read callback for that byte is an I/O callback in the next poll, in the
+ *      same batch as the login's exit and output, and it aborts the signal there, which is where a cancel over the
+ *      service's socket runs. The abort is never made from the setImmediate callback itself. Inside the byte's read
+ *      callback, immediately before the abort, the cell reads the login's state: it is still a zombie, since libuv reaps a
+ *      child only in uv__wait_children, from the signal watcher, which runs after every other callback of the batch (libuv
+ *      1.52.1 src/unix/linux.c:1538-1547 and :1560-1563, process.c:75-78 and :127-131; the same at 1.48.0,
+ *      linux.c:1520-1545). So Cotal has not seen the exit at the cancel: the cancel kills the login's group at once, which
+ *      ends the holder; the login's exit is then seen, and with every writer of the output gone the output closes and the
+ *      run settles, with the login's own code 0. A cancel whose login ended with code 0 is not reported as cancelled, so
+ *      the run reports code 0, not cancelled and not timed out. The run settles on the output's close, after everything the
+ *      login wrote has been read, so its last tail line is `codex-cli 9.8.7`. D1 makes no claim about lines read before the
+ *      cancel: the kernel returns a batch in the order each descriptor was first linked to its ready list, which the cell
+ *      does not control. The limit is 60 s. The control in the same cell is a looping login with the same holder and the
+ *      same byte; in that byte's read callback, before the abort, its login has not exited. The run reports cancelled, and
+ *      the holder's file never appears in the 3 s that follow. COUNT
+ *      `stop_before_exit_seen_cancel code=0 cancelled=0 timed_out=0 zombie_at_stop=1 version_in_tail=1 holder_finished=0 control_alive_at_stop=1 control_cancelled=1 control_holder_finished=0`;
+ *  D2: the same login with a 300 ms limit. The callback also waits, the same bounded way, until the limit is overdue, and
+ *      returns; the limit's timer runs in the next timers phase, before the poll that reads the exit. Its fields are read at
+ *      the end of that callback, after the overdue wait, the last moment before the timer, with no poll between. Cotal has not
+ *      seen the exit at the limit, so the limit kills the login's group at once, which ends the holder; the run reports timed
+ *      out, with the login's own code 0, and its last tail line is `codex-cli 9.8.7`. The control is the looping login with the
+ *      same holder and the same wait, whose login has not exited at that moment: the run reports timed out, and the holder's
+ *      file never appears in the 3 s that follow. COUNT
+ *      `stop_before_exit_seen_limit code=0 timed_out=1 zombie_at_stop=1 limit_overdue_at_stop=1 lines_before_stop=0 version_in_tail=1 holder_finished=0 control_alive_at_stop=1 control_timed_out=1 control_holder_finished=0`.
+ *  R1 to R6 drive the shipped run() on stand-in logins with a holder `sh -c 'sleep 2; touch <done>' &` in the login's group
+ *  unless named otherwise. Times are printed as notes and are not predicted.
+ *  R1: a stop before the exit is seen. A looping login with a 300 ms limit: the limit kills its group, the run reports timed
+ *      out with no exit code, and the holder's file never appears in the 3 s that follow. The control is a login that exits 0
+ *      at once, with the same limit: the run reports code 0, not timed out, and the holder's file appears. COUNT
+ *      `stop_before_exit_kills timed_out=1 code=null holder_finished=0 control_timed_out=0 control_code=0 control_holder_finished=1`;
+ *  R2: the exit seen before the stop. A login that exits 3 at once, with a 60 s limit; once its pid answers ESRCH, the signal
+ *      is aborted. The run reports code 3, not cancelled and not timed out, and the holder's file appears. The control is a
+ *      looping login aborted 100 ms in: the run reports cancelled, and the holder's file never appears. COUNT
+ *      `exit_seen_before_stop code=3 cancelled=0 timed_out=0 holder_finished=1 control_cancelled=1 control_holder_finished=0`;
+ *  R3: a signal already aborted when run() starts. The login prints `started` and loops. The cancel is made before the login's
+ *      exit can be seen, so it kills the group at once: the run reports cancelled with no exit code, and the holder's file never
+ *      appears. The control is the same login with a signal that is never aborted and a 300 ms limit: the run reports timed out
+ *      and not cancelled. COUNT
+ *      `already_aborted_cancels cancelled=1 code=null holder_finished=0 control_cancelled=0 control_timed_out=1`;
+ *  R4: after the settle, a line is neither kept nor emitted. A login whose holder waits for a file the cell writes after the
+ *      settle, then prints `late line` and touches its file; the login exits 0 at once, with a 300 ms limit. Half a second after
+ *      the holder's file appears, the tail the run returned has no `late line`, and no emitted line is `late line`. The
+ *      control's holder prints `early line` at once, before the login exits, and the login waits 200 ms before it exits: that
+ *      line is in the tail and was emitted. COUNT
+ *      `late_line_dropped late_in_tail=0 late_emitted=0 holder_finished=1 control_early_in_tail=1 control_early_emitted=1`;
+ *  R5: a holder that writes after the settle keeps running and finishes. Its holder waits for a file the cell writes after the
+ *      settle, then writes a line every 100 ms for 2 s, then touches its file; an EXIT trap writes its exit status. The login
+ *      exits 0 at once, with a 300 ms limit. The holder's file appears and its status is 0. The control is a looping login with
+ *      the same holder: the limit kills the group, so the holder's file never appears and no status is written. COUNT
+ *      `writer_survives_settle holder_finished=1 holder_status=0 control_holder_finished=0 control_holder_status=none`;
+ *  R6: the kill path settles one second after the login's exit, without waiting for a process in another session that holds
+ *      the output. A looping login starts `setsid sh -c 'trap "touch <exited>" EXIT; sleep 5' &`, with a 300 ms limit. The
+ *      holder's trap writes its file on EXIT, before its exit closes the output, and the cell reads whether that file
+ *      exists in the run's own settle callback, not by polling. At the settle the holder has not exited, and the run
+ *      reports timed out with no exit code. The control is a run with no stop: a login that exits 0 at once with the same
+ *      holder sleeping 1 s and a 5 s limit; it settles at the close, after the holder's trap has run, with code 0. The
+ *      run's own settle time is printed as a note. COUNT
+ *      `kill_settles_before_holder holder_exited_at_settle=0 timed_out=1 code=null control_holder_exited_at_settle=1 control_code=0`;
+ *  G1: a login with no holder, stopped by its time limit before its exit is seen. It prints `last line`, then sleeps 0.2 s
+ *      and exits 0, with a 100 ms limit: the limit kills it while it is alive, after its last line was written. With no
+ *      other writer, the output closes at the kill, and the run settles on that close, under one second from the start,
+ *      timed out with no exit code, and `last line` is in the tail. The control is the same login with a holder in its own
+ *      session, `setsid sh -c 'trap "touch <exited>" EXIT; sleep 5' &`, that keeps the output open. The kill does not reach
+ *      the holder; the login's exit is seen, and the run settles one second after it: at least 1,000 ms and less than
+ *      2,500 ms after the run starts, since the limit is 100 ms and the second starts only after the kill, timed out, and
+ *      the holder's trap file does not yet exist at the settle. The settle times are printed as notes. COUNT
+ *      `grace_only_when_held settled_under_grace=1 timed_out=1 code=null last_in_tail=1 control_settled_after_grace=1 control_timed_out=1 control_holder_running_at_settle=1`.
  *  The local path, where the bridge itself runs the sign-in, is not covered here. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { once } from "node:events";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
@@ -270,12 +387,12 @@ async function signInCancelAfterTimeLimit() {
   const login = join(dir, "login");
   writeFileSync(login, "#!/bin/sh\nsetsid sh -c 'sleep 1' &\nwhile :; do sleep 0.05; done\n", { mode: 0o700 });
   const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
-  // The time limit first, then the abort before the close: the abort lands while the grandchild still holds the output.
+  // The time limit first; the run waits for the grandchild's close or the grace, so it is still pending at the abort at 400 ms.
   const late = new AbortController();
   let closed = false;
   const first = runChild(login, [], { env, timeoutMs: 200, signal: late.signal }).finally(() => { closed = true; });
   await delay(400);
-  const abortBeforeClose = !closed;
+  const pendingAtAbort = !closed;
   late.abort();
   const timed = await first;
   // The control: the abort first, with a time limit far off.
@@ -285,9 +402,9 @@ async function signInCancelAfterTimeLimit() {
   early.abort();
   const control = await second;
   rmSync(dir, { recursive: true, force: true });
-  console.log(`  COUNT sign_in_cancel_after_timeout timed_out=${timed.timedOut ? 1 : 0} cancelled=${timed.cancelled ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
-  check(abortBeforeClose && timed.timedOut && !timed.cancelled && !control.timedOut && control.cancelled === true,
-    `C8: ${JSON.stringify({ abortBeforeClose, timed: { timedOut: timed.timedOut, cancelled: timed.cancelled }, control: { timedOut: control.timedOut, cancelled: control.cancelled } })}`);
+  console.log(`  COUNT sign_in_cancel_after_timeout timed_out=${timed.timedOut ? 1 : 0} cancelled=${timed.cancelled ? 1 : 0} pending_at_abort=${pendingAtAbort ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+  check(pendingAtAbort && timed.timedOut && !timed.cancelled && !control.timedOut && control.cancelled === true,
+    `C8: ${JSON.stringify({ pendingAtAbort, timed: { timedOut: timed.timedOut, cancelled: timed.cancelled }, control: { timedOut: control.timedOut, cancelled: control.cancelled } })}`);
 }
 
 /** C9 and C10 in the header: the shipped run() keeps the login's own exit as the first thing that stopped it. The stand-in
@@ -308,7 +425,7 @@ async function ownExitFirst() {
     // A zombie still answers signal 0, so ESRCH means Node has reaped the login and emitted its exit.
     let loginGoneBeforeAbort = false;
     try { process.kill(pid, 0); } catch (error) { loginGoneBeforeAbort = (error as NodeJS.ErrnoException).code === "ESRCH"; }
-    const abortBeforeClose = !closed;
+    const pendingAtAbort = !closed;
     abort.abort();
     const own = await ran;
     const early = new AbortController();
@@ -316,9 +433,9 @@ async function ownExitFirst() {
     await delay(100);
     early.abort();
     const control = await second;
-    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} abort_before_close=${abortBeforeClose ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
-    check(own.code === 3 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && abortBeforeClose && control.cancelled === true,
-      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, abortBeforeClose, control: { cancelled: control.cancelled } })}`);
+    console.log(`  COUNT sign_in_own_exit_before_cancel code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} pending_at_abort=${pendingAtAbort ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0}`);
+    check(own.code === 3 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && pendingAtAbort && control.cancelled === true,
+      `C9: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, pendingAtAbort, control: { cancelled: control.cancelled } })}`);
   }
   rmSync(marker, { force: true });
   // C10: the login exits 0 by itself, then its 200 ms limit, before the close.
@@ -326,12 +443,314 @@ async function ownExitFirst() {
     let closed = false;
     const ran = runChild(login, [], { env: env(0), timeoutMs: 200 }).finally(() => { closed = true; });
     await delay(400);
-    const limitBeforeClose = !closed;
+    const pendingAtCheck = !closed;
     const own = await ran;
     const control = await runChild(looping, [], { env: env(0), timeoutMs: 200 });
-    console.log(`  COUNT own_exit_before_time_limit code=${own.code} timed_out=${own.timedOut ? 1 : 0} limit_before_close=${limitBeforeClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
-    check(own.code === 0 && !own.timedOut && limitBeforeClose && control.timedOut,
-      `C10: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, limitBeforeClose, control: { timedOut: control.timedOut } })}`);
+    console.log(`  COUNT own_exit_before_time_limit code=${own.code} timed_out=${own.timedOut ? 1 : 0} pending_at_check=${pendingAtCheck ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && pendingAtCheck && control.timedOut,
+      `C10: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, pendingAtCheck, control: { timedOut: control.timedOut } })}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** N1, N2 and N3 in the header: a stop after the login's own exit sends no signal, and the run settles when the output closes or one second after the stop. */
+async function stopAfterOwnExit() {
+  const dir = mkdtempSync(join(root, "n1-"));
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  if (!setsid) {
+    console.log("  NOT REACHED N3: no setsid at /usr/bin/setsid or /bin/setsid, so no holder could run in its own session");
+    throw new Error("N3 not reached: setsid is missing");
+  }
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  /** A login that starts `holder` in the background and writes its own pid to `<name>.pid`, then exits 0, or keeps running. */
+  const login = (name: string, holder: string, loops: boolean) => {
+    const file = join(dir, name);
+    writeFileSync(file, `#!/bin/sh\n${holder} &\necho $$ > "${join(dir, `${name}.pid`)}"\n${loops ? "while :; do sleep 0.05; done" : "exit 0"}\n`, { mode: 0o700 });
+    return file;
+  };
+  const groupHolder = (done: string) => `sh -c 'sleep 2; touch "${join(dir, done)}"'`;
+  const finished = (done: string) => existsSync(join(dir, done));
+  const reaped = (name: string) => {
+    const pid = Number(readFileSync(join(dir, `${name}.pid`), "utf8"));
+    try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  };
+  // N1: the 300 ms limit after the login's exit 0 settles the run and leaves the group's holder running.
+  {
+    const own = await runChild(login("n1", groupHolder("n1.done"), false), [], { env, timeoutMs: 300 });
+    const settledBeforeHolder = !finished("n1.done");
+    await waitFor(() => finished("n1.done"), "N1's holder");
+    const control = await runChild(login("n1c", groupHolder("n1c.done"), true), [], { env, timeoutMs: 300 });
+    await delay(3_000);
+    console.log(`  COUNT own_exit_limit_spares_group code=${own.code} timed_out=${own.timedOut ? 1 : 0} settled_before_holder=${settledBeforeHolder ? 1 : 0} holder_finished=${finished("n1.done") ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_holder_finished=${finished("n1c.done") ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && settledBeforeHolder && finished("n1.done") && control.timedOut && !finished("n1c.done"),
+      `N1: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, settledBeforeHolder, control: { timedOut: control.timedOut } })}`);
+  }
+  // N2: an abort after the login has been reaped settles the run about one second after the abort and leaves the group's holder running.
+  {
+    const abort = new AbortController();
+    const ran = runChild(login("n2", groupHolder("n2.done"), false), [], { env, timeoutMs: 60_000, signal: abort.signal });
+    await waitFor(() => existsSync(join(dir, "n2.pid")) && reaped("n2"), "N2's login to be reaped");
+    const loginGoneBeforeAbort = reaped("n2");
+    const aborted = Date.now();
+    abort.abort();
+    const own = await ran;
+    const sinceAbort = Date.now() - aborted;
+    const settledOneSecondAfterAbort = sinceAbort >= 900 && sinceAbort < 2_000 && !finished("n2.done");
+    await waitFor(() => finished("n2.done"), "N2's holder");
+    const early = new AbortController();
+    const second = runChild(login("n2c", groupHolder("n2c.done"), true), [], { env, timeoutMs: 60_000, signal: early.signal });
+    await delay(100);
+    early.abort();
+    const control = await second;
+    await delay(3_000);
+    console.log(`  COUNT own_exit_cancel_spares_group code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} login_gone_before_abort=${loginGoneBeforeAbort ? 1 : 0} settled_one_second_after_abort=${settledOneSecondAfterAbort ? 1 : 0} holder_finished=${finished("n2.done") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_holder_finished=${finished("n2c.done") ? 1 : 0}`);
+    check(own.code === 0 && !own.cancelled && !own.timedOut && loginGoneBeforeAbort && settledOneSecondAfterAbort && finished("n2.done") && control.cancelled === true && !finished("n2c.done"),
+      `N2: ${JSON.stringify({ own: { code: own.code, cancelled: own.cancelled, timedOut: own.timedOut }, loginGoneBeforeAbort, sinceAbort, control: { cancelled: control.cancelled } })}`);
+  }
+  // N3: a holder in its own session no longer keeps the run waiting past the limit; one that closes first settles on its close.
+  {
+    const holderPid = join(dir, "n3.holder");
+    const started = Date.now();
+    let closed = false;
+    const ran = runChild(login("n3", `${setsid} sh -c 'echo $$ > "${holderPid}"; sleep 30'`, false), [], { env, timeoutMs: 300 }).finally(() => { closed = true; });
+    await delay(150);
+    const pendingBeforeLimit = !closed;
+    const own = await ran;
+    const elapsed = Date.now() - started;
+    const settledOneSecondAfterLimit = elapsed >= 1_300 && elapsed < 2_500;
+    const holderStarted = existsSync(holderPid);
+    const controlStarted = Date.now();
+    const control = await runChild(login("n3c", `${setsid} sh -c 'sleep 2'`, false), [], { env, timeoutMs: 5_000 });
+    const controlElapsed = Date.now() - controlStarted;
+    const controlSettledOnClose = controlElapsed >= 1_900 && controlElapsed < 4_000;
+    // The holder leads its own session and group, so its pid names the group, and its sleep goes with it.
+    if (holderStarted) { try { process.kill(-Number(readFileSync(holderPid, "utf8")), "SIGKILL"); } catch { /* already ended */ } }
+    console.log(`  COUNT own_exit_session_holder code=${own.code} timed_out=${own.timedOut ? 1 : 0} holder_started=${holderStarted ? 1 : 0} pending_before_limit=${pendingBeforeLimit ? 1 : 0} settled_one_second_after_limit=${settledOneSecondAfterLimit ? 1 : 0} control_settled_on_close=${controlSettledOnClose ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`);
+    check(own.code === 0 && !own.timedOut && holderStarted && pendingBeforeLimit && settledOneSecondAfterLimit && controlSettledOnClose && control.code === 0 && !control.timedOut,
+      `N3: ${JSON.stringify({ own: { code: own.code, timedOut: own.timedOut }, holderStarted, pendingBeforeLimit, elapsed, controlElapsed, control: { code: control.code, timedOut: control.timedOut } })}`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** D1 and D2 in the header: a stop the loop handles before it has read the login's queued exit and output. */
+async function stopBeforeExitSeen() {
+  const dir = mkdtempSync(join(root, "d1-"));
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  const output = join(dir, "output");
+  // 64 lines of 64 bytes, then the version with no newline: 4,111 bytes, which `cat` writes in one write.
+  writeFileSync(output, `${`${"x".repeat(63)}\n`.repeat(64)}codex-cli 9.8.7`);
+  /** A login that writes its pid, starts a same-group holder, waits for `go`, then prints `output` and exits 0, or keeps running. */
+  const login = (name: string, loops: boolean) => {
+    const file = join(dir, name);
+    const after = loops ? "while :; do sleep 0.05; done" : `cat "${output}"\nexit 0`;
+    writeFileSync(file, `#!/bin/sh\nsh -c 'sleep 2; touch "${join(dir, `${name}.done`)}"' &\necho $$ > "${join(dir, `${name}.pid`)}"\nwhile [ ! -e "${join(dir, `${name}.go`)}" ]; do sleep 0.01; done\n${after}\n`, { mode: 0o700 });
+    return file;
+  };
+  const finished = (name: string) => existsSync(join(dir, `${name}.done`));
+  const pidOf = (name: string) => Number(readFileSync(join(dir, `${name}.pid`), "utf8"));
+  const state = (name: string) => { try { return readFileSync(`/proc/${pidOf(name)}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[0] ?? "?"; } catch { return "gone"; } };
+  /** A login has not exited while its /proc entry exists and its state is not Z; every other state is a live login. */
+  const alive = (seen: string) => seen !== "Z" && seen !== "gone" && seen !== "never stopped";
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  /** Blocks the loop, waking every 5 ms, until `until` holds; after 5 s it throws with what `seen` reads. */
+  const blockUntil = (until: () => boolean, seen: () => string, what: string) => {
+    const deadline = Date.now() + 5_000;
+    while (!until()) {
+      if (Date.now() > deadline) throw new Error(`${what} not reached: ${seen()} after 5000 ms`);
+      Atomics.wait(sleeper, 0, 0, 5);
+    }
+  };
+  /** A socket pair the cell owns: a byte written to one end reaches the other end's read callback, an I/O callback. */
+  const trigger = async (onByte: () => void) => {
+    const server = createServer();
+    const path = join(dir, `t${Math.random().toString(36).slice(2, 8)}.sock`);
+    await new Promise<void>(resolve => server.listen(path, resolve));
+    const accepted = once(server, "connection") as Promise<[Socket]>;
+    const write = createConnection(path);
+    await once(write, "connect");
+    const [read] = await accepted;
+    read.once("data", onByte);
+    return { send: () => write.write("x"), close: () => { write.destroy(); read.destroy(); server.close(); } };
+  };
+  /** One run, stopped from inside one blocked setImmediate: `stop` is "cancel" (an I/O callback after the block) or "limit". */
+  const drive = async (name: string, loops: boolean, stop: "cancel" | "limit") => {
+    const abort = new AbortController();
+    let lines = 0;
+    const limitMs = stop === "limit" ? 300 : 60_000;
+    const started = Date.now();
+    const ran = runChild(login(name, loops), [], { env, timeoutMs: limitMs, signal: abort.signal, emit: () => { lines++; } });
+    await waitFor(() => existsSync(join(dir, `${name}.pid`)), `${name}'s pid`);
+    // What each field reads at the stop: D1's in the trigger's read callback just before its abort, D2's at the end of the
+    // blocking callback, the last moment before its timer.
+    let atStop: { state: string; overdue: boolean; linesBeforeStop: number } | undefined;
+    const read = () => ({ state: state(name), overdue: Date.now() >= started + limitMs, linesBeforeStop: lines });
+    const gate = stop === "cancel" ? await trigger(() => { atStop = read(); abort.abort(); }) : undefined;
+    await new Promise<void>((resolve, reject) => setImmediate(() => {
+      try {
+        gate?.send();
+        if (!loops) writeFileSync(join(dir, `${name}.go`), "");
+        if (loops) blockUntil(() => alive(state(name)), () => `state ${state(name)}`, `${name} alive`);
+        else blockUntil(() => state(name) === "Z", () => `state ${state(name)}`, `${name} zombie`);
+        if (stop === "limit") {
+          blockUntil(() => Date.now() >= started + limitMs + 50, () => `${Date.now() - started} ms`, `${name} limit overdue`);
+          atStop = read();
+        }
+        resolve();
+      } catch (error) { reject(error); }
+    }));
+    const result = await ran;
+    gate?.close();
+    const seen = atStop ?? { state: "never stopped", overdue: false, linesBeforeStop: -1 };
+    return { result, seen: { ...seen, zombie: seen.state === "Z", alive: alive(seen.state) }, versionInTail: result.tail.at(-1) === "codex-cli 9.8.7" };
+  };
+  for (const stop of ["cancel", "limit"] as const) {
+    const label = stop === "cancel" ? "D1" : "D2";
+    const own = await drive(label, false, stop);
+    const control = await drive(`${label}c`, true, stop);
+    await delay(3_000);
+    const fields = stop === "cancel"
+      ? `stop_before_exit_seen_cancel code=${own.result.code} cancelled=${own.result.cancelled ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_alive_at_stop=${control.seen.alive ? 1 : 0} control_cancelled=${control.result.cancelled ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`
+      : `stop_before_exit_seen_limit code=${own.result.code} timed_out=${own.result.timedOut ? 1 : 0} zombie_at_stop=${own.seen.zombie ? 1 : 0} limit_overdue_at_stop=${own.seen.overdue ? 1 : 0} lines_before_stop=${own.seen.linesBeforeStop} version_in_tail=${own.versionInTail ? 1 : 0} holder_finished=${finished(label) ? 1 : 0} control_alive_at_stop=${control.seen.alive ? 1 : 0} control_timed_out=${control.result.timedOut ? 1 : 0} control_holder_finished=${finished(`${label}c`) ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    // Cotal has not seen the exit at either stop, so each kills the group: the holder never finishes.
+    const ownOk = own.result.code === 0 && !own.result.cancelled && own.seen.zombie && own.versionInTail && !finished(label)
+      && (stop === "cancel" ? !own.result.timedOut : own.result.timedOut && own.seen.overdue && own.seen.linesBeforeStop === 0);
+    const controlOk = control.seen.alive && !finished(`${label}c`) && (stop === "cancel" ? control.result.cancelled === true : control.result.timedOut);
+    check(ownOk && controlOk, `${label}: ${fields} (login state at the stop: ${own.seen.state}; control: ${control.seen.state})`);
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
+/** R1 to R6 in the header: a stop's cause is fixed when it comes; the run settles when the output closes, or one second after
+ *  both the stop and the child's exit, and leaves the output open. */
+async function stopDecidedWhenItComes() {
+  const dir = mkdtempSync(join(root, "r1-"));
+  const setsid = ["/usr/bin/setsid", "/bin/setsid"].find(existsSync);
+  if (!setsid) {
+    console.log("  NOT REACHED R6: no setsid at /usr/bin/setsid or /bin/setsid, so no holder could run in its own session");
+    throw new Error("R6 not reached: setsid is missing");
+  }
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin" };
+  const file = (name: string) => join(dir, name);
+  const finished = (name: string) => existsSync(file(`${name}.done`));
+  /** A login that runs `before`, starts `holder` in the background, writes its pid, then runs `after`. */
+  const login = (name: string, holder: string, after: string, before = "") => {
+    writeFileSync(file(name), `#!/bin/sh\n${before}${holder} &\necho $$ > "${file(`${name}.pid`)}"\n${after}\n`, { mode: 0o700 });
+    return file(name);
+  };
+  const groupHolder = (name: string) => `sh -c 'sleep 2; touch "${file(`${name}.done`)}"'`;
+  const loops = "while :; do sleep 0.05; done";
+  const reaped = (name: string) => {
+    try { process.kill(Number(readFileSync(file(`${name}.pid`), "utf8")), 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  };
+  // R1: a stop before the exit is seen kills the group and is reported; the control's exit comes first.
+  {
+    const own = await runChild(login("r1", groupHolder("r1"), loops), [], { env, timeoutMs: 300 });
+    const control = await runChild(login("r1c", groupHolder("r1c"), "exit 0"), [], { env, timeoutMs: 300 });
+    await delay(3_000);
+    const fields = `stop_before_exit_kills timed_out=${own.timedOut ? 1 : 0} code=${own.code} holder_finished=${finished("r1") ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_code=${control.code} control_holder_finished=${finished("r1c") ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    check(own.timedOut && own.code === null && !finished("r1") && !control.timedOut && control.code === 0 && finished("r1c"), `R1: ${fields}`);
+  }
+  // R2: the exit seen before the stop: no signal, and the child's own code.
+  {
+    const abort = new AbortController();
+    const ran = runChild(login("r2", groupHolder("r2"), "exit 3"), [], { env, timeoutMs: 60_000, signal: abort.signal });
+    await waitFor(() => existsSync(file("r2.pid")) && reaped("r2"), "R2's login to be reaped");
+    abort.abort();
+    const own = await ran;
+    const early = new AbortController();
+    const second = runChild(login("r2c", groupHolder("r2c"), loops), [], { env, timeoutMs: 60_000, signal: early.signal });
+    await delay(100);
+    early.abort();
+    const control = await second;
+    await delay(3_000);
+    const fields = `exit_seen_before_stop code=${own.code} cancelled=${own.cancelled ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} holder_finished=${finished("r2") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_holder_finished=${finished("r2c") ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    check(own.code === 3 && !own.cancelled && !own.timedOut && finished("r2") && control.cancelled === true && !finished("r2c"), `R2: ${fields}`);
+  }
+  // R3: a signal already aborted when run() starts cancels and kills the group.
+  {
+    const aborted = new AbortController();
+    aborted.abort();
+    const own = await runChild(login("r3", groupHolder("r3"), loops, "echo started\n"), [], { env, timeoutMs: 60_000, signal: aborted.signal });
+    const control = await runChild(login("r3c", groupHolder("r3c"), loops, "echo started\n"), [], { env, timeoutMs: 300, signal: new AbortController().signal });
+    await delay(3_000);
+    const fields = `already_aborted_cancels cancelled=${own.cancelled ? 1 : 0} code=${own.code} holder_finished=${finished("r3") ? 1 : 0} control_cancelled=${control.cancelled ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    check(own.cancelled === true && own.code === null && !finished("r3") && !control.cancelled && control.timedOut, `R3: ${fields}`);
+  }
+  // R4: a line written after the settle is neither in the tail nor emitted.
+  {
+    const emitted: string[] = [];
+    const go = file("r4.go");
+    const holder = `sh -c 'while [ ! -e "${go}" ]; do sleep 0.01; done; echo late line; touch "${file("r4.done")}"'`;
+    const own = await runChild(login("r4", holder, "exit 0"), [], { env, timeoutMs: 300, emit: line => { emitted.push(line); } });
+    writeFileSync(go, "");
+    await waitFor(() => finished("r4"), "R4's holder");
+    await delay(500);
+    const controlEmitted: string[] = [];
+    const control = await runChild(login("r4c", "sh -c 'echo early line'", "sleep 0.2; exit 0"), [], { env, timeoutMs: 5_000, emit: line => { controlEmitted.push(line); } });
+    const fields = `late_line_dropped late_in_tail=${own.tail.includes("late line") ? 1 : 0} late_emitted=${emitted.includes("late line") ? 1 : 0} holder_finished=${finished("r4") ? 1 : 0} control_early_in_tail=${control.tail.includes("early line") ? 1 : 0} control_early_emitted=${controlEmitted.includes("early line") ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    check(!own.tail.includes("late line") && !emitted.includes("late line") && finished("r4") && control.tail.includes("early line") && controlEmitted.includes("early line"), `R4: ${fields}`);
+  }
+  // R5: a holder that writes after the settle keeps running and finishes.
+  {
+    const writer = (name: string) => {
+      const go = file(`${name}.go`), status = file(`${name}.status`);
+      return { go, status, holder: `sh -c 'trap "echo \\$? > \\"${status}\\"" EXIT; while [ ! -e "${go}" ]; do sleep 0.01; done; i=0; while [ $i -lt 20 ]; do echo line$i; sleep 0.1; i=$((i+1)); done; touch "${file(`${name}.done`)}"'` };
+    };
+    const w = writer("r5");
+    await runChild(login("r5", w.holder, "exit 0"), [], { env, timeoutMs: 300 });
+    writeFileSync(w.go, "");
+    await delay(3_000);
+    const status = existsSync(w.status) ? readFileSync(w.status, "utf8").trim() : "none";
+    const c = writer("r5c");
+    writeFileSync(c.go, "");
+    await runChild(login("r5c", c.holder, loops), [], { env, timeoutMs: 300 });
+    await delay(3_000);
+    const controlStatus = existsSync(c.status) ? readFileSync(c.status, "utf8").trim() : "none";
+    const fields = `writer_survives_settle holder_finished=${finished("r5") ? 1 : 0} holder_status=${status} control_holder_finished=${finished("r5c") ? 1 : 0} control_holder_status=${controlStatus}`;
+    console.log(`  COUNT ${fields}`);
+    check(finished("r5") && status === "0" && !finished("r5c") && controlStatus === "none", `R5: ${fields}`);
+  }
+  // R6: the kill path settles before a session holder exits; with no stop, the run settles after it. The holder's state is
+  // read in the run's own settle callback, through a file its EXIT trap writes before its exit closes the output.
+  {
+    const atSettle = async (name: string, holderSleep: number, after: string, timeoutMs: number) => {
+      const exited = file(`${name}.exited`);
+      const started = Date.now();
+      let settledMs = -1;
+      let holderExitedAtSettle = false;
+      const result = await runChild(login(name, `${setsid} sh -c 'trap "touch \\"${exited}\\"" EXIT; sleep ${holderSleep}'`, after), [], { env, timeoutMs })
+        .then(ran => { holderExitedAtSettle = existsSync(exited); settledMs = Date.now() - started; return ran; });
+      return { result, holderExitedAtSettle, settledMs };
+    };
+    const own = await atSettle("r6", 5, loops, 300);
+    const control = await atSettle("r6c", 1, "exit 0", 5_000);
+    const fields = `kill_settles_before_holder holder_exited_at_settle=${own.holderExitedAtSettle ? 1 : 0} timed_out=${own.result.timedOut ? 1 : 0} code=${own.result.code} control_holder_exited_at_settle=${control.holderExitedAtSettle ? 1 : 0} control_code=${control.result.code}`;
+    console.log(`  COUNT ${fields}`);
+    console.log(`  note: R6 settle times, not predicted: run with the kill ${own.settledMs} ms, control ${control.settledMs} ms`);
+    check(!own.holderExitedAtSettle && own.result.timedOut && own.result.code === null && control.holderExitedAtSettle && control.result.code === 0, `R6: ${fields}`);
+  }
+  // G1: with no holder, a kill settles on the output's close and keeps the last line; with a session holder, one second after
+  // the exit, timed from the run's start, the holder still running.
+  {
+    const started = Date.now();
+    const own = await runChild(login("g1", "true", "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 });
+    const ownMs = Date.now() - started;
+    const exited = file("g1c.exited");
+    let settledAt = 0, holderRunningAtSettle = false;
+    const controlStarted = Date.now();
+    const control = await runChild(login("g1c", `${setsid} sh -c 'trap "touch \\"${exited}\\"" EXIT; sleep 5'`, "echo last line; sleep 0.2; exit 0"), [], { env, timeoutMs: 100 })
+      .then(ran => { settledAt = Date.now(); holderRunningAtSettle = !existsSync(exited); return ran; });
+    const afterStart = settledAt - controlStarted;
+    const fields = `grace_only_when_held settled_under_grace=${ownMs < 1_000 ? 1 : 0} timed_out=${own.timedOut ? 1 : 0} code=${own.code} last_in_tail=${own.tail.includes("last line") ? 1 : 0} control_settled_after_grace=${afterStart >= 1_000 && afterStart < 2_500 ? 1 : 0} control_timed_out=${control.timedOut ? 1 : 0} control_holder_running_at_settle=${holderRunningAtSettle ? 1 : 0}`;
+    console.log(`  COUNT ${fields}`);
+    console.log(`  note: G1 times, not predicted: run with no holder ${ownMs} ms; control settled ${afterStart} ms after its run started`);
+    check(ownMs < 1_000 && own.timedOut && own.code === null && own.tail.includes("last line") && afterStart >= 1_000 && afterStart < 2_500 && control.timedOut && holderRunningAtSettle, `G1: ${fields}`);
   }
   rmSync(dir, { recursive: true, force: true });
 }
@@ -355,19 +774,20 @@ async function ownExitVersion() {
   try {
     native.setState("active");
     await waitFor(() => running.status().catch(() => undefined), "the service endpoint");
-    // Read A: the reply can come only once the holder has closed Claude's output, 20 s in, past the 10 s limit.
+    // Read A: the version read ends at its own 10 s limit, while the holder still holds Claude's output until 20 s in.
     const started = Date.now();
     const listed = resultOf(await request(target, { op: "agent-apps" }));
-    const heldPastLimit = Date.now() - started >= 20_000 && existsSync(heldDone);
+    const elapsed = Date.now() - started;
+    const settledAtLimit = elapsed >= 10_000 && elapsed < 20_000 && !existsSync(heldDone);
     const version = ((listed.result?.apps ?? []) as App[]).find(app => app.name === "claude")?.version;
     // Read B: the control, with only a harness still running at the limit.
     rmSync(join(bin, "claude"));
     writeFileSync(join(bin, "codex"), `#!/bin/sh\ncase "$1" in\n  --version) echo "codex-cli 0.1.0"; sleep 30;;\n  *) exit 2;;\nesac\n`, { mode: 0o700 });
     const fresh = resultOf(await request(target, { op: "agent-apps" }));
     const control = ((fresh.result?.apps ?? []) as App[]).find(app => app.name === "codex")?.version;
-    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} held_past_limit=${heldPastLimit ? 1 : 0} control_version=${control ?? "none"}`);
-    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && heldPastLimit && fresh.ok && control === undefined,
-      `C11: ${JSON.stringify({ listed, heldPastLimit, fresh })}`);
+    console.log(`  COUNT own_exit_version_held management=${listed.result?.management} version=${version ?? "none"} settled_at_limit=${settledAtLimit ? 1 : 0} control_version=${control ?? "none"}`);
+    check(listed.ok && listed.result?.management === "service" && version === "9.8.7" && settledAtLimit && fresh.ok && control === undefined,
+      `C11: ${JSON.stringify({ listed, elapsed, settledAtLimit, fresh })}`);
   } finally { await running.stop(); }
 }
 
@@ -1234,6 +1654,9 @@ async function standardCells() {
     await signInCancelAfterTimeLimit();
     await ownExitFirst();
     await ownExitVersion();
+    await stopAfterOwnExit();
+    await stopBeforeExitSeen();
+    await stopDecidedWhenItComes();
     await foreignOwnerCells();
     await ownedInstall();
     await checkAgainAfterSeat();
