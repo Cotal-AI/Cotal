@@ -33,6 +33,7 @@ interface RenewalDeps {
   mintRegistry: LifecycleRegistry;
   barrierRegistry: LifecycleRegistry;
   serialize<T>(owner: string, actor: string, run: () => Promise<T>): Promise<T>;
+  membership?: (owner: string) => Promise<void>;
   repair?: () => readonly [row: ReturnType<typeof findInteractiveActor>, space: string];
 }
 
@@ -57,6 +58,7 @@ function currentGrant(deps: RenewalDeps, args: InteractiveRootArgs): void {
 
 async function renewalPreflight(deps: RenewalDeps, args: InteractiveRootArgs): Promise<{ credentialId: string; row: CredentialLedgerRow } | undefined> {
   currentGrant(deps, args);
+  await deps.membership?.(args.owner);
   await assertOrdinaryRegistryMutation(deps.barrierRegistry, args);
   const head = await readLifecycleHeadForOperation(deps.barrierRegistry, args.owner, args.actor);
   if (head === undefined || head.mapping.currentCredentialId === undefined) return undefined;
@@ -98,7 +100,7 @@ export function interactiveRootCredential(deps: RenewalDeps, args: InteractiveRo
         lifecycleUid: args.lifecycleUid,
         from: observed.credentialId,
         widening: false,
-        beforeHeadMove: async () => { currentGrant(deps, args); },
+        beforeHeadMove: async () => { currentGrant(deps, args); await deps.membership?.(args.owner); },
         beforeHeadCas: async (newCredentialId) => {
           intent = renewalIntent({ ...args, oldCredentialId: observed.credentialId, newCredentialId, reason, at: Date.now() });
           // The audit append and head move are separate revisions, not an atomic transaction. An

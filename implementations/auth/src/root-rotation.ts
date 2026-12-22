@@ -161,9 +161,9 @@ export async function rotateRootCredential(reg: LifecycleRegistry, args: RotateA
   let headRevision: number;
   try {
     headRevision = await readHeadNamingFrom(reg, args);
-    await args.beforeHeadMove?.(credentialId);
     await args.beforeHeadCas?.(credentialId);
     if (!args.widening) await revokeBeforeCas(reg, lifecycleUid, args.from, credentialId);
+    await args.beforeHeadMove?.(credentialId);
   } catch (e) {
     // The CAS call was never made, so the stamp provably did not land, whatever the error was.
     await revokeStaged();

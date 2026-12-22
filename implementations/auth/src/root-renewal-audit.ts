@@ -124,7 +124,9 @@ function ownPending(value: unknown, target: Target): RootRenewalAuditEntry[] {
   const outcomes = new Set(list.flatMap((entry): string[] => {
     if (typeof entry !== "object" || entry === null) return [];
     const row = entry as Partial<RootRenewalAuditEntry>;
-    return row.v === 1 && row.kind === "root-renewal" && row.phase === "outcome" && typeof row.correlationId === "string" ? [row.correlationId] : [];
+    return row.v === 1 && row.kind === "root-renewal" && row.phase === "outcome" && row.owner === target.owner
+      && row.actor === target.actor && row.lifecycleUid === target.lifecycleUid && typeof row.correlationId === "string"
+      && (row.outcome === "committed" || row.outcome === "lost") ? [row.correlationId] : [];
   }));
   return list.flatMap((entry): RootRenewalAuditEntry[] => {
     if (typeof entry !== "object" || entry === null) return [];
