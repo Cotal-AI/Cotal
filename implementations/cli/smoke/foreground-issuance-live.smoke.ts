@@ -160,8 +160,9 @@ try {
   recordMesh({ space, server: broker.servers, root, mode: "auth", origin: "manual", tlsRequired: true, ts: new Date().toISOString() });
   const tlsRefused = launch([]);
   await tlsRefused.closed;
-  check("the foreground provisioner carries a recorded TLS requirement",
-    tlsRefused.exited && !tlsRefused.output.includes("FIXTURE_SEAT") && /server does not support ['"]tls['"]|TLS is required/i.test(tlsRefused.output), tlsRefused.output);
+  check("a TLS-required foreground spawn refuses its plaintext listener before launch",
+    tlsRefused.exited && !tlsRefused.output.includes("FIXTURE_SEAT") && tlsRefused.output.includes("does not offer the required TLS")
+      && tlsRefused.output.includes("configure TLS on the broker"), tlsRefused.output);
   recordMesh({ space, server: broker.servers, root, mode: "auth", origin: "manual", ts: new Date().toISOString() });
 
   const recordWriter = await openPluginRecordWriter(broker.servers, auth, space);

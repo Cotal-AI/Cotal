@@ -794,8 +794,8 @@ try {
       run.output().includes("plugin-channel-state-unavailable:") && run.output().includes("no credential or broker footprint was minted") ? "stopped" : "wrong";
     check("S4 unreadable protected record: shipped auth mint stops before credential publication", outcome === "stopped", run.output());
     console.log(`  S4 unreadable protected record: ${outcome}; exit ${code}; credential file ${existsSync(file) ? "present" : "absent"}`);
-    const join = cli("join", "--space", space, "--name", "unreadable_state", "--channel", "general");
-    const joinCode = await join.exited, joinText = join.output();
+    const bareJoin = cli("join", "--space", space, "--name", "unreadable_state", "--channel", "general");
+    const joinCode = await bareJoin.exited, joinText = bareJoin.output();
     check("a bare join classifies an unreadable protected state before credential issuance",
       joinCode !== 0 && joinText.includes("DEPENDENCY_UNAVAILABLE") && joinText.includes("protected plugin channel state")
         && !/PERMISSION_DENIED|DELIVERY DAEMON|not authorized to join/.test(joinText), joinText);
@@ -814,9 +814,9 @@ try {
       recordMesh({ space, server: relay.server, root: project, mode: "auth", tlsRequired: true, ts: new Date().toISOString() });
       const run = cli("join", "--space", space, "--name", "tls_required", "--channel", "general");
       const code = await run.exited, text = run.output();
-      check("a bare join carries its TLS requirement to the provisioner and keeps the TLS refusal class",
-        code !== 0 && relay.dropped() === 0 && text.includes("TLS is required to join") && text.includes("server does not support TLS")
-          && !/plugin-channel-state-unavailable|PERMISSION_DENIED|DELIVERY DAEMON/.test(text),
+      check("a bare join refuses a plaintext listener before sending its TLS-required provisioner",
+        code === 2 && relay.dropped() === 0 && text.includes("DEPENDENCY_UNAVAILABLE") && text.includes("does not offer the required TLS")
+          && text.includes("configure TLS on the broker") && !/plugin-channel-state-unavailable|PERMISSION_DENIED|DELIVERY DAEMON/.test(text),
         cellDetail(text, { exit: code, provisionerConnects: relay.dropped() }));
     } finally {
       recordMesh({ space, server: broker.servers, root: project, mode: "auth", ts: new Date().toISOString() });
@@ -1120,7 +1120,7 @@ try {
     return { proc, output: () => clean(text), code: () => code };
   }
   const bare = cotalPty(["join", "--space", space, "--name", "bare_control", "--channel", "general"], {
-    cwd: project, env: Object.fromEntries(Object.entries({ ...env, COTAL_NO_PROMPT: undefined }).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    cwd: project, env: Object.fromEntries(Object.entries<string | undefined>({ ...env, COTAL_NO_PROMPT: undefined }).filter((entry): entry is [string, string] => entry[1] !== undefined)),
   });
   terminals.add(bare);
   let bareText = "", bareCode: number | undefined;
