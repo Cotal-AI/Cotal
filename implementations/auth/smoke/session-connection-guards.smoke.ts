@@ -518,12 +518,18 @@ try {
       try { await refused.done; } catch (e) { if ((e as Error).message.includes(reason)) refusals++; }
       touched += refused.events.length + refused.sleeps.length;
     };
-    for (const name of ["responseDeadlineMs", "brokerClockToleranceMs"] as const)
-      for (const value of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY])
-        await refuses({ [name]: value }, `${name} must be a positive finite number`);
+    for (const value of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY])
+      await refuses({ responseDeadlineMs: value }, "responseDeadlineMs must be a positive finite number");
+    for (const value of [undefined, -1, Number.NaN, Number.POSITIVE_INFINITY])
+      await refuses({ brokerClockToleranceMs: value }, "brokerClockToleranceMs must be a finite number of milliseconds, zero or more");
     await refuses({ responseDeadlineMs: 2 ** 31 }, "longer than a timer can wait");
-    check("C10 with either timing value unset or unusable the call is refused by name before it waits, reads or sends a request",
-      refusals === 11 && touched === 0 && requestsSent.length === 2);
+    check("C10 with the response deadline unset, zero or unusable, or the clock tolerance unset or unusable, the call is refused by name before it waits, reads or sends a request",
+      refusals === 10 && touched === 0 && requestsSent.length === 2);
+    const exact = run({}, { brokerClockToleranceMs: 0 });
+    const exactResult = await exact.done;
+    check("C10 a zero clock tolerance is accepted: one wait of the response deadline and 2 s, then the same reads and requests as with a tolerance",
+      exact.sleeps.join() === String(responseDeadlineMs + 2_000) && single.sleeps.join() === String(responseDeadlineMs + 2_000 + brokerClockToleranceMs) &&
+      /^bound,(list,)+evict,(list,)+evict$/.test(exact.events.map((e) => e.name).join()) && exactResult.cut === 1 && exactResult.unverified.length === 0);
 
     const two = await seat("cut_two");
     const before = await two.dial();

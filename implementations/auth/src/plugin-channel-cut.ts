@@ -82,11 +82,14 @@ export async function cutPluginChannelConnections(opts: PluginChannelCut): Promi
   return { cut: targets.length - unverified.reduce((n, group) => n + group.connections.length, 0), unverified };
 }
 
-/** Both timing values are required and have no default: a guess could end the wait too early. */
+/** Both timing values are required and have no default. The response deadline bounds how late a
+ *  response the callout signs is accepted (SPEC.md:11018-11020), so it is more than zero. The clock
+ *  tolerance bounds the difference between two clocks (SPEC.md:11025-11027), which can be zero. */
 function releaseWindowMs({ responseDeadlineMs, brokerClockToleranceMs }: PluginChannelCut): number {
-  for (const [name, value] of Object.entries({ responseDeadlineMs, brokerClockToleranceMs }))
-    if (!Number.isFinite(value) || value <= 0)
-      throw new Error(`plugin channel cut: ${name} must be a positive finite number of milliseconds, got ${String(value)}`);
+  if (!Number.isFinite(responseDeadlineMs) || responseDeadlineMs <= 0)
+    throw new Error(`plugin channel cut: responseDeadlineMs must be a positive finite number of milliseconds, got ${String(responseDeadlineMs)}`);
+  if (!Number.isFinite(brokerClockToleranceMs) || brokerClockToleranceMs < 0)
+    throw new Error(`plugin channel cut: brokerClockToleranceMs must be a finite number of milliseconds, zero or more, got ${String(brokerClockToleranceMs)}`);
   const total = responseDeadlineMs + SPEC_MARGIN_MS + brokerClockToleranceMs;
   if (total > MAX_TIMER_MS)
     throw new Error(`plugin channel cut: responseDeadlineMs and brokerClockToleranceMs make a release window of ${total} ms, longer than a timer can wait`);
