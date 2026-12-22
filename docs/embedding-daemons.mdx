@@ -292,7 +292,8 @@ A delivery credential carries rows on the plugin channel stream only when the sp
 The object must have the keys of one row as its own keys and no others.
 `recordUnread` must be the boolean `true`, `servers` a string and `tls` a boolean.
 The `{ servers, tls }` form must not inherit a `recordUnread` either.
-For any other value the call reads nothing from the store, and every returned entry has `ok: false`.
+For any other value, or an object that throws when it is read, the call reads nothing from the store, and every returned entry has `ok: false`.
+The call reads the object once, when it is made, so a later change to it has no effect.
 
 With `{ servers, tls }`, the call first mints a copy of the delivery credential for the same nkey, without the plugin channel rows.
 It makes one read with that copy, on a connection that is closed before the call returns the delivery credential.

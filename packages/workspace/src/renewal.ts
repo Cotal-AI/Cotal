@@ -102,16 +102,23 @@ export async function mintDeliveryCreds(auth: SpaceAuth, identity: Identity, bro
   return mintCreds(auth, identity, "delivery", { pluginChannelsEnabled: enabled });
 }
 
-/** Whether `record` is exactly one of the two shapes {@link remintDaemonCreds} takes. A JavaScript
- *  caller can pass anything, and a wrong guess would mint a delivery credential without the plugin
- *  channel rows and report success. */
-function isExactRecord(record: unknown): boolean {
-  if (typeof record !== "object" || record === null) return false;
-  const keys = Reflect.ownKeys(record);
-  const own = (...names: string[]) => keys.length === names.length && names.every((name) => keys.includes(name));
-  const { recordUnread, servers, tls } = record as Record<string, unknown>;
-  if (own("recordUnread")) return recordUnread === true;
-  return own("servers", "tls") && !("recordUnread" in record) && typeof servers === "string" && typeof tls === "boolean";
+/** `record` read once into a value of this module's own, or `undefined` when it is not exactly one of
+ *  the two shapes {@link remintDaemonCreds} takes or reading it throws. A JavaScript caller can pass
+ *  anything and can change it later, and a wrong guess would mint a delivery credential without the
+ *  plugin channel rows and report success. */
+function parseRecord(record: unknown): DeliveryBroker | { recordUnread: true } | undefined {
+  try {
+    if (typeof record !== "object" || record === null) return undefined;
+    const keys = Reflect.ownKeys(record);
+    const own = (...names: string[]) => keys.length === names.length && names.every((name) => keys.includes(name));
+    const source = record as Record<string, unknown>;
+    if (own("recordUnread")) return source.recordUnread === true ? { recordUnread: true } : undefined;
+    if (!own("servers", "tls") || "recordUnread" in record) return undefined;
+    const { servers, tls } = source;
+    return typeof servers === "string" && typeof tls === "boolean" ? { servers, tls } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Re-sign the daemon creds files for their EXISTING nkeys (a renewal must never swap a daemon's
@@ -148,8 +155,8 @@ function isExactRecord(record: unknown): boolean {
  *
  *  `record` says how the delivery credential's shape is known: the broker to read the space's plugin
  *  channel record from ({@link mintDeliveryCreds}), or `{ recordUnread: true }` for a caller that
- *  reads none, whose delivery credential carries no plugin channel rows. Any other value fails every
- *  file before the store is read.
+ *  reads none, whose delivery credential carries no plugin channel rows. It is read once, when the call
+ *  is made. Any other value, or one that throws when read, fails every file before the store is read.
  *
  *  Structured per-file results, never throws: a failed remint leaves the old cred running toward its
  *  loud expiry and the caller records/reports the failure. */
@@ -160,7 +167,8 @@ export async function remintDaemonCreds(
   record: DeliveryBroker | { recordUnread: true },
   opts?: { preflight?: (creds: string) => Promise<boolean> },
 ): Promise<RemintResult[]> {
-  if (!isExactRecord(record)) {
+  const shape = parseRecord(record);
+  if (!shape) {
     const error = "daemon credentials not renewed: record must be exactly { recordUnread: true } or { servers: string, tls: boolean }";
     return REMINTABLE_DAEMON_CREDS.map(({ kind }) => ({ file: kind, ok: false, error }));
   }
@@ -191,8 +199,8 @@ export async function remintDaemonCreds(
         continue;
       }
       const identity = identityFromCreds(current);
-      const next = profile === "delivery" && !("recordUnread" in record)
-        ? await mintDeliveryCreds(auth, identity, record)
+      const next = profile === "delivery" && !("recordUnread" in shape)
+        ? await mintDeliveryCreds(auth, identity, shape)
         : await mintCreds(auth, identity, profile);
       // NEVER overwrite the last-good cred with an UNPROVEN one. A bundle's JWT chain is SELF-bound,
       // not broker-bound (two `createSpaceAuth(space)` calls yield same-named, DIFFERENT-account chains),
