@@ -19,7 +19,9 @@ import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
 import { webcrypto } from "node:crypto";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { AGENT_CLUSTER, AGENT_COMMANDS, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA, agentBrowserContractSource, agentClusterArtifacts, agentPromptDigest, agentPromptDigestAsync, type PromptContent } from "../src/agent-endpoint.js";
+import {
+  AGENT_CLUSTER, AGENT_COMMAND_CANCEL_R18_OUTPUT_SCHEMA, AGENT_COMMAND_STATE_R18_OUTPUT_SCHEMA, AGENT_COMMANDS, AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA,
+  AGENT_SENT_ITEM_R18_OUTPUT_SCHEMA, AGENT_SENT_R18_OUTPUT_SCHEMA, agentBrowserContractSource, agentClusterArtifacts, agentPromptDigest, agentPromptDigestAsync, type PromptContent } from "../src/agent-endpoint.js";
 import { generateBrowserContracts } from "../src/browser-validators-build.js";
 import { buildClusterArtifacts, buildClusterDocument } from "../src/endpoint-cluster.js";
 
@@ -137,8 +139,14 @@ check("both refuse a lone surrogate, with the same reason", syncRefuses && async
 // ── 4. the browser contract source for the agent cluster ──
 const source = agentBrowserContractSource();
 const afterRevision11 = new Set(["model-choices", "turn-now", "queue", "queue-move", "session-steer", "mcp-templates", "mcp-change", "mcp-change-state"]);
+// Revision 19 added `held` to these outputs; every earlier revision shipped them without it.
+const beforeRevision19: Record<string, unknown> = {
+  "command-cancel": AGENT_COMMAND_CANCEL_R18_OUTPUT_SCHEMA, "command-state": AGENT_COMMAND_STATE_R18_OUTPUT_SCHEMA,
+  sent: AGENT_SENT_R18_OUTPUT_SCHEMA, "sent-item": AGENT_SENT_ITEM_R18_OUTPUT_SCHEMA,
+};
 const previousCommands = AGENT_COMMANDS.filter(c => !afterRevision11.has(c.name))
-  .map(c => c.name === "native-controls" ? { ...c, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA } : c);
+  .map(c => c.name === "native-controls" ? { ...c, output: AGENT_NATIVE_CONTROLS_LEGACY_OUTPUT_SCHEMA }
+    : c.name in beforeRevision19 ? { ...c, output: beforeRevision19[c.name] } : c);
 const previous = buildClusterArtifacts(buildClusterDocument(AGENT_CLUSTER.urn, 11, previousCommands));
 check("the legacy native-controls output and original command set reproduce the full shipped revision 11 closure", previous.closureDigest === REVISION_11_CLOSURE, previous.closureDigest);
 check("the source names the current cluster's closure digest", source.clusterDigest === agentClusterArtifacts().closureDigest, source.clusterDigest);

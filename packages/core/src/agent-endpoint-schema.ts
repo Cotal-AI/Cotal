@@ -699,9 +699,11 @@ export const AGENT_COMMANDS_OUTPUT_SCHEMA = deepFreeze({
 });
 const COMMAND_ID = { type: "string", pattern: "^[a-z2-7]{26}$" };
 const COMMAND_MESSAGE = { type: "string", maxLength: AGENT_COMMAND_MESSAGE_MAX };
-const COMMAND_STATE = {
+/** A command's state. `held` is revision 19's: without it this is the schema every earlier revision
+ *  shipped, byte for byte, so their closures still reproduce. */
+const commandState = (held: boolean) => ({
   oneOf: [
-    closed(["kind"], { kind: { const: "held" } }),
+    ...(held ? [closed(["kind"], { kind: { const: "held" } })] : []),
     closed(["kind"], { kind: { const: "queued" } }),
     closed(["kind"], { kind: { const: "taken" } }),
     closed(["kind"], { kind: { const: "started" } }),
@@ -709,7 +711,8 @@ const COMMAND_STATE = {
     closed(["kind", "code", "message"], { kind: { const: "refused" }, code: { enum: ["not-found", "failed-precondition", "unavailable"] }, message: COMMAND_MESSAGE }),
     closed(["kind", "code", "message"], { kind: { const: "unknown" }, code: { const: "internal" }, message: COMMAND_MESSAGE }),
   ],
-};
+});
+const COMMAND_STATE = commandState(true);
 
 export const AGENT_COMMAND_INPUT_SCHEMA = deepFreeze(closed(["target", "name"], { target: TARGET, name: COMMAND_NAME, args: anyString }));
 export const AGENT_COMMAND_OUTPUT_SCHEMA = deepFreeze(closed(["id"], { id: COMMAND_ID }));
@@ -717,6 +720,10 @@ export const AGENT_COMMAND_CANCEL_INPUT_SCHEMA = deepFreeze(closed(["id"], { id:
 export const AGENT_COMMAND_CANCEL_OUTPUT_SCHEMA = deepFreeze(closed(["state"], { state: COMMAND_STATE }));
 export const AGENT_COMMAND_STATE_INPUT_SCHEMA = deepFreeze(closed(["id"], { id: COMMAND_ID }));
 export const AGENT_COMMAND_STATE_OUTPUT_SCHEMA = deepFreeze(closed(["state"], { state: COMMAND_STATE }));
+/** The `command-cancel` and `command-state` outputs of revisions 18 and earlier, which name no `held`
+ *  state. */
+export const AGENT_COMMAND_CANCEL_R18_OUTPUT_SCHEMA = deepFreeze(closed(["state"], { state: commandState(false) }));
+export const AGENT_COMMAND_STATE_R18_OUTPUT_SCHEMA = deepFreeze(closed(["state"], { state: commandState(false) }));
 export const AGENT_INTERRUPT_INPUT_SCHEMA = deepFreeze(closed([], {}));
 export const AGENT_INTERRUPT_OUTPUT_SCHEMA = deepFreeze(closed(["state"], { state: { enum: ["interrupted", "idle"] } }));
 // The input takes any string so that every name the shared rule refuses gets the same typed
@@ -773,46 +780,52 @@ const SENT_COMMON = {
 };
 // The code an item carries is the one its state carries: one of three with `refused`, `internal` with
 // `unknown`, and none otherwise.
-const SENT_CODE_RULE = { oneOf: [
+// `held` is revision 19's, as in `commandState`.
+const sentCodeRule = (held: boolean) => ({ oneOf: [
   { properties: { status: { const: "refused" }, code: REFUSAL_CODE }, required: ["code"] },
   { properties: { status: { const: "unknown" }, code: { const: "internal" } }, required: ["code"] },
-  { properties: { status: { enum: ["held", "queued", "taken", "started", "cancelled"] } }, not: { required: ["code"] } },
-] };
-const ALL_STATUSES = { enum: ["held", "queued", "taken", "started", "cancelled", "refused", "unknown"] };
-const SENT_ITEM = { oneOf: [
+  { properties: { status: { enum: [...(held ? ["held"] : []), "queued", "taken", "started", "cancelled"] } }, not: { required: ["code"] } },
+] });
+const allStatuses = (held: boolean) => ({ enum: [...(held ? ["held"] : []), "queued", "taken", "started", "cancelled", "refused", "unknown"] });
+const sentItem = (held: boolean) => ({ oneOf: [
   // A turn carries a preview, images, or both, as the lane admits it.
   closed(["id", "n", "kind", "status", "at"], {
-    ...SENT_COMMON, kind: { const: "turn" }, status: ALL_STATUSES, preview: SENT_PREVIEW,
+    ...SENT_COMMON, kind: { const: "turn" }, status: allStatuses(held), preview: SENT_PREVIEW,
     images: { type: "integer", minimum: 1, maximum: AGENT_TURN_IMAGES_MAX }, published: { const: true },
-  }, { allOf: [SENT_CODE_RULE, { anyOf: [{ required: ["preview"] }, { required: ["images"] }] }] }),
+  }, { allOf: [sentCodeRule(held), { anyOf: [{ required: ["preview"] }, { required: ["images"] }] }] }),
   closed(["id", "n", "kind", "status", "at", "target", "name"], {
-    ...SENT_COMMON, kind: { const: "command" }, status: ALL_STATUSES, target: TARGET, name: COMMAND_NAME,
+    ...SENT_COMMON, kind: { const: "command" }, status: allStatuses(held), target: TARGET, name: COMMAND_NAME,
     args: { const: true }, output: closed(["bytes"], { bytes: uint }),
-  }, { allOf: [SENT_CODE_RULE] }),
+  }, { allOf: [sentCodeRule(held)] }),
   // Revision 9's steer, reserved so `sent` keeps its digest. A steer is non-empty text, is handed to a
   // named run, waits as `taken` and has no cancel (plan 5.2), so it always has `run` and is never
   // `queued` or `cancelled`. No revision 8 agent lists one.
   closed(["id", "n", "kind", "status", "at", "preview", "key", "run"], {
     ...SENT_COMMON, kind: { const: "steer" }, status: { enum: ["taken", "started", "refused", "unknown"] },
     preview: SENT_PREVIEW, key: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" },
-  }, { allOf: [SENT_CODE_RULE] }),
-] };
+  }, { allOf: [sentCodeRule(held)] }),
+] });
 const SENT_CUT = closed(["of", "kept"], { of: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, kept: uint });
-export const AGENT_SENT_INPUT_SCHEMA = deepFreeze(closed([], {}));
-export const AGENT_SENT_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq", "accepted", "dropped", "items"], {
+const sentOutput = (held: boolean) => closed(["runtime", "seq", "accepted", "dropped", "items"], {
   runtime: RUNTIME, seq: uint, accepted: uint, dropped: uint,
-  items: { type: "array", maxItems: AGENT_SENT_ITEMS_MAX, items: SENT_ITEM },
-}));
-export const AGENT_SENT_ITEM_INPUT_SCHEMA = deepFreeze(closed(["id"], { id: COMMAND_ID }));
-export const AGENT_SENT_ITEM_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq", "id", "state"], {
-  runtime: RUNTIME, seq: uint, id: COMMAND_ID, state: COMMAND_STATE,
+  items: { type: "array", maxItems: AGENT_SENT_ITEMS_MAX, items: sentItem(held) },
+});
+const sentItemOutput = (held: boolean) => closed(["runtime", "seq", "id", "state"], {
+  runtime: RUNTIME, seq: uint, id: COMMAND_ID, state: commandState(held),
   text: { type: "string" }, output: { type: "string" },
   cut: closed([], { text: SENT_CUT, output: SENT_CUT }, { minProperties: 1 }),
 }, { allOf: [
   // A cut names a body the reply carries.
   { if: { required: ["cut"], properties: { cut: { required: ["text"] } } }, then: { required: ["text"] } },
   { if: { required: ["cut"], properties: { cut: { required: ["output"] } } }, then: { required: ["output"] } },
-] }));
+] });
+export const AGENT_SENT_INPUT_SCHEMA = deepFreeze(closed([], {}));
+export const AGENT_SENT_OUTPUT_SCHEMA = deepFreeze(sentOutput(true));
+export const AGENT_SENT_ITEM_INPUT_SCHEMA = deepFreeze(closed(["id"], { id: COMMAND_ID }));
+export const AGENT_SENT_ITEM_OUTPUT_SCHEMA = deepFreeze(sentItemOutput(true));
+/** The `sent` and `sent-item` outputs of revisions 18 and earlier, which name no `held` state. */
+export const AGENT_SENT_R18_OUTPUT_SCHEMA = deepFreeze(sentOutput(false));
+export const AGENT_SENT_ITEM_R18_OUTPUT_SCHEMA = deepFreeze(sentItemOutput(false));
 
 export const AGENT_STEER_INPUT_SCHEMA = deepFreeze(closed(["text", "run", "key"], {
   text: { type: "string", minLength: 1, maxLength: AGENT_STEER_TEXT_MAX },
