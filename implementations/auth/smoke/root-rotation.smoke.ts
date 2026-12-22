@@ -51,7 +51,8 @@ import {
 import { credRowKey, enumerateAgentFamily, finalizeAgentMint, markLedgerRowRevoked, parseLedgerRow, stageAgentMint, type CredentialLedgerRow } from "../src/credential-ledger.js";
 import { makeLedgerScannerOverConnection } from "../src/ledger-scanner.js";
 import {
-  activateLifecycle, freezeGate, openLifecycleRegistry, observeGate, readLifecycleHeadForOperation, registryStores, setCurrentRootCredential, type LifecycleRegistry,
+  activateLifecycle, beginHeadRetirementWithinBarrier, completeHeadRetirementWithinBarrier, freezeGate, openLifecycleRegistry, observeGate,
+  readLifecycleHeadForOperation, registryStores, retireGate, setCurrentRootCredential, type LifecycleRegistry,
 } from "../src/lifecycle-registry.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import * as linkAuthority from "../src/agent-link-authority.js";
@@ -447,6 +448,44 @@ try {
     check("R9.3 repeating undecided recovery is idempotent", JSON.stringify({ list: await renewalAudit(undecided), rows: await rootRows(undecided) }) === beforeRepeat);
     check("R9.4 the audit list parser accepts the real retained list", parseRenewalAuditList(undecidedList,
       rootRenewalAuditKey({ owner: OWNER, actor: undecided.actor, lifecycleUid: undecided.uid })).length === undecidedList.length);
+  });
+
+  await cell("R10 renewal preserves ordinary activation and retirement behavior", async () => {
+    const retired = await interactiveLife("renewretired");
+    const gate = await observeGate(reg, retired.uid);
+    if (!gate) throw new Error("retirement control has no gate");
+    const opId = mintLifecycleUid();
+    const frozen = await freezeGate(reg, { lifecycleUid: retired.uid, revision: gate.revision, op: { opId, kind: "retirement" } });
+    await beginHeadRetirementWithinBarrier(reg, { owner: OWNER, actor: retired.actor, lifecycleUid: retired.uid, opId });
+    await retireGate(reg, { lifecycleUid: retired.uid, revision: frozen.revision, opId });
+    await completeHeadRetirementWithinBarrier(reg, { owner: OWNER, actor: retired.actor, lifecycleUid: retired.uid, opId });
+    const successorUid = mintLifecycleUid();
+    grantActor(dir, { owner: OWNER, actor: retired.actor, scope: [], allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: successorUid });
+    const successor = await interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg, serialize: async (_o, _a, run) => run() }, {
+      owner: OWNER, actor: retired.actor, lifecycleUid: successorUid, managerInstance: "smoke",
+    }, true);
+    const successorHead = await readLifecycleHeadForOperation(reg, OWNER, retired.actor);
+    check("R10.1 a retired predecessor that retains its stamp does not block a new grant UID", successorHead?.mapping.state === "active"
+      && successorHead.mapping.lifecycleUid === successorUid && successorHead.mapping.currentCredentialId === successor, successorHead);
+
+    const virginUid = mintLifecycleUid(), virginActor = "renewvirgin";
+    grantActor(dir, { owner: OWNER, actor: virginActor, scope: [], allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: virginUid });
+    const virgin = await interactiveRootCredential({ dir, mintRegistry: reg, barrierRegistry: reg, serialize: async (_o, _a, run) => run() }, {
+      owner: OWNER, actor: virginActor, lifecycleUid: virginUid, managerInstance: "smoke",
+    }, true);
+    check("R10.2 control: a never-used name activates and mints normally", (await readLifecycleHeadForOperation(reg, OWNER, virginActor))?.mapping.currentCredentialId === virgin);
+
+    const retiring = await interactiveLife("renewretiring");
+    const retiringGate = await observeGate(reg, retiring.uid);
+    if (!retiringGate) throw new Error("retiring control has no gate");
+    const retiringOp = mintLifecycleUid();
+    await freezeGate(reg, { lifecycleUid: retiring.uid, revision: retiringGate.revision, op: { opId: retiringOp, kind: "retirement" } });
+    await beginHeadRetirementWithinBarrier(reg, { owner: OWNER, actor: retiring.actor, lifecycleUid: retiring.uid, opId: retiringOp });
+    const beforeRows = await rootRows(retiring), beforeHead = await head(retiring);
+    const refusal = await outcome(() => renewal(retiring));
+    check("R10.3 a retiring head is refused as on the ordinary ensure path", refusal === "failed-precondition", refusal);
+    check("R10.4 the retiring refusal stages nothing and leaves the head unchanged", JSON.stringify(await rootRows(retiring)) === JSON.stringify(beforeRows)
+      && (await head(retiring)).revision === beforeHead.revision);
   });
 
   await cell("T1 a reissue writes one fresh active root row and CASes the head before it returns", async () => {
