@@ -118,7 +118,8 @@ try {
         void (async () => { for await (const status of nc.status()) {
           if (!listening) break;
           const rendered = JSON.stringify(status);
-          if (/permission|authorization/i.test(rendered) && rendered.includes(filter)) denied = text(status);
+          if (/permission|authorization/i.test(rendered) && rendered.includes(filter))
+            denied = text((status as { error?: unknown }).error ?? status);
         } })().catch(() => {});
         const sub = nc.subscribe(filter, { callback: (error) => { if (error) denied = text(error); else received++; } });
         await nc.flush();
@@ -145,14 +146,16 @@ try {
         console.log(`OBS stale_cred isolated_chat_subscribe=${isolatedLive.subscribe} received=${isolatedLive.received}`);
 
         const history = chatHistDurable(DEV_OWNER, stale.actor, stale.lifecycleUid);
-        let historyCreate = "created", historyFetched = 0;
+        let historyCreate = "created", historyFetch = "fetched", historyFetched = 0;
         try {
           await staleJsm.consumers.add(chat, { name: history, filter_subject: chatRead, deliver_policy: DeliverPolicy.All,
             ack_policy: AckPolicy.None, inactive_threshold: 10_000_000_000 });
-          const reader = await jetstream(staleNc).consumers.get(chat, history);
-          for await (const _ of await reader.fetch({ max_messages: 20, expires: 800 })) historyFetched++;
         } catch (error) { historyCreate = `refused: ${text(error)}`; }
-        console.log(`OBS stale_cred chat_history=${historyCreate} messages_fetched=${historyFetched}`);
+        if (historyCreate === "created") try {
+          const reader = await jetstream(staleNc).consumers.get(chat, history);
+          for await (const _ of await reader.fetch({ max_messages: 20, expires: 5_000 })) historyFetched++;
+        } catch (error) { historyFetch = `refused: ${text(error)}`; }
+        console.log(`OBS stale_cred chat_history_create=${historyCreate} chat_history_fetch=${historyFetch} messages_fetched=${historyFetched}`);
 
         let pluginCreate = "created";
         try {
