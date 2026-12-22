@@ -316,7 +316,7 @@ const endedDownloadScript = Buffer.from(downloadScript + "exit 0\n" + ("#" + "x"
 type InstallerDownloadMode = "complete" | "stalled" | "backpressure" | "refused" | "ended" | "dropped";
 
 async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: string, mode: InstallerDownloadMode, large = false,
-  options?: { limit: number; ready?: string; paths: ReturnType<typeof daemonPaths> }) {
+  options?: { limit: number; ready?: string; paths: ReturnType<typeof daemonPaths> }, olderCopy = false) {
   const home = mkdtempSync(join(root, "installer-download-"));
   const bin = join(home, ".local", "bin");
   const path = `${bin}:${dirname(curlPath)}:/usr/bin:/bin`;
@@ -365,6 +365,10 @@ async function installerDownloadTrial(curlPath: string, key: Buffer, certPath: s
     assert(address && typeof address !== "string");
     Object.assign(process.env, environment);
     writeFileSync(join(home, ".bash_profile"), `export PATH='${path}'\n`);
+    if (olderCopy) {
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, "probe-harness"), "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
+    }
     assert(extensionsManifestPath().startsWith(`${home}/`));
     saveExtensionsManifest({ extensions: [{
       pkg: "probe-harness", version: "1.0.0", commands: [], provides: [{ kind: "connector", name: "probe-harness" }],
@@ -456,34 +460,45 @@ async function installerDownloadCells() {
   await lostInstallerCallerCell(curlPath, keyPath, certPath);
 }
 
-/** The installer ends by itself, so its own result stands whatever curl does next. */
+/** The installer ends by itself. Before the end of curl's output its own result stands; after it, only a curl that exits 0 counts. */
 async function endedInstallerCells(curlPath: string, key: Buffer, certPath: string) {
   // This curl leaves a helper holding its error output, so its close does not come when it exits.
   const heldCurl = join(mkdtempSync(join(root, "held-curl-")), "curl");
   const helperFile = join(dirname(heldCurl), "helper.pid");
   writeFileSync(heldCurl, `#!/bin/sh\nsleep 20 > /dev/null &\necho "$!" > '${helperFile}'\nexec '${curlPath}' "$@"\n`, { mode: 0o700 });
   const helperRuns = () => { try { return process.kill(Number(readFileSync(helperFile, "utf8")), 0); } catch { return false; } };
+  const stopHelper = () => { if (helperRuns()) process.kill(Number(readFileSync(helperFile, "utf8")), "SIGKILL"); rmSync(helperFile, { force: true }); };
+  // This curl closes its output when its download ends, then stays running until it is stopped.
+  const lingeringCurl = join(mkdtempSync(join(root, "lingering-curl-")), "curl");
+  writeFileSync(lingeringCurl, `#!/bin/sh\n'${curlPath}' "$@"\nexec sleep 20 > /dev/null\n`, { mode: 0o700 });
   const within = (ms: number | undefined, from: number, to: number) => ms !== undefined && ms >= from && ms < to;
+  const cells: { cell: string; curlFile: string; mode: InstallerDownloadMode; expected: string; refused?: true; olderCopy?: true }[] = [
+    { cell: "ended", curlFile: curlPath, mode: "ended", expected: "stopped" },
+    { cell: "dropped", curlFile: curlPath, mode: "dropped", expected: "failed" },
+    { cell: "held", curlFile: heldCurl, mode: "complete", expected: "complete" },
+    { cell: "held_refused", curlFile: heldCurl, mode: "refused", expected: "failed", refused: true },
+    { cell: "lingering", curlFile: lingeringCurl, mode: "refused", expected: "stopped", refused: true, olderCopy: true },
+  ];
   try {
-    for (const cell of ["ended", "dropped", "held"] as const) {
-      const held = cell === "held";
-      const control = await installerDownloadTrial(curlPath, key, certPath, "complete", true);
-      const result = await installerDownloadTrial(held ? heldCurl : curlPath, key, certPath, held ? "complete" : cell);
+    for (const { cell, curlFile, mode, expected, refused, olderCopy } of cells) {
+      const held = curlFile === heldCurl;
+      const control = await installerDownloadTrial(curlPath, key, certPath, "complete", true, undefined, olderCopy);
+      const result = await installerDownloadTrial(curlFile, key, certPath, mode, false, undefined, olderCopy);
       const helper = held && helperRuns();
+      stopHelper();
       const curl = result.curlSignal === "SIGKILL" ? "stopped" : result.curlExit === 0 ? "complete" : result.curlExit === null ? "unknown" : "failed";
-      // After the waits, the held cell's install finishes with the same steps its control completes within the limit.
+      // After the waits, an install finishes with the same steps its control completes within the limit.
       const onTime = held ? within(result.afterShellExit, 1_950, 2_000 + downloadLimitMs)
-        : cell === "dropped" ? within(result.curlAfterShell, 250, 950) : within(result.curlAfterShell, 950, 1_500);
+        : within(result.afterShellExit, 0, 1_000 + downloadLimitMs)
+          && (cell === "dropped" ? within(result.curlAfterShell, 250, 950) : within(result.curlAfterShell, 950, 1_500));
       const controlOk = control.outcome === "ok" && control.version === "9.8.7" && control.curlGone && control.curlCode === 0 && control.elapsed < downloadLimitMs;
       const fields = `installer_download_${cell} outcome=${result.outcome} curl=${curl}${held ? ` helper=${Number(helper)}` : ""} curl_gone=${Number(result.curlGone)} on_time=${Number(onTime)} control_ok=${Number(controlOk)}`;
       console.log(`  COUNT ${fields}`);
-      check(result.outcome === "ok" && result.version === "9.8.7" && result.shellCode === 0 && result.curlGone && onTime && controlOk
-        && curl === { ended: "stopped", dropped: "failed", held: "complete" }[cell] && helper === held,
+      check((refused ? result.outcome === "DEPENDENCY_UNAVAILABLE" && result.downloadRefusal : result.outcome === "ok" && result.version === "9.8.7")
+        && result.shellCode === 0 && result.curlGone && onTime && controlOk && curl === expected && helper === held,
       `${fields}; curl closed ${Math.round(result.curlAfterShell ?? -1)} ms and the reply came ${Math.round(result.afterShellExit ?? -1)} ms after the shell's exit; ${result.message}`);
     }
-  } finally {
-    if (helperRuns()) process.kill(Number(readFileSync(helperFile, "utf8")), "SIGKILL");
-  }
+  } finally { stopHelper(); }
 }
 
 const lostCallerLimitMs = 3_500;
