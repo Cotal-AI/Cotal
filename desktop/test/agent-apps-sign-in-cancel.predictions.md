@@ -18,8 +18,8 @@ announcer and the blocked-row rule are all present.
   beside it. No action turns into
   a different action under the pointer, so Cancel is never replaced by Open sign-in page. A sign-in with no service attempt (an
   older service, or the local path) offers no Cancel. An attempt is taken only in the form `[A-Za-z0-9_-]{22}` with nothing
-  after it: the pattern has no `m` flag, so `$` matches only at the end of the input, and an attempt followed by `"\n"` is
-  refused.
+  after it: the pattern has no `m` flag, so `$` matches only at the end of the input, and an attempt followed by any ECMAScript
+  line terminator (`"\n"`, `"\r"`, `"\r\n"`, U+2028 or U+2029) is refused.
 - **A press, in the same frame.** Before any await, a press:
   - marks the row's line `data-pressed`;
   - announces "Cancelling the sign-in." through the press path (`{ again: true }`);
@@ -75,7 +75,7 @@ still pending, and nothing is said until the request settles. The slot wait itse
 | C8 same frame | as C1 | Cancel, read with no await; then a second press in the same frame | the line has `data-pressed`; the announcements end with exactly one "Cancelling the sign-in."; exactly one `agent-app-sign-in-cancel` request is sent, and it has not resolved | a press on Cancel with the stand-in answering at once: the same frame reaction, then the answer's sentence after it |
 | C9 every slot busy | as C1, and the stand-in holds the cancel request unanswered, as a request waiting for a slot does | Cancel | in the same frame: the line has `data-pressed` and "Cancelling the sign-in." is announced; the request is pending; nothing more is said while it waits; still signing in | the request then released with `cancelled` `aaa…`: the cancelled sentence, said once |
 
-| C10 attempt with a newline | Claude Code's service sign-in held; its first frame carries `aaaaaaaaaaaaaaaaaaaaaa\n` | a press where Cancel would be | no Cancel on the row or the page; no `agent-app-sign-in-cancel` request is sent | the same sign-in, its first frame carrying `aaaaaaaaaaaaaaaaaaaaaa`: Cancel on the row and the page |
+| C10 attempt with a line terminator | Claude Code's service sign-in held, once for each suffix; its first frame carries `aaaaaaaaaaaaaaaaaaaaaa` followed by `"\n"` (LF), `"\r"` (CR), `"\r\n"` (CRLF), U+2028 (LS) or U+2029 (PS) | a press where Cancel would be | for each suffix: no Cancel on the row or the page, and no `agent-app-sign-in-cancel` request is sent. The cell prints `C10 suffixes LF=refused CR=refused CRLF=refused LS=refused PS=refused control=offered` | the same sign-in, its first frame carrying `aaaaaaaaaaaaaaaaaaaaaa` with nothing after it: Cancel on the row and the page |
 
 `COUNT sign_in_cancel rows=11 wrong=0`.
 
