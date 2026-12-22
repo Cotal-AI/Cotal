@@ -585,12 +585,11 @@ interface LocalCredentialFamily { role: AgentFileRole }
 
 function agentRepair(path: string, family?: LocalCredentialFamily, space?: string, grants?: AgentGrants, profile?: string): string {
   if (family?.role === "superseded") return `an older local incarnation file exists at ${path}; inspect its exact lifecycle and owner before removing it. File ordering alone proves no live successor. Do not respawn an agent from this finding`;
-  const grantRefusal = grants && pluginGrantRefusal(grants);
-  if (grantRefusal) return `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement`;
   const replace = standingReplace(path, space, grants, profile);
+  if (replace?.kind === "refusal") return replace.text;
   // An observer or admin credential is no agent a manager runs.
-  if (replace && mintedProfile(profile)) return `if \`${displayCmd()} auth mint\` wrote it, replace it with ${replace}`;
-  if (replace) return `if a manager runs this agent, inspect this original lifecycle under it; supported managed renewal can re-sign the same nkey without a replacement. If \`${displayCmd()} auth mint\` wrote it, replace it with ${replace}. Do not spawn another agent only because a local file expired`;
+  if (replace && mintedProfile(profile)) return `if \`${displayCmd()} auth mint\` wrote it, replace it with ${replace.text}`;
+  if (replace) return `if a manager runs this agent, inspect this original lifecycle under it; supported managed renewal can re-sign the same nkey without a replacement. If \`${displayCmd()} auth mint\` wrote it, replace it with ${replace.text}. Do not spawn another agent only because a local file expired`;
   return `inspect this original lifecycle under its manager; supported managed renewal can re-sign the same nkey without a replacement. Do not spawn another agent only because a local file expired`;
 }
 
@@ -600,16 +599,16 @@ function mintedProfile(profile?: string): string | undefined {
   return profile === "observer" || profile === "admin" ? profile : undefined;
 }
 
-/** The `auth mint --replace` that replaces a standing `<label>.creds`, with the lifetime it gets. It
- *  mints a new key, which holds only the profile and grants its mint names, so it names the ones the
- *  file holds. The claims do not say whether the broker provisioned an inbox. */
-function standingReplace(path: string, space?: string, grants?: AgentGrants, profile?: string): string | undefined {
+/** The refusal or `auth mint --replace` text for a standing `<label>.creds`. This is the single
+ *  guard before any doctor path renders decoded grants as flags. */
+function standingReplace(path: string, space?: string, grants?: AgentGrants, profile?: string): { kind: "command" | "refusal"; text: string } | undefined {
+  const grantRefusal = grants && pluginGrantRefusal(grants);
+  if (grantRefusal) return { kind: "refusal", text: `${grantRefusal}. Restore the original credential or confirm narrower explicit channel grants before minting a replacement` };
   const label = basename(path);
   if (space === undefined || !label.endsWith(".creds") || incarnationUidOf(label) !== undefined) return undefined;
   const flag = mintedProfile(profile);
   const replace = `\`${displayCmd()} auth mint ${aliasOf(label)} --replace --space ${space}${flag ? ` --profile ${flag}` : ""}${grants ? grantMintFlags(grants) : ""}\`, which lasts 24 hours unless --expires-in <seconds> or --expires-at <unix-seconds> sets another time`;
-  if (profile !== "agent") return replace;
-  return `${replace}. This is a file-only replacement. For a join-ready replacement, add \`--provision\` before running that mint while the broker is up, then join with the lifecycle UID it reports`;
+  return { kind: "command", text: profile !== "agent" ? replace : `${replace}. This is a file-only replacement. For a join-ready replacement, add \`--provision\` before running that mint while the broker is up, then join with the lifecycle UID it reports` };
 }
 
 /** The repair for an agent file whose key was revoked. A revoked key is never signed again, so a
@@ -617,8 +616,9 @@ function standingReplace(path: string, space?: string, grants?: AgentGrants, pro
  *  other agent file belongs to an agent to stop. */
 function revokedAgentRepair(path: string, space?: string, grants?: AgentGrants, profile?: string): string {
   const replace = standingReplace(path, space, grants, profile);
+  if (replace?.kind === "refusal") return replace.text;
   if (!replace) return "a revoked key is not signed again; stop or despawn the agent that uses this file";
-  return `a revoked key is not signed again, so replace it with a new key${grants ? " that holds the grants this file holds" : ""}: ${replace}`;
+  return `a revoked key is not signed again, so replace it with a new key${grants ? " that holds the grants this file holds" : ""}: ${replace.text}`;
 }
 
 function agentUnrenewableRepair(): string {
@@ -632,7 +632,8 @@ function agentUnrenewableRepair(): string {
 function agentUnboundedRepair(path: string, space: string, record?: string, grants?: AgentGrants, profile?: string): string {
   const cmd = displayCmd();
   const replace = standingReplace(path, space, grants, profile);
-  const bound = replace ? `stop what uses it, then replace it with ${replace}` : `stop what uses it, remove ${path}${record ? ` and ${record}` : ""} and mint a replacement without --no-expiry, which lasts 24 hours unless --expires-in <seconds> or --expires-at <unix-seconds> sets another time`;
+  if (replace?.kind === "refusal") return replace.text;
+  const bound = replace ? `stop what uses it, then replace it with ${replace.text}` : `stop what uses it, remove ${path}${record ? ` and ${record}` : ""} and mint a replacement without --no-expiry, which lasts 24 hours unless --expires-in <seconds> or --expires-at <unix-seconds> sets another time`;
   return `native renewal skips unbounded material. Revoke it and keep the store: \`${cmd} down\`, \`${cmd} auth revoke-credential ${path} --yes\`, then \`${cmd} up\`. Or bound it: ${bound}; a copy made before stays valid until it is revoked. To retire every credential the space issued, rotate the space identity: \`${cmd} down\`, \`${cmd} reset space ${space}\`, then \`${cmd} up\`; the reset also removes the space's store, with its ${storeContentsText(STORE_CONTENTS)}. This diagnosis does not prove the agent is stopped or authorize a blind respawn`;
 }
 

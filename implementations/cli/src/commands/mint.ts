@@ -56,6 +56,7 @@ interface ProvisionedMintArgs {
   role?: string;
   subscribe?: string[];
   readsExistingCredential: boolean;
+  onRetiring(): void;
   onRetired(): void;
   onProvisioning(): void;
   onProvisioned(): void;
@@ -171,7 +172,7 @@ async function issueProvisionedMint(args: ProvisionedMintArgs): Promise<string> 
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   if (args.identitySource !== undefined)
     await retireMintReadAcl(args.target, args.auth, args.identity.id, args.identitySource, args.name,
-      { read: args.allowSubscribe ?? [], post: args.allowPublish ?? [], role: args.role ?? null }, args.onRetired);
+      { read: args.allowSubscribe ?? [], post: args.allowPublish ?? [], role: args.role ?? null }, { onAttempt: args.onRetiring, onRetired: args.onRetired });
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
   await provisionForMint(args.auth, args.identity, provisionOptions, args.target, args.onProvisioning, args.onProvisioned);
   assertProvisionedExpiry(creds, { space: args.target.space, name: args.name });
@@ -302,8 +303,8 @@ export async function mint(args: ParsedArgs): Promise<void> {
       try {
         creds = await issueProvisionedMint({ auth, identity, profile, options: { ...options, lifecycleUid: lifecycleUid! }, target: resolvedTarget,
           identitySource, name, allowSubscribe, allowPublish, role, subscribe, readsExistingCredential: identitySource !== undefined || standing !== undefined,
+          onRetiring: () => { mayHaveProvisioned = true; },
           onRetired: () => {
-            mayHaveProvisioned = true;
             changed.push({ kind: "native-agent-read-acl-retired", identity: provisionedIdentity.id, space, acknowledged: true });
           },
           onProvisioning: () => { mayHaveProvisioned = true; }, onProvisioned: () => {

@@ -13,13 +13,13 @@ import {
   CotalEndpoint, DEV_OWNER, SERVICE_READY, authorizeServeGrant, channelBucket, channelRoute, chatHistDurable, chatStream, chatSubject,
   compileContract, contractArtifactCanonicalBytes, contractDigest, contractStoreContext, createSpaceAuth, credsClaims,
   legacyPluginChannelFilters, mintCreds, mintLifecycleUid, newIdentity, openRecordsBucket, pluginChannelStream,
-  principalKey, publishContractArtifact, registerServiceInstance, rejectionText, seedChannelRegistry,
+  principalKey, publishContractArtifact, registerServiceInstance, rejectionText, revokeAccountUser, seedChannelRegistry,
   serveEndpoint, setupSpaceStreams, singleDocumentClosure, standaloneConnectOpts, writeServiceStatus,
 } from "@cotal-ai/core";
 import { AckPolicy, DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { connect } from "@nats-io/transport-node";
-import { agentSecretFilePaths, authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
+import { agentSecretFilePaths, authDir, recordMesh, replaceSpaceAccountAuth, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { emitSentinel, freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { bootBroker } from "../../manager/smoke/_boot-broker.js";
 import { startEnabledPluginSpace } from "../../../packages/core/smoke/fixtures/enabled-plugin-space.js";
@@ -64,6 +64,7 @@ interface JsonEnvelope {
     grants?: { read?: string[]; post?: string[]; fromIdentity?: string[] };
     output?: string;
     exported?: { label?: string; state?: string; repair?: string | null }[];
+    items?: { label?: string; state?: string; repair?: string | null; revokedAt?: number | null }[];
   };
   warnings?: { code?: string; message?: string }[];
 }
@@ -519,9 +520,47 @@ try {
     const doctorExported = doctorEnvelope.result?.exported;
     const doctorPluginRows = doctorExported?.filter((row) => row.repair?.includes("this credential holds plugin-channel rows")) ?? [];
     check("doctor names the plugin-row advice refusal without mint flags",
-      doctorCode === 0 && doctorEnvelope.outcome === "ok" && doctorPluginRows.length > 0
+      doctorCode === 0 && ["ok", "no-op"].includes(doctorEnvelope.outcome ?? "") && doctorPluginRows.length > 0
         && doctorPluginRows.every((row) => !row.repair?.includes("--allow-subscribe") && !row.repair?.includes("--allow-publish")),
       cellDetail(doctorText, { exit: doctorCode, outcome: doctorEnvelope.outcome, pluginRefusalRows: doctorPluginRows }));
+
+    const inventoryRows = doctorEnvelope.result?.items ?? [];
+    const pluginInventory = inventoryRows.find((row) => row.label === "replace_plugin_drop");
+    const ordinaryInventory = inventoryRows.find((row) => row.label === ordinaryReplaceLabel);
+    check("doctor unbounded inventory refuses plugin-row flags and keeps ordinary replacement flags",
+      pluginInventory?.state === "unbounded" && pluginInventory.repair?.includes("this credential holds plugin-channel rows") === true
+        && !pluginInventory.repair.includes("--allow-subscribe") && !pluginInventory.repair.includes("--allow-publish")
+        && ordinaryInventory?.state === "unbounded" && ordinaryInventory.repair?.includes("--allow-subscribe general") === true
+        && ordinaryInventory.repair.includes("--allow-publish general"),
+      cellDetail(doctorText, { pluginInventory, ordinaryInventory }));
+
+    const revokedPluginLabel = "revoked_plugin_inventory";
+    await mintStanding(revokedPluginLabel);
+    const revokedPluginPath = agentSecretFilePaths(project, space, revokedPluginLabel).creds;
+    const revokedOrdinaryLabel = "revoked_ordinary_inventory";
+    const revokedOrdinary = cli("auth", "mint", revokedOrdinaryLabel, "--space", space, "--no-expiry", "--no-persona",
+      "--allow-subscribe", "general", "--allow-publish", "general", "--json");
+    check("ordinary inventory revocation fixture mints an allow-only key", await revokedOrdinary.exited === 0, revokedOrdinary.output());
+    const revokedOrdinaryPath = agentSecretFilePaths(project, space, revokedOrdinaryLabel).creds;
+    const revokedPluginKey = credsClaims(readFileSync(revokedPluginPath, "utf8")).sub!;
+    const revokedOrdinaryKey = credsClaims(readFileSync(revokedOrdinaryPath, "utf8")).sub!;
+    const revokedAt = Math.floor(Date.now() / 1000);
+    const withPluginRevoked = await revokeAccountUser(auth, revokedPluginKey, revokedAt);
+    const withBothRevoked = await revokeAccountUser(withPluginRevoked, revokedOrdinaryKey, revokedAt);
+    await replaceSpaceAccountAuth(workspaceSecretStore(project), { space, account: withBothRevoked.account });
+    auth.account.jwt = withBothRevoked.account.jwt;
+    const revokedDoctor = cli("doctor", "auth", "--space", space, "--json");
+    const revokedDoctorCode = await revokedDoctor.exited, revokedDoctorText = revokedDoctor.output(), revokedDoctorEnvelope = jsonEnvelope(revokedDoctorText);
+    const revokedRows = revokedDoctorEnvelope.result?.items ?? [];
+    const revokedPluginRow = revokedRows.find((row) => row.label === revokedPluginLabel);
+    const revokedOrdinaryRow = revokedRows.find((row) => row.label === revokedOrdinaryLabel);
+    check("doctor revoked inventory refuses plugin-row flags and keeps ordinary replacement flags",
+      revokedDoctorCode === 5 && revokedDoctorEnvelope.outcome === "failed" && revokedPluginRow?.state === "revoked"
+        && revokedPluginRow.repair?.includes("this credential holds plugin-channel rows") === true
+        && !revokedPluginRow.repair.includes("--allow-subscribe") && !revokedPluginRow.repair.includes("--allow-publish")
+        && revokedOrdinaryRow?.state === "revoked" && revokedOrdinaryRow.repair?.includes("--allow-subscribe general") === true
+        && revokedOrdinaryRow.repair.includes("--allow-publish general"),
+      cellDetail(revokedDoctorText, { exit: revokedDoctorCode, outcome: revokedDoctorEnvelope.outcome, revokedPluginRow, revokedOrdinaryRow }));
 
     const agents = join(project, ".cotal", "agents");
     mkdirSync(agents, { recursive: true });

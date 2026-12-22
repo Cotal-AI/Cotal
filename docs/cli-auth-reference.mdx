@@ -99,7 +99,7 @@ Provisioning and endpoint discovery still require the selected broker. `auth min
 the protected plugin channel state on its provisioner connection before it mints the credential.
 If that read fails, it writes no credential or broker footprint. In this release, standalone endpoint
 caller issuance refuses before writing when plugin channels are on. A file-only mint does not read
-that state. It refuses an existing credential that contains plugin-channel rows or native deny rows.
+that state. Plugin-channel rows refuse credential carry and replacement; native deny rows refuse carry.
 
 A label takes letters, digits and `_`, since `-` separates the parts of a principal's name. `--role`
 takes letters, digits, `_` and `-`. A label or role with any other character, or an empty one,
