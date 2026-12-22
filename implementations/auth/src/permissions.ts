@@ -282,11 +282,11 @@ export function calloutPermissions(
     );
     // The listing generation is decided on the complete set this connection is minted, endpoint
     // caller rights included, so its evidence is that set.
-    const issue = async (endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>) => {
+    function issue(endpointCapabilities?: NonNullable<MintOpts["endpointCapabilities"]>): Record<string, unknown> | Promise<Record<string, unknown>> {
       if (!issueListing) return mint(endpointCapabilities);
       const answer = issueListing({ t, connId, seeActivation, defer: resolvePluginChannelState !== undefined, mint: (listing) => mint(endpointCapabilities, listing) });
       return resolvePluginChannelState ? deferredRows(answer) : answer;
-    };
+    }
     if (!resolveEndpointCaller) return issue();
     return resolveEndpointCaller(t).then(async ({ capabilities, expiresAt, recheck }) => ({
       ...(await issue(capabilities)), ...(expiresAt === undefined ? {} : { [ENDPOINT_CALLER_EXP]: expiresAt }),

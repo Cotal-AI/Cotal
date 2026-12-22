@@ -30,7 +30,7 @@ import { createUser } from "@nats-io/nkeys";
 import {
   contractDigest, createEndpointStreams, createSpaceAuth, endpointRegistrationBarrier, epAuthBucket, isReachable,
   acceptedReadGrant, connectionAcceptedToken, listingAcceptedToken, readAcceptedRow, registerServiceInstance, serverConfig, serviceEndpointActor,
-  standaloneConnectOpts, mintLifecycleUid,
+  standaloneConnectOpts, legacyPluginChannelFilters, mintLifecycleUid,
   type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import {
@@ -118,13 +118,28 @@ try {
   };
   const key = await generateSigningKey();
   const issuer = createUserTokenIssuer({ issuer: ISS, key });
+  let holdListing: Promise<void> | undefined, listingEntered: (() => void) | undefined;
+  let beforeListingFinalize: (() => Promise<void>) | undefined, listingFinalized = 0;
+  let cleanupDroppedListing: (() => Promise<void>) | undefined;
+  const issueListing: typeof plane.issueListing = async (args) => {
+    const answer = await plane!.issueListing(args);
+    if (!("permissions" in answer) || !("finalize" in answer)) return answer;
+    listingEntered?.();
+    await holdListing;
+    cleanupDroppedListing = () => answer.finalize(false);
+    return { permissions: answer.permissions, finalize: async (release) => {
+      listingFinalized++;
+      if (release) await beforeListingFinalize?.();
+      await answer.finalize(release);
+    } };
+  };
   const base = {
     xkeySeed: callout.xkey.seed,
     authAccount: { pub: callout.account.pub, signingSeed: callout.account.signingSeed },
     dataAccount, space, token: { key: issuer.localKeySet(), issuer: ISS },
     authorizeActor: plane.authorizeConnect,
     permissionsFor: calloutPermissions(ledgerAclResolver(dir, plane.links), async () => {}, plane.verifySession,
-      plane.issueUserCaller, plane.resolveEndpointCaller, plane.issueListing, plane.resolvePluginChannelState),
+      plane.issueUserCaller, plane.resolveEndpointCaller, issueListing, plane.resolvePluginChannelState),
     log: (line: string) => { logs.push(line); },
   };
   let threw = "";
@@ -280,6 +295,15 @@ try {
 
   const mintRace = await grant("mint_race");
   const mintRaceBearer = await issuer.issue({ owner: OWNER, space, actor: "mint_race", scope: ["spawn"], lifecycleUid: mintRace.uid, credentialId: mintRace.credid });
+  const mintRaceToken = await validateUserToken(mintRaceBearer, { key: issuer.localKeySet(), issuer: ISS, audience: space });
+  const syncPermissions = calloutPermissions(() => ({ allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: mintRace.uid, scope: ["spawn"] }));
+  const syncAnswer = syncPermissions(mintRaceToken, `sync${mintLifecycleUid()}`, "syncreader0123456789");
+  const asyncPermissions = calloutPermissions(async () => ({ allowSubscribe: ["general"], allowPublish: ["general"], lifecycleUid: mintRace.uid, scope: ["spawn"] }));
+  const asyncAnswer = asyncPermissions(mintRaceToken, `async${mintLifecycleUid()}`, "asyncreader01234567");
+  console.log(`  C0 synchronous calloutPermissions returned ${syncAnswer instanceof Promise ? "promise" : "record"}; async control returned ${asyncAnswer instanceof Promise ? "promise" : "record"}`);
+  check("C0 a synchronous resolver returns a permission record while an asynchronous resolver returns a promise",
+    !(syncAnswer instanceof Promise) && asyncAnswer instanceof Promise);
+  await asyncAnswer;
   userTransition = () => setRouting(1, false);
   const epochRaised = await attemptMint(mintRaceBearer);
   check("C1 user arm, epoch raised: the connect is refused after writing one unreleased issuance row, and names the changed state",
@@ -297,15 +321,17 @@ try {
     { ...enabledFlipped, refusedAccepted: refusedAccepted instanceof Error ? refusedAccepted.message : refusedAccepted });
   userTransition = undefined;
   const retry = await attemptMint(mintRaceBearer, retryConnId);
-  const retryJwt = retry.handedOut === 1 ? decode(minted[minted.length - 1]!) as { nats?: { pub?: { allow?: string[] } } } : undefined;
+  type MintedClaims = { nats?: { pub?: { allow?: string[]; deny?: string[] }; sub?: { deny?: string[] } } };
+  const retryJwt = retry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
   const retriedAccepted = await readAcceptedRow(setup.nc, space, acceptedToken).then(row => row, (error: unknown) => error);
-  console.log(`  C2 accepted row after refusal: ${refusedAccepted instanceof Error ? "absent" : "present"}; same-connId retry: ${retry.status}; full listing: ${retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true}`);
+  const routedFilters = legacyPluginChannelFilters(space), retryRouted = routedFilters.every(row => retryJwt?.nats?.pub?.deny?.includes(row) && retryJwt.nats?.sub?.deny?.includes(row));
+  console.log(`  C2 accepted row after refusal: ${refusedAccepted instanceof Error ? "absent" : "present"}; same-connId retry: ${retry.status}; full post-transition listing: ${retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true && retryRouted}`);
   check("C2 same-connId retry: the refusal leaves no accepted row, then the retry is admitted with its complete post-transition listing",
     refusedAccepted instanceof Error && retry.status === "connected" && retry.handedOut === 1 && !(retriedAccepted instanceof Error)
-      && retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true,
+      && retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) === true && retryRouted,
     { refusedAccepted: refusedAccepted instanceof Error ? refusedAccepted.message : refusedAccepted,
       retry, retriedAccepted: retriedAccepted instanceof Error ? retriedAccepted.message : retriedAccepted,
-      hasAcceptedRead: retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)) });
+      hasAcceptedRead: retryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, acceptedToken)), retryRouted });
 
   await setRouting(2, false);
   const callerRow = grantActor(dir, { owner: OWNER, actor: "mint_caller", scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"] });
@@ -318,26 +344,54 @@ try {
   const refusedCallerAccepted = await readAcceptedRow(setup.nc, space, callerAcceptedToken).then(row => row, (error: unknown) => error);
   userTransition = undefined;
   const callerRetry = await attemptMint(callerBearer, callerConnId);
-  const callerRetryJwt = callerRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as { nats?: { pub?: { allow?: string[] } } } : undefined;
+  const callerRetryJwt = callerRetry.handedOut === 1 ? decode(minted[minted.length - 1]!) as MintedClaims : undefined;
   const retriedCallerAccepted = await readAcceptedRow(setup.nc, space, callerAcceptedToken).then(row => row, (error: unknown) => error);
-  console.log(`  C2 issued caller accepted row after refusal: ${refusedCallerAccepted instanceof Error ? "absent" : "present"}; same-connId retry: ${callerRetry.status}; full issued caller: ${callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)) === true}`);
+  const callerRouted = routedFilters.every(row => callerRetryJwt?.nats?.pub?.deny?.includes(row) && callerRetryJwt.nats?.sub?.deny?.includes(row));
+  console.log(`  C2 issued caller accepted row after refusal: ${refusedCallerAccepted instanceof Error ? "absent" : "present"}; same-connId retry: ${callerRetry.status}; full post-transition issued caller: ${callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)) === true && callerRouted}`);
   check("C2 issued manager-caller retry: the refusal leaves no accepted row, then the same-connId retry is admitted with its complete post-transition issued generation",
-    callerFlipped.status === "denied" && callerFlipped.handedOut === 0 && refusedCallerAccepted instanceof Error
+    callerFlipped.status === "denied" && callerFlipped.handedOut === 0 && callerFlipped.rows.length === 1 && callerFlipped.reason.includes(ROUTING_CHANGED) && refusedCallerAccepted instanceof Error
       && callerRetry.status === "connected" && callerRetry.handedOut === 1 && !(retriedCallerAccepted instanceof Error)
-      && callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)) === true,
+      && callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)) === true && callerRouted,
     { callerFlipped, refusedCallerAccepted: refusedCallerAccepted instanceof Error ? refusedCallerAccepted.message : refusedCallerAccepted,
       callerRetry, retriedCallerAccepted: retriedCallerAccepted instanceof Error ? retriedCallerAccepted.message : retriedCallerAccepted,
-      hasAcceptedRead: callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)) });
+      hasAcceptedRead: callerRetryJwt?.nats?.pub?.allow?.includes(acceptedReadGrant(space, callerAcceptedToken)), callerRouted });
+
+  await setRouting(3, false);
+  let enteredListing!: () => void, releaseListing!: () => void;
+  const enteredListingPromise = new Promise<void>(resolve => { enteredListing = resolve; });
+  holdListing = new Promise<void>(resolve => { releaseListing = resolve; });
+  listingEntered = enteredListing;
+  const deadlineAttempt = attemptMint(mintRaceBearer);
+  await enteredListingPromise;
+  await wait(2200);
+  releaseListing();
+  const deadlineResult = await deadlineAttempt;
+  await wait(50);
+  console.log(`  C2 deadline after prepared permissions: ${deadlineResult.status}; finalizer calls: ${listingFinalized}`);
+  check("C2 a deadline after deferred permission preparation aborts the finalizer", deadlineResult.status === "denied" && listingFinalized === 1, deadlineResult);
+  if (listingFinalized === 0) await cleanupDroppedListing?.();
+  holdListing = undefined; listingEntered = undefined; cleanupDroppedListing = undefined; listingFinalized = 0;
+  const deadlineControl = await attemptMint(mintRaceBearer);
+  check("C2 deadline control: without the hold the connect is admitted and finalizes once", deadlineControl.status === "connected" && listingFinalized === 1, deadlineControl);
+
+  await setRouting(4, false);
+  beforeListingFinalize = () => setRouting(4, true);
+  const duringCommit = await attemptMint(mintRaceBearer);
+  console.log(`  C2 routing change during deferred commit: ${duringCommit.status}`);
+  check("C2 a routing change during the deferred commit refuses the connection", duringCommit.status === "denied" && duringCommit.reason.includes(ROUTING_CHANGED), duringCommit);
+  beforeListingFinalize = undefined; listingFinalized = 0;
+  const duringCommitControl = await attemptMint(mintRaceBearer);
+  check("C2 commit control: stable routing admits and finalizes once", duringCommitControl.status === "connected" && listingFinalized === 1, duringCommitControl);
 
   const serviceBearer = () => issuer.issueServiceAccess({ witness: serviceWitness, expiresAt: Math.floor(Date.now() / 1000) + 45 });
-  await setRouting(3, false);
-  serviceTransition = () => setRouting(4, true); assignmentReads = 0;
+  await setRouting(5, false);
+  serviceTransition = () => setRouting(6, true); assignmentReads = 0;
   const serviceEpoch = await attemptMint(await serviceBearer());
   check("C3 service arm, epoch raised: the connect is refused after writing one unreleased issuance row, and names the changed state",
     serviceEpoch.status === "denied" && serviceEpoch.handedOut === 0 && serviceEpoch.rows.length === 1 && serviceEpoch.reason.includes(ROUTING_CHANGED), serviceEpoch);
   await control("C3 service arm, epoch raised", await serviceBearer());
-  await setRouting(5, true);
-  serviceTransition = () => setRouting(5, false); assignmentReads = 0;
+  await setRouting(7, true);
+  serviceTransition = () => setRouting(7, false); assignmentReads = 0;
   const serviceEnabled = await attemptMint(await serviceBearer());
   check("C3 service arm, enabled flipped: the connect is refused after writing one unreleased issuance row, and names the changed state",
     serviceEnabled.status === "denied" && serviceEnabled.handedOut === 0 && serviceEnabled.rows.length === 1 && serviceEnabled.reason.includes(ROUTING_CHANGED), serviceEnabled);
@@ -347,10 +401,10 @@ try {
   const readFailed = await attemptMint(mintRaceBearer);
   check("C4 failed second read: the connect is refused after writing one unreleased issuance row, and names the routing-state read",
     readFailed.status === "denied" && readFailed.handedOut === 0 && readFailed.rows.length === 1 && readFailed.reason.includes(ROUTING_READ_FAILED), readFailed);
-  await setRouting(6, false);
+  await setRouting(8, false);
   await control("C4 failed second read", mintRaceBearer);
-  check("C5 every refused connect handed its caller no credential and all twelve connects were counted",
-    totals.admitted === 6 && totals.refused === 6 && totals.handedOut === 6, totals);
+  check("C5 every refused connect handed its caller no credential and all sixteen connects were counted",
+    totals.admitted === 8 && totals.refused === 8 && totals.handedOut === 8, totals);
   console.log(JSON.stringify({ mintCheck: totals }));
   hook = undefined; userTransition = undefined; serviceTransition = undefined;
   // ---- N4: refused write and foreign-uid collision both deny ----
