@@ -47,6 +47,7 @@ import { historyLiveCells } from "./_access-history-live.js";
 import { callLiveCells, callRowCells } from "./_access-call-cells.js";
 import { censusCell } from "./_access-call-census.js";
 import { compileCells } from "./_access-compile-cells.js";
+import { cutEffectCells } from "./_cut-effect-cells.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import {
   NON_AGENT_MINTS, a0Space, accessInput, addAgent, addAgentFrom, addPerson, addRule, addTag, agent, agentId, agentObject, aliceRule, channelId, channelObject,
@@ -769,5 +770,6 @@ await historyRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, opt
 await callRowCells({ space: SPACE, principal: PR, uid: UID, cell, rowsOf, optsFor });
 await censusCell(cell);
 await compileCells(cell);
+await cutEffectCells(cell);
 
 finish();
