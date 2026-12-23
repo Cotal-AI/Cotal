@@ -3,7 +3,7 @@
  * selecting an instance. The output records which Manager answered each yield and the resulting
  * goal outcome. It has no assertions and is not acceptance coverage.
  *
- * Run: pnpm exec tsx extensions/connector-core/smoke/static-seat-manager-affinity.observation.smoke.ts
+ * Run: pnpm exec tsx implementations/manager/smoke/static-seat-manager-affinity.observation.smoke.ts
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +13,7 @@ import type { Connector, EpCaller, LaunchOpts } from "@cotal-ai/core";
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 async function seat(): Promise<void> {
-  const { MeshAgent, configFromEnv } = await import("../src/index.js");
+  const { MeshAgent, configFromEnv } = await import("@cotal-ai/connector-core");
   const output = process.env.AFFINITY_OBSERVATION_OUTPUT!;
   const agent = new MeshAgent(configFromEnv(process.env), process.env);
   await agent.start();
@@ -60,11 +60,11 @@ async function observation(): Promise<void> {
 
   const core = await import("@cotal-ai/core");
   const { authDir, saveSpaceAuth, workspaceSecretStore } = await import("@cotal-ai/workspace");
-  await import("../../../implementations/runtime/src/index.js");
-  const { Manager } = await import("../../../implementations/manager/src/manager.js");
-  const { bootBroker } = await import("../../../implementations/manager/smoke/_boot-broker.js");
-  const { bootDeliveryDaemon } = await import("../../../implementations/manager/smoke/_boot-delivery.js");
-  const { hostTimerWriter } = await import("../../../implementations/manager/smoke/_timer-writer.js");
+  await import("@cotal-ai/runtime");
+  const { Manager } = await import("../src/manager.js");
+  const { bootBroker } = await import("./_boot-broker.js");
+  const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
+  const { hostTimerWriter } = await import("./_timer-writer.js");
   const { connect } = await import("@nats-io/transport-node");
 
   const space = `affinity-${core.mintLifecycleUid().slice(0, 10)}`;
