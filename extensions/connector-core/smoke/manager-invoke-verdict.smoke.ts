@@ -169,8 +169,10 @@ check("self-stop retains its self authorization mode", selfCalls.at(-1)?.command
 check("self-stop preserves explicit hard-stop selection", JSON.stringify(selfCalls.at(-1)?.args) === '{"graceful":false}');
 await selfAgent(cfg).despawn();
 check("an unbound open caller retains the class route", selfCalls.at(-1)?.opts.instanceId === undefined);
+await selfAgent({ ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" }).despawn();
+check("static self-stop pins the launching manager", selfCalls.at(-1)?.opts.instanceId === instanceId);
 await selfAgent({ ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" }).despawn();
-check("static self-stop preserves its class-only credential grants", selfCalls.at(-1)?.opts.instanceId === undefined);
+check("an old static class-only credential keeps its class route", selfCalls.at(-1)?.opts.instanceId === undefined);
 const beforeRefusals = selfCalls.length;
 const conversation = await selfAgent({ ...cfg, managerInstanceId: instanceId, turnRelay: false }).despawn();
 check("conversation self-stop refuses without dispatch", !conversation.ok && selfCalls.length === beforeRefusals);
@@ -181,7 +183,7 @@ check("a self-stop instance override still refuses without dispatch", !overrideS
 for (const [label, config, expected] of [
   ["open managed", { ...cfg, managerInstanceId: instanceId }, instanceId],
   ["open unbound", cfg, undefined],
-  ["static managed", { ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" }, undefined],
+  ["static managed", { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" }, undefined],
 ] as const) {
   const agent = selfAgent(config);
   await agent.definePersona({ name: "owned", prompt: "Owned fixture" });
@@ -197,10 +199,24 @@ const explicit = selfAgent({ ...cfg, managerInstanceId: instanceId });
 await explicit.listPersonas("b".repeat(26));
 check("an existing explicit open persona selector stays explicit", selfCalls.at(-1)?.opts.instanceId === "b".repeat(26));
 
+{
+  const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
+  const agent = selfAgent(config) as unknown as {
+    managerCalls: { managerInvoke(command: string, args: Record<string, unknown> | undefined, opts: { target: { mode: "self" } }): Promise<unknown> };
+  };
+  for (const command of ["stop", "turn-participate", "turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"]) {
+    await agent.managerCalls.managerInvoke(command, undefined, { target: { mode: "self" } });
+    check(`managerInvoke pins static self ${command} to the launching manager`, selfCalls.at(-1)?.opts.instanceId === instanceId);
+  }
+  await (agent as unknown as MeshAgent).run("answer", { runId: "run-1", stepKey: "/ask#0", value: "yes" });
+  check("the run-answer convenience path pins the launching manager", selfCalls.at(-1)?.command === "run-answer" && selfCalls.at(-1)?.opts.instanceId === instanceId);
+}
+
 for (const [label, config, expected] of [
   ["open managed", { ...cfg, managerInstanceId: instanceId }, instanceId],
   ["open unbound", cfg, undefined],
-  ["static managed", { ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" }, undefined],
+  ["static managed", { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" }, instanceId],
+  ["static class-only", { ...cfg, id: "caller", managerInstanceId: instanceId, creds: async () => "not-used" }, undefined],
   ["user managed", managerConfig, undefined],
 ] as const) {
   const calls: Array<{ endpoint: string; opts: { instanceId?: string; target?: { mode: string } } }> = [];
@@ -236,7 +252,52 @@ for (const [label, config, expected] of [
   await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "com.example.orders", command: "list", instance: pin });
   check(`${label} an explicit instance pins a third-party invoke`, calls.at(-1)?.opts.instanceId === pin);
   await tools.find(t => t.name === "cotal_invoke")!.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: pin });
-  check(`${label} an explicit instance wins over the manager pin`, calls.at(-1)?.opts.instanceId === pin && calls.at(-1)?.opts.target?.mode === "self");
+  const expectedSelfPin = "staticManagerInstancePinned" in config && config.staticManagerInstancePinned === true ? instanceId : pin;
+  check(`${label} an explicit self instance follows its credential routing`, calls.at(-1)?.opts.instanceId === expectedSelfPin && calls.at(-1)?.opts.target?.mode === "self");
+}
+{
+  const calls: Array<{ command: string; opts: { instanceId?: string; target?: { mode: string } } }> = [];
+  const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
+  const agent = new MeshAgent(config);
+  (agent as unknown as { ep: unknown }).ep = {
+    principal: { owner: "local", actor: "caller" },
+    discoverService: async (_endpoint: string, opts: { instanceId?: string }) => {
+      calls.push({ command: "describe", opts });
+      return { endpoint: "manager", owner: "local", responder: { instanceId, epoch: 0 }, commands: new Map() };
+    },
+    invokeService: async (_endpoint: string, command: string, _args: unknown, opts: { instanceId?: string; target?: { mode: string } }) => {
+      calls.push({ command, opts });
+      return { reply: { ok: true, data: {} }, responder: { instanceId, epoch: 0 } };
+    },
+  };
+  (agent as unknown as { _connected: boolean })._connected = true;
+  const tool = cotalToolSpecs(config).find(t => t.name === "cotal_invoke")!;
+  const describe = cotalToolSpecs(config).find(t => t.name === "cotal_describe")!;
+  await describe.run(agent, config, { endpoint: "manager", instance: "p".repeat(26), refresh: true });
+  check("cotal_describe cannot redirect a static seat away from its credential's launcher pin", calls.at(-1)?.opts.instanceId === instanceId);
+  for (const command of ["stop", "turn-participate", "turn-pending", "turn-yield", "turn-unconfirmed", "run-answer"]) {
+    await tool.run(agent, config, { endpoint: "manager", command, self: true });
+    check(`cotal_invoke pins static self ${command} to the launching manager`,
+      calls.at(-1)?.command === command && calls.at(-1)?.opts.instanceId === instanceId && calls.at(-1)?.opts.target?.mode === "self");
+  }
+  await tool.run(agent, config, { endpoint: "manager", command: "status" });
+  check("cotal_invoke leaves unrelated static manager commands on their existing route", calls.at(-1)?.opts.instanceId === undefined);
+  const explicitInstance = "p".repeat(26);
+  await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true, instance: explicitInstance });
+  check("cotal_invoke cannot redirect a static self command away from its credential's launcher pin", calls.at(-1)?.opts.instanceId === instanceId);
+}
+{
+  const config = { ...cfg, id: "caller", managerInstanceId: instanceId, staticManagerInstancePinned: true, creds: async () => "not-used" };
+  const agent = new MeshAgent(config);
+  (agent as unknown as { ep: unknown }).ep = {
+    principal: { owner: "local", actor: "caller" },
+    invokeService: async () => { throw new EpEnvelopeError("unavailable", "no responder", [{ kind: EP_UNANSWERED, endpoint: "manager", command: "turn-pending" }], "not-executed"); },
+  };
+  (agent as unknown as { _connected: boolean })._connected = true;
+  const tool = cotalToolSpecs(config).find(t => t.name === "cotal_invoke")!;
+  const result = await tool.run(agent, config, { endpoint: "manager", command: "turn-pending", self: true });
+  check("a gone static launcher is reported unavailable without a class fallback",
+    result.isError && result.text.includes(`TARGET_UNAVAILABLE: manager instance ${instanceId}`));
 }
 {
   const schema = cotalToolSpecs(cfg).find(t => t.name === "cotal_invoke")!.schema;
@@ -476,7 +537,7 @@ for (const [label, config, expected] of [
   );
 }
 
-const EXPECTED_CELLS = 99;
+const EXPECTED_CELLS = 124;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"} — ${pass} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

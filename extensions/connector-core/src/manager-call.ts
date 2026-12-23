@@ -1,6 +1,7 @@
 import { drainAndClose } from "@cotal-ai/core";
 import {
   BASELINE_LIFECYCLE_ENDPOINT,
+  isBaselineSelfLifecycleCommand,
   EpEnvelopeError,
   EP_UNANSWERED,
   controlReplyFrom,
@@ -237,14 +238,19 @@ export class AgentManagerCalls {
           }) : undefined,
         });
       } else {
-        // Static launches keep their class-only grants. Resolve the launching manager's
-        // attributed describe, then use the existing bind fence to refuse sibling deliveries
-        // before effects. An explicit instance retains its existing route and grant rules.
+        const selfLifecycle = opts.target?.mode === "self" && isBaselineSelfLifecycleCommand(command);
+        const pinnedInstanceId = this.config.creds && this.config.staticManagerInstancePinned === true && selfLifecycle
+          ? this.config.managerInstanceId : undefined;
+        // The six self lifecycle commands of a newly issued managed static seat have only this
+        // instance route. Old class-only credentials omit the pin and keep their current route.
+        // Other launch-local class calls retain their attributed bind fence.
         const launchLocal = command === "stop" || command === "spawn" || command === "define-persona";
-        const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined
+        const classInstanceId = this.config.creds && launchLocal && opts.instanceId === undefined && pinnedInstanceId === undefined
           ? this.config.managerInstanceId : undefined;
         r = await this.invokeEndpoint(BASELINE_LIFECYCLE_ENDPOINT, command, input, {
-          ...opts, ...(classInstanceId !== undefined ? { classInstanceId } : {}),
+          ...opts,
+          ...(pinnedInstanceId !== undefined ? { instanceId: pinnedInstanceId } : {}),
+          ...(classInstanceId !== undefined ? { classInstanceId } : {}),
         });
       }
     } catch (e) {

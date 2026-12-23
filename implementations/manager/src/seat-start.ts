@@ -936,6 +936,7 @@ export class SeatStart {
               role,
               capabilities,
               ...(endpoints.length ? { endpointCapabilities: endpoints } : {}),
+              managerInstanceId: this.managerInstanceId,
               lifecycleUid,
               expiresAt: exp,
               issued,

@@ -35,6 +35,9 @@ export interface AgentConfig {
   acceptedToken?: string;
   /** Manager selected by the launcher. User-mode control calls request authority for this instance. */
   managerInstanceId?: string;
+  /** The loaded static credential carries the launcher-pinned baseline self routes. Absent and false
+   *  keep class-only credentials on their existing route. */
+  staticManagerInstancePinned?: boolean;
   /** USER-MODE launch (a spawned agent on a user-auth mesh): the agent's owner+actor principal,
    *  the sentinel creds content it presents alongside its bearers, and the argv it EXECS for a
    *  fresh bearer (initial connect + every refresh — the exchange protocol stays behind that
@@ -363,6 +366,16 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
   const acceptedToken = env.COTAL_ACCEPTED_TOKEN?.trim() || undefined;
   const managerInstanceId = env.COTAL_MANAGER_INSTANCE?.trim() || undefined;
   if (managerInstanceId !== undefined) assertLifecycleToken(managerInstanceId, "COTAL_MANAGER_INSTANCE");
+  const initialPublishRows = initialCreds === undefined ? [] : credsClaims(initialCreds).nats?.pub?.allow ?? [];
+  // The credential, not the environment variable, proves that this static seat may use the
+  // instance route. This keeps pre-change class-only files on their old path after an upgrade.
+  const staticManagerInstancePinned = managerInstanceId !== undefined &&
+    initialPublishRows.some((row) =>
+      row.includes(`.ep.inst.manager.${managerInstanceId}.turn-pending.self.`) ||
+      row.includes(`.ep.v1.inst.manager.${managerInstanceId}.turn-pending.self.`)) &&
+    !initialPublishRows.some((row) =>
+      row.includes(".ep.one.manager.turn-pending.self.") ||
+      row.includes(".ep.v1.one.manager.turn-pending.self."));
   if (acceptedToken && !credsPath)
     throw new Error("COTAL config: COTAL_ACCEPTED_TOKEN names a static issuance and needs COTAL_CREDS beside it (a broken launcher, not a mode)");
   if ((credsPath || userSet === 4) && !lifecycleUid)
@@ -409,6 +422,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     backfillFloor,
     acceptedToken,
     managerInstanceId,
+    ...(staticManagerInstancePinned ? { staticManagerInstancePinned: true } : {}),
     creds: boundedCreds ? async () => readFileSync(credsPath!, "utf8") : initialCreds,
     userAuth,
     name,

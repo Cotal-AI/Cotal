@@ -9,6 +9,7 @@ import {
   acquireLocalConsumer,
   type HeldLock,
   BASELINE_LIFECYCLE_ENDPOINT,
+  isBaselineSelfLifecycleCommand,
   assertLifecycleToken,
   EpEnvelopeError,
   EP_UNANSWERED,
@@ -1150,6 +1151,12 @@ export class MeshAgent extends EventEmitter {
     opts: Parameters<CotalEndpoint["invokeService"]>[3] = {},
   ): Promise<EpAttributedReply> {
     let ownerInstance = opts.instanceId;
+    const staticSelfLifecycle = this.config.creds !== undefined && this.config.staticManagerInstancePinned === true && this.config.managerInstanceId !== undefined &&
+      endpoint === BASELINE_LIFECYCLE_ENDPOINT && opts.target?.mode === "self" && isBaselineSelfLifecycleCommand(command);
+    if (staticSelfLifecycle) {
+      ownerInstance = this.config.managerInstanceId;
+      opts = { ...opts, instanceId: ownerInstance };
+    }
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
     const user = this.config.userAuth;
@@ -1203,7 +1210,7 @@ export class MeshAgent extends EventEmitter {
       return reply;
     } catch (error) {
       dropBearer?.();
-      if ((seatRead || pauseAnswer) && ownerInstance !== undefined && error instanceof EpEnvelopeError && unansweredRequest(error)) {
+      if ((seatRead || pauseAnswer || staticSelfLifecycle) && ownerInstance !== undefined && error instanceof EpEnvelopeError && unansweredRequest(error)) {
         const discoveryUnanswered = error.details?.some((d) => d.kind === EP_UNANSWERED && d.command === "describe");
         throw new EpEnvelopeError("unavailable", `TARGET_UNAVAILABLE: manager instance ${ownerInstance} did not answer ${endpoint}.${command}`,
           error.details, pauseAnswer && discoveryUnanswered ? "not-executed" : error.outcome);
