@@ -65,6 +65,7 @@ function runHelper(argv: string[], stdin: string, env: NodeJS.ProcessEnv): Promi
 function makeCompaction(route: string, stream: StreamRequest, transcriptPath: string, env: NodeJS.ProcessEnv) {
   const replies: string[] = [];
   const exits: number[] = [];
+  const calls: Array<{ frame: { phase?: string }; target: string; exitCode: number }> = [];
   let session = SESSION;
   let loseEnd = false;
   streamTo({ ...stream, route }, process.execPath);
@@ -74,15 +75,17 @@ function makeCompaction(route: string, stream: StreamRequest, transcriptPath: st
     clock: { after: (ms: number, fn: () => void) => { const timer = setTimeout(fn, ms); return { cancel: () => clearTimeout(timer) }; } },
     process: { run: async (argv: string[], { stdin }: { stdin: string }) => {
       replies.push(stdin);
-      const { phase } = JSON.parse(stdin) as { phase?: string };
+      const frame = JSON.parse(stdin) as { phase?: string };
+      const { phase } = frame;
       const args = loseEnd && phase === "completed" ? [...argv.slice(0, -1), `${route}.missing`] : argv;
       const result = await runHelper(args, stdin, env);
       exits.push(result.exitCode);
+      calls.push({ frame, target: args.at(-1)!, exitCode: result.exitCode });
       return result;
     } },
   };
   return {
-    replies, exits,
+    replies, exits, calls,
     loseEnd: () => { loseEnd = true; },
     setSession: (id: string) => { session = id; },
     display: (prompt: string) => hooks.get("classic.MessageDisplay")!($, {
@@ -166,8 +169,11 @@ async function connected() {
     const order = events.flatMap((e) => e.type === "RUN_STARTED" || e.type === "RUN_FINISHED" ? [e.type] : markers([e]).map((m) => m.phase));
     check("connected automatic compaction publishes started and one completed inside its run",
       order.slice(0, 4).join() === "RUN_STARTED,started,completed,RUN_FINISHED" && seen[0]?.attemptId === seen[1]?.attemptId && seen[0]?.reason === "auto", order);
+    const failed = hook.calls.filter((call) => call.exitCode !== 0);
     check("connected loss publishes no end and the run still finishes",
-      order.slice(4).join() === "RUN_STARTED,started,RUN_FINISHED" && hook.exits.join() === "0,0,0,0,0,1,0", { order, exits: hook.exits });
+      order.slice(4).join() === "RUN_STARTED,started,RUN_FINISHED" && failed.length === 1 &&
+        failed[0]?.frame.phase === "completed" && failed[0].target === `${route}.missing`,
+      { order, exits: hook.exits, failed });
     const serialized = JSON.stringify(wire);
     check("connected frames contain streamed reply text but neither the summary nor replaced context",
       serialized.includes(DELTA) && [SUMMARY, CONTENT].every((text) => !serialized.includes(text)));
