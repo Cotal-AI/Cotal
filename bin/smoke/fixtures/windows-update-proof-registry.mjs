@@ -15,7 +15,7 @@ export async function proofRegistry(output, repo, fixed) {
       ['@cotal-ai/seat', '0.193.1', { 'dist/peercred.js': 'packages/seat/dist/peercred.js' }],
       ['cotal-ai', '0.193.1', { 'dist/daemon/update-generation.js': 'bin/dist/daemon/update-generation.js' }],
       ['@cotal-ai/workspace', '0.194.0', Object.fromEntries(
-        ['windows-writer-gap', 'windows-writer-check', 'connector-retention', 'connector-holder-identity']
+        ['windows-writer-gap', 'windows-writer-check', 'connector-retention', 'connector-holder-identity', 'connector-holder-file']
           .map(file => [`dist/${file}.js`, `packages/workspace/dist/${file}.js`]),
       )],
     ]) {
