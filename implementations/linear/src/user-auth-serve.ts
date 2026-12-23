@@ -56,6 +56,42 @@ export async function linearUserAuthRequest(store: SecretStore, key: string, tar
   return parse(winner);
 }
 
+/**
+ * Reports the service as ready after each reconnect. Ready is a status report, and the broker admits
+ * each connection on its own. So a report that fails is retried while the service keeps serving, as
+ * the renewal source retries an outage. A denial stops the service, as it ends that source.
+ */
+function reconnectConfirmer(service: {
+  ready: () => Promise<void>; stopped: () => boolean; renewalEnded: () => boolean;
+  accessToken: () => string; denied: (reason: string) => void;
+}): () => void {
+  let reconnects = 0, confirmed = 0, confirming = false;
+  const confirm = async () => {
+    if (confirming) return;
+    confirming = true;
+    let logged: string | undefined;
+    while (confirmed !== reconnects && !service.stopped()) {
+      const current = reconnects;
+      try {
+        await service.ready();
+        confirmed = current;
+        if (logged !== undefined && !service.stopped()) console.error("the space confirmed the Linear service as ready again");
+      } catch (error) {
+        if (service.stopped() || service.renewalEnded()) break;
+        if (error instanceof ReadyDenied) { service.denied(error.message); break; }
+        let reason = error instanceof Error ? error.message : String(error);
+        const token = service.accessToken();
+        if (token) reason = reason.replaceAll(token, "<access-token>");
+        if (reason !== logged) console.error(`! the Linear service reconnected but could not confirm it is ready; it keeps serving and tries again every ${READY_RETRY_MS / 1000} s: ${reason}`);
+        logged = reason;
+        await wait(READY_RETRY_MS, undefined, { ref: false });
+      }
+    }
+    confirming = false;
+  };
+  return () => { reconnects++; void confirm(); };
+}
+
 /** Serve through the stock remote authority and renewal owner. No signer or second refresh loop. */
 export async function serveLinearUserAuth(opts: {
   account: string; endpoint: string; space: string; servers: string; tls: boolean;
@@ -177,41 +213,12 @@ export async function serveLinearUserAuth(opts: {
     });
     ep.on("error", () => {});
     ep.on("warning", () => {});
-    let initialized = false, reconnects = 0, confirmed = 0, confirming = false;
-    // Ready is a status report, and the broker admits each connection on its own. So a report that
-    // fails is retried while the service keeps serving, as the renewal source retries an outage. A
-    // denial stops the service, as it ends that source.
-    const confirmReconnect = async () => {
-      if (confirming) return;
-      confirming = true;
-      let logged: string | undefined;
-      while (confirmed !== reconnects && !stopped) {
-        const current = reconnects;
-        try {
-          await ready();
-          confirmed = current;
-          if (logged !== undefined && !stopped) console.error("the space confirmed the Linear service as ready again");
-        } catch (error) {
-          if (stopped || stopIfRenewalEnded()) break;
-          if (error instanceof ReadyDenied) {
-            failure ??= error.message;
-            void stop().catch(() => {});
-            break;
-          }
-          let reason = error instanceof Error ? error.message : String(error);
-          if (accessToken) reason = reason.replaceAll(accessToken, "<access-token>");
-          if (reason !== logged) console.error(`! the Linear service reconnected but could not confirm it is ready; it keeps serving and tries again every ${READY_RETRY_MS / 1000} s: ${reason}`);
-          logged = reason;
-          await wait(READY_RETRY_MS, undefined, { ref: false });
-        }
-      }
-      confirming = false;
-    };
-    const onReconnect = ({ connected }: { connected: boolean }) => {
-      if (!initialized || !connected || stopped) return;
-      reconnects++;
-      void confirmReconnect();
-    };
+    let initialized = false;
+    const confirmReconnect = reconnectConfirmer({
+      ready, stopped: () => stopped, renewalEnded: stopIfRenewalEnded, accessToken: () => accessToken,
+      denied(reason) { failure ??= reason; void stop().catch(() => {}); },
+    });
+    const onReconnect = ({ connected }: { connected: boolean }) => { if (initialized && connected && !stopped) confirmReconnect(); };
     ep.on("transport", onReconnect);
     ep.on("connection", onReconnect);
     await ep.start();
