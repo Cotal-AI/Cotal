@@ -25,7 +25,7 @@ import { APPROVAL_VALUES, SANDBOX_VALUES, settingsWrite, writeRefusal, type Fixe
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
-type ThreadHost = Pick<AppServerDriver, "compactThread" | "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "currentTurnId" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "activeBuild" | "gen" | "isCurrent" | "rememberWidening"> & SettingsHost & NativeHost;
+type ThreadHost = Pick<AppServerDriver, "compactThread" | "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "currentTurnId" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "activeBuild" | "gen" | "isCurrent"> & SettingsHost & NativeHost;
 
 /** Codex's own `/compact`, the one built-in slash command the app-server runs. */
 export const CODEX_COMPACT: CommandEntry = {
@@ -60,8 +60,7 @@ async function setPermissions(host: ThreadHost, policy: FixedPolicy, args: strin
   const approvalFields = settingsWrite("approval-policy", approval);
   const sandboxFields = settingsWrite("sandbox", sandbox);
   try {
-    await host.writeSettings({ ...approvalFields, ...sandboxFields });
-    host.rememberWidening([
+    await host.writeSettings({ ...approvalFields, ...sandboxFields }, [
       { id: "approval-policy", fields: approvalFields }, { id: "sandbox", fields: sandboxFields },
     ]);
   } catch (e) {

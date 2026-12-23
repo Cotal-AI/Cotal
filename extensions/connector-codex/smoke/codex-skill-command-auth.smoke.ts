@@ -199,10 +199,16 @@ function hostEnv(bearerFile: string, sentinelFile: string): NodeJS.ProcessEnv {
     delete env.OPENAI_API_KEY;
   } else {
     const bin = join(dir, "fake-codex");
-    const material = writeLaunchMaterial({ fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] } });
+    const bearerCmd = [process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile];
+    const material = writeLaunchMaterial({
+      servers,
+      userAuth: { owner: A, actor: "cody", sentinelCredsPath: sentinelFile, bearerCmd },
+      fixedOptions: { "approval-policy": ["never", "on-request"], sandbox: ["workspace-write", "read-only"] },
+    });
     writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${join(repo, "extensions/connector-codex/smoke/skill-command-app-server.mjs")}" "$@"\n`);
     chmodSync(bin, 0o755);
     Object.assign(env, { COTAL_CODEX_BIN: bin, COTAL_LAUNCH_MATERIAL: material, FAKE_CODEX_LOG: fakeLog, COTAL_MODEL: "fake-model" });
+    for (const key of ["COTAL_SERVERS", "COTAL_OWNER", "COTAL_ACTOR", "COTAL_SENTINEL_CREDS", "COTAL_BEARER_CMD"]) delete env[key];
   }
   return env;
 }

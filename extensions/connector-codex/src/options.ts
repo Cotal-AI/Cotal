@@ -21,7 +21,7 @@ import { currentValue, settingsWrite, writeRefusal, type CodexWideningId, type F
 export interface SettingsHost {
   readonly threadSettings: CodexThreadSettings | undefined;
   setCollaborationMode(mode: CodexCollaborationMode): Promise<void>;
-  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> }): Promise<void>;
+  writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void>;
   on(event: "settingsChanged", listener: () => void): unknown;
 }
 

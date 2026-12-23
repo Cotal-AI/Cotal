@@ -673,15 +673,10 @@ export class AppServerDriver extends EventEmitter {
   /** Write the thread's approval policy or sandbox, `fields` as `thread/settings/update` takes them
    *  (fixed-options.ts). Resolves when Codex answers the write; `thread/settings/updated` then
    *  reports it. `remember` keeps it to send again to a restarted thread, as the owner's choice. */
-  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> }): Promise<void> {
+  async writeSettings(fields: Record<string, unknown>, remember?: { id: string; fields: Record<string, unknown> } | readonly { id: string; fields: Record<string, unknown> }[]): Promise<void> {
     if (!this.threadId) throw new Error("thread not started");
     await this.request("thread/settings/update", { threadId: this.threadId, ...fields });
-    if (remember) this.chosenWidening.set(remember.id, remember.fields);
-  }
-
-  /** Keep each setting from one accepted permissions write for app-server restart recovery. */
-  rememberWidening(choices: readonly { id: string; fields: Record<string, unknown> }[]): void {
-    for (const choice of choices) this.chosenWidening.set(choice.id, choice.fields);
+    for (const choice of remember === undefined ? [] : Array.isArray(remember) ? remember : [remember]) this.chosenWidening.set(choice.id, choice.fields);
   }
 
   /** A restarted app-server starts its thread on the launch's approval policy and sandbox, so the
