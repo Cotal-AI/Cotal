@@ -842,15 +842,16 @@ export class Preservation {
       console.error(`! ${name}: the released seat is gone; retiring its lifecycle`);
       return this.exitedReleasedHandle(name, runtime.kind, reference.id);
     }
-    return this.claimReleasedHandle(name, reference, quiet, runtime);
+    return this.claimReleasedHandle(name, reference, quiet);
   }
 
   private async claimReleasedHandle(
     name: string,
     reference: RuntimeReference,
     quiet: boolean,
-    runtime: ReturnType<Manager["runtimeFor"]>,
   ): Promise<AgentHandle | "retry"> {
+    const runtime = this.runtimeFor(reference.kind);
+    if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return "retry";
     try {
       return await runtime.adopt(reference);
     } catch (e) {
