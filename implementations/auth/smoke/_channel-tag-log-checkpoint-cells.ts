@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
 import { encodeCheckpoint, encodeLogEvent, logDigest, transitionHeader, type RequestCheckpoint } from "../src/channel-tag-log-records.js";
@@ -93,26 +94,66 @@ async function kinds(f: Fixture) {
   return { state, result };
 }
 
+const operation = (index: number) => operationId.slice(0, -4) + index.toString(16).padStart(4, "0");
+
+async function finishSave(f: Fixture, index: number) {
+  const creator = await f.register(person, "7", "team:eng", operation(index));
+  const result = await decide(f, creator, await pin(f));
+  const terminal = (await f.read()).head.registrations[creator.key]?.terminal;
+  assert(terminal);
+  return { creator, result: { kind: result.kind, reason: "reason" in result ? result.reason : undefined }, terminal };
+}
+
+async function firstRetained(f: Fixture) {
+  const state = (await f.manager.streams.info(f.stream)).state;
+  const message = await f.manager.streams.getMessage(f.stream, { seq: state.first_seq });
+  assert(message?.header);
+  return { position: state.first_seq, kind: message.header.get(eventHeader)?.split(":", 1)[0] };
+}
+
+async function secondHistory(f: Fixture): Promise<RequestLogHistory> {
+  const bound = await openRequestLog({ ...f.openOptions, ...f.inspector });
+  return readRequestLog(bound);
+}
+
+async function forceCheckpoint(f: Fixture) {
+  assert(f.pinnedStore);
+  for (let count = 0; count < 12; count++) {
+    const snapshot = await f.pinnedStore.read();
+    assert(snapshot);
+    const result = await f.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 });
+    if (result === "moved") {
+      assert.equal((await firstRetained(f)).kind, "checkpoint");
+      return;
+    }
+    assert.equal(result, "landed");
+  }
+  assert.fail("checkpoint was not forced");
+}
+
 async function continuingLog(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const run = async (maxRetainedMessages: number) => {
-    const f = await fixture(broker, account, { maxRetainedMessages });
+    const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages, capacity: 32 });
     try {
       assert(f.pinnedStore);
-      let position = 1;
-      for (let count = 0; count < 14; count++) {
-        const next = await appendControl(f.pinnedStore);
-        assert(next > position);
-        position = next;
+      const results: { kind: string; reason?: string; order: number }[] = [];
+      for (let count = 1; count <= 8; count++) {
+        const saved = await finishSave(f, count);
+        results.push({ ...saved.result, order: count });
         assert((await f.manager.streams.info(f.stream)).state.messages <= maxRetainedMessages);
+        const history = await secondHistory(f);
+        for (const prior of results) {
+          const row = history.snapshot?.head.registrations[JSON.stringify(["person", person.id, operation(prior.order)])];
+          assert.equal(row?.terminal?.kind, prior.kind === "stored" ? "stored" : "stop");
+        }
       }
-      const snapshot = await f.pinnedStore.read();
-      assert(snapshot);
-      return snapshot;
+      return { results, first: await firstRetained(f) };
     } finally { await f.close(); }
   };
-  const compact = await run(5), control = await run(64);
-  assert.deepEqual(compact.head, control.head);
-  assert(compact.revision > 5);
+  const compact = await run(9), control = await run(64);
+  assert.deepEqual(compact.results, control.results);
+  assert.equal(compact.first.kind, "checkpoint");
+  assert.deepEqual(control.first, { position: 1, kind: "genesis" });
 }
 
 async function oneCheckpoint(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -200,11 +241,17 @@ async function savedResult(broker: HostedAuthFixture, account: HostedAuthAccount
       assert(time && ticket);
       stopped.placementAuthority.witness.certifyDrained((await stopped.read()).position + 1, time.epoch);
       assert.equal(await recoverChannelTagEntries(stopped.pinnedStore, ticket), "owed");
-      if (compact) for (let count = 0; count < 4; count++) await appendControl(stopped.pinnedStore);
+      if (compact) await forceCheckpoint(stopped);
       const snapshot = await stopped.pinnedStore.read();
       assert(snapshot);
-      assert.notEqual(snapshot.head.registrations[original.key]?.terminal?.kind, "stored");
+      assert.equal(snapshot.head.registrations[original.key]?.terminal?.kind, "stop");
       assert.equal(stopped.pinnedStore.ownsTerminal?.(snapshot, original.attempt), false);
+      if (compact) {
+        const first = await firstRetained(stopped);
+        const allocation = (await secondHistory(stopped)).rows.get(original.attempt);
+        assert(first.position > (allocation?.recovery?.position ?? 0));
+        assert.equal(allocation?.slots, 1);
+      }
     } finally { await recovered.f.close(); }
   }
 }
