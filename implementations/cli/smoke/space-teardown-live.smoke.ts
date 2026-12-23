@@ -826,9 +826,9 @@ try {
       statusShown.stdout.includes("not on the broker · the space was deleted under its running stack") && /cotal down --yes +Stop the stack its space was deleted under/.test(next[0] ?? "") && /cotal up +Then start it again; up creates the space's streams, empty/.test(next[1] ?? ""), shown(statusShown));
     const message = `the streams of ${space} are not on its broker while its stack runs, so the space was deleted under it; nothing can be read or stored until they are created again`;
     const remedy = `stop the stack with \`cotal down --yes\` in ${root}, then run \`cotal up\` there to create them again, empty`;
-    const [readGone, sendGone] = [cli(root, "history", "general", "--json"), cli(root, "send", "-c", "general", "after the delete", "--json")];
-    check("history and send refuse TARGET_UNAVAILABLE naming the deletion and down --yes, then up, where they read 0 messages and exited 3",
-      [readGone, sendGone].every((r) => r.status === 2 && r.env?.error?.code === "TARGET_UNAVAILABLE" && r.env.error.message === message && r.env.error.remedy === remedy), { history: shown(readGone), send: shown(sendGone) });
+    const goneReads = [["history", "general"], ["who"], ["send", "-c", "general", "after the delete"]].map((args) => cli(root, ...args, "--json"));
+    check("history, who and send refuse TARGET_UNAVAILABLE naming the deletion and down --yes, then up, where they read 0 messages and an empty roster and exited 3",
+      goneReads.every((r) => r.status === 2 && r.env?.error?.code === "TARGET_UNAVAILABLE" && r.env.error.message === message && r.env.error.remedy === remedy), goneReads.map(shown));
     const runsGone = cli(root, "run", "ps");
     check("run ps refuses TARGET_UNAVAILABLE naming the same cause, not the contract-store read", runsGone.status === 2 && runsGone.stderr.includes(`the streams of ${space} are not on its broker`) && !runsGone.stderr.includes("contract-store"), shown(runsGone));
     const stopped = cli(root, "down", "--yes", "--json");
