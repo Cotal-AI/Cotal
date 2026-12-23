@@ -123,10 +123,11 @@ const DAEMON_MODULES = ["/manager/dist/manager.js", "/manager/dist/runtime/index
 check("control: the build holds every daemon module a repeated command must not load", DAEMON_MODULES.every((tail) => existsSync(join(import.meta.dirname, "..", "..", "implementations", tail))),
   DAEMON_MODULES.filter((tail) => !existsSync(join(import.meta.dirname, "..", "..", "implementations", tail))));
 const repeatedAbsent = [...CLI_SURFACE.filter((tail) => !tail.endsWith("/service-presets.js")), ...Object.values(SURFACES).filter((tail) => tail !== SURFACES.unit), ...DAEMON_MODULES];
-for (const word of ["who", "ps", "send", "history", "h", "whoami", "stop", "input"]) {
+const aliases: Record<string, string> = { h: "history", s: "status" };
+for (const word of ["who", "ps", "send", "history", "h", "whoami", "stop", "input", "status", "s"]) {
   const r = loads(word);
   check(`${word} resolves its own command with the auth provider, without the command surface or a module that runs a daemon`,
-    r.status !== 0 && r.stderr.includes("Unknown option '--not-an-option'") && r.stderr.includes(`cotal ${word === "h" ? "history" : word}`)
+    r.status !== 0 && r.stderr.includes("Unknown option '--not-an-option'") && r.stderr.includes(`cotal ${aliases[word] ?? word}`)
       && ["/cli/dist/repeated.js", "/auth/dist/provider.js"].every((tail) => has(r.loaded, tail)) && !repeatedAbsent.some((tail) => has(r.loaded, tail))
       && r.loaded.length < whole.loaded.length,
     { status: r.status, stderr: r.stderr.slice(0, 300), loaded: r.loaded.length, whole: whole.loaded.length, extra: repeatedAbsent.filter((tail) => has(r.loaded, tail)) });

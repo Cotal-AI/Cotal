@@ -71,7 +71,7 @@ registry.provide({ provides: commands("run", "r"), load: async () => {
 // The commands an agent or a script repeats. Each reads or writes one space through the auth
 // provider. Its refusals say which daemons the space has, so it also needs the process rows of all
 // three daemon packages, which import the module that runs a daemon only when it runs.
-const repeated = ["who", "ps", "send", "history", "h", "whoami", "stop", "input"];
+const repeated = ["who", "ps", "send", "history", "h", "whoami", "stop", "input", "status", "s"];
 registry.provide({ provides: commands(...repeated), load: async () => {
   await import("@cotal-ai/cli/repeated");
   await import("@cotal-ai/manager/service-adapter");
@@ -149,7 +149,7 @@ async function noteBackgroundService(showWorkflow: boolean): Promise<void> {
     const { cachedDaemonStatus } = await import("./daemon/client.js");
     const { daemonPaths } = await import("./daemon/endpoint.js");
     const { applicationsHiddenByReport, serviceHiddenCommand } = await import("./daemon/service-hidden.js");
-    const { listIdpAccounts } = await import("@cotal-ai/auth");
+    const { listIdpAccounts } = await import("@cotal-ai/auth/provider");
     const { homeCotalDir, isWorkflowUpdateWait } = await import("@cotal-ai/workspace");
     const paths = daemonPaths();
     const status = showWorkflow ? await cachedDaemonStatus({ paths }) : undefined;

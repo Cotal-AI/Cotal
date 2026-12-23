@@ -2,6 +2,7 @@ import type { Command } from "@cotal-ai/core";
 import { inputArguments, inputFlags, input, managedAgentComplete, ps, psFlags, stop, stopFlags, validateStopArguments } from "./commands/agents.js";
 import { history, historyComplete, historyFlags, historySubcommands, validateHistoryArguments } from "./commands/history.js";
 import { send, sendArguments, sendComplete, sendFlags } from "./commands/send.js";
+import { status, statusFlags, validateStatusArguments } from "./commands/status.js";
 import { who, whoFlags } from "./commands/who.js";
 import { whoami, whoamiFlags } from "./commands/whoami.js";
 
@@ -112,4 +113,20 @@ export const whoamiCommand: Command = {
   examples: [{ command: "cotal whoami", note: "see who this CLI acts as and what it may do" }, { command: "cotal whoami --creds <file>", note: "read what a credential file allows" }],
   reads: true,
   run: whoami,
+};
+
+export const statusCommand: Command = {
+  kind: "command",
+  name: "status",
+  aliases: ["s"],
+  group: "Mesh",
+  summary: "read-only status of this machine, its processes, the recorded meshes and the selected mesh",
+  usage: "cotal status [<agent>] [--json|--plain] [--space <s>] | status [--all] [--verbose] | status <agent> [--on <manager-instance>] | status --components",
+  positionals: "[<agent>]",
+  flags: statusFlags,
+  validate: validateStatusArguments,
+  outputs: ["json", "plain"],
+  examples: [{ command: "cotal status", note: "see this machine and the selected space" }, { command: "cotal status <agent>", note: "check one agent" }, { command: "cotal status --all", note: "check every recorded space" }],
+  reads: true,
+  run: status,
 };

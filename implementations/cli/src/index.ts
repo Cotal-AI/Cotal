@@ -43,7 +43,6 @@ import { ext, extFlags, validateExtArguments } from "./commands/ext.js";
 import { help, helpFlags, version, versionFlags } from "./commands/help.js";
 import { topology } from "./commands/topology.js";
 import { team, teamComplete, teamFlags, validateTeamArguments } from "./commands/team.js";
-import { status, statusFlags, validateStatusArguments } from "./commands/status.js";
 import { doctor, doctorFlags, validateDoctorArguments } from "./commands/doctor.js";
 import { endpoints, endpointsFlags } from "./commands/endpoints.js";
 import { endpoint, endpointFlags, validateEndpointReferenceArguments } from "./commands/endpoint.js";
@@ -52,7 +51,7 @@ import { backup, backupComplete, backupFlags, validateBackupArguments } from "./
 import { update, updateFlags, validateUpdateArguments } from "./commands/update.js";
 import { service, serviceComplete, serviceFlags, validateServiceArguments } from "./commands/service-registry.js";
 import { sync, syncFlags, validateSyncArguments } from "./commands/sync.js";
-import { historyCommand, inputCommand, psCommand, sendCommand, stopCommand, whoamiCommand, whoCommand } from "./repeated-commands.js";
+import { historyCommand, inputCommand, psCommand, sendCommand, statusCommand, stopCommand, whoamiCommand, whoCommand } from "./repeated-commands.js";
 
 /** The minimal mesh CLI: thin NATS clients (up/join/console), plus `spawn` — an agent launch
  *  (foreground or --detach) that reuses the connector's launch recipe. Self-registers on import;
@@ -441,21 +440,7 @@ const baseCommands: Command[] = [
     outputs: ["json", "plain"],
     run: sync,
   },
-  {
-    kind: "command",
-    name: "status",
-    aliases: ["s"],
-    group: "Mesh",
-    summary: "read-only status of this machine, its processes, the recorded meshes and the selected mesh",
-    usage: "cotal status [<agent>] [--json|--plain] [--space <s>] | status [--all] [--verbose] | status <agent> [--on <manager-instance>] | status --components",
-    positionals: "[<agent>]",
-    flags: statusFlags,
-    validate: validateStatusArguments,
-    outputs: ["json", "plain"],
-    examples: [{ command: "cotal status", note: "see this machine and the selected space" }, { command: "cotal status <agent>", note: "check one agent" }, { command: "cotal status --all", note: "check every recorded space" }],
-    reads: true,
-    run: status,
-  },
+  statusCommand,
   {
     kind: "command",
     name: "doctor",
