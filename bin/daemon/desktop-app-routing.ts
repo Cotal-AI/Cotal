@@ -8,7 +8,7 @@ import { installationOwner, installedDaemonIdentity, installedDaemonActivity, na
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { encode, type AgentAppApproval, type CancelResult, type DaemonResponse } from "./protocol.js";
 import { isCodexDeviceApproval } from "./agent-app-sign-in-elsewhere.js";
-import { withAppMutation } from "./agent-app-admission.js";
+import { APP_CHANGE_RUNNING, AppChangeRunning, withAppMutation } from "./agent-app-admission.js";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { runningAgentCount } from "./agent-app-maintenance.js";
 
@@ -131,6 +131,7 @@ function exchange(socket: Socket, req: AgentAppRequest, appVersion: string, prog
         if (!frame || frame.v !== DAEMON_PROTOCOL_VERSION || frame.id !== id) return lost();
         if (frame.ok === false) {
           if (!frame.error || typeof frame.error.code !== "string") return lost();
+          if (frame.error.code === "LIFECYCLE_BLOCKED" && frame.error.detail?.cause === APP_CHANGE_RUNNING) return finish(new AppChangeRunning());
           if (req.op === "agent-app-sign-in" && frame.error.code === "USAGE_INVALID" && frame.error.detail?.cause === "CANCELLED")
             return finish(new CommandFailure("refused", "USAGE_INVALID", SIGN_IN_CANCELLED, { native: { code: "CANCELLED" } }));
           if (req.op === "agent-app-sign-in" && frame.error.code === "OPERATION_FAILED" && frame.error.detail?.cause === "TIMED_OUT")

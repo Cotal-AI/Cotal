@@ -15,6 +15,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -31,7 +32,7 @@ import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
-import { withAppMutation } from "./agent-app-admission.js";
+import { repairLockHeld, withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups, planLogoutCleanupAccess } from "./logout-cleanup.js";
 import type { FileAccessTarget, PlannedFileAccess } from "./logout-entry-permissions.js";
@@ -118,6 +119,9 @@ export interface RepairOptions {
 export interface RepairHandover { readonly target: string; readonly until: number }
 export const HANDOVER_PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
 
+export const SERVICE_CHANGE_WORDS = "Another change to the background service is still running. Repair leaves the service alone until it finishes.";
+const SERVICE_CHANGE_WAIT_MS = 10_000;
+
 /** Whether Repair must leave the service alone: the app reported a hand-over to this version, its deadline has not
  *  come, and the service does not yet answer on that version. The deadline is the app's; no number is kept here. A
  *  missing or unusable deadline never holds Repair back. */
@@ -140,6 +144,8 @@ export interface RepairProbe {
   readonly statusUnknown: boolean;
   /** An installed update is handing the service over to this version; see `handoverPending`. */
   readonly handoverPending?: true;
+  /** Another process was still changing the service, so its record could not be read. */
+  readonly changeRunning?: true;
   readonly service:
     | { readonly kind: "none" }
     | { readonly kind: "this" }
@@ -187,11 +193,28 @@ export function probeFailure(error: unknown): RepairProbe | undefined {
   return code === "CONFLICT" || code === "TARGET_NOT_FOUND" ? { status: undefined, statusUnknown: true, service: { kind: "unverified" } } : undefined;
 }
 
+/** The record reads as unfinished while another process changes the service. Wait for that change and read again, so
+ *  only a record that fails twice with no change running is one Cotal can't verify. */
+async function readSettledProbe(opts: RepairOptions): Promise<RepairProbe> {
+  const deadline = performance.now() + SERVICE_CHANGE_WAIT_MS;
+  for (let first = true; ; first = false) {
+    try { return await readProbe(opts); }
+    catch (error) {
+      const failure = probeFailure(error);
+      if (!failure) throw error;
+      const changing = repairLockHeld(opts.paths);
+      while (repairLockHeld(opts.paths)) {
+        if (performance.now() >= deadline) return { ...failure, changeRunning: true };
+        await delay(250);
+      }
+      if ((!first && !changing) || performance.now() >= deadline) return failure;
+    }
+  }
+}
+
 /** Read this computer for planning. Changes nothing. */
 export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
-  let probe: RepairProbe;
-  try { probe = await readProbe(opts); }
-  catch (error) { const failure = probeFailure(error); if (!failure) throw error; probe = failure; }
+  const probe = await readSettledProbe(opts);
   const now = Date.now();
   const disk = opts.daemonHome === undefined ? readDesktopHandover(now) : undefined;
   return [opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now)) ? { ...probe, handoverPending: true } : probe;
@@ -496,8 +519,8 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
-  if (probe.handoverPending) {
-    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
+  if (probe.handoverPending || probe.changeRunning) {
+    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: probe.handoverPending ? HANDOVER_PENDING_WORDS : SERVICE_CHANGE_WORDS };
     return { digest: digestOf([waiting]), steps: [waiting] };
   }
   const { status } = probe;
@@ -526,7 +549,7 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
-  if (probe.handoverPending) return plan;
+  if (probe.handoverPending || probe.changeRunning) return plan;
   if (opts.repairSpace === undefined) {
     const home = opts.daemonHome ?? homeCotalDir();
     const pending = pendingLogoutCleanups(home);
@@ -636,6 +659,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
     probe = await probeRepair(opts);
   }
   if (handoverRefusal(probe)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${HANDOVER_PENDING_WORDS} Nothing was changed.`, { native: { code: "HANDOVER_PENDING" } });
+  if (probe.changeRunning) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${SERVICE_CHANGE_WORDS} Nothing was changed.`, { native: { code: "SERVICE_CHANGE_RUNNING" } });
   const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));

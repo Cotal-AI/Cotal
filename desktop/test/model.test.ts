@@ -239,6 +239,12 @@ test("expired credentials and pending approval refusals map to their recovery ac
     action: "refresh",
     label: "Check again",
   });
+  assert.deepEqual(refusalView("SERVICE_CHANGE_RUNNING"), {
+    title: "The background service is being changed",
+    description: "Another change to the background service is still running, so Repair changed nothing. Check again once it finishes.",
+    action: "refresh",
+    label: "Check again",
+  });
   assert.deepEqual(refusalView("NOT_RUNNING"), {
     title: "The background service is not running",
     description: "Start it again to continue.",

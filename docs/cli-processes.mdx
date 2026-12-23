@@ -792,6 +792,11 @@ this computer's agent host is left, and no account needs sign-in again. It chang
 prints a plan digest. `cotal daemon repair --apply <digest>` runs that plan and nothing else, and refuses
 `CONFLICT` with cause `PLAN_CHANGED` when the computer changed since it was printed.
 
+While another Cotal process is changing the background service, its record can't be read. Repair waits up to
+10 seconds for that change, then reads again. If the change is still running, the plan is one line that says so,
+and `--apply` refuses `LIFECYCLE_BLOCKED` with cause `SERVICE_CHANGE_RUNNING`. Only a record that can't be read with
+no change running is reported as one Cotal can't verify.
+
 Five kinds of step ask first, and `--apply` refuses `LIFECYCLE_BLOCKED` with cause
 `CONSENT_REQUIRED` until they are approved: `takeover` (moving the service from another
 installation), `start-stopped` (starting a service that is not running, which the person may have
