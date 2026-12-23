@@ -191,7 +191,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
         space: ctx.space, objects: set.objects, kv: set.sweepKv, locks,
         fence: (what: string) => scope.fence.check(scope.generation, what),
         emit: (event) => ctx.log(`${event.event} ${JSON.stringify(event)}`),
-        ...directSweepFor(set, direct, locks, (what: string) => scope.fence.check(scope.generation, what), ctx.log),
+        ...directSweepFor(set, direct, (what: string) => scope.fence.check(scope.generation, what), ctx.log),
       };
     },
   });

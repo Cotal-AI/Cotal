@@ -23,7 +23,7 @@
  *
  * Every removal waits a bounded time for the store, and none keeps the others from their turn ({@link Removals}).
  * A digest that a request holds when its turn comes is left to a later sweep, because that request may wait for the
- * store for any time.
+ * store for any time. So is one whose lapsed reservation the common passes had to leave.
  */
 import type { ArtifactStoreGuard } from "@cotal-ai/core";
 import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
@@ -47,7 +47,7 @@ export interface DirectSweepDeps {
   /** Sweeper-connection handles: scans and observed-revision deletes. */
   kv: IndexSet;
   charges: DirectCharges;
-  locks: DigestLocks;
+  locks: Pick<DigestLocks, "ifFree">;
   fence: (what: string) => void;
   now: number;
   log: (line: string) => void;
@@ -165,10 +165,11 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
   const pointers = new Removals(deps, "kept", await liveRows<PointerRow>(deps.kv.possess, DIRECT_POINTER_FILTER), (p) => p.key);
   for (const p of pointers.items) {
     const digest = directPointerDigest(p.key);
-    if (digest === undefined) continue;
-    if (p.value.state === "claiming" && !(await deps.locks.ifFree(digest, () => resolveClaim(deps, digest)))) continue;
-    if (p.value.state === "claiming" || p.value.state === "deleting")
-      if (await deps.locks.ifFree(digest, () => finishRemoval(deps, digest, (remove) => pointers.ask(p, remove)))) report.removalsFinished++;
+    if (digest === undefined || (p.value.state !== "claiming" && p.value.state !== "deleting")) continue;
+    await deps.locks.ifFree(digest, async () => {
+      if (p.value.state === "claiming" && !(await resolveClaim(deps, digest))) return;
+      if (await finishRemoval(deps, digest, (remove) => pointers.ask(p, remove))) report.removalsFinished++;
+    });
   }
 
   // 1. Reconcile uploads.
@@ -204,11 +205,11 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
     const digest = directPointerDigest(p.key);
     // Nothing is claimed that this sweep would not go on to remove: a claimed file takes no new upload.
     if (digest === undefined || p.value.state !== "kept" || pointers.over(p)) continue;
-    const claimed = await deps.locks.ifFree(digest, () => claimIfUnheld(deps, digest));
-    if (claimed) {
+    await deps.locks.ifFree(digest, async () => {
+      if (!(await claimIfUnheld(deps, digest))) return;
       report.claimed++;
-      if (await deps.locks.ifFree(digest, () => finishRemoval(deps, digest, (remove) => pointers.ask(p, remove)))) report.removalsFinished++;
-    }
+      if (await finishRemoval(deps, digest, (remove) => pointers.ask(p, remove))) report.removalsFinished++;
+    });
   }
 
   // 3. Stale-epoch rows, and pending markers whose upload ended (a best-effort unmark that failed).

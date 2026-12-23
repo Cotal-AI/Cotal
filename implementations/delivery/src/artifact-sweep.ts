@@ -3,7 +3,9 @@
  * holder only, every pass under the per-digest lock the request path also takes, and re-checks the serve
  * fence before every write. Each step is a delete keyed by digest, so a crash between any two is
  * finished by the next pass. Passes 1 and 2 leave a digest that a request holds to the next sweep: on a store
- * that takes bytes directly, that request may wait for the store for any time.
+ * that takes bytes directly, that request may wait for the store for any time. Where pass 1 left a lapsed
+ * reservation, a direct store's own passes leave the digest too, or they would delete the rows that its audit
+ * event is judged by.
  *
  *  1. A reservation past its deadline is deleted. It emits `artifact.unconfirmed-commit` only when that
  *     principal's possession row carries the same `reservationId` (S20) and no attachment or share was
@@ -53,8 +55,8 @@ export interface SweepDeps {
   /** Throws when the serving generation this sweep runs under has ended. Called immediately before
    *  every write (E18). */
   fence: (what: string) => void;
-  /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4. */
-  direct?: (now: number) => Promise<DirectSweepReport>;
+  /** On a direct store, its passes (`artifact-direct-sweep.ts`), run in place of passes 3 and 4 with the locks given. */
+  direct?: (now: number, locks: Pick<DigestLocks, "ifFree">) => Promise<DirectSweepReport>;
   /** One audit event for a lapsed reservation. */
   emit: (event: { event: typeof UNCONFIRMED_COMMIT_EVENT | typeof UNDECIDED_COMMIT_EVENT; digest: string; principal: string; lifecycleUid: string }) => void;
   now?: () => number;
@@ -88,10 +90,13 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   // Pass 1: lapsed reservations.
   const lapsed = (await deps.kv.reserve.live()).filter((e) => e.json<ReservationRow>().deadline <= now);
   const attachments = lapsed.length === 0 ? undefined : await attachmentsByDigest(deps.kv.attach);
+  const unsettled = new Set<string>();
   for (const e of lapsed) {
     const k = splitPrincipalKey(e.key);
     if (k === undefined) continue;
+    let reached = false;
     await deps.locks.ifFree(k.digest, async () => {
+      reached = true;
       const cur = await deps.kv.reserve.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<ReservationRow>();
@@ -112,6 +117,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       deps.emit({ event: unconfirmed ? UNCONFIRMED_COMMIT_EVENT : UNDECIDED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
       if (unconfirmed) report.unconfirmedCommits++;
     });
+    if (!reached) unsettled.add(k.digest);
   }
 
   // Pass 2: lapse attachments, and delete old tombstones.
@@ -145,7 +151,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
 
   // A direct store reclaims through its own passes, claim first.
   if (deps.direct !== undefined) {
-    report.direct = await deps.direct(now);
+    report.direct = await deps.direct(now, { ifFree: async (digest, work) => (unsettled.has(digest) ? undefined : deps.locks.ifFree(digest, work)) });
     return report;
   }
 

@@ -55,14 +55,14 @@ import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DirectCharges } from "../src/artifact-direct-charges.js";
 import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
-import { sweepOnce } from "../src/artifact-sweep.js";
+import { sweepOnce, UNCONFIRMED_COMMIT_EVENT } from "../src/artifact-sweep.js";
 import { currentGeneration, directPutCommit, type DirectDeps, type DirectHoldPoint } from "../src/artifact-direct.js";
 import { attachmentIndexKey, attachmentKey, directGenerationKey, directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
 import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 57;
+const EXPECTED_CELLS = 58;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -996,7 +996,7 @@ try {
     await asked;
     const from = Date.now();
     const outcome = await Promise.race([
-      sweepOnce({ space, objects, kv: sweepKv, locks, fence: () => {}, emit: () => {}, now, direct: () => dsweep({ locks }) }).then(() => "ok", (e: Error) => e.message),
+      sweepOnce({ space, objects, kv: sweepKv, locks, fence: () => {}, emit: () => {}, now, direct: (_now, given) => dsweep({ locks: given }) }).then(() => "ok", (e: Error) => e.message),
       new Promise<string>((r) => setTimeout(() => r("the sweep still waits"), 20_000)),
     ]);
     const during = { outcome, ms: Date.now() - from, ended: (await row(ended.uploadId))?.left, free: (await row(free.uploadId))?.left, other: await pointer(sha(other)) };
@@ -1007,6 +1007,26 @@ try {
     check("a commit that the store keeps waiting holds up its own file only: the sweep passes that file by and does the rest, and a sweep after the commit clears it",
       outcome === "ok" && during.ended === true && during.free === undefined && during.other === undefined && receipt.digest === d && (await row(ended.uploadId))?.left === undefined
         && (await pointer(d))?.state === "kept" && charges.countOf(nora) === 0, { during, receipt, after: charges.countOf(nora) });
+  }
+
+  // ---- a request that holds a digest only while a sweep looks for lapsed reservations ----
+  {
+    const omar = who("omar", "o"), bytes = randomBytes(2718), d = sha(bytes);
+    await putAll(omar, bytes);
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    const events: string[] = [];
+    const sweep = (locks: DigestLocks, before = async () => {}) => sweepOnce({ space, objects, kv: sweepKv, locks, fence: () => {}, emit: (e) => { if (e.digest === d) events.push(e.event); }, now,
+      direct: async (_now, given) => { await before(); return dsweep({ locks: given }); } });
+    const locks = new DigestLocks();
+    let release!: () => void;
+    const held = locks.run(d, () => new Promise<void>((r) => { release = r; }));
+    await sweep(locks, async () => { release(); await held; });
+    const rows = await callerRows(d, omar);
+    const passedBy = { events: [...events], state: (await pointer(d))?.state, reservation: rows.reservation.value !== undefined, possession: rows.possession.value !== undefined };
+    await sweep(locks);
+    check("a request that holds a file only while a sweep looks for lapsed reservations costs no audit event: that sweep leaves the file and its rows, and the next gives the event once and removes them",
+      passedBy.events.length === 0 && passedBy.state === "kept" && passedBy.reservation && passedBy.possession
+        && JSON.stringify(events) === JSON.stringify([UNCONFIRMED_COMMIT_EVENT]) && (await pointer(d)) === undefined, { passedBy, events, after: (await pointer(d))?.state });
   }
 
   // ---- spent stage keys and stray copies whose removals fail, while new ones keep coming ----
@@ -1096,14 +1116,14 @@ try {
     const setLike = { objects, sweepKv: kv, directIndex: dindex };
     const origProve = ref.prove.bind(ref);
     (ref as unknown as { prove: typeof origProve }).prove = async () => { throw new Error("the store refused"); };
-    const hook = directSweepFor(setLike, state, new DigestLocks(), () => {}, () => {});
-    await hook.direct!(clock);
-    await hook.direct!(clock + 25 * 60 * 60 * 1000);
+    const hook = directSweepFor(setLike, state, () => {}, () => {});
+    await hook.direct!(clock, new DigestLocks());
+    await hook.direct!(clock + 25 * 60 * 60 * 1000, new DigestLocks());
     const failedNow = state.proofFailedFor === ref.configId;
     // What serveState reports for this bound set, through the function it uses.
     const reportedFailed = proofFailedOf(referenceDirectStore, objects, state);
     (ref as unknown as { prove: typeof origProve }).prove = origProve;
-    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000);
+    await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000, new DigestLocks());
     const reportedCleared = proofFailedOf(referenceDirectStore, objects, state);
     check("a failed daily proof refuses new links for that store, and serveState reports proofFailed true; the next passing proof clears both",
       failedNow && state.proofFailedFor === undefined && reportedFailed.proofFailed === true && reportedCleared.proofFailed === false,

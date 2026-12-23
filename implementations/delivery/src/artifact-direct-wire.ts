@@ -8,10 +8,10 @@ import { DirectCharges } from "./artifact-direct-charges.js";
 import { DirectIndex, type GenerationRow, type UploadRow } from "./artifact-direct-index.js";
 import { isDirect, type DirectObjects } from "./artifact-direct-objects.js";
 import { directSweep } from "./artifact-direct-sweep.js";
+import type { SweepDeps } from "./artifact-sweep.js";
 import type { IndexSet } from "./artifact-index-rows.js";
 import { DIRECT_UPLOAD_FILTER, directUploadId } from "./artifact-keys.js";
 import { ownedGeneration, type DirectDeps } from "./artifact-direct.js";
-import type { DigestLocks } from "./artifact-verbs.js";
 
 /** Lives as long as the endpoint. */
 export interface DirectState {
@@ -78,12 +78,12 @@ export function directDepsOf(set: SetLike | undefined, state: DirectState): Dire
 }
 
 /** The sweep's `direct` hook for the installed set, plus the daily proof. Empty for other stores. */
-export function directSweepFor(set: SetLike, state: DirectState, locks: DigestLocks, fence: (what: string) => void, log: (line: string) => void): { direct?: (now: number) => Promise<import("./artifact-direct-sweep.js").DirectSweepReport> } {
+export function directSweepFor(set: SetLike, state: DirectState, fence: (what: string) => void, log: (line: string) => void): Pick<SweepDeps, "direct"> {
   if (!isDirect(set.objects) || set.directIndex === undefined || state.charges === undefined) return {};
   const objects = set.objects;
   const index = set.directIndex, charges = state.charges;
   return {
-    direct: async (now) => {
+    direct: async (now, locks) => {
       await dailyProof(objects, state, fence, log, now);
       return directSweep({ objects, index, kv: set.sweepKv, charges, locks, fence, now, log });
     },
