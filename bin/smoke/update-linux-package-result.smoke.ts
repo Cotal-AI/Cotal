@@ -45,8 +45,8 @@
  *      two parts whose second makes it other bytes are broken;
  *  R14 the result of an installed run whose pointer is broken or unreadable, and of a run refused unresolved: each stays as it
  *      was (unknown exit 3, or refused exit 2) and names how an administrator installs, by the setting: `cotal update --self` with
- *      automatic installs off, the administrator unit with systemctl otherwise. A broken pointer with automatic installs on says
- *      the window's paused sentence; otherwise, and an unreadable pointer always, the unconfirmed sentence. Controls in the
+ *      automatic installs off, the administrator unit with systemctl otherwise. An installed run with either a broken or an
+ *      unreadable pointer says the unconfirmed sentence. Controls in the
  *      cell: a pointer naming the run is installed with no remedy, an absent one is unconfirmed with no remedy, and a check that
  *      found a newer version is unchanged by a broken pointer;
  *  R15 a run file read through the same bounded read as the pointer (`update-linux-pointer.ts` readText): a valid ended run given
@@ -104,7 +104,6 @@ interface ReadingModule {
   readonly LINUX_UPDATE_FAILURE_SENTENCES: Readonly<Record<string, string | null>>;
   readonly LINUX_UPDATE_REFUSAL_SENTENCES: Readonly<Record<string, string>>;
   readonly LINUX_UPDATE_REFUSAL_REMEDIES: Readonly<Record<string, string>>;
-  readonly LINUX_UPDATE_PAUSED?: string;
 }
 type Unit = { readonly activeState?: string; readonly invocationId?: string; readonly readFailed?: boolean };
 interface PackageModule {
@@ -140,7 +139,7 @@ const names = {
   r11: "the pick reads the flag three ways: present is the administrator unit, absent the plain install, unreadable no unit",
   r12: "an installed run whose last-installed pointer names another run is unconfirmed, never installed",
   r13: "the last-installed pointer reads as naming its run, absent, broken (link, oversize, bad bytes, socket) or unreadable (a failed read)",
-  r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs, in the window's words",
+  r14: "a broken or unreadable pointer, and a refusal while paused, name how an administrator installs",
   r15: "a run file read through the pointer's bounded read, in parts or whole, gives its whole text, and none past 4096 bytes or on a failed read",
   runResult: "interrupted updater runs give the shared exit and sentence",
   r16: "a joined check whose invocation is recorded as an install stays unconfirmed, and without a record says it could not check",
@@ -429,10 +428,9 @@ try {
     };
     const off = "an administrator can install the update with `cotal update --self`";
     const unit = "an administrator can install the update with `systemctl start cotal-package-update@admin-install.service`";
-    const paused = "Automatic updates are paused because Cotal couldn\u2019t confirm whether the last update finished. An administrator can install the update to continue.";
     type Want = { readonly exit: number; readonly message: string; readonly remedy?: string };
     const rows: readonly [string, Record<string, unknown>, Pointers, Want][] = [
-      ["broken_on", installed, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 3, message: paused, remedy: unit }],
+      ["broken_on", installed, { lastInstalled: readAs("broken"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
       ["broken_off", installed, { lastInstalled: readAs("broken"), policy: "off" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: off }],
       ["broken_unknown", installed, { lastInstalled: readAs("broken"), policy: "unknown" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
       ["unreadable_on", installed, { lastInstalled: readAs("unreadable"), policy: "on" }, { exit: 3, message: fixture.sentences.unconfirmed!, remedy: unit }],
@@ -448,7 +446,7 @@ try {
       return got === undefined || exitCode(got.outcome, got.code) !== want.exit || got.message !== want.message || got.remedy !== want.remedy;
     });
     console.log(`  COUNT pointer_results rows=${rows.length} wrong=${wrong.length}${wrong.map(([label]) => ` ${label}`).join("")}`);
-    cell(names.r14, reading !== undefined && rows.length === 10 && wrong.length === 0 && reading.LINUX_UPDATE_PAUSED === paused);
+    cell(names.r14, reading !== undefined && rows.length === 10 && wrong.length === 0);
   }
 
   {
