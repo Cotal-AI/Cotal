@@ -65,8 +65,9 @@ export function assertArtifactIndexStoreConfig(config: StreamConfig, bucket: str
 }
 
 /** Create the three index buckets, or verify existing ones, and let their deletion markers expire. Idempotent; drift
- *  fails loud, and nothing is written to a bucket that has drifted. */
-export async function ensureArtifactIndexStores(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<void> {
+ *  fails loud, and nothing is written to a bucket that has drifted. The credential needs `STREAM.UPDATE` on the three
+ *  streams. `changed` is told of each bucket that existed and was updated. */
+export async function ensureArtifactIndexStores(jsm: JetStreamManager, kvm: Kvm, space: string, changed?: (stream: string) => void): Promise<void> {
   for (const bucket of artifactIndexBuckets(space)) {
     const definition = artifactIndexStoreDefinition(bucket);
     const found = await readStream(jsm, `KV_${bucket}`);
@@ -79,13 +80,15 @@ export async function ensureArtifactIndexStores(jsm: JetStreamManager, kvm: Kvm,
     const after = (await jsm.streams.info(`KV_${bucket}`)).config;
     assertArtifactIndexStoreConfig(after, bucket);
     if (after.allow_msg_ttl !== true) throw new Error(`artifact index store KV_${bucket} did not take allow_msg_ttl, so its deletion markers would stay for good`);
+    if (found !== undefined) changed?.(`KV_${bucket}`);
   }
 }
 
 /** The running-space upgrade path: `cotal up` on a space that is already running never reaches
- *  setup, so a space created before these stores existed gets them here. Returns the backing
- *  streams it created, so the caller can say so; a store that already exists is only verified. */
-export async function reconcileArtifactIndexStores(opts: { servers: string; space: string; creds?: string }): Promise<string[]> {
+ *  setup, so a space created before these stores existed gets them here. A store that already exists is
+ *  verified, and updated when its deletion markers cannot expire yet. Returns the backing streams it
+ *  created and tells `changed` of the ones it updated, so the caller can say so. */
+export async function reconcileArtifactIndexStores(opts: { servers: string; space: string; creds?: string; changed?: (stream: string) => void }): Promise<string[]> {
   const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ creds: opts.creds, tls: false }) });
   try {
     const jsm = await jetstreamManager(nc);
@@ -93,7 +96,7 @@ export async function reconcileArtifactIndexStores(opts: { servers: string; spac
     for (const stream of artifactIndexStreamNames(opts.space)) {
       try { await jsm.streams.info(stream); } catch (e) { if (!isStreamNotFound(e)) throw e; created.push(stream); }
     }
-    await ensureArtifactIndexStores(jsm, new Kvm(nc), opts.space);
+    await ensureArtifactIndexStores(jsm, new Kvm(nc), opts.space, opts.changed);
     return created;
   } finally {
     await drainAndClose(nc);
