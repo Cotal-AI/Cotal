@@ -31,6 +31,7 @@ const {
 const { connect } = await import("@nats-io/transport-node");
 const { jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 const { Manager } = await import("../src/manager.js");
+const { TurnRelay } = await import("../src/turn-relay.js");
 const { EpfSettleWatcher, MeshHandler, resolveCheckpoint, startRun } = await import("@cotal-ai/runtime");
 const { launchEnv } = await import("@cotal-ai/connector-core");
 
@@ -45,6 +46,14 @@ const SPACE = "answeredaskobservation";
 const CALLER: EpCaller = { owner: DEV_OWNER, actor: "answered_ask_observer", uid: "o".repeat(26) };
 const ASK_DEADLINE = "20s";
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+let settleCalls = 0;
+let settleMatched: boolean | undefined;
+const settleAnsweredAsk = TurnRelay.prototype.settleAnsweredAsk;
+TurnRelay.prototype.settleAnsweredAsk = async function (...args): Promise<boolean> {
+  settleCalls += 1;
+  settleMatched = await settleAnsweredAsk.apply(this, args);
+  return settleMatched;
+};
 
 async function waitUntil<T>(read: () => Promise<T | undefined>, timeoutMs: number, label: string): Promise<T> {
   const until = Date.now() + timeoutMs;
@@ -156,6 +165,7 @@ async function observe(): Promise<void> {
   });
   const answerAcceptedAt = Date.now();
   console.log(`answer accepted: ${new Date(answerAcceptedAt).toISOString()}`);
+  console.log(`manager settle point: entered=${settleCalls > 0} matched=${settleMatched ?? "not-entered"}`);
 
   const next = await waitUntil(async () => (await journalEntries(js, jsm, runId))
     .find((entry) => entry.kind === "turn" && entry.state === "pending" && typeof entry.external?.goalId === "string"),
