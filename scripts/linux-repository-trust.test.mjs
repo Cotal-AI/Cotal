@@ -52,6 +52,8 @@ test('a scheduled refresh that is not active fails while any repository setting 
   const run = (scheduled, active, present) => runStep(gate, { SCHEDULED: String(scheduled), ACTIVE: String(active), ...flags(present) });
   const idle = run(true, false, () => false);
   assert.deepEqual([idle.status, idle.output], [0, 'refresh=false\n'], 'nothing configured and not active: a quiet skip');
+  const early = run(true, false, i => NAMES[i] === 'SIGNING_SUBKEY');
+  assert.deepEqual([early.status, early.output], [0, 'refresh=false\n'], 'the signing secret alone configures no repository');
   for (const present of [() => true, i => i === 0]) {
     const r = run(true, false, present);
     assert.equal(r.status, 1, 'settings exist but the schedule is not active');
@@ -60,14 +62,19 @@ test('a scheduled refresh that is not active fails while any repository setting 
   }
 });
 
-test('an active refresh with no repository setting fails', { skip: !posix }, () => {
+test('an active refresh fails with no repository variable, and without the signing secret', { skip: !posix }, () => {
   const gate = refresh.jobs['repository-refresh'].steps.find(step => step.id === 'gate');
   for (const scheduled of [true, false]) {
-    const r = runStep(gate, { SCHEDULED: String(scheduled), ACTIVE: 'true', ...flags(() => false) });
-    assert.equal(r.status, 1, `scheduled=${scheduled}`);
-    assert.match(r.stdout, /::error::/);
-    assert.equal(r.output, '');
+    for (const present of [() => false, i => NAMES[i] === 'SIGNING_SUBKEY']) {
+      const r = runStep(gate, { SCHEDULED: String(scheduled), ACTIVE: 'true', ...flags(present) });
+      assert.equal(r.status, 1, `scheduled=${scheduled}`);
+      assert.match(r.stdout, /::error::/);
+      assert.equal(r.output, '');
+    }
   }
+  const unsigned = runStep(gate, { SCHEDULED: 'true', ACTIVE: 'true', ...flags(i => NAMES[i] !== 'SIGNING_SUBKEY') });
+  assert.deepEqual([unsigned.status, unsigned.output], [1, ''], 'a refresh that could not sign stops');
+  assert.match(unsigned.stdout, /missing: COTAL_LINUX_REPOSITORY_SIGNING_SUBKEY$/m);
   const all = runStep(gate, { SCHEDULED: 'true', ACTIVE: 'true', ...flags(() => true) });
   assert.deepEqual([all.status, all.output], [0, 'refresh=true\n'], 'control: fully configured and active');
   const undeployable = runStep(gate, { SCHEDULED: 'true', ACTIVE: 'true', ...flags(() => true, false) });

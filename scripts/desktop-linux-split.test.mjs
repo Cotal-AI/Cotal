@@ -293,6 +293,8 @@ test('the Linux repository is published only on a tag, after the stage job, by o
   };
   const none = gateRun(names.map(() => false));
   assert.deepEqual([none.status, none.output, none.stdout.trim().split('\n').length], [0, 'publish=false\n', 1], 'unconfigured: one line, then a skip');
+  const early = gateRun(names.map(name => name === 'SIGNING_SUBKEY'));
+  assert.deepEqual([early.status, early.output], [0, 'publish=false\n'], 'the signing secret alone configures no repository');
   const all = gateRun(names.map(() => true));
   assert.deepEqual([all.status, all.output], [0, 'publish=true\n']);
   const part = gateRun(names.map((_, i) => i !== 1 && i !== 3), false);
@@ -342,7 +344,7 @@ test('the refresh runs twice a week and on dispatch, by one writer, and an uncon
   assert.equal(gate.env.ACTIVE, "${{ vars.COTAL_LINUX_REPOSITORY_REFRESH == 'true' }}");
   assert.equal(gate.env.SCHEDULED, "${{ github.event_name == 'schedule' }}");
   // An inactive schedule skips only while nothing is configured; with settings it fails (linux-repository-trust.test.mjs runs both).
-  assert.match(gate.run, /^if \[\[ \$SCHEDULED == true && \$ACTIVE != true \]\]; then\n {2}if \(\( \$\{#missing\[@\]\} < 4 \)\); then\n[^\n]*::error::[^\n]*\n {4}exit 1\n {2}fi\n {2}echo '[^'\n]+'\n {2}echo 'refresh=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\n/m,
+  assert.match(gate.run, /^if \[\[ \$SCHEDULED == true && \$ACTIVE != true \]\]; then\n {2}if \(\( \$\{#missing\[@\]\} < 3 \)\); then\n[^\n]*::error::[^\n]*\n {4}exit 1\n {2}fi\n {2}echo '[^'\n]+'\n {2}echo 'refresh=false' >> "\$GITHUB_OUTPUT"\n {2}exit 0\nfi\n/m,
     'an inactive schedule with nothing configured prints one line and stops; with any setting it fails');
   const publishGate = workflow.jobs['repository-publish'].steps[0];
   const flags = env => Object.fromEntries(Object.entries(env).filter(([name]) => name.startsWith('HAS_')));
