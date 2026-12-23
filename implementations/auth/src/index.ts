@@ -224,7 +224,7 @@ export {
 } from "./delegated-user-intent.js";
 export type { EndpointDeregisterGranter } from "./endpoint-deregister.js";
 export { cotalAuthProvider, closeRemoteServiceRegistration } from "./provider.js"; // self-registers the "auth-provider" extension
-export { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "./service-registration-repair.js";
+export { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNAVAILABLE, SERVICE_REGISTRATION_UNCONFIRMED } from "./service-registration-repair.js";
 import "./service-adapter.js"; // self-registers the native auth service preset and child
 export { chooseAccount, chooseAccountChoice, type DaemonLogoutCoordinator } from "./commands.js";
 import "./commands.js"; // self-registers `login` / `logout` / `actor` / `auth-service` into the core Registry

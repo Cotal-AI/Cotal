@@ -476,6 +476,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     managers: managers.all(), account: account.status(),
   }), logoutCleanupProgress: true, ...serviceReconnectStatus(services), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).filter(row => hasCheckableServiceRegistration(row.space, machineHome)).map(row => ({ ...row,
     ...(services.status(row.space).registrationRepairUnconfirmed ? { unconfirmed: true as const } : {}),
+    ...(services.status(row.space).registrationRepairUnavailable ? { unavailable: true as const } : {}),
   })), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
     const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);

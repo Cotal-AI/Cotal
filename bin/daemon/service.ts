@@ -40,7 +40,7 @@ import {
   type EpServeGrant, type EpServeHandle, type SecretStore, type ServiceEndpointRenewal, type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
+import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNAVAILABLE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { codeSpan, FsSecretStore, findMesh, homeCotalDir, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { closeLostServiceRegistration, closedProposalReason, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
@@ -274,6 +274,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   const disconnecting = new Set<string>();
   const registering = new Map<string, AbortController>();
   const repairUnconfirmed = new Set<string>();
+  const repairUnavailable = new Set<string>();
   let closed = false;
 
   const result = (space: string): ServiceConnectionResult => {
@@ -284,6 +285,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       : state === "not-signed-in" ? l?.remedy : undefined;
     return { space, state, message: SENTENCE[state], ...(l?.instanceId ? { instanceId: l.instanceId } : {}),
       ...(repairUnconfirmed.has(space) ? { registrationRepairUnconfirmed: true as const } : {}),
+      ...(repairUnavailable.has(space) ? { registrationRepairUnavailable: true as const } : {}),
       ...(remedy !== undefined ? { remedy } : {}),
       ...((state === "ended" || state === "refused") && l?.reason ? { reason: l.reason } : {}) };
   };
@@ -395,6 +397,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     l.brokerUp = true;
     await readyOnce(l, space, witness, store, dir);
     const after = stateOf(l);
+    if (after === "connected") repairUnavailable.delete(space);
     if (after !== "connected" && after !== "ended") {
       // There is no surviving endpoint to reconnect a broker lost during startup's ready call.
       if (after === "connecting") l.state = "unavailable";
@@ -443,12 +446,18 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
           const repairState = serviceIdentityRepairState(space, home);
           if (!repairState)
             return { outcome: "refused", space, message: "The registration changed while Repair was running." };
+          if (repairUnavailable.has(space)) return { outcome: "unsupported-by-space", space, message: SERVICE_REGISTRATION_UNAVAILABLE };
           if (live.get(space)?.endpoint) {
             repairUnconfirmed.add(space);
             return { outcome: "refused", space, message: SERVICE_REGISTRATION_ACTIVE };
           }
           try { await closeLostServiceRegistration(space, home, abort.signal); }
           catch (error) {
+            if (error instanceof ServiceAuthorityTransportError && error.httpStatus === 404 && error.outcome === "not-executed") {
+              repairUnconfirmed.delete(space);
+              repairUnavailable.add(space);
+              return { outcome: "unsupported-by-space", space, message: SERVICE_REGISTRATION_UNAVAILABLE };
+            }
             repairUnconfirmed.add(space);
             return { outcome: "refused", space, message: error instanceof Error && error.message === SERVICE_REGISTRATION_ACTIVE ? SERVICE_REGISTRATION_ACTIVE : SERVICE_REGISTRATION_UNCONFIRMED };
           }
@@ -462,6 +471,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
         const prior = live.get(space);
         const fresh = again && prior?.state === "refused" && closedProposalReason(prior.reason);
         const r = await registerDaemon(space, home, abort.signal, observe, fresh);
+        if (r.outcome === "registered" || r.outcome === "pending" || r.outcome === "approval-required") repairUnavailable.delete(space);
         if (fresh && r.outcome !== "approval-required") return r;
         const current = live.get(space);
         // Registration alone cannot replace a live transport's state or revive ended authority.
@@ -500,7 +510,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
           if (l) { await teardown(l); live.delete(space); }
           unsavedIntent.delete(space);
           let removedRecords: string[];
-          try { removedRecords = removeServiceRecords(home, space); repairUnconfirmed.delete(space); }
+          try { removedRecords = removeServiceRecords(home, space); repairUnconfirmed.delete(space); repairUnavailable.delete(space); }
           catch (error) {
             observe?.(error, writeDirectory(error, dirname(daemonConnectIntentFile(space, home))));
             live.set(space, { abort: new AbortController(), state: "local-state-error", brokerUp: false, serving: new Set() });

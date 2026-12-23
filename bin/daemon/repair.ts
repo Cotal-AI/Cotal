@@ -19,7 +19,7 @@ import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
-import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
+import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNAVAILABLE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
@@ -509,7 +509,8 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), ...spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
-  for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
+  for (const { space, damaged, unavailable } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
+    if (unavailable) continue;
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
       ...(damaged ? { damagedServiceIdentity: true as const } : {}),
@@ -766,6 +767,7 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     if (result?.outcome === "registered" || result?.outcome === "pending") return "The space accepted the new registration request.";
     const reason = result?.message === SERVICE_REGISTRATION_ACTIVE ? "The old registration is still active, so nothing changed. Try again in a moment."
       : result?.message === SERVICE_REGISTRATION_UNCONFIRMED ? SERVICE_REGISTRATION_UNCONFIRMED
+        : result?.message === SERVICE_REGISTRATION_UNAVAILABLE ? SERVICE_REGISTRATION_UNAVAILABLE
         : "The space couldn't confirm the new registration request.";
     throw Object.assign(new Error(reason), { native: { code: "SERVICE_REGISTRATION_REPAIR" } });
   }

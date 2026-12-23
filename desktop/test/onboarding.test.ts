@@ -3616,6 +3616,22 @@ test("a space row with a saved refusal that asks for a registration repair keeps
   } finally { a.dom.window.close(); }
 });
 
+test("Home keeps a working space connected when its registration lookup is unavailable", async () => {
+  const account = { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] };
+  const a = await app({ installed: true, connected: true, account,
+    homeStatus: { state: "ready", version: "test", account, serviceIdentityRepair: [{ space: "team", unavailable: true }],
+      managers: [{ space: "team", state: "answering", instanceId: "instance", connectors: [{ state: "available" }] }] } });
+  try {
+    const row = a.doc.querySelector<HTMLElement>('#connected-spaces [data-space="team"]');
+    assert.ok(row);
+    assert.match(row.textContent ?? "", /Connected.*Working|Working.*Connected/);
+    assert.doesNotMatch(a.node("connection-description").textContent ?? "", /needs a repair|remove/i);
+    assert.doesNotMatch(row.textContent ?? "", /registration|Repair/);
+    assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), ["Remove"]);
+    assert.equal(a.doc.querySelector(".remove-confirmation"), null);
+  } finally { a.dom.window.close(); }
+});
+
 const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
 const reviewer = { id: "agent:team:reviewer-1", label: "reviewer in My team", kind: "agent" };
 

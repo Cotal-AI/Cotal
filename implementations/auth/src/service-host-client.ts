@@ -9,7 +9,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalJson, mkSecretDir, writeSecretFileCreateOnly, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
+import { canonicalJson, mkSecretDir, ServiceAuthorityTransportError, writeSecretFileCreateOnly, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
 import { CommandFailure, findMesh, homeCotalDir, probeLiveness } from "@cotal-ai/workspace";
 import { parseServiceHostResult, type ServiceCallerGrant, type ServiceHostInputs, type ServiceHostOperation, type ServiceHostResult } from "./service-host-contract.js";
 import { SERVICE_ENDPOINT_HOST_PATH } from "./service-endpoint-authority.js";
@@ -281,6 +281,9 @@ export async function postServiceEndpointHost(target: ServiceHostTarget, request
   });
   if (res.status >= 300 && res.status < 400) throw new Error(`the service endpoint host answered ${res.status} with a redirect - redirects are refused`);
   const body = (await res.json().catch(() => ({}))) as { error?: unknown };
+  if (res.status === 404 && request.operation === "proposal-read") {
+    throw new ServiceAuthorityTransportError("The registration lookup is not available at this space.", "not-executed", 404);
+  }
   if (!res.ok) throw new Error(`the service endpoint host refused: ${typeof body.error === "string" ? body.error : `HTTP ${res.status}`}`);
   return parseServiceHostResult(body);
 }

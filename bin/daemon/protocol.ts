@@ -211,7 +211,7 @@ export interface DaemonGenerationMeta {
 
 export interface DaemonStatus {
   readonly logoutCleanupProgress?: true;
-  readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
+  readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true; readonly unavailable?: true }[];
   readonly hostedHandoff?: true;
   /** This daemon serves the acknowledgement of a final result. */
   readonly acknowledgement?: 1;
@@ -362,6 +362,7 @@ export type ServiceConnectionState =
   | "connecting" | "connected" | "reconnect-not-saved" | "unavailable" | "ended" | "disconnected" | "local-state-error" | "credential-not-yet-valid" | "credential-expired";
 export interface ServiceConnectionResult {
   readonly registrationRepairUnconfirmed?: true;
+  readonly registrationRepairUnavailable?: true;
   readonly removedRecords?: readonly string[];
   readonly remedy?: string;
   readonly manager?: HostedManager;

@@ -10,6 +10,7 @@ import { requestDigestOf } from "./service-host-records.js";
 import { proposalIdOf, serviceHostOperationId } from "./service-host-kernel.js";
 
 export const SERVICE_REGISTRATION_UNCONFIRMED = "The space couldn't confirm the old registration is closed, so nothing changed.";
+export const SERVICE_REGISTRATION_UNAVAILABLE = "This space can't check this computer's old registration, so Repair can't renew it. Nothing changed.";
 export const SERVICE_REGISTRATION_ACTIVE = "The old registration is still active, so nothing changed.";
 
 export async function closeServiceRegistrationProposal(target: { base: string; idpUrl: string }, input: {

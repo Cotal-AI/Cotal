@@ -764,6 +764,7 @@ const idpUrl = `${idpOrigin}/api/auth`;
 // Count every request reaching each public face's authority route, through a counting relay.
 const hits: Array<{ space: string; method: string; path: string; operation?: string; status?: number; state?: string }> = [];
 let dropServiceCloseReply = false;
+let missingRegistrationCall: { space: string; operation: string } | undefined;
 /** C7: spaces whose authority door the relay drops, as an unreachable auth service. */
 const relayDown = new Set<string>();
 const changedAccount = new Map<string, string>();
@@ -799,6 +800,11 @@ async function relay(space: string, target: string): Promise<string> {
       operation: req.method === "POST" && (req.url === "/service-endpoint-authority" || req.url === "/service-endpoint-host") ? JSON.parse(Buffer.concat(chunks).toString()).request?.operation as string | undefined : undefined,
       status: undefined as number | undefined, state: undefined as string | undefined };
     hits.push(hit);
+    const operation = hit.path === "/service-endpoint-authority" && hit.method === "GET" ? "authority-info" : hit.operation;
+    if (missingRegistrationCall && space === missingRegistrationCall.space && operation === missingRegistrationCall.operation) {
+      hit.status = 404;
+      res.writeHead(404, { "content-type": "application/json" }); res.end("{}"); return;
+    }
     let up: Response;
     try { up = await fetch(`${target}${req.url}`, { method: req.method, headers: { "content-type": req.headers["content-type"] ?? "application/json" }, body: chunks.length ? Buffer.concat(chunks) : undefined, redirect: "manual" }); }
     catch { req.socket.destroy(); return; }
@@ -1373,7 +1379,37 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         const apply = () => desktop({ op: "repair-apply", space: ON, digest: plan.result.digest, consent: ["replace-service-registration"] });
         const lost = process.argv.includes("--service-identity-lost-reply");
         if (lost) dropServiceCloseReply = true;
+        const missing = process.argv.find(arg => arg.startsWith("--service-identity-missing="))?.split("=")[1];
+        if (missing) {
+          assert.ok(["authority-info", "status", "proposal-read", "register"].includes(missing));
+          missingRegistrationCall = { space: ON, operation: missing };
+        }
+        const repairStart = hits.length;
         const first = await apply();
+        if (missing) {
+          const failure = first.result?.steps[0]?.failed;
+          const calls = hits.slice(repairStart).filter(hit => hit.space === ON);
+          const refusals = calls.filter(hit => hit.status === 404);
+          assert.equal(refusals.length, 1);
+          assert.equal(refusals[0]!.operation ?? "authority-info", missing);
+          console.log(`  COUNT registration_http_404 operation=${missing} failure=${JSON.stringify(failure)}`);
+          if (missing === "register") {
+            assert.ok(calls.some(hit => hit.operation === "decide" && hit.status === 200 && hit.state === "refused"));
+            assert.notDeepEqual(readFileSync(request), original, "the replacement has a new request identity");
+            const status = resultOf(await ask(paths.socket, { op: "status" }));
+            assert.ok(!status.serviceIdentityRepair?.some((row: { space: string; unavailable?: true }) => row.space === ON && row.unavailable));
+            check("A replacement POST 404 does not claim that nothing changed", failure === "The space couldn't confirm the new registration request.", failure);
+            return;
+          }
+          assert.ok(!calls.some(hit => hit.operation === "decide" || hit.operation === "register"));
+          assert.ok(!first.result?.repaired && !existsSync(identity) && readFileSync(request).equals(original));
+          assert.equal(failure, "This space can't check this computer's old registration, so Repair can't renew it. Nothing changed.");
+          const status = resultOf(await ask(paths.socket, { op: "status" }));
+          assert.equal(status.serviceIdentityRepair?.find((row: { space: string }) => row.space === ON)?.unavailable, true);
+          const after = await desktop({ op: "repair-plan", space: ON });
+          check("A missing lookup preserves records and does not offer a second Repair", after.result?.steps.length === 0);
+          return;
+        }
         if (active || lost) {
           check("Repair preserves the old local records without confirmation", first.result?.repaired === false && !existsSync(identity) && readFileSync(request).equals(original), first.result);
           if (active) {

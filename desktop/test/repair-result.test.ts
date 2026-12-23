@@ -2,6 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { approvedAlready, consents, readPlan, readResult, resultScreen, type RepairPlanView, type RepairStepView } from "../src/repair.ts";
 
+test("an unavailable registration lookup explains the refusal without a button", () => {
+  const step = { step: "service-registration", outcome: "fix" as const, found: "The registration was lost", space: "team",
+    failed: "This space can't check this computer's old registration, so Repair can't renew it. Nothing changed." };
+  const { rows } = resultScreen({ steps: [step], remaining: [], repaired: false });
+  assert.equal(rows[0]?.text, `Repair couldn't finish. ${step.failed}`);
+  assert.equal(rows[0]?.action, undefined);
+});
+
 /** The screen after Repair: one line for what was fixed, then one row per step and space that still
  *  needs the person, each with its one button. Done steps and steps that needed no change aren't listed. */
 const stale = (space: string): RepairStepView => ({ step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space, found: `An old copy of this computer's agent host is still registered in ${space}.`, change: "Remove the old registration and start the agent host again." });
