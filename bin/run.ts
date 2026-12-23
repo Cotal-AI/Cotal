@@ -70,7 +70,7 @@ registry.provide({ provides: commands("run", "r"), load: async () => {
 
 // The commands an agent or a script repeats. Each reads or writes one space through the auth
 // provider. Its refusals say which daemons the space has, so it also needs the process rows of all
-// three daemon packages, which load without the daemons.
+// three daemon packages, which import the module that runs a daemon only when it runs.
 const repeated = ["who", "ps", "send", "history", "h", "whoami", "stop", "input"];
 registry.provide({ provides: commands(...repeated), load: async () => {
   await import("@cotal-ai/cli/repeated");

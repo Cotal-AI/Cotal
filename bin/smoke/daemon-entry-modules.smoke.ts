@@ -14,9 +14,9 @@
  * daemon word after any other flag is not the command word, so that run loads the whole CLI.
  *
  * The commands an agent or a script repeats (`who`, `ps`, `send` and others) load their own part of
- * the command package, the auth provider and the daemons' process rows, and no other command and no
- * daemon. The rows must be the same as the whole CLI's: a refusal names the daemons a space has from
- * them.
+ * the command package, the auth provider and the daemons' process rows. The rest of the command
+ * package and the modules that run the daemons and start terminals stay out. The rows must be the
+ * same as the whole CLI's: a refusal names the daemons a space has from them.
  *
  * Requires the binary built (`pnpm --filter cotal-ai... build`); `pnpm smoke:daemon-entry-modules`
  * builds first.
@@ -117,10 +117,15 @@ for (const word of ["run", "r"]) {
 
 // The repeated commands hold every process row and preset the whole CLI holds, and load no daemon.
 // The usage refusal itself loads the preset reader, so that module says nothing here.
-const repeatedAbsent = [...CLI_SURFACE.filter((tail) => !tail.endsWith("/service-presets.js")), ...Object.values(SURFACES).filter((tail) => tail !== SURFACES.unit)];
+// Each package's own entry point is not enough: the rows come from another entry point, which could
+// load the daemon on its own.
+const DAEMON_MODULES = ["/manager/dist/manager.js", "/manager/dist/runtime/index.js", "/delivery/dist/delivery.js", "/delivery/dist/feedback-intake.js", "/auth/dist/service-host.js", "/auth/dist/service.js", "/auth/dist/callout-host.js"];
+check("control: the build holds every daemon module a repeated command must not load", DAEMON_MODULES.every((tail) => existsSync(join(import.meta.dirname, "..", "..", "implementations", tail))),
+  DAEMON_MODULES.filter((tail) => !existsSync(join(import.meta.dirname, "..", "..", "implementations", tail))));
+const repeatedAbsent = [...CLI_SURFACE.filter((tail) => !tail.endsWith("/service-presets.js")), ...Object.values(SURFACES).filter((tail) => tail !== SURFACES.unit), ...DAEMON_MODULES];
 for (const word of ["who", "ps", "send", "history", "h", "whoami", "stop", "input"]) {
   const r = loads(word);
-  check(`${word} resolves its own command with the auth provider, no other command and no daemon`,
+  check(`${word} resolves its own command with the auth provider, without the command surface or a module that runs a daemon`,
     r.status !== 0 && r.stderr.includes("Unknown option '--not-an-option'") && r.stderr.includes(`cotal ${word === "h" ? "history" : word}`)
       && ["/cli/dist/repeated.js", "/auth/dist/provider.js"].every((tail) => has(r.loaded, tail)) && !repeatedAbsent.some((tail) => has(r.loaded, tail))
       && r.loaded.length < whole.loaded.length,
