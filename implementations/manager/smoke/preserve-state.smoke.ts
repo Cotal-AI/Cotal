@@ -353,8 +353,8 @@ registry.register(preserveAuth as unknown as AuthProvider);
   const manager = managerWith((name) => fakeHandle(name));
   const handle = fakeHandle("worker");
   const map = (manager as unknown as { agents: Map<string, unknown> }).agents;
-  const retained = managed("worker", "open_principal_1", handle);
-  retained.launch.staticManagerInstanceRoutes = true;
+  const baseRetained = managed("worker", "open_principal_1", handle);
+  const retained = { ...baseRetained, launch: { ...baseRetained.launch, staticManagerInstanceRoutes: true as const } };
   map.set("worker", retained);
   let deprovisions = 0;
   (manager as unknown as {
