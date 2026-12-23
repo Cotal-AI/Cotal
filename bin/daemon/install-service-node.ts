@@ -161,8 +161,8 @@ export async function applyDecidedHome<T>(paths: DaemonPaths, daemonHome: string
 }
 
 /** Take the repair lock in the home this uninstall creates. Exclusive creation refuses a home that arrived after the absent read.
- *  If an error leaves only daemon.lock in that same home, tell the person how to make the absent-home retry possible. */
-export async function withCreatedUninstallHome<T>(state: string, apply: (held: HeldRead) => Promise<T>): Promise<T> {
+ *  A failure keeps its own advice. One that has none, and leaves this folder behind, says what to inspect. */
+export async function withCreatedUninstallHome<T>(state: string, unit: string, apply: (held: HeldRead) => Promise<T>): Promise<T> {
   const hardened = hardenHome(state, { kind: "absent" });
   if (!hardened) throw changedHome(state);
   try {
@@ -175,21 +175,12 @@ export async function withCreatedUninstallHome<T>(state: string, apply: (held: H
       removeEmptyUninstallHome(state, hardened);
     }
   } catch (error) {
-    if (!uninstallHomeHasOnlyLifetimeLock(state, hardened)) throw error;
-    const remedy = `inspect the native service, then delete ${state} before retrying uninstall`;
-    if (isCommandFailure(error)) throw new CommandFailure(error.outcome, error.code, error.message, {
-      ...error, remedy, remedyIsCommand: undefined, cause: error.cause,
+    if (!isCommandFailure(error) || error.remedy !== undefined || !isCreatedUninstallHome(state, hardened)) throw error;
+    throw new CommandFailure(error.outcome, error.code, error.message, {
+      ...error, cause: error.cause,
+      remedy: `check the service with ${codeSpan(`systemctl --user status ${unit}`)}. Uninstall left ${state} in place and may refuse it on another try`,
     });
-    // Match the CLI's classification of unstructured errors and retain the original error as its cause.
-    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error), { remedy, cause: error });
   } finally { closeSync(hardened.fd); }
-}
-
-function uninstallHomeHasOnlyLifetimeLock(state: string, created: HardenedHome): boolean {
-  try {
-    const entries = readdirSync(`/proc/self/fd/${created.fd}`);
-    return entries.length === 1 && entries[0] === "daemon.lock" && isCreatedUninstallHome(state, created);
-  } catch { return false; }
 }
 
 function isCreatedUninstallHome(state: string, created: HomeIdentity): boolean {

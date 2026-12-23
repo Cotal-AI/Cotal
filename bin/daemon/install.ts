@@ -1210,7 +1210,7 @@ export interface MoveResult {
 export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
   if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
   if (process.platform === "linux" && recoveryHomeAbsent(paths.state))
-    return withCreatedUninstallHome(paths.state, held => applyUninstallUnlocked(paths, daemonHome, held));
+    return withCreatedUninstallHome(paths.state, daemonUnitName(daemonHome), held => applyUninstallUnlocked(paths, daemonHome, held));
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try { return await applyUninstallUnlocked(paths, daemonHome); }
   finally { lock?.release(); }
