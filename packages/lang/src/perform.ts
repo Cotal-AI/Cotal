@@ -144,13 +144,23 @@ function countEffect(host: EffectHost, verdict: LookupVerdict, kind: EffectKind)
   if (count !== undefined) host.kindCounts.set(kind, count + 1);
 }
 
+/** The host policy's answer for one effect kind. A policy that throws releases the run too: its fault is the
+ *  host's, so it must neither let the effect through nor reach the program as an error it could catch. */
+async function askPolicy(policy: NonNullable<RunOptions["beforeEffect"]>, kind: EffectKind): Promise<string | undefined> {
+  try {
+    return await policy(kind);
+  } catch (e) {
+    return `the host's beforeEffect policy failed before \`${kind}\`: ${messageOf(e)}`;
+  }
+}
+
 /**
  * Admit one live dispatch: the checks it passes after every replay verdict has been served and
  * before its entry is begun. Every path that dispatches calls this, {@link enterStep} for an effect
  * and {@link performScope} for a scope that dispatches, so a rule about admitting a dispatch cannot
  * reach one path and miss another.
  */
-function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerdict, kind: EffectKind): void {
+function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerdict, kind: EffectKind): void | Promise<void> {
   // A cancelled branch performs no NEW effects. That is the whole of the cancellation law on
   // this side: work already in flight is another matter, and the handler owns it.
   if (frame.signal.cancelled) {
@@ -169,7 +179,19 @@ function admitDispatch(host: EffectHost, frame: EffectFrame, verdict: LookupVerd
     throw new RunReleased(stop);
   }
 
-  countEffect(host, verdict, kind);
+  const policy = host.options.beforeEffect;
+  if (policy === undefined) {
+    countEffect(host, verdict, kind);
+    return;
+  }
+  return askPolicy(policy, kind).then((reason) => {
+    if (reason !== undefined) throw new RunReleased(reason);
+    // The answer took time, so the two checks above are asked again.
+    if (frame.signal.cancelled) throw new Cancelled(frame.signal.reason ?? "cancelled");
+    const stopped = host.options.shouldStop?.();
+    if (stopped !== undefined) throw new RunReleased(stopped);
+    countEffect(host, verdict, kind);
+  });
 }
 
 /** A live step: its entry is begun (or recovered) and its handler context is ready. */
@@ -225,7 +247,8 @@ export async function enterStep(
       break;
   }
 
-  admitDispatch(host, frame, verdict, kind);
+  const admission = admitDispatch(host, frame, verdict, kind);
+  if (admission !== undefined) await admission;
 
   // RECOVERY SUBMITS UNDER THE RECORDED IDENTITY. Re-deriving happens to agree whenever nothing
   // moved, which is exactly why it read as correct: the whole point of writing the id down is
@@ -811,7 +834,10 @@ export async function performScope(
   const recorded = verdict.verdict === "pending" && verdict.entry.requestId !== undefined ? verdict.entry : undefined;
   const reqId = recorded?.requestId ?? requestId(host.options.runId, scopeKey, inputHash);
   // A conclave's open is real work against the world, so it is admitted as an effect is.
-  if (dispatches) admitDispatch(host, frame, verdict, "conclave");
+  if (dispatches) {
+    const admission = admitDispatch(host, frame, verdict, "conclave");
+    if (admission !== undefined) await admission;
+  }
   if (verdict.verdict === "miss" || verdict.verdict === "refused") {
     await host.journal.begin(scopeKey, inputHash, host.options.handler.now(), dispatches ? reqId : undefined);
     // The same gap as {@link Interpreter.performEffect}'s begin, for the scope that DISPATCHES: a

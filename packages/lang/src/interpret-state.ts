@@ -3,6 +3,7 @@ import { KeyScope, type PathKind } from "./keys.js";
 import { Journal, RunClock } from "./journal.js";
 import { crossedWrite, type WritingFrame } from "./values.js";
 import type { EffectCeilings, RunPins } from "./pins.js";
+import type { EffectKind } from "./primitives.js";
 import type { CancelSignal, RootCancellationSource, EffectHandler } from "./effects.js";
 
 // ---- environments ------------------------------------------------------------------------------
@@ -240,6 +241,13 @@ export interface RunOptions {
    * where its journal says it is and the next driver resumes from there.
    */
   readonly shouldStop?: () => string | undefined;
+  /**
+   * Host policy for the next live effect kind, asked after replay and before the effect is counted,
+   * recorded or dispatched. Return a reason to release through {@link RunReleased}, or undefined to
+   * go on. A policy that throws releases the run too. It isn't pinned, so a resume under the same
+   * pins may use a different one.
+   */
+  readonly beforeEffect?: (kind: EffectKind) => string | undefined | Promise<string | undefined>;
   /** Cooperative root cancellation, distinct from a next-boundary host release. */
   readonly cancellation?: RootCancellationSource;
   /**
