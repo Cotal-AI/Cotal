@@ -1852,8 +1852,8 @@ cell("E12 with the plugin route enabled, > is the chat rail only: it neither gra
 pair("E12", "the same space with the plugin route off lets > cover ext.slack.x", () => nearMiss(e12Rail(true), e12Rail(false), 9, [0, 4, 5, 7]));
 cell("E13 with the plugin route enabled, a channel ID or pattern that covers nothing (ext, ext.>, ext.*.x) is refused", () => faultCell(PLUGIN_SET));
 pair("E13", "the same records with the plugin route off are readable and decide", () => faultPair(PLUGIN_SET));
-cell("E14 an owner-reach rule whose exact who is outside the author owner's reach, and an agent author with space reach, are refused", () => faultCell(REACH_SET));
-pair("E14", "the same rule inside the author owner's reach, or with owner reach, is readable and decides", () => faultPair(REACH_SET));
+cell("E14 an owner-reach rule naming a person, an owner-reach grant naming another owner's agent, and an agent author with space reach are refused", () => faultCell(REACH_SET));
+pair("E14", "the same rule with space reach, or the agent author with owner reach, is readable and decides", () => faultPair(REACH_SET));
 cell("E15 a grant is validated: closed, recorded, fitted to its action, and never a bare channel which", () => faultCell(GRANT_SET));
 pair("E15", "the same grant made valid lets the space decide", () => faultPair(GRANT_SET));
 cell("E16 a person key stored twice is refused", () => faultCell(PERSON_SET));
