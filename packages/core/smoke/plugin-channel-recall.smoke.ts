@@ -10,11 +10,15 @@
  * its own documented reads: unrelated traffic on the shared stream is reported as a loss here.
  * Over-reporting is the safe direction and removing it needs a daemon-side interval walk.
  *
- * Sections B and C pin the direction that must never exist, and they are the proof of the fix in
- * this change: a real loss hidden behind the reader's own post was answered `dropped: false`.
+ * Sections B and C pin the direction that must never exist: a real loss hidden behind the reader's
+ * own post, which a test of the first fetched row alone answered `dropped: false`. They are earlier
+ * controls: a test of the returned positions alone passes them too.
  * Sections D and E hold the ground a repair must not trade away.
- * Section G pins that a row the read fetches and does not return is not a loss by itself, and that
- * such a row still reports one when the position before it is missing.
+ * Section G pins that every fetched position counts, returned or not. Its cells are G1 to G5 in
+ * order. G1 to G3 are complete windows
+ * holding an unreturned row, which a test of the returned positions reports as loss. G4 has a hole
+ * below an unreturned row. G5 has one above the last returned post, which a test of the returned
+ * positions answers `false`.
  */
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -95,9 +99,9 @@ try {
   const since3 = interleaved.seqs[0]!;
 
   // THE ORDER IS THE WHOLE POINT. The reader's OWN post has to take the position right after the
-  // watermark, because the unfiltered list still contains it when the sequence test runs: own
-  // posts are dropped by sender id further down. Before this change the own post satisfied the
-  // test on this channel's behalf and hid whatever was removed above it.
+  // watermark: a test of the first fetched row alone is satisfied by it and hides whatever was
+  // removed above it. B and C are earlier controls: a test of the returned positions alone passes
+  // them too.
   const r1 = await reader.multicastWithAck("r1, the reader's own", { channel });
   await wait(200);
   await other.multicast("p1 from a peer", { channel });

@@ -1333,12 +1333,18 @@ export class EndpointHistory {
       // Plugin credentials cannot read stream-wide retention metadata. A gap before the first
       // retained post may reflect eviction, so report it as possibly incomplete.
       //
-      // EVERY FETCHED ROW IS CHECKED AT ITS OWN POSITION. The test used to read `raw[0]` alone, so
-      // a discarded message at `sinceSeq + 1`, such as this reader's OWN post, satisfied it on
-      // behalf of everything above, and a peer's message evicted there went unreported: a silent
-      // loss below a fetched row, which this read must never have. Reproduced in
-      // `packages/core/smoke/plugin-channel-recall.smoke.ts` (section B), where the reader's own
-      // post takes `sinceSeq + 1` and an evicted peer post above it returned `dropped: false`.
+      // EVERY FETCHED ROW IS CHECKED AT ITS OWN POSITION, returned or not. The test this replaced
+      // read only the returned positions, `seqs`. A discarded row below a returned one, or a window
+      // of discarded rows only, then read as possible loss with nothing lost, and a hole above the
+      // last returned row, below a discarded one, went unreported. Counting every fetched row reads
+      // a contiguous window holding discarded rows as intact (G1 to G3 in
+      // `packages/core/smoke/plugin-channel-recall.smoke.ts`) and reports that hole (G5 there).
+      //
+      // AN EARLIER TEST, OLDER THAN THE `seqs` ONE, read `raw[0]` alone. A discarded message at
+      // `sinceSeq + 1` satisfied it on behalf of everything above, and a peer's message evicted
+      // there went unreported: a silent loss below a fetched row, which this read must never have.
+      // Reproduced in the same suite (section B), where the reader's own post takes `sinceSeq + 1`
+      // and an evicted peer post above it returned `dropped: false`.
       //
       // THE WHOLE WINDOW IS TESTED, NOT ITS HEAD. A head-only test reports a gap before the first
       // returned message and says nothing about a gap between the second and the third, so the same
