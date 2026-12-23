@@ -4170,6 +4170,35 @@ test("loading stays neutral until the native service answers", async () => {
   finally { a.dom.window.close(); }
 });
 
+for (const [id, sentence] of [["copy-code", "Approval code copied."], ["blocked", "This action is unavailable right now."]] as const) {
+  test(`a second press of ${id} is announced again, although its sentence is the same`, async () => {
+    const a = await app({ loginReason: "expired" });
+    try {
+      await a.click("login");
+      const blocked = a.dom.window.document.createElement("button");
+      blocked.id = "blocked"; blocked.setAttribute("aria-disabled", "true");
+      a.node("copy-code").after(blocked);
+      const said: string[] = [];
+      new a.dom.window.MutationObserver(() => said.push(a.node("announcer").textContent ?? ""))
+        .observe(a.node("announcer"), { childList: true, characterData: true, subtree: true });
+      const press = async () => {
+        await a.click(id);
+        await new Promise<void>(resolve => a.dom.window.requestAnimationFrame(() => resolve()));
+        await settle();
+      };
+      await press();
+      assert.deepEqual(said, [sentence], "the first press is announced once");
+      if (id === "copy-code") {
+        assert.equal(a.node(id).textContent, "Copied");
+        await a.quietTick();
+        assert.notEqual(a.node(id).textContent, "Copied", "the button takes a press again, which it ignores while it says Copied");
+      }
+      await press();
+      assert.deepEqual(said, [sentence, "", sentence], "the second press is announced again");
+    } finally { a.dom.window.close(); }
+  });
+}
+
 test("approval code counts down, copies, expires and serializes a requested replacement", async () => {
   const a = await app({ loginReason: "expired" });
   try {
