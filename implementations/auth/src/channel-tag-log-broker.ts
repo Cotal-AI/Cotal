@@ -89,6 +89,7 @@ type LogConnection = Awaited<ReturnType<typeof connectLog>>;
 export type LogBinding = Awaited<ReturnType<typeof bindLog>>;
 export type RequestLogHistory = {
   snapshot: RegistrationSnapshot | undefined;
+  /** May start with the point before a checkpoint. Find points by `seq`, never by array index. */
   points: RequestLogPoint[];
   spent: number;
   retained: number;
@@ -272,8 +273,6 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
       decodeMessage(bound, history, first);
     }
     for (const message of retained.slice(1)) {
-      const current = decodeLogEvent(message.header?.get(transitionHeader) ?? "");
-      if (current?.kind === "checkpoint") throw new Error("checkpoint is not the readable start");
       decodeMessage(bound, history, message);
     }
   } catch (cause) { throw new ChannelTagStoreUnavailable("invalid retained history transition", cause); }

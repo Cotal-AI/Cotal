@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { checkpointRequestLog, openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
-import { recoverChannelTagEntries, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
+import { recoverChannelTagEntries, type ChannelTagAppendResult, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
 import type { RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import { decide, fixture, operationId, person, pin, policyModule, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
@@ -51,10 +51,11 @@ async function retainRemovedPrefix(f: Fixture, missed: number) {
     const checkpoint = subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:") === true;
     let prior: Awaited<ReturnType<FixtureRequest>> | undefined;
     let priorBytes = 0;
-    if (checkpoint && active && failures > 0) {
-      const real = await request.call(this, infoSubject, new Uint8Array());
-      const state = real.json<{ state: { last_seq: number; bytes: number } }>().state;
-      prior = await request.call(this, getSubject, Buffer.from(JSON.stringify({ seq: state.last_seq })));
+      if (checkpoint && active && failures > 0) {
+        const real = await request.call(this, infoSubject, new Uint8Array());
+        const state = real.json<{ state: { last_seq: number; bytes: number } }>().state;
+        assert.equal(state.messages, 1);
+        prior = await request.call(this, getSubject, Buffer.from(JSON.stringify({ seq: state.last_seq })));
       priorBytes = state.bytes;
     }
     const reply = await request.call(this, subject, data, options);
@@ -77,7 +78,7 @@ async function appendControl(store: ChannelTagEntryStore) {
   for (;;) {
     const snapshot = await store.read();
     assert(snapshot);
-    const result = await store.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 });
+    const result: ChannelTagAppendResult = await store.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 });
     if (result === "landed") return snapshot.revision + 1;
     assert.equal(result, "moved");
   }
@@ -155,7 +156,7 @@ async function forceCheckpoint(f: Fixture) {
   for (let count = 0; count < 12; count++) {
     const snapshot = await f.pinnedStore.read();
     assert(snapshot);
-    const result = await f.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 });
+    const result: ChannelTagAppendResult = await f.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 });
     if (result === "moved") {
       assert.equal((await firstRetained(f)).kind, "checkpoint");
       return;
@@ -434,6 +435,10 @@ async function promisedEntries(broker: HostedAuthFixture, account: HostedAuthAcc
     assert.deepEqual(await crowded.call(person, "submit", "full", operation(42), "7"), reply("full", "V"));
     const after = (await crowded.manager.streams.info(crowded.stream)).state;
     assert.deepEqual({ last_seq: after.last_seq, messages: after.messages }, { last_seq: sent.last_seq, messages: sent.messages });
+    const snapshot = await crowded.pinnedStore.read();
+    assert(snapshot);
+    assert.equal(await crowded.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "moved");
+    assert.equal((await firstRetained(crowded)).kind, "checkpoint");
   } finally { await crowded.close(); }
 }
 
@@ -447,6 +452,7 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
       await appendControl(f.pinnedStore);
       const before = await f.pinnedStore.read();
       assert(before);
+      await f.pinnedStore.read();
       const retained = await retainRemovedPrefix(f, 1);
       try {
         assert.equal(await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
@@ -477,30 +483,30 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
     } finally { retained.restore(); }
   } finally { await full.close(); }
 
-  for (const limit of [{ maxRetainedMessages: 9 }]) {
-    const registration = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
-    try {
-      assert(registration.pinnedStore);
-      for (let count = 0; count < 6; count++) await appendControl(registration.pinnedStore);
-      const retained = await retainRemovedPrefix(registration, 1);
-      const nc = registration.writer.nc, request = nc.request;
-      let checkpoints = 0;
-      nc.request = function(subject, data, options) {
-        if (subject === registration.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:")) checkpoints++;
-        return request.call(this, subject, data, options);
-      };
-      let result: Awaited<ReturnType<typeof submitAs>>;
-      try { result = await submitAs(registration, "after-missed-removal", operation(60), "9007199254740993"); }
-      finally { nc.request = request; retained.restore(); }
-      assert.equal(result.kind, "registered");
-      assert.equal(checkpoints, 2);
-      const history = await secondHistory(registration);
-      assert.equal(history.snapshot?.head.registrations[result.key]?.attempt, result.attempt);
-      const real = await registration.manager.streams.info(registration.stream);
-      const first = await registration.manager.streams.getMessage(registration.stream, { seq: real.state.first_seq });
-      assert.equal(first?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
-    } finally { await registration.close(); }
-  }
+  const registration = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 9 });
+  try {
+    assert(registration.pinnedStore);
+    for (let count = 0; count < 6; count++) await appendControl(registration.pinnedStore);
+    const before = (await registration.manager.streams.info(registration.stream)).state.last_seq;
+    const retained = await retainRemovedPrefix(registration, 1);
+    const nc = registration.writer.nc, request = nc.request;
+    let checkpoints = 0;
+    nc.request = function(subject, data, options) {
+      if (subject === registration.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:")) checkpoints++;
+      return request.call(this, subject, data, options);
+    };
+    let result: Awaited<ReturnType<typeof submitAs>>;
+    try { result = await submitAs(registration, "after-missed-removal", operation(60), "9007199254740993"); }
+    finally { nc.request = request; retained.restore(); }
+    assert.equal(result.kind, "registered");
+    assert.equal(checkpoints, 2);
+    const history = await secondHistory(registration);
+    assert.equal(history.snapshot?.head.registrations[result.key]?.attempt, result.attempt);
+    const real = await registration.manager.streams.info(registration.stream);
+    assert.equal(real.state.first_seq, before + 2);
+    const first = await registration.manager.streams.getMessage(registration.stream, { seq: real.state.first_seq });
+    assert.equal(first?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
+  } finally { await registration.close(); }
 
   await byteLimitedRegistration(broker, account);
 
@@ -517,7 +523,8 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
         const second = await blocked.pinnedStore.read();
         assert(second);
         assert.equal(await blocked.pinnedStore.append(second, { ...second.head, fence: second.head.fence + 1 }), "moved");
-        const history = await secondHistory(blocked), bound = await openRequestLog({ ...blocked.openOptions, ...blocked.writer });
+        const bound = await openRequestLog({ ...blocked.openOptions, ...blocked.writer });
+        const history = await readRequestLog(bound);
         const nc = blocked.writer.nc, request = nc.request;
         let publishes = 0;
         nc.request = function(subject, data, options) {
@@ -529,7 +536,8 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
           const snapshot = await blocked.pinnedStore.read();
           assert(snapshot);
           assert.equal(await blocked.pinnedStore.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1 }), "unavailable");
-          assert.equal(await checkpointRequestLog(bound, history, snapshot.head, { kind: "control", epoch: bound.epoch }), "unavailable");
+          assert.equal(await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
+            { kind: "control", epoch: bound.epoch }), "unavailable");
           assert.deepEqual(await submitAs(blocked, "full", operation(61), "9007199254740993"), reply("full", "V"));
         } finally { nc.request = request; }
         assert.equal(publishes, 0);
@@ -541,11 +549,13 @@ async function oneMissedRemoval(broker: HostedAuthFixture, account: HostedAuthAc
 
 async function byteLimitedRegistration(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const calibration = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 64 });
-  let controls = 0, bytes = 0;
+  let bytes = 0;
   try {
     assert(calibration.pinnedStore);
-    const charges: number[] = [];
-    for (let count = 0; count < 20; count++) {
+    const genesis = await calibration.manager.streams.getMessage(calibration.stream, { seq: 1 });
+    assert(genesis);
+    const g = storedCharge(calibration, genesis), charges: number[] = [];
+    for (let count = 0; count < 2; count++) {
       await appendControl(calibration.pinnedStore);
       const message = await calibration.manager.streams.getMessage(calibration.stream, { last_by_subj: calibration.subject });
       assert(message);
@@ -554,37 +564,28 @@ async function byteLimitedRegistration(broker: HostedAuthFixture, account: Hoste
     const bound = await openRequestLog({ ...calibration.openOptions, ...calibration.writer });
     const history = await readRequestLog(bound), snapshot = history.snapshot;
     assert(snapshot);
-    assert.equal(await checkpointRequestLog(bound, history, snapshot.head, { kind: "control", epoch: bound.epoch }), "moved");
+    assert.equal(await checkpointRequestLog(bound, history, { ...snapshot.head, fence: snapshot.head.fence + 1 },
+      { kind: "control", epoch: bound.epoch }), "moved");
     const checkpoint = await calibration.manager.streams.getMessage(calibration.stream, { last_by_subj: calibration.subject });
     assert(checkpoint);
     const k = storedCharge(calibration, checkpoint), result = await submitAs(calibration, "calibration", operation(62), "9007199254740993");
     assert.equal(result.kind, "registered");
     const registration = await calibration.manager.streams.getMessage(calibration.stream, { last_by_subj: calibration.subject });
-    const genesis = await calibration.manager.streams.getMessage(calibration.stream, { seq: 1 });
-    assert(registration && genesis);
+    assert(registration);
     const r = storedCharge(calibration, registration), m = 8192 + Buffer.byteLength(calibration.subject) + 34;
-    let s = storedCharge(calibration, genesis);
-    for (let count = 0; count < charges.length - 1; count++) {
-      const c = charges[count];
-      assert(c);
-      if (s + c + 2 * m >= k + r + 7 * m) {
-        controls = count;
-        bytes = Math.max(s + c + 2 * k, k + r + 7 * m);
-        assert(s + c + 2 * m <= bytes);
-        assert(s + c + r + 7 * m > bytes);
-        assert(s + c + 2 * k <= bytes);
-        assert(k + r + 7 * m <= bytes);
-        break;
-      }
-      s += c;
-    }
-    assert(controls > 0 && bytes > 0);
+    const c = charges[0];
+    assert(c && charges[1]);
+    bytes = k + r + 7 * m;
+    assert(g + c + charges[1] > k);
+    assert(g + c + charges[1] + r + 7 * m > bytes);
+    assert(g + c + charges[1] + 2 * k <= bytes);
+    assert(k + r + 7 * m <= bytes);
   } finally { await calibration.close(); }
 
   const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, maxRetainedMessages: 64, maxRetainedBytes: bytes });
   try {
     assert(f.pinnedStore);
-    for (let count = 0; count < controls; count++) await appendControl(f.pinnedStore);
+    await appendControl(f.pinnedStore);
     await appendControl(f.pinnedStore);
     const retained = await retainRemovedPrefix(f, 1), nc = f.writer.nc, request = nc.request;
     let checkpoints = 0;
@@ -600,6 +601,7 @@ async function byteLimitedRegistration(broker: HostedAuthFixture, account: Hoste
     const history = await secondHistory(f);
     assert.equal(history.snapshot?.head.registrations[result.key]?.attempt, result.attempt);
     const real = await f.manager.streams.info(f.stream);
+    assert.equal(real.state.bytes + 7 * (8192 + Buffer.byteLength(f.subject) + 34), bytes);
     const first = await f.manager.streams.getMessage(f.stream, { seq: real.state.first_seq });
     assert.equal(first?.header?.get(eventHeader)?.split(":", 1)[0], "checkpoint");
   } finally { await f.close(); }
@@ -613,19 +615,21 @@ async function exactCheckpoint(broker: HostedAuthFixture, account: HostedAuthAcc
     await appendControl(f.pinnedStore);
     const before = await f.pinnedStore.read();
     assert(before);
+    const history = await secondHistory(f), point = history.points.at(-1);
+    assert(point);
     assert.equal(await f.pinnedStore.append(before, { ...before.head, fence: before.head.fence + 1 }), "moved");
     const message = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
     assert(message?.header);
     assert.equal(message.header.get("Nats-Rollup"), "sub");
     assert.deepEqual(message.json(), { v: 1, before: { position: before.revision,
-      id: message.json<{ before: { id: string } }>().before.id,
-      digest: message.json<{ before: { digest: string } }>().before.digest,
+      id: point.id,
+      digest: point.digest,
       revision: "9007199254740993", floor: before.head.floor }, rows: [], head: before.head });
   } finally { await f.close(); }
 }
 
 async function refusedCheckpointForms(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const variants = ["head", "row-less", "slots", "before-digest", "rollup", "extra"] as const;
+  const variants = ["accepted", "head", "row-less", "slots", "before-digest", "rollup", "extra"] as const;
   for (const variant of variants) {
     const { f } = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
     try {
@@ -659,19 +663,13 @@ async function refusedCheckpointForms(broker: HostedAuthFixture, account: Hosted
       };
       const expected = variant === "head" || variant === "before-digest"
         ? /checkpoint cannot prove current history through possible suffix/ : /invalid retained history transition/;
-      try { await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }), expected); }
+      try {
+        if (variant === "accepted") assert(await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }));
+        else await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }), expected);
+      }
       finally { nc.request = request; }
     } finally { await f.close(); }
   }
-  const accepted = await effectFixture(broker, account, neutralSave, { maxRetainedMessages: 16, capacity: 8 });
-  try {
-    const { f } = accepted;
-    assert(policyModule && f.pinnedStore);
-    await finishSave(f, 82);
-    await f.register(person, "7", "team:eng", operation(83));
-    await forceCheckpoint(f);
-    assert(await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }));
-  } finally { await accepted.f.close(); }
   const purged = await fixture(broker, account, { maxRetainedMessages: 8 });
   try {
     assert(policyModule && purged.pinnedStore);

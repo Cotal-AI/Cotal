@@ -363,9 +363,14 @@ async function sharedBerth(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.equal(before.position, registered.position + 1);
     assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(original.transportId, "U") });
     if (expired) {
-      assert.deepEqual(await f.read(), before, "the expired close finds no berth and appends nothing");
+      const checkpointed = await f.read();
+      assert.deepEqual(checkpointed, { ...before, position: before.position + 1 }, "the expired close checkpoints but changes no head");
+      assert.deepEqual(await kinds(f, checkpointed.position), ["checkpoint"]);
       assert.equal(await recoverChannelTagEntries(f.authority.store, { owner: f.authority.owner }), "owed");
-      assert.deepEqual(await f.read(), before);
+      assert.deepEqual(await f.read(), checkpointed);
+      const snapshot = await f.authority.store.read();
+      assert(snapshot);
+      assert.equal(await f.authority.store.append(snapshot, { ...snapshot.head, floor: snapshot.head.floor + 1 }), "landed");
     } else {
       assert.deepEqual(await f.read(), before);
       // Changed: recovery no longer initiates a new cleanup append (no supported acceptance-bound proof in this revision); the earlier healthy dispatch remains historical evidence for the pre-dispatch guard.
@@ -389,7 +394,7 @@ export function joinedRestoreCells(broker: HostedAuthFixture, account: HostedAut
       await lostRecoveryAck(broker, account, "recovery");
       await lostRecoveryAck(broker, account, "terminal");
     }],
-    ["P4 a control that took the shared berth does not stop bounded recovery; an expired close with no berth stays unresolved (current behaviour)", async () => {
+    ["P4 a control that took the shared berth does not stop bounded recovery; an expired close checkpoints unchanged and a fresh floor control lands", async () => {
       await sharedBerth(broker, account, false);
       await sharedBerth(broker, account, true);
     }],
