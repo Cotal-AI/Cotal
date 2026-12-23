@@ -38,6 +38,8 @@ Missing flags are refused before setup writes anything. With local setup, `--yes
 
 To start and launch the default agent from a script, include `--start --detach` together. See the [setup reference](cli-installation.mdx#setup) for optional runtimes and JSON results.
 
+For a local space with the Cotal desktop app, [put a supported `nats-server` on PATH](cli-startup-reference.mdx#up) before using `--start`.
+
 ## Customize the default agent [#customize-the-default-agent]
 
 Setup creates `.cotal/agents/default.md` in the project folder.
