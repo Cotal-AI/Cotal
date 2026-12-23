@@ -26,6 +26,7 @@ import type { EpVerbTarget, EpAttributedReply } from "./endpoint-verbs.js";
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, controlServiceSubject, parseSubject } from "./subjects.js";
 import type { ControlReply, ControlRequest, ControlRequestInit, EndpointRef } from "./types.js";
 import { withServiceReplyTracking } from "./endpoint-service-replies.js";
+import { noteUnsent } from "./endpoint-unsent.js";
 
 /** True for an `unavailable` answer that says the command never ran (nobody was listening). */
 function notExecutedUnavailable(e: unknown): boolean {
@@ -726,7 +727,11 @@ export class EndpointControlPlane {
     // the caller still returns on the real outcome (UX unchanged); every other command replies directly.
     const release = this.beginServiceInvocation(nc);
     try {
-      if (!opts.follow) return await doInvoke(await resolveFirst());
+      // Whatever ends the call here, no attempt of it has run: this follows only an answer that says so.
+      if (!opts.follow) return await doInvoke(await resolveFirst().catch((e: unknown) => {
+        if (e !== opts.signal?.reason) noteUnsent(e);
+        throw e;
+      }));
       // Resolve and confirm observation before submission. Hold the barrier continuously across
       // both phases, then release when the command answers so accepted goals can outlive recovery.
       let service: ResolvedService;
