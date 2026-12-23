@@ -53,9 +53,11 @@ export interface AttachmentRow {
   share?: ShareEnds;
 }
 
-/** Whether a share was made for the stored object that `record` describes, and not for another one of its digest. */
+/** Whether a share was made for the stored object that `record` describes, and not for another one of its digest. Never
+ *  for a record that names no object. */
 export const madeFor = (share: AttachmentRow, record: { epoch?: string; commitId?: string }): boolean =>
-  share.objectEpoch === record.epoch && share.commitId === (record.epoch === undefined ? record.commitId : undefined);
+  record.epoch !== undefined ? share.objectEpoch === record.epoch
+    : record.commitId !== undefined && share.objectEpoch === undefined && share.commitId === record.commitId;
 
 /** The two ends of a share. */
 export interface ShareEnds { from: { owner: string; actor: string }; to: Caller }
@@ -110,6 +112,9 @@ export async function attachedFrom(attach: IndexRows, digest: string, reservatio
   if (found.some((e) => e.operation === "PUT" && e.json<AttachmentRow>().reservationId === reservationId)) return true;
   return found.some((e) => e.operation === "REFUSED") ? undefined : false;
 }
+
+/** The revisions of an attachment this service wrote: its row's and its index row's. */
+export interface Attached { row: number; index: number }
 
 /** Called immediately before one write; throws to stop it. */
 export type WriteGuard = (what: string) => void;
@@ -180,8 +185,8 @@ export class ArtifactIndex {
    *  exists, which is left exactly as it is: attach is idempotent and lifetime-neutral. An `expired`
    *  tombstone is not live, nor is a row made for another stored object, so a confirm over one is a new
    *  attachment with a new expiry. A share is written once: whatever is stored in its place stays. Returns the
-   *  revision of the row it wrote, or undefined when it wrote none. */
-  async attachIfAbsent(place: string, digest: string, row: AttachmentRow, guard: WriteGuard): Promise<number | undefined> {
+   *  revisions it wrote, or undefined when it wrote no attachment. */
+  async attachIfAbsent(place: string, digest: string, row: AttachmentRow, guard: WriteGuard): Promise<Attached | undefined> {
     const key = attachmentKey(place, digest);
     const read = async () => {
       const e = await this.kv.attach.get(key) ?? undefined;
@@ -190,12 +195,12 @@ export class ArtifactIndex {
       return { e, holds: r?.state === "attached" && r.objectEpoch === row.objectEpoch };
     };
     if ((await read()).holds) return undefined;
-    await this.kv.attach.put(attachmentIndexKey(digest, place), {}, { guard: () => guard("the attachment index row") });
+    const index = await this.kv.attach.put(attachmentIndexKey(digest, place), {}, { guard: () => guard("the attachment index row") });
     for (let attempt = 0; attempt < 4; attempt++) {
       const { e, holds } = await read();
       if (holds) return undefined;
       try {
-        return await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 });
+        return { row: await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 }), index };
       } catch (err) {
         // Whatever took the key meanwhile is judged like the first read: it may not be this attachment.
         if (!isCasLoss(err)) throw err;
@@ -204,23 +209,36 @@ export class ArtifactIndex {
     throw new Error("the attachment kept changing underneath its write; retry the confirm");
   }
 
-  /** Roll back an attach this caller just made at `revision` (confirm's possession re-read failed): channel row
-   *  first, then the index row (S19). A row that another daemon has ended or replaced since is not this one. */
-  async rollbackAttach(place: string, digest: string, revision: number, guard: WriteGuard): Promise<void> {
-    try { await this.kv.attach.delete(attachmentKey(place, digest), { guard: () => guard("rolling back the attachment"), previousSeq: revision }); }
+  /** Roll back an attach this caller just made (confirm's possession re-read failed): channel row first, then the
+   *  index row (S19). A row that another daemon has ended or replaced since is not this one. */
+  async rollbackAttach(place: string, digest: string, made: Attached, guard: WriteGuard): Promise<void> {
+    try { await this.kv.attach.delete(attachmentKey(place, digest), { guard: () => guard("rolling back the attachment"), previousSeq: made.row }); }
     catch (err) { if (isCasLoss(err)) return; throw err; }
-    await this.kv.attach.delete(attachmentIndexKey(digest, place), { guard: () => guard("rolling back the attachment index row") });
+    await this.dropIndexRow(place, digest, made.index, () => guard("rolling back the attachment index row"));
+  }
+
+  /** The revision of an attachment's index row, or undefined without one. For {@link dropIndexRow}: read it before
+   *  the attachment is judged. */
+  async indexRowAt(place: string, digest: string): Promise<number | undefined> {
+    const e = await this.kv.attach.get(attachmentIndexKey(digest, place));
+    return e?.operation === "PUT" ? e.revision : undefined;
+  }
+
+  /** Delete the index row at `revision`. One written since belongs to an attachment being made, and stays. */
+  async dropIndexRow(place: string, digest: string, revision: number | undefined, guard: () => void): Promise<void> {
+    if (revision === undefined) return;
+    try { await this.kv.attach.delete(attachmentIndexKey(digest, place), { guard, previousSeq: revision }); }
+    catch (err) { if (!isCasLoss(err)) throw err; }
   }
 
   /** End an attachment now: it becomes the tombstone an expiry leaves, so nothing opens it and it holds no
-   *  bytes. CAS on the row the caller was judged by. */
+   *  bytes. CAS on the row the caller was judged by. Its index row is the caller's to drop. */
   async end(place: string, digest: string, row: { value: AttachmentRow; revision: number }, now: number, guard: WriteGuard): Promise<void> {
     try { await this.kv.attach.update(attachmentKey(place, digest), { ...row.value, state: "expired", expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS }, row.revision, () => guard("the end of the share")); }
     catch (err) {
       if (isCasLoss(err)) throw new EpEnvelopeError("unavailable", "unshare: the share changed underneath this request; retry", undefined, "not-executed");
       throw err;
     }
-    await this.kv.attach.delete(attachmentIndexKey(digest, place), { guard: () => guard("the ended share's index row") });
   }
 
   /** Clear an attachment's expiry: the explicit lifetime act (plan section 7). CAS on the row the caller

@@ -31,7 +31,7 @@ export interface ArtifactStoreRecord {
   epoch?: string;
   /** On a store without an epoch, what tells this commit record from a later one of the same digest: it stays while
    *  the record is kept, also when the same bytes are put again, and is never reused. A share is for this record
-   *  only. Absent on a store that cannot tell them apart. */
+   *  only. Absent on a store that cannot tell them apart: `share` is refused there. */
   commitId?: string;
 }
 

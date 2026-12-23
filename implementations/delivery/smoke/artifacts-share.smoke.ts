@@ -53,7 +53,7 @@ import { pickFreePort } from "./_free-port.js";
 import { withRequestAccount } from "./_request-account.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 83;
+const EXPECTED_CELLS = 91;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -327,7 +327,7 @@ async function run(kind: Kind): Promise<void> {
     directPass = (now, locks) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks, fence: () => {}, now, log: () => {} });
   } else objects = new ArtifactObjects(data, space, sweeper);
   const unconfirmed: string[] = [], events: string[] = [];
-  const sweep = (offset: number, locks: Pick<DigestLocks, "run" | "ifFree"> = new DigestLocks()) => sweepOnce({ space, objects, kv: sweepKv, locks: locks as DigestLocks, fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+  const sweep = (offset: number, locks: Pick<DigestLocks, "run" | "ifFree"> = new DigestLocks(), hold?: (point: string, digest: string) => Promise<void>) => sweepOnce({ ...(hold ? { hold } : {}), space, objects, kv: sweepKv, locks: locks as DigestLocks, fence: () => {}, emit: (e) => { events.push(JSON.stringify(e)); if (e.event === UNCONFIRMED_COMMIT_EVENT) unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
 
   // ---- the handlers, held inside the digest's lock ----
   const index = new ArtifactIndex(await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE));
@@ -413,6 +413,14 @@ async function run(kind: Kind): Promise<void> {
     const unserved = await give({ space, invokeService: ((endpoint, command, ...rest) => ann.ep.invokeService(endpoint, command === ARTIFACTS_SHARE_COMMAND ? "not-served" : command, ...rest)) as typeof ann.ep.invokeService });
     cell("a file that is given over a connection that never started says not-executed, and to a daemon without `share` that it was uploaded and not shared",
       idle === "unavailable not-executed endpoint not started" && unserved.startsWith(`not-found executed the file was uploaded and not shared: command "not-served" is not in `), { idle, unserved });
+    // A connection that has not found the daemon's commands yet, with no time to read them; a recipient that is none,
+    // once the file is uploaded; and a source whose own error is about a share of another file.
+    const fresh = await agentOf(ANN, "three"), meta = { name: "given.bin", mediaType: "application/octet-stream" };
+    const unresolved = await give({ space, invokeService: ((endpoint, command, args, opts) => fresh.ep.invokeService(endpoint, command, args, { ...opts, deadlineMs: 1 })) as typeof fresh.ep.invokeService });
+    const noRecipient = await refusal(giveArtifact(ann.ep, randomBytes(47), meta, undefined as never));
+    const foreign = await giveArtifact(ann.ep, broken(0, new ShareUnconfirmed(op(second, ben), new Error("of another file"))), meta, op(second, ben).to).then(() => undefined, (e: EpEnvelopeError) => ({ outcome: e.outcome, details: e.details, share: e instanceof ShareUnconfirmed }));
+    cell("a file that is given says not-executed when the daemon's commands could not be read, and executed when what fails after the upload never asked for the share; what the file's source says of another share is not passed on as this one's",
+      /^\S+ not-executed /.test(unresolved) && noRecipient.startsWith("unavailable executed the file was uploaded and not shared: ") && foreign?.outcome === "not-executed" && foreign.details === undefined && !foreign.share, { unresolved, noRecipient, foreign });
   }
   {
     const waited = await put(ann, randomBytes(40)), moved = op(waited, ben), unnamed = { ...op(waited, ben), to: { owner: ben.who.owner, actor: ben.who.actor } };
@@ -481,7 +489,10 @@ async function run(kind: Kind): Promise<void> {
     const d = await put(ann, randomBytes(43)), { ref } = await share(ann, op(d, ben));
     at["fetch-read"] = async () => { await objects.removeRecord(d, () => {}); await objects.removeBytes(d, () => {}); };
     const gone = await refusal(verbs.fetchChunk(scope)(ctx(ben, { digest: d, ref, offset: 0 })));
-    cell("when the bytes go while a chunk is read, a share gives its one refusal", gone === closed("fetch-chunk"), gone);
+    const file = randomBytes(43), again = await put(ann, file), second = await share(ann, op(again, ben));
+    at["fetch-read"] = async () => { await objects.removeRecord(again, () => {}); await objects.removeBytes(again, () => {}); await put(ann, file); };
+    const anew = await refusal(verbs.fetchChunk(scope)(ctx(ben, { digest: again, ref: second.ref, offset: 0 })));
+    cell("when the bytes go while a chunk is read, a share gives its one refusal, also when the same file is stored again by then", gone === closed("fetch-chunk") && anew === gone, { gone, anew });
   }
 
   // ---- what keeps the bytes ----
@@ -553,7 +564,24 @@ async function run(kind: Kind): Promise<void> {
       kept.left && !busy && JSON.stringify([left, judgedLater]) === "[[true,true],[false,false]]" && !events.some((e) => e.includes(kept.d)), { left, judgedLater, told: events.filter((e) => e.includes(kept.d)) });
   }
 
-  // ---- the stored object is removed and the same bytes are put again, as an earlier release's sweep and a new upload do ----
+  // ---- a store that names its stored objects by neither an epoch nor a commit id ----
+  if (!direct) {
+    const nameless = new ArtifactVerbs({
+      space, stores: () => ({ index, objects: Object.assign(Object.create(objects) as ArtifactStoreSpace, { stat: async (d: string) => { const { commitId: _id, ...record } = (await objects.stat(d))!; return record; } }) }),
+      locks: new DigestLocks(), fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => chat, liveLifecycle: async () => running,
+    });
+    const d = await put(ann, randomBytes(55)), here = op(d, ben), known = op(d, ben), knownMade = await refusal(verbs.share(scope)(ctx(ann, known)));
+    const said = { share: await refusal(nameless.share(scope)(ctx(ann, here))), notHeld: await refusal(nameless.share(scope)(ctx(eve, here))), replay: await refusal(nameless.share(scope)(ctx(ann, known))), fetch: await refusal(nameless.fetchBegin(scope)(ctx(ben, { digest: d, ref: known.ref }))) };
+    const rows = [await index.readShare(sharePlace(here.ref), d), (await sweepKv.attach.one(attachmentIndexKey(d, sharePlace(here.ref))))?.operation];
+    chat = { subject: { sender: principalKey(ann.who.owner, ann.who.actor).key, rest: channel }, artifactDigests: [d] } as unknown as ChatEntryForConfirm;
+    const posted = [await refusal(nameless.confirmAttach(scope)(ctx(ann, { digest: d, channel, seq: 1 }))), await refusal(nameless.fetchBegin(scope)(ctx(ben, { digest: d, channel })))];
+    const cannot = "failed-precondition not-executed share: this space's store cannot tell a stored file from a later one with the same content, so files cannot be shared here; nothing was shared";
+    cell("on a store that cannot name its stored objects nothing is shared and no share opens, and a file attached in a channel works as ever",
+      knownMade === "ok" && said.share === cannot && said.replay === cannot && said.notHeld === "permission-denied not-executed share: not authorized for that file" && said.fetch === closed("fetch-begin") && rows.every((r) => r === undefined) && posted.join() === "ok,ok", { knownMade, said, rows, posted });
+  }
+
+  // ---- the stored object is removed and the same bytes are put again, as an earlier release's sweep and a new upload do.
+  // On the direct store only the kept object's epoch is changed in its place. ----
   {
     const again = randomBytes(54), before2 = await put(ann, again), replacedShare = op(before2, ben);
     const made2 = await refusal(verbs.share(scope)(ctx(ann, replacedShare)));
@@ -568,7 +596,7 @@ async function run(kind: Kind): Promise<void> {
     }
     if (!direct) await put(ann, again);
     const other2 = [await refusal(verbs.fetchBegin(scope)(ctx(ben, { digest: before2, ref: replacedShare.ref }))), await refusal(verbs.share(scope)(ctx(ann, replacedShare)))];
-    cell("a share opens the stored object it was made for, also after the same bytes were put again; once that object was removed and the same file is stored anew, it opens nothing and its ref answers no share",
+    cell(`a share opens the stored object it was made for, also after the same bytes were put again; once ${direct ? "the kept object has another epoch" : "that object was removed and the same file is stored anew"}, it opens nothing and its ref answers no share`,
       made2 === "ok" && JSON.stringify(same2) === '["ok",true]' && other2[0] === closed("fetch-begin") && other2[1] === (direct ? "permission-denied not-executed share: not authorized for that file" : "failed-precondition not-executed share: the share under that ref has ended; use a new ref"), { made2, same2, other2 });
   }
 
@@ -589,6 +617,59 @@ async function run(kind: Kind): Promise<void> {
   cell("an index row that a stopped daemon left with no attachment behind it goes with the next sweep, one whose attachment stands or cannot be read stays, and the share can be asked for again under its ref",
     cutShort.every((c) => c.endsWith("the daemon stopped")) && unswept === "half halfPosted rowGone stands unreadable" && swept === "stands unreadable" && askedAgain === "ok" && await opens(ben, half.digest, half.ref) && await opens(ben, stands.d, stands.o.ref),
     { cutShort, unswept, swept, askedAgain });
+
+  // ---- an index row that belongs to another write ----
+  {
+    const free = () => {}, d = await put(ann, randomBytes(57)), place = sharePlace("ef".repeat(16)), rowOf = (where: string) => sweepKv.attach.one(attachmentIndexKey(d, where));
+    const written = (await index.attachIfAbsent(place, d, { state: "attached", confirmerLifecycleUid: as(ann).uid, name: "a", mediaType: "x/y", size: 57, createdAt: Date.now(), expiresAt: Date.now() + HOUR, pinned: false, share: { from: as(ann), to: as(ben) } }, free))!;
+    const theirs = await sweepKv.attach.put(attachmentIndexKey(d, place), {}, { guard: free });
+    await index.rollbackAttach(place, d, written, free);
+    const rolledBack = [await index.readShare(place, d) === undefined, (await rowOf(place))?.revision === theirs];
+    // A daemon that stops once a share has ended, before its index row went.
+    const halfEnded = { generation: 0, fence: { check: (_generation: number, what: string) => { if (what === "the ended share's index row") throw new Error("the daemon stopped"); } } } as unknown as ServeScope;
+    const left = async () => { const o = op(d, ben); await share(ann, o); const cut = await refusal(verbs.unshare(halfEnded)(ctx(ann, { digest: d, ref: o.ref }))); return { o, left: cut.endsWith("the daemon stopped") && (await rowOf(sharePlace(o.ref)))?.operation === "PUT" }; };
+    const one = await left(), two = await left();
+    await unshareArtifact(ben.ep, { digest: d, ref: one.o.ref });
+    const endedAgain = (await rowOf(sharePlace(one.o.ref)))?.operation;
+    await sweep(0);
+    const after = [(await rowOf(sharePlace(two.o.ref)))?.operation, ((await index.readShare(sharePlace(two.o.ref), d)) as AttachmentRow).state];
+    cell("taking a share back leaves an index row that another daemon wrote since, and the index row of a share that a stopped daemon had ended goes when it is ended again or with the next sweep",
+      rolledBack.every(Boolean) && one.left && two.left && endedAgain === "DEL" && after.join() === "DEL,expired", { rolledBack, one, two, endedAgain, after });
+  }
+
+  // ---- another daemon, which does not share the sweep's locks, still answers ----
+  {
+    const d = await put(ann, randomBytes(56)), o = op(d, ben), rows = sweepKv.reserve, remove = rows.delete.bind(rows), { consumeReservation } = index;
+    let cut: string | undefined;
+    rows.delete = async (key, opts) => {
+      if (key === principalDigestKey(d, as(ann)) && cut === undefined) {
+        index.consumeReservation = () => Promise.reject(new Error("the daemon stopped"));
+        cut = await refusal(verbs.share(scope)(ctx(ann, o)));
+        index.consumeReservation = consumeReservation;
+      }
+      return remove(key, opts);
+    };
+    await sweep(ARTIFACT_RESERVATION_TTL_MS + HOUR);
+    rows.delete = remove;
+    const told = events.filter((e) => e.includes(d));
+    cell("a file that another daemon shares while the sweep judges its upload is not reported as unconfirmed",
+      cut?.endsWith("the daemon stopped") === true && told.length === 0 && await index.readReservation(d, as(ann)) === undefined && await opens(ben, d, o.ref), { cut, told });
+  }
+  if (!direct) {
+    // The share is made once the sweep has decided to remove the file, or the sweep runs once the share has read all it needs.
+    const seen = await put(ann, randomBytes(58)), late = await put(ann, randomBytes(59)), inTime = op(seen, ben), tooLate = op(late, ben), lapsed = ARTIFACT_RESERVATION_TTL_MS + HOUR;
+    let shared: string | undefined;
+    const foreign = await put(ann, randomBytes(61));
+    await shares.put(attachmentIndexKey(foreign, channel), "not a row");
+    await sweep(lapsed, undefined, async (point, d) => { if (point === "reclaim-decided" && d === seen) shared = await refusal(verbs.share(scope)(ctx(ann, inTime))); });
+    const kept = [await opens(ben, seen, inTime.ref), await refusal(share(ann, op(seen, ben)))];
+    const lateStored = await put(ann, randomBytes(60)), after = op(lateStored, ben);
+    at["recipient-read"] = async () => { await sweep(lapsed); };
+    const refused = await refusal(verbs.share(scope)(ctx(ann, after)));
+    const nothing = [await index.readShare(sharePlace(after.ref), lateStored), (await sweepKv.attach.one(attachmentIndexKey(lateStored, sharePlace(after.ref))))?.operation, await objects.stat(lateStored)];
+    cell("a share that another daemon makes once the sweep has decided to remove the file keeps the file, and its sharer still holds it; one that writes after the file was removed is refused and leaves nothing; a value that the daemon did not write keeps no file in an index row's place",
+      shared === "ok" && kept.join() === "true,ok" && refused === "permission-denied unknown share: not authorized for that file" && nothing[0] === undefined && nothing[1] === "DEL" && nothing[2] === undefined && await objects.stat(late) === undefined && await objects.stat(foreign) === undefined && (await refusal(share(ann, tooLate))).startsWith("permission-denied"), { shared, kept, refused, nothing });
+  }
 }
 
 try {

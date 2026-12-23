@@ -176,9 +176,9 @@ export class IndexRows {
     return this.put(key, row, { guard, previousSeq: revision });
   }
 
-  /** Leave a deletion marker. With `previousSeq` the key must still be at that revision. */
-  async delete(key: string, opts: { guard: Guard; previousSeq?: number }): Promise<void> {
-    await this.publish(key, opts, undefined);
+  /** Leave a deletion marker. With `previousSeq` the key must still be at that revision. Returns the marker's. */
+  delete(key: string, opts: { guard: Guard; previousSeq?: number }): Promise<number> {
+    return this.publish(key, opts, undefined);
   }
 
   /** One message on `key`. A row (`payload`) names the sequence it lands at, so it publishes only while

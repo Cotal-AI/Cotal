@@ -337,7 +337,7 @@ export class ArtifactVerbs {
 
   fetchChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchChunkReply> => {
     const args = sctx.request.args as unknown as ArtifactsFetchChunkInput;
-    const { meta, objects, gone } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args);
+    const { row, meta, objects, gone } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args);
     const direct = this.deps.direct?.();
     if (direct !== undefined)
       return directFetchChunk(direct, meta as DirectRecord, args as { offset: number; accept?: string[] },
@@ -347,6 +347,8 @@ export class ArtifactVerbs {
     const fits = sctx.replyFits;
     await this.deps.hold?.("fetch-read");
     const collected = await collectChunk(objects, meta, args.offset, fits, gone);
+    // The chunks are read by digest. While the record is still the one the share was made for, they were its own.
+    if (row.share !== undefined && !madeFor(row, await objects.stat(args.digest) ?? {})) throw gone();
     scope.fence.check(scope.generation, "the chunk reply");
     const complete = args.offset + collected.byteLength >= meta.size;
     return { data: collected.toString("base64"), complete };
@@ -407,7 +409,7 @@ export class ArtifactVerbs {
       state: "attached", confirmerLifecycleUid: caller.uid, name: possession.value.name, mediaType: possession.value.mediaType,
       size: possession.value.size, createdAt: now, expiresAt, pinned: false, reservationId: possession.value.reservationId,
       ...(record.epoch === undefined ? {} : { objectEpoch: record.epoch }),
-      ...(share === undefined ? {} : { share, ...(record.epoch === undefined && record.commitId !== undefined ? { commitId: record.commitId } : {}) }),
+      ...(share === undefined ? {} : { share, ...(record.epoch === undefined ? { commitId: record.commitId } : {}) }),
     }, guard);
     // Re-read possession after the insert, and roll back only an insert of our own (S19). On a direct
     // store removal claims the kept pointer before it deletes possession, so the pointer is read again
@@ -471,12 +473,15 @@ export class ArtifactVerbs {
     const expiresAt = await fence.refusals(() => this.locked("share", args.digest, async () => {
       // First, so a caller without the file never learns what stands under a ref.
       const held = await this.possessed("share", caller, args.digest, notYourFile);
+      // A share is for one stored object, so the store has to name it.
+      if (held.record.epoch === undefined && held.record.commitId === undefined)
+        throw notExecuted("failed-precondition", "share: this space's store cannot tell a stored file from a later one with the same content, so files cannot be shared here; nothing was shared");
       return await this.standing(index, caller, args)
         ?? await this.attach("share", caller, args.digest, sharePlace(args.ref), held, notYourFile, fence.guard, () => this.shareEnds(caller, args.to))
         // Another daemon wrote there meanwhile: its share answers.
         ?? await this.standing(index, caller, args);
     }));
-    if (expiresAt === undefined) throw new EpEnvelopeError("unavailable", "share: the share changed underneath this request; ask again with the same ref");
+    if (expiresAt === undefined) throw new EpEnvelopeError("unavailable", "share: the share changed underneath this request; ask again with the same ref", undefined, "unknown");
     fence.reply("the share reply");
     return { expiresAt };
   };
@@ -489,9 +494,12 @@ export class ArtifactVerbs {
     const fence = writeFence(scope);
     await this.locked("unshare", args.digest, async () => {
       const place = sharePlace(args.ref);
+      const indexed = await index.indexRowAt(place, args.digest);
       const row = await index.readAttachment(place, args.digest);
       if (row === undefined || endOf(row.value, caller) === undefined) throw notExecuted("not-found", `unshare: ${SHARE_CLOSED}`);
       if (row.value.state === "attached") await index.end(place, args.digest, row, this.now(), fence.guard);
+      // Also when the share had ended: the request that ended it may have stopped before this.
+      await index.dropIndexRow(place, args.digest, indexed, () => fence.guard("the ended share's index row"));
     });
     fence.reply("the unshare reply");
     return {};

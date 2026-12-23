@@ -35,7 +35,7 @@
  * two removal steps. It reads no object bytes and writes none.
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "@cotal-ai/core";
-import { isStored, type IndexSet } from "./artifact-index-rows.js";
+import { isStored, type IndexEntry, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, parseIndexKey } from "./artifact-keys.js";
 import { attachedFrom, attachmentsByDigest, channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
@@ -95,6 +95,28 @@ async function dropOrphanIndexRow(deps: SweepDeps, key: string): Promise<void> {
   });
 }
 
+/** Take the possessions of `digest` away before its bytes, or answer false because it is in use again. Until its own
+ *  serving ends, another daemon may attach this file or put it again, and it does not wait for this lock. It writes
+ *  an index row or a reservation first and reads or writes the possession after that. So the possessions go first
+ *  here, and then those rows are read again: either that daemon finds no possession and takes its attachment back,
+ *  or its row is seen here and the possessions are written back. */
+async function claim(deps: SweepDeps, digest: string): Promise<boolean> {
+  const { attach, possess, reserve } = deps.kv;
+  const taken: { from: IndexEntry; marker: number }[] = [];
+  let free = true;
+  for (const from of await possess.live(digestPrincipalFilter(digest))) {
+    try { taken.push({ from, marker: await possess.delete(from.key, { guard: () => deps.fence("the possession row delete"), previousSeq: from.revision }) }); }
+    catch (err) { if (!isCasLoss(err)) throw err; free = false; break; }
+  }
+  // The index rows that were here before are deleted by now; a refused value is none and keeps no bytes.
+  if (free && (await attach.live(digestIndexFilter(digest))).length === 0 && !(await reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return true;
+  for (const { from, marker } of taken) {
+    try { await possess.put(from.key, from.json<PossessionRow>(), { guard: () => deps.fence("the possession row put back"), previousSeq: marker }); }
+    catch (err) { if (!isCasLoss(err)) throw err; }
+  }
+  return false;
+}
+
 /** One sweep, all four passes. */
 export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const now = deps.now?.() ?? Date.now();
@@ -124,7 +146,11 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       catch (err) { if (isCasLoss(err)) return; throw err; }
       report.reservationsDeleted++;
       if (finished === false || used === true) return;
-      const unconfirmed = finished === true && used === false;
+      // Another daemon does not wait for this lock, and may have attached the file since the rows were read. The
+      // reservation is gone, so where they cannot be read again the first answer stands.
+      const usedNow = await attachedFrom(deps.kv.attach, k.digest, live.reservationId, attachments?.get(k.digest) ?? []).catch(() => used);
+      if (usedNow === true) return;
+      const unconfirmed = finished === true && usedNow === false;
       deps.emit({ event: unconfirmed ? UNCONFIRMED_COMMIT_EVENT : UNDECIDED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
       if (unconfirmed) report.unconfirmedCommits++;
     });
@@ -145,13 +171,13 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
     if (unsettled.has(digest)) continue;
     await deps.locks.ifFree(digest, async () => {
       // The sweeper holds no `STREAM.MSG.GET` (plan section 1): every point read here is an exact-key scan.
+      // The index row goes at the revision read before its attachment, so one a new attachment wrote
+      // meanwhile stays.
+      const indexKey = attachmentIndexKey(digest, place);
+      const idx = await deps.kv.attach.one(indexKey);
       const cur = await deps.kv.attach.one(e.key);
       if (cur?.operation !== "PUT") return;
       const live = cur.json<AttachmentRow>();
-      // The index row goes at the revision read before its channel row changed, so one a new attachment
-      // wrote meanwhile stays.
-      const indexKey = attachmentIndexKey(digest, place);
-      const idx = await deps.kv.attach.one(indexKey);
       const dropIndexRow = async (what: string) => { if (idx?.operation === "PUT") await deleteAt(deps.kv.attach, indexKey, idx.revision, deps.fence, what); };
       if (live.state === "attached" && !live.pinned && live.expiresAt <= now) {
         // Tombstone first, then drop its index row (plan obligation 1, S19): an expired row is not a
@@ -163,6 +189,9 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         if (!(await deleteAt(deps.kv.attach, e.key, cur.revision, deps.fence, "the tombstone delete"))) return;
         await dropIndexRow("the tombstone's index row delete");
         report.tombstonesDeleted++;
+      } else if (live.state === "expired" && live.share !== undefined) {
+        // The daemon that ended this share stopped before its index row went. No share is made here again.
+        await dropIndexRow("the ended share's index row delete");
       }
     });
   }
@@ -193,8 +222,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
       }
       if (holds.has(digest) || (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
       await deps.hold?.("reclaim-decided", digest);
-      for (const p of await deps.kv.possess.live(digestPrincipalFilter(digest)))
-        await deps.kv.possess.delete(p.key, { guard: () => deps.fence("the possession row delete") });
+      if (!(await claim(deps, digest))) return;
       // The store runs the fence immediately before each removal's effect (E18).
       await deps.objects.removeRecord(digest, deps.fence);
       await deps.hold?.("between-purges", digest);

@@ -116,8 +116,8 @@ The sender needs the `artifacts` capability. The recipient needs `artifacts` or 
 A share lasts 14 days. [`cotal_artifact_unshare`](mcp-tools.mdx#cotal_artifact_unshare) ends it before that:
 the sender takes the file back, or the recipient gives it up, for which the recipient needs `artifacts` too. It
 does not recall a copy somebody already saved. A download under way stops at the next part it asks for. On a store
-that sends the bytes by link, a link the recipient already has may still open its part until it runs out. The message
-stays, with the file's name, type, size and digest.
+that sends the bytes by link, a link the recipient already has is not revoked: it may open its part until it runs
+out or the file is removed. The message stays, with the file's name, type, size and digest.
 
 A share belongs to the two agents as they run now. If the recipient is replaced by a new start of the same
 agent, the new one cannot open the file: send it again. The message itself goes to the agent's name, like
