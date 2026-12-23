@@ -96,6 +96,9 @@ export async function deleteAt(kv: IndexRows, key: string, revision: number, gua
 
 /** The direct path's rows over one `artifact-data` connection's handles. */
 export class DirectIndex {
+  /** The generation marker as this service last read or wrote it here. */
+  known: GenerationRow | undefined;
+
   constructor(readonly kv: { possess: IndexRows; reserve: IndexRows }) {}
 
   upload(uploadId: string): Promise<Read<UploadRow>> { return readKey<UploadRow>(this.kv.reserve, directUploadKey(uploadId)); }
@@ -111,9 +114,15 @@ export class DirectIndex {
     return deleteAt(this.kv.possess, directPointerKey(digest), revision, guard, "the kept pointer delete");
   }
 
-  generation(): Promise<Read<GenerationRow>> { return readKey<GenerationRow>(this.kv.possess, directGenerationKey()); }
-  writeGeneration(r: Read<GenerationRow>, row: GenerationRow, guard: WriteGuard): Promise<number | undefined> {
-    return writeAt(this.kv.possess, directGenerationKey(), r, row, guard, "the storage generation");
+  async generation(): Promise<Read<GenerationRow>> {
+    const r = await readKey<GenerationRow>(this.kv.possess, directGenerationKey());
+    if (r.value !== undefined) this.known = r.value;
+    return r;
+  }
+  async writeGeneration(r: Read<GenerationRow>, row: GenerationRow, guard: WriteGuard): Promise<number | undefined> {
+    const revision = await writeAt(this.kv.possess, directGenerationKey(), r, row, guard, "the storage generation");
+    if (revision !== undefined) this.known = row;
+    return revision;
   }
 
   /** Create the marker. One that already exists is the same marker: a retry repairs a crash. */

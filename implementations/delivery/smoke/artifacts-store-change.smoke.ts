@@ -199,8 +199,8 @@ try {
   daemonLog.length = 0;
   const inc = await start();
   const hInc = await ask("artifactHolders");
-  check("an index holding rows of two stores is served as before, logged once at start, and reported inconsistent",
-    inc === "ok" && hInc.consistent === false && daemonLog.filter((l) => /holds rows of two stores/.test(l)).length === 1, { inc, hInc, lines: daemonLog.filter((l) => /two stores/.test(l)) });
+  check("an index holding rows of two stores is served as before, logged once at start, and reported inconsistent; no marker is made for either",
+    inc === "ok" && hInc.consistent === false && hInc.marker === null && (await marker()) === undefined && daemonLog.filter((l) => /holds rows of two stores/.test(l)).length === 1, { inc, hInc, lines: daemonLog.filter((l) => /two stores/.test(l)) });
   await kv.possess.delete(strayKey);
 
   // ---- every jetstream hold lapses; then a takeover to the direct store ----

@@ -2,19 +2,20 @@
  * Which store a space's artifact index belongs to, what it still holds, and moving it to another store
  * once it holds nothing (SPEC 13.23).
  *
- * Every row's tag names the store it was written for (`artifact-index-rows.ts`), and the direct path's
- * rows are of a kind no other store writes. So the index belongs to a direct store exactly when it holds
- * such a row, and the row says which. The generation marker is the first of them; when something else
- * replaced or removed it, the others still answer. No row of another store sits beside them, because a
- * space leaves a store only once nothing there is live, and the daemon removes the left store's rows
- * before it serves the new one. An index that holds rows of two stores is reported, never classified.
+ * The index belongs to the direct store its generation marker names, and to the default store when it has
+ * no marker. Only a marker this service wrote counts. Every row's tag also names the store it was written
+ * for (`artifact-index-rows.ts`), and a store's rows are removed before another one is served, so all rows
+ * name one store. An index that holds rows of two stores, or rows of a direct store without its marker, is
+ * reported as inconsistent and never classified. The daemon puts a lost marker back before it serves
+ * (`lostMarker`, `artifact-store-change.ts`).
  *
  * "Live" is every row that still names bytes, as the sweeps would keep them: an `attached` attachment
  * expired or not (its confirmer can still pin it back), a reservation before its deadline, a direct
  * upload that has not ended and its pending marker, and a kept pointer that a removal has claimed but
  * not finished.
  *
- * A refused value is no row of any store: it is not live, names no owner and is never removed here.
+ * A refused value is no row of any store: it names no owner, is not counted as live and is never removed
+ * here. What it held is not known, so a count of 0 does not say that nothing else holds bytes.
  */
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import {
@@ -98,23 +99,26 @@ function liveRowsOf(ix: IndexSnapshot, now: number): number {
     + ix.pointers.filter((k) => k.value.state === "claiming" || k.value.state === "deleting").length;
 }
 
-/** The direct store the index belongs to, and the generation its marker names. Without a marker the newest
- *  kept pointer or upload names it. */
-function markerOf(ix: IndexSnapshot): { configId: string; generation: string } | null {
-  const owner = directRows(ix)[0];
-  if (owner === undefined) return null;
-  const named = ix.marker ?? [...ix.pointers, ...ix.uploads].sort((a, b) => b.revision - a.revision)[0];
-  return { configId: owner.store, generation: typeof named?.value.generation === "string" ? named.value.generation : "unknown" };
-}
+const storesOf = (ix: IndexSnapshot): string[] => [...new Set(allRows(ix).map((r) => r.store))];
 
 export function holdersOf(ix: IndexSnapshot, now: number): ArtifactHolders {
-  const live = liveRowsOf(ix, now);
+  const live = liveRowsOf(ix, now), m = ix.marker;
   return {
-    marker: markerOf(ix),
+    marker: m === undefined ? null : { configId: m.store, generation: String(m.value.generation) },
     live: Math.min(live, HOLDERS_LIVE_CAP),
     capped: live > HOLDERS_LIVE_CAP,
-    consistent: new Set(allRows(ix).map((r) => r.store)).size <= 1,
+    consistent: storesOf(ix).length <= 1 && (m !== undefined || directRows(ix).length === 0),
   };
+}
+
+/** The marker an index without one must have had, or undefined when its rows do not say: at least one is of
+ *  a kind only a direct store has, and all name the same store. `generation` is there only when every kept
+ *  pointer and upload names that one. When they name several, none is known to be the lost one. */
+export function lostMarker(ix: IndexSnapshot): { configId: string; generation: string | undefined } | undefined {
+  const stores = storesOf(ix);
+  if (ix.marker !== undefined || stores.length !== 1 || directRows(ix).length === 0) return undefined;
+  const named = [...new Set([...ix.pointers, ...ix.uploads].map((r) => String(r.value.generation)))];
+  return { configId: stores[0]!, generation: named.length === 1 ? named[0] : undefined };
 }
 
 /** Which store the bound one is, for comparison with the index's owner. */

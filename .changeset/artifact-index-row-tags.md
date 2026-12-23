@@ -1,7 +1,6 @@
 ---
 "@cotal-ai/delivery": minor
 "@cotal-ai/workspace": minor
-"@cotal-ai/cli": minor
 ---
 
 The delivery daemon now tags every row of a space's artifact index with a key only that space's secret store holds, and uses no row without a valid tag.

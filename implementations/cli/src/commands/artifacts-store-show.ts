@@ -115,7 +115,7 @@ function showBlocks(space: string, bound: string | undefined, settings: Artifact
     if (s.proofFailed === true) lines.push("The store failed its last daily proof; new links are refused until it proves again.");
   } else rows.push(["Daemon", `not serving artifacts: ${String(serve.cause)}`]);
   if (holders !== undefined && !("unanswered" in holders)) {
-    const owner = holders.marker === null ? (holders.live === 0 ? "holds nothing live" : "belongs to jetstream")
+    const owner = holders.marker === null ? "belongs to jetstream"
       : `belongs to a direct store${named(holders.marker.configId) ? ` (${named(holders.marker.configId)})` : ""} at configId ${holders.marker.configId.slice(0, 12)}`;
     rows.push(["Index", owner]);
     rows.push(["Live rows", `${holders.capped ? "at least " : ""}${holders.live}`]);

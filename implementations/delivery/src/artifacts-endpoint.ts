@@ -49,7 +49,7 @@ import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-
 import type { ServedEndpointContext } from "./served-endpoints.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
 import { holdersOf, readIndex, type BoundStore } from "./artifact-holders.js";
-import { checkOwnership, finishPending, pendingTakeover, StoreChangeRefused, takeOver, type StoreChangeContext } from "./artifact-store-change.js";
+import { checkOwnership, finishPending, pendingTakeover, restoreMarker, StoreChangeRefused, takeOver, type StoreChangeContext } from "./artifact-store-change.js";
 
 /** How often the lease holder sweeps. The lifetimes it enforces are hours and days long. */
 const ARTIFACT_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -180,11 +180,15 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       candidate = objects;
       await proveStreams(data.nc, artifactIndexStreamNames(ctx.space), "artifact-data");
       stillOurs("before the artifact index key");
-      const seal = indexSeal(ctx.space, await artifactIndexKey(ctx.store, ctx.space), store, bound);
-      const dataKv = await openIndex(data.nc, ctx.space, seal, tails);
-      const sweepKv = await openIndex(sweeper.nc, ctx.space, seal, tails);
+      const indexKey = await artifactIndexKey(ctx.store, ctx.space);
+      const indexOn = (nc: NatsConnection, of: string) => openIndex(nc, ctx.space, new IndexSeal(ctx.space, indexKey, of), tails);
+      // Rows are tagged for the store bound now: a direct store by the location its material names, any
+      // other by name.
+      const owner = bound.direct ? bound.configId : store.name;
+      const dataKv = await indexOn(data.nc, owner);
+      const sweepKv = await indexOn(sweeper.nc, owner);
       const change: StoreChangeContext = {
-        space: ctx.space, bound, kv: sweepKv, store: ctx.store,
+        space: ctx.space, bound, kv: sweepKv, writable: (of) => indexOn(data.nc, of), store: ctx.store,
         now: () => Date.now(), log: ctx.log, stillOurs,
       };
       const ownership = await judgeOwnership(change, installed === undefined);
@@ -354,12 +358,6 @@ function openStore(store: ArtifactStore, space: string, data: NatsConnection, sw
   return objects;
 }
 
-/** What tags the rows of `space`'s index and checks them, for the store bound now: a direct store by the
- *  location its material names, any other by name. */
-function indexSeal(space: string, key: Uint8Array, store: ArtifactStore, bound: BoundStore): IndexSeal {
-  return new IndexSeal(space, key, bound.direct ? bound.configId : store.name);
-}
-
 /** delivery-admin `artifactHolders`: a fresh scan, on the installed set's sweeper when one serves,
  *  otherwise on a connection opened for this request from the stored sweeper credential. */
 async function holdersAnswer(ctx: ServedEndpointContext, store: ArtifactStore, installedKv: IndexSet | undefined, openSweeper: () => Promise<StoreConn>): Promise<unknown> {
@@ -395,10 +393,11 @@ async function stageMaterial(store: ArtifactStore, ctx: ServedEndpointContext): 
   return { material, bound };
 }
 
-/** Read-only, before the proof. A pending takeover (initial bind only) is checked and finished after
- *  the proofs: once finished the index holds nothing, so the bound store owns it. Otherwise an index
- *  whose owner is not the bound store and that holds anything refuses. Only an initial bind may change
- *  the index; a hot adoption over another store is refused. */
+/** Before the proof. A pending takeover (initial bind only) is checked and finished after the proofs: once
+ *  finished the index holds nothing, so the bound store owns it. Otherwise a lost generation marker is put
+ *  back, and an index whose owner is not the bound store and that holds anything refuses. Nothing else is
+ *  written here. Only an initial bind may move the index to another store; a hot adoption over another store
+ *  is refused. */
 async function judgeOwnership(change: StoreChangeContext, initial: boolean):
   Promise<{ kind: "serve" } | { kind: "take-over" } | { kind: "finish"; record: ArtifactStoreResidueRecord }> {
   const record = await pendingTakeover(change);
@@ -406,6 +405,7 @@ async function judgeOwnership(change: StoreChangeContext, initial: boolean):
     if (!initial) throw new StoreChangeRefused("a store change is not finished; the last-good store keeps serving until the daemon restarts and finishes it");
     return { kind: "finish", record };
   }
+  await restoreMarker(change);
   const ownership = await checkOwnership(change);
   if (ownership.kind === "take-over" && !initial)
     throw new StoreChangeRefused("the bound store does not own the space's artifact index; the last-good store keeps serving until the daemon restarts");

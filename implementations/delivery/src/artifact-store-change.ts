@@ -1,7 +1,9 @@
 /**
  * The daemon's side of a space changing artifact store (SPEC 13.23). It runs inside the `artifacts`
- * stage, in two parts:
+ * stage, in three parts:
  *
+ *  - `restoreMarker`, before anything judges the index: an index whose rows all name one direct store, but
+ *    whose generation marker is gone or was replaced by something else, gets its marker back.
  *  - `checkOwnership`, read-only, before the store's proof: an index whose owner is not the bound store
  *    and that still holds anything refuses the stage, naming what puts the binding back.
  *  - `takeOver`, only at the initial bind (no installed set) and only after the proofs passed: an index
@@ -16,14 +18,19 @@
 import type { SecretStore } from "@cotal-ai/core";
 import { readArtifactStoreProof, readArtifactStoreResidue, readArtifactStoreRetained, writeArtifactStoreResidue, type ArtifactStoreResidueRecord } from "@cotal-ai/workspace";
 import { JETSTREAM_ARTIFACT_STORE } from "./stores/jetstream-name.js";
-import { countKinds, holdersOf, leftRows, otherGenerations, outsideScope, owns, readIndex, type ArtifactHolders, type BoundStore, type IndexSnapshot } from "./artifact-holders.js";
+import { countKinds, holdersOf, leftRows, lostMarker, otherGenerations, outsideScope, owns, readIndex, type ArtifactHolders, type BoundStore, type IndexSnapshot } from "./artifact-holders.js";
+import { newGeneration } from "./artifact-direct.js";
+import { DirectIndex } from "./artifact-direct-index.js";
 import type { IndexSet } from "./artifact-index-rows.js";
 
 /** What the stage knows about the store it is binding and the space. */
 export interface StoreChangeContext {
   space: string;
   bound: BoundStore;
+  /** The index on the sweeper connection: scans and deletes. */
   kv: IndexSet;
+  /** The index on the data connection, whose rows are written for the store named. */
+  writable: (store: string) => Promise<IndexSet>;
   store: SecretStore;
   now: () => number;
   log: (line: string) => void;
@@ -53,7 +60,22 @@ export class StoreChangeRefused extends Error {}
 /** The one line about refused values an index holds, or undefined when it holds none. */
 function refusedLine(space: string, n: number): string | undefined {
   if (n === 0) return undefined;
-  return `${n} value${n === 1 ? "" : "s"} in space ${space}'s artifact index ${n === 1 ? "is" : "are"} not used, because this service did not write ${n === 1 ? "it" : "them"} or wrote ${n === 1 ? "it" : "them"} before index rows were tagged. A file ${n === 1 ? "it stands" : "they stand"} for opens again once its sender attaches it again; stored bytes are kept`;
+  return `${n} value${n === 1 ? "" : "s"} in space ${space}'s artifact index ${n === 1 ? "is" : "are"} not used, because this service did not write ${n === 1 ? "it" : "them"} or wrote ${n === 1 ? "it" : "them"} before index rows were tagged. What ${n === 1 ? "it holds" : "they hold"} is not known, so stored bytes are kept and no count of live rows includes ${n === 1 ? "it" : "them"}. A file sent before opens again once its sender attaches it again`;
+}
+
+/** Put back the generation marker of an index that lost it, from the rows this service wrote
+ *  (`lostMarker`). A marker of the service's own is never replaced. When the rows name several generations,
+ *  new files go under a new one: each kept pointer names its own. */
+export async function restoreMarker(c: StoreChangeContext): Promise<void> {
+  const lost = lostMarker(await readIndex(c.kv));
+  if (lost === undefined) return;
+  const index = new DirectIndex(await c.writable(lost.configId));
+  const at = await index.generation();
+  if (at.value !== undefined || at.otherStore !== undefined) return;
+  const row = { generation: lost.generation ?? newGeneration(), configId: lost.configId };
+  if ((await index.writeGeneration(at, row, (what) => c.stillOurs(`before ${what}`))) === undefined)
+    throw new StoreChangeRefused(`space ${c.space}'s artifact index changed while its generation marker was put back; the daemon looks again at its next start`);
+  c.log(`! artifacts: the generation marker of space ${c.space}'s artifact index was missing or not written by this service; it is back, for the direct store at configId ${row.configId.slice(0, 12)}, generation ${row.generation}`);
 }
 
 /** Read-only: classify the index against the bound store. Refuses (throws) only for a consistent index

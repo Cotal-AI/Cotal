@@ -78,16 +78,17 @@ export interface DirectDeps {
 /** Where a test may hold the direct path. */
 export type DirectHoldPoint = "after-marker" | "after-finalizing" | "after-copy" | "after-pointer" | "after-stamp" | "after-reservation" | "after-rows" | "before-receipt";
 
+export const newGeneration = (): string => randomBytes(8).toString("hex");
+
 /** The generation new uploads of the space go under, allocating one on the first write that needs it. A
- *  marker this service did not write counts as none. Kept objects are not lost with it: each kept pointer
- *  names its own generation. */
+ *  marker that is gone, or that something else replaced, is written again as this daemon last knew it. */
 export async function currentGeneration(deps: Pick<DirectDeps, "index" | "objects">, guard: WriteGuard, allocate: boolean): Promise<string | undefined> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const r = await deps.index.generation();
     if (r.value !== undefined) return r.value.generation;
     if (r.otherStore !== undefined) throw notExecuted("failed-precondition", `artifacts: ${inOtherStore(r.otherStore)}`);
-    if (!allocate) return undefined;
-    const row = { generation: randomBytes(8).toString("hex"), configId: deps.objects.direct.configId };
+    const row = deps.index.known ?? (allocate ? { generation: newGeneration(), configId: deps.objects.direct.configId } : undefined);
+    if (row === undefined) return undefined;
     if ((await deps.index.writeGeneration(r, row, guard)) !== undefined) return row.generation;
   }
   throw notExecuted("unavailable", "artifacts: the storage generation kept changing; retry");

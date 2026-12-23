@@ -9,8 +9,10 @@
  *    An older file opens again once its sender put the bytes again and confirmed the message it was sent in.
  *  - Direct store: the same, with no operator step. New uploads go under a new generation, and no older
  *    object is removed.
- *  - A generation marker anything else replaced or deleted closes no file: the kept pointers name their own
- *    generation, new uploads get another one, and the index still belongs to its store.
+ *  - A generation marker anything else replaced or deleted closes no file, and the daemon puts its own back:
+ *    while it serves, as it last knew it, and at a start, from its own rows, before it serves or judges the
+ *    index. Until then the index is reported as inconsistent, never as another store's. When its rows name
+ *    several generations, new files go under a new one.
  *  - The key: it stays across starts. An index that was deleted and made again takes no row of the one before
  *    it, at the very position it was written at. When the key is lost, no row is used, and an older file
  *    opens again once its sender attached it again. A read of the index for an operator writes no key.
@@ -36,10 +38,11 @@ import { referenceConfigId, referenceServer, stopReferenceServers } from "@cotal
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { attachmentIndexKey, directGenerationKey } from "../src/artifact-keys.js";
+import { servedIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 13;
+const EXPECTED_CELLS = 14;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -225,19 +228,39 @@ try {
   const ownerReplaced = await holders();
   const afterReplaced = await share(alice, randomBytes(6_000));
   const m2 = await markerOf();
-  check("with the marker replaced by anything else, files still open, the index still belongs to its store, and a new upload gets a generation of its own",
-    openReplaced.every((o) => o === "ok") && (ownerReplaced.marker as { configId?: string } | null)?.configId === referenceConfigId(A) && ownerReplaced.consistent === true
-      && (await opens(bob, afterReplaced)) === "ok" && m2?.auth !== undefined && m2.generation !== m1?.generation && m2.generation !== "0".repeat(16), { openReplaced, ownerReplaced, m2 });
+  const same = (m: Awaited<ReturnType<typeof markerOf>>) => m?.auth !== undefined && m.generation === m1?.generation && m.configId === referenceConfigId(A);
+  check("with the marker replaced by anything else, files still open, the index is reported as inconsistent and names no owner, and the next upload puts the same marker back",
+    openReplaced.every((o) => o === "ok") && ownerReplaced.marker === null && ownerReplaced.consistent === false && (await opens(bob, afterReplaced)) === "ok" && same(m2), { openReplaced, ownerReplaced, m1, m2 });
+  const files = async () => [await opens(bob, kept), await opens(bob, directNew), await opens(bob, afterReplaced)];
+  await stop();
   await kv.possess.delete(directGenerationKey());
   const restarted = await start();
-  const openDeleted = [await opens(bob, kept), await opens(bob, directNew), await opens(bob, afterReplaced)];
-  check("with the marker deleted, a restart serves every file", restarted === "ok" && openDeleted.every((o) => o === "ok") && (await markerOf()) === undefined, { restarted, openDeleted });
+  const m3 = await markerOf(), ownerRestored = await holders(), openDeleted = await files();
+  check("with the marker deleted, a restart puts the same one back before it serves, says so, and serves every file",
+    restarted === "ok" && same(m3) && (ownerRestored.marker as { generation?: string } | null)?.generation === m1?.generation && ownerRestored.consistent === true
+      && daemonLog.filter((l) => /generation marker of space \S+'s artifact index was missing or not written by this service; it is back/.test(l)).length === 1 && openDeleted.every((o) => o === "ok"), { restarted, m3, ownerRestored, openDeleted });
+  {
+    // A kept pointer of this store under an earlier generation.
+    await stop();
+    const own = (await servedIndex(conns.at(-1)!, space, store, referenceConfigId(A))).possess;
+    const pointer = `=k.${"ab".repeat(32)}`, earlier = "1".repeat(16);
+    await own.put(pointer, { uploadId: "0".repeat(32), epoch: "e", size: 1, name: "x", mediaType: "x/y", generation: earlier, state: "kept" }, unfenced);
+    await kv.possess.delete(directGenerationKey());
+    const several = await start();
+    const m4 = await markerOf();
+    check("when its rows name several generations, the restart takes none of them for the lost one: the marker names a new one and every file opens",
+      several === "ok" && m4?.auth !== undefined && m4.configId === referenceConfigId(A) && ![m1?.generation, earlier].includes(m4.generation) && (await files()).every((o) => o === "ok"), { several, m1, m4 });
+    await stop();
+    await kv.possess.delete(pointer);
+    await kv.possess.put(directGenerationKey(), JSON.stringify({ configId: "f".repeat(64), generation: "0".repeat(16) }));
+  }
   await clearArtifactStoreBinding(store, space);
   const leaving = await start();
+  const m5 = await markerOf();
   await bindReference(store, space, A);
   const backAgain = await start();
-  check("and the space cannot leave the store while they are live: the refusal names it by its configId",
-    leaving !== "ok" && /would make them unreachable/.test(leaving) && leaving.includes(referenceConfigId(A).slice(0, 12)) && backAgain === "ok" && (await opens(bob, kept)) === "ok", { leaving, backAgain });
+  check("with the marker replaced again, a start bound to another store puts it back too and is refused: the space cannot leave the store while files are live there, and the refusal names it by its configId",
+    leaving !== "ok" && /would make them unreachable/.test(leaving) && leaving.includes(referenceConfigId(A).slice(0, 12)) && same(m5) && backAgain === "ok" && (await opens(bob, kept)) === "ok", { leaving, m5, backAgain });
 
   // ---- the key lost ----
   await stop();

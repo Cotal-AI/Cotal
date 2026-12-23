@@ -604,8 +604,10 @@ try {
   // ---- generations ----
   {
     const g1 = (await dindex.generation()).value!.generation;
-    // An emptied index (a restore): drop every direct row and the generation.
+    // An emptied index (a restore): drop every direct row and the generation. The daemon that serves it was
+    // started since, so it remembers no marker.
     for (const rows of [kv.possess, kv.reserve, kv.attach]) for (const e of await rows.live()) await rows.delete(e.key, unfenced);
+    dindex.known = undefined;
     const oldKeys = await keys(`objects/${seg}/${g1}/`);
     const bytes = randomBytes(16_000);
     await putAll(alice, bytes);

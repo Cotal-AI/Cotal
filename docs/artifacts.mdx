@@ -111,11 +111,18 @@ when it was made, the row's key, the artifact store, the row itself and its posi
 stream. The daemon uses no row without a valid tag: a row written by anything else, moved to another
 key or published again gives no access.
 
-A value the daemon does not use is left where it is. While one stands in an attachment's or a
-reservation's place, the bytes it may have named are kept. If something overwrites or deletes an
+A value the daemon does not use is left where it is. What it held is not known, so while one stands in
+an attachment's or a reservation's place, the bytes it may have named are kept.
+[`cotal artifacts store`](cli-services.mdx#artifacts-store) counts only the daemon's own rows as live,
+so a count of 0 does not show that no older file is stored. If something overwrites or deletes an
 attachment's row, that file becomes unavailable in that channel until its sender attaches it again. On
 the default store, the record of the stored bytes themselves is not part of the index and carries no
 tag.
+
+On a direct store, one of the rows is the generation marker, which says that the index belongs to that
+store. If something overwrites or deletes it, files still open, and the daemon puts it back at the next
+upload or sweep, or from its other rows before it serves again after a restart. Until then the daemon
+reports the index as inconsistent.
 
 A position is only as fresh as the stream it is in. If the broker's own data is put back to an earlier
 point, the index is as it was then, removed attachments included.
