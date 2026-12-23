@@ -2022,6 +2022,9 @@ export class Manager {
    *  instead and refuses — the expiry outcome stands, never a late success over it. */
   protected serveTurnYield(c: { owner: string; actor: string; uid: string }, raw: Record<string, unknown>): Promise<{ goalId: string; state: string }> { return this.turnRelay.serveTurnYield(c, raw); }
 
+  /** Release only the ask relay whose checkpoint-plane answer was accepted. */
+  protected settleAnsweredAsk(args: { runId: string; stepKey: string; token: string }): Promise<boolean> { return this.turnRelay.settleAnsweredAsk(args); }
+
   /** A once seat's report that its task's handoff to its harness was not confirmed. The seat sealed
    *  the task before it reported, so nothing hands it over again; the task fails
    *  `delivery-unconfirmed` and the seat is stopped. The commit proves the seat's live currency, as

@@ -506,6 +506,29 @@ export class TurnRelay {
     if (key === undefined) throw new EpEnvelopeError("not-found", `no pending turn "${goalId}" on this manager`);
     const p = this.pendingTurns.get(key);
     if (!p) return this.settledTurnAnswer(key, goalId);
+    return await this.completeTurn(key, p, status, to, yieldNote);
+  }
+  /** Retire the ask relay whose pause was just answered. The pause answer is the ask's result; this
+   *  terminal only releases the seat's serialized relay queue. Checkpoints keep waiting for their
+   *  explicit yield or deadline, and coordinates that do not identify one exact ask change nothing. */
+  async settleAnsweredAsk(args: { runId: string; stepKey: string; token: string }): Promise<boolean> {
+    const matches = [...this.pendingTurns.entries()].filter(([, pending]) => {
+      try {
+        const payload = JSON.parse(pending.payload) as { run?: unknown; step?: unknown; ask?: { token?: unknown } };
+        return payload.run === args.runId && payload.step === args.stepKey && payload.ask?.token === args.token;
+      } catch { return false; }
+    });
+    if (matches.length === 0) return false;
+    if (matches.length > 1)
+      throw new EpEnvelopeError("internal", `more than one pending ask relay matches ${args.runId} ${args.stepKey}; none was settled`);
+    const [key, pending] = matches[0]!;
+    await this.completeTurn(key, pending, "done");
+    return true;
+  }
+  /** Commit the successful terminal shared by an explicit seat yield and an accepted ask answer. */
+  private async completeTurn(key: string, p: PendingTurn, status: string, to?: string, yieldNote?: string): Promise<{ goalId: string; state: string }> {
+    const gw = this.goalWriter;
+    if (!gw) throw new EpEnvelopeError("unavailable", "the manager goal-writer connection is not standing (SPEC 13.6)");
     await this.claimTurnHold(p);
     const epoch = this.serviceServe?.grant.epoch ?? 0;
     await this.deps.assertGoalWriterEpochCurrent(epoch);
@@ -530,7 +553,7 @@ export class TurnRelay {
     this.rememberSettledTurn(key, fact.state, at);
     if (p.once) this.deps.endOnceSeat(p, `yielded ${status}`);
     this.maybeStopTurnSweep();
-    return { goalId, state: fact.state };
+    return { goalId: p.goalId, state: fact.state };
   }
   /** A seat's answer for a turn no longer pending. A REPLY THAT WAS LOST IS NOT AN ANSWER THAT
    *  FAILED: the commit deleted the pending turn, so a retry found nothing and heard `not-found`,

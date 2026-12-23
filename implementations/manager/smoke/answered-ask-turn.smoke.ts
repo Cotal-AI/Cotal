@@ -1,0 +1,116 @@
+/** The Manager retires an ask's relay when that ask's checkpoint-plane answer is accepted. */
+import { TurnRelay, type PendingTurn, type TurnRelayDeps } from "../src/turn-relay.js";
+
+let pass = 0;
+let fail = 0;
+const check = (name: string, condition: boolean, detail?: unknown): void => {
+  if (condition) { pass += 1; console.log(`  ✓ ${name}`); }
+  else { fail += 1; console.log(`  ✗ FAIL: ${name}`, detail ?? ""); }
+};
+
+const seat = { name: "worker", owner: "local", actor: "worker", uid: "u1" };
+const ref = (goalId: string) => ({ endpoint: "manager", caller: { owner: "local", actor: "run", uid: "r1" }, goalId });
+const pending = (
+  goalId: string,
+  acceptedAt: number,
+  pause: { run: string; step: string; ask?: { token: string }; checkpoint?: { token: string } },
+): PendingTurn => ({
+  ref: ref(goalId), goalId, seat,
+  payload: JSON.stringify(pause), acceptedAt, deadlineAt: Date.now() + 60_000,
+  holdToken: `${goalId}-hold`, holdEpoch: 0,
+});
+
+function rig(): {
+  relay: TurnRelay;
+  rows: Map<string, PendingTurn>;
+  settled: string[];
+} {
+  const deps = {
+    goalWriter: () => undefined,
+    serviceServe: () => undefined,
+    space: "smoke",
+    managerInstanceId: () => "manager-instance",
+    execution: "runtime",
+    executionRefusal: "",
+    goalReconcileDone: () => true,
+    readinessTimeoutMs: () => 1_000,
+    adoptsSeats: () => false,
+    onceSeatReconciling: () => false,
+    assertGoalWriterEpochCurrent: async () => {},
+    emitGoalProgress: () => {},
+    noticeSeatTurns: () => {},
+    turnExecutorEpoch: () => 0,
+    endOnceSeat: () => {},
+    findManagedByTarget: () => undefined,
+    stopOnceSeat: () => {},
+    watchOnceExit: () => {},
+    retireOnceSeat: async () => ({ discard: async () => {} }),
+    forgetOnceWatch: () => {},
+  } satisfies TurnRelayDeps;
+  const relay = new TurnRelay(deps);
+  const internals = relay as unknown as {
+    pendingTurns: Map<string, PendingTurn>;
+    completeTurn(key: string, row: PendingTurn, status: string): Promise<{ goalId: string; state: string }>;
+  };
+  const settled: string[] = [];
+  internals.completeTurn = async (key, row, status) => {
+    settled.push(`${row.goalId}:${status}`);
+    internals.pendingTurns.delete(key);
+    return { goalId: row.goalId, state: "succeeded" };
+  };
+  return { relay, rows: internals.pendingTurns, settled };
+}
+
+const put = (rows: Map<string, PendingTurn>, row: PendingTurn): void => { rows.set(row.goalId, row); };
+const head = (relay: TurnRelay): string | undefined => relay.turnPendingFor(seat).turns[0]?.goalId;
+
+{
+  const { relay, rows, settled } = rig();
+  put(rows, pending("ask-1", 1, { run: "run-1", step: "/ask:size#0", ask: { token: "ask-1" } }));
+  put(rows, pending("next-turn", 2, { run: "run-1", step: "/turn:next#0" }));
+  const matched = await relay.settleAnsweredAsk({ runId: "run-1", stepKey: "/ask:size#0", token: "ask-1" });
+  check("a conforming answer retires its ask relay and the following turn is served without the ask deadline",
+    matched && settled.join() === "ask-1:done" && head(relay) === "next-turn", { settled, head: head(relay) });
+}
+
+{
+  const { relay, rows, settled } = rig();
+  put(rows, pending("attempt-1", 1, { run: "run-2", step: "/ask:size#0", ask: { token: "attempt-1" } }));
+  put(rows, pending("attempt-2", 2, { run: "run-2", step: "/ask:size#0", ask: { token: "attempt-2" } }));
+  put(rows, pending("ordinary", 3, { run: "run-2", step: "/turn:ordinary#0" }));
+  const matched = await relay.settleAnsweredAsk({ runId: "run-2", stepKey: "/ask:size#0", token: "attempt-1" });
+  check("a nonconforming answer retires only attempt N, so attempt N+1 is served before the following ordinary turn",
+    matched && settled.join() === "attempt-1:done" && head(relay) === "attempt-2" && rows.has("ordinary"),
+    { settled, head: head(relay), remaining: [...rows.keys()] });
+}
+
+{
+  const { relay, rows, settled } = rig();
+  put(rows, pending("ask-3", 1, { run: "run-3", step: "/ask:size#0", ask: { token: "ask-3" } }));
+  put(rows, pending("checkpoint-3", 2, { run: "run-3", step: "/checkpoint:approve#0", checkpoint: { token: "checkpoint-3" } }));
+  await relay.settleAnsweredAsk({ runId: "run-3", stepKey: "/ask:size#0", token: "ask-3" });
+  check("an accepted ask answer does not settle a checkpoint relay",
+    settled.join() === "ask-3:done" && rows.has("checkpoint-3") && head(relay) === "checkpoint-3",
+    { settled, remaining: [...rows.keys()] });
+}
+
+{
+  const { relay, rows, settled } = rig();
+  put(rows, pending("ask-4", 1, { run: "run-4", step: "/ask:size#0", ask: { token: "ask-4" } }));
+  const results = await Promise.all([
+    relay.settleAnsweredAsk({ runId: "another-run", stepKey: "/ask:size#0", token: "ask-4" }),
+    relay.settleAnsweredAsk({ runId: "run-4", stepKey: "/ask:other#0", token: "ask-4" }),
+    relay.settleAnsweredAsk({ runId: "run-4", stepKey: "/ask:size#0", token: "another-token" }),
+  ]);
+  check("an answer for another run, step, or token settles nothing",
+    results.every((matched) => !matched) && rows.has("ask-4") && settled.length === 0,
+    { results, settled, remaining: [...rows.keys()] });
+}
+
+const expected = 4;
+console.log(`\n${fail === 0 && pass === expected ? "ANSWERED ASK TURN SMOKE OK" : "ANSWERED ASK TURN SMOKE FAILED"} (${pass} passed, ${fail} failed)`);
+if (pass + fail !== expected) {
+  console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${expected} cells`);
+  process.exit(1);
+}
+process.exit(fail === 0 ? 0 : 1);
