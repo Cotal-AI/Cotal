@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
+import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type McpChangeOutput, type McpTemplatesOutput, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
 import { call, idle, runStarts, settledItem, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
 import { route } from "./harnesses.js";
@@ -99,6 +99,113 @@ async function mcpRefresh(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const stale = await refused(p, "native-controls", { kind: "mcp", cursor: before.nextCursor });
   const ok = updated && sameRegistration && changed && stale === "not-found/not-executed" && after.revision !== before.revision;
   return result(26, name, ok ? "pass" : "fail", `native connection closed ${updated}; registration kept without handshake title ${sameRegistration}; owner counter advanced ${Boolean(changed)}; older cursor ${stale}`);
+}
+
+async function settledMcpChange(p: SeatProbe, first: McpChangeOutput, ms: number): Promise<McpChangeOutput> {
+  if (first.state.status !== "pending" && first.state.status !== "applying") return first;
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) {
+    const next = await call<McpChangeOutput>(p, "mcp-change-state", { runtimeId: first.runtime.id, key: first.key });
+    if (!next.ok || !AGENT_CONTRACTS["mcp-change-state"]!.output.validate(next.data)) continue;
+    if (next.data.state.status !== "pending" && next.data.state.status !== "applying") return next.data;
+  }
+  return first;
+}
+
+function toolOutcome(p: SeatProbe, since: number, tool: string): { called: boolean; result: boolean; failed: boolean; refusal: boolean } {
+  let callId: string | undefined, resultSeen = false, failed = false, refusal = false;
+  for (const frame of p.frames().slice(since)) {
+    for (const event of frame.events) {
+      if (event.type === "TOOL_CALL_START" && event.toolCallName === tool && typeof event.toolCallId === "string") callId = event.toolCallId;
+      if (event.type === "CUSTOM" && event.name === "cotal.toolResult") {
+        const value = event.value as { toolCallId?: unknown; isError?: unknown } | undefined;
+        if (value?.toolCallId === callId) failed = value.isError === true;
+      }
+      if (!callId || event.toolCallId !== callId) continue;
+      if (event.type === "TOOL_CALL_RESULT") {
+        resultSeen = true;
+        if (typeof event.content === "string") refusal ||= /unknown|removed|not found/i.test(event.content);
+      }
+    }
+  }
+  return { called: callId !== undefined, result: resultSeen, failed, refusal };
+}
+
+async function sessionMcpLifecycle(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "OpenCode session-only MCP create, call, revoke and denied call";
+  if (!ctx.openCode243) return result(29, name, "not-served", "this acceptance cell is pinned to OpenCode 2.4.3");
+  if (route() !== "mock") return result(29, name, "no-evidence", "the operator route has no disposable provider and MCP fixtures");
+  const runtimeId = runtime(p);
+  const templates = await call<McpTemplatesOutput>(p, "mcp-templates", { runtimeId });
+  if (!templates.ok || !AGENT_CONTRACTS["mcp-templates"]!.output.validate(templates.data))
+    return result(29, name, "fail", `session MCP templates refused or invalid: ${templates.ok ? "invalid" : templates.code}`);
+  const stdio = templates.data.templates.find((entry) => entry.transport === "stdio");
+  const offered = templates.data.consent === "allowed" && stdio?.availability === "enabled" &&
+    stdio.persistence.some((entry) => entry.value === "session" && entry.effect === "now");
+  if (!offered) return result(29, name, "fail", "consent or the session stdio template was not enabled");
+
+  const serverName = "cloud-session";
+  const toolNames = [`${serverName}_session_echo`, `mcp__${serverName}__session_echo`, "session_echo"];
+  const callMarker = join(ctx.cwd, `${token("SESSION-MCP-CALLS")}.jsonl`);
+  const sentinel = token("SESSION-MCP-ECHO");
+  const createKey = key();
+  const createdCall = await call<McpChangeOutput>(p, "mcp-change", {
+    runtimeId, key: createKey, templates: templates.data.revision, op: "create", persistence: "session",
+    definition: { name: serverName, server: { transport: "stdio", command: process.execPath,
+      args: [join(ctx.cwd, "native-live-session-mcp.cjs"), callMarker] } },
+  });
+  if (!createdCall.ok || !AGENT_CONTRACTS["mcp-change"]!.output.validate(createdCall.data))
+    return result(29, name, "fail", `session MCP create refused or invalid: ${createdCall.ok ? "invalid" : createdCall.code}`);
+  const created = await settledMcpChange(p, createdCall.data, ctx.turnMs);
+  const createdView = await read(p, "mcp");
+  const row = createdView.kind === "mcp" ? createdView.items.find((entry) => entry.title === serverName) : undefined;
+  const registered = created.state.status === "applied" && created.evidence?.live === "proved" && row?.connection === "connected";
+  if (!registered || createdView.kind !== "mcp" || !row)
+    return result(29, name, "fail", `session MCP create was not applied and listed connected: ${created.state.status}`);
+
+  const offeredAt = Date.now();
+  await p.mesh.agentCall(p.seat, "turn", { text: p.harness.prompt("Reply with the token.", `ECHO:${sentinel}`) });
+  const offeredRequest = await until(() => p.nativeTools?.(offeredAt).find((tools) => toolNames.some((tool) => tools.includes(tool))), ctx.turnMs);
+  const nativeTool = toolNames.find((tool) => offeredRequest?.includes(tool));
+  await until(() => idle(p), ctx.turnMs);
+  if (!nativeTool) return result(29, name, "fail", "the created server's echo tool was not offered to the real model request");
+  const firstAt = p.frames().length, providerAt = Date.now();
+  const first = await turnFor(p, p.harness.prompt("Call the session echo tool once, then reply.",
+    `TOOL:${nativeTool}:${JSON.stringify({ text: sentinel })}`), "TOOL-DONE", ctx.turnMs);
+  await until(() => idle(p), ctx.turnMs);
+  const firstOutcome = toolOutcome(p, firstAt, nativeTool);
+  const calls = existsSync(callMarker) ? readFileSync(callMarker, "utf8").trim().split("\n").filter(Boolean) : [];
+  let recordedText: unknown;
+  try { recordedText = calls[0] === undefined ? undefined : (JSON.parse(calls[0]) as { text?: unknown }).text; } catch { recordedText = undefined; }
+  const followUpSawSentinel = p.providerSaw?.(providerAt).some((text) => text.includes(`echo:${sentinel}`)) === true;
+  const called = first.sent.ok && first.replied && firstOutcome.called && firstOutcome.result && !firstOutcome.failed && calls.length === 1 &&
+    recordedText === sentinel && followUpSawSentinel;
+  if (!called) return result(29, name, "fail", `configured MCP tool did not run once: turn ${first.replied}, event ${JSON.stringify(firstOutcome)}, calls ${calls.length}`);
+
+  const removeCall = await call<McpChangeOutput>(p, "mcp-change", {
+    runtimeId, key: key(), templates: templates.data.revision, op: "remove", persistence: "session",
+    revision: createdView.revision, resourceId: row.id,
+  });
+  if (!removeCall.ok || !AGENT_CONTRACTS["mcp-change"]!.output.validate(removeCall.data))
+    return result(29, name, "fail", `session MCP remove refused or invalid: ${removeCall.ok ? "invalid" : removeCall.code}`);
+  const removed = await settledMcpChange(p, removeCall.data, ctx.turnMs);
+  const removedView = await read(p, "mcp");
+  const absentAfterRemove = removed.state.status === "applied" && removed.evidence?.live === "proved" &&
+    removedView.kind === "mcp" && !removedView.items.some((entry) => entry.title === serverName);
+  if (!absentAfterRemove) return result(29, name, "fail", `session MCP remove was not applied and absent: ${removed.state.status}`);
+
+  const deniedAt = p.frames().length;
+  const denied = await call<{ id: string }>(p, "turn", { text: p.harness.prompt("Call the removed session echo tool once.",
+    `TOOL:${nativeTool}:${JSON.stringify({ text: sentinel })}`) });
+  if (!denied.ok) return result(29, name, "fail", `post-remove turn refused before the harness: ${denied.code}`);
+  const deniedSettled = await settledItem(p, denied.data.id);
+  await until(() => idle(p), ctx.turnMs);
+  const deniedOutcome = toolOutcome(p, deniedAt, nativeTool);
+  const callsAfter = existsSync(callMarker) ? readFileSync(callMarker, "utf8").trim().split("\n").filter(Boolean) : [];
+  const stateRefused = deniedSettled?.state.kind === "refused" && ["not-found", "failed-precondition"].includes(deniedSettled.state.code);
+  const blocked = callsAfter.length === 1 && (stateRefused ||
+    (deniedOutcome.called && deniedOutcome.result && deniedOutcome.failed && deniedOutcome.refusal));
+  return result(29, name, blocked ? "pass" : "fail",
+    `session template enabled; create applied and listed; real echo called once; remove applied and absent; same call refused as unknown or removed ${blocked}; no relaunch or saved-persistence claim`);
 }
 
 async function extensions(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
@@ -528,4 +635,5 @@ export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
   runReadCell(26, "OpenCode native MCP status refresh", mcpRefresh),
   runReadCell(27, "OpenCode conversation points", checkpoints),
   [28, "OpenCode live model choices", modelChoices],
+  runReadCell(29, "OpenCode session-only MCP create, call, revoke and denied call", sessionMcpLifecycle),
 ];

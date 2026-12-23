@@ -306,6 +306,31 @@ rl.on("line", line => {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
 });
 `);
+  writeFileSync(join(cwd, "native-live-session-mcp.cjs"), `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const { appendFileSync } = require("node:fs");
+const marker = process.argv[2];
+rl.on("line", line => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  let result = {};
+  if (request.method === "initialize") result = {
+    protocolVersion: request.params.protocolVersion,
+    serverInfo: { name: "cloud-session", version: "1" },
+    capabilities: { tools: {} },
+  };
+  else if (request.method === "tools/list") result = { tools: [{
+    name: "session_echo", description: "Echo one bounded fixture value.",
+    inputSchema: { type: "object", additionalProperties: false, required: ["text"], properties: { text: { type: "string", maxLength: 80 } } },
+  }] };
+  else if (request.method === "tools/call" && request.params?.name === "session_echo") {
+    const text = typeof request.params.arguments?.text === "string" ? request.params.arguments.text.slice(0, 80) : "";
+    appendFileSync(marker, JSON.stringify({ name: request.params.name, text }) + "\\n");
+    result = { content: [{ type: "text", text: ("echo:" + text).slice(0, 85) }] };
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
+});
+`);
 }
 
 /** pi runs the embedded connector. On the mock, the suite adds a provider and a skill to its profile. */

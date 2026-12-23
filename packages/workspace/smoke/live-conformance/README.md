@@ -90,11 +90,12 @@ OpenCode uses the same native cell numbers:
 26. On 2.4.3, a disposable MCP peer closes without starting a turn. The owner counter advances, the new read reports the closed connection, and the earlier page cursor is refused.
 27. On 2.4.3, a fresh checkpoint view is empty. Two fixture turns then yield two paged conversation points without prompt text, actions, or another model request. OpenCode 2.0.20 refuses the view.
 28. The signed owner searches the running model inventory on 2.0.20 and 2.4.3. The reply contains the selected model and its explicit effort, matches on a second owner connection, and carries no provider configuration or path. The reads start no run.
+29. On 2.4.3 the owner creates one session-only stdio MCP server, calls its real echo tool, removes it, and sees the same forced call refused as unknown or removed without a second server call. The cell does not relaunch the seat or claim saved persistence.
 
 Run the OpenCode native cases with `@opencode/cli@2.0.20` or `@opencode/cli@2.4.3` on `PATH`:
 
 ```sh
-COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=opencode COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24,26,27 packages/workspace/smoke/live-conformance/run.sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=opencode COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24,26,27,29 packages/workspace/smoke/live-conformance/run.sh
 ```
 
 The scripted provider route creates the MCP, skill and settings fixtures in a private sandbox. It needs no provider credential.

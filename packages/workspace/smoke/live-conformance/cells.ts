@@ -31,6 +31,7 @@ export interface SeatProbe {
   frames(): readonly SeatFrame[];
   /** The text the provider saw, when the suite runs its own provider. Undefined on a real route. */
   providerSaw?(since: number): string[];
+  nativeTools?(since: number): string[][];
   nativeInput?(token: string): ReadonlyArray<{ images: number; historyImages: number; last: string }>;
   attachRefused?(): boolean;
   discoveryQuiet?: boolean;
@@ -1167,10 +1168,10 @@ export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<num
   const out: CellResult[] = [];
   const opencode = p.harness.name === "opencode";
   const dedicated = opencode ? OPENCODE_NATIVE_CELLS : p.harness.name === "hermes" ? HERMES_NATIVE_CELLS : undefined;
-  const cells = dedicated ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...dedicated].sort(([a], [b]) => a - b) : CELLS;
+  const cells = dedicated ? [...CELLS.filter(([n]) => (n < 16 || n > 24) && !(opencode && n === 29)), ...dedicated].sort(([a], [b]) => a - b) : CELLS;
   for (const [n, listed, listedRun] of cells) {
-    // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones, and
-    // supplies cell 31 itself: no other harness runs it.
+    // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones.
+    // OpenCode also replaces cell 29, and a harness can supply cell 31: no other harness runs it.
     const own = (n >= 16 && n <= 24) || n === 31 ? p.harness.nativeCells?.[n] : undefined;
     if (n === 31 && !own) continue;
     if (n === 16 && !own && !dedicated && p.harness.name !== "pi" && !p.harness.structured) continue;

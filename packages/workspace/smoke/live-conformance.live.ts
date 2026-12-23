@@ -144,6 +144,10 @@ try {
   const u = cotal(fixture ? ["up", "--user-auth", "--idp", fixture.idp, "--detach", "--server", server, "--space", space] : ["up", "-f", join(sandbox.ROOT, "mesh.yaml"), "--server", server, "--detach"], env);
   if (u.status !== 0) throw new Error(`cotal up failed (${u.status})\n${u.stdout}\n${u.stderr}`);
   up = true;
+  if (route() === "mock" && wanted.includes("opencode") && (onlyCells === undefined || onlyCells.has(29))) {
+    const consent = cotal(["host", "mcp", "allow"], env);
+    if (consent.status !== 0) throw new Error(`cotal host mcp allow failed (${consent.status})\n${consent.stdout}\n${consent.stderr}`);
+  }
   if (fixture) {
     const sub = await fixture.login();
     const grant = cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--scope", "spawn,role:default,admin", "--label", "live conformance"], env);
@@ -203,6 +207,7 @@ try {
           ...(provider ? {
             discoveryQuiet: provider.requests().length === providerCount,
             providerSaw: (since: number) => provider.requests().filter((r) => r.at >= since).map((r) => r.text),
+            nativeTools: (since: number) => provider.requests().filter((r) => r.at >= since && !r.toolResult).map((r) => r.tools),
             nativeInput: (token: string) => provider.requests().filter((r) => !r.toolResult && r.last.includes(token) && !r.last.startsWith("User: ")).map((r) => ({ images: r.lastImages, historyImages: r.images, last: r.last })),
           } : {}),
           attachRefused: () => {
