@@ -23,7 +23,7 @@ import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
 import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
-import { runDaemonLogout } from "./logout-computer.js";
+import { logoutConsentRefusal, readDaemonLogoutReview, repairLogoutAccess, runDaemonLogout } from "./logout-computer.js";
 import { agentAppVersions, agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { createSignInAttempts } from "./agent-app-sign-in-attempts.js";
@@ -161,7 +161,7 @@ async function cancelAgentAppSignIn(req: { id: string; appVersion: string; attem
   await write({ ...base, ok: true, result: await signIns.cancel(req.attempt) });
 }
 
-type IdentityRequest = Extract<WorkerRequest, { op: "login-start" | "login-cancel" | "logout" }>;
+type IdentityRequest = Extract<WorkerRequest, { op: "login-start" | "login-cancel" | "logout" | "logout-review" | "logout-repair" }>;
 type ServiceRequest = Extract<WorkerRequest, { op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" }>;
 type RunManagerResult = (run: () => ManagerResult | Promise<ManagerResult>) => void;
 
@@ -194,11 +194,36 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
       }));
       return;
     }
-    if (req.op === "logout") {
+    if (req.op === "logout" || req.op === "logout-review" || req.op === "logout-repair") {
+      const base = { v: DAEMON_PROTOCOL_VERSION, id: req.id } as const;
+      const missing = req.op === "logout" ? logoutConsentRefusal(req) : undefined;
+      if (missing) {
+        counters.requestsRefused++;
+        replyTask(write({ ...base, ok: false, error: missing }));
+        return;
+      }
       if (loginActive || logoutActive) { void refuse(req.id, "LOGIN_IN_PROGRESS", "an account operation is already in progress on this daemon; wait for its result"); return; }
+      if (req.op === "logout-repair") {
+        logoutActive = true;
+        replyTask(reconciler.serial(async () => repairLogoutAccess(machineHome, req.idp, req.targets)).then(outcome => {
+          if (!outcome.ok) counters.requestsRefused++;
+          return outcome.ok ? write({ ...base, ok: true, result: outcome.result }) : write({ ...base, ok: false, error: outcome.error });
+        }, () => write({ ...base, ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Cotal couldn't check which files need access restored." } })).finally(() => { logoutActive = false; }));
+        return;
+      }
+      if (req.op === "logout-review") {
+        replyTask(readDaemonLogoutReview({ ...req, home: machineHome, managers, services, reconciler }).then(outcome => {
+          if (!outcome.ok) counters.requestsRefused++;
+          return outcome.ok ? write({ ...base, ok: true, result: outcome.result }) : write({ ...base, ok: false, error: outcome.error });
+        }, () => {
+          counters.requestsRefused++;
+          return write({ ...base, ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Cotal couldn't review what signing out stops." } });
+        }));
+        return;
+      }
       logoutActive = true;
       const onConversationCleanup = req.cleanupProgress ? () => { void write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, event: "logout-cleanup" }); } : undefined;
-      replyTask(runDaemonLogout({ home: machineHome, idp: req.idp, local: req.local, stopAgents: req.stopAgents, fixPermissions: req.fixPermissions, localOnly: req.localOnly, managers, services, reconciler, account, notifyStatusWatchers, onConversationCleanup }).then(async (outcome) => {
+      replyTask(runDaemonLogout({ ...req, home: machineHome, managers, services, reconciler, account, notifyStatusWatchers, onConversationCleanup }).then(async (outcome) => {
         if (outcome.ok) { await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: outcome.result }); return; }
         counters.requestsRefused++;
         await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: outcome.error });
@@ -206,6 +231,12 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
         counters.requestsRefused++;
         await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "the sign-out outcome could not be confirmed; no success is assumed" } });
       }).finally(() => { logoutActive = false; }));
+      return;
+    }
+    if (req.op !== "login-start") {
+      const { id } = req as WorkerRequest;
+      counters.requestsRefused++;
+      void write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code: "UNKNOWN_OP", message: "unknown request operation" } });
       return;
     }
     if (logoutActive) { void refuse(req.id, "LOGIN_IN_PROGRESS", "a sign-out is already in progress on this daemon; wait for its result"); return; }

@@ -8,16 +8,18 @@ import type { Readable, Writable } from "node:stream";
 import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateChoices, writeUpdateChoices, type UpdateChoices } from "@cotal-ai/workspace";
 import { isUpdateSettingsRefusalSentence, updateSettingsRefusalSentence } from "./update-settings-refusals.js";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
-import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
+import { daemonConnectionLost, loginViaDaemon, logoutRepairViaDaemon, logoutReviewViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, nativeDaemonPresence, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { InvalidServiceReceipt, readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
+import { heldAgentsForDisplay } from "./held-display.js";
 import { otherRuntimeRefusal } from "./guidance.js";
-import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
+import { canFixOwnedEntryModeOnPlatform, logoutConsentRefusal, readStoppedDaemonLogoutReview, repairStoppedLogoutAccess, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
+import { isFileAccessTargets, type FileAccessResult, type FileAccessTarget } from "./logout-entry-permissions.js";
 import { logTimePrefix, nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
-import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonGenerationState, type DaemonResponse } from "./protocol.js";
+import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, isReviewedLogout, LOGOUT_REVIEW_CHANGED, LOGOUT_REVIEW_MISSING, type AgentRowRequest, type DaemonGenerationState, type DaemonResponse, type LogoutReview, type ReviewedLogout } from "./protocol.js";
 import { pickUpOlderService, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
@@ -46,7 +48,9 @@ export type DesktopRequest =
   | { readonly op: "name"; readonly name?: string }
   | { readonly op: "spaces"; readonly refresh?: boolean }
   | { readonly op: "login"; readonly idp: string }
-  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean }
+  | { readonly op: "logout-review"; readonly idp: string; readonly localOnly?: boolean }
+  | { readonly op: "logout-repair"; readonly idp: string; readonly targets: readonly FileAccessTarget[] }
+  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly reviewed?: ReviewedLogout }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start"; readonly space: string }
   | { readonly op: "repair-plan"; readonly space?: string; readonly handover?: RepairHandover }
@@ -67,6 +71,10 @@ function parseHandover(value: unknown): { handover?: RepairHandover } {
 export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request must be an object");
   const o = value as Record<string, unknown>;
+  if (o.op === "logout-repair") {
+    if (Object.keys(o).length !== 3 || typeof o.idp !== "string" || o.idp.length > 2048 || !isFileAccessTargets(o.targets)) throw new Error("invalid file access repair");
+    return { op: o.op, idp: normalizeIdpUrl(o.idp), targets: o.targets };
+  }
   if (o.op === "about") {
     if (Object.keys(o).some(key => !["op", "ownership"].includes(key)) || (o.ownership !== undefined && typeof o.ownership !== "boolean")) throw new Error("invalid about request");
     return { op: "about", ...(o.ownership === true ? { ownership: true } : {}) };
@@ -100,7 +108,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   const simple = ["command-line", "status", "status-watch", "log", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "manager-start"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "install" ? ["op", "acceptsPending"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name", "elsewhere"] : o.op === "agent-app-setup" ? ["op", "name", "space"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "install" ? ["op", "acceptsPending"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout-review" ? ["op", "idp", "localOnly"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly", "reviewed"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name", "elsewhere"] : o.op === "agent-app-setup" ? ["op", "name", "space"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-release") {
     if (typeof o.version !== "string" || !/^\d+\.\d+\.\d+$/.test(o.version)) throw new Error("invalid release version");
@@ -158,15 +166,25 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: "setup", space: o.space, idp: normalizeIdpUrl(o.idp) };
   }
+  if (o.op === "logout-review") {
+    if (o.localOnly !== undefined && typeof o.localOnly !== "boolean") throw new Error("invalid logout option");
+    return { op: o.op, idp: normalizeIdpUrl(o.idp), ...(o.localOnly !== undefined ? { localOnly: o.localOnly } : {}) };
+  }
   if (o.op === "logout") {
+    if (o.fixPermissions === true) return { op: o.op, idp: normalizeIdpUrl(o.idp), fixPermissions: true };
     if ([o.stopAgents, o.fixPermissions, o.localOnly].some(value => value !== undefined && typeof value !== "boolean")) throw new Error("invalid logout option");
-    if (o.fixPermissions === true && o.localOnly === true) throw new Error("conflicting logout options");
+    let reviewed: ReviewedLogout | undefined;
+    if (o.reviewed !== undefined) {
+      if (o.stopAgents !== true || !isReviewedLogout(o.reviewed)) throw new Error("invalid logout review");
+      reviewed = o.reviewed;
+    }
     return {
       op: "logout",
       idp: normalizeIdpUrl(o.idp),
       ...(o.stopAgents !== undefined ? { stopAgents: o.stopAgents as boolean } : {}),
       ...(o.fixPermissions !== undefined ? { fixPermissions: o.fixPermissions as boolean } : {}),
       ...(o.localOnly !== undefined ? { localOnly: o.localOnly as boolean } : {}),
+      ...(reviewed ? { reviewed } : {}),
     };
   }
   return { op: "login", idp: normalizeIdpUrl(o.idp) };
@@ -315,12 +333,12 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
   const ids = asked.lines.map(line => line.id);
   const named = req.agents;
   const same = named !== undefined && named.length === ids.length && named.every((id, index) => id === ids[index]);
-  if (req.confirm !== true || !same) return confirmLines(asked.lines);
+  if (req.confirm !== true || !same) return confirmLines(asked.lines, asked.running, home);
   const fresh = await runningAgentNames(paths, opts, home);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
   const freshIds = fresh.lines.map(line => line.id);
   const unchanged = freshIds.length === ids.length && freshIds.every((id, index) => id === ids[index]);
-  if (!unchanged) return confirmLines(fresh.lines);
+  if (!unchanged) return confirmLines(fresh.lines, fresh.running, home);
   let held: Awaited<ReturnType<typeof holdServiceAgents>> | undefined;
   try {
     const stopped = await withAppMutation(paths, () => stopInstalled(paths, home, freshIds, async () => {
@@ -329,13 +347,14 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
     }));
     return { state: "stopped", unit: stopped.unit, agents: stopped.agents };
   } catch (error) {
-    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED" && held) return confirmLines(held.lines);
+    if (error instanceof CommandFailure && error.code === "CONFLICT" && error.native?.code === "AGENTS_CHANGED" && held) return confirmLines(held.lines, held.running, home);
     throw error;
   } finally { held?.release(); }
 }
 
-function confirmLines(lines: readonly ServiceLine[]): { state: "needs-confirm"; agents: string[]; lines: ServiceLine[] } {
-  return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines] };
+async function confirmLines(lines: readonly ServiceLine[], running: boolean, home: string | undefined) {
+  return { state: "needs-confirm", agents: lines.map(line => line.label), lines: [...lines],
+    ...(running ? { heldAgents: await heldAgentsForDisplay(home) } : {}) };
 }
 
 function stoppedServiceAccountDetail(home: string | undefined): { readonly idpUrl: string; readonly label?: string } | undefined {
@@ -418,6 +437,12 @@ export function sanitizeDesktopLogoutError(
   err: LogoutErrorEnvelope | Extract<DaemonResponse, { readonly ok: false }>["error"],
   targetPlatform: NodeJS.Platform = process.platform,
 ): Record<string, unknown> {
+  const repair = isFileAccessTargets(err.repair?.targets) ? { targets: err.repair.targets.map(copyAccessTarget) } : undefined;
+  if (err.code === "REVIEW_REQUIRED" && repair) return { code: err.code, outcome: "refused", message: "Review which files need access restored before making changes.", repair };
+  if (err.code === "REVIEW_REQUIRED") return {
+    code: err.code, outcome: "refused", message: err.review ? LOGOUT_REVIEW_CHANGED : LOGOUT_REVIEW_MISSING,
+    ...(err.review ? { review: desktopLogoutReviewResult(err.review) } : {}),
+  };
   const detailRaw = "detail" in err && err.detail && typeof err.detail === "object" ? err.detail as Record<string, unknown> : undefined;
   if (detailRaw?.stateChanged === true && !("fix" in detailRaw) && !("fixFailed" in detailRaw) && !("localOnlyFailed" in detailRaw)) {
     const optFile = detailRaw.file;
@@ -484,6 +509,7 @@ export function sanitizeDesktopLogoutError(
       code: err.code,
       ...("outcome" in err && err.outcome ? { outcome: err.outcome } : {}),
       message,
+      ...(fix === "permissions" && repair ? { repair } : {}),
       detail: {
         file,
         fix,
@@ -548,6 +574,8 @@ async function desktopLogout(
   version: string,
   onConversationCleanup: () => void,
 ): Promise<unknown> {
+  const missing = logoutConsentRefusal(req);
+  if (missing) return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(missing) };
   const memberSpaces = home === undefined || home === homeCotalDir() ? logoutMemberSpaces(homeCotalDir(), req.idp) : undefined;
   let status: Awaited<ReturnType<typeof queryDaemon>>;
   try {
@@ -564,6 +592,7 @@ async function desktopLogout(
         stopAgents: req.stopAgents,
         fixPermissions: req.fixPermissions,
         localOnly: req.localOnly,
+        reviewed: req.reviewed,
         onConversationCleanup,
       });
       return outcome.ok
@@ -578,12 +607,56 @@ async function desktopLogout(
   }
   const reply = await exchangeDesktopRequest(client, req, status.result.logoutCleanupProgress ? onConversationCleanup : undefined);
   if (!reply.ok) {
-    if (unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
+    if ((req.reviewed && ["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.error.code)) || unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
   }
   return "result" in reply
     ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result, memberSpaces) }
     : { ...reply, event: "result" };
+}
+
+function desktopLogoutReviewResult({ idp, mode, account, spaces }: LogoutReview): LogoutReview {
+  return {
+    kind: "logout-review", idp, mode,
+    account: account.kind === "signed-in" ? { kind: account.kind, owner: account.owner } : { kind: account.kind },
+    spaces: spaces.map(({ space, agents }) => ({ space, agents: agents?.map(({ id, name, application }) => ({ id, name, application })) ?? null })),
+  };
+}
+
+function copyAccessTarget({ path, kind, from, to }: FileAccessTarget): FileAccessTarget {
+  return { path, kind, from, to };
+}
+
+async function desktopLogoutRepair(req: Extract<DesktopRequest, { op: "logout-repair" }>, client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, home: string | undefined) {
+  const base = { v: 1, event: "result" } as const;
+  let reply: Awaited<ReturnType<typeof logoutRepairViaDaemon>>;
+  try { reply = await logoutRepairViaDaemon({ ...client, ...req }); }
+  catch (error) {
+    const mapped = otherRuntimeRefusal(error, client.paths, home);
+    if (mapped !== error || !(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") throw mapped;
+    const stopped = await repairStoppedLogoutAccess({ ...req, paths: client.paths, home: home ?? homeCotalDir(), daemonHome: home });
+    reply = stopped.ok ? stopped : { ok: false, ...stopped.error };
+  }
+  if (!reply.ok) return { ...base, ok: false, error: sanitizeDesktopLogoutError(reply as LogoutErrorEnvelope) };
+  const targets = reply.result.targets.map(row => ({ ...copyAccessTarget(row), outcome: row.outcome }));
+  if (!isFileAccessTargets(targets.map(copyAccessTarget)) || targets.some(row => !["changed", "changed-not-confirmed", "not-changed"].includes(row.outcome))) throw new Error("invalid file access result");
+  return { ...base, ok: true, result: { kind: "logout-repair", targets } satisfies FileAccessResult };
+}
+
+async function desktopLogoutReview(req: Extract<DesktopRequest, { op: "logout-review" }>, client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, home: string | undefined, version: string) {
+  const base = { v: 1, event: "result" } as const;
+  try {
+    const reply = await logoutReviewViaDaemon({ ...client, ...req });
+    if (reply.ok) return { ...base, ok: true, result: desktopLogoutReviewResult(reply.result) };
+    if (["UNKNOWN_OP", "UNKNOWN_FIELD"].includes(reply.code)) return desktopUnsupported();
+    return { ...base, ok: false, error: sanitizeDesktopLogoutError(reply as LogoutErrorEnvelope) };
+  } catch (rawError) {
+    const mapped = otherRuntimeRefusal(rawError, client.paths, home);
+    if (mapped !== rawError || !(rawError instanceof EndpointRefusal) || rawError.code !== "NOT_RUNNING") throw mapped;
+    const reply = await readStoppedDaemonLogoutReview({ ...req, paths: client.paths, home: home ?? homeCotalDir(), daemonHome: home, version });
+    return reply.ok ? { ...base, ok: true, result: desktopLogoutReviewResult(reply.result) }
+      : { ...base, ok: false, error: sanitizeDesktopLogoutError(reply.error) };
+  }
 }
 
 function desktopProtocolMatches(status: import("./protocol.js").DaemonStatus, version: string): boolean {
@@ -851,6 +924,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   let target: ReturnType<DesktopBridgeOptions["resolveTarget"]> | undefined;
   let startedAt: number | undefined;
   let omittedRelativePathEntries: readonly string[] = [];
+  let terminalPathNote: string | undefined;
   try {
     if (req.op === "update-policy") {
       emit(updatePolicyFrame(req));
@@ -893,6 +967,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       const discovered = await discoverDesktopApplicationPath();
       process.env.PATH = discovered.path;
       omittedRelativePathEntries = discovered.omittedRelativeEntries;
+      terminalPathNote = discovered.terminalPathNote;
+      if (terminalPathNote) emit({ v: 1, event: "setup-progress", line: `service: ${terminalPathNote}`, progress: { step: "install", outcome: "running", detail: terminalPathNote } });
       if (omittedRelativePathEntries.length) {
         const detail = `left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}`;
         emit({ v: 1, event: "setup-progress", line: `service: ${detail}`, progress: { step: "install", outcome: "running", detail } });
@@ -952,6 +1028,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     }); }
     if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version, () => emit({ v: 1, event: "logout-cleanup" }))); return; }
+    if (req.op === "logout-review") { emit(await desktopLogoutReview(req, client, home, opts.version)); return; }
+    if (req.op === "logout-repair") { emit(await desktopLogoutRepair(req, client, home)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
     if (req.op === "status") { emit({ ...status, event: "result", result: desktopStatus(status.result, opts.version) }); return; }
@@ -1018,9 +1096,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       : code === "PEER_UID_MISMATCH" || code === "PEER_NOT_LOCK_OWNER" ? "The local daemon identity could not be verified. The requested change was not sent."
       : code === "DAEMON_LOST" ? "The background service stopped before this could finish, so it did not complete. Try again when the service is running."
       : "The operation could not be completed, and no success is assumed. Settings shows the background service log.";
-    const message = (req.op === "setup" || req.op === "install") && omittedRelativePathEntries.length
-      ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
-      : baseMessage;
+    const pathNotes = [omittedRelativePathEntries.length ? `Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.` : undefined, terminalPathNote].filter(Boolean);
+    const message = pathNotes.length ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} ${pathNotes.join(" ")}` : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : noService ? { detail: { installed: false } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
       ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
     } });
@@ -1046,9 +1123,14 @@ function updatePolicyFrame(req: Extract<DesktopRequest, { readonly op: "update-p
 }
 
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
+type DesktopExchangeRequest = Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" | "logout-review" } | { readonly space: string }>, { readonly op: "setup" }>;
+type DesktopExchangeResponse = DaemonResponse extends infer Frame ? Frame extends { result: infer Result } ? Omit<Frame, "result"> & { result: Exclude<Result, LogoutReview | FileAccessResult> } : Frame : never;
+
+export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Exclude<DesktopExchangeRequest, { op: "logout-review" }>, onConversationCleanup?: () => void): Promise<DesktopExchangeResponse>;
+export function exchangeDesktopRequest(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: Extract<DesktopExchangeRequest, { op: "logout-review" }>): Promise<DaemonResponse>;
 export async function exchangeDesktopRequest(
   opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
-  request: Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" } | { readonly space: string }>, { readonly op: "setup" }>,
+  request: DesktopExchangeRequest,
   onConversationCleanup?: () => void,
 ): Promise<DaemonResponse> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
