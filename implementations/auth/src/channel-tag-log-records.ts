@@ -85,8 +85,7 @@ function checkpointAllocation(value: unknown, head: RegistrationHead, seen: Set<
   if (row.marker && row.marker.position > before || row.recovery && row.recovery.position > before) return undefined;
   if (row.marker && row.marker.epoch !== row.epoch || row.recovery && row.recovery.epoch < row.epoch) return undefined;
   if (row.cleanup && !row.recovery) return undefined;
-  if ((registration.stop !== undefined || registration.decision !== undefined) && !terminal || row.cleanup && !terminal
-    || row.recovery && !terminal && row.marker) return undefined;
+  if ((registration.stop !== undefined || registration.decision !== undefined) && !terminal || row.cleanup && !terminal) return undefined;
   if (terminal) {
     const snapshot = { head, revision: Number.MAX_SAFE_INTEGER, indexProved: true };
     const verified = verifiedTagTerminal(registration, snapshot);
@@ -96,7 +95,6 @@ function checkpointAllocation(value: unknown, head: RegistrationHead, seen: Set<
       || row.slots !== (row.recovery && !row.cleanup ? 1 : 0)) return undefined;
     if (row.recovery && terminal.kind === "stored") return undefined;
   } else {
-    if (marker && marker.position !== before) return undefined;
     const promised = row.recovery ? promisedSlots - 1 : promisedSlots - (row.marker ? 1 : 0);
     if (row.slots !== promised) return undefined;
   }

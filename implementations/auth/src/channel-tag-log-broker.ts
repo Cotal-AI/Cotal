@@ -220,11 +220,13 @@ function pointBefore(bound: LogBinding, checkpoint: RequestCheckpoint): RequestL
     revision: checkpoint.before.revision, floor: checkpoint.before.floor });
 }
 
-function startCheckpoint(bound: LogBinding, message: StoredMsg, retained: number, spent: number): RequestLogHistory {
+function startCheckpoint(bound: LogBinding, message: Pick<StoredMsg, "subject" | "seq" | "data" | "header">,
+  retained: number, spent: number,
+): RequestLogHistory {
   const header = message.header, id = header?.get("Nats-Msg-Id"), event = decodeLogEvent(header?.get(transitionHeader) ?? "");
   const checkpoint = decodeCheckpoint(Buffer.from(message.data).toString(), bound.placement.incarnation);
   if (!id?.startsWith(`${bound.placement.incarnation}:`) || !isTagAttemptId(id.slice(bound.placement.incarnation.length + 1))
-    || event?.kind !== "checkpoint" || event.epoch !== bound.epoch || header?.get("Nats-Rollup") !== "sub" || !checkpoint
+    || event?.kind !== "checkpoint" || header?.get("Nats-Rollup") !== "sub" || !checkpoint
     || message.subject !== bound.subject || message.seq !== checkpoint.before.position + 1
     || header.toString() !== headerFor(bound, id, event, pointBefore(bound, checkpoint), true).toString()) {
     throw new Error("invalid checkpoint record");
@@ -248,7 +250,7 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   if (!finite(first_seq) || !finite(last_seq) || messages < 1 || messages > bound.limits.maxMessages || first_seq > last_seq) {
     throw new ChannelTagStoreUnavailable("incomplete retained history");
   }
-  let history: RequestLogHistory | undefined;
+  let history: RequestLogHistory | undefined, start = -1;
   try {
     const retained: StoredMsg[] = [], charges: number[] = [];
     for (let seq = first_seq; seq <= last_seq; seq++) {
@@ -257,7 +259,7 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
       retained.push(message);
       charges.push(message.data.byteLength + Buffer.byteLength(message.header?.toString() ?? "") + bound.overhead);
     }
-    let start = retained.findLastIndex(message => decodeLogEvent(message.header?.get(transitionHeader) ?? "")?.kind === "checkpoint");
+    start = retained.findLastIndex(message => decodeLogEvent(message.header?.get(transitionHeader) ?? "")?.kind === "checkpoint");
     if (start < 0) start = retained[0]?.seq === 1 ? 0 : -1;
     if (start < 0) throw new Error("retained history has no genesis or checkpoint");
     const first = retained[start];
@@ -357,7 +359,12 @@ export async function checkpointRequestLog(bound: LogBinding, history: RequestLo
   const id = `${bound.placement.incarnation}:${nonce}`, body = Buffer.from(encodeCheckpoint(checkpoint));
   const header = headerFor(bound, id, event, previous, true), encodedHeader = header.toString();
   const point = pointFor(bound, checkpoint.head, id, body, encodedHeader, previous);
-  if (!fits(bound, history, body, encodedHeader, event)
+  const encoded = { subject: bound.subject, seq: point.seq, data: body, header };
+  let decoded: RequestLogHistory;
+  try { decoded = startCheckpoint(bound, encoded, 1, body.byteLength + Buffer.byteLength(encodedHeader) + bound.overhead); }
+  catch { return "unavailable"; }
+  if (!isDeepStrictEqual(decoded.rows, history.rows) || !isDeepStrictEqual(decoded.snapshot?.head, history.snapshot.head)
+    || !fits(bound, history, body, encodedHeader, event)
     || !targetFitsCheckpoint(bound, history, head, target, checkpoint, point, body, encodedHeader)) return "unavailable";
   logTime(bound);
   const result = await bound.proofs.authority.accept({ kind: "checkpoint", epoch: bound.epoch, at: checkpoint.head.now,
@@ -423,12 +430,14 @@ function requestRegFits(bound: LogBinding, head: RegistrationHead) {
     slots: row.terminal ? 0 : promisedSlots, ...(row.terminal ? { marker: largestMarker } : {
       marker: largestMarker, recovery: { ...largestMarker, kind: "recovery" as const }, cleanup: true as const,
     }) }));
-  const checkpoint = encodeCheckpoint({ v: 1, before: { position: Number.MAX_SAFE_INTEGER, id, digest: "x".repeat(64),
-    revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor }, rows, head });
+  const before = { position: Number.MAX_SAFE_INTEGER, id, digest: "x".repeat(64),
+    revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor };
+  const checkpoint = encodeCheckpoint({ v: 1, before, rows, head });
   const checkpointHeader = headerFor(bound, id, { kind: "checkpoint", epoch: Number.MAX_SAFE_INTEGER }, {
     ...bound.placement, stream: bound.stream, created: bound.created, config: bound.config, seq: Number.MAX_SAFE_INTEGER,
     id, digest: "x".repeat(64), revision: tagPolicyRevision(rawTagPolicy(head)), floor: head.floor,
   }, true);
   return tagRecordFits(bound.envelope, future, Buffer.byteLength(header.toString()))
-    && tagRecordFits(bound.envelope, Buffer.byteLength(checkpoint), Buffer.byteLength(checkpointHeader.toString()));
+    && tagRecordFits(bound.envelope, Buffer.byteLength(checkpoint) + growth,
+      Buffer.byteLength(checkpointHeader.toString()));
 }
