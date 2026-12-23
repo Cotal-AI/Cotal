@@ -210,36 +210,40 @@ type ClearDeps = Pick<DirectDeps, "index" | "charges" | "now" | "objects"> & {
  *  and `unknown` when the index does not say. */
 export type CopyStanding = "kept" | "stray" | "unknown";
 
-/** Whether the store finished this removal within {@link REMOVAL_WAIT_MS}. One it finishes later counts only once it is
- *  asked again: every removal here can be repeated. */
-export async function answered(removal: Promise<void>): Promise<boolean> {
+/** What came of a removal: `late` when the store had not answered within {@link REMOVAL_WAIT_MS}. One it finishes after
+ *  that counts only once it is asked again: every removal here can be repeated. */
+export type Removed = "done" | "refused" | "late";
+
+export async function removed(removal: Promise<void>, refusal: (e: Error) => void = () => {}): Promise<Removed> {
   let timer: NodeJS.Timeout | undefined;
-  try { return await Promise.race([removal.then(() => true), new Promise<false>((r) => { timer = setTimeout(() => r(false), REMOVAL_WAIT_MS); })]); }
+  const answer = removal.then((): Removed => "done", (e: Error): Removed => { refusal(e); return "refused"; });
+  try { return await Promise.race([answer, new Promise<Removed>((r) => { timer = setTimeout(() => r("late"), REMOVAL_WAIT_MS); })]); }
   finally { clearTimeout(timer); }
 }
 
 /** Remove what an ended upload left in the store: the bytes of its stage, and its copy when that is a stray. Its row
  *  says `left` from its end until both are settled. That long it is charged, and a later sweep, by whichever daemon,
- *  tries again. `standing` judges the copy. With no pointer only the sweep can, so it passes its own. Returns false
- *  when the store did not answer in time. */
-export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, standing = (row: UploadRow) => copyByPointer(deps, uploadId, row)): Promise<boolean> {
-  if (deps.clearsLater) return true;
+ *  tries again. Each is asked for whatever came of the other. `standing` judges the copy. With no pointer only the
+ *  sweep can, so it passes its own. Returns `done` once nothing is left to do. */
+export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, standing = (row: UploadRow) => copyByPointer(deps, uploadId, row)): Promise<Removed> {
+  if (deps.clearsLater) return "done";
   try {
     const r = await deps.index.upload(uploadId);
-    if (r.value === undefined || !endedRow(r.value)) return true;
+    if (r.value === undefined || !endedRow(r.value)) return "done";
     const { left, ...row } = r.value;
     if (left) {
       deps.charges.end(uploadId, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, deps.now());
       const at = deps.objects.direct.at(row.generation);
-      if (!(await answered(stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard)))) return false;
-      const copy = row.verified === undefined ? undefined : await standing(row);
-      if (copy === "unknown") return true;
-      if (copy === "stray" && !(await answered(at.removeDurable(row.digest, uploadId, guard)))) return false;
-      if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return true;
+      const stage = await removed(stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
+      const made = row.verified === undefined ? "kept" : await standing(row);
+      const copy = made === "stray" ? await removed(at.removeDurable(row.digest, uploadId, guard)) : made === "kept" ? "done" : "refused";
+      if (stage === "late" || copy === "late") return "late";
+      if (stage === "refused" || copy === "refused") return "refused";
+      if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return "refused";
     }
-  } catch { return true; }
+  } catch { return "refused"; }
   deps.charges.release(uploadId);
-  return true;
+  return "done";
 }
 
 async function copyByPointer(deps: Pick<DirectDeps, "index">, uploadId: string, row: UploadRow): Promise<CopyStanding> {

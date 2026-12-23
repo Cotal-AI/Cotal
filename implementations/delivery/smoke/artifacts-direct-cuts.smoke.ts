@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 54;
+const EXPECTED_CELLS = 55;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -934,22 +934,59 @@ try {
       real.remove(key, guard);
     };
     const states = async () => Promise.all(ids.map(async (id) => (await row(id))?.left === true));
+    const copies = () => ids.map((id) => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(id)).length);
     const log: string[] = [];
     const pass = async () => {
       asked = [];
       const from = Date.now(), report = await dsweep({ log: (l) => log.push(l) }).then(() => "ok", (e: Error) => e.message);
-      return { report, ms: Date.now() - from, asked: asked.length, twice: asked.length - new Set(asked).size, left: await states(), charged: charges.countOf(kate, "ended") };
+      return { report, ms: Date.now() - from, asked: asked.length, twice: asked.length - new Set(asked).size, left: await states(), copies: copies(), charged: charges.countOf(kate, "ended") };
     };
     const one = await pass(), two = await pass();
     const pointers = async () => Promise.all(unheld.map(async (b) => (await pointer(sha(b)))?.state));
     const during = await pointers(), fits = await refusal(begin(kate, bytes));
     store.remove = real.remove;
     const three = await pass();
-    check("removals that never answer cost a sweep seconds and are asked for once in it; the next sweep takes the others first, so they are cleared, and a refused removal ends no sweep",
-      one.report === "ok" && two.report === "ok" && one.ms < 25_000 && two.ms < 25_000 && one.asked >= 3 && one.twice === 0 && two.twice === 0 && one.charged === 4
+    check("removals that never answer cost a sweep seconds and are asked for once in it; the next sweep clears the others, a second copy goes although its upload's stage does not, and a refused removal ends no sweep",
+      one.report === "ok" && two.report === "ok" && one.ms < 25_000 && two.ms < 25_000 && one.asked >= 3 && one.twice === 0 && two.twice === 0 && one.charged === 4 && JSON.stringify(one.copies) === "[0,1,1,1]" && JSON.stringify(two.copies) === "[0,1,0,0]"
         && JSON.stringify(two.left) === "[true,true,false,false]" && two.charged === 2 && fits === "ok" && JSON.stringify(during) === '["deleting","deleting"]' && log.some((l) => /refused to remove a file that nothing holds/.test(l))
         && three.left.every((l) => !l) && three.charged === 0 && (await pointers()).every((p) => p === undefined) && (await pointer(d))?.state === "kept",
       { one, two, three, during, after: await pointers(), fits, log });
+  }
+
+  // ---- spent stage keys and stray copies whose removals fail, while new ones keep coming ----
+  {
+    const lena = who("lena", "l"), store = ref as unknown as { remove: typeof ref.remove }, real = ref.remove.bind(ref);
+    const spent = async (n: number) => { const ids: string[] = []; for (let i = 0; i < n; i++) ids.push((await putAll(lena, randomBytes(700 + i))).uploadId); clock += 20 * 60 * 1000; return ids; };
+    const silent = new Set<string>(), refused = new Set<string>();
+    store.remove = (key, guard) => {
+      const id = key.split("/").at(-1)!;
+      if (silent.has(id)) return new Promise<void>(() => {}) as unknown as void;
+      if (refused.has(id)) throw new Error("the store refused");
+      real(key, guard);
+    };
+    const left = (ids: string[]) => ids.filter((id) => objectServer.list(`staging/${seg}/`).some((o) => o.key.endsWith(id))).length;
+    const old = await spent(5);
+    silent.add(old[0]!); silent.add(old[1]!); refused.add(old[2]!);
+    await dsweep();
+    await dsweep();
+    const kept = [left(old.slice(0, 2)), left(old.slice(2, 3)), left(old.slice(3))];
+    // The first one would go now, but two new ones do not answer either.
+    const fresh = await spent(2);
+    silent.delete(old[0]!); for (const id of fresh) silent.add(id);
+    await dsweep();
+    const turn = [left(old.slice(0, 1)), left(old.slice(1, 2)), left(fresh)];
+    // One request a line: the refused one uses up its own turn, and no turn of a stray copy.
+    silent.clear();
+    const generation = (await dindex.generation()).value!.generation, stray = `objects/${seg}/${generation}/${"ab".repeat(32)}/${"c".repeat(32)}`;
+    ref.server.write(stray, randomBytes(10), {});
+    await dsweep({ strayBatch: 1 });
+    const copyGone = (await keys(stray)).length === 0;
+    for (let i = 0; i < 3; i++) await dsweep({ strayBatch: 1 });
+    const last = [left(old.slice(2, 3)), left([...old.slice(0, 2), ...old.slice(3), ...fresh])];
+    store.remove = real;
+    await dsweep();
+    check("spent stage keys whose removals fail keep neither the others nor an old one from their turn, also while new ones fail, and use up no turn of a stray copy",
+      JSON.stringify(kept) === "[2,1,0]" && JSON.stringify(turn) === "[0,1,2]" && copyGone && JSON.stringify(last) === "[1,0]" && left([...old, ...fresh]) === 0, { kept, turn, copyGone, last, end: left([...old, ...fresh]) });
   }
 
   // ---- an upload so large that a request on its link can land after the receipt window ----
