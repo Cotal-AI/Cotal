@@ -871,6 +871,7 @@ jobs:
         run: pnpm --filter @cotal-ai/seat build:native
       - run: pnpm smoke:daemon-transport
       - run: pnpm smoke:daemon-install-native
+      - run: pnpm smoke:daemon-lost-home-recovery
       - run: pnpm smoke:daemon-repair-takeover
       - name: Verify Linux Manager runtime retention
         run: |
