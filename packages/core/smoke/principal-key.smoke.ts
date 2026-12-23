@@ -266,6 +266,8 @@ for (const [o, a] of pairs) {
     ["a list whose entry is not enumerable", hidden()], ["a subclassed list", subclass()],
     ["a list with another prototype", reprototyped()], ["a list with an extra string property", extra()],
     ["a list with a symbol property", marked()],
+    ["a list whose entry has a symbol property", [Object.assign(agent(other), { [Symbol("x")]: 1 })]],
+    ["a list whose entry has a hidden extra property", [Object.defineProperty(agent(other), "note", { value: "x", enumerable: false })]],
   ] satisfies [string, unknown][]) {
     check(`strict chain: ${name} is refused`, throws(() => parseAgentStartChain(bad, uid)));
     check(`strict chain record: ${name} is refused`, throws(() => parseAgentChainRecord(key, { ...record, startChain: bad })));
@@ -277,7 +279,7 @@ for (const [o, a] of pairs) {
   check("strict chain: with no agent ID the chain names nobody as itself, and with one it does",
     !throws(() => parseAgentStartChain([agent(uid)], undefined)) && throws(() => parseAgentStartChain([agent(uid)], uid)));
   check("strict chain: with no agent ID a repeat is still refused, and the chain without it is accepted",
-    throws(() => parseAgentStartChain([agent(other), agent(other)], undefined)) && !throws(() => parseAgentStartChain([agent(other)], undefined)));
+    throws(() => parseAgentStartChain([agent(other), agent(other)], undefined)) && !throws(() => parseAgentStartChain([agent(other), agent(third)], undefined)));
   check("strict chain record: the dense plain record is accepted as a fresh copy",
     parseAgentChainRecord(key, record).startChain !== record.startChain && JSON.stringify(parseAgentChainRecord(key, record)) === JSON.stringify(record));
   check("strict chain record: a record naming a malformed agent ID is refused", throws(() => parseAgentChainRecord(key, { ...record, agentUid: "alice" })));
