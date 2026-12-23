@@ -279,7 +279,7 @@ async function rootSystemSeed(store: SecretStore, root: string, auth: SpaceAuth)
 }
 
 /** The trust and the system signing seed the step signs and pushes with. */
-async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: SpaceAuth; sys: { pub: string; signingSeed: string } }> {
+async function signingMaterial(t: Pick<BrokerRevocationTarget, "space" | "store" | "auth">): Promise<{ auth: SpaceAuth; sys: { pub: string; signingSeed: string } }> {
   const id = t.store.identity;
   if (id?.kind === "fs") {
     const unavailable = await brokerRevocationUnavailable(t.store, t.space);
@@ -297,6 +297,11 @@ async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: Space
   }
   if (!seed) throw new Error(`no system-account signing seed is retained for space "${t.space}", so no push credential can be minted; nothing was revoked. The seed exists in memory only at a system-account rotation, which must retain it under ${systemSigningSeedKey(t.space)}`);
   return { auth, sys: { pub: auth.sys.pub, signingSeed: seed } };
+}
+
+/** Refuse, by name, a composition that can publish no claim of the space's accounts, before anything changes. */
+export async function assertClaimsPublishable(t: Pick<BrokerRevocationTarget, "space" | "store" | "auth">): Promise<void> {
+  await signingMaterial(t);
 }
 
 /** One push of `accountJwt`, noted `unconfirmed` before it is sent and cleared only when the server answered it. */

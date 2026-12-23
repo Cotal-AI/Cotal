@@ -3561,7 +3561,8 @@ that a client connection of the caller's principal published it:
 - The broker MUST be one that replaces such a header when a client sends it: nats-server 2.12.6 or
   later. On an earlier one, or without the import, the endpoint MUST refuse to serve. It MUST NOT take
   requests in the data account instead.
-- Registering the endpoint again ends every request credential issued before.
+- Registering the endpoint again ends every request credential issued before. A registration that cannot
+  confirm this at the broker MUST fail.
 
 An open mesh has no accounts, so no endpoint there has this property.
 

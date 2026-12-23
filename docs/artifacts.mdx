@@ -40,18 +40,26 @@ space has a second NATS account, the request account, through which every reques
 passes. Agents notice nothing: their credentials and calls stay as they are. The first start that serves
 files makes the account and keeps its keys in the space's secrets as `request-account.json`.
 
-- **A broker that is already running** does not know the new account. `cotal up --serve artifacts` then
-  refuses to serve files and says so; everything else keeps running. Run `cotal down`, then
-  `cotal up --serve artifacts`. This is needed once for each space, also after an update from a release that did not
-  have the account. A broker on the full account resolver (`cotal up --account-resolver full`) takes the
-  account while it runs.
-- **The broker's version** has to be nats-server 2.12.6 or later. The one Cotal installs is.
+- **A broker that is already running** on the default account resolver does not know the new account.
+  `cotal up --serve artifacts` then refuses to serve files and says so; everything else keeps running.
+  Run `cotal down`, then `cotal up --serve artifacts`. This is needed once for each space, also after an
+  update from a release that did not have the account.
+- **A broker on the full account resolver** (`cotal up --account-resolver full`) takes the account while it
+  runs. The broker has to be one standalone server, and the root has to hold the system signing seed.
+- **A root created before Cotal 0.97** may hold no system signing seed. It could not end the credentials
+  issued before, so the endpoint is not registered and files are not served. Run `cotal down`, then
+  `cotal up --rotate-sys --serve artifacts`, once. See
+  [System account rotation](cli-startup.mdx#system-account-rotation) for what that changes. It needs a broker
+  with one space: on a root without the seed that hosts several spaces, this release does not serve files.
+- **The broker's version** has to be nats-server 2.12.6 or later. Cotal installs a later one.
 - **Going back** to an earlier release works without a change to the broker. That release does not check
   who published a request.
 - **A host that starts the broker itself** calls `requestAccountFor` from `@cotal-ai/workspace` with the
   space's store and trust before it writes the broker's configuration. It saves the account claim that
   comes back and preloads the request account beside the space's own. On a broker with the full account
-  resolver, `bootstrapDaemonEndpoint` does all of this.
+  resolver, `bootstrapDaemonEndpoint` does all of this. It refuses unless the broker is one standalone
+  server, the store holds the membership observer credential, and the trust or the store holds the system
+  signing seed. The space's own account may import no other service.
 
 An agent calls the endpoint only when its credential carries the capability token `artifacts`.
 No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent

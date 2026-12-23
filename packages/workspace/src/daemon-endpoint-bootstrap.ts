@@ -14,7 +14,8 @@
  *  3. write every credential to the store the daemon reads;
  *  4. ask the daemon to adopt, with a fresh adoption op id; the daemon re-derives the grant, checks the
  *     candidate's rows, binds and answers what bound;
- *  5. ask the endpoint to describe itself, as any agent of the space can;
+ *  5. ask the endpoint to describe itself, as any agent of the space can; when no answer comes, have the daemon
+ *     stop serving what it just bound;
  *  6. write `ready` only when the daemon's answer names the credential just minted and the op id just sent,
  *     and the endpoint answered.
  *
@@ -31,6 +32,7 @@ import {
   loadOrCreateDaemonEndpointServeIdentity,
 } from "./daemon-endpoint-material.js";
 import { registerDaemonEndpoint, remintDaemonEndpointServe, renewRequestAccount, writeDaemonEndpointReady, type DaemonEndpointContract } from "./daemon-endpoint-registration.js";
+import { assertClaimsPublishable } from "./broker-revocation.js";
 import { mintRequestReader, readRequestAccount } from "./request-account.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers, withScopedEndpoint } from "./endpoint-evict.js";
 
@@ -130,6 +132,11 @@ async function handOver(
 ): Promise<{ epoch: number; instanceId: string }> {
   const { store, space, log } = target;
   const name = endpoint.endpoint;
+  // Registering ends the request readers issued before, which takes a claim the broker confirms. A root that can
+  // publish none is refused before anything it has is replaced.
+  if (mode === "register") await assertClaimsPublishable({ space, store, auth: target.auth }).catch((e: Error) => {
+    throw new Error(`${name}: this root cannot end the request credentials issued before, so the endpoint is not registered: ${e.message}`, { cause: e });
+  });
   const instanceId = await loadOrCreateDaemonEndpointInstanceId(store, space, name);
   const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(store, space, name);
   const reg = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log, store };
@@ -151,22 +158,32 @@ async function handOver(
     throw new Error(`${name}: the delivery daemon reports it unbound after adoption (${JSON.stringify(state ?? null)}); ready was not written`);
   if (s.adoptionOpId !== adoptionOpId || s.instanceId !== instanceId)
     throw new Error(`${name}: the delivery daemon reports a bind from another adoption (op ${String(s.adoptionOpId)}), not the one just sent; ready was not written`);
-  await askAsAgent(target, name, s.epoch);
+  await askAsAgent(target, name, s.epoch).catch(async (e: Error) => {
+    // Bound, and no request of the space reaches it: nothing may report it as served.
+    const after = await deliveryAdmin(target, "withdrawEndpoint", { endpoint: name, adoptionOpId }, log).then(
+      (r) => !r.ok ? `could not be told to stop serving it (${r.error})` : (r.data as { withdrawn?: boolean }).withdrawn ? "stopped serving it" : "had already replaced or ended that bind",
+      (x: Error) => `could not be told to stop serving it (${x.message})`);
+    throw new Error(`${e.message}; ready was not written, and the daemon ${after}`, { cause: e });
+  });
   await writeDaemonEndpointReady(reg, name, minted, { epoch: s.epoch, credentialFingerprint: s.credentialFingerprint });
   log(`✓ ${name}: ${mode === "register" ? "registered" : "renewed"}, bound by the delivery daemon at epoch ${s.epoch}, ready`);
   return { epoch: s.epoch, instanceId };
 }
 
-/** Ask the endpoint to describe itself, on a one-minute credential of an ordinary agent: the proof that a
- *  request from the space reaches the daemon with its publisher stated, at the epoch just bound. */
+/** Ask the endpoint to describe itself, on a one-minute credential of an ordinary agent, three times at most: the
+ *  proof that a request from the space reaches the daemon with its publisher stated, at the epoch just bound. It
+ *  says nothing about the other commands. */
 async function askAsAgent(target: { auth: SpaceAuth; servers: string; space: string; tls?: boolean }, endpoint: string, epoch: number): Promise<void> {
   const id = newIdentity(), uid = mintLifecycleUid();
   const creds = await mintCreds(target.auth, id, "agent", { lifecycleUid: uid, allowSubscribe: [], allowPublish: [], expiresInSeconds: 60 });
   const nc = await dialerFor(target.servers)({ servers: target.servers, ...standaloneConnectOpts({ creds, tls: target.tls === true }), name: `cotal-${endpoint}-check`, reconnect: false });
   try {
-    await describeEndpoint(nc, target.space, endpoint, { owner: DEV_OWNER, actor: id.id, uid }, { minEpoch: epoch, deadlineMs: 10_000 });
-  } catch (e) {
-    throw new Error(`${endpoint}: the delivery daemon bound it, but a request from the space got no answer (${(e as Error).message}); ready was not written`);
+    for (let tries = 1; ; tries++) {
+      try { await describeEndpoint(nc, target.space, endpoint, { owner: DEV_OWNER, actor: id.id, uid }, { minEpoch: epoch, deadlineMs: 10_000 }); return; }
+      catch (e) {
+        if (tries === 3) throw new Error(`${endpoint}: the delivery daemon bound it, but a request from the space got no answer (${(e as Error).message})`);
+      }
+    }
   } finally {
     await drainAndClose(nc);
   }

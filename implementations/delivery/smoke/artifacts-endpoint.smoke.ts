@@ -360,7 +360,7 @@ try {
   nextHold = undefined;
   const afterQuiesce = own.serveState();
   check("a lease lost while a bind retires its predecessor ends that bind: it reports the refusal, serveState is unbound, and the sweep is fenced",
-    /stopped serving its shard while the bind retired/.test(quiescedOwn) && !afterQuiesce.bound && /lost the lease/.test(afterQuiesce.cause) && own.sweepCurrent() === undefined, { quiescedOwn, afterQuiesce });
+    /nothing is bound, it ended while the bind retired its predecessor: artifacts: lost the lease/.test(quiescedOwn) && !afterQuiesce.bound && /lost the lease/.test(afterQuiesce.cause) && own.sweepCurrent() === undefined, { quiescedOwn, afterQuiesce });
   own.leaseRegained();
   const reboundOwn = await ownAdopt().then(() => own.sweepCurrent(), (e: Error) => `!${e.message}`);
   check("after the lease is regained the next adoption binds, and its sweep runs under the new generation", reboundOwn === true, reboundOwn);

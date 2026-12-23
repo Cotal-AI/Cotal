@@ -20,16 +20,15 @@ import {
   DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, reconcileEndpointGate,
   principalKey, provisionEndpointGateOpen, publishContractArtifact, readEndpointGateGeneration,
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
-  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, AccountClaimRefused, decodeNatsJwt, requestImportsFault, retireRequestReaders,
+  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, AccountClaimRefused, decodeNatsJwt, retireRequestReaders,
   type EpServeLedgerRow, type RequestAccountAuth, type SecretStore,
   type ClusterDocument, type ContractClosureManifest, type EpServeGrant, type Identity,
   type ServiceNameAuthority, type SpaceAuth,
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
-import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker, updateAccountClaims, withAccountClaimLock, type BrokerRevocationTarget } from "./broker-revocation.js";
-import { getSpaceAuth } from "./auth-paths.js";
-import { prepareRequestAccount, readRequestAccount, requestAccountFor, saveRequestAccount } from "./request-account.js";
+import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker, updateAccountClaims, type BrokerRevocationTarget } from "./broker-revocation.js";
+import { requestAccountFor, saveRequestAccount } from "./request-account.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
 
@@ -164,19 +163,10 @@ async function claimTarget(t: ClaimTarget, store: SecretStore): Promise<BrokerRe
  *
  *  A broker takes a pushed account only when it resolves accounts from its directory, or knows the account
  *  already. Otherwise it learns of it at its next start, for which the account is saved here, and this refuses.
- *  A root that retained no system seed can push nothing: there the broker has to have loaded the account at its
- *  start, and earlier readers stay valid until they expire. */
+ *  It refuses too when the broker did not confirm that the earlier readers ended. */
 export async function renewRequestAccount(t: ClaimTarget, store: SecretStore): Promise<RequestAccountAuth> {
   const restart = `the broker does not know the request account of space "${t.space}"; it is saved now, so the broker loads it at its next start: \`cotal down\`, then \`cotal up\` with the same --serve`;
-  if (await brokerRevocationUnavailable(store, t.space)) {
-    return withAccountClaimLock(store, t.space, async () => {
-      const auth = (await getSpaceAuth(store, t.space))!, requests = await readRequestAccount(store, t.space);
-      if (requests !== undefined && requestImportsFault(auth.account.jwt, requests) === undefined) return requests;
-      await prepareRequestAccount(store, auth);
-      throw new Error(restart);
-    });
-  }
-  let requests!: RequestAccountAuth;
+  let requests: RequestAccountAuth | undefined;
   try {
     await updateAccountClaims(await claimTarget(t, store), async (current) => {
       const made = await requestAccountFor(store, current);
@@ -186,9 +176,9 @@ export async function renewRequestAccount(t: ClaimTarget, store: SecretStore): P
       return { jwt: made.jwt, first: [{ pub: requests.account.pub, jwt: requests.account.jwt }] };
     });
   } catch (e) {
-    throw e instanceof AccountClaimRefused ? new Error(restart, { cause: e }) : e;
+    throw e instanceof AccountClaimRefused && e.account === requests?.account.pub ? new Error(restart, { cause: e }) : e;
   }
-  return requests;
+  return requests!;
 }
 
 /** The barrier's broker-revocation inputs for a daemon-served endpoint: the stock step, and the recovery of a

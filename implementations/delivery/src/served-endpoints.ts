@@ -160,6 +160,11 @@ export class ServedEndpoints {
     return binder.adopt({ creds, requestCreds, instanceId, serveId, adoptionOpId, jsm });
   }
 
+  /** delivery-admin `withdrawEndpoint`. */
+  async withdraw(endpoint: string, adoptionOpId: string): Promise<{ withdrawn: boolean }> {
+    return { withdrawn: await this.binder(endpoint).withdraw(adoptionOpId) };
+  }
+
   /** delivery-admin `serveState`. */
   state(endpoint: string): ReturnType<DaemonEndpointBinder["serveState"]> {
     return this.binder(endpoint).serveState();

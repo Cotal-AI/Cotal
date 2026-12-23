@@ -404,8 +404,6 @@ export class DaemonEndpointBinder {
       requests = opened;
       const fault = requestAccountBrokerFault(opened.info?.version);
       if (fault !== undefined) throw new EpEnvelopeError("failed-precondition", fault);
-      // Requests stop where their replies do: once the serve connection is gone for good, so is this one.
-      void nc.closed().then(() => opened.close()).catch(() => { /* already closed */ });
       stillOurs("while the request connection dialed");
       // A request the candidate takes before `bound()` settles is served by the same handlers, against
       // the last-good store connections until the commit below; its reply row was proven by the claims
@@ -423,7 +421,7 @@ export class DaemonEndpointBinder {
       try { await handle?.stop(); } catch { /* the connections close below */ }
       for (const open of [requests, nc]) if (open) try { await drainAndClose(open); } catch { /* already gone */ }
       try { await staged?.discard(); } catch { /* best effort: the staged set never served */ }
-      this.opts.log(`! ${endpoint}: the candidate did not bind (${(error as Error).message}); ${this.served ? "the last-good serve and store connections keep serving" : "the endpoint stays unbound"}`);
+      this.opts.log(`! ${endpoint}: the candidate did not bind (${(error as Error).message}); ${this.served ? "the last-good serve and store connections stay, and serve while their credentials hold" : "the endpoint stays unbound"}`);
       throw error;
     }
     const state: ServeState = {
@@ -435,7 +433,11 @@ export class DaemonEndpointBinder {
     // anything is retired. A quiesce can only come after it, and it then ends this generation too.
     const retireStores = staged?.install({ generation, fence: this.fence });
     const previous = this.served;
-    this.served = { generation, nc, requests, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state };
+    const bound: Served = { generation, nc, requests, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state };
+    this.served = bound;
+    // It takes both connections to serve: without the one no request arrives, without the other no reply leaves.
+    for (const [what, open] of [["serve", nc], ["request", requests]] as const)
+      void open.closed().then((e) => this.end(bound, `its ${what} connection is closed for good${e instanceof Error ? ` (${e.message})` : ""}`));
     this.unbound = "";
     this.lastRefusal = undefined;
     await this.opts.hold?.("retiring");
@@ -443,9 +445,9 @@ export class DaemonEndpointBinder {
     // retired, so no request still running loses its store under it.
     if (previous) await this.retire(previous);
     await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
-    // A quiesce during the retirement awaits ended this generation: what it bound is not serving now.
-    if (this.served?.generation !== generation)
-      throw new EpEnvelopeError("unavailable", `${endpoint}: the daemon stopped serving its shard while the bind retired its predecessor; nothing is bound`);
+    // A quiesce or a lost connection during the retirement awaits ended this generation: what it bound is not serving now.
+    if (this.served !== bound)
+      throw new EpEnvelopeError("unavailable", `nothing is bound, it ended while the bind retired its predecessor: ${this.unbound}`);
     this.opts.log(`✓ ${endpoint}: bound at epoch ${grant.epoch} (instance ${args.instanceId})`);
     return state;
   }
@@ -456,6 +458,22 @@ export class DaemonEndpointBinder {
     try { await served.handle.stop(); } catch { /* its connections close below */ }
     this.live.delete(served.generation);
     for (const open of [served.requests, served.nc]) try { await drainAndClose(open); } catch { /* already gone */ }
+  }
+
+  /** Stop serving `served` and say why, unless something else serves by now or nothing does. The next bind serves
+   *  again. */
+  private async end(served: Served, why: string): Promise<boolean> {
+    if (this.served !== served) return false;
+    this.served = undefined;
+    this.unbound = `${this.opts.endpoint.endpoint}: ${why}; the next registration or renewal binds it again`;
+    this.opts.log(`! ${this.unbound}`);
+    await this.retire(served);
+    return true;
+  }
+
+  /** Stop serving what this adoption bound: the signer holder found that no request of the space reaches it. */
+  async withdraw(adoptionOpId: string): Promise<boolean> {
+    return this.served?.state.adoptionOpId === adoptionOpId && this.end(this.served, "no request of the space reached it");
   }
 
   /** `serveState`: what is bound now, or why nothing is. */

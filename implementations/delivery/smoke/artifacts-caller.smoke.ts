@@ -10,8 +10,10 @@
  *    reply, while the same request with the right statement runs. A trusted test client inside the request
  *    account publishes these, since no member can;
  *  - no member can read or reach the requests of another, and the daemon's request credential only reads;
- *  - an ended lifecycle is refused, a takeover ends the request credential before it, and a call while no
- *    daemon serves is answered at once;
+ *  - an ended lifecycle is refused, a takeover ends the request credential before it, one that could not end it
+ *    is refused and changes nothing, and a call while no daemon serves is answered at once;
+ *  - the daemon reports the endpoint bound only while requests reach it: not after its request connection closed
+ *    for good, and not after the registration found no answer. The next registration serves again;
  *  - a daemon of a release before this still gets the requests.
  *
  * `smoke:artifacts-signed-in` covers callers the sign-in service admits, on a broker that takes new accounts
@@ -28,26 +30,28 @@ import { connect, credsAuthenticator, headers, Match, PermissionViolationError, 
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, CotalEndpoint, DEV_OWNER, REQUEST_INFO_HEADER,
   composeSpaceAuth, confirmAttach, createBrokerAuth, createSpaceAccountAuth, deprovisionAgent, epCallerReplyFilter, idFromCreds, invokeCommand, isReachable, listArtifacts,
-  mintAcceptedToken, mintConnectionEvictorCreds, mintCreds, mintGeneration, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, putArtifact,
-  requestImportsFault, resolveService, serverConfig, setupSpaceStreams, spacePrefix, statedPublisher, withIssuerSession, type EpCaller, type IssuedCaller, type SecretStore,
+  mintAcceptedToken, mintClaimsUpdaterCreds, mintConnectionEvictorCreds, mintCreds, mintGeneration, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, pinArtifact, provisionAgentDurables, pushAccountClaim, putArtifact,
+  requestImportsFault, resolveService, retireRequestReaders, serverConfig, setupSpaceStreams, spacePrefix, statedPublisher, withIssuerSession, type EpCaller, type IssuedCaller, type SecretStore,
 } from "@cotal-ai/core";
 import {
-  DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey, deliveryCredsKey,
-  membershipObserverCredsKey, membershipRwCredsKey, readRequestAccount,
+  DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_REQUEST_CREDS_KIND, askArtifactsEndpoint, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey, deliveryCredsKey,
+  membershipObserverCredsKey, membershipRwCredsKey, readRequestAccount, renewDaemonEndpoint,
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { accountUserCreds } from "../../../packages/core/smoke/_account-user.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 32;
+const EXPECTED_CELLS = 40;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
   readonly values = new Map<string, string>();
+  /** Runs before a write and may replace its value. */
+  onPut?: (k: string, v: string) => Promise<string>;
   constructor(readonly identity: { kind: "injected"; coordinate: string }) {}
   async get(k: string) { return this.values.get(k); }
-  async put(k: string, v: string) { this.values.set(k, v); }
+  async put(k: string, v: string) { this.values.set(k, this.onPut ? await this.onPut(k, v) : v); }
   async create(k: string, v: string) { if (this.values.has(k)) return false; this.values.set(k, v); return true; }
   async delete(k: string) { this.values.delete(k); }
 }
@@ -73,6 +77,7 @@ const broker = await createBrokerAuth("artifacts-caller");
 const space = `artcaller-${Date.now()}`;
 const account = await createSpaceAccountAuth(broker, space);
 const auth = composeSpaceAuth(broker, account);
+const claimWithoutImports = auth.account.jwt;
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 let release: (() => Promise<void> | void) | undefined;
 let nats: ReturnType<typeof spawn> | undefined;
@@ -128,7 +133,8 @@ try {
       space, servers, store, storeIdentity: store.identity, stateDir: join(dir, `state-${gen}`), endpoints: [ARTIFACTS_ENDPOINT],
     });
   };
-  const serve = () => bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  const target = (trust = auth) => ({ auth: trust, servers, space, store, log: () => {} });
+  const serve = (trust = auth) => bootstrapDaemonEndpoint(target(trust), DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
 
   // ---- a broker that never loaded the request account ----
   await startDaemon();
@@ -291,6 +297,16 @@ try {
   const ended = (await bob.ep.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PIN_COMMAND, { digest, channel })).reply;
   check("a credential of an ended lifecycle is stated by the broker and refused by the daemon", !ended.ok && ended.error?.code === "permission-denied" && ended.error.outcome === "not-executed", ended);
 
+  // ---- a root without the system seed can publish no claim, so it could not end the credential before ----
+  {
+    const had = new Map(store.values), { signingSeed: _seed, ...sys } = auth.sys;
+    const unseeded = await refusal(serve({ ...auth, sys }));
+    check("a registration that could not end the earlier request credential is refused by name",
+      /artifacts: this root cannot end the request credentials issued before, so the endpoint is not registered: no system-account signing seed is retained/.test(unseeded), unseeded);
+    check("and it replaced nothing: the stored material is the same, and the endpoint keeps serving",
+      had.size === store.values.size && [...had].every(([k, v]) => store.values.get(k) === v) && !reader.nc.isClosed() && (await listArtifacts(alice.ep, { channel })).rows.length === 5);
+  }
+
   // ---- a takeover ends the credential before it ----
   const old = reader.nc.closed();
   const again = await refusal(serve());
@@ -298,6 +314,54 @@ try {
   const redial = await refusal(dial(readerCreds));
   check("a new registration closes a connection on the earlier request credential, and the broker takes it no more", again === "ok" && closed && redial !== "ok", { again, closed, redial });
   check("and the endpoint keeps serving", (await listArtifacts(alice.ep, { channel })).rows.length === 5);
+
+  // ---- bound means that requests arrive ----
+  const requestCredsKey = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_REQUEST_CREDS_KIND);
+  const boundState = () => askArtifactsEndpoint({ space, servers, auth }, "serveState") as Promise<{ bound: boolean; cause?: string }>;
+  const settled = async (ms: number) => { for (const end = Date.now() + ms; ; await wait(200)) { const s = await boundState(); if (!s.bound || Date.now() > end) return s; } };
+  const servesAgain = async () => (await boundState()).bound && (await listArtifacts(alice.ep, { channel })).rows.length === 5;
+  /** Have the broker take an account claim of the test's own. */
+  const push = async (accountPub: string, accountJwt: string) => {
+    const { nc } = await dial(await mintClaimsUpdaterCreds({ pub: auth.sys.pub, signingSeed: auth.sys.signingSeed! }, accountPub, newIdentity()));
+    await pushAccountClaim(nc, { accountJwt, expectedServerIds: [nc.info!.server_id], maxWaitMs: 5000 });
+  };
+  {
+    // Only the request credential ends, as when it expires before a renewal.
+    const retired = await retireRequestReaders(auth, (await readRequestAccount(store, space))!, Math.floor(Date.now() / 1000));
+    await push(retired.account.pub, retired.account.jwt);
+    const after = await settled(20_000);
+    check("the endpoint is not bound once its request connection has closed for good, and it says why",
+      !after.bound && /its request connection is closed for good.*the next registration or renewal binds it again/.test(after.cause ?? ""), after);
+    await wait(1100);
+    const renewed = await refusal(renewDaemonEndpoint(target(), DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()));
+    check("and the next renewal serves it again", renewed === "ok" && await servesAgain(), renewed);
+  }
+  {
+    // The registration ends the credentials that serve, and hands the daemon one the broker does not take.
+    const before = (await store.get(requestCredsKey))!;
+    store.onPut = async (k, v) => k === requestCredsKey ? before : v;
+    const failedBind = await refusal(serve());
+    store.onPut = undefined;
+    const after = await settled(20_000);
+    check("a registration whose bind fails leaves the endpoint unbound once the connections before it have closed",
+      /the broker did not let the request connection in/.test(failedBind) && !after.bound && /its (serve|request) connection is closed for good/.test(after.cause ?? ""), { failedBind, after });
+    const next = await refusal(serve());
+    check("and the next registration serves it again", next === "ok" && await servesAgain(), next);
+  }
+  {
+    // The broker's claim of the space loses the imports between its publication and the bind.
+    store.onPut = async (k, v) => {
+      if (k === requestCredsKey) await push(auth.account.pub, claimWithoutImports);
+      return v;
+    };
+    const unreached = await refusal(serve());
+    store.onPut = undefined;
+    const after = await boundState();
+    check("a registration that no request reaches fails, and the daemon stops serving what it bound",
+      /a request from the space got no answer.*ready was not written, and the daemon stopped serving it/.test(unreached) && !after.bound && /no request of the space reached it/.test(after.cause ?? ""), { unreached, after });
+    const next = await refusal(serve());
+    check("and the next registration serves it again, with the imports back", next === "ok" && await servesAgain(), next);
+  }
 
   // ---- no daemon ----
   const resolved = await resolveService(aliceRaw.nc, space, ARTIFACTS_ENDPOINT, alice.caller, { deadlineMs: 10_000 });
