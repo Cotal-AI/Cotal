@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BIN, HOST_ENV, boot, bootArgs, cotal, join, check, freshCfg, seedDir, writeJson, listNames, track, finishScenario, spawn, existsSync, readFileSync, rmSync } from "./harness.js";
-import { acquireReconcileLock, markSeedChildLive, seedChildStatus, clearChildMarker, writePendingChildMarker } from "../../src/seed/lock.js";
+import { BIN, HOST_ENV, boot, bootArgs, cotal, join, check, freshCfg, seedDir, writeJson, listNames, track, finishScenario, spawn, existsSync, readdirSync, readFileSync, rmSync } from "./harness.js";
+import { acquireReconcileLock, seedChildStatus, clearChildMarker } from "../../src/seed/lock.js";
 import { processStartToken } from "@cotal-ai/workspace";
 import { randomBytes } from "node:crypto";
 
@@ -28,12 +28,9 @@ try {
 
   const lock = acquireReconcileLock();
   try {
-    writePendingChildMarker(lock.nonce);
+    writeJson(marker, { state: "pending", parentPid: process.pid, nonce: lock.nonce, ts: Date.now() });
     check("pending under matching active lock blocks", seedChildStatus().kind === "live");
     clearChildMarker();
-    let refused = false;
-    try { markSeedChildLive(lock.nonce, process.pid); } catch { refused = true; }
-    check("child refuses publication after pending marker clears", refused && !existsSync(marker));
   } finally { lock.release(); }
 
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
@@ -77,6 +74,7 @@ try {
   check("ext remove with seed skipped keeps main's removal behavior with a recovery journal",
     recoveryRemove.status === 0 && recoveryRemove.stdout.includes("removed @cotal-ai/pi") && readFileSync(recovery, "utf8") === savedRecovery, recoveryRemove);
 
+  // One set per run: a signal during the npm install stops it, and the connectors stay as they were.
   if (process.platform !== "win32") for (const args of [["ext", "seed"], ["ext", "seed", "--repair"]]) {
     const cfg = track(freshCfg());
     const invocation = args.join(" ");
@@ -88,14 +86,15 @@ try {
     command.stdout.on("data", chunk => { stdout += chunk; });
     command.stderr.on("data", chunk => {
       stderr += chunk;
-      if (!signalled && stderr.includes("seed store payload (claude)")) signalled = command.kill("SIGTERM");
+      if (!signalled && stderr.includes("built-ins with npm")) signalled = command.kill("SIGTERM");
     });
     const status = await new Promise<number | null>((resolve, reject) => {
       command.once("error", reject);
       command.once("close", resolve);
     });
-    check(`SIGTERM to ${invocation} exits 143 before starting a second install`, signalled && status === 143 &&
-      stderr.includes("Reconciling built-in claude@") && !stderr.includes("Reconciling built-in opencode@") &&
+    check(`SIGTERM to ${invocation} during npm exits 143 and installs nothing`, signalled && status === 143 &&
+      stderr.includes("Reconciling built-in claude@") && !existsSync(join(cfg, "cotal", "extensions")) &&
+      readdirSync(join(cfg, "cotal")).every((name) => !name.startsWith(".extensions.stage-")) &&
       stderr.includes(`Connector seed interrupted. Run \`cotal ${invocation}\` to finish seeding.`) &&
       !stdout.includes("connectors reconciled") && !existsSync(join(seedDir(cfg), "stamp.json")), { status, stdout, stderr });
     const retry = cotal(cfg, args);
@@ -123,8 +122,7 @@ try {
     try {
       for (let deadline = Date.now() + 60_000; Date.now() < deadline && command.exitCode === null && command.signalCode === null; await sleep(5)) {
         const row = JSON.parse(read(npmMarker) || "null");
-        const seed = JSON.parse(read(join(seedDir(cfg), "reconcile.child.json")) || "null");
-        if (row?.phase !== "live" || seed?.parentPid !== command.pid || seed?.childPid !== row.owner) continue;
+        if (row?.phase !== "live" || row.owner !== command.pid) continue;
         if (!/npm.*install|\0install\0/.test(read(`/proc/${row.pid}/cmdline`))) continue;
         process.kill(row.pid, signal);
         npmPid = row.pid;

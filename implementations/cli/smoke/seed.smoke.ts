@@ -11,7 +11,7 @@
  *  - corrupt manifest → `--reset` quarantines + rebuilds; connectors still on disk → `--repair` rebuilds
  *  - truncated authority never resurrects a removed connector (backup union)
  *  - operator-installed official entry reconciled to running generation on upgrade; semver fail-loud
- *  - a forged `COTAL_EXT_SEEDING` gets no seed-child treatment
+ *  - `COTAL_EXT_SEEDING`, which older releases set for their seed child, has no effect on an add
  *  - stale pending children recover, while live or unprovable identities block
  *  - concurrent first boots do not collide or falsely report "interrupted"
  *  - the binary invoked through a bin SYMLINK (how every global install runs) still resolves its

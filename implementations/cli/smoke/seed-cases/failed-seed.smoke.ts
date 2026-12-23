@@ -21,10 +21,10 @@ try {
     const first = boot(cfg, noNpm);
     check("failed seed: the boot fails", first.status !== 0, first.stderr);
     check("failed seed: the reason follows the colon on the failure line",
-      /failed to seed connector "claude" from \S+: @cotal-ai\/connector-claude-code npm install failed: npm is not on PATH/.test(first.stderr) && !first.stderr.includes("\\u000a") && !first.stderr.includes("spawn npm ENOENT"), first.stderr);
+      /failed to seed connectors claude, opencode, codex, hermes, jcode, pi, web: extension set npm install failed: npm is not on PATH/.test(first.stderr) && !first.stderr.includes("\\u000a") && !first.stderr.includes("spawn npm ENOENT"), first.stderr);
     const next = cotal(cfg, ["space", "create", "after-failure", "--root", track(mkdtempSync(join(tmpdir(), "cotal-failed-seed-")))], noNpm);
     check("failed seed: the next boot reports the failure and its reason, not an interruption",
-      next.status !== 0 && /a previous connector seed failed \(package "claude", phase add\): failed to seed connector "claude"/.test(next.stderr) && /cotal ext seed --repair/.test(next.stderr) && !/interrupted/.test(next.stderr), next.stderr);
+      next.status !== 0 && /a previous connector seed failed \(package "claude", phase add\): failed to seed connectors claude/.test(next.stderr) && /cotal ext seed --repair/.test(next.stderr) && !/interrupted/.test(next.stderr), next.stderr);
     const cursor = join(seedDir(cfg), "reconcile.cursor.json");
     const failedCursor = readFileSync(cursor, "utf8");
     const create = ["space", "create", "audit-retry"];
@@ -54,7 +54,7 @@ try {
     const before = readFileSync(attempts, "utf8");
     const manager = cotal(cfg, ["manager", "start", "--foreground"], noNpm);
     check("Manager start retries a same-generation seed once and reports that attempt's failure",
-      manager.status !== 0 && /failed to seed connector "claude"/.test(manager.stderr) && !manager.stderr.includes("a previous connector seed failed") &&
+      manager.status !== 0 && /failed to seed connectors claude/.test(manager.stderr) && !manager.stderr.includes("a previous connector seed failed") &&
         readFileSync(attempts, "utf8") === before + "attempt\n" && readFileSync(cursor, "utf8") !== failedCursor,
       { stderr: manager.stderr, before, after: readFileSync(attempts, "utf8") });
     const repair = cotal(cfg, ["ext", "seed", "--repair"]);

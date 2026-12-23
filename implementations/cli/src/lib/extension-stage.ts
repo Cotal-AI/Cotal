@@ -148,12 +148,12 @@ function assertPrivateStage(path: string): void {
 }
 
 /** Use a short same-volume path for Windows npm copies and preserve POSIX placement. */
-export function createExtensionScratch(config: string, purpose: "stage" | "rollback"): string {
-  if (process.platform !== "win32") return mkdtempSync(join(config, `.extensions.${purpose}-`));
+function createExtensionStage(config: string): string {
+  if (process.platform !== "win32") return mkdtempSync(join(config, ".extensions.stage-"));
   const base = resolve(globalConfigDir());
   mkdirSync(base, { recursive: true, mode: 0o700 });
   assertPrivateStage(base);
-  const scratch = mkdtempSync(join(base, purpose === "stage" ? ".s-" : ".r-"));
+  const scratch = mkdtempSync(join(base, ".s-"));
   assertPrivateStage(scratch);
   return scratch;
 }
@@ -164,7 +164,7 @@ export function stageExtensions(): ExtensionStage {
   mkdirSync(config, { recursive: true, mode: 0o700 });
   protectedLocalDirectory(realpathSync(config));
   const windows = process.platform === "win32";
-  const stage = createExtensionScratch(config, "stage");
+  const stage = createExtensionStage(config);
   const stageConfig = windows ? stage : join(stage, "config"), prefix = join(stageConfig, "cotal", "extensions");
   mkdirSync(dirname(prefix), { recursive: true, mode: 0o700 });
   try {

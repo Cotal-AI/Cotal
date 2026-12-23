@@ -56,8 +56,14 @@ try {
     const cfg = reachableCfg();
     chmodSync(cfg, 0o775);
     const run = cotal(cfg, ["ext", "seed"], env);
-    check("config modes: seed refusal keeps its permission code and readable next command",
-      run.status === 1 && run.stderr.includes("PERMISSION_DENIED") && run.stderr.includes("\n  Next\n") && run.stderr.includes(`chmod g-w ${realpathSync(cfg)}`) && !run.stderr.includes("\\u000a"), run.stderr);
+    check("config modes: seed refusal names the folder and the command that fixes it",
+      run.status === 1 && run.stderr.includes(`${realpathSync(cfg)} is group-writable`) && run.stderr.includes(`↳ chmod g-w ${realpathSync(cfg)}, then run`) && !run.stderr.includes("\\u000a"), run.stderr);
+    const other = reachableCfg();
+    chmodSync(other, 0o775);
+    const refused = cotal(other, ["space", "create", "modes", "--json"], env);
+    const { error } = JSON.parse(refused.stdout) as { error: { code: string; remedy?: string } };
+    check("config modes: the command that seeds first keeps the refusal's permission code and next command",
+      refused.status === 2 && error.code === "PERMISSION_DENIED" && error.remedy?.startsWith(`chmod g-w ${realpathSync(other)}, then run`) === true, error);
     check("config modes: seed refusal does not relax the unsafe ancestor", mode(cfg) === 0o775, mode(cfg));
   }
 

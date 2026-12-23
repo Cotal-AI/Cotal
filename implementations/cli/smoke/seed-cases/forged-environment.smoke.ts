@@ -1,7 +1,7 @@
 import { existsSync, join, check, cotal, freshCfg, seedDir, manifestPath, readJson, listNames, track, finishScenario } from "./harness.js";
 
 try {
-  // ── 2. forged COTAL_EXT_SEEDING gets no seed-child treatment ──────────────────────────────────────
+  // ── 2. COTAL_EXT_SEEDING, which older releases set for their seed child, has no effect on an add ──
   {
     const cfg = track(freshCfg());
     listNames(cfg);

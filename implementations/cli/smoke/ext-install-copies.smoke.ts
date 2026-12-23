@@ -477,8 +477,8 @@ async function main(): Promise<void> {
       check("remove: source package remains unchanged", digest(sourceEntry) === sourceDigest);
       check("remove: retained core peer matches the running CLI", realpathSync(join(kept, "node_modules", "@cotal-ai", "core")) === hostCore);
     }
-    // A fresh seed child installs in place. The renamed Claude bundle already owns the same
-    // providers, so the real seed refuses after npm installs the candidate and must remove it.
+    // The renamed Claude bundle already owns the same providers, so the real seed refuses after npm
+    // installed the set, and none of it reaches the installed extensions.
     const checkSeedCollision = async (registry: string) => {
       const dir = join(root, "seed-refusal");
       const { prefix, cli, env, offline } = sandbox(dir);
@@ -491,18 +491,19 @@ async function main(): Promise<void> {
       assert.equal(added.status, 0, added.stderr);
       const manifestPath = join(prefix, "extensions.json");
       const manifestBefore = readFileSync(manifestPath, "utf8");
-      const { dependencies } = JSON.parse(readFileSync(join(source, "package.json"), "utf8")) as { dependencies: Record<string, string> };
+      const dependencies = Object.values(SEEDED_EXTENSIONS).flatMap(({ srcDir }) =>
+        Object.entries((JSON.parse(readFileSync(join(repo, srcDir, "package.json"), "utf8")) as { dependencies?: Record<string, string> }).dependencies ?? {}));
       const npm = resolveOnPath("npm", env);
       assert.ok(npm, "npm must be on PATH");
       const cacheEnv = { ...env, ...offline, npm_config_registry: registry };
-      await execFileAsync(npm, ["cache", "add", ...Object.entries(dependencies).map(([name, range]) => `${name}@${range}`)], {
+      await execFileAsync(npm, ["cache", "add", ...dependencies.map(([name, range]) => `${name}@${range}`)], {
         cwd: dir, env: { ...cacheEnv, npm_config_offline: "false" }, shell: process.platform === "win32", timeout: 60_000,
       });
       const refused = cli(["ext", "seed", "--force"], { ...cacheEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" });
-      const collision = refused.status === 1 && refused.stderr.includes('failed to seed connector "claude"')
+      const collision = refused.status === 1 && refused.stderr.includes("failed to seed connectors claude")
         && refused.stderr.includes(`already provided by installed extension ${alternateName}@1.0.0`);
       if (!collision) console.error(refused.stdout + refused.stderr);
-      check("seed: the offline seed child refuses on the installed provider collision", collision);
+      check("seed: the offline seed refuses on the installed provider collision", collision);
       const modules = join(prefix, "node_modules");
       check("seed: the refused candidate is removed from disk", !existsSync(join(modules, keptName)));
       type Dependencies = Record<string, string>;

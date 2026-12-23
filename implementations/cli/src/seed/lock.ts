@@ -7,15 +7,15 @@ import { SEED_BUILTINS, reconcileChildPath, reconcileCursorPath, reconcileLockPa
 /**
  * The reconcile-wide lock and the crash cursor.
  *
- * ONE lock guards a whole reconcile (not each `ext add` child) so an operator `ext add`/`remove`
- * cannot interleave between seed children and strand a half-applied refresh decision. It rides the
+ * ONE lock guards a whole reconcile so an operator `ext add`/`remove` cannot interleave with it and
+ * strand a half-applied refresh decision. It rides the
  * shared crash-safe advisory-lock primitive (atomic link publish so a racer never sees a canonical
  * lock before its owner record; serialized reclaim so no inspect→remove targets a later generation;
  * PID + process-start liveness so a recycled PID isn't mistaken for the holder; a bounded wait on a
  * live holder rather than a false "interrupted"; nonce-guarded release).
  *
- * The cursor is the SIGKILL floor: before each connector mutation the reconcile journals
- * `{nonce, package, phase}`, and clears it only after the stamp commits. A crash mid-reconcile leaves
+ * The cursor is the SIGKILL floor: before it stages a payload and before it installs the set, the reconcile
+ * journals `{nonce, package, phase}`, and clears it only after the stamp commits. A crash mid-reconcile leaves
  * the cursor behind; the next boot distinguishes a LIVE reconcile (lock still actively held → wait)
  * from a DEAD one (lock stale + cursor present → fail loud, `--repair`).
  */
@@ -43,20 +43,6 @@ export function acquireReconcileLock(config?: string): ReconcileLock {
  *  crashed one when a cursor is present). */
 export function reconcileLockActive(): boolean {
   return inspectLock(reconcileLockPath()).state === "active";
-}
-
-/**
- * True iff THIS process is a genuine seed child: it carries `COTAL_EXT_SEEDING=<nonce>` +
- * `COTAL_EXT_SEEDING_PARENT=<pid>`, and a LIVE reconcile actually holds the lock under exactly that
- * PID and nonce. A user cannot forge this to skip the mutation lock for an arbitrary `ext add` — the
- * bare-`=1` bypass is gone; the marker must match the live lock the parent published.
- */
-export function isAuthenticSeedChild(): boolean {
-  const nonce = process.env.COTAL_EXT_SEEDING;
-  const parent = Number(process.env.COTAL_EXT_SEEDING_PARENT);
-  if (!nonce || nonce === "1" || !Number.isInteger(parent) || parent <= 0) return false;
-  const found = inspectLock(reconcileLockPath());
-  return found.state === "active" && found.owner.pid === parent && found.owner.nonce === nonce;
 }
 
 /** The mid-reconcile journal: which package is being mutated, in which phase, under which lock nonce.
@@ -101,35 +87,14 @@ export function clearCursor(): void {
 }
 
 /**
- * A seed child's liveness marker. The PARENT records `pending` BEFORE it spawns (so the window never
- * opens ownerless); the CHILD upgrades it to `live` with its own PID + start token as its first act;
- * the parent clears it after the child exits. The reconcile lock proves pending custody. After
- * that lock is gone, a short publication grace lets an already-authenticated child publish live.
+ * The liveness marker of a seed child. Earlier releases installed each connector in a child process: the
+ * parent recorded `pending` before it spawned one, and the child replaced it with `live`, its PID and its
+ * start token. Nothing writes one now. A child of an earlier release can still be installing, or can have
+ * left its marker behind, so a seed keeps reading it.
  */
 export type ChildMarker =
   | { readonly state: "pending"; readonly parentPid: number; readonly nonce: string; readonly ts: number }
   | { readonly state: "live"; readonly childPid: number; readonly childStart?: string; readonly parentPid: number; readonly nonce: string; readonly ts: number };
-
-/** Parent: record intent to spawn a seed child before `spawnSync`, so a crash never leaves a gap a
- *  concurrent repair could race through unaware. */
-export function writePendingChildMarker(nonce: string): void {
-  writeJsonAtomic(reconcileChildPath(), { state: "pending", parentPid: process.pid, nonce, ts: Date.now() });
-}
-
-/** Child: upgrade the parent's pending marker to a live one carrying this child's identity. */
-export function markSeedChildLive(nonce: string, parentPid: number): void {
-  const pending = readJsonFile<ChildMarker>(reconcileChildPath());
-  if (pending?.state !== "pending" || pending.nonce !== nonce || pending.parentPid !== parentPid)
-    throw new Error("the connector seed pending marker was cleared or replaced before child publication");
-  writeJsonAtomic(reconcileChildPath(), {
-    state: "live",
-    childPid: process.pid,
-    childStart: processStartToken(process.pid),
-    parentPid,
-    nonce,
-    ts: Date.now(),
-  });
-}
 
 export function clearChildMarker(): void {
   rmSync(reconcileChildPath(), { force: true });
