@@ -1,5 +1,15 @@
 # @cotal-ai/auth
 
+## 0.224.6
+
+### Patch Changes
+
+- 6d074e1: The list of who started an agent, which is stored on the agent's row, is now checked by one shared rule instead of two copies. For these stored rows, what is accepted and what is refused stays the same. `parseAgentStartChain` in `@cotal-ai/core` now also takes `undefined` as the agent ID, for a row that records none.
+- Updated dependencies [6d074e1]
+  - @cotal-ai/core@0.224.6
+  - @cotal-ai/workspace@0.224.6
+  - @cotal-ai/lang@0.224.6
+
 ## 0.224.5
 
 ### Patch Changes
