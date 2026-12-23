@@ -14,6 +14,8 @@
  * `accept: ["link"]` gets, from such a store, an upload link on `put-begin` and one range link per
  * `fetch-chunk`, and no artifact byte passes through the daemon. On any other store `accept` changes
  * nothing.
+ *
+ * Revision 4 bounds a size and an offset only as whole numbers: how large a file may be is the store's to say.
  */
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
@@ -30,12 +32,12 @@ export const ARTIFACTS_FETCH_CHUNK_COMMAND = "fetch-chunk";
 export const ARTIFACTS_CONFIRM_ATTACH_COMMAND = "confirm-attach";
 export const ARTIFACTS_PIN_COMMAND = "pin";
 
-/** The largest artifact one put may stage (plan section 8; a draft value, open for the owner). A named
- *  constant so A3's admission hook can replace how the limit is decided. */
+/** The largest artifact where the server holds the upload in its own memory until the commit, and on a store
+ *  that takes bytes directly and does not declare its own limit (`ArtifactStoreDirect.maxObjectBytes`). */
 export const ARTIFACT_MAX_BYTES = 256 * 1024 * 1024;
 /** Concurrent staged uploads one caller lifecycle may hold. */
 export const ARTIFACT_MAX_STAGED_UPLOADS = 4;
-/** Bytes one caller lifecycle may hold staged across its uploads, charged at `put-begin`. */
+/** Bytes one caller lifecycle may hold staged in the server's memory across its uploads, charged at `put-begin`. */
 export const ARTIFACT_MAX_STAGED_BYTES = 512 * 1024 * 1024;
 /** How long an attachment lives unless pinned (plan section 7). */
 export const ARTIFACT_ATTACHMENT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -43,6 +45,10 @@ export const ARTIFACT_ATTACHMENT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const ARTIFACT_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
 /** How long a begun, uncommitted upload is held before it is dropped. */
 export const ARTIFACT_STAGE_TTL_MS = 60 * 60 * 1000;
+/** The slowest upload to a direct store that is waited for, in bytes a second. */
+const DIRECT_UPLOAD_MIN_RATE = 256 * 1024;
+/** How long sending `size` bytes to a direct store may take. */
+export const artifactSendMs = (size: number): number => Math.ceil(size / DIRECT_UPLOAD_MIN_RATE) * 1000;
 /** The largest raw chunk one `put-chunk` or `fetch-chunk` carries, before fitting it to the broker. */
 export const ARTIFACT_CHUNK_MAX = 128 * 1024;
 
@@ -50,7 +56,7 @@ export const ARTIFACT_CHUNK_MAX = 128 * 1024;
 export const ARTIFACTS_LIST_PAGE_LIMIT = 100;
 
 /** The contract revision this module publishes. */
-export const ARTIFACTS_CONTRACT_REVISION = 3;
+export const ARTIFACTS_CONTRACT_REVISION = 4;
 /** What a revision 3 caller may say it can do: take a short-lived link instead of inline bytes. */
 export const ARTIFACTS_ACCEPT_LINK = "link";
 /** The largest range one direct `fetch-chunk` link covers. */
@@ -134,8 +140,9 @@ const DATA = { type: "string", maxLength: 4 * Math.ceil(ARTIFACT_CHUNK_MAX / 3),
 const UPLOAD_ID = { type: "string", pattern: "^[0-9a-f]{32}$" } as const;
 const NAME = { type: "string", minLength: 1, maxLength: 256 } as const;
 const MEDIA_TYPE = { type: "string", minLength: 1, maxLength: 256 } as const;
-const SIZE = { type: "integer", minimum: 0, maximum: ARTIFACT_MAX_BYTES } as const;
-const OFFSET = { type: "integer", minimum: 0, maximum: ARTIFACT_MAX_BYTES } as const;
+/** Any size a store may take: the limit is the store's, and `put-begin` answers it. */
+const SIZE = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
+const OFFSET = SIZE;
 const SEQ = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
 const ACCEPT = { type: "array", maxItems: 1, uniqueItems: true, items: { const: ARTIFACTS_ACCEPT_LINK } } as const;
 /** A store link. The URL is a bearer for one key or one range: it rides only in this reply and is
