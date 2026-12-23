@@ -263,6 +263,22 @@ function backfillFloorFromEnv(env: NodeJS.ProcessEnv): number | undefined {
   return backfillFloor;
 }
 
+/** Read the launcher address and prove whether the static credential carries its instance routes. */
+function staticManagerRouteFromEnv(
+  env: NodeJS.ProcessEnv,
+  initialCreds: string | undefined,
+): Pick<AgentConfig, "managerInstanceId" | "staticManagerInstancePinned"> {
+  const managerInstanceId = env.COTAL_MANAGER_INSTANCE?.trim() || undefined;
+  if (managerInstanceId !== undefined) assertLifecycleToken(managerInstanceId, "COTAL_MANAGER_INSTANCE");
+  const rows = initialCreds === undefined ? [] : credsClaims(initialCreds).nats?.pub?.allow ?? [];
+  const pinned = managerInstanceId !== undefined &&
+    rows.some((row) => row.includes(`.ep.inst.manager.${managerInstanceId}.turn-pending.self.`) ||
+      row.includes(`.ep.v1.inst.manager.${managerInstanceId}.turn-pending.self.`)) &&
+    !rows.some((row) => row.includes(".ep.one.manager.turn-pending.self.") ||
+      row.includes(".ep.v1.one.manager.turn-pending.self."));
+  return { managerInstanceId, ...(pinned ? { staticManagerInstancePinned: true } : {}) };
+}
+
 /** Build an {@link AgentConfig} from `COTAL_*` environment variables. Two refs
  *  fill many fields at once: `COTAL_LINK` (cotal://token@host/space) supplies the
  *  *where* (server, auth, space); `COTAL_AGENT_FILE` (.cotal/agents/<name>.md)
@@ -364,18 +380,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
   const lifecycleUid = env.COTAL_LIFECYCLE_UID?.trim() || undefined;
   const backfillFloor = backfillFloorFromEnv(env);
   const acceptedToken = env.COTAL_ACCEPTED_TOKEN?.trim() || undefined;
-  const managerInstanceId = env.COTAL_MANAGER_INSTANCE?.trim() || undefined;
-  if (managerInstanceId !== undefined) assertLifecycleToken(managerInstanceId, "COTAL_MANAGER_INSTANCE");
-  const initialPublishRows = initialCreds === undefined ? [] : credsClaims(initialCreds).nats?.pub?.allow ?? [];
   // The credential, not the environment variable, proves that this static seat may use the
   // instance route. This keeps pre-change class-only files on their old path after an upgrade.
-  const staticManagerInstancePinned = managerInstanceId !== undefined &&
-    initialPublishRows.some((row) =>
-      row.includes(`.ep.inst.manager.${managerInstanceId}.turn-pending.self.`) ||
-      row.includes(`.ep.v1.inst.manager.${managerInstanceId}.turn-pending.self.`)) &&
-    !initialPublishRows.some((row) =>
-      row.includes(".ep.one.manager.turn-pending.self.") ||
-      row.includes(".ep.v1.one.manager.turn-pending.self."));
+  const { managerInstanceId, staticManagerInstancePinned } = staticManagerRouteFromEnv(env, initialCreds);
   if (acceptedToken && !credsPath)
     throw new Error("COTAL config: COTAL_ACCEPTED_TOKEN names a static issuance and needs COTAL_CREDS beside it (a broken launcher, not a mode)");
   if ((credsPath || userSet === 4) && !lifecycleUid)
