@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
+import { cpSync, renameSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { checkpointRequestLog, openRequestLog, readRequestLog, type RequestLogHistory } from "../src/channel-tag-log-broker.js";
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries, type ChannelTagAppendResult, type ChannelTagEntryStore } from "../src/channel-tag-store.js";
 import type { RequestCheckpoint } from "../src/channel-tag-log-records.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
-import { decide, fixture, operationId, person, pin, policyModule, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
-import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { decide, fixture, openConnection, operationId, person, pin, policyModule, reply, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
 import { eventHeader } from "./_channel-tag-saved-request.js";
 
@@ -835,6 +837,111 @@ async function openMarkerBlocksCheckpoint(broker: HostedAuthFixture, account: Ho
   }
 }
 
+async function restoredCheckpoint() {
+  for (const restore of ["before", "after"] as const) {
+    const broker = await startHostedAuthFixture(`tagcheckpoint-${restore}`, 1, { keepFiles: true });
+    const account = broker.accounts[0];
+    assert(account);
+    let f: Fixture | undefined;
+    try {
+      const current = await fixture(broker, account, { maxRetainedMessages: 6 });
+      f = current;
+      assert(policyModule && current.pinnedStore);
+      await appendControl(current.pinnedStore);
+      await appendControl(current.pinnedStore);
+      await appendControl(current.pinnedStore);
+      const live = join(broker.dir, "js-primary"), saved = join(broker.dir, "checkpoint-copy");
+      if (restore === "before") cpSync(live, saved, { recursive: true });
+      await forceCheckpoint(current);
+      const expected = await current.pinnedStore.read();
+      assert(expected);
+      if (restore === "after") cpSync(live, saved, { recursive: true });
+      await broker.stopBroker();
+      renameSync(live, join(broker.dir, "newer"));
+      renameSync(saved, live);
+      await broker.restartBroker();
+      const connection = await openConnection(broker, account);
+      try {
+        if (restore === "before") {
+          await assert.rejects(() => policyModule.openChannelTagPolicyStore({ ...current.openOptions, ...connection }),
+            /checkpoint cannot prove current history/);
+        } else {
+          const reopened = await policyModule.openChannelTagPolicyStore({ ...current.openOptions, ...connection });
+          assert.deepEqual(await reopened.read(), expected);
+          await appendControl(reopened);
+        }
+      } finally { await connection.nc.close(); }
+    } finally {
+      if (f) await Promise.all([f.writer.nc.close(), f.inspector.nc.close()]);
+      await broker.close();
+      rmSync(broker.dir, { recursive: true, force: true });
+    }
+  }
+}
+
+async function lostCheckpointAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const readable of [true, false]) {
+    const f = await fixture(broker, account, { maxRetainedMessages: 9 });
+    try {
+      assert(f.pinnedStore);
+      for (let count = 0; count < 6; count++) await appendControl(f.pinnedStore);
+      const nc = f.writer.nc, request = nc.request;
+      let checkpoints = 0, infoFailed = false;
+      nc.request = async function(subject, data, options) {
+        const checkpoint = subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("checkpoint:");
+        const reply = await request.call(this, subject, data, options);
+        if (checkpoint) { checkpoints++; throw new Error("withheld checkpoint acknowledgement"); }
+        if (!readable && checkpoints === 1 && !infoFailed && subject === `$JS.API.STREAM.INFO.${f.stream}`) {
+          infoFailed = true;
+          throw new Error("withheld checkpoint read");
+        }
+        return reply;
+      };
+      try {
+        const result = await submitAs(f, readable ? "readable" : "unknown", operation(readable ? 90 : 91), "9007199254740993");
+        if (readable) assert.equal(result.kind, "registered");
+        else assert.deepEqual(result, reply("unknown", "U"));
+      } finally { nc.request = request; }
+      assert.equal(checkpoints, 1);
+      const history = await secondHistory(f);
+      const first = await firstRetained(f);
+      assert.equal(history.points.filter(point => point.seq === first.position).length, 1);
+      if (!readable) assert.equal(history.snapshot?.head.registrations[JSON.stringify(["person", person.id, operation(91)])], undefined);
+    } finally { await f.close(); }
+  }
+}
+
+async function checkpointSize(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const attempt = async (maxHeadBytes: number) => {
+    const f = await fixture(broker, account, { maxHeadBytes, maxRetainedMessages: 12 });
+    try {
+      const before = (await f.manager.streams.info(f.stream)).state.last_seq;
+      const result = await f.call(person, "submit", "size", operation(100), "7");
+      return { result, sent: (await f.manager.streams.info(f.stream)).state.last_seq - before };
+    } finally { await f.close(); }
+  };
+  let low = 1024, high = 16_384;
+  while (high - low > 1) {
+    const middle = Math.floor((high + low) / 2);
+    if ((await attempt(middle)).result.kind === "registered") high = middle; else low = middle;
+  }
+  assert.equal((await attempt(low)).sent, 0);
+  const f = await fixture(broker, account, { maxHeadBytes: high, maxRetainedMessages: 12 });
+  try {
+    assert(policyModule && f.pinnedStore);
+    const original = await f.register(person, "9007199254740992");
+    await withholdAndDrain(f, "terminal", async () => { assert.equal((await decide(f, original, await pin(f))).kind, "unresolved"); });
+    f.loseOwner();
+    const ticket = f.abandoned.at(-1);
+    assert(ticket);
+    await recoverChannelTagEntries(f.pinnedStore, ticket);
+    await forceCheckpoint(f);
+    const second = await secondHistory(f);
+    assert.deepEqual(second.snapshot?.head, (await f.pinnedStore.read())?.head);
+    assert.deepEqual([...second.rows], [...(await readRequestLog(await openRequestLog({ ...f.openOptions, ...f.writer }))).rows]);
+  } finally { await f.close(); }
+}
+
 export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
   return [
     ["a compact log admits more completed work than its retained limit", () => continuingLog(broker, account)],
@@ -854,5 +961,13 @@ export function checkpointCells(broker: HostedAuthFixture, account: HostedAuthAc
       await refusedInfoTotals(broker, account);
     }],
     ["an open Save marker prevents checkpointing for another registration", () => openMarkerBlocksCheckpoint(broker, account)],
+  ] as const;
+}
+
+export function laterCheckpointCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  return [
+    ["restored files before a checkpoint refuse and files after it continue", () => restoredCheckpoint()],
+    ["a lost checkpoint acknowledgement is moved only when the read proves it", () => lostCheckpointAck(broker, account)],
+    ["the largest accepted head checkpoints and one byte less sends nothing", () => checkpointSize(broker, account)],
   ] as const;
 }
