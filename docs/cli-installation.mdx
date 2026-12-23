@@ -215,6 +215,8 @@ that daemon.
 An answering daemon without an active automatic schedule is reported separately. The preference stays saved;
 the command installs and starts nothing.
 The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt.<id>` and schedules a retry.
+If the extensions inventory is damaged, an automatic update can preserve it and rebuild the built-in inventory on a separate connector copy. Any third-party extensions recorded only in the damaged file must be added again.
+If the inventory cannot be read at all and no newer release is waiting, `cotal daemon status` says so and nothing is changed.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
 An automatic attempt that stops on a refusal only a person can clear, such as a damaged mesh record,
