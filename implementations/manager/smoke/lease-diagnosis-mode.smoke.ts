@@ -1,8 +1,9 @@
 /**
  * The shared lease diagnosis connects its `observer` in the shape the space's plugin channel record
  * asks for, and connects none when the record cannot be read. The record is read once for each
- * diagnosis on a short-lived provisioner credential, never two at once, and an attempt the wait has
- * abandoned opens no further connection and publishes no query.
+ * diagnosis on a short-lived provisioner credential, never two at once, and an attempt the wait
+ * abandons during a read goes on to no further connection and publishes no query. The read it had
+ * started still finishes.
  *
  * Broker-backed. The probe is called with the options its callers use: one attempt, as the Manager's
  * operator repair does, and a bounded wait, as Manager boot and the daemon endpoint registration do.
@@ -195,14 +196,14 @@ try {
   control.recordRead = undefined;
 
   console.log("the deadline is checked before the rail query's connection");
+  const railConnections = (d: Diagnosed) => d.opened.filter((c) => c.name.includes("manager-holder-liveness")).length;
   control.leaseRead = 3_500;
   const lateAsk = await diagnosed(1_500, 4_000);
-  check("an attempt the wait abandons during the lease read publishes no query, and the refusal says it was not sent",
-    lateAsk.observers.length === 1 && lateAsk.queries === 0 && lateAsk.requests === 1 && notSent(lateAsk) && lateAsk.closed, summary(lateAsk));
-  counts("abandoned during the lease read", lateAsk);
   const inTime = await diagnosed(12_000);
-  check("control: the same slow lease read inside the wait publishes the query once",
-    inTime.verdict.state === "gone" && inTime.queries === 1 && inTime.closed, summary(inTime));
+  check("an attempt the wait abandons during the lease read opens no rail query connection and publishes no query, and the refusal says it was not sent. Control: the same slow read inside the wait opens one and publishes once",
+    lateAsk.observers.length === 1 && railConnections(lateAsk) === 0 && lateAsk.queries === 0 && lateAsk.requests === 1 && notSent(lateAsk) && lateAsk.closed
+      && inTime.verdict.state === "gone" && railConnections(inTime) === 1 && inTime.queries === 1 && inTime.closed, { lateAsk: summary(lateAsk), inTime: summary(inTime) });
+  counts("abandoned during the lease read", lateAsk);
   counts("slow lease read inside the wait", inTime);
   control.leaseRead = undefined;
 

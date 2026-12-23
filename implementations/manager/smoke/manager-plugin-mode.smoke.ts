@@ -354,8 +354,11 @@ try {
   const savedCrossed: ControlReply = await mgr.opDefinePersona({ name: "saved_crossed", persona: "You help.", ...crossedLists }, principalKey(DEV_OWNER, enabledLead.id).key, false, callerOf(enabledLead));
   const savedBefore = effects.count;
   const savedSpawn = await spawn("saved_crossed");
-  check("a persona saved over the wire with those lists is refused at the spawn, before any effect",
-    savedCrossed.ok === true && savedSpawn.reply.ok === false && /not within allowSubscribe/.test(savedSpawn.reply.error ?? "") && effects.count === savedBefore, { savedCrossed, savedSpawn: savedSpawn.reply });
+  const savedAfter = effects.count;
+  const validSpawn = await spawn("seat");
+  check("a persona saved over the wire with those lists is refused at the spawn, which opens no lifecycle, provisioner or issuer window. Control: a valid persona's spawn opens one",
+    savedCrossed.ok === true && savedSpawn.reply.ok === false && /not within allowSubscribe/.test(savedSpawn.reply.error ?? "") && savedAfter === savedBefore
+      && validSpawn.reply.ok === true && effects.count > savedAfter, { savedCrossed, savedSpawn: savedSpawn.reply, validSpawn: validSpawn.reply });
   const aWide = await spawn("wide", callerOf(enabledLead));
   const aPlugin = await spawn("plugin", callerOf(enabledLead));
   check("A. An enabled-issued spawner hands chat `>` to a helper: accepted. Control: an isolated plugin channel the spawner does not hold is refused.",
