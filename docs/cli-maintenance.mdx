@@ -225,7 +225,7 @@ repair, because the reopened gate is already past the slot's generation.
 |---|---|---|
 | `holder-alive` | The freeze-holder still has a live connection: a manager *is* running | Stop that process first. Reconciling would evict a live manager's credentials |
 | `holder-unknown` | The connection sweep could not prove the holder absent | Not safe to proceed: an unprovable holder is treated as a live one. Re-run once the broker answers completely |
-| `liveness-unestablishable` | The delivery daemon gave no verdict: it was unreachable, timed out, or refused | Act on the delivery lease line in the refusal (below). Silence is never read as death |
+| `liveness-unestablishable` | The delivery daemon gave no verdict: it was unreachable, timed out, refused, or was never asked | Act on the delivery lease line in the refusal (below). Silence is never read as death |
 | `not-frozen` / `no-gate` | The gate is open, or there is no gate at that coordinate | Nothing to repair: check `--endpoint` / `--instance` |
 | `wrong-op-kind` | Frozen under a takeover or retirement, not a registration | Out of scope for this command; it will not reinterpret another operation's intent |
 | `eviction-unverified` | The holder looked gone but eviction could not be verified | The gate is left frozen, unchanged. Investigate the broker before retrying |
@@ -245,6 +245,9 @@ what is blocking the rail:
 | held, not ready | That holder claimed the shard and has not bound its rails. Wait for it, or stop it so its lease lapses |
 | held, ready, no answer | The query may have gone to another daemon still subscribed to the rail, such as a stopped one whose lease lapsed. Re-run before stopping anything. If no run gets an answer, stop any other delivery daemon for the space, then stop or restart the holder |
 | changed hands | The holder took the shard after the query was sent, so it was never asked. Re-run before stopping anything |
+
+If the read after a failed query does not finish, the refusal says so and keeps what an earlier read
+showed. When no query was sent at all, the refusal says so.
 
 The command reads the lease before it sends the query and again after the query fails. It names a
 holder as the blocker only when the same run of the same daemon held the lease both times, and two
