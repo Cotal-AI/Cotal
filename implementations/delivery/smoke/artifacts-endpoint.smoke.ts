@@ -614,8 +614,10 @@ try {
   // ---- a call that still runs while its bind is replaced, or loses its request connection ----
   // A binder of the cell's own again, whose `list` waits before it does anything.
   let go: (() => void) | undefined;
-  const parted = new DaemonEndpointBinder({
-    space, servers, tls: false, log: () => {},
+  let atBound = "";
+  const inventory = (): string => { try { return parted.nativeConnections().map((r) => r.label).join(","); } catch (e) { return (e as Error).message; } };
+  const parted: DaemonEndpointBinder = new DaemonEndpointBinder({
+    space, servers, tls: false, log: () => {}, hold: async (at) => { if (at === "bound") atBound = inventory(); },
     endpoint: { ...realEndpoint, defs: (scope) => realEndpoint.defs(scope).map((def) => def.command !== ARTIFACTS_LIST_COMMAND ? def : {
       ...def, handler: async (ctx) => { await new Promise<void>((r) => { go = r; }); return def.handler(ctx); },
     }) },
@@ -634,7 +636,6 @@ try {
   };
   const within = (p: Promise<string>, ms: number) => Promise.race([p, wait(ms).then(() => "still waiting")]);
   const partedBound = await adoptBy(parted), slow = await held();
-  const inventory = (): string => { try { return parted.nativeConnections().map((r) => r.label).join(","); } catch (e) { return (e as Error).message; } };
   const next = await within(adoptBy(parted), 20_000), since = performance.now(), nextState = parted.serveState(), whileHeld = inventory();
   check("a new bind answers while the one before it still runs a call", partedBound === "bound" && next === "bound" && nextState.bound && nextState.state.reached === false, { partedBound, next, nextState });
   for (let t = 0; t < 70_000 && parted.serveState().bound; t += 100) await wait(100);
@@ -645,8 +646,9 @@ try {
     !limit.state.bound && /no request of the space reached it within 60 seconds of its bind/.test(limit.state.cause) && limit.after < 62_000 && slowReply.ok, { limit, slowReply });
 
   for (let t = 0; t < 5_000 && /unsettled/.test(inventory()); t += 20) await wait(20);
-  check("the connection inventory is unsettled until the replaced bind has closed its connections",
-    /inventory is unsettled: an earlier bind of artifacts is still retiring/.test(whileHeld) && !/unsettled/.test(inventory()), { whileHeld, after: inventory() });
+  check("the connection inventory is unsettled while a bind is under way and until the replaced one has closed its connections, and lists the store's two after that",
+    /unsettled: artifacts: a bind is under way/.test(atBound) && /unsettled: artifacts: an earlier bind is still retiring/.test(whileHeld)
+      && inventory() === "artifact-data,artifact-sweeper", { atBound, whileHeld, after: inventory() });
 
   const afresh = await adoptBy(parted), cut = await held(), cutState = await loseRequests(), rebound = await within(adoptBy(parted), 20_000);
   cut.finish();

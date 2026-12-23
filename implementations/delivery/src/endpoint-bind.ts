@@ -366,7 +366,8 @@ export class DaemonEndpointBinder {
       }
       throw error;
     });
-    this.binding = run.catch(() => undefined);
+    const settled: Promise<unknown> = run.catch(() => undefined).finally(() => { if (this.binding === settled) this.binding = undefined; });
+    this.binding = settled;
     return run;
   }
 
@@ -543,11 +544,12 @@ export class DaemonEndpointBinder {
   }
 
   /** The serve connection and the handlers' own connections, for the native inventory of the data account.
-   *  The request connection is not of that account. It throws while an earlier bind retires: that one's
-   *  connections are still open, and nothing here names them. */
+   *  The request connection is not of that account. It throws while a bind is under way and while an
+   *  earlier one retires: each has connections open that nothing here names. */
   nativeConnections(): { label: string; binding: NativeConnectionBinding }[] {
     const { endpoint } = this.opts.endpoint;
-    if (this.retiring.size) throw new Error(`delivery connection inventory is unsettled: an earlier bind of ${endpoint} is still retiring`);
+    const unsettled = this.retiring.size ? "an earlier bind is still retiring" : this.binding ? "a bind is under way" : undefined;
+    if (unsettled) throw new Error(`delivery connection inventory is unsettled: ${endpoint}: ${unsettled}`);
     return [
       ...(this.served ? [{ label: `${endpoint}-serve`, binding: this.served.native.binding() }] : []),
       ...(this.opts.endpoint.nativeConnections?.() ?? []),
