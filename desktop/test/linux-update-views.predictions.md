@@ -18,8 +18,9 @@ table.
 | failed run, code busy, changed nothing | failed, busy | Another software update was running, so Cotal didn’t update. (`failureSentences.busy`) | no |
 | failed run, code install, changed nothing | failed, install | Cotal couldn’t install the update. (`failureSentences.install`) | no |
 | legacy failed receipt, reason locked | failed, locked | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
-| refused run, opted-out, reads as the update didn't start | failed, refused | The update didn’t start. (`failureSentences.refused`) | no |
-| refused run, held, reads as the update didn't start | failed, refused | The update didn’t start. (`failureSentences.refused`) | no |
+| refused run, opted-out | failed, opted-out | Automatic updates were off, so Cotal didn’t update. To update now, check for updates, then choose Update. (`failureSentences["opted-out"]`) | no |
+| refused run, held | failed, held | Cotal didn’t update because this computer’s package settings keep the installed version. An administrator has to change that setting before Cotal can update. (`failureSentences.held`) | no |
+| refused run, unresolved, after the earlier install finished | failed, unresolved | The update didn’t start because an earlier update was still finishing. Check for updates to try again. (`failureSentences.unresolved`) | no |
 | refused run, unresolved, behind an unproven install, reads as paused | unconfirmed, unresolved | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | yes |
 | interrupted run | failed, interrupted | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
 | legacy receipt left installing with no job | failed, interrupted | Cotal couldn’t confirm whether the update finished. It may have changed the installed Cotal. (`sentences.unconfirmed`) | no |
@@ -55,8 +56,16 @@ unequal`.
 
 The two new controls are legacy receipts that decode and name a word only the reader makes. The reader copies a legacy
 receipt's reason only when it is one the worker writes, so both views carry no reason, and the window refuses them with
-no administrator install. A held or opted-out refusal now sends the reader's own word `refused`. Its sentence is the same
-as before, because every refusal reads the same for now.
+no administrator install.
+
+## Each refusal says why
+
+The table and totals above stop at 26 views. Later changes added three views of runs that recorded their own end, and the
+shared run results, 31 on main. That makes 60 views on main.
+
+Each refusal now sends its own code, and the reader's word `refused` is gone. One view is added, for an unresolved refusal that
+is read after the earlier install finished. Predicted before any run: 61 views, 63 tests, and `57 of 57 accepted views
+compared, 0 unequal`. The paused case still reads as paused, because its earlier install is still unproven.
 
 ## Before the fix
 

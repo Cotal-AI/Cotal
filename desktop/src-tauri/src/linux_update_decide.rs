@@ -34,8 +34,8 @@ pub(crate) fn support_word(format: Option<&str>, exists: impl Fn(&str) -> bool) 
 }
 
 /// The reasons the worker writes into a legacy failed receipt: package-update's `fail` passes its word to `receipt failed`, and
-/// these are the words its callers pass. interrupted, unreadable-result and refused are never written there: only the reader
-/// makes them. busy is left out even if the worker writes it there: it claims nothing changed, which only a run file's
+/// these are the words its callers pass. interrupted and unreadable-result are never written there: only the reader makes
+/// them. busy is left out even if the worker writes it there: it claims nothing changed, which only a run file's
 /// changed field can prove.
 pub(crate) const LEGACY_FAILURE_REASONS: [&str; 6] = ["signature", "locked", "metadata", "unsupported", "network", "install"];
 

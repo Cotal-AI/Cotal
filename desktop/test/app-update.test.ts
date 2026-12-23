@@ -374,6 +374,30 @@ test("Linux failed lock-wait, stopped and check-incomplete say their own sentenc
   assert.equal(rows.length, 3);
 });
 
+test("Linux says why an update was refused, with no command, no administrator install and Check now", async () => {
+  const parse = await linuxBoundary();
+  const resolve = await resolveAction();
+  const rows: [string, RegExp][] = [
+    ["opted-out", /^Automatic updates were off, so Cotal didn’t update\./],
+    ["held", /package settings keep the installed version\. An administrator has to change that setting/],
+    ["unresolved", /because an earlier update was still finishing\./],
+  ];
+  for (const [word, says] of rows) {
+    assert.ok(resultWords.failureReasons.includes(word), `${word} is in failureReasons`);
+    const state = parse({ phase: "failed", reason: word, policy: "on" }, "linux");
+    assert.ok(state, `the boundary accepts failed ${word}`);
+    const view = renderLinux(state);
+    assert.equal(view.text, resultFailureSentence(word), word);
+    assert.match(view.text, says, word);
+    assert.equal(view.state, "failed", word);
+    assert.doesNotMatch(view.text, /`|cotal update|confirm whether|may have changed|next check|Desktop update failed/i, word);
+    assert.equal(resolve(state!), undefined, `${word} offers no administrator install`);
+    assert.equal(linuxNeedsCheckAgain(state, "on", false), false, `${word}: the button stays Check now`);
+  }
+  assert.equal(new Set(rows.map(([word]) => resultFailureSentence(word))).size, 3, "each refusal has its own sentence");
+  assert.equal(parse({ phase: "failed", reason: "refused", policy: "on" }, "linux"), undefined, "a refusal without its code is not a view");
+});
+
 test("Linux failed unsupported is the proven pre-start sentence with no retry suffix", () => {
   const view = renderLinux({ phase: "failed", reason: "unsupported" });
   assert.equal(view.text, resultFailureSentence("unsupported"));
