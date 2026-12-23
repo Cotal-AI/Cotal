@@ -37,12 +37,12 @@
  * ROW lost home empty | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | native writes: none | home: 0755 empty | unit and saved receipt: unchanged
  * ROW lost home created before the lock | dry run: would-remove | real: CONFLICT: <home> changed after it was read; nothing was changed | native writes: none | home: 0755 empty | unit and saved receipt: unchanged
  * ROW lost home with an entry | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | native writes: none | home: 0700 marker | unit and saved receipt: unchanged
- * ROW lost home with a foreign lock | dry run and real: CONFLICT: the surviving daemon source does not match this installation's protected unit; nothing was changed | native writes: none | home: 0700 service-repair.lock | unit and saved receipt: unchanged
+ * ROW lost home with a foreign lock | dry run and real: CONFLICT: the daemon service has an unfinished repair; run `cotal daemon status` to finish it | native writes: none | home: 0700 service-repair.lock | unit and saved receipt: unchanged
  * ROW lost home disable fails | dry run: would-remove | real: OPERATION_UNKNOWN: the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation | remedy: inspect the native service, then delete <home> before retrying uninstall | native: stop, stop, disable | home: 0700 daemon.lock | unit and saved receipt: unchanged | after following remedy: removed
  * ROW lost home disable fails with another file | dry run: would-remove | real: OPERATION_UNKNOWN: the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation | remedy: none | native: stop, stop, disable | home: 0700 daemon.lock and marker | unit and saved receipt: unchanged
  * The recording supervisor stops the exact fixture daemon and observes the unit and receipt at each native stop or disable.
- * The race hook creates the home immediately before uninstall's exclusive mkdir. The foreign lock is held by the smoke
- * process while both commands refuse the missing retained Node; neither command can use that lock as recovery evidence.
+ * The race hook creates the home immediately before uninstall's exclusive mkdir. The foreign lock is held by the live smoke
+ * process, so both commands refuse it as an unfinished repair; neither command can use that lock as recovery evidence.
  * Check total: 30 (23 existing checks and 7 lost-home rows).
  */
 import assert from "node:assert/strict";
@@ -507,7 +507,9 @@ async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeo
     assert.deepEqual(readFileSync(unit), source);
     assert.deepEqual(readFileSync(savedReceipt), receiptBytes);
     assert.deepEqual(existsSync(home) ? folderContents(home) : undefined, before);
-    const refused = { code: "CONFLICT", message: "the surviving daemon source does not match this installation's protected unit; nothing was changed" };
+    // A repair lock held by another live process is refused before the home is read.
+    const refused = { code: "CONFLICT", message: foreign ? "the daemon service has an unfinished repair; run `cotal daemon status` to finish it"
+      : "the surviving daemon source does not match this installation's protected unit; nothing was changed" };
     const outcome = (reply: ServiceReply) => reply.error ? `${reply.error.code}: ${reply.error.message}` : reply.result?.state;
     const refusal = `${refused.code}: ${refused.message}`;
     assert.equal(outcome(dry), initiallyAbsent || intact ? "would-remove" : refusal);
