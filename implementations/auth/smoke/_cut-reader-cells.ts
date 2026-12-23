@@ -223,7 +223,7 @@ function authorEntity(author: Author): { readonly kind: "person" | "agent"; read
   return author.principal.kind === "person" ? { kind: "person", id: author.principal.id } : { kind: "agent", id: author.principal.agentUid };
 }
 
-const targetIdOf = (rule: AccessRule): string => "id" in rule.who ? rule.who.id : "";
+const targetIdOf = (rule: AccessRule): string => "id" in rule.who && typeof rule.who.id === "string" ? rule.who.id : "";
 
 function requestFor(rule: AccessRule, author: Author, requestId: string): TestRequest {
   const altered = [{ kind: "agent", id: targetIdOf(rule) }] as const;
