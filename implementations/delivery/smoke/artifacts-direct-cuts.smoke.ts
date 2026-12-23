@@ -55,12 +55,12 @@ import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { currentGeneration, directPutCommit, type DirectDeps, type DirectHoldPoint } from "../src/artifact-direct.js";
-import { attachmentKey, directGenerationKey, directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, directGenerationKey, directPointerKey, principalDigestKey } from "../src/artifact-keys.js";
 import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 38;
+const EXPECTED_CELLS = 40;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -640,6 +640,28 @@ try {
     const elsewhere = await testIndex(nc, space, "another location");
     const changed = await refusal(currentGeneration({ index: new DirectIndex(elsewhere), objects: objects as DirectDeps["objects"] }, () => {}, true));
     check("a space whose artifacts are in another store refuses with the remedy", /in another store/.test(changed), changed);
+  }
+
+  // ---- an attached file whose index row, or kept pointer, is gone ----
+  {
+    const bytes = randomBytes(18_500), d = sha(bytes);
+    const copies = async () => (await keys(`objects/${seg}/`)).filter((k) => k.includes(d.slice(7)));
+    const opens = () => refusal(verbs.fetchBegin(s)(ctx(bob, { digest: d, channel: "team.hold" })));
+    await putAll(alice, bytes);
+    await confirm(alice, "team.hold", d);
+    await kv.attach.delete(attachmentIndexKey(d, "team.hold"), unfenced);
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    await dsweep();
+    check("on a direct store a channel row whose index row is gone keeps its file, and it opens", (await copies()).length === 1 && await opens() === "ok", { copies: (await copies()).length });
+    await kv.possess.delete(directPointerKey(d), unfenced);
+    await dsweep();
+    const kept = await copies(), closed = await opens();
+    await putAll(alice, bytes);
+    const again = await refusal(confirm(alice, "team.hold", d));
+    await dsweep();
+    const now1 = await copies();
+    check("with the kept pointer gone too, the copy stays while the channel row does; once the sender has put and confirmed it again, only the new copy is left",
+      kept.length === 1 && /artifact expired/.test(closed) && again === "ok" && now1.length === 1 && now1[0] !== kept[0] && await opens() === "ok", { kept, closed, again, now1 });
   }
 
   // ---- a confirm racing a removal claim on another daemon ----

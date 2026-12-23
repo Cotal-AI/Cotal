@@ -16,15 +16,17 @@
  *    which holds nothing its key does not say.
  *
  * Order (S19): an attach writes the index row, then the channel row; a removal deletes the channel row,
- * then the index row. So a LIVE channel row never exists without its index row.
+ * then the index row. So one daemon never leaves a LIVE channel row without its index row. Two around a
+ * lease change can, and so can anything else that writes the bucket, so the sweeps also read what holds
+ * bytes from the channel rows themselves ({@link channelHolds}).
  *
  * Every write takes a `guard` and calls it immediately before that one publish, CAS retries and
  * rollback included, so the serve fence is checked at each actual mutation and never upstream of an
  * await (E18).
  */
 import { EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
-import type { IndexRows, IndexSet } from "./artifact-index-rows.js";
-import { attachmentIndexKey, attachmentKey, principalDigestKey } from "./artifact-keys.js";
+import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
+import { attachmentIndexKey, attachmentKey, isIndexKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
 
@@ -50,6 +52,20 @@ export interface AttachmentRow {
 async function live<T>(kv: IndexRows, key: string): Promise<{ value: T; revision: number } | undefined> {
   const e = await kv.get(key);
   return e === null || e.operation !== "PUT" ? undefined : { value: e.json<T>(), revision: e.revision };
+}
+
+/** The channel rows that keep bytes, by digest: every attached row, and every refused value in the place of
+ *  one. One scan of the bucket, so a row is found whether or not its index row exists. */
+export async function channelHolds(attach: IndexRows): Promise<Map<string, (AttachmentRow | "refused")[]>> {
+  const holds = new Map<string, (AttachmentRow | "refused")[]>();
+  for (const e of (await attach.scan()).filter(isStored)) {
+    if (isIndexKey(e.key)) continue;
+    let digest: string;
+    try { ({ digest } = parseAttachmentKey(e.key)); } catch { continue; }
+    const row = e.operation === "REFUSED" ? "refused" as const : e.json<AttachmentRow>();
+    if (row === "refused" || row.state === "attached") holds.set(digest, [...holds.get(digest) ?? [], row]);
+  }
+  return holds;
 }
 
 /** Called immediately before one write; throws to stop it. */

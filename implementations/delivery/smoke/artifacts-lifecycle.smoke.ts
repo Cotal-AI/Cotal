@@ -19,7 +19,7 @@
  *       the same sweep reclaims; the next chunk of a fetch begun before a sweep says `artifact expired`;
  *       the collapsed confirm refusals read possession exactly where they must; crash cuts: index-first,
  *       channel-row delete, reservation-only, re-put before possession, chunks only, and between the meta
- *       and chunk purges, each with its pre-repair state shown.
+ *       and chunk purges, each with its pre-repair state shown; a channel row whose index row is gone.
  *  Values the service did not write in the index: they open no file, and they keep bytes until the service
  *       writes a row in their place. A confirm or a pin whose attachment changed after it was read is never
  *       answered from the row it read.
@@ -50,7 +50,7 @@ import { JETSTREAM_ARTIFACT_STORE } from "../src/stores/jetstream-name.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 29;
+const EXPECTED_CELLS = 30;
 const { check, finish, passed, failed } = createSuite();
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -450,6 +450,20 @@ try {
     await sweep();
     const idx = await kv.attach.get(attachmentIndexKey(d, "team.c"));
     check("channel-row-delete cut: the stranded index row is reconciled and the bytes reclaimed", before && (idx === null || idx.operation !== "PUT") && !(await metaPresent(d)));
+  }
+  {
+    // The index row is gone and the channel row is not: a lease change between the two writes, or another writer.
+    const mine = await settled(bytesOf(1_000, 47)), other = await settled(bytesOf(1_000, 48));
+    for (const d of [mine, other]) await index.attachIfAbsent("team.e", d, row(), () => {});
+    await (await new Kvm(nc).open(artifactAttachBucket(space))).put(attachmentKey("team.e", other), "not a row of this service");
+    for (const d of [mine, other]) await kv.attach.delete(attachmentIndexKey(d, "team.e"), unfenced);
+    await sweep();
+    const kept = [await metaPresent(mine), await metaPresent(other)], opened = await refusal(fetchAll(bob, "team.e", mine));
+    for (const d of [mine, other]) await kv.attach.delete(attachmentKey("team.e", d), unfenced);
+    await sweep();
+    const gone = [await metaPresent(mine), await metaPresent(other)];
+    check("a channel row whose index row is gone keeps its bytes, and so does a value in its place the service did not write; without either row they are reclaimed",
+      kept.every(Boolean) && opened === "ok" && !gone.some(Boolean), { kept, opened, gone });
   }
   {
     events.length = 0;

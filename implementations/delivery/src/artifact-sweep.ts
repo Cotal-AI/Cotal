@@ -14,8 +14,9 @@
  *  3 and 4. A digest the store holds anything for, or with possession rows, that has no live attachment
  *     and no live reservation, is reclaimed: its possession rows, then its commit record, then its
  *     bytes. Absence is read by two completeness-proven scans under the lock: the digest index
- *     `=d.<digestToken>.>` and the reservation family `<digestToken>.>`. A store that takes bytes
- *     directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
+ *     `=d.<digestToken>.>` and the reservation family `<digestToken>.>`. A channel row whose index row is
+ *     missing holds its digest too, from one scan of the channel rows before these passes. A store that
+ *     takes bytes directly runs its own passes here instead (`artifact-direct-sweep.ts`), claim first.
  *
  * A refused value (`artifact-index-rows.ts`) on an attachment or a reservation keeps bytes, because the
  * row it stands in for may have held them. The sweep deletes only rows of the service's own, so it keeps
@@ -28,7 +29,7 @@ import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyChannel, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
-import type { AttachmentRow, PossessionRow, ReservationRow } from "./artifact-index.js";
+import { channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
@@ -140,6 +141,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
   const candidates = new Set<string>();
   for (const e of await deps.kv.possess.live()) { const k = splitPrincipalKey(e.key); if (k) candidates.add(k.digest); }
   for (const d of await deps.objects.digests()) candidates.add(d);
+  const holds = await channelHolds(deps.kv.attach);
   for (const digest of candidates) {
     await deps.locks.run(digest, async () => {
       const attached = (await deps.kv.attach.scan(digestIndexFilter(digest))).filter(isStored);
@@ -153,7 +155,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         // One written again since the scan belongs to an attachment being made: judge the digest next pass.
         if (idx.operation === "PUT" && !(await deleteAt(deps.kv.attach, idx.key, idx.revision, deps.fence, "the orphan index delete"))) return;
       }
-      if ((await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
+      if (holds.has(digest) || (await deps.kv.reserve.scan(digestPrincipalFilter(digest))).some(isStored)) return;
       await deps.hold?.("reclaim-decided", digest);
       for (const p of await deps.kv.possess.live(digestPrincipalFilter(digest)))
         await deps.kv.possess.delete(p.key, { guard: () => deps.fence("the possession row delete") });
