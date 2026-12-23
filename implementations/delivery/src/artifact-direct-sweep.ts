@@ -17,8 +17,11 @@
  *     is claimed, then removed.
  *  3. Stale rows: possession and reservation rows of an epoch that is not the pointer's.
  *  4. Strays: stage objects and durable copies no live row and no pointer holds, and old proof objects.
- *     With no pointer at all, a digest that a channel row still holds keeps its copies.
+ *     With no pointer at all, a digest that a channel row still holds keeps its copies. What an ended upload
+ *     left is pass 1's until its row says that it is gone.
  *  5. Release charges whose rows ended.
+ *
+ * Every removal waits a bounded time for the store ({@link Removals}).
  */
 import type { ArtifactStoreGuard } from "@cotal-ai/core";
 import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
@@ -30,7 +33,7 @@ import {
 import { channelHolds, type AttachmentRow } from "./artifact-index.js";
 import type { DirectCharges } from "./artifact-direct-charges.js";
 import { deleteAt, writeAt, type DirectIndex, type PointerRow, type UploadRow } from "./artifact-direct-index.js";
-import { clearUpload, currentGeneration, endedRow, inOtherStore, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable, type CopyStanding } from "./artifact-direct.js";
+import { answered, clearUpload, currentGeneration, endedRow, inOtherStore, LATE_ARRIVAL_MS, publish, RECEIPT_WINDOW_MS, RECONCILE_AFTER_MS, RECOVERY_WINDOW_MS, stageRemovable, type CopyStanding } from "./artifact-direct.js";
 import { ARTIFACT_LINK_MAX_TTL_SECONDS, ARTIFACT_STAGE_TTL_MS } from "@cotal-ai/core";
 import type { DirectObjects } from "./artifact-direct-objects.js";
 import type { DigestLocks } from "./artifact-verbs.js";
@@ -66,6 +69,37 @@ export interface DirectSweepReport {
 }
 
 const STRAY_BATCH = 1000;
+/** How many removals of one kind may go unanswered before a sweep asks for no more of that kind. */
+const UNANSWERED_MAX = 2;
+
+/** The removals of one kind in one sweep. Those that last went unanswered come after all others, the one that waited
+ *  longest first, so that none keeps the rest from their turn sweep after sweep. */
+class Removals<T> {
+  private missed = 0;
+  /** `items` in the order this sweep takes them. */
+  readonly items: readonly T[];
+
+  constructor(private readonly unanswered: Set<string>, private readonly kind: "kept" | "ended" | "stage" | "copy", items: readonly T[], private readonly idOf: (item: T) => string) {
+    const names = new Set(items.map((i) => this.name(i)));
+    for (const n of unanswered) if (n.startsWith(`${kind}/`) && !names.has(n)) unanswered.delete(n);
+    const turn = new Map([...unanswered].map((n, i) => [n, i + 1]));
+    const of = (item: T) => turn.get(this.name(item)) ?? 0;
+    this.items = [...items].sort((a, b) => of(a) - of(b));
+  }
+
+  private name(item: T): string { return `${this.kind}/${this.idOf(item)}`; }
+
+  get over(): boolean { return this.missed >= UNANSWERED_MAX; }
+
+  /** Run `remove`, which says whether the store answered. The store is not asked once this kind is {@link over}. */
+  async ask(item: T, remove: () => Promise<boolean>): Promise<boolean> {
+    if (this.over) return false;
+    const answer = await remove();
+    this.unanswered.delete(this.name(item));
+    if (!answer) { this.missed++; this.unanswered.add(this.name(item)); }
+    return answer;
+  }
+}
 
 /** What the sweeper finds on one exact key: a row with its revision, a refused value, or nothing. */
 async function rowAt<T>(kv: IndexRows, key: string): Promise<{ value: T; revision: number } | "refused" | undefined> {
@@ -110,40 +144,37 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
   if (marker.value === undefined && generation !== undefined) deps.log(`! artifacts: the generation marker of the artifact index was missing or not written by this service; it is back, generation ${generation}`);
 
   // 0. Resolve claims a crash left half done, then finish claimed removals.
-  const pointers = await liveRows<PointerRow>(deps.kv.possess, DIRECT_POINTER_FILTER);
-  for (const p of pointers) {
+  const pointers = new Removals(deps.charges.unanswered, "kept", await liveRows<PointerRow>(deps.kv.possess, DIRECT_POINTER_FILTER), (p) => p.key);
+  for (const p of pointers.items) {
     const digest = directPointerDigest(p.key);
     if (digest === undefined) continue;
     if (p.value.state === "claiming" && !(await deps.locks.run(digest, () => resolveClaim(deps, digest)))) continue;
     if (p.value.state === "claiming" || p.value.state === "deleting")
-      if (await deps.locks.run(digest, () => finishRemoval(deps, digest))) report.removalsFinished++;
+      if (await deps.locks.run(digest, () => finishRemoval(deps, digest, (remove) => pointers.ask(p, remove)))) report.removalsFinished++;
   }
 
   // 1. Reconcile uploads.
-  const uploads = await liveRows<UploadRow>(deps.kv.reserve, DIRECT_UPLOAD_FILTER);
-  // A store that does not answer one of these is not asked for the rest, so the other passes get their turn.
-  let answers = true;
-  const clear = async (id: string, digest: string): Promise<void> => {
-    if (answers) answers = await deps.locks.run(digest, () =>
-      clearUpload({ index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never }, id, guard, (row) => copyStanding(deps, row.digest, id)));
-  };
-  for (const u of uploads) {
+  const uploads = new Removals(deps.charges.unanswered, "ended", await liveRows<UploadRow>(deps.kv.reserve, DIRECT_UPLOAD_FILTER), (u) => u.key);
+  const clearing = { index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never };
+  for (const u of uploads.items) {
     const id = directUploadId(u.key);
     if (id === undefined) continue;
     const row = u.value;
+    const clear = () => uploads.ask(u, () => deps.locks.run(row.digest, () => clearUpload(clearing, id, guard, (r) => copyStanding(deps, r.digest, id))));
     if (row.state === "publishing" && deps.now - (row.publishingSince ?? 0) >= RECONCILE_AFTER_MS) {
-      await deps.locks.run(row.digest, () => publish({ index: deps.index, charges: deps.charges, now: () => deps.now, objects: deps.objects as never, hold: deps.publishHold }, callerOf(row), id, guard));
+      await deps.locks.run(row.digest, () => publish({ ...clearing, clearsLater: true, hold: deps.publishHold }, callerOf(row), id, guard));
+      await clear();
       report.reconciled++;
     } else if ((row.state === "open" || row.state === "finalizing") && deps.now >= row.deadline + RECOVERY_WINDOW_MS) {
       const r = await deps.index.upload(id);
       if (r.value !== undefined && (r.value.state === "open" || r.value.state === "finalizing")
         && (await deps.index.writeUpload(id, r, { ...r.value, state: "failed", endedAt: deps.now, left: true }, guard, "expiring the upload")) !== undefined) {
         await deps.index.unmarkPending(row.digest, id, guard).catch(() => {});
-        await clear(id, row.digest);
+        await clear();
         report.expired++;
       }
     } else if (endedRow(row) && row.left) {
-      await clear(id, row.digest);
+      await clear();
     } else if (endedRow(row) && stageRemovable(row, deps.now) && deps.now - (row.endedAt ?? row.committedAt ?? row.deadline) >= RECEIPT_WINDOW_MS) {
       // Not while a request on its link can still land: only the row says how long the stage's key has to stay.
       if (await deleteAt(deps.kv.reserve, u.key, u.revision, deps.fence, "the receipt delete")) report.rowsDeleted++;
@@ -151,13 +182,13 @@ export async function directSweep(opts: DirectSweepDeps): Promise<DirectSweepRep
   }
 
   // 2. Reclaim kept digests nothing holds.
-  for (const p of pointers) {
+  for (const p of pointers.items) {
     const digest = directPointerDigest(p.key);
     if (digest === undefined || p.value.state !== "kept") continue;
     const claimed = await deps.locks.run(digest, () => claimIfUnheld(deps, digest));
     if (claimed) {
       report.claimed++;
-      if (await deps.locks.run(digest, () => finishRemoval(deps, digest))) report.removalsFinished++;
+      if (await deps.locks.run(digest, () => finishRemoval(deps, digest, (remove) => pointers.ask(p, remove)))) report.removalsFinished++;
     }
   }
 
@@ -234,7 +265,7 @@ async function resolveClaim(deps: Pass, digest: string): Promise<boolean> {
 }
 
 /** Removal steps 2 to 5 under a `deleting` claim. Returns true once the pointer is gone. */
-async function finishRemoval(deps: DirectSweepDeps, digest: string): Promise<boolean> {
+async function finishRemoval(deps: DirectSweepDeps, digest: string, ask: (remove: () => Promise<boolean>) => Promise<boolean>): Promise<boolean> {
   const key = directPointerKey(digest);
   const claim = await liveRow<PointerRow>(deps.kv.possess, key);
   if (claim === undefined || claim.value.state !== "deleting") return false;
@@ -262,7 +293,13 @@ async function finishRemoval(deps: DirectSweepDeps, digest: string): Promise<boo
   }
   // Step 4: the exact object this pointer named.
   await deps.hold?.("before-object-delete", digest);
-  await deps.objects.direct.at(claim.value.generation).removeDurable(digest, claim.value.uploadId, (w) => deps.fence(w));
+  const { generation, uploadId } = claim.value;
+  let gone = false;
+  await ask(() => answered(deps.objects.direct.at(generation).removeDurable(digest, uploadId, (w) => deps.fence(w)).then(() => { gone = true; }, (e: Error) => {
+    deps.fence("the next removal");
+    deps.log(`! artifacts: the store refused to remove a file that nothing holds (${e.message}); the next sweep asks again`);
+  })));
+  if (!gone) return false;
   // Step 5: the pointer, at the claim's revision.
   return deleteAt(deps.kv.possess, key, claim.revision, deps.fence, "the kept pointer delete");
 }
@@ -335,33 +372,35 @@ async function copyStanding(deps: Pass, digest: string, id: string): Promise<Cop
 async function strays(deps: Pass, generation: string): Promise<number> {
   const at = deps.objects.direct.at(generation);
   const { staged, durable } = await at.inventory();
+  const stages = new Removals(deps.charges.unanswered, "stage", staged, (s) => s.key);
+  const copies = new Removals(deps.charges.unanswered, "copy", durable, (d) => d.key.uploadId);
+  /** A refusal is an answer: the next sweep asks again. */
+  const asked = (removal: Promise<void>) => answered(removal.catch(() => {}));
   let n = 0;
   const rowOf = async (id: string) => {
     const r = await rowAt<UploadRow>(deps.kv.reserve, directUploadKey(id));
     return r === "refused" ? r : r?.value;
   };
-  for (const s of staged) {
-    if (n >= STRAY_BATCH) break;
+  for (const s of stages.items) {
+    if (n >= STRAY_BATCH || stages.over) break;
     const row = await rowOf(s.key);
-    if (row === "refused") continue;
+    if (row === "refused" || row?.left) continue;
     const ended = row === undefined || row.state === "committed" || row.state === "failed";
     if (!ended) continue;
     // A stage whose link can still start a request stays, or the same link could store it again. With
     // no row, the store's own time says how old it is.
     if (row !== undefined ? !stageRemovable(row, deps.now) : deps.now - s.lastModifiedMs < (ARTIFACT_LINK_MAX_TTL_SECONDS * 1000 + LATE_ARRIVAL_MS)) continue;
-    await at.removeStaged(s.key, (w) => deps.fence(w)).catch(() => {});
-    n++;
+    if (await stages.ask(s, () => asked(at.removeStaged(s.key, (w) => deps.fence(w))))) n++;
   }
-  for (const d of durable) {
-    if (n >= STRAY_BATCH) break;
+  for (const d of copies.items) {
+    if (n >= STRAY_BATCH || copies.over) break;
     await deps.locks.run(d.key.digest, async () => {
       const row = await rowOf(d.key.uploadId);
-      if (row === "refused") return;
+      if (row === "refused" || row?.left) return;
       const ended = row === undefined || row.state === "committed" || row.state === "failed";
       if (!ended) return;
       if ((await copyStanding(deps, d.key.digest, d.key.uploadId)) !== "stray") return;
-      await at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w)).catch(() => {});
-      n++;
+      if (await copies.ask(d, () => asked(at.removeDurable(d.key.digest, d.key.uploadId, (w) => deps.fence(w))))) n++;
     });
   }
   return n;

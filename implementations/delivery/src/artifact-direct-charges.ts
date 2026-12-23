@@ -25,6 +25,8 @@ const same = (a: Caller, b: Caller): boolean => a.owner === b.owner && a.actor =
 
 export class DirectCharges {
   private readonly charges = new Map<string, Charge>();
+  /** The removals that the store last left unanswered, the latest one last. The sweep takes them last. */
+  readonly unanswered = new Set<string>();
 
   /** Why `caller` may not begin one more upload, or undefined after charging it to `uploadId`. */
   charge(uploadId: string, caller: Caller, size: number, now: number): string | undefined {

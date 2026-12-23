@@ -27,9 +27,9 @@ export const LATE_ARRIVAL_MS = 5 * 60 * 1000;
 /** How long the row's write and the store's signature may take. The row is written first and has to name an expiry
  *  no earlier than the link's own, so it allows for this, and a link that ends later is not handed out. */
 const SIGNING_MS = 60 * 1000;
-/** How long clearing an ended upload waits for one answer of the store. A commit's reply and the digest's lock wait
- *  with it, and so does a sweep. */
-const CLEAR_WAIT_MS = 5 * 1000;
+/** How long one removal waits for the store's answer. A commit's reply and the digest's lock wait with it, and so does
+ *  a sweep. */
+const REMOVAL_WAIT_MS = 5 * 1000;
 
 /** Until when an upload may still land: a request may start until its link expires, and then sends all its bytes. */
 const landsBy = (row: Pick<UploadRow, "linkExpiresAt" | "size">): number => row.linkExpiresAt + artifactSendMs(row.size) + LATE_ARRIVAL_MS;
@@ -201,19 +201,20 @@ async function failUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard):
 
 export const endedRow = (row: UploadRow): boolean => row.state === "committed" || row.state === "failed";
 
-type ClearDeps = Pick<DirectDeps, "index" | "charges" | "now" | "objects">;
+type ClearDeps = Pick<DirectDeps, "index" | "charges" | "now" | "objects"> & {
+  /** The caller clears what the upload left itself, once this work is done. */
+  clearsLater?: true;
+};
 
 /** What the durable copy of an upload is: `kept` when the digest's pointer names it, `stray` when nothing can name it,
  *  and `unknown` when the index does not say. */
 export type CopyStanding = "kept" | "stray" | "unknown";
 
-class NoAnswer extends Error {}
-
-/** `work`, or a {@link NoAnswer} once it took {@link CLEAR_WAIT_MS}. What the store does later still counts only once
- *  it is asked again: both removals can be repeated. */
-async function answered(work: Promise<void>): Promise<void> {
+/** Whether the store finished this removal within {@link REMOVAL_WAIT_MS}. One it finishes later counts only once it is
+ *  asked again: every removal here can be repeated. */
+export async function answered(removal: Promise<void>): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
-  try { await Promise.race([work, new Promise<never>((_, refuse) => { timer = setTimeout(() => refuse(new NoAnswer()), CLEAR_WAIT_MS); })]); }
+  try { return await Promise.race([removal.then(() => true), new Promise<false>((r) => { timer = setTimeout(() => r(false), REMOVAL_WAIT_MS); })]); }
   finally { clearTimeout(timer); }
 }
 
@@ -222,6 +223,7 @@ async function answered(work: Promise<void>): Promise<void> {
  *  tries again. `standing` judges the copy. With no pointer only the sweep can, so it passes its own. Returns false
  *  when the store did not answer in time. */
 export async function clearUpload(deps: ClearDeps, uploadId: string, guard: WriteGuard, standing = (row: UploadRow) => copyByPointer(deps, uploadId, row)): Promise<boolean> {
+  if (deps.clearsLater) return true;
   try {
     const r = await deps.index.upload(uploadId);
     if (r.value === undefined || !endedRow(r.value)) return true;
@@ -229,13 +231,13 @@ export async function clearUpload(deps: ClearDeps, uploadId: string, guard: Writ
     if (left) {
       deps.charges.end(uploadId, { owner: row.owner, actor: row.actor, uid: row.uid }, row.size, deps.now());
       const at = deps.objects.direct.at(row.generation);
-      await answered(stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard));
+      if (!(await answered(stageRemovable(row, deps.now()) ? at.removeStaged(uploadId, guard) : at.emptyStaged(uploadId, guard)))) return false;
       const copy = row.verified === undefined ? undefined : await standing(row);
       if (copy === "unknown") return true;
-      if (copy === "stray") await answered(at.removeDurable(row.digest, uploadId, guard));
+      if (copy === "stray" && !(await answered(at.removeDurable(row.digest, uploadId, guard)))) return false;
       if ((await deps.index.writeUpload(uploadId, r, row, guard, "the cleared upload")) === undefined) return true;
     }
-  } catch (e) { return !(e instanceof NoAnswer); }
+  } catch { return true; }
   deps.charges.release(uploadId);
   return true;
 }
@@ -350,7 +352,7 @@ async function copyStep(deps: DirectDeps, at: ArtifactStoreDirectAt, uploadId: s
 }
 
 /** One publication attempt. Run by the commit and by the reconciler. */
-export async function publish(deps: Pick<DirectDeps, "index" | "charges" | "now" | "objects" | "hold">, caller: Caller, uploadId: string, guard: WriteGuard):
+export async function publish(deps: ClearDeps & Pick<DirectDeps, "hold">, caller: Caller, uploadId: string, guard: WriteGuard):
   Promise<{ kind: "committed"; receipt: ArtifactsPutCommitOutput } | { kind: "aborted" } | { kind: "retry"; message: string }> {
   for (let attempt = 0; attempt < 8; attempt++) {
     const r = await deps.index.upload(uploadId);
@@ -448,7 +450,7 @@ async function writeCallerRows(deps: Pick<DirectDeps, "index" | "now" | "hold">,
 }
 
 /** Abort: remove this publication's own rows, then fail the row. The pointer is removal's. */
-async function abort(deps: Pick<DirectDeps, "index" | "charges" | "now" | "objects">, caller: Caller, uploadId: string, guard: WriteGuard): Promise<{ kind: "aborted" } | { kind: "committed"; receipt: ArtifactsPutCommitOutput }> {
+async function abort(deps: ClearDeps, caller: Caller, uploadId: string, guard: WriteGuard): Promise<{ kind: "aborted" } | { kind: "committed"; receipt: ArtifactsPutCommitOutput }> {
   const r = await deps.index.upload(uploadId);
   const row = r.value;
   if (row?.state === "committed") return { kind: "committed", receipt: row.receipt! };

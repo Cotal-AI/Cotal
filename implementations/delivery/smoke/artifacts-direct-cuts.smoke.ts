@@ -62,7 +62,7 @@ import { pickFreePort } from "./_free-port.js";
 import { testIndex, unfenced } from "./_artifact-index.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 53;
+const EXPECTED_CELLS = 54;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -835,7 +835,6 @@ try {
     store.remove = refuse;
     const copy = await putAll(gina, bytes);
     clock += 8 * 24 * 60 * 60 * 1000;
-    // The sweep ends at the first kept copy it has to remove, after it tried the ended uploads.
     const sweep = await refusal(dsweep());
     const copies = () => objectServer.list(`objects/${seg}/`).filter((o) => o.key.endsWith(copy.uploadId)).length;
     const stuck = { sweep, copies: copies(), row: await row(copy.uploadId), ended: charges.countOf(gina, "ended") };
@@ -909,9 +908,48 @@ try {
     const swept = { ms: Date.now() - from, asked: asked - before, never: (await row(never.uploadId))?.state, charged: charges.countOf(jana, "ended") };
     store.empty = real;
     await dsweep();
-    check("a store that never answers holds up a commit's reply and a sweep for seconds: the sweep asks once and goes on, and the uploads stay charged until it answers",
-      puts.every((p, i) => (p.receipt as { digest: string }).digest === sha(files[i]!)) && replied < 9_000 && swept.ms < 9_000 && swept.asked === 1 && swept.never === "failed" && swept.charged >= 2 && charges.countOf(jana) === 0,
+    check("a store that never answers holds up a commit's reply and a sweep for seconds: the sweep asks twice and goes on, and the uploads stay charged until it answers",
+      puts.every((p, i) => (p.receipt as { digest: string }).digest === sha(files[i]!)) && replied < 9_000 && swept.ms < 14_000 && swept.asked === 2 && swept.never === "failed" && swept.charged >= 2 && charges.countOf(jana) === 0,
       { replied, swept, after: charges.countOf(jana) });
+  }
+
+  // ---- removals that never answer, or are refused, sweep after sweep, beside ones that work ----
+  {
+    const kate = who("kate", "k"), store = ref as unknown as { empty: typeof ref.empty; remove: typeof ref.remove }, real = { empty: ref.empty.bind(ref), remove: ref.remove.bind(ref) };
+    const bytes = randomBytes(4444), d = sha(bytes), unheld = [randomBytes(555), randomBytes(666)];
+    await putAll(kate, bytes); await confirm(kate, "team.kate", d);
+    const [silent, refused] = [await putAll(kate, unheld[0]!), await putAll(kate, unheld[1]!)];
+    const refuse = () => { throw new Error("the store did not answer"); };
+    store.empty = store.remove = refuse;
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) ids.push((await putAll(kate, bytes)).uploadId);
+    // Their links are spent and nothing holds the other two files any more.
+    clock += ARTIFACT_RESERVATION_TTL_MS + 60_000;
+    store.empty = real.empty;
+    const never = (key: string) => key.endsWith(silent.uploadId) || (key.startsWith("staging/") && key.endsWith(ids[0]!)) || (key.startsWith("objects/") && key.endsWith(ids[1]!));
+    let asked: string[] = [];
+    store.remove = (key, guard) => {
+      if (never(key)) { asked.push(key); return new Promise<void>(() => {}) as unknown as void; }
+      if (key.startsWith("objects/") && key.endsWith(refused.uploadId)) refuse();
+      real.remove(key, guard);
+    };
+    const states = async () => Promise.all(ids.map(async (id) => (await row(id))?.left === true));
+    const log: string[] = [];
+    const pass = async () => {
+      asked = [];
+      const from = Date.now(), report = await dsweep({ log: (l) => log.push(l) }).then(() => "ok", (e: Error) => e.message);
+      return { report, ms: Date.now() - from, asked: asked.length, twice: asked.length - new Set(asked).size, left: await states(), charged: charges.countOf(kate, "ended") };
+    };
+    const one = await pass(), two = await pass();
+    const pointers = async () => Promise.all(unheld.map(async (b) => (await pointer(sha(b)))?.state));
+    const during = await pointers(), fits = await refusal(begin(kate, bytes));
+    store.remove = real.remove;
+    const three = await pass();
+    check("removals that never answer cost a sweep seconds and are asked for once in it; the next sweep takes the others first, so they are cleared, and a refused removal ends no sweep",
+      one.report === "ok" && two.report === "ok" && one.ms < 25_000 && two.ms < 25_000 && one.asked >= 3 && one.twice === 0 && two.twice === 0 && one.charged === 4
+        && JSON.stringify(two.left) === "[true,true,false,false]" && two.charged === 2 && fits === "ok" && JSON.stringify(during) === '["deleting","deleting"]' && log.some((l) => /refused to remove a file that nothing holds/.test(l))
+        && three.left.every((l) => !l) && three.charged === 0 && (await pointers()).every((p) => p === undefined) && (await pointer(d))?.state === "kept",
+      { one, two, three, during, after: await pointers(), fits, log });
   }
 
   // ---- an upload so large that a request on its link can land after the receipt window ----

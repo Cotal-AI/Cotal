@@ -254,7 +254,7 @@ the space.
   and removes its key later, once no request on the link can land, so the link cannot be used to store it
   again. When the store does not let the bytes go, a cleanup tries again, and until then the upload counts as
   one of the agent's uploads, unless the space changes its store. An upload that started before its link expired may land for as long as its bytes
-  take at 256 KiB a second, and five minutes more. If it is not there, a commit says until then that it has not
+  take at 256 KiB a second, and at least five minutes more. If it is not there, a commit says until then that it has not
   arrived, and after that that the link has expired.
 - **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same read
   and attachment checks as before. Revoking a reader stops the next range, not one already handed out.
