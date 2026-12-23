@@ -111,6 +111,10 @@ if (basename(process.argv[1]) === "loginctl") {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
   }
+  if (operation === "disable" && context.failDisable) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    process.exit(1);
+  }
   if (operation === "restart" && (context.failRestart || context.killOnRestart)) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     if (context.killOnRestart) { try { process.kill(process.ppid, "SIGKILL"); } catch { /* the caller is already gone */ } }

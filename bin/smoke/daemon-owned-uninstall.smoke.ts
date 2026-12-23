@@ -48,6 +48,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -59,6 +60,7 @@ import "../daemon/command.js";
 import { daemonPaths, type DaemonPaths } from "../daemon/endpoint.js";
 import { managerViaDaemon, openVerified, queryDaemon } from "../daemon/client.js";
 import { requestInstalledDaemon } from "../daemon/install.js";
+import { recordedSystemdArgv } from "../daemon/install-identity.js";
 import { excludeLifetime, holdLifetime } from "../daemon/lifetime.js";
 import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
 import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
@@ -66,7 +68,7 @@ import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 if (process.platform !== "linux") skipSuite("owned uninstall: recording Linux supervisor required");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = join(repo, "bin/dist/cotal.js");
-const EXPECTED_CHECKS = 23;
+const EXPECTED_CHECKS = 30;
 let checks = 0;
 function pass(line: string): void { checks++; console.log(line); }
 
@@ -149,10 +151,10 @@ import { syncBuiltinESMExports } from 'node:module';
 const userInfo = os.userInfo;
 os.userInfo = (...args) => ({ ...userInfo(...args), shell: ${JSON.stringify(shell)} });
 syncBuiltinESMExports();\n`);
-  const invoke = (args: readonly string[], input?: string): ServiceReply => {
+  const invoke = (args: readonly string[], input?: string, extraEnv?: NodeJS.ProcessEnv): ServiceReply => {
     const nodeArgs = input === undefined ? [] : ["--import", preload];
     const child = spawnSync(process.execPath, [...nodeArgs, entry, "daemon", ...args, ...(input === undefined ? ["--json"] : [])],
-      { input, env, cwd: root, encoding: "utf8", timeout: 20_000 });
+      { input, env: { ...env, ...extraEnv }, cwd: root, encoding: "utf8", timeout: 20_000 });
     assert.ifError(child.error);
     assert.ok(child.stdout, `${args.join(" ")} did not return JSON: ${child.stderr}`);
     const frames = child.stdout.trim().split("\n").map(line => JSON.parse(line) as ServiceReply);
@@ -161,7 +163,7 @@ syncBuiltinESMExports();\n`);
   };
   const installed = invoke(["install"]);
   assert.equal(installed.result?.state, "installed", installed.error?.message);
-  return { home, folder, invoke, calls: () => readFileSync(native.calls, "utf8"), context: native.env.DAEMON_UNIT_FIXTURE,
+  return { home, folder, invoke, env, calls: () => readFileSync(native.calls, "utf8"), context: native.env.DAEMON_UNIT_FIXTURE,
     unit: join(env.XDG_CONFIG_HOME!, "systemd", "user", native.defaultUnitName) };
 }
 
@@ -398,6 +400,189 @@ catch (error) { process.exit(error.status ?? 1); }
 
 for (const race of ["R1", "R2", "R3", "R4"] as const)
   pass(`ROW ${race} recovery race | ${recoveryRace(race, true)} | no-swap control: ${recoveryRace(race, false)}`);
+
+type LostUninstall = "absent" | "empty" | "created before the lock" | "with an entry" | "with a foreign lock" | "disable fails" | "disable fails with another file" | "intact";
+
+function lostUninstallHooks(root: string, fixture: ReturnType<typeof linkedHomeFixture>, pid: number) {
+  const { home, unit, env } = fixture;
+  const recorder = join(env.PATH!.split(":")[0]!, "systemctl");
+  const original = join(dirname(recorder), "systemctl-original", "systemctl");
+  mkdirSync(dirname(original));
+  renameSync(recorder, original);
+  const trace = join(root, "stop-trace");
+  writeFileSync(recorder, `#!${process.execPath}
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const verb = args.includes('stop') ? 'stop' : args.includes('disable') ? 'disable' : undefined;
+if (verb) appendFileSync(${JSON.stringify(trace)}, JSON.stringify([verb, existsSync(${JSON.stringify(unit)}), existsSync(${JSON.stringify(join(home, "service-unit.json"))}), existsSync(${JSON.stringify(join(fixture.folder, "service-unit.json"))})]) + '\\n');
+if (verb === 'disable' && JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).addMarkerOnDisable)
+  writeFileSync(${JSON.stringify(join(home, "marker"))}, 'preserve me\\n');
+try { execFileSync(${JSON.stringify(original)}, args, { stdio: 'inherit' }); }
+catch (error) { process.exit(error.status ?? 1); }
+if (verb === 'stop' && !existsSync(${JSON.stringify(join(home, "service-unit.json"))})) {
+  try { process.kill(${pid}, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  const end = Date.now() + 5000;
+  for (;;) {
+    let stat;
+    try { stat = readFileSync('/proc/${pid}/stat', 'utf8'); } catch (error) { if (error.code === 'ENOENT') break; throw error; }
+    if (stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z')) break;
+    if (Date.now() >= end) throw new Error('fixture daemon did not exit after stop');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+}
+`, { mode: 0o700 });
+  const preload = join(root, "mkdir-hook.mjs"), fired = join(root, "mkdir-fired");
+  writeFileSync(preload, `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const mkdir = fs.mkdirSync;
+fs.mkdirSync = (path, options) => {
+  if (path === ${JSON.stringify(home)} && !options?.recursive && !fs.existsSync(${JSON.stringify(fired)})) {
+    mkdir(path, { mode: 0o755 });
+    fs.chmodSync(path, 0o755);
+    fs.writeFileSync(${JSON.stringify(fired)}, 'created\\n');
+  }
+  return mkdir(path, options);
+};
+syncBuiltinESMExports();
+`);
+  return { trace, fired, extraEnv: { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` } };
+}
+
+async function lostUninstallTrial(kind: LostUninstall) {
+  const root = mkdtempSync(join(tmpdir(), "dou-lost-"));
+  try {
+    const fixture = linkedHomeFixture(root);
+    const { home, folder, env, unit } = fixture;
+    const source = readFileSync(unit), argv = recordedSystemdArgv(source.toString("utf8"));
+    const daemon = spawn(argv[0]!, argv.slice(1), { env: { ...env, COTAL_DAEMON_NATIVE_SERVICE: "1" }, cwd: root, stdio: "ignore" });
+    const exited = once(daemon, "close");
+    try {
+      assert.ok(daemon.pid);
+      const context = JSON.parse(readFileSync(fixture.context, "utf8"));
+      writeFileSync(fixture.context, JSON.stringify({ ...context, mainPid: daemon.pid, execPid: daemon.pid, execStart: argv, workingDirectory: "" }));
+      const paths = daemonPaths(env, env.COTAL_HOME);
+      for (let attempt = 0; ; attempt++) {
+        assert.ok(attempt < 200 && daemon.exitCode === null, "installed fixture daemon did not become ready");
+        try { const reply = await queryDaemon({ paths }); if (reply.ok && reply.result.pid === daemon.pid) break; } catch { /* wait for endpoint */ }
+        await delay(25);
+      }
+      for (let attempt = 0; !readFileSync(join(home, "daemon.log"), "utf8").includes("native ownership owned: verified"); attempt++) {
+        assert.ok(attempt < 200 && daemon.exitCode === null, "installed fixture daemon did not verify native ownership");
+        await delay(25);
+      }
+      const hooks = lostUninstallHooks(root, fixture, daemon.pid);
+      if (kind !== "intact") renameSync(home, folder);
+      return await checkLostUninstall(kind, fixture, hooks, source, daemon, exited);
+    } finally { await killAndAwaitExit(daemon, "SIGTERM"); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+async function checkLostUninstall(kind: LostUninstall, fixture: ReturnType<typeof linkedHomeFixture>, hooks: ReturnType<typeof lostUninstallHooks>,
+  source: Buffer, daemon: ReturnType<typeof spawn>, exited: Promise<unknown>) {
+  const { home, folder, unit, calls, invoke } = fixture;
+  const intact = kind === "intact";
+  const disableFails = kind === "disable fails" || kind === "disable fails with another file";
+  const initiallyAbsent = kind === "absent" || kind === "created before the lock" || disableFails;
+  const receipt = join(home, "service-unit.json"), savedReceipt = intact ? receipt : join(folder, "service-unit.json");
+  const receiptBytes = readFileSync(savedReceipt);
+  if (!intact && !initiallyAbsent) mkdirSync(home, { mode: 0o700 });
+  if (kind === "empty") chmodSync(home, 0o755);
+  if (kind === "with an entry") writeFileSync(join(home, "marker"), "preserve me\n");
+  const foreign = kind === "with a foreign lock" ? acquireLock(join(home, "service-repair.lock")) : undefined;
+  try {
+    const before = initiallyAbsent ? undefined : folderContents(home);
+    const beforeDry = calls().length;
+    const dry = invoke(["uninstall", "--dry-run"]);
+    assert.doesNotMatch(calls().slice(beforeDry), /"operation":"(?:stop|disable|daemon-reload)"/);
+    assert.deepEqual(readFileSync(unit), source);
+    assert.deepEqual(readFileSync(savedReceipt), receiptBytes);
+    assert.deepEqual(existsSync(home) ? folderContents(home) : undefined, before);
+    const refused = { code: "CONFLICT", message: "the surviving daemon source does not match this installation's protected unit; nothing was changed" };
+    const outcome = (reply: ServiceReply) => reply.error ? `${reply.error.code}: ${reply.error.message}` : reply.result?.state;
+    const refusal = `${refused.code}: ${refused.message}`;
+    assert.equal(outcome(dry), initiallyAbsent || intact ? "would-remove" : refusal);
+    if (disableFails) return await checkLostUninstallRetry(fixture, hooks, source, receiptBytes, exited, kind === "disable fails with another file");
+    const race = kind === "created before the lock", beforeReal = calls().length;
+    const real = invoke(["uninstall", "--yes"], undefined, race ? hooks.extraEnv : undefined);
+    if (kind === "absent" || intact) {
+      assert.equal(outcome(real), "removed");
+      const expected = intact ? ["stop", "disable"] : ["stop", "stop", "disable"];
+      const trace = readFileSync(hooks.trace, "utf8").trim().split("\n").map(line => JSON.parse(line) as unknown);
+      assert.deepEqual(trace, expected.map(verb => [verb, true, intact, !intact]));
+      assert.ok(!existsSync(unit) && !existsSync(receipt));
+      if (!intact) {
+        assert.equal(lstatSync(home).mode & 0o777, 0o700);
+        assert.deepEqual(readdirSync(home), ["daemon.lock"]);
+        assert.deepEqual(readFileSync(savedReceipt), receiptBytes);
+      } else {
+        assert.equal(lstatSync(home).mode & 0o777, 0o700);
+        assert.deepEqual(readdirSync(home).sort(), before!.map(entry => entry.name).filter(name => name && !name.includes("/") && name !== "service-unit.json").sort());
+      }
+      await exited;
+      return expected.join(", ");
+    }
+    const expectedReal = race ? `CONFLICT: ${home} changed after it was read; nothing was changed` : refusal;
+    assert.equal(outcome(real), expectedReal);
+    assert.doesNotMatch(calls().slice(beforeReal), /"operation":"(?:stop|disable|daemon-reload)"/);
+    assert.ok(!existsSync(hooks.trace) && daemon.exitCode === null && daemon.signalCode === null);
+    assert.deepEqual(readFileSync(unit), source);
+    assert.deepEqual(readFileSync(savedReceipt), receiptBytes);
+    assert.equal(existsSync(receipt), false);
+    if (race) {
+      assert.equal(readFileSync(hooks.fired, "utf8"), "created\n");
+      assert.equal(lstatSync(home).mode & 0o777, 0o755);
+      assert.deepEqual(readdirSync(home), []);
+      return `dry run: ${outcome(dry)} | real: ${outcome(real)} | native writes: none | home: 0755 empty | unit and saved receipt: unchanged`;
+    }
+    assert.deepEqual(folderContents(home), before);
+    const entries = kind === "empty" ? "0755 empty" : kind === "with an entry" ? "0700 marker" : "0700 service-repair.lock";
+    return `dry run and real: ${outcome(real)} | native writes: none | home: ${entries} | unit and saved receipt: unchanged`;
+  } finally { foreign?.release(); }
+}
+
+async function checkLostUninstallRetry(fixture: ReturnType<typeof linkedHomeFixture>, hooks: ReturnType<typeof lostUninstallHooks>,
+  source: Buffer, receiptBytes: Buffer, exited: Promise<unknown>, anotherFile: boolean) {
+  const { home, folder, unit, context, invoke } = fixture;
+  const savedReceipt = join(folder, "service-unit.json"), receipt = join(home, "service-unit.json");
+  const native = readFileSync(context, "utf8");
+  writeFileSync(context, JSON.stringify({ ...JSON.parse(native), failDisable: true, addMarkerOnDisable: anotherFile }));
+  const real = invoke(["uninstall", "--yes"]);
+  assert.equal(real.error?.code, "OPERATION_UNKNOWN");
+  assert.equal(real.error?.message, "the native disable request did not confirm completion; its exact user-unit state must be inspected before reconciliation");
+  assert.equal(real.error?.remedy, anotherFile ? undefined : `inspect the native service, then delete ${home} before retrying uninstall`);
+  const trace = () => readFileSync(hooks.trace, "utf8").trim().split("\n").map(line => JSON.parse(line) as unknown);
+  const expected = [["stop", true, false, true], ["stop", true, false, true], ["disable", true, false, true]];
+  assert.deepEqual(trace(), expected);
+  await exited;
+  assert.deepEqual(readFileSync(unit), source);
+  assert.deepEqual(readFileSync(savedReceipt), receiptBytes);
+  assert.equal(existsSync(receipt), false);
+  assert.equal(lstatSync(home).mode & 0o777, 0o700);
+  assert.deepEqual(readdirSync(home).sort(), anotherFile ? ["daemon.lock", "marker"] : ["daemon.lock"]);
+  assert.equal(readFileSync(join(home, "daemon.lock"), "utf8"), "");
+  const row = `dry run: would-remove | real: ${real.error.code}: ${real.error.message} | remedy: ${real.error.remedy ?? "none"} | native: stop, stop, disable | home: 0700 daemon.lock`;
+  if (anotherFile) {
+    assert.equal(readFileSync(join(home, "marker"), "utf8"), "preserve me\n");
+    return `${row} and marker | unit and saved receipt: unchanged`;
+  }
+  rmSync(home, { recursive: true });
+  writeFileSync(context, JSON.stringify({ ...JSON.parse(native), mainPid: undefined, execPid: undefined }));
+  const retry = invoke(["uninstall", "--yes"]);
+  assert.equal(retry.result?.state, "removed", retry.error?.message);
+  assert.deepEqual(trace(), [...expected, ...expected]);
+  assert.ok(!existsSync(unit) && !existsSync(receipt));
+  assert.deepEqual(readFileSync(savedReceipt), receiptBytes);
+  assert.equal(lstatSync(home).mode & 0o777, 0o700);
+  assert.deepEqual(readdirSync(home), ["daemon.lock"]);
+  return `${row} | unit and saved receipt: unchanged | after following remedy: ${retry.result.state}`;
+}
+
+const recoveredStops = await lostUninstallTrial("absent");
+const intactStops = await lostUninstallTrial("intact");
+pass(`ROW lost home absent | dry run: would-remove | real: removed | native: ${recoveredStops} | home: 0700 daemon.lock | unit and receipt: absent | intact control: would-remove, removed, ${intactStops}`);
+for (const kind of ["empty", "created before the lock", "with an entry", "with a foreign lock", "disable fails", "disable fails with another file"] as const)
+  pass(`ROW lost home ${kind} | ${await lostUninstallTrial(kind)}`);
 
 const barrierRoot = mkdtempSync(join(tmpdir(), "dou-lock-"));
 const barrierPath = join(barrierRoot, "daemon.lock");
