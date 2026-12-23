@@ -363,8 +363,11 @@ try {
     inline.reply.ok === false && /not within allowSubscribe/.test(inline.reply.error ?? "") && effects.count === inlineBefore, inline.reply);
   const savedBefore = effects.count;
   const savedSpawn = await spawn("saved_crossed");
-  check("a persona saved over the wire with those lists while the record was off is refused at the spawn, before any effect",
-    offSaved.ok === true && savedSpawn.reply.ok === false && /not within allowSubscribe/.test(savedSpawn.reply.error ?? "") && effects.count === savedBefore, { offSaved, savedSpawn: savedSpawn.reply });
+  const savedUntouched = effects.count === savedBefore;
+  const unsavedSpawn = await spawn("seat");
+  check("a persona saved over the wire with those lists while the record was off is refused at the spawn, before any effect. Control: a valid persona's spawn opens one",
+    offSaved.ok === true && savedSpawn.reply.ok === false && /not within allowSubscribe/.test(savedSpawn.reply.error ?? "") && savedUntouched
+      && unsavedSpawn.reply.ok === true && effects.count > savedBefore, { offSaved, savedSpawn: savedSpawn.reply, unsavedSpawn: unsavedSpawn.reply });
   const onDefined: ControlReply = await mgr.opDefinePersona({ name: "defined_crossed", persona: "You help.", ...crossedLists }, principalKey(DEV_OWNER, enabledLead.id).key, false, callerOf(enabledLead));
   check("define-persona, record on: lists a spawn would refuse are refused as invalid, writing nothing. Control: the same lists saved while the record was off",
     invalidAtUse(onDefined, operatorSaved("defined_crossed")) && offSaved.ok === true, { onDefined, offSaved });
