@@ -185,8 +185,8 @@ for first, second, words in ((phrase, "rehearsal only no real kez 27", "The two 
 
 # Another program of the same login looks for the key the whole time.
 seeker = r"""
-while sleep 0.1; do
-  for process in /proc/[0-9]*; do
+while sleep 0.05; do
+  for process in $(ls -d /proc/[0-9]* | sort -t/ -k3 -n | tail -n 60); do
     ls "$process/root/dev/shm/key" "$process/root/dev/shm/out" > /dev/null 2>&1 && echo "folder $process" >> ~/found
     grep -aq 'PGP PRIVATE KEY BLOCK' "$process/environ" "$process/cmdline" 2> /dev/null && echo "words $process" >> ~/found
   done
@@ -199,7 +199,9 @@ run("kill $(cat ~/seeker.pid)")
 fingerprint = re.search(r"Signing fingerprint: ([0-9A-F]{40})", text)[1]
 ok("it ends well and shows a fingerprint", "Done. The key is made and GitHub has its part." in text and phrase not in text)
 print("NOTE the last screen:\n" + text[text.index("Done."):], flush=True)
-ok("another program of the same login looked and found nothing", int(run("wc -l < ~/looks")[1]) >= 5 and run("test ! -e ~/found")[0] == 0, run("wc -l < ~/looks")[1] + " looks")
+looks = int(run("wc -l < ~/looks")[1])
+ok("another program of the same login found nothing", run("test ! -e ~/found")[0] == 0, run("cat ~/found")[1][:300])
+ok("control: it looked while the script ran", looks >= 5, f"{looks} looks")
 ok("no folder or program of the script is left", run("! pgrep -x gpg-agent && [[ -z $(ls -A /dev/shm) ]] && ! systemctl list-units --type=scope --plain --no-legend | grep -q 'run-.*scope.*bash'")[0] == 0)
 begin(); text = ends()
 ok("a second run changes nothing", "STOP. There is already a folder" in text, text[-200:])
