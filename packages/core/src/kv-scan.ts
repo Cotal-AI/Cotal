@@ -109,6 +109,9 @@ export interface LiveKvEntriesOptions {
    *  stall or a sequence gap and deletes the predecessor itself, with no hook before the send, so a
    *  caller that must recognise that refused delete (#691) learns the consumer's name here. */
   onConsumer?: (info: ConsumerInfo) => void;
+  /** Runs after each delivered message, with the number received so far and the number the consumer held
+   *  at its start. Rows written during the pass are delivered too, so `received` can pass `expected`. */
+  onProgress?: (progress: { received: number; expected: number }) => void;
 }
 
 /**
@@ -244,7 +247,7 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
           // that stop settles, without applying the buffered messages after cancellation.
           if (opts?.signal?.aborted) continue;
           const e = bucket.jmToWatchEntry(m, false);
-          received++;
+          received++; opts?.onProgress?.({ received, expected });
           lastDelivered = e.revision;
           bucketName = e.bucket;
           const prior = latest.get(e.key);

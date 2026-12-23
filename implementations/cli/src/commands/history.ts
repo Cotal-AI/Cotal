@@ -40,6 +40,7 @@ import { declaredFrom } from "./send.js";
 import { completingFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { listDeclaredChannels } from "../lib/personas.js";
 import { streamsAbsent } from "../lib/space-streams.js";
+import { missingStreams } from "../lib/transient.js";
 import { brokerStoreWrite, storeDamageNotice } from "../lib/broker-store-health.js";
 import { scriptLine } from "../watch-data.js";
 import { registryFailure } from "../lib/registry-errors.js";
@@ -374,6 +375,8 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     await ep.start();
   } catch (e) {
     await ep.stop().catch(() => {});
+    const missing = await missingStreams(conn, e);
+    if (missing) throw missing;
     const ended = connected ? undefined : dialEnded(e);
     if (ended)
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the history reader's broker connection ${ended}`, {

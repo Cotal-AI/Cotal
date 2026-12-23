@@ -7,6 +7,7 @@ import { dialEnded } from "../lib/dial-ended.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { exitAfterStreamSetupFailure, membershipSetupFailureRecords } from "../lib/stream-setup-failure.js";
 import { registryFailure } from "../lib/registry-errors.js";
+import { missingStreams } from "../lib/transient.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { refuseUnknownChannel, type channelFlags } from "./channels.js";
 
@@ -186,7 +187,7 @@ async function readMembers(values: Values, channel: string, presentation: Presen
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the membership reader's broker connection ${ended}`, {
         target, cause: error, remedy: "Check the broker connection, then retry.",
       });
-    if (!streaming) throw error;
+    if (!streaming) throw await missingStreams(connection, error) ?? error;
     reason = "error";
     process.exitCode = 4;
     emit("error", { code: "OPERATION_PARTIAL", message: "The last observations are not a current membership census." });

@@ -718,8 +718,12 @@ export interface EpIssuanceBarrier {
    *  barrier resuming after a reconciler cannot clobber the newer gate (§13.1). */
   freeze: (expectedRevision: number) => Promise<number | null> | number | null;
   /** Enumerate the credential-ledger rows under the frozen gate (§13.1 "enumerate the family"):
-   *  every credential the incarnation the barrier supersedes authorized. */
-  enumerate: () => Promise<EpServeLedgerRow[]> | EpServeLedgerRow[];
+   *  every credential the incarnation the barrier supersedes authorized. A caller that needs to see a
+   *  long read move passes `onProgress`; an implementation may leave it uncalled. */
+  enumerate: (onProgress?: (progress: { received: number; expected: number }) => void) => Promise<EpServeLedgerRow[]> | EpServeLedgerRow[];
+  /** Report the rows received so far while a registration reads the family it supersedes. Like
+   *  {@link onRevocationProgress} it is an observation only: a partial read still refuses. */
+  onFamilyRead?: (progress: { received: number; expected: number }) => void;
   /** Flip one enumerated row `active`→`revoked` (§13.1: enforce revocation on the ledger). */
   revoke: (row: EpServeLedgerRow) => Promise<void> | void;
   /** Report retained rows already revoked and each fully settled successful revocation batch.

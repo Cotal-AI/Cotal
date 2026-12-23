@@ -493,7 +493,7 @@ export function endpointRegistrationBarrier(
         throw writeRefusal(e, key, `the endpoint gate freeze CAS for ${key} is ambiguous; the registration fails closed (SPEC 13.1)`);
       }
     },
-    enumerate: async () => {
+    enumerate: async (onProgress) => {
       enumerated.clear();
       if ((await observed())?.row.serviceAuthority) {
         await assertEmptyServiceFamily();
@@ -503,7 +503,7 @@ export function endpointRegistrationBarrier(
       const prefix = `${epcredFamilyPrefix(endpoint, instanceId)}.`;
       // Read the retained family in one complete value pass, not one round trip per historical
       // credential. The shared scanner collapses revisions/tombstones and refuses partial reads.
-      for (const entry of await liveKvEntries(kv, `${prefix}>`)) {
+      for (const entry of await liveKvEntries(kv, `${prefix}>`, { onProgress })) {
         if (!entry.key.startsWith(prefix)) continue;
         const led = parseLedgerRow(entry.value, entry.key);
         if (led.state === "active") enumerated.set(entry.key, entry);

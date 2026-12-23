@@ -111,7 +111,9 @@ try {
     }));
     const before = await setup.kv.get(epgateKey(endpoint, instanceId));
     const consumersBefore = (await jsm.streams.info(`KV_${epAuthBucket(space)}`)).state.consumer_count;
-    const measured = await measure(setup.nc, () => barrier.enumerate()), { rows } = measured;
+    const reads: { received: number; expected: number }[] = [];
+    const measured = await measure(setup.nc, () => barrier.enumerate(progress => { reads.push(progress); })), { rows } = measured;
+    check(`${count}: enumeration reports each row as it arrives`, reads.length === count && reads.every((read, i) => read.received === i + 1 && read.expected === count));
     record({ count, ...measured, rows: rows.length });
     costs.push(measured.rpcRequests);
     check(`${count}: exact retained family including revoked rows`, rows.length === count && new Set(rows.map(row => row.credentialId)).size === count && rows.every(row => expected.has(row.credentialId) && row.state === "revoked" && row.endpoint === endpoint && row.lifecycleUid === instanceId));
@@ -181,7 +183,7 @@ try {
   if (evidence) writeFileSync(join(dir, "OUTCOME.json"), JSON.stringify({ passed, port, brokerExited: true }) + "\n", { mode: 0o600 });
   else rmSync(dir, { recursive: true, force: true });
 }
-assert.equal(passed, 43, "all family scan cells ran");
+assert.equal(passed, 46, "all family scan cells ran");
 // A tally the shard runner reads, so `smoke:ep-serve-gate`, which runs this after its own tally,
 // does not end on check rows that no tally covers.
 console.log(`ENDPOINT FAMILY SCAN: ${passed} checks passed`);
