@@ -1289,9 +1289,11 @@ end for that compaction, because `skipped` would claim the conversation is uncha
 once. An end that Claude Code does report for it afterwards is published as reported. Sessions need the
 updated plugin for the hook path.
 
-A connected conversation with event recording asks the command mod to relay compaction markers
-for that conversation only. The subscription ends when the connection closes or another binding
-takes its place. Reply text in connected conversations still comes from the transcript.
+A connected conversation with event recording asks the command mod to relay reply text and
+compaction markers for that conversation only. Reply text starts after the connection is active;
+earlier display callbacks and transcript history are not replayed. The saved transcript message
+remains the text of record and closes the streamed message without publishing a second copy. The
+subscription ends when the connection closes or another binding takes its place.
 
 The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
 `LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the

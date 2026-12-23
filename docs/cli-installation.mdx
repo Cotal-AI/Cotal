@@ -256,6 +256,7 @@ automatic attempt. Boot identity uses the OS-loader sequence, not the wall clock
 
 The desktop app's bundled runtime never runs npm updates. In a configured updater build,
 **Install updates automatically** uses the same saved preference as `cotal update --auto`.
+On macOS and Windows `cotal daemon status` then shows `set in Cotal Desktop` for automatic updates.
 A macOS or Windows build without an updater key checks GitHub Releases at launch and while the app
 runs, even when the background service is stopped. **Download update** opens the installer for this
 computer. Settings keeps **Notify me about updates** and **Check now**. Configured macOS and Windows builds

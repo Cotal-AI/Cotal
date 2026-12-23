@@ -9,6 +9,11 @@ export async function updateCheckWorker(): Promise<void> {
   try { await checkInstalledRegistry(); } catch { /* Optional checks never change command success. */ }
 }
 
+/** On macOS and Windows `cotal update --self` updates the desktop app too. A Linux package needs its own installer. */
+export function updateRemedy(desktop: boolean, platform: NodeJS.Platform): string {
+  return desktop && platform === "linux" ? "Update the desktop app with its signed platform installer." : "Run `cotal update --self`.";
+}
+
 export function installUpdateNotice(argv: readonly string[], current: string): void {
   if (process.env.COTAL_NO_UPDATE_CHECK === "1" || process.env.CI || process.env.CONTINUOUS_INTEGRATION || process.env.BUILD_NUMBER || !process.stdout.isTTY || !process.stderr.isTTY || argv.some(arg => ["--json", "-j", "--plain"].includes(arg))) return;
   const word = argv.find(arg => !arg.startsWith("-"));
@@ -23,7 +28,7 @@ export function installUpdateNotice(argv: readonly string[], current: string): v
     }
     const recovery = readUpdateRecovery();
     const decision = recovery && recoveryDisposition(recovery);
-    const remedy = existsSync(fileURLToPath(new URL("../desktop-runtime.json", import.meta.url))) ? "Update the desktop app with its signed platform installer." : "Run `cotal update --self`.";
+    const remedy = updateRemedy(existsSync(fileURLToPath(new URL("../desktop-runtime.json", import.meta.url))), process.platform);
     const message = recovery && decision ? (decision.action === "active" ? decision.instruction : `Cotal update needs repair (installed ${recovery.installed}, previous ${recovery.previous}). ${decision.instruction}`) : cached?.latest && newerUpdate(cached.latest, current) ? `Cotal update available: ${current} -> ${cached.latest}. ${remedy}` : undefined;
     if (message) process.once("exit", () => process.stderr.write(`${message}\n`));
   } catch { /* Optional notice state cannot make a working command fail. */ }

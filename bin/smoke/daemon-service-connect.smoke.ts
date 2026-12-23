@@ -458,6 +458,19 @@ async function retainedSeatReply(caller: CotalEndpoint, seatId: string, text: st
   } finally { caller.off("message", hear); }
 }
 const resultOf = (f: Frame) => (f.result ?? {}) as Record<string, any>;
+type Removal = { op: "service-disconnect-review"; space: string } | { op: "service-disconnect"; space: string; reviewed: { agents: string[] | null } };
+/** Remove a space as the window does: read which agents stop, then send that list. A list that changed in between comes
+ *  back with the refusal, and is sent at most twice more. */
+async function removeReviewed<Reply>(space: string, send: (request: Removal) => Promise<Reply>): Promise<Reply> {
+  let review = resultOf(await send({ op: "service-disconnect-review", space }) as Frame);
+  for (let changed = 0; ; changed++) {
+    assert.ok(review.agents === null || Array.isArray(review.agents), JSON.stringify(review));
+    const reply = await send({ op: "service-disconnect", space, reviewed: { agents: review.agents?.map((agent: { id: string }) => agent.id) ?? null } });
+    const error = (reply as Frame).error as { code?: string; review?: Record<string, any> } | undefined;
+    if (error?.code !== "REVIEW_REQUIRED" || changed === 2) return reply;
+    review = error.review ?? {};
+  }
+}
 const errorOf = (f: Frame) => (f.error ?? {}) as Record<string, unknown>;
 
 class MemoryStore implements SecretStore /* the auth services' stores; the daemon uses its own file store */ {
@@ -3106,7 +3119,8 @@ process.stdin.once('data', () => {
           check("D1 setup frames contain no session or JWT", !out.includes(SESSION) && !/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./.test(out));
           return { code: frame.ok ? 0 : 2, doc: { result: frame.result, error: frame.error ? { ...frame.error, cause: frame.error.native } : undefined } as Record<string, any>, err: progress.join("\n") };
         }
-        const child = spawn(cliNode, [cliEntry, "daemon", ...args, ...(explicitHome ? ["--daemon-home", explicitHome] : []), "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+        // These cells remove a space whatever runs there. daemon-logout-confirmation.smoke.ts covers the question.
+        const child = spawn(cliNode, [cliEntry, "daemon", ...args, ...(args[0] === "service-disconnect" ? ["--stop-agents"] : []), ...(explicitHome ? ["--daemon-home", explicitHome] : []), "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
         child.stdout.on("data", (b) => { out += String(b); }); child.stderr.on("data", (b) => { err += String(b); });
         const code = await new Promise<number | null>((resolve) => child.once("exit", resolve));
@@ -3686,14 +3700,14 @@ process.stdin.once('data', () => {
                 writeFileSync(store, "invalid store", { mode: 0o600 });
                 let disconnected;
                 try {
-                  const reply = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                  const reply = await removeReviewed(ON, request => exchangeDesktopRequest({ paths }, request));
                   assert.ok(reply.ok);
                   assert.equal(resultOf(reply).state, "local-state-error");
                   assert.equal(existsSync(intentFile(ON)), false);
                   assert.ok(existsSync(store));
                   disconnected = resultOf(reply);
                 } finally { rmSync(store); renameSync(held, store); }
-                const retried = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                const retried = await removeReviewed(ON, request => exchangeDesktopRequest({ paths }, request));
                 assert.ok(retried.ok);
                 assert.equal(resultOf(retried).state, "disconnected");
                 assert.equal(existsSync(store), false);
@@ -3713,8 +3727,8 @@ process.stdin.once('data', () => {
               const seatCode = await new Promise<number | null>(resolve => seat.once("exit", resolve));
               assert.ok(seatCode === 0 && JSON.parse(seatOutput).result?.readiness === "joined", JSON.stringify({ seatCode, seatOutput, seatError }));
               if (process.env.SETTINGS_DISCONNECT_FIXTURE) {
-                const request = (op: "service-disconnect" | "service-status" | "service-connect" | "register") => exchangeDesktopRequest({ paths }, { op, space: ON });
-                const disconnected = await request("service-disconnect"), status = await request("service-status");
+                const request = (op: "service-status" | "service-connect" | "register") => exchangeDesktopRequest({ paths }, { op, space: ON });
+                const disconnected = await removeReviewed(ON, body => exchangeDesktopRequest({ paths }, body)), status = await request("service-status");
                 assert.ok(disconnected.ok && status.ok);
                 assert.equal(resultOf(disconnected).state, "disconnected");
                 assert.equal(resultOf(status).state, "not-requested");
@@ -3950,7 +3964,7 @@ process.stdin.once('data', () => {
               assert.equal(approved.pid, asked.proposalId);
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined && !r.lastRefusal), "fresh approval connects without stopping the agent host");
               assert.equal((await observed()).managers?.find((r: any) => r.space === ON)?.pid, pending.managers?.find((r: any) => r.space === ON)?.pid);
-              const removed = await ask(paths.socket, { op: "service-disconnect", space: ON }, 100_000);
+              const removed = await removeReviewed(ON, request => ask(paths.socket, request, 100_000));
               assert.equal(removed.ok, true);
               await waitAccount(s => !s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected"), "Remove disconnects the space");
 
@@ -3966,7 +3980,7 @@ process.stdin.once('data', () => {
               check("A0b service status reports registering, not an approval wait", service.doc.result?.state === "registering", service);
               registeringHeld = false;
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A0b the registration completes and the row clears");
-              const removed = await ask(paths.socket, { op: "service-disconnect", space: ON }, 100_000);
+              const removed = await removeReviewed(ON, request => ask(paths.socket, request, 100_000));
               assert.equal(removed.ok, true);
               return;
             }
@@ -3989,7 +4003,7 @@ process.stdin.once('data', () => {
             const word = (present: boolean) => present ? "present" : "absent";
             const refusalFileWord = () => word(existsSync(join(home, "daemon", spaceSegment(ON), "manager-refusal.json")));
             const notReached = (cells: string[], why: string) => { for (const cell of cells) { unreached++; console.log(`  - NOT REACHED: ${cell} (setup: ${why})`); } };
-            const removeSpace = async () => resultOf(await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON }));
+            const removeSpace = async () => resultOf(await removeReviewed(ON, request => exchangeDesktopRequest({ paths }, request)));
             const startSpace = async () => ask(paths.socket, { op: "manager-start", space: ON }, 100_000);
             const bridge = async (request: object) => {
               const proc = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env: { ...env, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 55_000 });

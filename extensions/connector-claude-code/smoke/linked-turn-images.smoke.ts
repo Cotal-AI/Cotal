@@ -59,7 +59,7 @@ function stubFeed(outcome: () => ModAnswer = () => ({ id: ANSWER_ID, op: "prompt
     },
     watch: () => () => {},
     stream: () => {},
-    streamCompactions: () => () => {},
+    streamBound: () => () => {},
     close: () => {},
   };
   return { feed, asked, prompts: (): string[] => asked.flatMap((ask) => (ask.op === "prompt" ? [ask.text] : [])) };
