@@ -139,11 +139,13 @@ try {
     chat.set(++chatSeq, { subject: { kind: "chat", owner: c.owner, actor: c.actor, sender: principalKey(c.owner, c.actor).key, rest: channel }, artifactDigests: digests });
     return chatSeq;
   };
+  /** No cell here shares a file with one agent. */
+  const noPeer = { liveLifecycle: async () => undefined, sharesOf: () => undefined };
   const verbs = new ArtifactVerbs({
     space, stores: () => ({ index, objects }), locks,
     fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
     mayReadChannel: async (c, channel) => { if (revoked.has(`${c.actor}/${channel}`)) throw new EpEnvelopeError("permission-denied", "fetch-chunk: not authorized for that channel", undefined, "not-executed"); },
-    readChatEntry: async (seq) => chat.get(seq),
+    readChatEntry: async (seq) => chat.get(seq), ...noPeer,
     direct: () => direct,
     now,
   });
@@ -798,7 +800,7 @@ try {
     // The proof fails while the upload waits for the storage limit.
     let proofFailed = false, fails = true;
     const waiting = new ArtifactVerbs({ space, stores: () => ({ index, objects }), locks, fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),
-      mayReadChannel: async () => {}, readChatEntry: async () => undefined, direct: () => ({ ...direct, proofFailed: () => proofFailed }), now,
+      mayReadChannel: async () => {}, readChatEntry: async () => undefined, ...noPeer, direct: () => ({ ...direct, proofFailed: () => proofFailed }), now,
       admit: async (_c, _d, _size, begin) => { proofFailed = fails; return begin(); } });
     const one = () => { const bytes = randomBytes(900); return refusal(waiting.putBegin(s)(ctx(carol, { name: "f.bin", mediaType: "x/y", size: bytes.byteLength, digest: sha(bytes), accept: ["link"] }))); };
     const refused = await one();

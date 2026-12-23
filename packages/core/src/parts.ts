@@ -55,7 +55,7 @@ function partText(p: Part): string {
   // The digest is verbose, and it is not optional: it is the only handle a reader can act on to
   // actually fetch the bytes. Name and size come from the publisher, so they are shown as the
   // claims they are, not as facts the reader should size a buffer from.
-  if (p.kind === "artifact") return `[artifact ${p.name} (${p.mediaType}, ${p.size} bytes) ${p.digest}]`;
+  if (p.kind === "artifact") return `[artifact ${p.name} (${p.mediaType}, ${p.size} bytes) ${p.digest}${p.ref === undefined ? "" : ` ref ${p.ref}`}]`;
   if (p.kind === "data") {
     const encoded = JSON.stringify((p as { data?: unknown }).data);
     // `JSON.stringify(undefined)` returns `undefined`, so a `data` part carrying no data hits the

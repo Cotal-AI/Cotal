@@ -1,6 +1,6 @@
 /**
- * The put, fetch, confirm-attach and pin handlers of the `artifacts` endpoint (A1, plan sections 5
- * and 6). `list` lives beside the bind in `artifacts-endpoint.ts`.
+ * The put, fetch, confirm-attach, pin, share and unshare handlers of the `artifacts` endpoint (A1, plan
+ * sections 5 and 6). `list` lives beside the bind in `artifacts-endpoint.ts`.
  *
  * Every handler runs the caller fence first. Fetch runs the channel read gate before any digest,
  * attachment or object branch, including the choice of error code (S7), so a caller who may not read
@@ -20,25 +20,30 @@
  * confirm-attach refuses with ONE collapsed tuple for every reason a caller is not entitled (S6): no
  * such post, someone else's post, another channel, no reference to the digest, no possession, bytes
  * gone. The tuple carries no details.
+ *
+ * A share is an attachment whose place is one lifecycle instead of a channel. Its ref is no secret to rely
+ * on: every use also checks that the caller is one of the two lifecycles the row names.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
-  AmbiguousAclAlias, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS,
+  AmbiguousAclAlias, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_CHUNK_MAX, ARTIFACT_MAX_BYTES, ARTIFACT_RESERVATION_TTL_MS, ARTIFACT_SHARE_ACCEPT_MAX_MS,
   assertLifecycleToken, EpEnvelopeError, principalKey,
-  type ArtifactsConfirmAttachInput, type ArtifactsFetchBeginInput, type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkInput,
+  type ArtifactsConfirmAttachInput, type ArtifactsFetchBeginInput, type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkInput, type ArtifactsFetchFrom,
   type ArtifactsFetchChunkReply, type ArtifactsPinInput, type ArtifactsPutBeginInput, type ArtifactsPutBeginOutput,
   type ArtifactsPutChunkInput, type ArtifactsPutChunkOutput, type ArtifactsPutCommitInput, type ArtifactsPutCommitOutput,
+  type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsUnshareInput,
   type ArtifactStoreSpace, type EpCaller, type EpServeContext,
 } from "@cotal-ai/core";
-import type { ArtifactIndex, Caller, WriteGuard } from "./artifact-index.js";
-import { concreteChannel } from "./artifact-keys.js";
+import type { ArtifactIndex, AttachmentRow, Caller, ShareEnds, WriteGuard } from "./artifact-index.js";
+import { isStored, type IndexEntry } from "./artifact-index-rows.js";
+import { attachmentKey, concreteChannel, sharePlace } from "./artifact-keys.js";
 import type { ChatEntryForConfirm } from "./artifact-chat-read.js";
 import { stagedBlocks, StagingLedger } from "./artifact-staging.js";
 import type { ServeScope } from "./endpoint-bind.js";
 import { directFetchChunk, directPutBegin, directPutChecks, directPutCommit, DIRECT, ownedGeneration, type DirectDeps } from "./artifact-direct.js";
 import type { DirectRecord } from "./artifact-direct-objects.js";
 
-type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted";
+type Code = "permission-denied" | "bad-request" | "unavailable" | "failed-precondition" | "not-found" | "resource-exhausted" | "conflict" | "expired";
 const notExecuted = (code: Code, message: string): EpEnvelopeError => new EpEnvelopeError(code, message, undefined, "not-executed");
 
 /** The one confirm-attach refusal (S6). Built fresh, with no details, every time. */
@@ -90,6 +95,10 @@ export interface VerbDeps {
   /** The channel read gate (S7), run before any digest-dependent branch. */
   mayReadChannel: (caller: EpCaller, channel: string, command: string) => Promise<void>;
   readChatEntry: (seq: number) => Promise<ChatEntryForConfirm | undefined>;
+  /** The lifecycle that `peer` runs now, by the row the caller fence reads, or undefined when it runs none. */
+  liveLifecycle: (peer: { owner: string; actor: string }, command: string) => Promise<string | undefined>;
+  /** What is stored under a share's ref, by a scan made now, or undefined while no store is open. */
+  sharesOf: (ref: string) => Promise<IndexEntry[]> | undefined;
   locks: DigestLocks;
   /** Admits an upload under the space's storage limits, and runs its begin, which charges the upload before
    *  it first waits. Absent: no limit. */
@@ -100,6 +109,18 @@ export interface VerbDeps {
   /** Ordered test barriers: awaited at the named point of a real handler, so a cell holds a verb there
    *  and drives the sweep or a quiesce against it. Absent in a running daemon. */
   hold?: (point: "commit-locked" | "confirm-locked" | "fetch-gated" | "fetch-read") => Promise<void>;
+}
+
+/** The one answer for a ref that opens nothing for the caller: unknown, someone else's, withdrawn or lapsed. */
+const SHARE_CLOSED = "nothing is shared with you under that ref";
+
+const same = (a: Caller, b: Caller) => a.owner === b.owner && a.actor === b.actor && a.uid === b.uid;
+
+/** Which end of a share `caller` is: the exact lifecycle, never another one of the same agent. */
+function endOf(row: AttachmentRow, caller: Caller): "from" | "to" | undefined {
+  if (row.share === undefined) return undefined;
+  if (same(row.share.to, caller)) return "to";
+  return same({ ...row.share.from, uid: row.confirmerLifecycleUid }, caller) ? "from" : undefined;
 }
 
 /** Run one handler, and fence its REFUSALS at the reply boundary as its successes are fenced (E18): a
@@ -250,9 +271,10 @@ export class ArtifactVerbs {
   };
 
   /** Fetch's gate and digest answer, re-run on every chunk (S7). Returns the attachment's metadata. */
-  private async fetchGate(sctx: EpServeContext, command: string, digest: string, rawChannel: string) {
+  private async fetchGate(sctx: EpServeContext, command: string, digest: string, from: ArtifactsFetchFrom) {
+    if ("ref" in from) return this.shareGate(sctx, command, digest, from.ref);
     let channel: string;
-    try { channel = concreteChannel(rawChannel); } catch (e) { throw notExecuted("bad-request", `${command}: ${(e as Error).message}`); }
+    try { channel = concreteChannel(from.channel); } catch (e) { throw notExecuted("bad-request", `${command}: ${(e as Error).message}`); }
     await this.deps.fenceCaller(sctx.subject.caller, command);
     // The read gate first: nothing digest-dependent is read before it.
     await this.deps.mayReadChannel(sctx.subject.caller, channel, command);
@@ -269,16 +291,31 @@ export class ArtifactVerbs {
     return { row: row.value, meta, objects };
   }
 
+  /** The same for a share. Only the lifecycle that shared and the one it named open it, and every reason why it
+   *  does not open is one answer. */
+  private async shareGate(sctx: EpServeContext, command: string, digest: string, ref: string) {
+    const caller = await this.deps.fenceCaller(sctx.subject.caller, command);
+    await this.deps.hold?.("fetch-gated");
+    const { index, objects } = this.stores(command);
+    await this.owned(command);
+    const closed = notExecuted("not-found", `${command}: ${SHARE_CLOSED}`);
+    const row = await index.readAttachment(sharePlace(ref), digest);
+    if (row === undefined || endOf(row.value, caller) === undefined || row.value.state !== "attached" || row.value.expiresAt <= this.now()) throw closed;
+    const meta = await objects.stat(digest);
+    if (meta === undefined || row.value.objectEpoch !== meta.epoch) throw closed;
+    return { row: row.value, meta, objects };
+  }
+
   fetchBegin = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchBeginOutput> => {
     const args = sctx.request.args as unknown as ArtifactsFetchBeginInput;
-    const { row, meta } = await this.fetchGate(sctx, "fetch-begin", args.digest, args.channel);
+    const { row, meta } = await this.fetchGate(sctx, "fetch-begin", args.digest, args);
     scope.fence.check(scope.generation, "the fetch-begin reply");
     return { name: row.name, mediaType: row.mediaType, size: meta.size };
   };
 
   fetchChunk = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsFetchChunkReply> => {
     const args = sctx.request.args as unknown as ArtifactsFetchChunkInput;
-    const { meta, objects } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args.channel);
+    const { meta, objects } = await this.fetchGate(sctx, "fetch-chunk", args.digest, args);
     const direct = this.deps.direct?.();
     if (direct !== undefined)
       return directFetchChunk(direct, meta as DirectRecord, args as { offset: number; accept?: string[] },
@@ -308,42 +345,99 @@ export class ArtifactVerbs {
     const sender = principalKey(caller.owner, caller.actor).key;
     if (entry === undefined || entry.subject.sender !== sender || entry.subject.rest !== channel || !entry.artifactDigests.includes(args.digest))
       throw confirmRefused();
-    const { index, objects } = this.stores("confirm-attach");
     const fence = writeFence(scope);
-    await this.deps.locks.run(args.digest, async () => {
+    await this.attach("confirm-attach", caller, args.digest, channel, confirmRefused, fence.guard);
+    fence.reply("the confirm reply");
+    return {};
+  };
+
+  /** Attach `digest`, which the caller must possess with live bytes, at `place`: what a channel and a share have
+   *  in common. Answers when the attachment lapses. */
+  private async attach(command: string, caller: Caller, digest: string, place: string, refused: () => EpEnvelopeError, guard: WriteGuard, share?: ShareEnds): Promise<number> {
+    const { index, objects } = this.stores(command);
+    return this.deps.locks.run(digest, async () => {
       await this.deps.hold?.("confirm-locked");
-      await this.owned("confirm-attach");
-      const possession = await index.readPossession(args.digest, caller);
-      if (possession === undefined) throw confirmRefused();
+      await this.owned(command);
+      const possession = await index.readPossession(digest, caller);
+      if (possession === undefined) throw refused();
       // No attachment is ever created for swept bytes (plan section 6).
-      const record = await objects.stat(args.digest);
-      if (record === undefined) throw confirmRefused();
+      const record = await objects.stat(digest);
+      if (record === undefined) throw refused();
       // On a direct store a possession counts only at the kept object's epoch.
-      if (record.epoch !== undefined && (possession.value as { pointerEpoch?: string }).pointerEpoch !== record.epoch) throw confirmRefused();
-      const now = this.now();
-      const inserted = await index.attachIfAbsent(channel, args.digest, {
+      if (record.epoch !== undefined && (possession.value as { pointerEpoch?: string }).pointerEpoch !== record.epoch) throw refused();
+      const now = this.now(), expiresAt = now + ARTIFACT_ATTACHMENT_TTL_MS;
+      const inserted = await index.attachIfAbsent(place, digest, {
         state: "attached", confirmerLifecycleUid: caller.uid, name: possession.value.name, mediaType: possession.value.mediaType,
-        size: possession.value.size, createdAt: now, expiresAt: now + ARTIFACT_ATTACHMENT_TTL_MS, pinned: false,
-        ...(record.epoch === undefined ? {} : { objectEpoch: record.epoch }),
-      }, fence.guard);
+        size: possession.value.size, createdAt: now, expiresAt, pinned: false,
+        ...(record.epoch === undefined ? {} : { objectEpoch: record.epoch }), ...(share === undefined ? {} : { share }),
+      }, guard);
       // Re-read possession after the insert, and roll back only an insert of our own (S19). On a direct
       // store removal claims the kept pointer before it deletes possession, so the pointer is read again
       // too: a claim that landed meanwhile, on any daemon, rolls the insert back.
       if (inserted) {
-        const after = await index.readPossession(args.digest, caller);
+        const after = await index.readPossession(digest, caller);
         const stillKept = record.epoch === undefined
-          || ((after?.value as { pointerEpoch?: string } | undefined)?.pointerEpoch === record.epoch && (await objects.stat(args.digest))?.epoch === record.epoch);
+          || ((after?.value as { pointerEpoch?: string } | undefined)?.pointerEpoch === record.epoch && (await objects.stat(digest))?.epoch === record.epoch);
         if (after === undefined || !stillKept) {
-          await index.rollbackAttach(channel, args.digest, fence.guard);
-          throw confirmRefused();
+          await index.rollbackAttach(place, digest, guard);
+          throw refused();
         }
       }
       // A direct store consumes only the reservation of the possession that authorized this confirm,
       // at the revision read; a newer re-put's hold is another revision and stays.
-      if (record.epoch !== undefined) await index.consumeReservation(args.digest, caller, possession.value.reservationId, record.epoch, fence.guard);
-      else await index.deleteReservation(args.digest, caller, fence.guard);
+      if (record.epoch !== undefined) await index.consumeReservation(digest, caller, possession.value.reservationId, record.epoch, guard);
+      else await index.deleteReservation(digest, caller, guard);
+      return expiresAt;
     });
-    fence.reply("the confirm reply");
+  }
+
+  /** Give one file to one agent's lifecycle. One operation makes one share: its ref comes from the caller and the
+   *  operation id, and what is stored under it says what the operation was. */
+  share = (scope: ServeScope) => async (sctx: EpServeContext): Promise<ArtifactsShareOutput> => {
+    const args = sctx.request.args as unknown as ArtifactsShareInput;
+    const caller = await this.deps.fenceCaller(sctx.subject.caller, "share");
+    const { index } = this.stores("share");
+    const fence = writeFence(scope);
+    const ref = index.shareRef(caller, args.operationId), place = sharePlace(ref);
+    const { owner, actor, lifecycleUid } = args.to;
+    const expiresAt = await this.deps.locks.run(place, async () => {
+      await this.owned("share");
+      const stored = await this.deps.sharesOf(ref);
+      if (stored === undefined) throw notExecuted("unavailable", "share: the artifacts store connection is not open; retry");
+      const made = stored.find(isStored), now = this.now();
+      if (made !== undefined) {
+        const row = made.operation === "PUT" ? made.json<AttachmentRow>() : undefined;
+        if (row?.share === undefined) throw notExecuted("failed-precondition", "share: what stands under this operation id cannot be read; nothing was shared now, use a new operation id");
+        if (made.key !== attachmentKey(place, args.digest) || row.share.until !== args.until || !same(row.share.to, { owner, actor, uid: lifecycleUid ?? row.share.to.uid }))
+          throw notExecuted("conflict", "share: this operation id was used for another share; nothing was shared now");
+        if (row.state !== "attached" || row.expiresAt <= now) throw notExecuted("failed-precondition", "share: this share has ended; nothing was shared now");
+        return row.expiresAt;
+      }
+      if (args.until <= now) throw notExecuted("expired", "share: this operation came too late to be accepted; nothing was shared now, and whether it was before is not known");
+      if (args.until > now + ARTIFACT_SHARE_ACCEPT_MAX_MS) throw notExecuted("bad-request", "share: `until` is too far ahead; nothing was shared");
+      const uid = await this.deps.liveLifecycle({ owner, actor }, "share");
+      if (uid === undefined || uid !== (lifecycleUid ?? uid)) throw notExecuted("failed-precondition", "share: that agent does not run as that lifecycle now; nothing was shared");
+      return this.attach("share", caller, args.digest, place, () => notExecuted("permission-denied", "share: not authorized for that file"), fence.guard,
+        { from: { owner: caller.owner, actor: caller.actor }, to: { owner, actor, uid }, until: args.until });
+    });
+    fence.reply("the share reply");
+    return { ref, expiresAt };
+  };
+
+  /** End a share, for either of its two ends. Nothing opens it from here on, and it cannot be made again. */
+  unshare = (scope: ServeScope) => async (sctx: EpServeContext): Promise<Record<string, never>> => {
+    const args = sctx.request.args as unknown as ArtifactsUnshareInput;
+    const caller = await this.deps.fenceCaller(sctx.subject.caller, "unshare");
+    const { index } = this.stores("unshare");
+    const fence = writeFence(scope);
+    await this.deps.locks.run(args.digest, async () => {
+      await this.owned("unshare");
+      const place = sharePlace(args.ref);
+      const row = await index.readAttachment(place, args.digest);
+      if (row === undefined || endOf(row.value, caller) === undefined) throw notExecuted("not-found", `unshare: ${SHARE_CLOSED}`);
+      if (row.value.state === "attached") await index.end(place, args.digest, row, this.now(), fence.guard);
+    });
+    fence.reply("the unshare reply");
     return {};
   };
 
@@ -427,12 +521,20 @@ export async function fenceCallerWith(
   const refused = notExecuted("permission-denied", `${command}: not authorized`);
   let uid: string;
   try { uid = assertLifecycleToken(caller.uid, "lifecycleUid"); } catch { throw refused; }
-  let acl: { lifecycleUid: string } | undefined;
-  try { acl = await aclForAlias(principalKey(caller.owner, caller.actor).key); }
+  if (await lifecycleWith(aclForAlias, caller, command, "your alias") !== uid) throw refused;
+  return { owner: caller.owner, actor: caller.actor, uid };
+}
+
+/** The lifecycle `who` runs now, from the daemon's alias read, or undefined when it runs none. */
+export async function lifecycleWith(
+  aclForAlias: (principal: string) => Promise<{ lifecycleUid: string } | undefined>,
+  who: { owner: string; actor: string },
+  command: string,
+  alias = "that agent's alias",
+): Promise<string | undefined> {
+  try { return (await aclForAlias(principalKey(who.owner, who.actor).key))?.lifecycleUid; }
   catch (e) {
-    if (e instanceof AmbiguousAclAlias) throw notExecuted("failed-precondition", `${command}: two live lifecycles hold your alias; an operator must retire one`);
+    if (e instanceof AmbiguousAclAlias) throw notExecuted("failed-precondition", `${command}: two live lifecycles hold ${alias}; an operator must retire one`);
     throw notExecuted("unavailable", `${command}: the read ACL is unreadable right now; retry`);
   }
-  if (acl === undefined || acl.lifecycleUid !== uid) throw refused;
-  return { owner: caller.owner, actor: caller.actor, uid };
 }

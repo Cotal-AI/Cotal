@@ -8,6 +8,7 @@ import {
   resolvePeer as resolvePeerInRoster,
   shownPeerName,
   type AnycastStatus,
+  type ArtifactsShareRecipient,
   assertValidRole,
   type Part,
   type Presence,
@@ -80,6 +81,17 @@ export interface AgentMessagingDeps {
   requireConnected: (...args: Parameters<MeshAgent["requireConnected"]>) => ReturnType<MeshAgent["requireConnected"]>;
   roleHolders: (...args: Parameters<MeshAgent["roleHolders"]>) => ReturnType<MeshAgent["roleHolders"]>;
   unanswered: () => MeshAgent["unanswered"];
+}
+
+/** `parts` builds the message's parts once the recipient is known and before anything is sent, so a file is
+ *  shared first. If it throws, no DM goes out. */
+export interface DmOptions { replyTo?: string; parts?: (recipient: ArtifactsShareRecipient) => Promise<Part[]> }
+
+/** The recipient of a DM, with the lifecycle it shows in its presence. One that is away shows none. */
+function asRecipient(id: string, lifecycleUid: string | undefined): ArtifactsShareRecipient {
+  const who = parsePrincipalKey(id);
+  if (who === null) throw new Error(`"${id}" names no agent of a signed-in space, so no file can be shared with it`);
+  return { owner: who.owner, actor: who.actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) };
 }
 
 /** The messaging members of a mesh agent, over the agent's own inputs. */
@@ -422,12 +434,10 @@ export class AgentMessaging {
     return `${missing}. A name must match in full, so nothing was sent. Present names that start with it: ${shown}${more}. DM one by its full name or instance id.`;
   }
 
-  /** `parts` builds the message's parts once the recipient is known and before anything is sent, so what a
-   *  file needs is done first; if it throws, no DM goes out. */
   async dm(
     target: string,
     text: string,
-    opts: { replyTo?: string; parts?: (recipient: { owner: string; actor: string }) => Promise<Part[]> } = {},
+    opts: DmOptions = {},
   ): Promise<{
     msg: CotalMessage;
     /** The roster row the target resolved to; absent when it resolved to an unrostered sender. */
@@ -472,7 +482,7 @@ export class AgentMessaging {
   }
 
   private async publishDm(recipient: { id: string; name: string }, text: string,
-    opts: { replyTo?: string; parts?: (recipient: { owner: string; actor: string }) => Promise<Part[]> },
+    opts: DmOptions,
     recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved", peer?: Presence, addressFence?: { lifecycleUid: string; sequence: number }) {
     // A DM back to a peer answers the message `replyTo` names, or the oldest one it sent us that no
     // DM has answered yet (see answering()). It counts as answered only once the DM is published,
@@ -483,8 +493,7 @@ export class AgentMessaging {
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {
-      const to = opts.parts && parsePrincipalKey(recipient.id);
-      const parts = to ? await opts.parts!({ owner: to.owner, actor: to.actor }) : undefined;
+      const parts = await opts.parts?.(asRecipient(recipient.id, addressFence?.lifecycleUid ?? peer?.lifecycleUid));
       const { msg, ack } = await this.port.publish.unicast(recipient.id, text, { ...stamp, ...(parts ? { parts } : {}), ...(addressFence ? { addressFence } : {}) });
       this.recordSentExcerpt(msg, text);
       if (answered) this.unanswered.delete(answered.id);
