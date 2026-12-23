@@ -241,7 +241,7 @@ what is blocking the rail:
 | Lease reading | What to do |
 |---|---|
 | absent | No daemon is running. Start it (`cotal up` runs it) and re-run |
-| unreadable | The daemon cannot be named, so do not assume none is running. Fix the lease read, then re-run |
+| unreadable | The daemon cannot be named, so do not assume none is running. Fix the read the refusal names, of the plugin channel record or of the lease, then re-run. When an abandoned attempt is still running, only re-run |
 | held, not ready | That holder claimed the shard and has not bound its rails. Wait for it, or stop it so its lease lapses |
 | held, ready, no usable reply | The query may have gone to another daemon still subscribed to the rail, such as a stopped one whose lease lapsed. Re-run before stopping anything. If no run gets an answer, stop any other delivery daemon for the space, then stop or restart the holder |
 | changed hands | The holder took the shard after the query was attempted, so it may not be the daemon that left it unanswered. Re-run before stopping anything |
@@ -252,7 +252,7 @@ read before the last one. It also says whether no query was sent, the last attem
 sent, or a query was attempted and got no usable reply. An attempted query is not known to have been
 published or to have reached a daemon.
 
-The command reads the lease before it sends the query and again after the query fails. It names a
+The command reads the lease before each query and again after a query fails. It names a
 holder as the blocker only when the same run of the same daemon held the lease both times, and two
 rows from a daemon too old to record its run never count as the same run. Even then a ready holder
 may not have been asked: the rail is queue-grouped, so any daemon still subscribed to it can take

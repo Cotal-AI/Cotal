@@ -441,6 +441,9 @@ try {
   const badUser = await spawnUser("plain");
   check("user-mode spawn, record unreadable: refused before the grant and the durables",
     badUser.ok === false && unreadable.test(badUser.error ?? "") && userEffects.count === badUserBefore && findManagedActor(ledger, owner, "plain_2") === undefined, badUser);
+  const badUserDefine = await userDefine("u_unreadable", { subscribe: ["review"], allowSubscribe: ["review"] });
+  check("local user-auth definer, record unreadable: refused, writing nothing. Control: the same definer saved while the record was readable",
+    badUserDefine.ok === false && badUserDefine.code === "unavailable" && unreadable.test(badUserDefine.error ?? "") && !userSaved("u_unreadable") && onUserValid.ok === true, { badUserDefine, onUserValid });
   const badDefine = await define(enabledLead, "d_unreadable", ["review"]);
   check("define-persona, record unreadable: refused, writing nothing",
     badDefine.ok === false && badDefine.code === "unavailable" && unreadable.test(badDefine.error ?? "") && !saved("d_unreadable"), badDefine);
