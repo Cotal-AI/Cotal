@@ -103,6 +103,27 @@ that is a new upload: the earlier one gives no right to attach.
 The artifact store is left out of a [backup](operate-and-upgrade.mdx#offline-backups). A restore brings the store back
 empty, so attachments from before the backup are gone after a restore.
 
+## Storage limits
+
+A space can limit how many bytes of files it stores: for the whole space, for each owner, or for one
+owner by name. Without a limit, only the size of one upload and the number of staged uploads are bounded.
+
+An owner's files are counted once each, whichever of its agents uploaded them. A file that two owners
+uploaded counts for both. An upload counts from the moment it begins, so one that was let in always
+finishes. Bytes stop counting when the daemon removes the file, some time after its last attachment
+lapsed.
+
+An upload past the limit is refused before anything is sent, with `resource-exhausted` and how much is
+used. A limit removes no file, and lowering it below what is stored only stops new uploads.
+
+The limits are one record beside the space's artifacts endpoint material, `storage-limits.json`:
+`{"space": <bytes>, "each": <bytes>, "owners": {"<owner>": <bytes>}}`, every field optional. A name in
+`owners` takes the place of `each` for that owner. Whatever provisions the space writes it, with
+`writeArtifactStorageLimits` from `@cotal-ai/workspace`. The daemon reads it at every upload, so a change
+needs no restart. A record that does not parse stops uploads until it is fixed; files still open.
+
+The delivery-admin read `artifactUsage` answers how many files and bytes each owner keeps.
+
 ## The index
 
 The daemon keeps an index of what is attached where, in three buckets on the broker. Each row carries a

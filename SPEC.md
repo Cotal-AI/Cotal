@@ -9294,7 +9294,11 @@ the caller's own lifecycle. Possession and staging are keyed on the caller's lif
 per-artifact limit or the per-lifecycle staging bounds (`resource-exhausted`, `not-executed`), and when
 the broker's payload limit cannot carry the artifact's largest stored chunk (the smaller of its size
 and 64 KiB, plus 1 KiB of headers in the reference); `put-commit` checks that limit again before its
-first write. An artifact holds at least one byte. An upload stays charged against those bounds until
+first write. When the space has a storage limit, `put-begin` also refuses an upload that would take the
+caller's owner, or the space, past it (`resource-exhausted`, `not-executed`), and the refusal says how
+many bytes are used. An owner's bytes are the sizes of the distinct digests its lifecycles possess, plus
+its uploads that have begun and not ended. The same digest put again adds nothing. A storage limit never
+removes a file and never refuses a commit. An artifact holds at least one byte. An upload stays charged against those bounds until
 its commit finishes or fails, so overlapping commits cannot exceed them. Chunks arrive in order; a
 chunk out of order, empty, or past the declared size ends the upload. `put-commit` hashes the staged
 bytes and refuses unless they hash to the declared digest.
@@ -9398,7 +9402,7 @@ reported and served as before.
 The server checks, at every bind of a direct store, that the stored material is the one its last
 bind proof record names, by a digest over the exact stored bytes; a mismatch refuses the bind.
 
-**Operator reads (delivery-admin).** Both are read-only, on the delivery-admin rail, for `{endpoint:
+**Operator reads (delivery-admin).** All are read-only, on the delivery-admin rail, for `{endpoint:
 "artifacts"}`:
 - `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
   carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
@@ -9407,6 +9411,9 @@ bind proof record names, by a digest over the exact stored bytes; a mismatch ref
   set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
   set past it; it is never zero for a scan that did not finish, which is an error instead.
   `consistent` is false when the index holds rows of two stores. Fields are closed.
+- `artifactUsage` answers `{owners: [{owner, bytes, files}], serving}`, from a scan made for the
+  request: how many distinct digests each owner's lifecycles possess, and their bytes. Fields are
+  closed.
 
 **Residuals (named).**
 - On a direct store, a link already issued stays usable until it expires after the reader loses

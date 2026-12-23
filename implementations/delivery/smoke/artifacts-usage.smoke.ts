@@ -1,0 +1,246 @@
+/**
+ * A space's storage limits and the read of what each owner keeps, through the real delivery daemon: a real
+ * nats-server, real minted credentials, the default store, then the reference direct store on loopback.
+ *
+ *  - `artifactUsage` counts each owner's distinct files once, whichever of its agents put them, and a file
+ *    two owners put for both. A value the daemon did not write counts for nobody. It answers when nothing
+ *    serves too.
+ *  - `put-begin` refuses a file that would take its owner, or the space, past the limit, and says how much is
+ *    used. The same bytes again add nothing. An upload that has begun counts until it ends, always finishes,
+ *    and two that begin together cannot both take the last bytes.
+ *  - A limit removes nothing, and a limits record that does not parse refuses uploads and nothing else.
+ */
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import { Kvm } from "@nats-io/kv";
+import {
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, artifactPossessBucket, composeSpaceAuth,
+  confirmAttach, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, fetchArtifact, idFromCreds, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
+  mintMembershipObserverCreds, newIdentity, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig, setupSpaceStreams, type SecretStore,
+} from "@cotal-ai/core";
+import {
+  ARTIFACT_LIMITS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, askArtifactsEndpoint, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey, deliveryCredsKey,
+  membershipObserverCredsKey, membershipRwCredsKey, writeArtifactStorageLimits,
+} from "@cotal-ai/workspace";
+import { referenceServer, stopReferenceServers } from "@cotal-ai/reference-direct-store";
+import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
+import { pickFreePort } from "./_free-port.js";
+import { bindReference } from "./_reference-bind.js";
+
+const EXPECTED_CELLS = 13;
+const { check, finish, passed, failed } = createSuite();
+
+class MemoryStore implements SecretStore {
+  readonly values = new Map<string, string>();
+  constructor(readonly identity: { kind: "injected"; coordinate: string }) {}
+  async get(k: string) { return this.values.get(k); }
+  async put(k: string, v: string) { this.values.set(k, v); }
+  async create(k: string, v: string) { if (this.values.has(k)) return false; this.values.set(k, v); return true; }
+  async delete(k: string) { this.values.delete(k); }
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sha = (b: Uint8Array) => `sha256:${createHash("sha256").update(b).digest("hex")}`;
+const refusal = async (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error & { code?: string; outcome?: string }) => `${e.code ?? ""} ${e.outcome ?? ""} ${e.message}`);
+
+const rootA = mkdtempSync(join(tmpdir(), "usage-ref-"));
+const A = { root: rootA, port: await pickFreePort() };
+const objectServer = await referenceServer(A);
+const port = await pickFreePort();
+const servers = `nats://127.0.0.1:${port}`;
+const broker = await createBrokerAuth("artifacts-usage");
+const space = `artusage-${Date.now()}`;
+const account = await createSpaceAccountAuth(broker, space);
+const auth = composeSpaceAuth(broker, account);
+const brokerDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const confPath = join(brokerDir, "server.conf");
+writeFileSync(confPath, serverConfig(broker, [account], { transport: { kind: "plaintext" }, port, storeDir: join(brokerDir, "js") }));
+const nats = spawn("nats-server", ["-c", confPath], { stdio: "ignore" });
+const release = teardownOnSignal(nats, brokerDir);
+let handle: DeliveryServiceHandle | undefined;
+const endpoints: CotalEndpoint[] = [];
+const conns: NatsConnection[] = [];
+
+try {
+  let up = false;
+  for (let i = 0; i < 50 && !up; i++) { up = await isReachable(servers); if (!up) await wait(200); }
+  if (!up) throw new Error(`nats-server did not come up on ${port}`);
+  const provisionerId = newIdentity();
+  const provisioner = await mintCreds(auth, provisionerId, "provisioner");
+  await setupSpaceStreams({ servers, space, creds: provisioner });
+  const provisionerEp = new CotalEndpoint({ space, servers, creds: provisioner, channels: [], consume: false, registerPresence: false, watchPresence: false,
+    card: { id: provisionerId.id, name: "provisioner", role: "provisioner", kind: "agent" } });
+  provisionerEp.on("error", () => {});
+  endpoints.push(provisionerEp);
+  await provisionerEp.start();
+
+  const store = new MemoryStore({ kind: "injected", coordinate: `memory:${space}` });
+  const composition = { injected: true as const };
+  await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
+  await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
+  await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
+  await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(auth, newIdentity()));
+  let gen = 0;
+  const start = async (): Promise<string> => {
+    await handle?.close().catch(() => {});
+    handle = await startDeliveryService({
+      context: { accountPublicKey: account.account.pub, lifecycleUid: `artusage-${++gen}` },
+      space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, `state-${gen}`), endpoints: [ARTIFACTS_ENDPOINT],
+    });
+    return refusal(bootstrapDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()));
+  };
+  const usage = async () => await askArtifactsEndpoint({ space, servers, auth }, "artifactUsage") as { owners: { owner: string; bytes: number; files: number }[]; serving: string | null };
+  const kept = async (owner: string) => (await usage()).owners.find((o) => o.owner === owner);
+
+  const channel = "work.usage";
+  const agentOf = async (owner: string, actor: string) => {
+    const uid = mintLifecycleUid();
+    const principal = { owner, actor };
+    await provisionAgentDurables(provisionerEp, { ...principal, lifecycleUid: uid }, { subscribe: [], allowSubscribe: [channel] });
+    const id = newIdentity();
+    const c = await mintCreds(auth, id, "agent", { principal, lifecycleUid: uid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
+    const ep = new CotalEndpoint({ space, servers, creds: c, lifecycleUid: uid, channels: [], allowSubscribe: [channel], watchChannels: false, watchPresence: false, registerPresence: false,
+      card: { id: id.id, owner, actor, name: actor, kind: "agent" } });
+    ep.on("error", () => {});
+    endpoints.push(ep);
+    await ep.start();
+    return ep;
+  };
+  const put = (ep: CotalEndpoint, bytes: Uint8Array) => putArtifact(ep, bytes, { name: "f.bin", mediaType: "application/octet-stream" });
+  const raw = async (ep: CotalEndpoint, command: string, args: Record<string, unknown>) => {
+    const r = await ep.invokeService(ARTIFACTS_ENDPOINT, command, args);
+    if (!r.reply.ok) throw r.reply.error;
+    return r.reply.data as Record<string, unknown>;
+  };
+  const begin = (ep: CotalEndpoint, bytes: Uint8Array) => raw(ep, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "f.bin", mediaType: "x/y", size: bytes.byteLength, digest: sha(bytes), accept: ["link"] });
+  const finishUpload = async (ep: CotalEndpoint, uploadId: unknown, bytes: Uint8Array) => {
+    await raw(ep, ARTIFACTS_PUT_CHUNK_COMMAND, { uploadId, seq: 0, data: Buffer.from(bytes).toString("base64") });
+    return raw(ep, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId });
+  };
+  const limit = (limits: Parameters<typeof writeArtifactStorageLimits>[2]) => writeArtifactStorageLimits(store, space, limits);
+
+  // ---- usage, on the default store ----
+  const up1 = await start();
+  const ann = "u_ann", ben = "u_ben";
+  const ann1 = await agentOf(ann, "one"), ann2 = await agentOf(ann, "two"), ben1 = await agentOf(ben, "one");
+  const shared = randomBytes(30_000), second = randomBytes(10_000);
+  const first = await put(ann1, shared);
+  await confirmAttach(ann1, { digest: first.digest, channel, seq: (await ann1.multicastWithAck("f", { channel, parts: [{ kind: "artifact", name: "f.bin", mediaType: "application/octet-stream", digest: first.digest, size: first.size }] })).seq });
+  await put(ann2, shared);
+  await put(ann2, second);
+  await put(ben1, shared);
+  const u1 = await usage();
+  check("each owner's files count once, whichever of its agents put them; a file two owners put counts for both, and the answer names the store that serves",
+    up1 === "ok" && JSON.stringify(u1) === JSON.stringify({ owners: [{ owner: ann, bytes: 40_000, files: 2 }, { owner: ben, bytes: 30_000, files: 1 }], serving: "jetstream" }), u1);
+  {
+    const creds = await mintCreds(auth, newIdentity(), "artifact-sweeper");
+    const nc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(creds)), inboxPrefix: `_INBOX_${idFromCreds(creds)}` });
+    conns.push(nc);
+    const possess = await new Kvm(nc).open(artifactPossessBucket(space));
+    const row = (await scanKvEntries(possess)).entries.find((e) => e.key.includes(`.${ben}.`))!;
+    const forged = `${"ab".repeat(32)}.${ben}.one.${row.key.split(".")[3]}`;
+    await possess.put(forged, row.value);
+    const u = await kept(ben);
+    await possess.delete(forged);
+    check("a row anything else wrote counts for nobody", u?.bytes === 30_000 && u.files === 1, u);
+  }
+
+  // ---- a limit for each owner ----
+  await limit({ each: 45_000 });
+  const tooBig = await refusal(put(ann1, randomBytes(5_001)));
+  const fits = randomBytes(5_000);
+  const atLimit = await refusal(put(ann1, fits));
+  check("a file that would take its owner past the limit is refused before anything is staged, with what is used; one that just fits is stored",
+    /resource-exhausted not-executed put-begin: a 5001-byte file does not fit: your files take 40000 of 45000 bytes in this space; nothing was staged/.test(tooBig) && atLimit === "ok" && (await kept(ann))?.bytes === 45_000, { tooBig, atLimit });
+  await limit({ each: 100 });
+  check("under a limit lowered below what is kept, every file stays and opens, the same bytes can be put again, and a new file is refused",
+    (await refusal(put(ann2, shared))) === "ok" && (await fetchArtifact(ben1, first.digest, channel)).bytes.byteLength === 30_000 && /does not fit/.test(await refusal(put(ann1, randomBytes(1)))) && (await kept(ann))?.bytes === 45_000);
+  await limit({ each: 100, owners: { [ann]: 60_000 } });
+  check("a limit that names the owner takes the place of the one for each", (await refusal(put(ann1, randomBytes(1_000)))) === "ok" && /does not fit/.test(await refusal(put(ben1, randomBytes(1_000)))));
+
+  // ---- uploads that have begun ----
+  {
+    await limit({ owners: { [ann]: 56_000 } });
+    const open = randomBytes(8_000), other = randomBytes(8_000);
+    const b = await begin(ann1, open);
+    const second8 = await refusal(begin(ann2, other));
+    await limit({ owners: { [ann]: 0 } });
+    const finished = await refusal(finishUpload(ann1, b.uploadId, open));
+    check("an upload that has begun counts against the limit of every agent of its owner, and it finishes even when the limit fell meanwhile",
+      /your files take 54000 of 56000/.test(second8) && finished === "ok" && (await kept(ann))?.bytes === 54_000, { second8, finished });
+    await limit({ owners: { [ann]: 62_000 } });
+    const pair = await Promise.all([refusal(begin(ann1, randomBytes(6_000))), refusal(begin(ann2, randomBytes(6_000)))]);
+    check("of two uploads that begin together, one takes the last bytes and the other is refused", pair.filter((r) => r === "ok").length === 1 && pair.filter((r) => /does not fit/.test(r)).length === 1, pair);
+  }
+
+  // ---- a limit for the space ----
+  await limit({ space: 95_000 });
+  const spaceOver = await refusal(put(ben1, randomBytes(6_000)));
+  const spaceFits = await refusal(put(ben1, randomBytes(5_000)));
+  check("a limit for the space counts everybody's files and the uploads that have begun",
+    /all files take 90000 of 95000 bytes in this space/.test(spaceOver) && spaceFits === "ok", { spaceOver, spaceFits });
+
+  // ---- a record that does not parse ----
+  {
+    const key = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_LIMITS_KIND);
+    const refusedWrites = await Promise.all([refusal(limit({ each: -1 })), refusal(limit({ owners: { [ann]: 1.5 } })), refusal(limit({ every: 5 } as never))]);
+    await store.put(key, "{\"each\":\"lots\"}");
+    const broken = await refusal(put(ben1, randomBytes(10)));
+    const reads = await refusal(fetchArtifact(ann1, first.digest, channel));
+    await limit(undefined);
+    check("a limits record that does not parse is never written by the helper; one stored anyway refuses uploads, not reads, and without a record there is no limit",
+      refusedWrites.every((r) => /do not parse/.test(r)) && /unavailable not-executed put-begin: this space's storage limit cannot be read/.test(broken) && reads === "ok" && (await refusal(put(ben1, randomBytes(200_000)))) === "ok",
+      { refusedWrites, broken, reads });
+  }
+
+  // ---- a direct store ----
+  const directSpace = await (async () => {
+    // Everything of the default store goes first: a store changes only when nothing is live.
+    const creds = await mintCreds(auth, newIdentity(), "artifact-sweeper");
+    const nc = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(creds)), inboxPrefix: `_INBOX_${idFromCreds(creds)}` });
+    conns.push(nc);
+    await handle?.close(); handle = undefined;
+    const kvm = new Kvm(nc);
+    for (const b of ["attach", "possess", "reserve"] as const) {
+      const kv = await kvm.open(artifactPossessBucket(space).replace("possess", b));
+      for (const e of (await scanKvEntries(kv)).entries) if (e.operation === "PUT") await kv.delete(e.key);
+    }
+    await bindReference(store, space, A);
+    return start();
+  })();
+  await limit({ each: 20_000 });
+  const d1 = randomBytes(12_000), d2 = randomBytes(9_000);
+  const db = await begin(ann1, d1);
+  const over = await refusal(begin(ann2, d2));
+  const { "content-length": _l, ...headers } = (db.upload as { headers: Record<string, string> }).headers;
+  const sent = (await fetch((db.upload as { url: string }).url, { method: "PUT", headers, body: d1 })).status;
+  const during = await kept(ann);
+  const committed = await refusal(raw(ann1, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId: db.uploadId }));
+  check("on a direct store an upload counts from its begin, before any byte is sent, and its file from its commit",
+    directSpace === "ok" && /your files take 12000 of 20000/.test(over) && sent === 200 && during === undefined && committed === "ok" && (await kept(ann))?.bytes === 12_000, { directSpace, over, sent, during, committed });
+  check("after the commit the file counts once", /your files take 12000 of 20000/.test(await refusal(put(ann2, d2))) && (await refusal(put(ann2, randomBytes(8_000)))) === "ok");
+  await limit({ each: 45_000 });
+  await start();
+  check("a restart changes nothing", /your files take 20000 of 45000/.test(await refusal(put(ann2, randomBytes(25_001)))));
+  objectServer.faults.stopped = true;
+  await start();
+  const down = await usage();
+  objectServer.faults.stopped = false;
+  check("while nothing serves, the read still answers, and says so", down.serving === null && down.owners[0]?.owner === ann && down.owners[0].bytes === 20_000, down);
+} catch (e) {
+  check("the suite ran to completion", false, (e as Error).stack ?? String(e));
+} finally {
+  for (const ep of endpoints) await ep.stop().catch(() => {});
+  for (const c of conns) await c.close().catch(() => {});
+  await handle?.close().catch(() => {});
+  await release();
+  await stopReferenceServers();
+  rmSync(rootA, { recursive: true, force: true });
+}
+finish();
+if (passed() + failed() !== EXPECTED_CELLS) { console.error(`expected ${EXPECTED_CELLS} cells, ran ${passed() + failed()}`); process.exitCode = 1; }

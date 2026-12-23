@@ -67,6 +67,9 @@ export interface DaemonServedEndpoint {
   /** delivery-admin `artifactHolders`: what the endpoint's artifact index holds, from a fresh scan, and
    *  why its last stage was refused when it was. Read-only. Absent for an endpoint with no index. */
   holders?: () => Promise<unknown>;
+  /** delivery-admin `artifactUsage`: how many bytes of files each owner keeps, from a fresh scan.
+   *  Read-only. Absent for an endpoint with no index. */
+  usage?: () => Promise<unknown>;
   /** Fields this endpoint adds to a bound `serveState`, such as a direct store's failed daily proof. */
   serveExtras?: () => Record<string, unknown>;
 }
@@ -442,9 +445,9 @@ export class DaemonEndpointBinder {
     return !this.closed && this.leaseHeld;
   }
 
-  /** The endpoint's own `holders`, or a refusal for an endpoint that keeps no index. */
-  async holders(): Promise<unknown> {
-    const h = this.opts.endpoint.holders;
+  /** The endpoint's own `holders` or `usage`, or a refusal for an endpoint that keeps no index. */
+  async indexRead(read: "holders" | "usage"): Promise<unknown> {
+    const h = this.opts.endpoint[read];
     if (h === undefined) throw new Error(`${this.opts.endpoint.endpoint} keeps no artifact index`);
     const answer = await h() as Record<string, unknown>;
     return this.served || this.lastRefusal === undefined ? answer : { ...answer, refused: this.lastRefusal };

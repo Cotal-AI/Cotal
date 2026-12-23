@@ -33,6 +33,8 @@ export const ARTIFACT_SWEEPER_CREDS_KIND = "artifact-sweeper.creds";
 /** The name of the artifact store a space's bytes live in (draft). Not a secret and not a grant: it
  *  names where bytes sit, never who may read them. Absent means the daemon's default store. */
 export const ARTIFACT_STORE_BINDING_KIND = "store-binding";
+/** How many bytes of files the space's owners may keep ({@link ArtifactStorageLimits}). */
+export const ARTIFACT_LIMITS_KIND = "storage-limits.json";
 /** The last passing bind proof of the bound material, written by whatever binds the store. */
 export const ARTIFACT_STORE_PROOF_KIND = "store-proof.json";
 /** The non-secret part of the last bind record, kept when the binding is removed. */
@@ -236,6 +238,44 @@ export async function readArtifactStoreResidue(store: SecretStore, space: string
 
 export async function writeArtifactStoreResidue(store: SecretStore, space: string, record: ArtifactStoreResidueRecord): Promise<void> {
   await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_RESIDUE_KIND), JSON.stringify(record));
+}
+
+/** How many bytes of stored files a space allows. What is absent has no limit. */
+export interface ArtifactStorageLimits {
+  /** Everybody's files together. */
+  space?: number;
+  /** Each owner's files, unless `owners` names the owner. */
+  each?: number;
+  /** One owner's files, by its owner token. */
+  owners?: Readonly<Record<string, number>>;
+}
+
+/** The storage limits of `space`, or `undefined` when it has none. A record that does not parse throws: a
+ *  space with a broken limit is never served as one without a limit. */
+export async function readArtifactStorageLimits(store: SecretStore, space: string): Promise<ArtifactStorageLimits | undefined> {
+  const raw = await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_LIMITS_KIND));
+  return raw === undefined ? undefined : storageLimits(raw, space);
+}
+
+/** Set the storage limits of `space`, or remove them. A daemon reads them at every upload's start. */
+export async function writeArtifactStorageLimits(store: SecretStore, space: string, limits: ArtifactStorageLimits | undefined): Promise<void> {
+  const key = daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_LIMITS_KIND);
+  if (limits === undefined) return store.delete(key);
+  const raw = JSON.stringify(limits);
+  storageLimits(raw, space);
+  await store.put(key, raw);
+}
+
+function storageLimits(raw: string, space: string): ArtifactStorageLimits {
+  const bytes = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  let o: unknown;
+  try { o = JSON.parse(raw); } catch { o = undefined; }
+  const l = o as { space?: unknown; each?: unknown; owners?: unknown } | null | undefined;
+  const ok = l !== null && typeof l === "object" && !Array.isArray(l) && Object.keys(l).every((k) => k === "space" || k === "each" || k === "owners")
+    && (l.space === undefined || bytes(l.space)) && (l.each === undefined || bytes(l.each))
+    && (l.owners === undefined || (l.owners !== null && typeof l.owners === "object" && !Array.isArray(l.owners) && Object.values(l.owners).every(bytes)));
+  if (!ok) throw new Error(`the artifact storage limits of space "${space}" do not parse`);
+  return l as ArtifactStorageLimits;
 }
 
 const INDEX_KEY_BYTES = 32;

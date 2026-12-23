@@ -35,6 +35,13 @@ export class DirectCharges {
 
   release(uploadId: string): void { this.charges.delete(uploadId); }
 
+  /** The declared bytes charged now: `owner`'s, or everybody's. */
+  bytesOf(owner?: string): number {
+    let n = 0;
+    for (const c of this.charges.values()) if (owner === undefined || c.caller.owner === owner) n += c.size;
+    return n;
+  }
+
   /** Rebuild from the live rows at process start (`stage()` before the first bind). */
   restore(rows: Iterable<{ uploadId: string; caller: Caller; size: number }>, now: number): void {
     for (const r of rows) if (!this.charges.has(r.uploadId)) this.charges.set(r.uploadId, { caller: r.caller, size: r.size, state: "live", since: now });

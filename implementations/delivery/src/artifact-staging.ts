@@ -59,6 +59,11 @@ export class StagingLedger {
     return { uploads: mine.length, bytes: mine.reduce((n, s) => n + s.size, 0) };
   }
 
+  /** The declared bytes charged now: `owner`'s, or everybody's. */
+  bytesOf(owner?: string): number {
+    return [...this.open.values(), ...this.committing].reduce((n, s) => (owner === undefined || s.caller.owner === owner ? n + s.size : n), 0);
+  }
+
   /** Why `caller` may not stage `size` more bytes, or `undefined` when it may. */
   refusal(caller: Caller, size: number): string | undefined {
     const { uploads, bytes } = this.chargeOf(caller);
