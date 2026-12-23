@@ -355,11 +355,13 @@ if (process.platform === "linux") {
   });
   const probeStop = (mode: string, timeout = 20_000) => new Promise<{ status: number | null; stderr: string; doc?: { failed?: { message: string; code?: string; native?: string; cause?: string }; calls: string[]; enabled: boolean; started: boolean; marker: boolean } }>((resolve) => {
     const script = [
-      "import { existsSync, rmSync } from 'node:fs';",
+      "import { existsSync, readFileSync, rmSync } from 'node:fs';",
       "import { stopInstalled, startInstalled } from './bin/dist/daemon/install.js';",
       "import { daemonPathsFor } from './bin/dist/daemon/endpoint.js';",
       "const mode = process.argv[1];",
       "const home = process.argv[2];",
+      // A module the stop loads compares its own path with this argument, so it has to name a file.
+      "process.argv[1] = process.execPath;",
       "const calls = [];",
       "let enabled = false;",
       "let started = false;",
@@ -374,6 +376,10 @@ if (process.platform === "linux") {
       "  isEnabled() { throw new Error('print-disabled failed'); },",
       "  stop() {}, restart() {}, remove() {},",
       "};",
+      "if (mode === 'ending') {",
+      "  delete service.prepareStop; delete service.finishStop;",
+      "  service.stop = () => { calls.push('stop'); process.kill(JSON.parse(readFileSync(daemonPathsFor(home, process.env).lock, 'utf8')).pid, 'SIGTERM'); };",
+      "}",
       "let failed;",
       "try {",
       "  if (mode === 'unread') await startInstalled({ state: home }, home, undefined, undefined, true, { service });",
@@ -408,6 +414,14 @@ if (process.platform === "linux") {
   const commitFailed = await probeStop("commit", 100_000);
   check("a failed commit leaves automatic start off and names another stop", commitFailed.doc?.enabled === false && !commitFailed.doc?.calls.includes("finish") && commitFailed.doc?.marker === false && commitFailed.doc?.failed?.code === "OPERATION_UNKNOWN" && commitFailed.doc.failed.message.includes("automatic start is already off") && commitFailed.doc.failed.message.includes("cotal daemon stop"), commitFailed);
   handshake = undefined;
+  // launchd can answer `bootout` while the daemon is still ending: the job is gone and the lifetime is still held.
+  const fixtureLifetime = readFileSync(livePaths.lock);
+  const ending = spawn(process.execPath, ["--input-type=module", "-e", "import { holdLifetime } from './bin/dist/daemon/lifetime.js'; holdLifetime(process.argv[1]); process.on('SIGTERM', () => setTimeout(() => process.exit(0), 1500)); setInterval(() => {}, 1000); console.log('held');", livePaths.lock], { cwd: join(here, "../.."), stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise((resolve) => ending.stdout!.once("data", resolve));
+  const awaited = await probeStop("ending", 60_000);
+  check("a stop waits for a daemon that is still ending after its service stopped", awaited.doc?.failed === undefined && awaited.doc?.calls.join() === "stop" && awaited.doc.marker === true && (ending.exitCode === 0 || process.platform === "win32"), JSON.stringify(awaited.doc ?? awaited.stderr));
+  ending.kill("SIGKILL");
+  writeFileSync(livePaths.lock, fixtureLifetime, { mode: 0o600 });
   const preStart = new Error("timed out connecting to the fixture pipe");
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const { startInstalled, disableFailedPersonStart, windowsPersonStartFailure } = await import("../daemon/install.js");

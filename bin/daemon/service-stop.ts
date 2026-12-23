@@ -139,6 +139,22 @@ async function requestDaemonStop(paths: DaemonPaths): Promise<void> {
   }
 }
 
+/** Take the lifetime of the service that was just stopped. launchd can answer `bootout` while the daemon is still
+ *  ending, so this waits for that daemon, `owner`, as long as it runs. A lifetime another process holds is refused. */
+async function takeStoppedLifetime(path: string, owner: ReturnType<typeof readLifetimeRecord>): Promise<{ release(): void }> {
+  const { excludeLifetime } = await import("./lifetime.js");
+  const deadline = Date.now() + 130_000;
+  for (;;) {
+    const ending = owner?.start !== undefined && processBirth(owner.pid) === owner.start;
+    try { return excludeLifetime(path); }
+    catch (error) {
+      if (!ending || !(error instanceof EndpointRefusal && error.code === "LOCK_HELD")) throw error;
+      if (Date.now() >= deadline) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the daemon did not exit after its service was stopped; automatic start is already off. Run `cotal daemon stop` again.");
+    }
+    await delay(100);
+  }
+}
+
 /** Turn off automatic start, then stop the recorded service. The unit, plist or task stays installed,
  *  and so do the sign-in and the spaces. `cotal daemon start` turns automatic start back on.
  *  `confirm` runs under the stop lock and returns the live list. A live list that differs from
@@ -153,6 +169,7 @@ export async function stopInstalled(paths: DaemonPaths, daemonHome: string | und
     const recorded = recordedUnit(paths, daemonHome);
     const { receipt, plan } = recorded;
     const service = serviceOverride ?? recorded.service;
+    const owner = readLifetimeRecord(paths.lock);
     if (service?.prepareStop) await Promise.resolve(service.prepareStop(receipt));
     if (service?.prepareStop && service.finishStop) {
       try { await requestDaemonStop(paths); }
@@ -177,9 +194,8 @@ export async function stopInstalled(paths: DaemonPaths, daemonHome: string | und
       catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `automatic start is already off for ${plan.unit}, and the service did not stop. Start it again with \`cotal daemon start\` to turn automatic start back on.`, { cause: error }); }
     }
     if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") {
-      const { excludeLifetime } = await import("./lifetime.js");
       const { stopIndependentManagers } = await import("./manager-unit-offline.js");
-      const held = excludeLifetime(paths.lock);
+      const held = await takeStoppedLifetime(paths.lock, owner);
       try { await stopIndependentManagers(paths, daemonHome); }
       finally { held.release(); }
     }
