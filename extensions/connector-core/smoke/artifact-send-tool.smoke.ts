@@ -186,9 +186,9 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   for (let i = 0; i < 50 && sender.resolvePeer("reader") === undefined; i++) await new Promise((r) => setTimeout(r, 100));
 
   const both = await send({ path: "private.bin", channel, to: "reader" }), neither = await send({ path: "private.bin" });
-  const noPeer = await send({ path: "private.bin", to: "nobody-here" });
+  const loose = await send({ path: "private.bin", channel, ref: "0".repeat(32) }), noPeer = await send({ path: "private.bin", to: "nobody-here" });
   check("a file goes to a channel or to one peer; for an unknown peer nothing is uploaded",
-    [both, neither, noPeer].every((r) => r.isError === true) && /exactly one of channel and to/.test(both.text) && both.text === neither.text && puts === 0, { both, neither, noPeer, puts });
+    [both, neither, loose, noPeer].every((r) => r.isError === true) && /exactly one of channel and to/.test(both.text) && both.text === neither.text && /a ref goes with to/.test(loose.text) && puts === 0, { both, neither, loose, noPeer, puts });
 
   const sent = await send({ path: "private.bin", to: "reader", text: "For you." });
   assert.ok(!sent.isError, sent.text);
@@ -207,17 +207,29 @@ async function toOnePeer(sender: MeshAgent, reader: MeshAgent, stranger: MeshAge
   const unsent = await send({ path: "private.bin", to: "reader" });
   sender.ep.unicastAttributed = unicast;
   const left = unsent.structured as { digest: string; ref: string };
+  const putsLeft = puts, resent = await send({ path: "private.bin", to: "reader", ref: left.ref, text: "Once more." });
+  let second = "";
+  for (let i = 0; i < 50 && !second.includes("Once more."); i++) { second += (await inbox({})).text; await new Promise((r) => setTimeout(r, 100)); }
+  check("sent again with that ref, the message goes out for the same share and nothing is uploaded",
+    !resent.isError && (resent.structured as { ref: string }).ref === left.ref && puts === putsLeft && second.includes(`${left.digest} ref ${left.ref}`), { resent, second });
   const stands = await fetch({ digest: left.digest, ref: left.ref }), ended = await unshare({ digest: left.digest, ref: left.ref }), after = await fetch({ digest: left.digest, ref: left.ref }), first = await fetch({ digest, ref });
   check("when the message has no receipt the reply says the share stands and gives its ref; taking it back ends that share and no other",
     unsent.isError === true && /The share stands/.test(unsent.text) && unsent.text.includes(left.ref) && !stands.isError && !ended.isError && after.isError === true && /nothing is shared with you/.test(after.text) && !first.isError, { unsent, stands, ended, after });
 
-  // Both answers to the share are lost, then the same file is sent again.
+  // Both answers to the share are lost, then the same file is sent again with the ref the error gave.
   lostShares = 2;
-  const unknown = await send({ path: "private.bin", to: "reader" }), putsThen = puts;
-  const settled = await send({ path: "private.bin", to: "reader" });
-  check("when the share's answer is lost the reply says that it may stand, and sending the file again finishes that share without another upload",
-    unknown.isError === true && /no message was sent, and whether the file was shared is not known/.test(unknown.text) && !settled.isError && puts === putsThen
-      && !(await fetch({ digest, ref: (settled.structured as { ref: string }).ref })).isError, { unknown, settled, puts, putsThen });
+  const unknown = await send({ path: "private.bin", to: "reader" }), putsThen = puts, open = unknown.structured as { digest: string; ref: string };
+  const settled = await send({ path: "private.bin", to: "reader", ref: open.ref });
+  check("when the share's answer is lost the reply says that it may stand and gives its ref; sent again with that ref, the file goes out under the same share without another upload",
+    unknown.isError === true && /no message was sent, and it is not known whether/.test(unknown.text) && unknown.text.includes(open.ref) && open.digest === digest && !settled.isError && puts === putsThen
+      && (settled.structured as { ref: string }).ref === open.ref && !(await fetch({ digest, ref: open.ref })).isError, { unknown, settled, puts, putsThen });
+  const spent = await send({ path: "private.bin", to: "reader", ref: left.ref });
+  check("with the ref of a share that has ended nothing is sent, and the reply says to use a new one",
+    spent.isError === true && /no message was sent, and this did not finish the share with ref/.test(spent.text) && /has ended; use a new ref/.test(spent.text) && puts === putsThen, spent);
+  writeFileSync(join(workspace, "later.bin"), Buffer.from([1, 2, 3, 200]));
+  const early = await send({ path: "later.bin", to: "reader", ref: "5".repeat(32) }), sentEarly = early.structured as { digest: string; ref: string };
+  check("with a ref whose share was never made, because the file is not held yet, the file is uploaded and shared under it",
+    !early.isError && sentEarly.ref === "5".repeat(32) && puts === putsThen + 1 && !(await fetch({ digest: sentEarly.digest, ref: sentEarly.ref })).isError, early);
 
   // Presence shows another run of the peer once the file is shared.
   const read = sender.readRoster.bind(sender);

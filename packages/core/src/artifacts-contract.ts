@@ -15,8 +15,9 @@
  * `fetch-chunk`, and no artifact byte passes through the daemon. On any other store `accept` changes
  * nothing.
  *
- * Revision 4 adds `share` and `unshare`: one file for one agent's lifecycle, for a direct message. `share`
- * answers a `ref`, and `fetch-begin` and `fetch-chunk` take that `ref` in place of a channel.
+ * Revision 4 adds `share` and `unshare`: one file for one agent's lifecycle, for a direct message. The caller
+ * names the share with a `ref` of its own, and `fetch-begin` and `fetch-chunk` take that `ref` in place of a
+ * channel.
  */
 import { buildClusterArtifacts, buildClusterDocument, type ClusterDocument } from "./endpoint-cluster.js";
 import type { ContractClosureManifest } from "./contract-manifest.js";
@@ -44,9 +45,6 @@ export const ARTIFACT_MAX_STAGED_UPLOADS = 4;
 export const ARTIFACT_MAX_STAGED_BYTES = 512 * 1024 * 1024;
 /** How long an attachment lives unless pinned (plan section 7). */
 export const ARTIFACT_ATTACHMENT_TTL_MS = 14 * 24 * 60 * 60 * 1000;
-/** The furthest ahead a `share` may set the last moment its operation can be accepted. The record of a share
- *  is kept longer than this, so no operation can be accepted again once its record is gone. */
-export const ARTIFACT_SHARE_ACCEPT_MAX_MS = 24 * 60 * 60 * 1000;
 /** How long a commit's reservation protects its bytes from the sweep while its confirm is pending. */
 export const ARTIFACT_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
 /** How long a begun, uncommitted upload is held before it is dropped. */
@@ -191,13 +189,14 @@ export type ArtifactsFetchChunkReply = ArtifactsFetchChunkOutput | ArtifactsFetc
 export interface ArtifactsConfirmAttachInput { digest: string; channel: string; seq: number }
 export interface ArtifactsPinInput { digest: string; channel: string }
 /** One agent as it runs now: a later lifecycle of it is another recipient. With `lifecycleUid` the share is made
- *  only while that one runs; without it, for the one that runs when the server accepts the operation. */
+ *  only while that one runs; without it, for the one that runs when the server reads the recipient's row. */
 export interface ArtifactsShareRecipient { owner: string; actor: string; lifecycleUid?: string }
-/** `operationId` names one share: the same call again answers the same share. `until` is the last moment, in
- *  epoch milliseconds, the server may accept the operation. */
-export interface ArtifactsShareInput { operationId: string; digest: string; to: ArtifactsShareRecipient; until: number }
-/** `ref` opens the file, for the recipient and the sharing lifecycle only. `expiresAt` in epoch milliseconds. */
-export interface ArtifactsShareOutput { ref: string; expiresAt: number }
+/** `ref` is 32 lowercase hex digits the caller draws at random for this share. With `digest` it names the share,
+ *  so the same call again answers the same share, and it opens the file for the recipient and the sharing
+ *  lifecycle only. */
+export interface ArtifactsShareInput { ref: string; digest: string; to: ArtifactsShareRecipient }
+/** When the share lapses, in epoch milliseconds. */
+export interface ArtifactsShareOutput { expiresAt: number }
 export interface ArtifactsUnshareInput { digest: string; ref: string }
 
 const closed = (required: string[], properties: Record<string, unknown>) => ({ type: "object", additionalProperties: false, required, properties });
@@ -230,11 +229,11 @@ const PIN_INPUT = closed(["digest", "channel"], { digest: DIGEST, channel: CHANN
 const PRINCIPAL_TOKEN = { type: "string", minLength: 1, maxLength: 256, pattern: "^[A-Za-z0-9_]+$" } as const;
 const LIFECYCLE = { type: "string", pattern: "^[a-z0-9]{26,32}$" } as const;
 const EPOCH_MS = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER } as const;
-const SHARE_INPUT = closed(["operationId", "digest", "to", "until"], {
-  operationId: { type: "string", pattern: "^[A-Za-z0-9_-]{16,64}$" }, digest: DIGEST, until: EPOCH_MS,
+const SHARE_INPUT = closed(["ref", "digest", "to"], {
+  ref: REF, digest: DIGEST,
   to: closed(["owner", "actor"], { owner: PRINCIPAL_TOKEN, actor: PRINCIPAL_TOKEN, lifecycleUid: LIFECYCLE }),
 });
-const SHARE_OUTPUT = closed(["ref", "expiresAt"], { ref: REF, expiresAt: EPOCH_MS });
+const SHARE_OUTPUT = closed(["expiresAt"], { expiresAt: EPOCH_MS });
 const UNSHARE_INPUT = closed(["digest", "ref"], { digest: DIGEST, ref: REF });
 const EMPTY_OUTPUT = closed([], {});
 

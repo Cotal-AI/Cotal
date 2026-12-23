@@ -9289,7 +9289,7 @@ ephemeral and untargeted. The reference serves it from the delivery daemon, only
 | `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
 | `pin` | `{digest, channel}` | `{}` | no |
-| `share` | `{operationId, digest, to: {owner, actor, lifecycleUid?}, until}` | `{ref, expiresAt}` | yes |
+| `share` | `{ref, digest, to: {owner, actor, lifecycleUid?}}` | `{expiresAt}` | yes |
 | `unshare` | `{digest, ref}` | `{}` | yes |
 
 **Callers.** An agent holds the request rows for these commands only when minted with the capability
@@ -9338,27 +9338,32 @@ is refused. An attachment lapses 14 days after it is made unless pinned.
 
 **Share.** `share` gives one file to one agent as it runs now, for a direct message to it. The caller must
 possess the digest with live bytes, as for `confirm-attach`. The recipient is the lifecycle that the live
-read-ACL row of `to` names when the server accepts the operation; when `to` carries a `lifecycleUid`, it must
-be that one (`failed-precondition`). A caller that knows which lifecycle it means names it. The recipient does
-not have to be present, so the answer tells a caller that possesses a file whether the agent it names has such
-a row, and whether two lifecycles hold one. The answer's `ref` opens the file with `fetch-begin` and
-`fetch-chunk` for two lifecycles and no other: the recipient's, and the one that shared it. `share` gives
-that access by itself, whether or not a message with the `ref` is ever sent. It attaches the file to no
-channel, and it is no request to the recipient: it starts no turn and wakes nobody.
+read-ACL row of `to` names when the server reads it, after every wait for the file and before it writes the
+share. When `to` carries a `lifecycleUid`, it must be that one (`failed-precondition`). A caller that knows
+which lifecycle it means names it. When the recipient is replaced after that read, the share is for the
+lifecycle that was read, and its successor cannot open it. The recipient does not have to be present, so the
+answer tells a caller that possesses a file whether the agent it names has such a row, and whether two
+lifecycles hold one.
 
-One operation makes one share. `operationId` is the caller's own. The same operation of the same lifecycle for
-the same file, recipient and `until` answers the same `ref` and `expiresAt`; for any other it is refused
-(`conflict`). The server accepts an operation right before it writes the share, after every wait for the file,
-and only before `until`, in epoch milliseconds and at most 24 hours ahead. From `until` on, an operation the
-server has no record of is refused (`expired`), and that refusal does not say whether the operation made a
-share before. The server keeps the record of a share for at least 14 days after the share has ended, unless
-the space changes its store, which waits for `until` (Store ownership). A share that has ended stays ended,
-and its operation is refused (`failed-precondition`).
+The `ref` opens the file with `fetch-begin` and `fetch-chunk` for two lifecycles and no other: the
+recipient's, and the one that shared it. `share` gives that access by itself, whether or not a message with
+the `ref` is ever sent. It attaches the file to no channel, and it is no request to the recipient: it starts
+no turn and wakes nobody.
+
+The caller makes the `ref`: 32 lowercase hexadecimal digits, drawn at random for this share. With the digest
+it names the share, so a caller that got no answer knows what to ask for again and what to end. While the
+share stands, the same request from the same lifecycle answers the same `expiresAt`, whether or not `to`
+carries the recipient's `lifecycleUid`. For another recipient, or from another lifecycle, it is refused
+(`conflict`). A refusal speaks for its own request: one that never reached the share does not say whether an
+earlier request made it. A share that has ended stays ended, and its `ref` is refused
+(`failed-precondition`). The server keeps that record for at least 14 days, or until the space changes its
+store. After either, the same request asks for a new share, and the caller must possess the file then.
 
 A share lapses 14 days after it is made and cannot be pinned. `unshare` ends it before that. The lifecycle
 that shared the file takes it back with it, and the recipient's lifecycle gives it up with it. Each can do
-so while it runs and holds the command, and no other rule decides it. Ending a share does not recall a link
-already issued or a copy already made.
+so while it runs and holds the command, and no other rule decides it. For anyone else, and where no share
+is recorded, it answers `not-found`. It does not stop a `share` request that is still under way, and it does
+not recall a link already issued or a copy already made.
 
 A share does not end with the lifecycle that made it. Once that lifecycle is retired or its access is
 revoked, the file cannot be taken back: the recipient's lifecycle can open it until the share lapses or that
@@ -9400,7 +9405,7 @@ lifecycle that confirmed the attachment.
 attachment does, and it consumes the reservation as a confirm does. A digest with no live
 attachment or share and no live reservation is removed, with its possession rows; a re-put after that is a new
 commit, and an old possession row never authorizes it. When a reservation lapses for a commit that
-finished and was never confirmed or shared by its committer, the server emits the audit event
+finished and was neither confirmed nor shared by its committer since, the server emits the audit event
 `artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. The reference emits it as a named
 line in the daemon's log; no audit stream carries it.
 
@@ -9445,9 +9450,9 @@ direct store:
 **Store ownership.** A space's artifact index belongs to one store. The direct path's generation
 marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
 with no marker the index belongs to the default store. A server MUST NOT serve a store that does not
-own the index while the index holds anything live: an attachment or a share that has not ended, expired or not;
-an ended share before its operation's `until`; a reservation before its deadline; a direct upload that has
-not ended, or its pending marker; or a kept object whose removal has started and not finished. It then does not serve `artifacts` and names
+own the index while the index holds anything live: an attachment or a share that has not ended, expired or
+not; a reservation before its deadline; a direct upload that has not ended, or its pending marker; or a
+kept object whose removal has started and not finished. It then does not serve `artifacts` and names
 the command that binds the owning store again. With nothing live, it removes the left store's rows
 from the index before it serves the new store, the marker last, after recording what it will remove,
 and finishes such a removal before anything else at its next start. It never removes bytes. It does
@@ -12164,7 +12169,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-23 | **A file for one agent (§5, §13.23), additive, draft names.** The `artifacts` cluster advances to revision 4. `share` gives a file the caller possesses to one agent's exact lifecycle and answers a `ref`; `fetch-begin` and `fetch-chunk` take that `ref` in place of `channel`, for the recipient's lifecycle and the sharing one only; `unshare` ends the share, for either of the two. One operation makes one share. A share lapses after 14 days and outlives the lifecycle that made it. The `artifact` part gains the optional `ref`. The capability token `artifacts` covers both commands; a credential minted before needs a new mint to use them. |
+| 2026-12-23 | **A file for one agent (§5, §13.23), additive, draft names.** The `artifacts` cluster advances to revision 4. `share` gives a file the caller possesses to one agent's exact lifecycle, under a `ref` the caller makes; `fetch-begin` and `fetch-chunk` take that `ref` in place of `channel`, for the recipient's lifecycle and the sharing one only; `unshare` ends the share, for either of the two. The same request again answers the same share. A share lapses after 14 days and outlives the lifecycle that made it. The `artifact` part gains the optional `ref`. The capability token `artifacts` covers both commands; a credential minted before needs a new mint to use them. |
 | 2026-12-19 | **A personally connected conversation's prompts are its owner's (§13.22), clarification.** An agent for a conversation its owner connected themselves refuses `prompts`, `prompt` and `prompt-answer` from a `grant` caller with `permission-denied`, `not-executed`; an agent Cotal launched still serves both words. It holds where the mesh authenticates callers; on an open mesh the word is self-asserted, as for every command. The rule covers the prompt commands, not the conversation's transcript events, which follow the event grants. No subject, schema, digest or revision changes. |
 | 2026-12-19 | **Send the owner's words to the harness session (§6, §13.21, §13.22, Appendix B), additive.** The `agent` endpoint is revision 18. The owner-only command `session-steer` hands the owner's words once to the harness session, where the harness cannot pin them to one turn. It answers at the first native signal: `queued`, `inserted`, `turn-started`, or `handed-over` when the harness only received the request; anything unclear is `unavailable`, `unknown`. A key binds at dispatch and replays its answer for at least 15 minutes; the words under one key go to the agent at most once, and a repeat with `lookup: true` never sends them. It serves only where the mesh authenticates the owner caller, on the harness releases each connector names in its reference, first OpenCode. Presence gains `sessionSteer`, and `steerReach` and `steerAs` also describe it. Other commands, their digests and other presence fields are unchanged. |
 | 2026-12-19 | **The auth service sweeps expired sessions, and the ledger's store is named correctly (§13.6, §13.9, §13.12).** The session ledger lives in the dedicated `cotal_sessions_<space>` store, which §13.9 and §13.12 named as the auth store; the store table gains its row and the auth store's row no longer claims the family. The expiry sweep is the auth service's, not the serving manager's, because a manager that crashed is exactly the case the sweep exists for. It walks `session.>` with the leader-served `STREAM.MSG.GET` and holds no consumer on that stream in any form, re-reads each key before it acts, pins each write to the revision it read, revokes a credential before it marks the row, and never deletes a row: a deletion marker under `session.>` is corruption and is reported, because a deleted row takes both credential ids with it. The idle-work census reads the same store the same way. |

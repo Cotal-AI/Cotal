@@ -12,8 +12,7 @@
  * "Live" is every row that still names bytes, as the sweeps would keep them: an `attached` attachment
  * expired or not (its confirmer can still pin it back), a reservation before its deadline, a direct
  * upload that has not ended and its pending marker, and a kept pointer that a removal has claimed but
- * not finished. An ended share is live too until its operation can be accepted no more: its row is what
- * says that the operation was used.
+ * not finished.
  *
  * A refused value is no row of any store: it names no owner, is not counted as live and is never removed
  * here. What it held is not known, so a count of 0 does not say that nothing else holds bytes.
@@ -91,14 +90,9 @@ const allRows = (ix: IndexSnapshot): Row[] =>
 const directRows = (ix: IndexSnapshot): Row[] =>
   [...(ix.marker === undefined ? [] : [ix.marker]), ...ix.pointers, ...ix.uploads, ...ix.pending, ...ix.principals.filter(isDirectPrincipal), ...ix.attachments.filter((r) => r.value.objectEpoch !== undefined)];
 
-/** Whether an attachment row must stay at `now`: it names bytes, or it is the record of a share whose operation
- *  could be asked for again. */
-const attachmentLive = (value: Row["value"], now: number): boolean =>
-  value.state === "attached" || ((value.share as { until?: number } | undefined)?.until ?? 0) > now;
-
-/** How many rows are live at `now`. */
+/** How many rows still name bytes at `now`. */
 function liveRowsOf(ix: IndexSnapshot, now: number): number {
-  return ix.attachments.filter((a) => attachmentLive(a.value, now)).length
+  return ix.attachments.filter((a) => a.value.state === "attached").length
     + ix.principals.filter((p) => p.bucket === "reserve" && typeof p.value.deadline === "number" && p.value.deadline > now).length
     + ix.uploads.filter((u) => UPLOAD_LIVE.has(String(u.value.state))).length
     + ix.pending.length

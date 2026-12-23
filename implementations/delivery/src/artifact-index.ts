@@ -26,7 +26,7 @@
  */
 import { ARTIFACT_ATTACHMENT_TTL_MS, EpEnvelopeError, isCasLoss } from "@cotal-ai/core";
 import { isStored, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
-import { attachmentIndexKey, attachmentKey, isIndexKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
+import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestSharesFilter, indexKeyPlace, isIndexKey, parseAttachmentKey, principalDigestKey } from "./artifact-keys.js";
 
 export interface Caller { owner: string; actor: string; uid: string }
 
@@ -45,13 +45,12 @@ export interface AttachmentRow {
   /** On a store that takes bytes directly, the epoch of the kept object this attachment was made for.
    *  It gives that object and no later one stored under the same digest. */
   objectEpoch?: string;
-  /** On a share: who made it, for whom, and until when its operation could be accepted. The maker's
-   *  lifecycle is `confirmerLifecycleUid`. */
+  /** On a share: who made it, and for whom. The maker's lifecycle is `confirmerLifecycleUid`. */
   share?: ShareEnds;
 }
 
-/** The two ends of a share, the last moment its operation could be accepted, and the reservation it takes over. */
-export interface ShareEnds { from: { owner: string; actor: string }; to: Caller; until: number; reservationId: string }
+/** The two ends of a share. */
+export interface ShareEnds { from: { owner: string; actor: string }; to: Caller }
 
 /** A live row, or `undefined` for an absent key, a delete or purge marker (a tombstone is not a row: a
  *  deleted possession row read as present once let a confirm through) and a refused value. */
@@ -76,6 +75,22 @@ export async function channelHolds(attach: IndexRows): Promise<Map<string, (Atta
   return holds;
 }
 
+/** Whether the lifecycle `uid` attached or shared `digest` at `since` or later, ended or not. By scans, as the
+ *  sweep reads. */
+export async function usedSince(attach: IndexRows, digest: string, uid: string, since: number): Promise<boolean> {
+  const rows = await attach.scan(digestSharesFilter(digest));
+  for (const idx of (await attach.scan(digestIndexFilter(digest))).filter(isStored)) {
+    let place: string;
+    try { place = indexKeyPlace(digest, idx.key); } catch { continue; }
+    const row = await attach.one(attachmentKey(place, digest));
+    if (row !== undefined) rows.push(row);
+  }
+  return rows.some((e) => {
+    const r = e.operation === "PUT" ? e.json<AttachmentRow>() : undefined;
+    return r?.confirmerLifecycleUid === uid && r.createdAt >= since;
+  });
+}
+
 /** Called immediately before one write; throws to stop it. */
 export type WriteGuard = (what: string) => void;
 
@@ -91,6 +106,13 @@ export class ArtifactIndex {
   }
   readAttachment(place: string, digest: string) {
     return live<AttachmentRow>(this.kv.attach, attachmentKey(place, digest));
+  }
+  /** What stands under a share's ref and digest: its row, ended or not, `refused` for a value this service did
+   *  not write there, or undefined. */
+  async readShare(place: string, digest: string): Promise<AttachmentRow | "refused" | undefined> {
+    const e = await this.kv.attach.get(attachmentKey(place, digest)) ?? undefined;
+    if (!isStored(e)) return undefined;
+    return e.operation === "REFUSED" ? "refused" : e.json<AttachmentRow>();
   }
 
   /** The first step of every commit attempt: this attempt's reservation, replacing any earlier one. */
@@ -137,15 +159,20 @@ export class ArtifactIndex {
   /** Insert-if-absent attach, index row first (S19). Returns `false` when a live channel row already
    *  exists, which is left exactly as it is: attach is idempotent and lifetime-neutral. An `expired`
    *  tombstone is not live, nor is a row made for another stored object, so a confirm over one is a new
-   *  attachment with a new expiry. */
+   *  attachment with a new expiry. A share is written once: whatever is stored in its place stays. */
   async attachIfAbsent(place: string, digest: string, row: AttachmentRow, guard: WriteGuard): Promise<boolean> {
-    const holds = (r: AttachmentRow | undefined) => r?.state === "attached" && r.objectEpoch === row.objectEpoch;
-    if (holds((await this.readAttachment(place, digest))?.value)) return false;
-    await this.kv.attach.put(attachmentIndexKey(digest, place), {}, { guard: () => guard("the attachment index row") });
     const key = attachmentKey(place, digest);
+    const read = async () => {
+      const e = await this.kv.attach.get(key) ?? undefined;
+      if (row.share !== undefined) return { e, holds: isStored(e) };
+      const r = e?.operation === "PUT" ? e.json<AttachmentRow>() : undefined;
+      return { e, holds: r?.state === "attached" && r.objectEpoch === row.objectEpoch };
+    };
+    if ((await read()).holds) return false;
+    await this.kv.attach.put(attachmentIndexKey(digest, place), {}, { guard: () => guard("the attachment index row") });
     for (let attempt = 0; attempt < 4; attempt++) {
-      const e = await this.kv.attach.get(key);
-      if (e !== null && e.operation === "PUT" && holds(e.json<AttachmentRow>())) return false;
+      const { e, holds } = await read();
+      if (holds) return false;
       try {
         await this.kv.attach.put(key, row, { guard: () => guard("the attachment"), previousSeq: e?.revision ?? 0 });
         return true;
@@ -163,9 +190,6 @@ export class ArtifactIndex {
     await this.kv.attach.delete(attachmentKey(place, digest), { guard: () => guard("rolling back the attachment") });
     await this.kv.attach.delete(attachmentIndexKey(digest, place), { guard: () => guard("rolling back the attachment index row") });
   }
-
-  /** The ref of the share that `caller`'s operation makes. */
-  shareRef(caller: Caller, operationId: string): string { return this.kv.attach.shareRef(caller, operationId); }
 
   /** End an attachment now: it becomes the tombstone an expiry leaves, so nothing opens it and it holds no
    *  bytes. CAS on the row the caller was judged by. */

@@ -39,7 +39,7 @@ import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, artifactIndexKey, daemonEndpointKey, readArtifactIndexKey, readArtifactStorageLimits, readDirectMaterialSnapshot, snapshotMaterialReader, snapshotProofMismatch,
   type ArtifactStoreResidueRecord,
 } from "@cotal-ai/workspace";
-import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel, shareFilter } from "./artifact-keys.js";
+import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "./artifact-keys.js";
 import { ArtifactIndex } from "./artifact-index.js";
 import { IndexSeal, IndexTails, openIndex, type IndexRows, type IndexSet } from "./artifact-index-rows.js";
 import { ownedGeneration } from "./artifact-direct.js";
@@ -173,7 +173,6 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     stores: () => installed,
     fenceCaller: (caller, command) => fenceCallerWith((p) => ctx.delivery.aclForAlias(p), caller, command),
     liveLifecycle: (peer, command) => lifecycleWith((p) => ctx.delivery.aclForAlias(p), peer, command),
-    sharesOf: (ref) => installed?.sweepKv.attach.scan(shareFilter(ref)),
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
     readChatEntry: (seq) => readChatEntryForConfirm(ctx.deliveryJsm(), ctx.space, seq),
     locks,

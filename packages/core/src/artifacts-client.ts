@@ -11,8 +11,8 @@
  *    digest of what arrived. Bytes that do not hash to the digest asked for are never returned.
  *  - `beginPut` and `commitPut` are the two ends of a put for a caller that hashed the bytes itself and
  *    sends them to the upload link `beginPut` returns, such as a browser. Neither hashes anything.
- *  - `shareArtifact` gives one file to one agent's lifecycle and answers the `ref` a direct message carries;
- *    it asks again under the same operation when an answer is lost, so it never makes two.
+ *  - `shareArtifact` gives one file to one agent's lifecycle, under the `ref` a direct message carries. It asks
+ *    again under the same `ref` when an answer is lost, so it never makes two.
  *  - `listArtifacts`, `confirmAttach`, `pinArtifact`, `unshareArtifact`: one call each.
  *
  * `fetchArtifact`, `beginPut` and `commitPut` take an optional `signal`. Once it aborts, the call rejects
@@ -20,13 +20,13 @@
  *
  * A refusal is thrown as the daemon sent it (`EpEnvelopeError` with its code and outcome).
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   ARTIFACT_CHUNK_MAX, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND,
   ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
   type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkReply, type ArtifactsListInput, type ArtifactsListOutput,
   ARTIFACTS_SHARE_COMMAND, ARTIFACTS_UNSHARE_COMMAND,
-  type ArtifactsFetchFrom, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient,
+  type ArtifactsFetchFrom, type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput, type ArtifactsShareInput, type ArtifactsShareOutput,
 } from "./artifacts-contract.js";
 import type { EpArgsFit, EpAttributedReply } from "./endpoint-call.js";
 import { EP_ERROR_CODES, EP_UNDECLARED_ARG, EpEnvelopeError, type EpErrorCode } from "./endpoint-error.js";
@@ -202,40 +202,28 @@ export async function confirmAttach(ep: ArtifactsCaller, args: { digest: string;
   await call(ep, ARTIFACTS_CONFIRM_ATTACH_COMMAND, { ...args });
 }
 
-/** How long after its call a {@link shareArtifact} operation may still be accepted. Wide enough for a caller
- *  whose clock is behind. */
-const SHARE_ACCEPT_MS = 60 * 60 * 1000;
-
-/** A share whose answer was lost, twice: whether it stands is not known. {@link shareArtifact} with `operation`
- *  asks for the same share again, and never makes a second one. */
+/** A share whose answer was lost, and that a second request did not settle: whether it stands is not known.
+ *  {@link shareArtifact} with `share` asks for the same share again, and {@link unshareArtifact} ends it. */
 export class ShareUnconfirmed extends Error {
-  constructor(readonly operation: ArtifactsShareInput, cause: unknown) {
+  constructor(readonly share: ArtifactsShareInput, cause: unknown) {
     super(`whether the file was shared is not known: ${(cause as Error).message}`, { cause });
     this.name = "ShareUnconfirmed";
   }
 }
 
-/** Give `digest` to one agent as it runs now, for a direct message to it. The answer's `ref` opens the file for
+/** Give `digest` to one agent as it runs now, for a direct message to it. The share's `ref` opens the file for
  *  that agent and for the caller, whether or not a message with it is ever sent; {@link unshareArtifact} takes
- *  it back. When the answer is lost, the same operation is asked for once more, and {@link ShareUnconfirmed} is
- *  thrown when that answer does not settle it. Give its `operation` here to ask again. */
-export async function shareArtifact(ep: ArtifactsCaller, args: { digest: string; to: ArtifactsShareRecipient } | ArtifactsShareInput): Promise<ArtifactsShareOutput> {
-  const { owner, actor, lifecycleUid } = args.to;
-  let unknown = "operationId" in args;
-  const operation: ArtifactsShareInput = {
-    digest: args.digest, to: { owner, actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) },
-    ...("operationId" in args ? { operationId: args.operationId, until: args.until } : { operationId: randomUUID(), until: Date.now() + SHARE_ACCEPT_MS }),
-  };
-  for (let last = false; ; last = true) {
-    try { return await call<ArtifactsShareOutput>(ep, ARTIFACTS_SHARE_COMMAND, { ...operation }); }
-    catch (e) {
-      // A refusal settles this call. After a lost answer it settles the operation too, unless the server could
-      // not look the operation up.
-      if (e instanceof EpEnvelopeError && e.outcome === "not-executed" && (!unknown || e.code !== "unavailable")) throw e;
-      if (last) throw new ShareUnconfirmed(operation, e);
-      unknown = true;
-    }
-  }
+ *  it back. `ref` is drawn here unless the caller gives one: the `ref` of an earlier share asks for that share
+ *  again. A refusal speaks for this call only, so it does not settle an earlier one with the same `ref`. When
+ *  the answer is lost, the share is asked for once more, and unless that succeeds {@link ShareUnconfirmed} is
+ *  thrown with what names it. */
+export async function shareArtifact(ep: ArtifactsCaller, { digest, to: { owner, actor, lifecycleUid }, ref = randomBytes(16).toString("hex") }: Omit<ArtifactsShareInput, "ref"> & { ref?: string }): Promise<{ ref: string; expiresAt: number }> {
+  const share: ArtifactsShareInput = { ref, digest, to: { owner, actor, ...(lifecycleUid === undefined ? {} : { lifecycleUid }) } };
+  const ask = async () => ({ ref, expiresAt: (await call<ArtifactsShareOutput>(ep, ARTIFACTS_SHARE_COMMAND, { ...share })).expiresAt });
+  try { return await ask(); }
+  catch (e) { if (e instanceof EpEnvelopeError && e.outcome === "not-executed") throw e; }
+  try { return await ask(); }
+  catch (e) { throw new ShareUnconfirmed(share, e); }
 }
 
 /** End a share the caller made, or one made for it. */

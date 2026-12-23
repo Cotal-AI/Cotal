@@ -8,8 +8,9 @@
  *     fetch says `artifact expired`; a tombstone 14 days past its own `expiresAt` is deleted, channel row
  *     first, then its index row (S19).
  *  2. A reservation past its deadline is deleted. It emits `artifact.unconfirmed-commit` only when that
- *     principal's possession row carries the same `reservationId` (S20): the commit finished and its
- *     own confirm never arrived. On a store that takes bytes directly the event is the same, and the
+ *     principal's possession row carries the same `reservationId` (S20) and that lifecycle has neither
+ *     attached nor shared the digest since: the commit finished and its own confirm never arrived. A
+ *     daemon that stopped between an attachment and its last step leaves such a reservation too. On a store that takes bytes directly the event is the same, and the
  *     delete is made at the revision this pass read, so a re-put's fresh reservation is never taken.
  *  3 and 4. A digest the store holds anything for, or with possession rows, that has no live attachment
  *     and no live reservation, is reclaimed: its possession rows, then its commit record, then its
@@ -29,7 +30,7 @@ import { ARTIFACT_ATTACHMENT_TTL_MS, isCasLoss, type ArtifactStoreSpace } from "
 import { isStored, type IndexSet } from "./artifact-index-rows.js";
 import { deleteAt } from "./artifact-direct-index.js";
 import { attachmentIndexKey, attachmentKey, digestIndexFilter, digestOfToken, digestPrincipalFilter, indexKeyPlace, isIndexKey, parseAttachmentKey } from "./artifact-keys.js";
-import { channelHolds, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
+import { channelHolds, usedSince, type AttachmentRow, type PossessionRow, type ReservationRow } from "./artifact-index.js";
 import type { DigestLocks } from "./artifact-verbs.js";
 import type { DirectSweepReport } from "./artifact-direct-sweep.js";
 
@@ -124,7 +125,7 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
         catch (err) { if (isCasLoss(err)) return; throw err; }
       } else await deps.kv.reserve.delete(e.key, { guard });
       report.reservationsDeleted++;
-      if (held?.reservationId === live.reservationId) {
+      if (held?.reservationId === live.reservationId && !(await usedSince(deps.kv.attach, k.digest, k.lifecycleUid, held.committedAt))) {
         deps.emit({ event: UNCONFIRMED_COMMIT_EVENT, digest: k.digest, principal: k.principal, lifecycleUid: k.lifecycleUid });
         report.unconfirmedCommits++;
       }

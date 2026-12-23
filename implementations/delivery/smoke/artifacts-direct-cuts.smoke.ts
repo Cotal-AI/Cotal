@@ -140,7 +140,7 @@ try {
     return chatSeq;
   };
   /** No cell here shares a file with one agent. */
-  const noPeer = { liveLifecycle: async () => undefined, sharesOf: () => undefined };
+  const noPeer = { liveLifecycle: async () => undefined };
   const verbs = new ArtifactVerbs({
     space, stores: () => ({ index, objects }), locks,
     fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }),

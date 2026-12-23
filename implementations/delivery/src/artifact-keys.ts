@@ -51,9 +51,9 @@ export function sharePlace(ref: string): string {
   return `=to.${ref}`;
 }
 
-/** The filter that lists what is shared under one ref. */
-export function shareFilter(ref: string): string {
-  return `${sharePlace(ref)}.*`;
+/** The filter that lists every share of one digest, ended ones included. */
+export function digestSharesFilter(digest: string): string {
+  return `=to.*.${digestToken(digest)}`;
 }
 
 /** An attachment's place, validated: a concrete channel, or one {@link sharePlace} built. */

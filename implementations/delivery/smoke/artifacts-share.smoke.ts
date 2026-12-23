@@ -4,17 +4,17 @@
  *
  *  - The ref opens the file for the lifecycle it was shared with and for the one that shared it. For everybody
  *    else, and for a ref or a digest that names nothing, the answer is one refusal.
- *  - One operation makes one share: asked again it answers the same, with other input it is a conflict, and an
- *    ended one stays ended. A lost answer makes no second share.
- *  - Nothing is shared too late, for a lifecycle that does not run, or by a caller that does not hold the file.
+ *  - The caller's ref and the digest name one share: asked again it answers the same, for another recipient or
+ *    from another agent it is a conflict, and an ended one stays ended. A lost answer makes no second share.
+ *  - Nothing is shared with a lifecycle that does not run, or by a caller that does not hold the file.
  *  - Either end can end it. It outlives the lifecycle that made it, and nothing passes to a successor of either.
  *  - It keeps the bytes as long as it stands, and a value the daemon did not write opens nothing.
  *  - A credential minted before `share` existed opens a file shared with it, and can neither share nor end one.
  *  - The handlers themselves, held where a running daemon cannot be: a share that waited is judged when its turn
- *    comes, and one whose daemon stopped before its last step is finished by the next call.
+ *    comes, and one whose daemon stopped before its last step is no unconfirmed upload to the sweep.
  */
 import { spawn } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +24,7 @@ import {
   aclBucket, ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND, ARTIFACTS_SHARE_COMMAND,
   artifactAttachBucket, composeSpaceAuth, CotalEndpoint, createBrokerAuth, createSpaceAccountAuth, decodeNatsJwt, deleteAcl, EpEnvelopeError, fetchArtifact, idFromCreds, isReachable, listArtifacts,
   mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, nativeNkeySigner, newIdentity, principalKey, provisionAgentDurables, putArtifact, scanKvEntries, serverConfig,
-  setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
+  setupSpaceStreams, shareArtifact, ShareUnconfirmed, unshareArtifact, type ArtifactsCaller, type ArtifactsShareInput, type ArtifactsShareOutput, type ArtifactsShareRecipient, type ArtifactStoreSpace, type EpServeContext, type SecretStore,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey, daemonEndpointKey, deliveryCredsKey,
@@ -36,10 +36,8 @@ import { DirectCharges } from "../src/artifact-direct-charges.js";
 import { DirectIndex } from "../src/artifact-direct-index.js";
 import { DirectObjects } from "../src/artifact-direct-objects.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
-import { holdersOf, readIndex } from "../src/artifact-holders.js";
-import { isStored } from "../src/artifact-index-rows.js";
 import { ArtifactIndex } from "../src/artifact-index.js";
-import { attachmentKey, shareFilter, sharePlace } from "../src/artifact-keys.js";
+import { sharePlace } from "../src/artifact-keys.js";
 import { sweepOnce } from "../src/artifact-sweep.js";
 import { ArtifactVerbs, DigestLocks } from "../src/artifact-verbs.js";
 import type { ServeScope } from "../src/endpoint-bind.js";
@@ -50,7 +48,7 @@ import { servedIndex } from "./_artifact-index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 43;
+const EXPECTED_CELLS = 45;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -158,9 +156,9 @@ async function run(kind: Kind): Promise<void> {
     if (!r.reply.ok) throw r.reply.error;
     return r.reply.data as T;
   };
-  const share = (a: Agent, args: { operationId: string; digest: string; to: ArtifactsShareRecipient; until: number }) => raw<ArtifactsShareOutput>(a.ep, ARTIFACTS_SHARE_COMMAND, args);
+  const share = async (a: Agent, args: ArtifactsShareInput) => ({ ref: args.ref, ...await raw<ArtifactsShareOutput>(a.ep, ARTIFACTS_SHARE_COMMAND, { ...args }) });
   const opens = async (a: Agent, digest: string, ref: string) => sha((await fetchArtifact(a.ep, digest, { ref })).bytes) === digest;
-  const op = (digest: string, to: Agent) => ({ operationId: randomUUID(), digest, to: to.who, until: Date.now() + HOUR });
+  const op = (digest: string, to: Agent): ArtifactsShareInput => ({ ref: randomBytes(16).toString("hex"), digest, to: to.who });
 
   let ann = await agentOf("u_ann", "one"), ben = await agentOf("u_ben", "one");
   const eve = await agentOf("u_ann", "two");
@@ -183,45 +181,62 @@ async function run(kind: Kind): Promise<void> {
   const both = await refusal(raw(ben.ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest, ref: made.ref, channel })), neither = await refusal(raw(ben.ep, ARTIFACTS_FETCH_BEGIN_COMMAND, { digest }));
   cell("a fetch names a channel or a ref, never both or neither", both.startsWith("bad-request") && neither.startsWith("bad-request"), { both, neither });
 
-  // ---- one operation, one share ----
+  // ---- one ref, one share ----
+  const shares = await new Kvm(await dial(await mintCreds(auth, newIdentity(), "artifact-sweeper"))).open(artifactAttachBucket(space));
+  const rows = async () => (await scanKvEntries(shares, "=to.*.*")).entries.length;
   const first = op(digest, ben), one = await share(ann, first), again = await share(ann, first);
-  const changed = [await refusal(share(ann, { ...first, to: eve.who })), await refusal(share(ann, { ...first, digest: other })), await refusal(share(ann, { ...first, until: first.until + 1 }))];
-  const elsewhere = await share(eve, { ...first, digest: await put(eve, bytes) });
-  cell("the same operation answers the same share, with any other input it is a conflict, and another agent's operation under that id is its own",
-    JSON.stringify(one) === JSON.stringify(again) && one.ref !== made.ref && changed.every((r) => r.startsWith("conflict not-executed")) && elsewhere.ref !== one.ref, { one, again, changed });
+  await put(eve, bytes);
+  const otherwise = { recipient: await refusal(share(ann, { ...first, to: eve.who })), sharer: await refusal(share(eve, first)) };
+  const otherFile = await share(ann, { ...first, digest: other });
+  cell("asked for again under its ref a share answers as before; for another recipient, or from another agent that holds the file, the ref is refused; another file under it is another share",
+    JSON.stringify(one) === JSON.stringify(again) && Object.values(otherwise).every((r) => r.startsWith("conflict not-executed")) && await opens(ben, other, otherFile.ref) && await opens(ben, digest, one.ref), { one, again, otherwise });
   {
-    const rows = async () => (await scanKvEntries(await new Kvm(await dial(await mintCreds(auth, newIdentity(), "artifact-sweeper"))).open(artifactAttachBucket(space)), "=to.*.*")).entries.length;
-    const before = await rows(), lost = () => new EpEnvelopeError("deadline-exceeded", "the answer was lost", undefined, "unknown");
-    let calls = 0, losses = 1;
-    const lossy: ArtifactsCaller = { space, invokeService: async (...a) => {
-      const r = await ann.ep.invokeService(...a);
-      if (++calls <= losses) throw lost();
-      return r;
-    } };
-    const s = await shareArtifact(lossy, { digest, to: ben.who });
-    cell("when the answer is lost the client asks for the same operation again, and there is one share", calls === 2 && await rows() === before + 1 && await opens(ben, digest, s.ref), { calls });
-    calls = 0; losses = 2;
-    const unknown = await shareArtifact(lossy, { digest, to: ben.who }).then(() => undefined, (e: unknown) => e);
-    const settled = unknown instanceof ShareUnconfirmed ? await shareArtifact(ann.ep, unknown.operation) : undefined;
-    cell("when both answers are lost the error carries the operation, and asking for it again gives that one share",
-      calls === 2 && settled !== undefined && await rows() === before + 2 && await opens(ben, digest, settled.ref), { calls, unknown, settled });
+    const o = op(digest, ben), before = await rows(), all = await Promise.all([o, o, o, o].map((x) => share(ann, x)));
+    cell("asked for four times at once, there is one share and one answer", await rows() === before + 1 && new Set(all.map((r) => r.expiresAt)).size === 1, all);
   }
   {
-    const { lifecycleUid: _named, ...anyRun } = ben.who, unnamed = { ...op(digest, ben), to: anyRun };
-    const s = await share(ann, unnamed), named = await share(ann, { ...unnamed, to: ben.who }), wrong = await refusal(share(ann, { ...unnamed, to: { ...anyRun, lifecycleUid: mintLifecycleUid() } }));
-    cell("without a lifecycle in it, a share is for the one that runs when it is accepted", await opens(ben, digest, s.ref) && named.ref === s.ref && wrong.startsWith("conflict not-executed"), { s, named, wrong });
+    const lost = () => new EpEnvelopeError("deadline-exceeded", "the answer was lost", undefined, "unknown");
+    let calls = 0, answers: ("lost" | "refused" | "given")[] = [];
+    /** Loses an answer after the server gave it, or refuses a call before the server sees it. */
+    const lossy: ArtifactsCaller = { space, invokeService: async (...a) => {
+      const now = answers[calls++] ?? "given";
+      if (now === "refused") throw new EpEnvelopeError("permission-denied", "this connection may not send that", undefined, "not-executed");
+      const r = await ann.ep.invokeService(...a);
+      if (now === "lost") throw lost();
+      return r;
+    } };
+    const ask = (...how: typeof answers) => { calls = 0; answers = how; return shareArtifact(lossy, { digest, to: ben.who }); };
+    const before = await rows(), s = await ask("lost");
+    cell("when the answer is lost the client asks for the same share again, and there is one", calls === 2 && await rows() === before + 1 && await opens(ben, digest, s.ref), { calls });
+    const settle = async (...how: typeof answers) => {
+      const had = await rows(), e = await ask(...how).then(() => undefined, (x: unknown) => x);
+      if (!(e instanceof ShareUnconfirmed)) return { e };
+      const settled = await shareArtifact(ann.ep, e.share);
+      return { calls, same: settled.ref === e.share.ref, made: await rows() - had, opened: await opens(ben, digest, settled.ref) };
+    };
+    const tries = { bothLost: await settle("lost", "lost"), retryRefused: await settle("lost", "refused") };
+    cell("when the second answer is lost too, or the second request is refused before the server looks, the error names the share, and asking for it again gives that one",
+      Object.values(tries).every((t) => t.calls === 2 && t.same === true && t.made === 1 && t.opened === true), tries);
+    const never = await refusal(ask("refused"));
+    cell("a first request that was refused is reported as that refusal", calls === 1 && never === "permission-denied not-executed this connection may not send that", never);
+  }
+  {
+    const { lifecycleUid: _named, ...anyRun } = ben.who, unnamed = { ...op(digest, ben), to: anyRun }, named = op(digest, ben);
+    const s = await share(ann, unnamed), n = await share(ann, named);
+    const after = { named: await share(ann, { ...unnamed, to: ben.who }), unnamed: await share(ann, { ...named, to: anyRun }) };
+    const wrong = await refusal(share(ann, { ...unnamed, to: { ...anyRun, lifecycleUid: mintLifecycleUid() } }));
+    cell("without a lifecycle in it, a share is for the one that runs then, and asked for again with or without that lifecycle it is the same share",
+      await opens(ben, digest, s.ref) && after.named.expiresAt === s.expiresAt && after.unnamed.expiresAt === n.expiresAt && wrong.startsWith("conflict not-executed"), { s, n, after, wrong });
   }
   const gone = { ...ben.who, lifecycleUid: mintLifecycleUid() };
   const never = {
-    late: await refusal(share(ann, { ...op(digest, ben), until: Date.now() - 1 })),
-    far: await refusal(share(ann, { ...op(digest, ben), until: Date.now() + 25 * HOUR })),
     notRunning: await refusal(share(ann, { ...op(digest, ben), to: gone })),
     nobody: await refusal(share(ann, { ...op(digest, ben), to: { owner: "u_none", actor: "one", lifecycleUid: gone.lifecycleUid } })),
     notHeld: await refusal(share(ben, op(digest, ann))),
     noFile: await refusal(share(ann, op(sha(randomBytes(9)), ben))),
   };
-  cell("nothing is shared too late or too far ahead, with a lifecycle that does not run, or by a caller that does not hold the file, although it can open it",
-    never.late.startsWith("expired not-executed") && never.far.startsWith("bad-request not-executed") && never.notRunning.startsWith("failed-precondition not-executed") && never.nobody === never.notRunning
+  cell("nothing is shared with a lifecycle that does not run, or by a caller that does not hold the file, although it can open it",
+    never.notRunning.startsWith("failed-precondition not-executed") && never.nobody === never.notRunning
       && never.notHeld === "permission-denied not-executed share: not authorized for that file" && never.noFile === never.notHeld, never);
 
   // ---- ending one ----
@@ -229,8 +244,8 @@ async function run(kind: Kind): Promise<void> {
   await unshareArtifact(ann.ep, { digest, ref: one.ref });
   const ended = [await refusal(fetchArtifact(ben.ep, digest, { ref: one.ref })), await refusal(fetchArtifact(ann.ep, digest, { ref: one.ref }))];
   const twice = await refusal(unshareArtifact(ann.ep, { digest, ref: one.ref })), revived = await refusal(share(ann, first));
-  cell("the agent that shared ends it: nobody opens it afterwards, ending it twice is fine, and its operation does not make it again; the other share of the file stands, and a stranger ends nothing",
-    strangerEnds === closed("unshare") && ended.every((r) => r === closed("fetch-begin")) && twice === "ok" && revived.startsWith("failed-precondition not-executed") && await opens(ben, digest, made.ref), { strangerEnds, ended, twice, revived });
+  cell("the agent that shared ends it: nobody opens it afterwards, ending it twice is fine, and its ref does not make it again; the other share of the file stands, and a stranger ends nothing",
+    strangerEnds === closed("unshare") && ended.every((r) => r === closed("fetch-begin")) && twice === "ok" && revived === "failed-precondition not-executed share: the share under that ref has ended; use a new ref" && await opens(ben, digest, made.ref), { strangerEnds, ended, twice, revived });
   const forBen = await share(ann, op(digest, ben));
   await unshareArtifact(ben.ep, { digest, ref: forBen.ref });
   cell("the agent it was shared with can end it too", (await refusal(fetchArtifact(ann.ep, digest, { ref: forBen.ref }))) === closed("fetch-begin"));
@@ -252,18 +267,17 @@ async function run(kind: Kind): Promise<void> {
   // ---- a restart, and a value the daemon did not write ----
   const kept = op(digest, ben), before = await share(ann, kept);
   await start();
-  cell("after a restart of the daemon the operation answers the same share and the ref opens it", JSON.stringify(await share(ann, kept)) === JSON.stringify(before) && await opens(ben, digest, before.ref));
+  cell("after a restart of the daemon a share answers as before and its ref opens it", JSON.stringify(await share(ann, kept)) === JSON.stringify(before) && await opens(ben, digest, before.ref));
   const sweeper = await dial((await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_SWEEPER_CREDS_KIND)))!), data = await dial((await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_DATA_CREDS_KIND)))!);
-  const attach = await new Kvm(await dial(await mintCreds(auth, newIdentity(), "artifact-sweeper"))).open(artifactAttachBucket(space));
   const loneBytes = randomBytes(700), lone = await put(ann, loneBytes), hit = op(lone, ben), over = await share(ann, hit);
   const keyOf = (ref: string, d: string) => `=to.${ref}.${d.slice(7)}`;
-  const row = (await scanKvEntries(attach, "=to.*.*")).entries.find((e) => e.key === keyOf(over.ref, lone))!;
-  await attach.put(keyOf("ab".repeat(16), lone), row.value);
+  const row = (await scanKvEntries(shares, "=to.*.*")).entries.find((e) => e.key === keyOf(over.ref, lone))!;
+  await shares.put(keyOf("ab".repeat(16), lone), row.value);
   const copied = await refusal(fetchArtifact(ben.ep, lone, { ref: "ab".repeat(16) }));
-  await attach.put(row.key, row.value);
+  await shares.put(row.key, row.value);
   const replaced = await refusal(fetchArtifact(ben.ep, lone, { ref: over.ref })), retried = await refusal(share(ann, hit));
-  cell("a share's row copied under another ref, or written again in its place, opens nothing, and its operation is refused until a new one is used",
-    copied === closed("fetch-begin") && replaced === closed("fetch-begin") && retried.startsWith("failed-precondition not-executed share: what stands under this operation id cannot be read") && await opens(ben, lone, (await share(ann, op(lone, ben))).ref), { copied, replaced, retried });
+  cell("a share's row copied under another ref, or written again in its place, opens nothing, and its ref is refused",
+    copied === closed("fetch-begin") && replaced === closed("fetch-begin") && retried === "failed-precondition not-executed share: what is stored under that ref cannot be read; use a new ref" && await opens(ben, lone, (await share(ann, op(lone, ben))).ref), { copied, replaced, retried });
 
   // ---- the lifecycles at its two ends ----
   const oldAnn = ann, oldBen = ben;
@@ -286,70 +300,49 @@ async function run(kind: Kind): Promise<void> {
     objects = o;
     directPass = (now) => directSweep({ objects: o, index, kv: sweepKv, charges: new DirectCharges(), locks: new DigestLocks(), fence: () => {}, now, log: () => {} });
   } else objects = new ArtifactObjects(data, space, sweeper);
-  const sweep = (offset: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: () => {}, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
+  const unconfirmed: string[] = [];
+  const sweep = (offset: number) => sweepOnce({ space, objects, kv: sweepKv, locks: new DigestLocks(), fence: () => {}, emit: (e) => { unconfirmed.push(e.digest); }, now: () => Date.now() + offset, ...(directPass ? { direct: directPass } : {}) });
 
   // ---- the handlers, held inside the digest's lock ----
   const index = new ArtifactIndex(await servedIndex(data, space, store, direct ? referenceConfigId(settings) : JETSTREAM_ARTIFACT_STORE));
   const at: Partial<Record<string, () => Promise<void>>> = {};
-  let running: string | undefined = ben.who.lifecycleUid, clock: number | undefined;
+  let running: string | undefined = ben.who.lifecycleUid;
   const verbs = new ArtifactVerbs({
-    space, stores: () => ({ index, objects }), locks: new DigestLocks(), now: () => clock ?? Date.now(),
+    space, stores: () => ({ index, objects }), locks: new DigestLocks(),
     fenceCaller: async (c) => ({ owner: c.owner, actor: c.actor, uid: c.uid }), mayReadChannel: async () => {}, readChatEntry: async () => undefined,
-    liveLifecycle: async () => running, sharesOf: (ref) => sweepKv.attach.scan(shareFilter(ref)),
+    liveLifecycle: async () => running,
     hold: async (point) => { const run = at[point]; delete at[point]; await run?.(); },
   });
   const scope = { generation: 0, fence: { check: () => {} } } as unknown as ServeScope;
   const as = (a: Agent) => ({ owner: a.who.owner, actor: a.who.actor, uid: a.who.lifecycleUid });
   const ctx = (a: Agent, args: object) => ({ identity: {}, subject: { caller: as(a) }, request: { args }, replyFits: () => true }) as unknown as EpServeContext;
-  const stored = async (operationId: string) => (await sweepKv.attach.scan(shareFilter(index.shareRef(as(ann), operationId)))).filter(isStored).length;
   {
-    const waited = await put(ann, randomBytes(40)), tooLate = op(waited, ben), moved = op(waited, ben), unnamed = { ...op(waited, ben), to: { owner: ben.who.owner, actor: ben.who.actor } };
-    at["confirm-locked"] = async () => { clock = tooLate.until; };
-    const expired = await refusal(verbs.share(scope)(ctx(ann, tooLate)));
-    clock = undefined;
+    const waited = await put(ann, randomBytes(40)), moved = op(waited, ben), unnamed = { ...op(waited, ben), to: { owner: ben.who.owner, actor: ben.who.actor } };
     at["confirm-locked"] = async () => { running = "another-lifecycle"; };
-    const replacedMeanwhile = await refusal(verbs.share(scope)(ctx(ann, moved)));
-    clock = unnamed.until - 1;
-    const { ref } = await verbs.share(scope)(ctx(ann, unnamed));
-    clock = undefined;
+    const replacedMeanwhile = await refusal(verbs.share(scope)(ctx(ann, moved))), nothing = await index.readShare(sharePlace(moved.ref), waited);
+    await verbs.share(scope)(ctx(ann, unnamed));
     running = ben.who.lifecycleUid;
-    const forTheNewOne = await refusal(fetchArtifact(ben.ep, waited, { ref }));
-    cell("a share that waited for its file is judged when its turn comes: at `until`, or for a recipient that was replaced, nothing is shared; without a lifecycle named it is for the one that runs then",
-      expired.startsWith("expired not-executed") && replacedMeanwhile.startsWith("failed-precondition not-executed") && await stored(tooLate.operationId) === 0 && await stored(moved.operationId) === 0 && forTheNewOne === closed("fetch-begin"),
-      { expired, replacedMeanwhile, forTheNewOne });
+    const forTheNewOne = await refusal(fetchArtifact(ben.ep, waited, { ref: unnamed.ref }));
+    cell("a share that waited for its file is judged when its turn comes: for a recipient that was replaced nothing is shared, and without a lifecycle named it is for the one that runs then",
+      replacedMeanwhile.startsWith("failed-precondition not-executed") && nothing === undefined && forTheNewOne === closed("fetch-begin"), { replacedMeanwhile, nothing, forTheNewOne });
   }
   {
     const ended = { generation: 0, fence: { check: (_generation: number, what: string, outcome?: "not-executed" | "unknown") => { throw new EpEnvelopeError("unavailable", `the serving generation moved before ${what}`, undefined, outcome); } } } as unknown as ServeScope;
     const refusals = { share: await refusal(verbs.share(ended)(ctx(ann, op(sha(randomBytes(9)), ben)))), unshare: await refusal(verbs.unshare(ended)(ctx(ann, { digest, ref: "0".repeat(32) }))) };
     cell("a refusal that was worked out while the daemon stopped serving is not given: the answer is to ask again", Object.values(refusals).every((r) => r === "unavailable not-executed the serving generation moved before the refusal reply"), refusals);
   }
-  {
-    const consume = index.consumeReservation.bind(index), reserved = async (d: string) => (await index.readReservation(d, as(ann)))?.value.reservationId;
-    /** Share a new file through a daemon that stops once the share's row is written. */
-    const stopped = async () => {
-      const file = randomBytes(41), d = await put(ann, file), o = op(d, ben);
-      index.consumeReservation = () => Promise.reject(new Error("the daemon stopped"));
-      const cut = await refusal(verbs.share(scope)(ctx(ann, o)));
-      index.consumeReservation = consume;
-      return { file, d, o, left: cut.endsWith("the daemon stopped") && await reserved(d) !== undefined };
-    };
-    const a = await stopped(), again = await share(ann, a.o), afterAgain = await reserved(a.d);
-    const b = await stopped();
-    await put(ann, b.file);
-    const newer = await reserved(b.d);
-    await share(ann, b.o);
-    const c = await stopped(), ref = index.shareRef(as(ann), c.o.operationId);
-    await unshareArtifact(ann.ep, { digest: c.d, ref });
-    cell("a share whose daemon stopped before its last step is finished by the next call: the upload's hold goes when the operation is asked for again or the share is ended, and a later upload's hold stays",
-      a.left && b.left && c.left && await opens(ben, a.d, again.ref) && afterAgain === undefined && newer !== undefined && await reserved(b.d) === newer && await reserved(c.d) === undefined, { a, afterAgain, newer });
-  }
-  {
-    const o = op(await put(ann, randomBytes(42)), ben), { ref } = await share(ann, o);
-    await unshareArtifact(ann.ep, { digest: o.digest, ref });
-    const attachments = (await readIndex(sweepKv)).attachments.filter((r) => r.key === attachmentKey(sharePlace(ref), o.digest));
-    const live = (now: number) => holdersOf({ marker: undefined, pointers: [], uploads: [], pending: [], principals: [], attachments, digestIndex: [], refused: 0 }, now).live;
-    cell("an ended share keeps the space on its store until its operation can be accepted no more, so a store change does not forget it", attachments.length === 1 && live(Date.now()) === 1 && live(o.until) === 0, { attachments });
-  }
+  /** Share a new file through a daemon that stops once the share's row is written. */
+  const stopped = async () => {
+    const file = randomBytes(41), d = await put(ann, file), o = op(d, ben), consume = index.consumeReservation;
+    index.consumeReservation = () => Promise.reject(new Error("the daemon stopped"));
+    const cut = await refusal(verbs.share(scope)(ctx(ann, o)));
+    index.consumeReservation = consume;
+    return { file, d, o, left: cut.endsWith("the daemon stopped") && await index.readReservation(d, as(ann)) !== undefined };
+  };
+  const cuts = { alone: await stopped(), askedAgain: await stopped(), ended: await stopped(), putAgain: await stopped() };
+  const askedAgain = await refusal(share(ann, cuts.askedAgain.o));
+  await unshareArtifact(ann.ep, { digest: cuts.ended.d, ref: cuts.ended.o.ref });
+  await put(ann, cuts.putAgain.file);
   if (!direct) {
     const d = await put(ann, randomBytes(43)), { ref } = await share(ann, op(d, ben));
     at["fetch-read"] = async () => { await objects.removeRecord(d, () => {}); await objects.removeBytes(d, () => {}); };
@@ -361,7 +354,12 @@ async function run(kind: Kind): Promise<void> {
   const held = await put(ann, randomBytes(900)), dropped = await put(ann, randomBytes(901));
   const holds = await share(ann, op(held, ben)), drops = await share(ann, op(dropped, ben));
   await unshareArtifact(ben.ep, { digest: dropped, ref: drops.ref });
+  const unused = await put(ann, randomBytes(44));
   await sweep(ARTIFACT_RESERVATION_TTL_MS + HOUR);
+  const reported = Object.fromEntries(Object.entries(cuts).map(([how, c]) => [how, unconfirmed.includes(c.d)]));
+  cell("a share whose daemon stopped before its last step is a share like any other: a day later the sweep reports no unconfirmed upload for it, called again or not, and still reports a later upload of the file that nothing used",
+    Object.values(cuts).every((c) => c.left) && askedAgain === "ok" && JSON.stringify(reported) === JSON.stringify({ alone: false, askedAgain: false, ended: false, putAgain: true })
+      && unconfirmed.includes(unused) && await opens(ben, cuts.alone.d, cuts.alone.o.ref), { cuts: Object.values(cuts).map((c) => c.left), askedAgain, reported });
   const day = { held: await opens(ben, held, holds.ref), dropped: await objects.stat(dropped), lone: await objects.stat(lone) };
   await sweep(ARTIFACT_ATTACHMENT_TTL_MS + HOUR);
   const later = { held: await objects.stat(held), ref: await refusal(fetchArtifact(ben.ep, held, { ref: holds.ref })), lone: await objects.stat(lone) };

@@ -183,12 +183,12 @@ const ANNOTATIONS = {
   cotal_artifact_send: {
     effect: "uploads a file, and posts it to a channel or shares it with one peer in a direct message",
     availability: "requires the `artifacts` capability, a workspace root, and, for a channel, permission to post there. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "Paths that resolve outside the workspace are refused, including symlink escapes. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case. For a peer, nothing is uploaded until the peer is found. If the direct message has no receipt, the share stands and the reply gives its `ref`.",
+    notes: "Paths that resolve outside the workspace are refused, including symlink escapes. A chat's workspace is the folder it works in. A chat can also send an attachment it fetched, by its saved path, and nothing else from the Cotal home. If the upload fails, no post is attempted. If the post has no receipt, check the channel before sending again; the upload expires if it is never attached. If confirmation fails after the post, the reply includes its sequence and the error. The tool does not post again in either case. For a peer, nothing is uploaded until the peer is found. If the direct message has no receipt, or the share's answer was lost, the reply gives the `ref` of the share. Sent again with that `ref`, the file goes out under the same share, and it is uploaded again only when the sender no longer holds it.",
   },
   cotal_artifact_unshare: {
     effect: "ends one share of a file, for good",
     availability: "requires the `artifacts` capability. A chat you connect with `cotal_connect` in Claude Code, Codex or OpenCode has the tool when its approved access holds `artifacts`",
-    notes: "The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds for 14 days. A file attached in a channel has no `ref` and stays until its attachment lapses.",
+    notes: "The sending agent and the recipient can each end a share, only as the same run of the agent that sent or received it. Ending it again succeeds for 14 days, unless the space moved to another store. A file attached in a channel has no `ref` and stays until its attachment lapses.",
   },
 };
 
